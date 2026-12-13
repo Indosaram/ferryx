@@ -1,4 +1,4 @@
-import { Bot, FolderGit2, Mail } from "lucide-react";
+import { Bot, FolderGit2, Mail, Server } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
@@ -15,10 +15,13 @@ export type PhoneHomeViewProps = {
   /** The Mail destination (owner's mail store); omitted when the host does not advertise `mailV1`. */
   readonly mail?: ReactNode;
   readonly mailUnreadCount?: number;
+  /** The Fleet destination (every paired computer); without it the tab is not offered. */
+  readonly fleet?: ReactNode;
   readonly onRefresh?: (destination: PhoneDestination) => Promise<unknown> | void;
 };
 
-export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail, mailUnreadCount = 0, onRefresh }: PhoneHomeViewProps) {
+export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, fleet, mail, mailUnreadCount = 0, onRefresh }: PhoneHomeViewProps) {
+  const showFleet = destination === "fleet" && fleet !== undefined;
   const showMail = destination === "mail" && mail !== undefined;
   const refresh = onRefresh ? () => onRefresh(destination) : undefined;
   const badgeCount =
@@ -39,7 +42,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
     <div
       data-testid="mobile-home"
       data-destination={destination}
-      data-home={destination === "worktrees" ? "panel-start" : showMail ? "mail" : "panel"}
+      data-home={destination === "worktrees" ? "panel-start" : showFleet ? "fleet" : showMail ? "mail" : "panel"}
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen pt-[env(safe-area-inset-top)] px-safe"
     >
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -47,6 +50,8 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
           <PullToRefreshContext.Provider value={refresh}>{worktrees}</PullToRefreshContext.Provider>
         ) : showMail ? (
           mail
+        ) : showFleet ? (
+          fleet
         ) : (
           <PhoneSupervisorHome {...panel} />
         )}
@@ -123,6 +128,21 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
                 {mailUnreadCount > 99 ? "99+" : mailUnreadCount}
               </span>
             ) : null}
+          </button>
+        ) : null}
+        {fleet !== undefined ? (
+          <button
+            type="button"
+            data-testid="phone-home-nav-fleet"
+            aria-current={showFleet ? "page" : undefined}
+            onClick={() => onSelectTab("fleet")}
+            className={cn(
+              "flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              showFleet ? "text-chat-link" : "text-chat-foreground-tertiary",
+            )}
+          >
+            <Server aria-hidden className="size-6" />
+            <span>Fleet</span>
           </button>
         ) : null}
       </nav>

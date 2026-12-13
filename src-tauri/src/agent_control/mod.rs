@@ -18,11 +18,17 @@ use crate::remote::reference_chat::types::ReferencePromptAnswer;
 pub mod delivery;
 pub mod events;
 pub mod fence;
+pub mod inbox;
 pub mod model_readback;
+pub mod outcome;
 pub mod parent_watch;
 pub mod pending_input;
 pub mod policy;
+pub mod secret_seal;
+pub mod send_queue;
 
+#[cfg(test)]
+mod inbox_tests;
 #[cfg(test)]
 mod status_projection_invariants_tests;
 
@@ -183,6 +189,22 @@ pub enum AgentControlOp {
         args: Vec<String>,
         request_id: String,
     },
+    /// An agent's question to the person, recorded in the inbox. Allowed while the machine's
+    /// agent-control switch is off: it types nothing into any pane.
+    Ask(AskPayload),
+    /// The person's answer to one inbox ask; a detached or non-blocking ask is mailed to its
+    /// pane once, on the pane's next idle edge.
+    InboxAnswer(InboxAnswerPayload),
+    InboxCancel(InboxCancelPayload),
+    /// Done / snooze / undo for the session's current attention episode.
+    Triage(TriagePayload),
+    /// A send that waits for its moment (`agent_control::send_queue`). Types into the pane.
+    ScheduledSend(ScheduledSendPayload),
+    /// Resolves a send held with an unknown outcome and drops the unknown human draft.
+    ClearUnknownDraft(ClearUnknownDraftPayload),
+    /// Reads the machine's resource pressure for lane placement. Changes nothing; a paired host
+    /// answers it from `GET /api/v1/resources`.
+    HostResources(HostResourcesPayload),
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -192,25 +214,315 @@ fn is_zero_u64(value: &u64) -> bool {
 impl AgentControlOp {
     /// Send, Answer and Stop type into the pane. They are never retried with a new request id.
     pub fn is_input_mutation(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Send { .. }
-                | Self::Answer { .. }
-                | Self::Stop { .. }
-                | Self::Deliver { .. }
-                | Self::Spawn { .. }
-        )
+            | Self::Answer { .. }
+            | Self::Stop { .. }
+            | Self::Deliver { .. }
+            | Self::Spawn { .. } => true,
+            Self::List | Self::Read { .. } | Self::Wait { .. } | Self::Events { .. } | Self::Acknowledge { .. } => false,
+            Self::HostResources(_) => false,
+            Self::Ask(_)
+            | Self::InboxAnswer(_)
+            | Self::InboxCancel(_)
+            | Self::Triage(_)
+            | Self::ScheduledSend(_)
+            | Self::ClearUnknownDraft(_) => {
+                self.team_machine_op().is_some_and(TeamMachineOp::is_input_mutation)
+            }
+        }
     }
 
     pub fn mutation_request_id(&self) -> Option<String> {
-        match self {
+        let id = match self {
             Self::Send { request_id, .. }
             | Self::Answer { request_id, .. }
-            | Self::Stop { request_id, .. } => request_id.clone().filter(|id| !id.is_empty()),
-            Self::Deliver { request_id, .. } | Self::Spawn { request_id, .. } => {
-                Some(request_id.clone()).filter(|id| !id.is_empty())
-            }
-            _ => None,
+            | Self::Stop { request_id, .. } => request_id.clone(),
+            Self::Deliver { request_id, .. } | Self::Spawn { request_id, .. } => Some(request_id.clone()),
+            Self::Ask(AskPayload { request_id, .. })
+            | Self::InboxAnswer(InboxAnswerPayload { request_id, .. })
+            | Self::InboxCancel(InboxCancelPayload { request_id, .. })
+            | Self::Triage(TriagePayload { request_id, .. })
+            | Self::ScheduledSend(ScheduledSendPayload { request_id, .. })
+            | Self::ClearUnknownDraft(ClearUnknownDraftPayload { request_id, .. }) => Some(request_id.clone()),
+            Self::List
+            | Self::Read { .. }
+            | Self::Wait { .. }
+            | Self::Events { .. }
+            | Self::Acknowledge { .. }
+            | Self::HostResources(_) => None,
+        };
+        id.filter(|id| !id.is_empty())
+    }
+
+    /// The team-machine operation this op carries, `None` for the original control surface.
+    pub fn team_machine_op(&self) -> Option<TeamMachineOp> {
+        match self {
+            Self::Ask(_) => Some(TeamMachineOp::Ask),
+            Self::InboxAnswer(_) => Some(TeamMachineOp::InboxAnswer),
+            Self::InboxCancel(_) => Some(TeamMachineOp::InboxCancel),
+            Self::Triage(_) => Some(TeamMachineOp::Triage),
+            Self::ScheduledSend(_) => Some(TeamMachineOp::ScheduledSend),
+            Self::ClearUnknownDraft(_) => Some(TeamMachineOp::ClearUnknownDraft),
+            Self::HostResources(_) => Some(TeamMachineOp::HostResources),
+            Self::List
+            | Self::Read { .. }
+            | Self::Send { .. }
+            | Self::Answer { .. }
+            | Self::Stop { .. }
+            | Self::Deliver { .. }
+            | Self::Wait { .. }
+            | Self::Events { .. }
+            | Self::Acknowledge { .. }
+            | Self::Spawn { .. } => None,
+        }
+    }
+
+    /// The pane a team-machine op names, when it names one. An inbox answer or cancel names its
+    /// ask, never a pane.
+    pub fn team_session_id(&self) -> Option<&str> {
+        match self {
+            Self::Ask(AskPayload { session_id, .. })
+            | Self::Triage(TriagePayload { session_id, .. })
+            | Self::ScheduledSend(ScheduledSendPayload { session_id, .. })
+            | Self::ClearUnknownDraft(ClearUnknownDraftPayload { session_id, .. }) => Some(session_id),
+            Self::InboxAnswer(_) | Self::InboxCancel(_) | Self::HostResources(_) => None,
+            Self::List
+            | Self::Read { .. }
+            | Self::Send { .. }
+            | Self::Answer { .. }
+            | Self::Stop { .. }
+            | Self::Deliver { .. }
+            | Self::Wait { .. }
+            | Self::Events { .. }
+            | Self::Acknowledge { .. }
+            | Self::Spawn { .. } => None,
+        }
+    }
+}
+
+// Team-machine operation payloads. They are frozen here as standalone tagged structs; the
+// `AgentControlOp` variants that carry them land together with their dispatchers.
+
+/// An agent's question to the person, recorded in the inbox until answered or cancelled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskPayload {
+    pub request_id: String,
+    pub session_id: String,
+    pub question: String,
+    /// Choices the person may pick from; empty for a free-text answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    /// `blocking`, `replaceKey` and `secretRequest`, flattened beside the fields above; each is
+    /// defaulted and left off the wire when unset.
+    #[serde(flatten)]
+    pub hold: AskHold,
+}
+
+/// How `ferryx ask` wants its ask held, sent beside the [`AskPayload`] fields of one `ask` op.
+/// A daemon that predates these fields ignores them and records a plain non-blocking question,
+/// which the CLI detects from the reply and refuses instead of waiting forever.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskHold {
+    /// Hold the connection until the ask is answered; closing it marks the caller detached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_request: Option<AskSecretRequest>,
+}
+
+/// A request for one named secret, answered only with a `SealedSecretEnvelope` for
+/// `ephemeral_pubkey_b64` and bound to `machine_attach_pubkey_b64` (both standard base64).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskSecretRequest {
+    pub secret_name: String,
+    pub ephemeral_pubkey_b64: String,
+    pub machine_attach_pubkey_b64: String,
+}
+
+/// The person's answer to one inbox ask. Records the answer; typing it is a separate send.
+/// A secret request is answered only with `sealed_payload` and an empty `answer`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxAnswerPayload {
+    pub request_id: String,
+    pub ask_id: String,
+    #[serde(default)]
+    pub answer: String,
+    /// The picked option, when the ask offered options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_payload: Option<inbox::SealedSecretEnvelope>,
+}
+
+impl std::fmt::Debug for InboxAnswerPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InboxAnswerPayload")
+            .field("request_id", &self.request_id)
+            .field("ask_id", &self.ask_id)
+            .field("answer", &self.answer)
+            .field("option_index", &self.option_index)
+            .field("sealed_payload", &self.sealed_payload.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Withdraws one inbox ask without answering it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxCancelPayload {
+    pub request_id: String,
+    pub ask_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Where a session sits in the person's triage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TriageState {
+    Open,
+    Snoozed,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriagePayload {
+    pub request_id: String,
+    pub session_id: String,
+    pub state: TriageState,
+    /// Required by `Snoozed`, ignored otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze_until_ms: Option<u64>,
+    /// The attention episode the caller triaged. A different current episode is a
+    /// `REQUEST_CONFLICT`: a new episode is never settled by a mark meant for an older one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_episode: Option<String>,
+    /// The triage revision the caller saw. `Open` with a revision is an undo of the last mark;
+    /// a revision that moved on since is a `REQUEST_CONFLICT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+/// When a scheduled send types its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendMode {
+    /// Now, interrupting a running turn.
+    Interrupt,
+    /// Once the running turn ends.
+    AfterTurn,
+    /// When the host next wakes the session.
+    NextWake,
+    /// At this wall-clock time, in Unix milliseconds.
+    AtMs(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledSendPayload {
+    pub request_id: String,
+    pub session_id: String,
+    pub text: String,
+    pub mode: SendMode,
+}
+
+/// Drops a draft held because its send ended with an unknown outcome. Types nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearUnknownDraftPayload {
+    pub request_id: String,
+    pub session_id: String,
+    /// The request id of the send whose outcome is unknown.
+    pub draft_request_id: String,
+}
+
+/// Reads the host's resource pressure. Changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostResourcesPayload {
+    pub request_id: String,
+}
+
+/// The team-machine operations, one per payload above, with their frozen mutation class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamMachineOp {
+    Ask,
+    InboxAnswer,
+    InboxCancel,
+    Triage,
+    ScheduledSend,
+    ClearUnknownDraft,
+    HostResources,
+}
+
+impl TeamMachineOp {
+    pub const ALL: [Self; 7] = [
+        Self::Ask,
+        Self::InboxAnswer,
+        Self::InboxCancel,
+        Self::Triage,
+        Self::ScheduledSend,
+        Self::ClearUnknownDraft,
+        Self::HostResources,
+    ];
+
+    /// The `op` tag the operation will carry inside `DaemonRequest::AgentControl`.
+    pub fn op_name(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::InboxAnswer => "inboxAnswer",
+            Self::InboxCancel => "inboxCancel",
+            Self::Triage => "triage",
+            Self::ScheduledSend => "scheduledSend",
+            Self::ClearUnknownDraft => "clearUnknownDraft",
+            Self::HostResources => "hostResources",
+        }
+    }
+
+    /// Whether the operation types into a pane, exactly as [`AgentControlOp::is_input_mutation`]:
+    /// such an operation is never retried with a new request id. Only a scheduled send types.
+    pub fn is_input_mutation(self) -> bool {
+        match self {
+            Self::ScheduledSend => true,
+            Self::Ask
+            | Self::InboxAnswer
+            | Self::InboxCancel
+            | Self::Triage
+            | Self::ClearUnknownDraft
+            | Self::HostResources => false,
+        }
+    }
+
+    /// The capability a peer must advertise before this operation is sent to it.
+    pub fn capability(self) -> &'static str {
+        use crate::daemon::protocol::{INBOX_ASK_V1, RESOURCE_PRESSURE_V1, SCHEDULED_SEND_V1, SESSION_TRIAGE_V1};
+        match self {
+            Self::Ask | Self::InboxAnswer | Self::InboxCancel => INBOX_ASK_V1,
+            Self::Triage => SESSION_TRIAGE_V1,
+            Self::ScheduledSend | Self::ClearUnknownDraft => SCHEDULED_SEND_V1,
+            Self::HostResources => RESOURCE_PRESSURE_V1,
+        }
+    }
+
+    /// Whether the operation changes stored state without typing into a pane.
+    pub fn is_state_mutation(self) -> bool {
+        match self {
+            Self::Ask
+            | Self::InboxAnswer
+            | Self::InboxCancel
+            | Self::Triage
+            | Self::ClearUnknownDraft => true,
+            Self::ScheduledSend | Self::HostResources => false,
         }
     }
 }
@@ -220,6 +532,9 @@ impl AgentControlOp {
 /// Local list/read/send/answer/stop stay on `agentControlV1`. Anything that crosses a host,
 /// or that reads the observer stream, requires `agentControlRemoteV1`.
 pub fn required_capability(op: &AgentControlOp, host_id: Option<&str>) -> &'static str {
+    if let Some(team) = op.team_machine_op() {
+        return team.capability();
+    }
     if matches!(op, AgentControlOp::Deliver { .. }) {
         return AGENT_CONTROL_RECEIPTS_CAPABILITY;
     }
@@ -609,6 +924,22 @@ async fn connect_daemon() -> Result<tokio::net::TcpStream, (Value, i32)> {
 /// A lost answer is `OPERATION_OUTCOME_UNKNOWN` and is not sent again. A peer that lacks the
 /// capability required by `op` is refused before the request is written.
 pub async fn request_daemon(op: AgentControlOp, host_id: Option<String>) -> (Value, i32) {
+    let required = required_capability(&op, host_id.as_deref());
+    let request = crate::daemon::protocol::DaemonRequest::AgentControl {
+        request: op,
+        host_id,
+        supervisor_fence: None,
+        supervisor_account: None,
+    };
+    match serde_json::to_value(&request) {
+        Ok(request) => request_daemon_value(request, required).await,
+        Err(error) => failure("INTERNAL", &error.to_string()),
+    }
+}
+
+/// [`request_daemon`] for an `agentControl` request already rendered to JSON. `required` gates it
+/// exactly as the typed path does.
+pub async fn request_daemon_value(request: Value, required: &str) -> (Value, i32) {
     use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let stream = match connect_daemon().await {
@@ -617,7 +948,7 @@ pub async fn request_daemon(op: AgentControlOp, host_id: Option<String>) -> (Val
     };
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
-    async fn exchange<R, W>(reader: &mut BufReader<R>, writer: &mut W, request: &DaemonRequest) -> Result<DaemonResponse, String>
+    async fn exchange<R, W>(reader: &mut BufReader<R>, writer: &mut W, request: &impl Serialize) -> Result<DaemonResponse, String>
     where
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
@@ -642,7 +973,6 @@ pub async fn request_daemon(op: AgentControlOp, host_id: Option<String>) -> (Val
         Ok(other) => return failure("UNSUPPORTED", &format!("unexpected handshake response: {other:?}")),
         Err(message) => return failure("INTERNAL", &message),
     }
-    let required = required_capability(&op, host_id.as_deref());
     // Gate on the advertised capability: an older daemon never sees a request it cannot parse.
     match exchange(
         &mut reader,
@@ -667,18 +997,7 @@ pub async fn request_daemon(op: AgentControlOp, host_id: Option<String>) -> (Val
         }
         Err(message) => return failure("INTERNAL", &message),
     }
-    match exchange(
-        &mut reader,
-        &mut write_half,
-        &DaemonRequest::AgentControl {
-            request: op,
-            host_id,
-            supervisor_fence: None,
-            supervisor_account: None,
-        },
-    )
-    .await
-    {
+    match exchange(&mut reader, &mut write_half, &request).await {
         Ok(DaemonResponse::AgentControlOk { result }) => {
             let mut value = serde_json::json!({ "ok": true });
             if let (Some(out), Value::Object(fields)) = (value.as_object_mut(), result) {
@@ -1074,5 +1393,87 @@ mod tests {
             derive_status(None, None, false),
             DerivedStatus { tier: AgentTier::Screen, state: AgentControlState::Unknown, source: AgentStateSource::None }
         );
+    }
+
+    #[test]
+    fn the_request_round_trips_team_machine_payloads() {
+        let send = ScheduledSendPayload {
+            request_id: "r-1".into(),
+            session_id: "s-1".into(),
+            text: "go on".into(),
+            mode: SendMode::AtMs(1_700_000_000_000),
+        };
+        let json = serde_json::to_value(&send).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"requestId":"r-1","sessionId":"s-1","text":"go on","mode":{"atMs":1_700_000_000_000_u64}})
+        );
+        assert_eq!(serde_json::from_value::<ScheduledSendPayload>(json).unwrap(), send);
+        for (mode, wire) in [
+            (SendMode::Interrupt, "interrupt"),
+            (SendMode::AfterTurn, "afterTurn"),
+            (SendMode::NextWake, "nextWake"),
+        ] {
+            assert_eq!(serde_json::to_value(mode).unwrap(), serde_json::json!(wire));
+        }
+
+        // Unset optional fields stay off the wire.
+        let ask = AskPayload {
+            request_id: "r-2".into(),
+            session_id: "s-1".into(),
+            question: "Ship it?".into(),
+            options: Vec::new(),
+            expires_at_ms: None,
+            hold: AskHold::default(),
+        };
+        assert_eq!(
+            serde_json::to_value(&ask).unwrap(),
+            serde_json::json!({"requestId":"r-2","sessionId":"s-1","question":"Ship it?"})
+        );
+        let triage: TriagePayload = serde_json::from_value(
+            serde_json::json!({"requestId":"r-3","sessionId":"s-1","state":"snoozed","snoozeUntilMs":5}),
+        )
+        .unwrap();
+        assert_eq!(triage.state, TriageState::Snoozed);
+
+        // A payload without its request id is refused, never defaulted.
+        assert!(serde_json::from_value::<InboxAnswerPayload>(
+            serde_json::json!({"askId":"a-1","answer":"yes"})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<HostResourcesPayload>(serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn the_mutation_class_of_team_machine_ops_is_frozen() {
+        assert!(!TeamMachineOp::Ask.is_input_mutation());
+        assert!(!TeamMachineOp::HostResources.is_input_mutation());
+        assert!(TeamMachineOp::ScheduledSend.is_input_mutation());
+        for op in [TeamMachineOp::InboxAnswer, TeamMachineOp::Triage, TeamMachineOp::InboxCancel] {
+            assert!(!op.is_input_mutation(), "{op:?}");
+            assert!(op.is_state_mutation(), "{op:?}");
+        }
+        assert!(!TeamMachineOp::HostResources.is_state_mutation());
+        for op in TeamMachineOp::ALL {
+            assert!(!(op.is_input_mutation() && op.is_state_mutation()), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn host_resources_is_a_read_gated_by_resource_pressure() {
+        let op: AgentControlOp =
+            serde_json::from_value(serde_json::json!({"op": "hostResources", "requestId": "r-1"})).unwrap();
+        assert_eq!(op, AgentControlOp::HostResources(HostResourcesPayload { request_id: "r-1".into() }));
+        assert_eq!(op.team_machine_op(), Some(TeamMachineOp::HostResources));
+        assert!(!op.is_input_mutation());
+        assert_eq!(op.mutation_request_id(), None);
+        assert_eq!(op.team_session_id(), None);
+        assert_eq!(
+            required_capability(&op, Some("other-host")),
+            crate::daemon::protocol::RESOURCE_PRESSURE_V1
+        );
+        assert_eq!(policy::audit_op_name(&op), "hostResources");
+        assert_eq!(policy::audit_session(&op), None);
+        assert_eq!(policy::audit_text(&op), None);
     }
 }

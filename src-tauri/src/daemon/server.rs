@@ -4,6 +4,8 @@ mod machine_gateway;
 // Server side of the frozen control-v1 channel (todo 15).
 #[path = "control_server.rs"]
 mod control_server;
+#[path = "paired_fleet.rs"]
+pub(crate) mod paired_fleet;
 #[cfg(any(unix, test))]
 use super::handover::HandoverManager;
 use super::session_service::*;
@@ -13,7 +15,8 @@ use crate::daemon::agent_state::{
 };
 use crate::daemon::protocol::{store_semantics, AgentProviderSessionKey, StoreSemantics};
 use crate::daemon::protocol::{
-    AgentProviderSession, AgentStateReport, DaemonRemoteEvent, DaemonRemoteStatus, DaemonRequest,
+    AgentProviderSession, AgentStateReport, AgentStateReportLine, DaemonRemoteEvent,
+    DaemonRemoteStatus, DaemonRequest,
     DaemonResponse, DaemonStreamMessage, HistorySegmentWire,
     DAEMON_PROTOCOL_VERSION,
 };
@@ -294,14 +297,19 @@ async fn relay_panel_session(
 }
 
 fn emit_panel_resync(desktop: &broadcast::Sender<DaemonRemoteEvent>, reason: &str) {
-    let _ = desktop.send(DaemonRemoteEvent {
+    let _ = desktop.send(panel_resync_event(reason));
+}
+
+/// The `panel.resync` frame that makes the desktop panel reload its snapshot.
+fn panel_resync_event(reason: &str) -> DaemonRemoteEvent {
+    DaemonRemoteEvent {
         event: SUPERVISOR_PANEL_EVENT.to_owned(),
         payload: serde_json::json!({ "type": "panel.resync", "reason": reason }),
-    });
+    }
 }
 
 /// The desktop event name the UI's `onSupervisorPanelEvent` listens for.
-const SUPERVISOR_PANEL_EVENT: &str = "supervisor_panel_event";
+pub(crate) const SUPERVISOR_PANEL_EVENT: &str = "supervisor_panel_event";
 
 /// The desktop event for one `agentPromptChanged` frame. A frame that is not a JSON object is
 /// logged and skipped: relaying it as a null payload would tell no row anything.
@@ -451,6 +459,18 @@ mod prompt_changed_event_tests {
             lease_expires_at_ms: None,
             outcome: None,
             workspace_id: None,
+            settled_at_ms: None,
+            snooze_until_ms: None,
+            triage_revision: None,
+            last_action: None,
+            summary_text: None,
+            summary_updated_at_ms: None,
+            summary_stale: None,
+            account_id: None,
+            account_label: None,
+            host_resource_ref: None,
+            delivery_state: None,
+            draft_held: None,
         });
         let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -1061,6 +1081,21 @@ pub fn get_socket_path() -> PathBuf {
     get_runtime_dir().join("daemon.port")
 }
 
+/// Resolves once the connection's reader reaches EOF or an error, i.e. the client is gone. The
+/// probe only fills the buffer and never consumes bytes: when a pipelined request arrives
+/// instead it stays buffered for the next `read_line` and this future never resolves.
+async fn wait_for_disconnect<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
+    let eof = std::future::poll_fn(|cx| {
+        std::pin::Pin::new(&mut *reader)
+            .poll_fill_buf(cx)
+            .map(|filled| filled.map_or(true, |buf| buf.is_empty()))
+    })
+    .await;
+    if !eof {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Uncertain-write fixture (QA builds only): after a remote write reached the remote PTY,
 /// park before WriteOk while QaWriteAckHold is armed for the session. The park ends on
 /// release (returns true: send WriteOk) or when the connection's reader reaches EOF/error
@@ -1072,20 +1107,9 @@ async fn qa_hold_write_ack<R: tokio::io::AsyncBufRead + Unpin>(session_id: &str,
     let Some(release) = crate::ipc::qa_barrier::write_ack_hold().applied(session_id) else {
         return true;
     };
-    let closed = async {
-        let eof = std::future::poll_fn(|cx| {
-            std::pin::Pin::new(&mut *reader)
-                .poll_fill_buf(cx)
-                .map(|filled| filled.map_or(true, |buf| buf.is_empty()))
-        })
-        .await;
-        if !eof {
-            std::future::pending::<()>().await;
-        }
-    };
     tokio::select! {
         _ = release.notified() => true,
-        _ = closed => false,
+        _ = wait_for_disconnect(reader) => false,
     }
 }
 
@@ -2117,6 +2141,9 @@ fn translate_herdr_report(line: &str) -> Option<AgentStateReport> {
         agent: Some(agent),
         provider_session,
         detail: None,
+        files: None,
+        last_action: None,
+        degraded_policy_reason: None,
         model: None,
     })
 }
@@ -2422,6 +2449,32 @@ fn machine_identity_probe_delay(attempts: u32) -> Option<Duration> {
     }
     let doubled = MACHINE_IDENTITY_PROBE_FLOOR.saturating_mul(1u32 << attempts.min(16));
     Some(doubled.min(MACHINE_IDENTITY_PROBE_CEILING))
+}
+
+/// The report a machine owner validates for one ingress report: the resolved identity, plus the
+/// files, last action and degraded-policy reason of the agent's own report (`observed`), clamped
+/// to their wire bounds. A synthesized report has no `observed` and carries none of them.
+fn machine_report_hint(
+    session_id: &str,
+    state: &str,
+    agent: Option<String>,
+    provider_session: Option<AgentProviderSession>,
+    detail: Option<String>,
+    observed: Option<&AgentStateReport>,
+) -> AgentStateReport {
+    let mut hint = AgentStateReport {
+        session_id: session_id.to_string(),
+        state: state.to_string(),
+        agent,
+        provider_session,
+        detail,
+        files: observed.and_then(|report| report.files.clone()),
+        last_action: observed.and_then(|report| report.last_action.clone()),
+        degraded_policy_reason: observed.and_then(|report| report.degraded_policy_reason.clone()),
+        model: None,
+    };
+    hint.clamp_optional_fields();
+    hint
 }
 
 /// The report the observer feeds through admission for a discovered provider session. The state
@@ -2764,6 +2817,8 @@ pub fn load_hosts_strict(path: &Path) -> StrictHosts {
 
 pub struct DaemonServer {
     paired_hosts: crate::paired_host::service::PairedHostService,
+    /// This daemon's watcher over its paired hosts' agent sessions, set at boot.
+    paired_fleet: std::sync::OnceLock<Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher>>,
     /// Connections subscribed to remote events, which carry paired-host inventory and
     /// reachability; the paired-host probe runs at its watched cadence while this is non-zero.
     paired_inventory_watchers: Arc<std::sync::atomic::AtomicUsize>,
@@ -3464,6 +3519,49 @@ mod paired_host_process_tests;
 #[path = "../paired_host/native_operation_tests.rs"]
 mod paired_host_operation_tests;
 
+#[cfg(test)]
+#[path = "paired_fleet_standby_tests.rs"]
+mod paired_fleet_standby_tests;
+
+#[cfg(test)]
+mod paired_inventory_capability_tests {
+    use super::*;
+    use crate::paired_host::inventory::{GrantScope, Inventory, Pairing};
+
+    /// Handshake and `GetCapabilities` compute capabilities per request, so a fence lifted by a
+    /// later valid write is advertised again to the next client without a daemon restart.
+    #[tokio::test]
+    async fn the_inventory_capability_returns_once_the_fence_lifts() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let file = root.path().join("paired-hosts.v1.json");
+        let mut server = DaemonServer::new();
+        server.set_test_pairing_directory(root.path().to_path_buf());
+        let advertised = |capabilities: Vec<String>| {
+            capabilities.iter().any(|capability| capability == "pairedHostInventoryV1")
+        };
+        assert!(advertised(server.capabilities(true).await));
+
+        // Written by another process while the daemon runs, as `ferryx-cli cloud` does.
+        Inventory::open(root.path())
+            .unwrap()
+            .pair(&Pairing {
+                relay_origin: "https://relay.example".into(),
+                machine_id: "cloud-box".into(),
+                display_label: "Cloud box".into(),
+                grant_scope: GrantScope::Machine,
+                device_token: "fixture-token-cloud-box".into(),
+            })
+            .unwrap();
+        assert!(advertised(server.capabilities(true).await), "a valid external write keeps the capability");
+
+        let valid = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"{not json").unwrap();
+        assert!(!advertised(server.capabilities(true).await), "an invalid file withdraws it");
+        std::fs::write(&file, &valid).unwrap();
+        assert!(advertised(server.capabilities(true).await), "a valid write re-advertises it");
+    }
+}
+
 #[cfg(all(test, unix))]
 mod paired_host_native_tests {
     use super::*;
@@ -4156,6 +4254,323 @@ fn daemon_error(message: impl ToString) -> DaemonResponse {
     }
 }
 
+/// How often managed worktrees whose trash retention ran out are purged.
+const TRASH_SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The daemon arms of the team-machine requests. Each routes to the service that owns its
+/// state; none keeps state of its own.
+mod team_machine {
+    use crate::daemon::protocol::*;
+    use crate::ipc::{IpcError, IpcErrorCode};
+    use crate::ssh::helper_runtime::agent_guard_core::{self as guard, GuardAction, GuardRule, GuardRuleSnapshot, Severity};
+    use std::path::PathBuf;
+
+    fn failure(code: &str, message: impl Into<String>) -> DaemonResponse {
+        DaemonResponse::Error { message: message.into(), code: Some(code.to_owned()), details: None }
+    }
+
+    fn ipc_failure(error: IpcError) -> DaemonResponse {
+        DaemonResponse::Error { message: error.message, code: Some(error.code.to_string()), details: error.details }
+    }
+
+    fn data_dir() -> Result<PathBuf, IpcError> {
+        crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
+            .ok_or_else(|| IpcError::internal("Ferryx data directory unavailable"))
+    }
+
+    fn wire_rule(rule: &GuardRule) -> AgentGuardRule {
+        AgentGuardRule {
+            id: rule.id.clone(),
+            pattern: rule.match_pattern.clone(),
+            action: match rule.action {
+                GuardAction::Allow | GuardAction::Log | GuardAction::Warn => AgentGuardAction::Allow,
+                GuardAction::Ask => AgentGuardAction::Ask,
+                GuardAction::Deny => AgentGuardAction::Deny,
+            },
+            provider: None,
+        }
+    }
+
+    /// A wire rule as the guard evaluates it. The snapshot has no per-provider scope, so a rule
+    /// limited to one provider is refused rather than applied to every provider.
+    fn guard_rule(rule: AgentGuardRule) -> Result<GuardRule, IpcError> {
+        if rule.provider.is_some() {
+            return Err(IpcError::new(IpcErrorCode::InvalidArgument, "per-provider guard rules are not supported"));
+        }
+        let (action, severity) = match rule.action {
+            AgentGuardAction::Allow => (GuardAction::Allow, Severity::Allow),
+            AgentGuardAction::Ask => (GuardAction::Ask, Severity::Warn),
+            AgentGuardAction::Deny => (GuardAction::Deny, Severity::Block),
+        };
+        Ok(GuardRule {
+            id: rule.id,
+            match_pattern: rule.pattern,
+            unless_pattern: None,
+            tools: Vec::new(),
+            cwd_prefix: None,
+            shell_aware: true,
+            primary_checkout_only: false,
+            severity,
+            action,
+            say: String::new(),
+            locked: false,
+        })
+    }
+
+    /// Serializes snapshot writers inside this daemon, so a compare-and-set reads the revision
+    /// it replaces.
+    static GUARD_WRITE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    /// The host-wide rules every pane's hook reads, baseline rules included. Every session runs
+    /// under them, so `session_id` names no narrower set.
+    pub(super) async fn agent_guard_rules_get(request: AgentGuardRulesGetReq) -> DaemonResponse {
+        let answer = crate::ipc::run_blocking(move || {
+            let path = crate::daemon::agent_extension::agent_guard_snapshot_path(&data_dir()?);
+            Ok(guard::read_snapshot(&path, crate::agent_accounts::now_ms()))
+        })
+        .await;
+        match answer {
+            Ok(loaded) => DaemonResponse::AgentGuardRulesOk {
+                response: AgentGuardRulesResp {
+                    request_id: request.request_id,
+                    revision: loaded.revision.unwrap_or(0),
+                    rules: loaded.rules.iter().map(wire_rule).collect(),
+                },
+            },
+            Err(error) => ipc_failure(error),
+        }
+    }
+
+    /// Publishes a new snapshot one revision past the stored one. `expected_revision` refuses
+    /// the write with `REQUEST_CONFLICT` when another writer got there first.
+    pub(super) async fn agent_guard_rules_set(request: AgentGuardRulesSetReq) -> DaemonResponse {
+        let AgentGuardRulesSetReq { request_id, rules, expected_revision } = request;
+        let rules = match rules.into_iter().map(guard_rule).collect::<Result<Vec<_>, _>>() {
+            Ok(rules) => rules,
+            Err(error) => return ipc_failure(error),
+        };
+        let answer = crate::ipc::run_blocking(move || {
+            let path = crate::daemon::agent_extension::agent_guard_snapshot_path(&data_dir()?);
+            let _writer = GUARD_WRITE.lock();
+            let now_ms = crate::agent_accounts::now_ms();
+            let current = guard::read_snapshot(&path, now_ms).revision.unwrap_or(0);
+            if expected_revision.is_some_and(|expected| expected != current) {
+                return Ok(None);
+            }
+            let snapshot = GuardRuleSnapshot::new(current + 1, None, rules).map_err(IpcError::internal)?;
+            snapshot.write_atomic(&path).map_err(IpcError::internal)?;
+            Ok(Some(guard::read_snapshot(&path, now_ms)))
+        })
+        .await;
+        match answer {
+            Ok(Some(loaded)) => DaemonResponse::AgentGuardRulesOk {
+                response: AgentGuardRulesResp {
+                    request_id,
+                    revision: loaded.revision.unwrap_or(0),
+                    rules: loaded.rules.iter().map(wire_rule).collect(),
+                },
+            },
+            Ok(None) => failure("REQUEST_CONFLICT", "the guard rules changed since that revision"),
+            Err(error) => ipc_failure(error),
+        }
+    }
+
+    /// The most likely session behind a commit in a registered workspace, from `ferryx why`'s
+    /// own ranking. A token the commit carries is a recorded attribution; file overlap is
+    /// inferred.
+    pub(super) async fn commit_owner_resolve(
+        registry: &crate::worktree::WorkspaceRegistry,
+        request: CommitOwnerResolveReq,
+    ) -> DaemonResponse {
+        let repo = match registry.repo_root(&request.repo_id) {
+            Ok(repo) => repo,
+            Err(error) => return ipc_failure(error.into()),
+        };
+        let sha = request.commit_sha.clone();
+        let report = crate::ipc::run_blocking(move || {
+            let state = crate::attribution::companion_state_path(&data_dir()?);
+            Ok(crate::attribution::why(std::ffi::OsStr::new("git"), &repo, &sha, &state, crate::attribution::DEFAULT_WINDOW_MS))
+        })
+        .await;
+        let report = match report {
+            Ok(Ok(report)) => report,
+            Ok(Err(error)) => return failure(error.code(), error.to_string()),
+            Err(error) => return ipc_failure(error),
+        };
+        let owner = report.candidates.into_iter().find_map(|candidate| {
+            Some(CommitOwner {
+                session_id: candidate.session_id?,
+                agent: candidate.agent,
+                provider_session_id: None,
+                confidence: match candidate.source {
+                    crate::attribution::AttributionSource::Trailer | crate::attribution::AttributionSource::Note => {
+                        CommitOwnerConfidence::Recorded
+                    }
+                    crate::attribution::AttributionSource::FileOverlap => CommitOwnerConfidence::Inferred,
+                },
+            })
+        });
+        DaemonResponse::CommitOwnerResolveOk {
+            response: CommitOwnerResolveResp { request_id: request.request_id, commit_sha: report.sha, owner },
+        }
+    }
+
+    /// One page of the indexed history of every provider (or the named ones), sanitized exactly
+    /// as the remote history search is.
+    pub(super) async fn history_search(request: HistorySearchCrossProviderReq) -> DaemonResponse {
+        let HistorySearchCrossProviderReq { request_id, query, providers, limit, cursor } = request;
+        let single = match providers.as_slice() {
+            [provider] => Some(provider.clone()),
+            _ => None,
+        };
+        let page = crate::ipc::run_blocking(move || {
+            crate::ipc::agent_history::search_for_remote(crate::agent_history::history::index::IndexedSearchQuery {
+                provider: single.as_deref(),
+                account_id: None,
+                cwd: None,
+                tags: &[],
+                human_only: false,
+                query: &query,
+                cursor: cursor.as_deref(),
+                limit: usize::try_from(limit).unwrap_or(usize::MAX),
+            })
+        })
+        .await;
+        let page = match page {
+            Ok(page) => page,
+            Err(error) => return ipc_failure(error),
+        };
+        let hits = page
+            .items
+            .into_iter()
+            .filter_map(|hit| {
+                let provider = serde_json::to_value(hit.entry.provider).ok()?.as_str()?.to_owned();
+                (providers.is_empty() || providers.contains(&provider)).then(|| HistorySearchHit {
+                    provider,
+                    session_id: hit.entry.provider_session.id,
+                    title: None,
+                    snippet: hit.snippet.text,
+                    updated_at_ms: u64::try_from(hit.timestamp_ms).unwrap_or(0),
+                })
+            })
+            .collect();
+        DaemonResponse::HistorySearchCrossProviderOk {
+            response: HistorySearchCrossProviderResp {
+                request_id,
+                hits,
+                next_cursor: page.next_cursor,
+                partial: page.partial,
+            },
+        }
+    }
+
+    fn account_provider(name: &str) -> Result<crate::agent_accounts::AccountProvider, IpcError> {
+        serde_json::from_value(serde_json::Value::String(name.to_owned()))
+            .map_err(|_| IpcError::new(IpcErrorCode::InvalidArgument, format!("unknown account provider {name}")))
+    }
+
+    /// The stored profiles (of one provider, when named) and that provider's fallback chain.
+    /// The store keeps no email hint, so none is reported.
+    fn profiles_view(
+        store: &crate::agent_accounts::AgentAccountStore,
+        request_id: String,
+        provider: Option<crate::agent_accounts::AccountProvider>,
+    ) -> Result<AccountProfilesListResp, IpcError> {
+        let file = store.load()?;
+        let profiles = file
+            .profiles
+            .iter()
+            .filter(|profile| provider.is_none_or(|wanted| profile.provider == wanted))
+            .map(|profile| AccountProfile {
+                id: profile.id.clone(),
+                provider: profile.provider.as_str().to_owned(),
+                label: profile.label.clone(),
+                email_hint: None,
+            })
+            .collect();
+        let chain = provider.and_then(|provider| file.fallback_chains.get(&provider).cloned()).unwrap_or_default();
+        Ok(AccountProfilesListResp { request_id, profiles, chain })
+    }
+
+    /// Every `AccountProfiles*` request against the account store, answered with the view after it.
+    pub(super) async fn account_profiles(request: DaemonRequest) -> DaemonResponse {
+        let answer = crate::ipc::run_blocking(move || {
+            let store = crate::agent_accounts::AgentAccountStore::from_env()?;
+            match request {
+                DaemonRequest::AccountProfilesList { request } => {
+                    let provider = request.provider.as_deref().map(account_provider).transpose()?;
+                    profiles_view(&store, request.request_id, provider)
+                }
+                DaemonRequest::AccountProfilesUpsert { request } => {
+                    let provider = account_provider(&request.profile.provider)?;
+                    store.upsert(
+                        crate::agent_accounts::UpsertAccountRequest {
+                            id: request.profile.id,
+                            provider,
+                            label: Some(request.profile.label),
+                            enabled: None,
+                            claude_usage_probe_opt_in: None,
+                        },
+                        crate::agent_accounts::now_ms(),
+                    )?;
+                    profiles_view(&store, request.request_id, Some(provider))
+                }
+                DaemonRequest::AccountProfilesDelete { request } => {
+                    store.delete(&request.profile_id)?;
+                    profiles_view(&store, request.request_id, None)
+                }
+                DaemonRequest::AccountProfilesSetChain { request } => {
+                    let provider = account_provider(&request.provider)?;
+                    store.set_chain(provider, &request.chain)?;
+                    profiles_view(&store, request.request_id, Some(provider))
+                }
+                _ => Err(IpcError::internal("not an account profiles request")),
+            }
+        })
+        .await;
+        match answer {
+            Ok(response) => DaemonResponse::AccountProfilesOk { response },
+            Err(error) => ipc_failure(error),
+        }
+    }
+
+    /// The input fence the host holds for one sequenced input stream.
+    pub(super) fn input_ack_snapshot(key: &crate::remote::input_ack::InputStreamKey) -> DaemonResponse {
+        let authority = crate::remote::server::input_ack_authority().lock();
+        DaemonResponse::TerminalInputAckSnapshotOk {
+            snapshot: authority.stream(key).map(|stream| TerminalInputAckSnapshotResp {
+                session_id: key.backend_session_id.clone(),
+                pty_incarnation: key.pty_incarnation.clone(),
+                input_epoch: key.input_epoch,
+                accepted_seq: stream.accepted_seq,
+                committed_seq: stream.committed_seq,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn wire_rules_round_trip_through_the_guard_snapshot_shape() {
+            for action in [AgentGuardAction::Allow, AgentGuardAction::Ask, AgentGuardAction::Deny] {
+                let wire = AgentGuardRule { id: "r".into(), pattern: "rm *".into(), action, provider: None };
+                assert_eq!(wire_rule(&guard_rule(wire.clone()).unwrap()), wire);
+            }
+            let scoped = AgentGuardRule {
+                id: "r".into(),
+                pattern: "*".into(),
+                action: AgentGuardAction::Deny,
+                provider: Some("claude".into()),
+            };
+            assert_eq!(guard_rule(scoped).unwrap_err().code, IpcErrorCode::InvalidArgument);
+            assert!(account_provider("claude").is_ok());
+            assert_eq!(account_provider("nope").unwrap_err().code, IpcErrorCode::InvalidArgument);
+        }
+    }
+}
+
 /// Sends TRANSFER_DONE to the handover candidate. A failure is logged and recorded in failures;
 /// returns whether the frame was sent.
 #[cfg(unix)]
@@ -4305,6 +4720,53 @@ fn daemon_session_not_found(session_id: &str, source: &'static str) -> DaemonRes
             "kind": "session_not_found",
             "sessionId": session_id,
         })),
+    }
+}
+
+/// A blocking `ferryx ask`: it parks its connection until the person answers (minutes to a
+/// day), so it must neither pin a rolling handover nor outlive its caller's connection.
+fn is_long_poll_ask(request: &DaemonRequest) -> bool {
+    matches!(
+        request,
+        DaemonRequest::AgentControl { request: crate::agent_control::AgentControlOp::Ask(payload), .. }
+            if payload.hold.blocking
+    )
+}
+
+#[cfg(test)]
+mod long_poll_ask_tests {
+    use super::{is_long_poll_ask, wait_for_disconnect, DaemonRequest};
+    use crate::agent_control::{AgentControlOp, AskHold, AskPayload};
+    use std::time::Duration;
+
+    fn ask(blocking: bool) -> DaemonRequest {
+        DaemonRequest::AgentControl {
+            request: AgentControlOp::Ask(AskPayload {
+                request_id: "req-1".into(),
+                session_id: "session-1".into(),
+                question: "Ship it?".into(),
+                options: Vec::new(),
+                expires_at_ms: None,
+                hold: AskHold { blocking, ..AskHold::default() },
+            }),
+            host_id: None,
+            supervisor_fence: None,
+            supervisor_account: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_blocking_ask_is_a_long_poll_and_its_wait_ends_when_the_caller_hangs_up() {
+        assert!(is_long_poll_ask(&ask(true)));
+        assert!(!is_long_poll_ask(&ask(false)), "a --no-wait ask answers at once");
+
+        let (client, server) = tokio::io::duplex(64);
+        let (read_half, _write_half) = tokio::io::split(server);
+        let mut reader = tokio::io::BufReader::new(read_half);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), wait_for_disconnect(&mut reader))
+            .await
+            .expect("a closed peer ends the disconnect wait");
     }
 }
 
@@ -5228,6 +5690,7 @@ impl DaemonServer {
         remote_state.set_paired_hosts(paired_hosts.clone());
         Self {
             paired_hosts,
+            paired_fleet: std::sync::OnceLock::new(),
             paired_inventory_watchers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             session_router,
             handover_manager,
@@ -5475,6 +5938,21 @@ impl DaemonServer {
         capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1.into());
+        // Team-machine requests this daemon serves (the arms in `team_machine`, and the
+        // inbox/triage/scheduled-send/host-resources agent-control ops).
+        for capability in [
+            crate::daemon::protocol::AGENT_GUARD_V1,
+            crate::daemon::protocol::INBOX_ASK_V1,
+            crate::daemon::protocol::SESSION_TRIAGE_V1,
+            crate::daemon::protocol::SCHEDULED_SEND_V1,
+            crate::daemon::protocol::INPUT_ACK_V1,
+            crate::daemon::protocol::HISTORY_SEARCH_V1,
+            crate::daemon::protocol::COMMIT_ATTRIBUTION_V1,
+            crate::daemon::protocol::ACCOUNT_PROFILES_V1,
+            crate::daemon::protocol::RESOURCE_PRESSURE_V1,
+        ] {
+            capabilities.push(capability.into());
+        }
         #[cfg(feature = "remote-desktop")]
         capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY.into());
         // Advertised only while this generation holds the broker's writer lock, so a
@@ -5597,22 +6075,127 @@ impl DaemonServer {
         signal_ready();
     }
 
-    /// Parses one newline-delimited extension report, rejecting states the UI cannot render.
-    fn parse_agent_state_report(
+    /// Stages the git hook wrappers, the `git` shim and the initial guard snapshot in the
+    /// background, so readiness never waits on disk or the login-shell self-check.
+    fn spawn_git_guard_staging(&self) {
+        let Some(data_dir) = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key)) else {
+            tracing::warn!("Ferryx data directory unavailable; skipping the git guard staging");
+            return;
+        };
+        let setting = Arc::clone(&self.agent_integration);
+        let runtime_dir = get_runtime_dir();
+        drop(tokio::spawn(async move {
+            let staged = crate::daemon::agent_extension::stage_git_guard(&setting, data_dir, runtime_dir).await;
+            tracing::info!(
+                hooks = staged.git_hooks_dir.is_some(),
+                shim = staged.git_shim_dir.is_some(),
+                snapshot = staged.guard_snapshot_path.is_some(),
+                "Git guard staged"
+            );
+        }));
+    }
+
+    /// Writes every sequenced remote input stream into the companion state before the sessions
+    /// leave for the successor, so a client's retried input is not applied twice there.
+    async fn export_input_ack_snapshots(&self) {
+        let Some(data_dir) = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key)) else {
+            return;
+        };
+        let exported = crate::ipc::run_blocking(move || {
+            let store = crate::remote::companion_state::CompanionStateStore::open(
+                crate::attribution::companion_state_path(&data_dir),
+            )
+            .map_err(crate::ipc::IpcError::internal)?;
+            crate::remote::server::input_ack_authority()
+                .lock()
+                .export_handover_snapshots(&store, crate::agent_accounts::now_ms())
+                .map_err(crate::ipc::IpcError::internal)
+        })
+        .await;
+        match exported {
+            Ok(streams) => tracing::info!(streams, "Exported input ack snapshots for the handover"),
+            Err(error) => tracing::warn!(error = %error.message, "Could not export input ack snapshots"),
+        }
+    }
+
+    /// Takes the input streams a predecessor exported, keeping those whose PTY arrived here on
+    /// the same incarnation.
+    async fn import_input_ack_snapshots(&self) {
+        let Some(data_dir) = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key)) else {
+            return;
+        };
+        let pty = self.terminal_service.pty_manager();
+        let live: HashMap<String, String> = pty
+            .list_sessions()
+            .into_iter()
+            .filter_map(|id| {
+                let incarnation = pty.get_session(&id)?.incarnation()?.to_owned();
+                Some((id, incarnation))
+            })
+            .collect();
+        let imported = crate::ipc::run_blocking(move || {
+            let store = crate::remote::companion_state::CompanionStateStore::open(
+                crate::attribution::companion_state_path(&data_dir),
+            )
+            .map_err(crate::ipc::IpcError::internal)?;
+            crate::remote::server::input_ack_authority()
+                .lock()
+                .import_handover_snapshots(&store, crate::agent_accounts::now_ms(), &live)
+                .map_err(crate::ipc::IpcError::internal)
+        })
+        .await;
+        match imported {
+            Ok(streams) => tracing::info!(streams, "Imported the predecessor's input ack snapshots"),
+            Err(error) => tracing::warn!(error = %error.message, "Could not import input ack snapshots"),
+        }
+    }
+
+    /// Purges managed worktrees whose trash retention ran out: once at boot, then every
+    /// `interval`, each workspace on a blocking worker.
+    fn spawn_trash_sweeper(&self, interval: Duration) {
+        let registry = self.workspace_registry.clone();
+        drop(tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(interval);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                for (workspace_id, manager) in registry.list() {
+                    let now_ms = crate::agent_accounts::now_ms();
+                    if let Err(error) = crate::ipc::run_blocking(move || {
+                        manager.sweep_expired_trash(now_ms).map_err(crate::ipc::IpcError::from)
+                    })
+                    .await
+                    {
+                        tracing::warn!(workspace_id, error = %error.message, "Expired worktree trash sweep failed");
+                    }
+                }
+            }
+        }));
+    }
+
+    /// Parses one newline-delimited extension report, rejecting states the UI cannot render. The
+    /// whole line travels along so its files, last action and guard decision are not dropped.
+    fn parse_agent_state_line(
         line: &str,
-    ) -> Option<AgentStateIngressReport> {
-        let report = serde_json::from_str::<AgentStateReport>(line.trim()).ok()?;
+    ) -> Option<(AgentStateIngressReport, AgentStateReportLine)> {
+        let line = serde_json::from_str::<AgentStateReportLine>(line.trim()).ok()?;
         // A pinned lane model is read back from the agent's own SessionStart report.
-        let reported_model = report
+        let reported_model = line
+            .report
             .model
             .clone()
-            .filter(|_| matches!(report.agent.as_deref(), Some("claude" | "codex")))
-            .map(|model| (report.session_id.clone(), model));
-        let admitted = Self::admit_agent_state_report(report)?;
+            .filter(|_| matches!(line.report.agent.as_deref(), Some("claude" | "codex")))
+            .map(|model| (line.report.session_id.clone(), model));
+        let admitted = Self::admit_agent_state_report(line.report.clone())?;
         if let Some((session_id, model)) = reported_model {
             crate::agent_control::model_readback::note(&session_id, &model);
         }
-        Some(admitted)
+        Some((admitted, line))
+    }
+
+    #[cfg(test)]
+    fn parse_agent_state_report(line: &str) -> Option<AgentStateIngressReport> {
+        Self::parse_agent_state_line(line).map(|(report, _)| report)
     }
 
     /// Parses one herdr `pane.report_agent` line from a known herdr-reporting agent.
@@ -5842,6 +6425,7 @@ impl DaemonServer {
                 crate::scoped_contracts::Epoch(self.session_service.epoch),
                 report,
                 previous.origin,
+                None,
             )
             .await
         else {
@@ -5879,35 +6463,59 @@ impl DaemonServer {
     ///
     /// A report is admitted as a machine session only when this daemon owns the session. A local
     /// pane keeps the metadata it reported, and a refused identity never replaces a published one.
+    /// `line` is the agent's whole report (absent for a herdr report, which carries nothing
+    /// more); once the session resolves, its edited files are stamped into the companion state
+    /// off this connection's task and its guard decision is logged.
     async fn ingest_agent_state_report(
         self: &Arc<Self>,
         states: &Arc<AgentStateHub>,
         sessions: &Arc<DaemonSessionService>,
         epoch: crate::scoped_contracts::Epoch,
         report: AgentStateIngressReport,
+        line: Option<AgentStateReportLine>,
     ) {
+        let (session_id, hook_state) = (report.0.clone(), report.1.clone());
         if let Some((_, state)) = self
             .resolve_agent_state_report(
                 sessions,
                 epoch,
                 report,
                 crate::daemon::protocol::AgentStateOrigin::Agent,
+                line.as_ref().map(|line| &line.report),
             )
             .await
         {
-            states.publish_canonical(state);
+            // The action the agent named for itself, bounded like every other report field.
+            let last_action = line
+                .as_ref()
+                .and_then(|line| crate::daemon::session_service::AgentReportObservation::from_report(&line.report))
+                .and_then(|observation| observation.last_action);
+            states.publish_canonical_with_action(state, last_action);
+            sessions.record_turn_boundary(&session_id, &hook_state).await;
+            if let Some(line) = line {
+                let store_path = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
+                    .map(|data_dir| crate::attribution::companion_state_path(&data_dir));
+                drop(tokio::spawn(async move {
+                    if let Err(error) = DaemonSessionService::record_agent_report_line(line, store_path).await {
+                        tracing::warn!(%error, "Could not record the agent's file edits");
+                    }
+                }));
+            }
         }
     }
 
     /// Runs one report through ingress identity, machine-owner validation and
     /// `admit_agent_report`, and returns the outcome with the state the hub may publish. `None`
     /// means nothing may be published (the session exited, expired, or its owner is unreachable).
+    /// `observed` is the agent's own report, whose files, last action and degraded-policy reason
+    /// go to the machine owner with the identity.
     async fn resolve_agent_state_report(
         self: &Arc<Self>,
         sessions: &Arc<DaemonSessionService>,
         epoch: crate::scoped_contracts::Epoch,
         report: AgentStateIngressReport,
         origin: crate::daemon::protocol::AgentStateOrigin,
+        observed: Option<&AgentStateReport>,
     ) -> Option<(IngressOutcome, AgentState)> {
         let (session_id, state, agent, reported, detail) = report;
         // Ownership is decided before the ingress runs: the ingress must know whether this pane is
@@ -5951,14 +6559,14 @@ impl DaemonServer {
             .await;
         let outcome = match machine {
             Some(session) => {
-                let hint = AgentStateReport {
-                    session_id: session_id.clone(),
-                    state: state.clone(),
-                    agent: agent.clone(),
-                    provider_session: admitted.clone(),
-                    detail: detail.clone(),
-                    model: None,
-                };
+                let hint = machine_report_hint(
+                    &session_id,
+                    &state,
+                    agent.clone(),
+                    admitted.clone(),
+                    detail.clone(),
+                    observed,
+                );
                 match sessions.validate_machine_agent_report(session.target, hint).await {
                     Ok(_) => IngressOutcome::Admitted,
                     // Not machine-owned: this pane's local consumer owns its metadata.
@@ -6032,6 +6640,7 @@ impl DaemonServer {
                 crate::scoped_contracts::Epoch(self.epoch),
                 report,
                 crate::daemon::protocol::AgentStateOrigin::ProcessDiscovered,
+                None,
             )
             .await;
         match resolved {
@@ -6263,11 +6872,11 @@ impl DaemonServer {
                     tracing::debug!(%error, "herdr client left before its reply");
                 }
                 if let Some(report) = Self::parse_herdr_report(&line) {
-                    self.ingest_agent_state_report(&states, &sessions, epoch, report)
+                    self.ingest_agent_state_report(&states, &sessions, epoch, report, None)
                         .await;
                 }
-            } else if let Some(report) = Self::parse_agent_state_report(&line) {
-                self.ingest_agent_state_report(&states, &sessions, epoch, report)
+            } else if let Some((report, line)) = Self::parse_agent_state_line(&line) {
+                self.ingest_agent_state_report(&states, &sessions, epoch, report, Some(line))
                     .await;
             }
             line.clear();
@@ -6364,9 +6973,9 @@ impl DaemonServer {
                                 tracing::debug!(%error, "supervisor report client left before its reply");
                             }
                             crate::hub_runtime::announce_worker_report(&server.remote_state, &outcome);
-                        } else if let Some(report) = Self::parse_agent_state_report(&line) {
+                        } else if let Some((report, line)) = Self::parse_agent_state_line(&line) {
                             server
-                                .ingest_agent_state_report(&states, &sessions, epoch, report)
+                                .ingest_agent_state_report(&states, &sessions, epoch, report, Some(line))
                                 .await;
                         }
                         line.clear();
@@ -6382,7 +6991,7 @@ impl DaemonServer {
     /// weak server reference and stops with the daemon, or as soon as a committed handover leaves
     /// this daemon Draining or Retired: the successor owns paired-hosts.v1.json from then on, and
     /// a probe here could revoke a host and rewrite that file under the successor (which then
-    /// fences itself).
+    /// adopts that write as an external change).
     fn spawn_paired_host_probe(
         self: &Arc<Self>,
         cadence: crate::paired_host::client::ProbeCadence,
@@ -6485,6 +7094,98 @@ impl DaemonServer {
                 }
             }
         })
+    }
+
+    /// Releases the managed-worktree custody that panes of an earlier run of this daemon runtime
+    /// recorded and never released (the daemon died before their exit hooks ran). The ledger is
+    /// read first, so a pane spawned meanwhile (the legacy socket already accepts) is never a
+    /// candidate. A recorded pane counts as live while this daemon, its keeper or a remote
+    /// controller serves it, or a predecessor that kept sessions across a handover lists it; when
+    /// a predecessor cannot list its sessions nothing is released this start.
+    async fn reconcile_pane_custody(&self) {
+        let ledger = self.session_service.pane_custody_ledger();
+        let owner = pane_custody_owner();
+        let read_ledger = ledger.clone();
+        let candidates = match crate::ipc::run_blocking(move || {
+            crate::worktree::custody::pane_holders(&read_ledger, &owner).map_err(crate::ipc::IpcError::from)
+        })
+        .await
+        {
+            Ok(candidates) if candidates.is_empty() => return,
+            Ok(candidates) => candidates,
+            Err(error) => {
+                tracing::warn!(error = %error.message, "Worktree custody ledger unreadable; custody not reconciled");
+                return;
+            }
+        };
+        let mut live: std::collections::BTreeSet<String> =
+            self.terminal_service.list_sessions().into_iter().collect();
+        for peer in self.session_router.legacy_peers() {
+            match peer.list_sessions().await {
+                Ok(sessions) => live.extend(sessions),
+                Err(error) => {
+                    tracing::warn!(%error, "A predecessor did not list its sessions; worktree custody not reconciled");
+                    return;
+                }
+            }
+        }
+        let router = Arc::clone(&self.session_router);
+        let now_ms = crate::agent_accounts::now_ms();
+        match crate::ipc::run_blocking(move || {
+            live.extend(candidates.iter().filter(|id| router.is_local_session(id.as_str())).cloned());
+            crate::worktree::custody::reconcile_pane_holders(&ledger, &candidates, &live, now_ms)
+                .map_err(crate::ipc::IpcError::from)
+        })
+        .await
+        {
+            Ok(released) if !released.is_empty() => {
+                tracing::info!(count = released.len(), "Released worktree custody of panes that did not survive a restart");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(error = %error.message, "Worktree custody reconcile failed"),
+        }
+    }
+
+    /// Keeps the agent-account quota readings current without the GUI: Codex profiles every
+    /// `CODEX_PROBE_CADENCE_MS`, opted-in Claude profiles every `CLAUDE_PROBE_CADENCE_MS`
+    /// (`agent_accounts::due_probe_ids`). Stops with the daemon and once a handover leaves it
+    /// Draining or Retired, so two generations never probe the same profile. No data directory
+    /// means no store, and nothing to probe.
+    fn spawn_account_probe_scheduler(self: &Arc<Self>, tick: Duration) -> Option<tokio::task::JoinHandle<()>> {
+        let store = match crate::agent_accounts::AgentAccountStore::from_env() {
+            Ok(store) => store,
+            Err(error) => {
+                tracing::debug!(code = error.code(), "Agent account probe scheduler not started");
+                return None;
+            }
+        };
+        let server = Arc::downgrade(self);
+        Some(crate::agent_accounts::spawn_account_probe_scheduler(store, tick, move || {
+            Self::owns_paired_host_inventory(&server)
+        }))
+    }
+
+    /// This daemon's paired-host fleet watcher, once the daemon has booted.
+    pub fn paired_fleet(&self) -> Option<&Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher>> {
+        self.paired_fleet.get()
+    }
+
+    /// Starts this daemon's watcher over its paired hosts' agent sessions and the forwarder of
+    /// its changes to the desktop, whatever the hub or the supervisor lease does.
+    fn start_paired_fleet(self: &Arc<Self>) {
+        let fleet_owner = Arc::downgrade(self);
+        let watcher = crate::paired_host::fleet_watcher::start(self.paired_hosts.clone(), move || {
+            Self::owns_paired_host_inventory(&fleet_owner)
+        });
+        match self.paired_fleet.set(watcher) {
+            Ok(()) => {
+                if let Some(watcher) = self.paired_fleet.get() {
+                    self.remote_state.set_paired_fleet(watcher);
+                }
+                self.spawn_paired_fleet_forwarder();
+            }
+            Err(watcher) => watcher.stop(),
+        }
     }
 
     /// True while the server is alive and has not handed its authority to a successor.
@@ -8081,19 +8782,27 @@ impl DaemonServer {
                 tracing::warn!(%error, "Could not read the supervisor lease handed over at commit");
             }
         }
+        if handover_from.is_some() {
+            self.import_input_ack_snapshots().await;
+        }
 
         // Both platform listeners share this call site: unix binds the socket path, every other
         // platform binds a loopback TCP port. This runs before the readiness signal below: a
         // client released by that signal can spawn a pane immediately, and the pane reads its
         // agent-state endpoint from disk as it spawns, so a listener started afterwards leaves
         // that pane with no endpoint for its whole lifetime.
+        // Crash recovery runs before readiness admits the first spawn: custody that panes of an
+        // earlier run still hold in the ledger is released unless their session lives on.
+        self.reconcile_pane_custody().await;
         let agent_state_ingress = self.spawn_agent_state_listener();
         self.spawn_foreground_observer();
         // A pane spawned as another pane's child reports its block or stall to that parent.
         crate::daemon::parent_notice::spawn(&self.remote_state);
         self.spawn_paired_host_probe(crate::paired_host::client::PROBE_CADENCE);
         self.spawn_account_reconcile(ACCOUNT_RECONCILE_INTERVAL);
+        self.spawn_account_probe_scheduler(crate::agent_accounts::PROBE_SCHEDULER_TICK);
         self.spawn_paired_host_route_forwarder();
+        self.start_paired_fleet();
         // Reconcile an external remote desktop worker. The in-process host starts on the first
         // request that needs it, never here. This may block on the worker pipe, so it runs on a
         // blocking worker and never delays readiness.
@@ -8105,6 +8814,8 @@ impl DaemonServer {
         crate::daemon::agent_extension::install_agent_state_extension_if_enabled(
             &self.agent_integration,
         );
+        self.spawn_git_guard_staging();
+        self.spawn_trash_sweeper(TRASH_SWEEP_INTERVAL);
 
         // Cooperatively drain retained SSH/paired sessions from adopted legacy peers after all
         // successor runtime services (agent-state listener, paired-host probes) are running and
@@ -8410,7 +9121,11 @@ impl DaemonServer {
                     // are excluded: they would keep a retiring daemon alive for as long as a
                     // subscriber stays connected. A Retired daemon refuses the guard; the request
                     // is still answered as before.
-                    let holds_retirement_guard = !matches!(
+                    // A blocking ask parks until the person answers; holding a guard that long
+                    // would freeze a rolling handover, so it is served unguarded and dropped
+                    // (marking its caller detached) when the client or the daemon goes away.
+                    let long_poll_ask = matches!(req.as_ref(), Ok(request) if is_long_poll_ask(request));
+                    let holds_retirement_guard = !long_poll_ask && !matches!(
                         req.as_ref(),
                         Ok(DaemonRequest::Attach { .. })
                             | Ok(DaemonRequest::MachineGateway)
@@ -8567,6 +9282,7 @@ impl DaemonServer {
                         } else { None }
                     } else { None };
                     let mut commit_reply_sent: Option<tokio::sync::oneshot::Sender<()>> = None;
+                    let mut caller_gone = false;
                     let resp = match req {
                 _ if busy_refusal.is_some() => busy_refusal.take().expect("checked above"),
                 _ if recovery_refusal.is_some() => recovery_refusal.expect("checked above"),
@@ -8623,6 +9339,11 @@ impl DaemonServer {
                         Err(error) => daemon_error(format!("Resource sampling failed: {error}")),
                     }
                 }
+                Ok(DaemonRequest::TurnSources { worktree_path, session_id }) => DaemonResponse::TurnSourcesOk {
+                    sources: self
+                        .session_service
+                        .turn_sources(Path::new(&worktree_path), session_id.as_deref()),
+                },
                 Ok(DaemonRequest::AgentPromptGet { session_id, registry_id }) => {
                     match crate::remote::server::agent_control_service::prompt_get(&self.remote_state, &session_id, registry_id).await {
                         Ok(prompt) => DaemonResponse::AgentPromptGetOk { prompt },
@@ -8673,6 +9394,23 @@ impl DaemonServer {
                         },
                     }
                 }
+                Ok(DaemonRequest::AgentGuardRulesGet { request }) => team_machine::agent_guard_rules_get(request).await,
+                Ok(DaemonRequest::AgentGuardRulesSet { request }) => team_machine::agent_guard_rules_set(request).await,
+                Ok(DaemonRequest::CommitOwnerResolve { request }) => {
+                    team_machine::commit_owner_resolve(&self.workspace_registry, request).await
+                }
+                Ok(DaemonRequest::HistorySearchCrossProvider { request }) => team_machine::history_search(request).await,
+                Ok(DaemonRequest::WorkloadWindowAcquire { request }) => DaemonResponse::WorkloadWindowOk {
+                    response: crate::daemon::workload_window::global().handle_acquire(&request),
+                },
+                Ok(DaemonRequest::WorkloadWindowRelease { request }) => DaemonResponse::WorkloadWindowOk {
+                    response: crate::daemon::workload_window::global().handle_release(&request),
+                },
+                Ok(request @ (DaemonRequest::AccountProfilesList { .. }
+                    | DaemonRequest::AccountProfilesUpsert { .. }
+                    | DaemonRequest::AccountProfilesDelete { .. }
+                    | DaemonRequest::AccountProfilesSetChain { .. })) => team_machine::account_profiles(request).await,
+                Ok(DaemonRequest::TerminalInputAckSnapshot { key }) => team_machine::input_ack_snapshot(&key),
                 // Todo 7: the seven tunnel arms answer from the daemon-owned registry.
                 // The local-owner boundary is checked per variant by the dispatch fn, and
                 // the platform refusal is a `#[cfg(windows)]` alternative body, never a
@@ -9266,11 +10004,13 @@ impl DaemonServer {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
                     // Input may start or end a program: the foreground observer looks at this pane.
                     self.terminal_service.output_hub().touch_activity(&session_id);
+                    // The draft tracker reads the exact bytes once they went through.
+                    let observed = data.clone();
                     let typed = crate::hub_runtime::panel_autonomy::typed_answer_of(&session_id, &data);
                     match self.terminal_service.write_input_operation(&session_id, 0, data) {
                         Ok(pending) => match pending.await {
                             Ok(()) => {
-                                crate::remote::server::agent_control_service::note_human_keystrokes(&session_id);
+                                crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
                                 if let Some(answer) = typed {
                                     tokio::spawn(answer.recorded());
                                 }
@@ -9294,6 +10034,8 @@ impl DaemonServer {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
                     // Input may start or end a program: the foreground observer looks at this pane.
                     self.terminal_service.output_hub().touch_activity(&session_id);
+                    // The draft tracker reads the exact bytes once they went through.
+                    let observed = data.clone();
                     // The owner's digit on a tracked prompt is learned once it went through.
                     let typed = crate::hub_runtime::panel_autonomy::typed_answer_of(&session_id, &data);
                     #[cfg(feature = "local-split-qa")]
@@ -9304,7 +10046,7 @@ impl DaemonServer {
                             Ok(()) => {
                                 #[cfg(feature = "local-split-qa")]
                                 super::qa_producers::record_daemon_mutation_delivery(&session_id, "write", &tok);
-                                crate::remote::server::agent_control_service::note_human_keystrokes(&session_id);
+                                crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
                                 if let Some(answer) = typed {
                                     tokio::spawn(answer.recorded());
                                 }
@@ -9321,7 +10063,7 @@ impl DaemonServer {
                             Ok(()) => {
                                 #[cfg(feature = "local-split-qa")]
                                 super::qa_producers::record_daemon_mutation_delivery(&session_id, "write", &tok);
-                                crate::remote::server::agent_control_service::note_human_keystrokes(&session_id);
+                                crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
                                 if let Some(answer) = typed {
                                     tokio::spawn(answer.recorded());
                                 }
@@ -9346,6 +10088,8 @@ impl DaemonServer {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
                     // Input may start or end a program: the foreground observer looks at this pane.
                     self.terminal_service.output_hub().touch_activity(&session_id);
+                    // The draft tracker reads the exact bytes once they went through.
+                    let observed = data.clone();
                     let served_here = self.serves_paired_here(&session_id);
                     if served_here || self.session_router.is_local_session(&session_id) {
                         let result = if served_here {
@@ -9359,7 +10103,7 @@ impl DaemonServer {
                         };
                         match result {
                             Ok(()) => {
-                                crate::remote::server::agent_control_service::note_human_keystrokes(&session_id);
+                                crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
                                 DaemonResponse::WriteOk
                             }
                             Err(e) => DaemonResponse::Error {
@@ -9768,6 +10512,7 @@ impl DaemonServer {
                             pairing_window: Some(
                                 self.remote_state.auth_manager.pairing_window_status(),
                             ),
+                            published_origins: self.remote_state.published_origins.read().clone(),
                         },
                     }
                 }
@@ -10685,20 +11430,23 @@ impl DaemonServer {
                                 continue;
                             }
                         };
-                        match received {
-                            Ok(event) => {
-                                let Ok(mut line) = serde_json::to_string(&event) else {
-                                    continue;
-                                };
-                                line.push('\n');
-                                if write_half.write_all(line.as_bytes()).await.is_err()
-                                    || write_half.flush().await.is_err()
-                                {
-                                    return;
-                                }
+                        let event = match received {
+                            Ok(event) => event,
+                            // Frames were dropped for this subscriber: its panel reloads the
+                            // snapshot instead of silently missing a change.
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                panel_resync_event("desktopEventsLagged")
                             }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(broadcast::error::RecvError::Closed) => return,
+                        };
+                        let Ok(mut line) = serde_json::to_string(&event) else {
+                            continue;
+                        };
+                        line.push('\n');
+                        if write_half.write_all(line.as_bytes()).await.is_err()
+                            || write_half.flush().await.is_err()
+                        {
+                            return;
                         }
                     }
                 }
@@ -10737,6 +11485,7 @@ impl DaemonServer {
                         handover_failure_response(None, format!("Cannot transfer sessions in state {status:?}"))
                     } else {
                         crate::daemon::handover_request::note_transfer_started();
+                        self.export_input_ack_snapshots().await;
                         if let Err(e) = self.persist_remote_sessions_at(self.remote_sessions_path.clone()).await {
                             daemon_error(format!("Failed to persist remote sessions before handover: {e}"))
                         } else {
@@ -11174,43 +11923,62 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account }) => {
-                    match crate::agent_control::fence::SupervisorFence::from_wire(supervisor_fence, supervisor_account) {
-                        Err(refusal) => crate::remote::server::agent_control_service::fence_response(&refusal),
-                        Ok(fence) => {
-                            // A recovery card is answered by this daemon's scheduler wherever its
-                            // session lives: it is not a prompt in any pane.
-                            if let Some(handled) =
-                                crate::remote::server::agent_control_service::recovery_card_answer(&request).await
-                            {
-                                match handled {
-                                    Ok(result) => DaemonResponse::AgentControlOk { result },
-                                    Err(error) => crate::remote::server::agent_control_service::error_response(error),
-                                }
-                            } else {
-                                match host_id {
-                                    None => {
-                                        crate::remote::server::agent_control_service::handle_fenced(
-                                            &self.remote_state,
-                                            request,
-                                            fence,
-                                        )
-                                        .await
+                    let serve = async {
+                        match crate::agent_control::fence::SupervisorFence::from_wire(supervisor_fence, supervisor_account) {
+                            Err(refusal) => crate::remote::server::agent_control_service::fence_response(&refusal),
+                            Ok(fence) => {
+                                // A recovery card is answered by this daemon's scheduler wherever its
+                                // session lives: it is not a prompt in any pane.
+                                if let Some(handled) =
+                                    crate::remote::server::agent_control_service::recovery_card_answer(&request).await
+                                {
+                                    match handled {
+                                        Ok(result) => DaemonResponse::AgentControlOk { result },
+                                        Err(error) => crate::remote::server::agent_control_service::error_response(error),
                                     }
-                                    // One execute, on the caller's request id. A lost answer stays
-                                    // outcome-unknown and is not issued again.
-                                    Some(host_id) => {
-                                        crate::remote::server::agent_control_service::forward_daemon(
-                                            &self.remote_state,
-                                            &self.paired_hosts,
-                                            host_id,
-                                            request,
-                                            fence,
-                                        )
-                                        .await
+                                } else {
+                                    match host_id {
+                                        None => {
+                                            crate::remote::server::agent_control_service::handle_fenced(
+                                                &self.remote_state,
+                                                request,
+                                                fence,
+                                            )
+                                            .await
+                                        }
+                                        // One execute, on the caller's request id. A lost answer stays
+                                        // outcome-unknown and is not issued again.
+                                        Some(host_id) => {
+                                            crate::remote::server::agent_control_service::forward_daemon(
+                                                &self.remote_state,
+                                                &self.paired_hosts,
+                                                host_id,
+                                                request,
+                                                fence,
+                                            )
+                                            .await
+                                        }
                                     }
                                 }
                             }
                         }
+                    };
+                    if long_poll_ask {
+                        // Dropping the pending ask runs its caller guard: the caller is marked
+                        // detached and a non-secret question falls back to the idle mailbox.
+                        tokio::select! {
+                            resp = serve => resp,
+                            _ = wait_for_disconnect(&mut reader) => {
+                                caller_gone = true;
+                                daemon_error("Ask caller disconnected")
+                            }
+                            _ = abort_rx.recv() => {
+                                caller_gone = true;
+                                daemon_error("Daemon handover aborted the ask connection")
+                            }
+                        }
+                    } else {
+                        serve.await
                     }
                 }
                 Ok(DaemonRequest::Browser {
@@ -11324,6 +12092,9 @@ impl DaemonServer {
                 Err(e) => daemon_error(format!("Malformed request: {e}"),),
             };
             drop(legacy_route_guard);
+            if caller_gone {
+                break;
+            }
 
             response_buf.clear();
             serde_json::to_writer(&mut response_buf, &resp).unwrap();
@@ -12746,6 +13517,10 @@ impl DaemonServer {
                 state_source: snapshot.origin.wire_source(),
                 outcome: snapshot.outcome,
                 kind: snapshot.kind,
+                last_action: agent_state_rx
+                    .as_ref()
+                    .and_then(|subscription| subscription.snapshot_last_action.as_deref())
+                    .map(Cow::Borrowed),
             };
             if encode_stream_message(&msg, binary_output, &mut frame_buf).is_err() {
                 return;
@@ -12850,6 +13625,7 @@ impl DaemonServer {
                                         state_source: report.state.origin.wire_source(),
                                         outcome: report.state.outcome,
                                         kind: report.state.kind,
+                                        last_action: report.last_action.as_deref().map(Cow::Borrowed),
                                     };
                                     frame_buf.clear();
                                     if encode_stream_message(&msg, binary_output, &mut frame_buf).is_err() {
@@ -12886,6 +13662,7 @@ impl DaemonServer {
                                                 state_source: current.origin.wire_source(),
                                                 outcome: current.outcome,
                                                 kind: current.kind,
+                                                last_action: subscription.snapshot_last_action.as_deref().map(Cow::Borrowed),
                                             };
                                             frame_buf.clear();
                                             if encode_stream_message(&msg, binary_output, &mut frame_buf).is_err() { break; }
@@ -16792,6 +17569,44 @@ mod tests {
         }
     }
 
+    /// The hook's `files`, `lastAction` and `guardEvent` survive ingress parsing, and the last
+    /// action and files reach the machine owner with the identity instead of being dropped.
+    #[test]
+    fn an_agent_state_line_keeps_its_files_last_action_and_guard_event() {
+        let (report, line) = DaemonServer::parse_agent_state_line(
+            r#"{"type":"agentState","sessionId":"s1","state":"working","agent":"claude","files":["src/auth.rs"],"lastAction":"Edited auth.rs","guardEvent":{"eventId":"e-1","sessionId":"s1","action":"ask","summary":"rm -rf target","decidedAtMs":7}}"#,
+        )
+        .expect("a full hook report parses");
+        assert_eq!((report.0.as_str(), report.1.as_str()), ("s1", "working"));
+        assert_eq!(line.report.files, Some(vec!["src/auth.rs".to_string()]));
+        assert_eq!(line.report.last_action.as_deref(), Some("Edited auth.rs"));
+        let event = line.guard_event.as_ref().expect("the guard event decodes");
+        assert_eq!(
+            (event.action, event.decided_at_ms),
+            (crate::daemon::protocol::AgentGuardAction::Ask, 7)
+        );
+
+        let hint = machine_report_hint("s1", "working", Some("claude".into()), None, None, Some(&line.report));
+        assert_eq!(hint.last_action.as_deref(), Some("Edited auth.rs"));
+        assert_eq!(hint.files, line.report.files);
+        let mut long = line.report.clone();
+        long.last_action = Some("x".repeat(900));
+        let clamped = machine_report_hint("s1", "working", None, None, None, Some(&long));
+        assert_eq!(
+            clamped.last_action.map(|text| text.chars().count()),
+            Some(crate::daemon::protocol::AGENT_STATE_REPORT_MAX_TEXT_CHARS)
+        );
+        let synthesized = machine_report_hint("s1", "idle", None, None, None, None);
+        assert_eq!((synthesized.files, synthesized.last_action), (None, None));
+
+        // A guard event this build cannot read never costs the report its activity.
+        let (_, unreadable) = DaemonServer::parse_agent_state_line(
+            r#"{"type":"agentState","sessionId":"s1","state":"idle","guardEvent":{"action":"maybe"}}"#,
+        )
+        .expect("the activity survives");
+        assert_eq!(unreadable.guard_event, None);
+    }
+
     #[test]
     fn test_normalize_process_cwd_windows_verbatim_paths() {
         use super::normalize_process_cwd;
@@ -16911,6 +17726,9 @@ mod tests {
                 agent: reported_agent.clone(),
                 provider_session: Some(provider.clone()),
                 detail: None,
+                files: None,
+                last_action: None,
+                degraded_policy_reason: None,
                 model: None,
             })
             .expect("valid state");
@@ -16965,6 +17783,9 @@ mod tests {
             agent: report.2,
             provider_session: report.3,
             detail: report.4,
+            files: None,
+            last_action: None,
+            degraded_policy_reason: None,
             model: None,
         }).expect("valid native report");
         assert_eq!(admitted.3, Some(provider));

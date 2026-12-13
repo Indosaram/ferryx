@@ -1,12 +1,18 @@
 /**
  * Remote adapter for the structured-chat transport (lane G7).
  *
- * The gateway serves `/api/v1/structured-chat` with the device bearer token every other remote
- * surface uses. This module is the binding point: `bindStructuredChatRemote` installs the
- * credentials the app already holds, and a caller with no binding gets a typed refusal rather
+ * The gateway serves `/api/v1/structured-chat` with the credential every other remote surface
+ * uses: the device bearer token, or on a loopback browser the same-origin cookie session with
+ * `X-Ferryx-Csrf`. This module is the binding point: `bindStructuredChatRemote` installs the
+ * credential the app already holds, and a caller with no binding gets a typed refusal rather
  * than a fetch to an empty base URL.
  */
 import { remoteFetch } from "../remote/relayE2E";
+import {
+  authorizeRequestInit,
+  noteCookieSessionResponse,
+  type RemoteAuthCredential,
+} from "../remote/cookieAuth";
 import {
   structuredChatHttpWire,
   structuredChatTransportFrom,
@@ -18,7 +24,10 @@ import {
 
 export interface StructuredChatRemoteDeps {
   readonly baseUrl: string;
-  readonly token: string;
+  /** The credential requests carry; takes precedence over `token`. */
+  readonly credential?: RemoteAuthCredential;
+  /** Bearer shorthand for `credential: { mode: "bearer", token }`. */
+  readonly token?: string;
   /** Test seam. Production calls `remoteFetch`. */
   readonly fetchImpl?: (path: string, init: RequestInit) => Promise<Response>;
 }
@@ -34,17 +43,30 @@ export function structuredChatRemoteDeps(): StructuredChatRemoteDeps | null {
   return boundDeps;
 }
 
-/** Build the transport for one binding; `null` deps yields a transport that refuses everything. */
+function bindingCredential(deps: StructuredChatRemoteDeps): RemoteAuthCredential | null {
+  if (deps.credential) return deps.credential;
+  return deps.token ? { mode: "bearer", token: deps.token } : null;
+}
+
+/** Build the transport for one binding; no binding or no credential refuses everything. */
 export function remoteStructuredChatTransport(deps: StructuredChatRemoteDeps | null = boundDeps): StructuredChatTransport {
-  if (deps === null) {
+  const credential = deps === null ? null : bindingCredential(deps);
+  if (deps === null || credential === null) {
     return structuredChatTransportFrom(async () => ({
       status: 401,
       body: { error: { code: "UNAUTHORIZED", message: "This host is not connected yet." } },
     }));
   }
-  const fetchFn = deps.fetchImpl ?? ((path: string, init: RequestInit) => remoteFetch(deps.baseUrl, path, init));
+  const send = deps.fetchImpl ?? ((path: string, init: RequestInit) => remoteFetch(deps.baseUrl, path, init));
   return structuredChatTransportFrom(
-    structuredChatHttpWire(deps, fetchFn),
+    structuredChatHttpWire(
+      { baseUrl: deps.baseUrl, token: credential.mode === "bearer" ? credential.token : "" },
+      async (path, init) => {
+        const response = await send(path, authorizeRequestInit(credential, init));
+        noteCookieSessionResponse(credential, response.status);
+        return response;
+      },
+    ),
   );
 }
 

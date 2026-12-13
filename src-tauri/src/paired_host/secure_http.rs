@@ -68,7 +68,18 @@ fn rate_limit_active(origin: &str, now: std::time::Instant) -> bool {
     }
 }
 
-fn record_rate_limit(origin: &str, retry_after: Option<&str>, now: std::time::Instant) {
+/// How long requests to `origin` stay refused by the 429 gate from now, `None` when it is open.
+pub(crate) fn rate_limit_remaining(origin: &str) -> Option<Duration> {
+    let now = std::time::Instant::now();
+    RATE_LIMITED_UNTIL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(origin.trim_end_matches('/'))
+        .map(|deadline| deadline.saturating_duration_since(now))
+        .filter(|remaining| !remaining.is_zero())
+}
+
+pub(super) fn record_rate_limit(origin: &str, retry_after: Option<&str>, now: std::time::Instant) {
     let pause = retry_after
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map_or(RATE_LIMIT_DEFAULT_COOLDOWN, Duration::from_secs)
@@ -1567,9 +1578,12 @@ mod tests {
         }
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
+        let remaining = rate_limit_remaining(&origin).expect("the gate is closed");
+        assert!(remaining > Duration::from_secs(25) && remaining <= Duration::from_secs(30));
         let now = std::time::Instant::now();
         assert!(rate_limit_active(&origin, now));
         assert!(!rate_limit_active(&origin, now + Duration::from_secs(31)));
+        assert_eq!(rate_limit_remaining(&origin), None, "an expired gate reads as open");
     }
 
     #[test]

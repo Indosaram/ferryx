@@ -9,6 +9,7 @@ import * as attachTunnelModule from "./attachTunnel";
 import { TunnelError } from "./attachTunnel";
 import * as accountAttachModule from "./accountAttach";
 import { remoteHostStore } from "../state/remoteHostStore";
+import { deviceDiagnosticsRing } from "../lib/deviceDiagnostics";
 
 const MACHINE = "2773ab38-d556-4a81-ae49-18a3b0fb83af";
 const WS = "project-2a54aface19a497491abc9ed791fd65d";
@@ -78,6 +79,7 @@ describe("RemoteApp account tunnel resume", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -171,6 +173,59 @@ describe("RemoteApp account tunnel resume", () => {
       expect(screen.getByTestId("remote-connection-strip")).toHaveAttribute("data-reason", "UNAUTHORIZED");
     });
     expect(screen.getByTestId("remote-connection-reconnect")).toHaveAttribute("data-action", "sign-in");
+  });
+
+  it("a rate-limited resume stays quiet for its 2.5 s grace, then names the cooldown and offers Retry", async () => {
+    // Given a worktree open on a live account tunnel
+    const { tunnels, opened } = await openLiveAccountWorktree();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const ring = deviceDiagnosticsRing();
+    ring.clear();
+    const refusalRecorded = () => ring.snapshot()
+      .some((event) => event.kind === "tunnel_resume_probe" && event.code === "RATE_LIMITED");
+    let markRecorded!: () => void;
+    const recorded = new Promise<void>((resolve) => { markRecorded = resolve; });
+    const record = ring.record.bind(ring);
+    vi.spyOn(ring, "record").mockImplementation((raw) => {
+      const stored = record(raw);
+      if (refusalRecorded()) markRecorded();
+      return stored;
+    });
+
+    // When the tunnel dies and the relay answers the retry with 429
+    for (const tunnel of tunnels) tunnel.isClosed = true;
+    const callsBefore = opened.mock.calls.length;
+    let refuse!: () => void;
+    const refusal = new Promise<never>((_, reject) => {
+      refuse = () => reject(new TunnelError("RATE_LIMITED", "slow down", 429));
+    });
+    opened.mockImplementation(() => refusal);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    // vi.waitFor advances the fake clock on every check, so it may only wait for the request,
+    // never for the refusal: the grace timer must not be armed while it polls.
+    await vi.waitFor(() => expect(opened.mock.calls.length).toBeGreaterThan(callsBefore));
+    expect(refusalRecorded()).toBe(false);
+    // The grace starts when the refusal is recorded, not when the resume began.
+    await act(async () => {
+      refuse();
+      await recorded;
+    });
+    expect(refusalRecorded()).toBe(true);
+
+    // Then a transient cause is not shown inside its grace window
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_499);
+    });
+    expect(screen.queryByTestId("remote-connection-strip")?.getAttribute("data-reason") ?? null).not.toBe("RATE_LIMITED");
+
+    // And once the grace has passed it is named, with a retry rather than a sign-in
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.getByTestId("remote-connection-strip")).toHaveAttribute("data-reason", "RATE_LIMITED");
+    expect(screen.getByTestId("remote-connection-reconnect")).toHaveAttribute("data-action", "reconnect");
   });
 });
 

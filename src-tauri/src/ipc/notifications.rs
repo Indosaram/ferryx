@@ -371,14 +371,52 @@ pub async fn cmd_notification_pick_audio<R: Runtime>(
     Ok(Some(picked_audio_file(path)))
 }
 
-/// Set or clear the application badge count on the host platform.
+/// Outcome of the single attention-count update: the Dock badge fields (flattened, so
+/// `supported`/`count`/`badgeLabel` keep their wire shape) plus the tray state the same count
+/// was pushed to.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BadgeCountSyncResult {
+    #[serde(flatten)]
+    pub dock: SetBadgeCountResult,
+    pub dock_supported: bool,
+    pub tray_supported: bool,
+    pub tray_reason: Option<String>,
+}
+
+impl BadgeCountSyncResult {
+    fn new(dock: SetBadgeCountResult, tray: crate::tray::TrayStatus) -> Self {
+        Self {
+            dock_supported: dock.supported,
+            tray_supported: tray.supported,
+            tray_reason: tray.reason,
+            dock,
+        }
+    }
+}
+
+/// Set or clear the application attention count on the host platform.
 ///
-/// Accepts a numerical unread count derived by the frontend. Formats the badge
-/// as a decimal label when count > 0, and clears it when count == 0. On unsupported
-/// platforms (Windows / Linux), returns a structured `supported = false` outcome
-/// without failing. User-controlled strings are never accepted over IPC.
+/// The one source of the attention count: it feeds the macOS Dock badge and the
+/// cross-platform tray (`crate::tray::set_attention_count`) from the same call.
+/// Formats the badge as a decimal label when count > 0, and clears it when
+/// count == 0. Platforms without a Dock badge (Windows / Linux) report
+/// `dockSupported = false` without failing; a tray the session cannot show
+/// reports `traySupported = false` with a reason. User-controlled strings are
+/// never accepted over IPC.
 #[tauri::command]
 pub async fn cmd_notification_set_badge_count<R: Runtime>(
+    app: AppHandle<R>,
+    count: u32,
+) -> Result<BadgeCountSyncResult, IpcError> {
+    // The tray is updated first so its count stays in sync even when the Dock update fails.
+    let tray_app = app.clone();
+    let tray = run_blocking(move || Ok(crate::tray::set_attention_count(&tray_app, count))).await?;
+    let dock = set_dock_badge_count(app, count).await?;
+    Ok(BadgeCountSyncResult::new(dock, tray))
+}
+
+async fn set_dock_badge_count<R: Runtime>(
     app: AppHandle<R>,
     count: u32,
 ) -> Result<SetBadgeCountResult, IpcError> {
@@ -701,9 +739,10 @@ mod tests {
         {
             match result {
                 Ok(outcome) => {
-                    assert!(outcome.supported);
-                    assert_eq!(outcome.count, 42);
-                    assert_eq!(outcome.badge_label.as_deref(), Some("42"));
+                    assert!(outcome.dock.supported);
+                    assert!(outcome.dock_supported);
+                    assert_eq!(outcome.dock.count, 42);
+                    assert_eq!(outcome.dock.badge_label.as_deref(), Some("42"));
                 }
                 Err(error) => {
                     // In mock test runner threads, MockRuntime dispatches off the OS main thread.
@@ -722,9 +761,15 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         {
             let outcome = result.expect("command resolves on non-macos as unsupported no-op");
-            assert!(!outcome.supported);
-            assert_eq!(outcome.count, 42);
-            assert!(outcome.badge_label.is_none());
+            assert!(!outcome.dock.supported);
+            assert!(!outcome.dock_supported);
+            assert_eq!(outcome.dock.count, 42);
+            assert!(outcome.dock.badge_label.is_none());
+            assert!(!outcome.tray_supported);
+            assert_eq!(
+                outcome.tray_reason.as_deref(),
+                Some(crate::tray::REASON_NOT_INITIALIZED)
+            );
         }
     }
 
@@ -742,9 +787,9 @@ mod tests {
         {
             match result {
                 Ok(outcome) => {
-                    assert!(outcome.supported);
-                    assert_eq!(outcome.count, 0);
-                    assert!(outcome.badge_label.is_none());
+                    assert!(outcome.dock.supported);
+                    assert_eq!(outcome.dock.count, 0);
+                    assert!(outcome.dock.badge_label.is_none());
                 }
                 Err(error) => {
                     assert!(
@@ -761,10 +806,84 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         {
             let outcome = result.expect("command resolves on non-macos as unsupported no-op");
-            assert!(!outcome.supported);
-            assert_eq!(outcome.count, 0);
-            assert!(outcome.badge_label.is_none());
+            assert!(!outcome.dock.supported);
+            assert_eq!(outcome.dock.count, 0);
+            assert!(outcome.dock.badge_label.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn set_badge_count_feeds_the_tray_from_the_same_call() {
+        // Given: a mock app whose tray state has not been installed
+        let app = mock_app();
+
+        // When: the single attention-count command runs (the Dock half may refuse off the
+        // macOS main thread; the tray is updated first either way)
+        let _ = cmd_notification_set_badge_count(app.handle().clone(), 5).await;
+
+        // Then: the tray state carries the same count
+        let tray = crate::tray::tray_status(app.handle());
+        assert_eq!(tray.count, 5);
+        assert!(!tray.supported);
+        assert_eq!(tray.reason.as_deref(), Some(crate::tray::REASON_NOT_INITIALIZED));
+
+        let _ = cmd_notification_set_badge_count(app.handle().clone(), 0).await;
+        assert_eq!(crate::tray::tray_status(app.handle()).count, 0);
+    }
+
+    #[tokio::test]
+    async fn set_badge_count_reports_linux_indicator_unavailable_without_failing() {
+        // Given: a session whose tray backend was found unavailable at install
+        let app = mock_app();
+        crate::tray::set_attention_count(app.handle(), 0);
+        app.state::<crate::tray::TrayController<tauri::test::MockRuntime>>()
+            .mark_unavailable(crate::tray::REASON_LINUX_INDICATOR_UNAVAILABLE);
+
+        // When: the attention count changes
+        let result = cmd_notification_set_badge_count(app.handle().clone(), 3).await;
+
+        // Then: the tray degrades to a typed reason and still tracks the count
+        let tray = crate::tray::tray_status(app.handle());
+        assert_eq!(
+            tray,
+            crate::tray::TrayStatus::unavailable(
+                crate::tray::REASON_LINUX_INDICATOR_UNAVAILABLE,
+                3
+            )
+        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            let outcome = result.expect("tray degradation never fails the command");
+            assert!(!outcome.tray_supported);
+            assert_eq!(
+                outcome.tray_reason.as_deref(),
+                Some(crate::tray::REASON_LINUX_INDICATOR_UNAVAILABLE)
+            );
+            assert_eq!(outcome.dock.count, 3);
+        }
+        #[cfg(target_os = "macos")]
+        let _ = result;
+    }
+
+    #[test]
+    fn set_badge_count_sync_result_keeps_dock_fields_and_adds_tray_fields() {
+        let result = BadgeCountSyncResult::new(
+            crate::notification::SetBadgeCountResult::unsupported(4),
+            crate::tray::TrayStatus::available(4),
+        );
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            json!({
+                "supported": false,
+                "count": 4,
+                "dockSupported": false,
+                "traySupported": true,
+                "trayReason": null
+            })
+        );
+        let decoded: BadgeCountSyncResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).expect("decode");
+        assert_eq!(decoded, result);
     }
 
     #[test]

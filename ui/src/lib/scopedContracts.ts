@@ -107,3 +107,190 @@ export interface DeliveryReceipt {
   readonly target: TargetRef;
   readonly stage: DeliveryStage;
 }
+
+/** Mirrors the team-machine capability constants in `src-tauri/src/daemon/protocol.rs`. */
+export const TEAM_MACHINE_CAPABILITIES = [
+  "agentGuardV1",
+  "inboxAskV1",
+  "sessionTriageV1",
+  "scheduledSendV1",
+  "inputAckV1",
+  "replaySafeV1",
+  "schemaGateV1",
+  "deviceLogsV1",
+  "historySearchV1",
+  "commitAttributionV1",
+  "accountProfilesV1",
+  "resourcePressureV1",
+  "worktreeCustodyV1",
+  "worktreeLandV1",
+  "webLoginCookieV1",
+  "previewLoopbackV1",
+] as const;
+export type TeamMachineCapability = (typeof TEAM_MACHINE_CAPABILITIES)[number];
+
+/** Mirrors `SCHEMA_MAJOR` / `SchemaGate` / `SchemaCompatibility` in `remote/machine_protocol.rs`. */
+export const SCHEMA_MAJOR = 1;
+export interface SchemaGate {
+  readonly schemaMajor?: number;
+  readonly schemaFingerprint?: string;
+}
+export type SchemaCompatibility = "exact" | "compatibleSkew" | "incompatible";
+
+/** Machine event type of a mutation the host acknowledged and then could not apply. */
+export const MUTATION_FAILED_EVENT = "mutation.failed";
+export interface MutationFailedEvent {
+  readonly requestId: string;
+  readonly kind: string;
+  readonly code: string;
+  readonly message: string;
+  readonly rollbackRevision?: number;
+}
+
+export type GitWriteOp = "commit" | "push" | "land";
+export type GitWriteStatus = "applied" | "rejected" | "unknown";
+export interface GitWriteReceipt {
+  readonly requestId: string;
+  readonly op: GitWriteOp;
+  readonly repoId: string;
+  readonly branch: string;
+  readonly expectedHead?: string;
+  readonly resultingHead?: string;
+  readonly remoteRef?: string;
+  readonly status: GitWriteStatus;
+  readonly recordedAtMs: number;
+}
+
+/** Mirrors `CanonicalDeliveryState` in `src-tauri/src/agent_control/outcome.rs`. */
+export interface SentReceipt {
+  readonly requestId: string;
+  readonly sessionId?: string;
+  readonly runId?: string;
+}
+export type CanonicalDeliveryState =
+  | { readonly state: "sent"; readonly receipt: SentReceipt }
+  | { readonly state: "queued"; readonly reason: string }
+  | { readonly state: "failed"; readonly code: string; readonly message: string }
+  /** Bytes may have reached the pane: always held, never retried or discarded automatically. */
+  | { readonly state: "unknown"; readonly code: string; readonly message: string; readonly held: true };
+
+/** Canonical deep links: `/?panel=decision&session=<ref>` and `/?panel=session&session=<ref>`. */
+export type DeepLinkPanel = "decision" | "session";
+export const DEEP_LINK_PANELS: readonly DeepLinkPanel[] = ["decision", "session"];
+export const DEEP_LINK_PANEL_PARAM = "panel";
+export const DEEP_LINK_SESSION_PARAM = "session";
+
+/** Mirrors the agent-control payloads in `src-tauri/src/agent_control/mod.rs`. */
+export interface AskPayload {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly question: string;
+  readonly options?: readonly string[];
+  readonly expiresAtMs?: number;
+}
+export interface InboxAnswerPayload {
+  readonly requestId: string;
+  readonly askId: string;
+  readonly answer: string;
+  readonly optionIndex?: number;
+}
+export interface InboxCancelPayload {
+  readonly requestId: string;
+  readonly askId: string;
+  readonly reason?: string;
+}
+export type TriageState = "open" | "snoozed" | "done";
+export interface TriagePayload {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly state: TriageState;
+  readonly snoozeUntilMs?: number;
+}
+export type SendMode = "interrupt" | "afterTurn" | "nextWake" | { readonly atMs: number };
+export interface ScheduledSendPayload {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly text: string;
+  readonly mode: SendMode;
+}
+export interface ClearUnknownDraftPayload {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly draftRequestId: string;
+}
+export interface HostResourcesPayload {
+  readonly requestId: string;
+}
+
+/** Mirrors the team-machine payloads in `src-tauri/src/daemon/protocol.rs`. */
+export type AgentGuardAction = "allow" | "ask" | "deny";
+export interface AgentGuardRule {
+  readonly id: string;
+  readonly pattern: string;
+  readonly action: AgentGuardAction;
+  readonly provider?: string;
+}
+export interface AgentGuardRulesResp {
+  readonly requestId: string;
+  readonly revision: number;
+  readonly rules: readonly AgentGuardRule[];
+}
+export interface AgentGuardEvent {
+  readonly eventId: string;
+  readonly sessionId: string;
+  readonly action: AgentGuardAction;
+  readonly ruleId?: string;
+  readonly summary: string;
+  readonly decidedAtMs: number;
+  readonly degradedPolicyReason?: string;
+}
+export type CommitOwnerConfidence = "recorded" | "inferred";
+export interface CommitOwner {
+  readonly sessionId: string;
+  readonly agent?: string;
+  readonly providerSessionId?: string;
+  readonly confidence: CommitOwnerConfidence;
+}
+export interface CommitOwnerResolveResp {
+  readonly requestId: string;
+  readonly commitSha: string;
+  readonly owner?: CommitOwner;
+}
+export interface HistorySearchHit {
+  readonly provider: string;
+  readonly sessionId: string;
+  readonly title?: string;
+  readonly snippet: string;
+  readonly updatedAtMs: number;
+}
+export interface HistorySearchCrossProviderResp {
+  readonly requestId: string;
+  readonly hits: readonly HistorySearchHit[];
+  readonly nextCursor?: string;
+  readonly partial?: boolean;
+}
+export interface WorkloadWindowResp {
+  readonly requestId: string;
+  readonly granted: boolean;
+  readonly windowId?: string;
+  readonly retryAfterMs?: number;
+  readonly reason?: string;
+}
+export interface AccountProfile {
+  readonly id: string;
+  readonly provider: string;
+  readonly label: string;
+  readonly emailHint?: string;
+}
+export interface AccountProfilesListResp {
+  readonly requestId: string;
+  readonly profiles: readonly AccountProfile[];
+  readonly chain?: readonly string[];
+}
+export interface TerminalInputAckSnapshot {
+  readonly sessionId: string;
+  readonly ptyIncarnation: string;
+  readonly inputEpoch: number;
+  readonly acceptedSeq: number;
+  readonly committedSeq: number;
+}

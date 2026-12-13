@@ -6682,6 +6682,13 @@ impl NativeTerminalSurfaceHostState {
         read_session(&self.sessions, session_id, |s| s.attempt_generation)
     }
 
+    /// Remote generation last observed for the native session; `None` for a local session.
+    /// Input written outside the frontend IPC path (e.g. the macOS wheel monitor) must carry it,
+    /// or the daemon refuses the write for a remote session.
+    pub fn session_remote_generation(&self, session_id: &str) -> Option<u64> {
+        read_session(&self.sessions, session_id, |s| s.remote_generation).flatten()
+    }
+
     /// Incarnation currently bound to the native session.
     pub fn session_incarnation(&self, session_id: &str) -> Option<String> {
         read_session(&self.sessions, session_id, |s| s.incarnation.clone()).flatten()
@@ -12160,6 +12167,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         })
         .await
         .expect("send agent state report");
@@ -12238,6 +12246,7 @@ mod tests {
                 state_source: None,
                 outcome: None,
                 kind: None,
+                last_action: None,
             })
             .await
             .expect("send agent state report");
@@ -12323,6 +12332,7 @@ mod tests {
                 state_source: None,
                 outcome: None,
                 kind: None,
+                last_action: None,
             })
             .await
             .expect("send agent state report");
@@ -12362,6 +12372,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         })
         .await
         .expect("send process sighting");
@@ -12438,6 +12449,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         };
 
         // The agent stays "working" across `/new`, so an activity-only change test swallows the

@@ -69,19 +69,19 @@ pub struct LanePullRequestView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PrTarget {
-    repository: RepositorySlug,
-    head_branch: String,
+pub(crate) struct PrTarget {
+    pub(crate) repository: RepositorySlug,
+    pub(crate) head_branch: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RepositorySlug {
+pub(crate) struct RepositorySlug {
     owner: String,
     name: String,
 }
 
 impl RepositorySlug {
-    fn full_name(&self) -> String {
+    pub(crate) fn full_name(&self) -> String {
         format!("{}/{}", self.owner, self.name)
     }
 
@@ -204,7 +204,7 @@ fn is_absent(error: &IpcError) -> bool {
 }
 
 /// Resolves the branch and the project's GitHub origin into one read target.
-fn plan_pr(repo_root: &Path, branch: Option<&str>) -> Result<PrTarget, IpcError> {
+pub(crate) fn plan_pr(repo_root: &Path, branch: Option<&str>) -> Result<PrTarget, IpcError> {
     let head_branch = match branch {
         Some(branch) => validate_branch(branch)?,
         None => current_branch(repo_root)?,
@@ -245,7 +245,7 @@ fn current_branch(repo_root: &Path) -> Result<String, IpcError> {
 /// The charset git accepts in a ref plus a leading-dash rejection: a value that passes here
 /// cannot become a flag (`--repo evil/repo`) or a second command, and it cannot escape the
 /// `--json` read that follows it.
-fn validate_branch(raw: &str) -> Result<String, IpcError> {
+pub(crate) fn validate_branch(raw: &str) -> Result<String, IpcError> {
     let branch = raw.trim();
     let invalid = || {
         IpcError::new(
@@ -391,7 +391,7 @@ impl Capture {
 
 /// What a successful `gh pr view` produced: a document, or the CLI's "no pull requests" answer.
 #[derive(Debug)]
-enum GhOutcome {
+pub(crate) enum GhOutcome {
     Stdout(String),
     NoPullRequest,
 }
@@ -401,7 +401,7 @@ enum GhOutcome {
 /// The deadline is enforced by polling the child (portable across the three desktop targets) and
 /// killing it once it passes, so a hung executable can never hold a blocking worker forever.
 /// Shaped exactly like `ipc/github_issue.rs::run_gh`, which owns the same contract for issues.
-fn run_gh(
+pub(crate) fn run_gh(
     program: &Path,
     args: &[String],
     timeout: Duration,
@@ -617,7 +617,7 @@ const GH_PROGRAM: &str = "gh";
 /// Resolves `gh` through the shared search path rather than the process PATH alone: a GUI-launched
 /// app inherits a minimal PATH on macOS, where a Homebrew or `~/.local/bin` install would be
 /// invisible, while the login shell's PATH is what the user's own terminal resolves against.
-fn resolve_gh_program() -> Result<PathBuf, IpcError> {
+pub(crate) fn resolve_gh_program() -> Result<PathBuf, IpcError> {
     resolve_gh_in(&crate::ipc::agents::search_paths())
 }
 
@@ -739,7 +739,7 @@ fn bound_chars(value: &str, max: usize) -> (String, bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn target(branch: &str) -> PrTarget {
@@ -945,14 +945,33 @@ mod tests {
     }
 
     #[cfg(unix)]
-    mod fixture_gh {
+    pub(crate) mod fixture_gh {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
 
-        fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        /// Installs an executable script without this process ever holding a writable descriptor
+        /// to it.
+        ///
+        /// `std::fs::write` here was the source of a Linux-only `ETXTBSY` (os error 26) flake under
+        /// multi-threaded `cargo test`: while this thread had the script open for writing, another
+        /// test thread forked a child (`git`, another `gh` fixture) that inherited the descriptor.
+        /// `O_CLOEXEC` closes it only at that child's `exec`, so for a moment after this thread
+        /// closed its own copy the inode was still open for writing elsewhere, and `run_gh`'s
+        /// `exec` of it failed with `ExecutableFileBusy`, surfacing as `IoError` instead of the
+        /// asserted code. Writing through a temp file and renaming does not help: the inode, and
+        /// any inherited descriptor to it, are the same. A short-lived `/bin/sh` opens the file in
+        /// its own process instead, so no fork of ours can inherit it, and it has exited (closing
+        /// the file) before the script is ever executed.
+        pub(crate) fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
             let path = dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"")
+                .arg("sh")
+                .arg(format!("#!/bin/sh\n{body}\n"))
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "installing the {name} fixture failed: {status}");
             path
         }
 

@@ -97,6 +97,7 @@ pub mod scrollback_budget;
 pub mod service;
 pub mod session;
 pub mod shell;
+pub mod spawn_env;
 pub mod suspension;
 #[cfg(windows)]
 pub use suspension::windows::install_ownership_verifier;

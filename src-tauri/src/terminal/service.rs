@@ -11,6 +11,146 @@ use tokio::sync::{broadcast, watch};
 /// How long the output of a PTY that ended before its first attach is kept for that attach.
 const UNATTACHED_EXIT_OUTPUT_RETENTION: std::time::Duration = std::time::Duration::from_secs(30);
 
+fn ssh_command_with_pane_env(
+    command: &str,
+    env: &[(String, String)],
+    windows: bool,
+    executor: crate::ssh::runtime::RemoteExecutor,
+) -> String {
+    let mut prefix = String::new();
+    for key in super::spawn_env::STALE_PANE_ENV {
+        if windows {
+            prefix.push_str(&format!("$env:{key}=$null; "));
+        } else {
+            prefix.push_str(&format!("unset {key}; "));
+        }
+    }
+    let hooks = env.iter().find(|(key, _)| key == "GIT_CONFIG_VALUE_0").map(|(_, value)| value);
+    if let Some(hooks) = hooks {
+        if windows {
+            let hooks = crate::ssh::runtime::powershell_data(hooks);
+            prefix.push_str(&format!(
+                "$fxBase=0; $fxCount=$env:GIT_CONFIG_COUNT; \
+                 $fxValid=($null -eq $fxCount) -or ([int]::TryParse($fxCount,[ref]$fxBase) -and $fxBase -ge 0 -and $fxBase -le 2147483645); \
+                 $fxEntries=@(Get-ChildItem Env: | Where-Object {{ $_.Name -like 'GIT_CONFIG_KEY_*' }}).Count; \
+                 $fxValid=$fxValid -and $fxBase -le $fxEntries; \
+                 if ($fxValid) {{ for ($fxI=0;$fxI -lt $fxBase;$fxI++) {{ \
+                 if (-not (Test-Path \"Env:GIT_CONFIG_KEY_$fxI\") -or -not (Test-Path \"Env:GIT_CONFIG_VALUE_$fxI\")) {{ $fxValid=$false; break }} }} }}; \
+                 $fxNext=$fxBase+1; \
+                 if ($fxValid -and -not (Test-Path \"Env:GIT_CONFIG_KEY_$fxBase\") -and -not (Test-Path \"Env:GIT_CONFIG_VALUE_$fxBase\") \
+                 -and -not (Test-Path \"Env:GIT_CONFIG_KEY_$fxNext\") -and -not (Test-Path \"Env:GIT_CONFIG_VALUE_$fxNext\")) {{ \
+                 Set-Item \"Env:GIT_CONFIG_KEY_$fxBase\" 'core.hooksPath'; Set-Item \"Env:GIT_CONFIG_VALUE_$fxBase\" {hooks}; \
+                 Set-Item \"Env:GIT_CONFIG_KEY_$fxNext\" 'notes.rewriteRef'; Set-Item \"Env:GIT_CONFIG_VALUE_$fxNext\" 'refs/notes/ferryx'; \
+                 $env:FERRYX_GIT_CONFIG_START=[string]$fxBase; $env:FERRYX_GIT_CONFIG_LEN='2'; $env:GIT_CONFIG_COUNT=[string]($fxBase+2) }}; "
+            ));
+        } else {
+            let hooks = crate::ssh::direct::quote_posix(hooks);
+            prefix.push_str(&format!(
+                "fx_base=${{GIT_CONFIG_COUNT-0}}; fx_valid=1; \
+                 case \"$fx_base\" in ''|*[!0-9]*) fx_valid=0;; esac; \
+                 [ \"${{#fx_base}}\" -le 9 ] || fx_valid=0; \
+                 if [ \"$fx_valid\" = 1 ]; then \
+                 fx_base=$(printf '%s' \"$fx_base\" | command awk '{{printf \"%.0f\", $0+0}}'); \
+                 fx_entries=$(env | command awk '/^GIT_CONFIG_KEY_[0-9]+=/ {{n++}} END {{print n+0}}'); \
+                 [ \"$fx_base\" -le \"$fx_entries\" ] || fx_valid=0; \
+                 fx_i=0; while [ \"$fx_valid\" = 1 ] && [ \"$fx_i\" -lt \"$fx_base\" ]; do \
+                 printenv \"GIT_CONFIG_KEY_$fx_i\" >/dev/null && printenv \"GIT_CONFIG_VALUE_$fx_i\" >/dev/null || fx_valid=0; fx_i=$((fx_i+1)); done; \
+                 fx_next=$((fx_base+1)); \
+                 for fx_i in \"$fx_base\" \"$fx_next\"; do \
+                 if printenv \"GIT_CONFIG_KEY_$fx_i\" >/dev/null || printenv \"GIT_CONFIG_VALUE_$fx_i\" >/dev/null; then fx_valid=0; fi; done; \
+                 if [ \"$fx_valid\" = 1 ]; then \
+                 export \"GIT_CONFIG_KEY_$fx_base=core.hooksPath\" \"GIT_CONFIG_VALUE_$fx_base=\"{hooks} \
+                 \"GIT_CONFIG_KEY_$fx_next=notes.rewriteRef\" \"GIT_CONFIG_VALUE_$fx_next=refs/notes/ferryx\" \
+                 FERRYX_GIT_CONFIG_START=\"$fx_base\" FERRYX_GIT_CONFIG_LEN=2 GIT_CONFIG_COUNT=$((fx_base+2)); fi; fi; \
+                 unset fx_base fx_valid fx_entries fx_i fx_next; "
+            ));
+        }
+    }
+    for (key, value) in env {
+        if key.starts_with("GIT_CONFIG_") || matches!(key.as_str(), "FERRYX_GIT_CONFIG_START" | "FERRYX_GIT_CONFIG_LEN") {
+            continue;
+        }
+        if windows {
+            let value = crate::ssh::runtime::powershell_data(value);
+            if key == "PATH" {
+                prefix.push_str(&format!("$env:PATH={value}+';'+$env:PATH; "));
+            } else {
+                prefix.push_str(&format!("$env:{key}={value}; "));
+            }
+        } else {
+            let value = crate::ssh::direct::quote_posix(value);
+            if key == "PATH" {
+                prefix.push_str(&format!("export PATH={value}${{PATH:+:\"$PATH\"}}; "));
+            } else {
+                prefix.push_str(&format!("export {key}={value}; "));
+            }
+        }
+    }
+    if windows {
+        return executor.command_mode(&format!("{prefix}& {command}"), true);
+    }
+    // `shell_plan` hands ssh a command already wrapped as `sh -c '<script>'`. The pane setup
+    // above is POSIX syntax, so it belongs *inside* a wrapper: ssh passes the whole string to
+    // the remote user's login shell, and a fish, csh or tcsh login shell cannot parse
+    // `unset`/`export` outside the quotes. `executor.command` applies `quote_posix` to the
+    // combined text, which round-trips the existing wrapper exactly.
+    executor.command(&format!("{prefix}{command}"))
+}
+
+#[cfg(all(test, unix))]
+mod pane_shell_env_tests {
+    use super::*;
+
+    #[test]
+    fn ssh_shell_appends_to_remote_git_config_and_preserves_path() {
+        let inputs = super::super::spawn_env::PaneEnvInputs {
+            agent_integration_enabled: true,
+            git_shim_dir: Some("/remote/shim".into()),
+            real_git_path: Some("/usr/bin/git".into()),
+            git_hooks_dir: Some("/remote/hooks with space".into()),
+            attribution_bin: Some("/remote/helper".into()),
+            ..Default::default()
+        };
+        let env = super::super::spawn_env::compose_pane_env(&[], &inputs, false).env;
+        let script = "printf '%s\\n' \"$GIT_CONFIG_COUNT\" \"$GIT_CONFIG_KEY_0\" \"$GIT_CONFIG_VALUE_1\" \"$GIT_CONFIG_KEY_2\" \"$GIT_CONFIG_VALUE_2\" \"$FERRYX_GIT_CONFIG_START\" \"$PATH\" \"${FERRYX_GIT_SHIM_DEPTH-unset}\"";
+        let wrapped = crate::ssh::runtime::RemoteExecutor::Sh.command(script);
+        let command = ssh_command_with_pane_env(
+            &wrapped, &env, false, crate::ssh::runtime::RemoteExecutor::Sh,
+        );
+        // The POSIX setup runs inside `sh -c '<script>'`; the login shell only parses the wrapper.
+        assert!(command.starts_with("sh -c '"), "{command}");
+        assert!(command.ends_with('\''), "{command}");
+        let output = std::process::Command::new("/bin/sh").arg("-c").arg(command)
+            .env_clear().env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "user.key").env("GIT_CONFIG_VALUE_0", "first")
+            .env("GIT_CONFIG_KEY_1", "other.key").env("GIT_CONFIG_VALUE_1", "second")
+            .env("FERRYX_GIT_SHIM_DEPTH", "7").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "4\nuser.key\nsecond\ncore.hooksPath\n/remote/hooks with space\n2\n/remote/shim:/usr/bin:/bin\nunset\n");
+    }
+
+    #[test]
+    fn ssh_shell_leaves_malformed_remote_git_config_untouched() {
+        let inputs = super::super::spawn_env::PaneEnvInputs {
+            git_hooks_dir: Some("/remote/hooks".into()), ..Default::default()
+        };
+        let env = super::super::spawn_env::compose_pane_env(&[], &inputs, false).env;
+        let script = "printf '%s\\n' \"$GIT_CONFIG_COUNT\" \"$GIT_CONFIG_KEY_0\" \"${FERRYX_GIT_CONFIG_START-unset}\"";
+        let wrapped = crate::ssh::runtime::RemoteExecutor::Sh.command(script);
+        let command = ssh_command_with_pane_env(
+            &wrapped, &env, false, crate::ssh::runtime::RemoteExecutor::Sh,
+        );
+        assert!(command.starts_with("sh -c '"), "{command}");
+        let output = std::process::Command::new("/bin/sh").arg("-c").arg(command)
+            .env_clear().env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_COUNT", "abc").env("GIT_CONFIG_KEY_0", "user.key")
+            .output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "abc\nuser.key\nunset\n");
+    }
+}
+
 /// Ends a local session's output stream at PTY EOF. A command that exited before anyone
 /// attached keeps its output for the first attach (which a spawn's caller issues right after
 /// the spawn returns), bounded by `UNATTACHED_EXIT_OUTPUT_RETENTION`.
@@ -836,6 +976,24 @@ impl TerminalService {
         Ok(self.register_output(session_id, pty_rx, cols, rows))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_in_worktree_resolved_with_pane_env(
+        &self,
+        session_id: String,
+        cmd: CommandBuilder,
+        cols: u16,
+        rows: u16,
+        canonical_worktree: PathBuf,
+        workspace_id: Option<String>,
+        vault_env: Option<crate::terminal::pty::VaultSessionEnv>,
+        pane_env: super::spawn_env::PaneEnvInputs,
+    ) -> Result<(String, watch::Receiver<()>), PtyError> {
+        let (session_id, pty_rx) = self.pty_manager.spawn_in_worktree_resolved_with_pane_env(
+            session_id, cmd, cols, rows, canonical_worktree, workspace_id, vault_env, pane_env,
+        )?;
+        Ok(self.register_output(session_id, pty_rx, cols, rows))
+    }
+
     #[cfg(test)]
     pub(crate) fn spawn_resolved_with_id(
         &self,
@@ -860,6 +1018,22 @@ impl TerminalService {
         rows: u16,
         state_endpoint: Option<&crate::ssh::state_bridge::StateEndpoint>,
     ) -> Result<(String, watch::Receiver<()>), PtyError> {
+        self.spawn_ssh_with_pane_env(host, environment, remote_root, cols, rows, state_endpoint,
+            super::spawn_env::PaneEnvInputs::default())
+    }
+
+    /// Inputs contain remote staged paths, never paths from the local daemon.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_ssh_with_pane_env(
+        &self,
+        host: &crate::ssh::SshHost,
+        environment: &crate::ssh::runtime::RemoteEnvironment,
+        remote_root: &str,
+        cols: u16,
+        rows: u16,
+        state_endpoint: Option<&crate::ssh::state_bridge::StateEndpoint>,
+        mut pane_env: super::spawn_env::PaneEnvInputs,
+    ) -> Result<(String, watch::Receiver<()>), PtyError> {
         let session_id = uuid::Uuid::new_v4().to_string();
         // With the integration turned off the pane gets no socket forward and no state endpoint.
         let agent_sock = crate::daemon::server::agent_state_socket_path();
@@ -869,7 +1043,7 @@ impl TerminalService {
             if has_sock { Some(&agent_sock) } else { None },
             state_endpoint,
         );
-        let plan = crate::ssh::operations::shell_plan(
+        let mut plan = crate::ssh::operations::shell_plan(
             host,
             environment,
             remote_root,
@@ -878,6 +1052,12 @@ impl TerminalService {
             state_endpoint,
         )
         .map_err(|e| PtyError::Other(e.to_string()))?;
+        pane_env.agent_integration_enabled = self.pty_manager.agent_integration_enabled();
+        let windows = environment.platform == crate::ssh::runtime::RemotePlatform::Windows;
+        let composed = super::spawn_env::compose_pane_env(&[], &pane_env, windows);
+        if let Some(command) = plan.args.last_mut() {
+            *command = ssh_command_with_pane_env(command, &composed.env, windows, environment.executor);
+        }
         let mut cmd = CommandBuilder::new(&plan.program);
         cmd.args(&plan.args);
         for (key, value) in crate::ssh::password::environment(&plan.args)

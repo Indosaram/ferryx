@@ -3,12 +3,37 @@ use super::*;
 /// The hub directory: the directory of the hub database this daemon opens (the open hub's,
 /// else the configured one before it opened).
 pub(super) fn daemon_hub_dir() -> std::path::PathBuf {
-    let database = match supervisor_launch() {
-        Some(launch) => launch.config.database_path.clone(),
-        None => HubConfig::load().ok().and_then(|config| config.database_path),
+    hub_database_path().parent().map(std::path::Path::to_path_buf).unwrap_or_default()
+}
+
+/// The hub database: the open hub's, else the configured one, else the default. Blocking when
+/// no hub is open in this process (reads the hub config).
+pub fn hub_database_path() -> std::path::PathBuf {
+    match supervisor_launch() {
+        Some(launch) => hub_database(&launch.config),
+        None => hub_database(&HubConfig::load().unwrap_or_default()),
     }
-    .unwrap_or_else(ferryx_hub::hub::default_database_path);
-    database.parent().map(std::path::Path::to_path_buf).unwrap_or_default()
+}
+
+/// A hub database pool for an operator command: the open hub's own pool when this process
+/// opened it, else a one-connection pool over the existing hub database, never created or
+/// migrated here (the desktop process reading the daemon's hub).
+pub async fn operator_hub_pool() -> Result<ferryx_hub::goals::SqlitePool, String> {
+    if let Some(launch) = supervisor_launch() {
+        return Ok(launch.hub.pool.clone());
+    }
+    let path = tokio::task::spawn_blocking(hub_database_path)
+        .await
+        .map_err(|error| format!("hub database path: {error}"))?;
+    ferryx_hub::storage::connect_existing(&path)
+        .await
+        .map_err(|error| format!("hub database {}: {error}", path.display()))
+}
+
+/// The agent control over this machine's daemon socket, for an operator command run outside
+/// the daemon. Reads only: a send through it would never be confirmed (no in-process observer).
+pub fn operator_agent_control() -> Arc<dyn AgentControl> {
+    Arc::new(DaemonBridge::new(DaemonClient::new(), None))
 }
 
 /// First-rollout adoption (plan todo 13): the first time this daemon learns another machine

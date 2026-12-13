@@ -1,6 +1,13 @@
 import { useState } from "react";
-import { Bell, GitBranch, Globe, LogOut, Mail, Plus, Server } from "lucide-react";
+import { Bell, Eye, GitBranch, GitMerge, GitPullRequest, Globe, LogOut, Mail, Plus, Server } from "lucide-react";
+import { GIT_ACTION_LABEL, type WriteAction } from "../../components/GitLandingConfirmModal";
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
+
+const GIT_ACTIONS: readonly { action: WriteAction; icon: typeof GitMerge }[] = [
+  { action: "prCreate", icon: GitPullRequest },
+  { action: "prMergeSquash", icon: GitMerge },
+  { action: "land", icon: GitMerge },
+];
 
 /**
  * Phone overflow action sheet (plan todo 7f): exposes secondary actions like new terminal,
@@ -18,6 +25,10 @@ export interface MobileOverflowSheetProps {
   onOpenMail?: () => void;
   mailUnreadCount?: number;
   onOpenPhoneAlerts?: () => void;
+  /** Opens the dev-server preview of the connected computer. */
+  onOpenPreview?: () => void;
+  /** Starts a confirmed git write (PR create, squash merge, Land) on the current worktree. */
+  onGitAction?: (action: WriteAction) => void;
   onSignOut?: () => void;
   connectionLabel?: string;
   buildStamp?: string;
@@ -34,6 +45,8 @@ export function MobileOverflowSheet({
   onOpenMail,
   mailUnreadCount,
   onOpenPhoneAlerts,
+  onOpenPreview,
+  onGitAction,
   onSignOut,
   connectionLabel,
   buildStamp,
@@ -131,6 +144,34 @@ export function MobileOverflowSheet({
           testId="overflow-action-phone-alerts"
         />
       ) : null}
+
+      {onOpenPreview ? (
+        <MobileSheetItem
+          icon={Eye}
+          label="Preview dev server"
+          onSelect={() => {
+            onOpenPreview();
+            changeOpen(false);
+          }}
+          testId="overflow-action-preview"
+        />
+      ) : null}
+
+      {onGitAction
+        ? GIT_ACTIONS.map(({ action, icon }) => (
+            <MobileSheetItem
+              key={action}
+              icon={icon}
+              label={GIT_ACTION_LABEL[action]}
+              disabled={disabled}
+              onSelect={() => {
+                onGitAction(action);
+                changeOpen(false);
+              }}
+              testId={`overflow-action-git-${action}`}
+            />
+          ))
+        : null}
 
       {onSignOut ? (
         <div className="mt-1 border-t border-chat-border pt-1">

@@ -884,6 +884,10 @@ pub struct RemoteGatewayState {
     /// The daemon's paired-host service, set once by the daemon. The HTTP gateway forwards a
     /// paired computer's stop or decision answer through it in-process, as the calling device.
     paired_hosts: RwLock<Option<crate::paired_host::service::PairedHostService>>,
+    /// The daemon's watcher over its paired hosts' agent sessions, set once at boot. The panel and
+    /// fleet routes read paired sessions from it whether or not a hub runs. Held weakly: the
+    /// daemon owns it, and a gateway that outlives the daemon must not keep its feed open.
+    paired_fleet: RwLock<Option<std::sync::Weak<crate::paired_host::fleet_watcher::PairedFleetWatcher>>>,
     /// The daemon generation's vault broker slot, set once by the daemon.
     ///
     /// Every `vaultSyncV1` route needs it: enrollment and sync are owner operations, and the
@@ -1288,6 +1292,7 @@ impl RemoteGatewayState {
             admission_controller: Arc::new(AdmissionController::new()),
             browser_service_epoch: AtomicU64::new(1),
             paired_hosts: RwLock::new(None),
+            paired_fleet: RwLock::new(None),
             snapshot_cache: RwLock::new(None),
             snapshot_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
@@ -1305,6 +1310,17 @@ impl RemoteGatewayState {
 
     pub(crate) fn paired_hosts(&self) -> Option<crate::paired_host::service::PairedHostService> {
         self.paired_hosts.read().clone()
+    }
+
+    pub(crate) fn set_paired_fleet(
+        &self,
+        watcher: &Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher>,
+    ) {
+        *self.paired_fleet.write() = Some(Arc::downgrade(watcher));
+    }
+
+    pub(crate) fn paired_fleet(&self) -> Option<Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher>> {
+        self.paired_fleet.read().as_ref().and_then(std::sync::Weak::upgrade)
     }
 
     #[cfg(test)]
@@ -1605,8 +1621,13 @@ impl RemoteGatewayState {
     /// decision (`decision: null`) re-arms its session. A `panel.session` frame that takes the
     /// session out of `needsYou` withdraws its held push. Returns how many sends were made now.
     pub async fn handle_panel_frame(self: &Arc<Self>, frame: &serde_json::Value) -> usize {
-        use ferryx_hub::supervisor::push_policy::{classify_frame, PanelFrame};
-        match classify_frame(frame) {
+        use ferryx_hub::supervisor::push_policy::{classify_attention_edge, classify_frame, PanelFrame};
+        // A session frame can carry a finished/error attention edge as well as leave needsYou.
+        let edge_sends = match classify_attention_edge(frame) {
+            Some(edge) => self.push_attention(&edge, std::time::Instant::now()).await,
+            None => 0,
+        };
+        edge_sends + match classify_frame(frame) {
             PanelFrame::Ignore => 0,
             PanelFrame::Resolved { session_ref } => {
                 self.decision_gate.resolved(&session_ref);
@@ -1671,7 +1692,7 @@ impl RemoteGatewayState {
             .store
             .list_subscriptions()
             .into_iter()
-            .filter(|sub| crate::remote::push::PushKind::Decision.wanted_by(sub))
+            .filter(|sub| crate::remote::push::PushKind::Decision.wanted_by(sub, None))
             .filter(|sub| self.auth_manager.live_device(&sub.device_id).is_some())
             .collect();
         let apns = self.push.apns().await;
@@ -1712,6 +1733,261 @@ impl RemoteGatewayState {
     /// A paired client reports whether it shows the panel (sent on show, hide and a heartbeat).
     pub fn set_panel_visible(&self, device_id: &str, visible: bool) {
         self.panel_presence.report(device_id, visible, std::time::Instant::now());
+    }
+
+    /// [`Self::set_panel_visible`] plus the client's capture and privacy state (the
+    /// `panel-presence` payload's `screenCaptured` and `privacySilence`). Either one suppresses
+    /// every alert surface for that device.
+    pub fn set_panel_presence(&self, device_id: &str, visible: bool, guard: crate::notification::capture_guard::CaptureGuard) {
+        let now = std::time::Instant::now();
+        self.panel_presence.report(device_id, visible, now);
+        self.panel_presence.report_flags(device_id, guard.presence_flags());
+    }
+
+    /// What one recipient device looks like to alert arbitration at `now`.
+    fn recipient_presence(
+        &self,
+        device_id: &str,
+        muted: bool,
+        loudness: Option<crate::remote::push::AlertLoudness>,
+        now: std::time::Instant,
+    ) -> crate::remote::push::RecipientPresence {
+        let flags = self.panel_presence.flags(device_id);
+        crate::remote::push::RecipientPresence {
+            muted,
+            foreground: self.panel_presence.viewer_shown(device_id, now),
+            screen_captured: flags.screen_captured,
+            privacy_silence: flags.privacy_silence,
+            loudness,
+        }
+    }
+
+    /// A finished-turn or error edge (policy A6): each subscription that wants the kind and may
+    /// see the session gets the one surface the hub arbitration picks for this episode, a
+    /// foreground chip or a background push, never both. Background pushes share the
+    /// per-subscription batch window. Returns the background sends made now.
+    pub(crate) async fn push_attention(
+        self: &Arc<Self>,
+        edge: &ferryx_hub::supervisor::push_policy::AttentionEdge,
+        now: std::time::Instant,
+    ) -> usize {
+        use crate::remote::push::{AlertSurface, PushKind};
+        use ferryx_hub::supervisor::push_policy::{HeldAlert, WindowVerdict};
+        let kind = PushKind::from_alert_kind(edge.kind);
+        let muted = self.push.store.is_session_muted(&edge.session_ref);
+        let desktop_focused = self.desktop_window_focus_suppresses_push();
+        let machine_owned = self.ref_is_machine_owned(&edge.session_ref);
+        let mut chips = 0usize;
+        let mut web = Vec::new();
+        for sub in self.push.store.list_subscriptions() {
+            if !kind.wanted_by(&sub, edge.turn_duration_ms) {
+                continue;
+            }
+            let Some(device) = self.auth_manager.live_device(&sub.device_id) else { continue };
+            if !device_sees_session(&device, machine_owned) {
+                continue;
+            }
+            web.push(sub);
+        }
+        let apns = self.push.apns().await;
+        let mut apns_subs = Vec::new();
+        if apns.is_some() {
+            for sub in self.push.store.list_apns() {
+                if !kind.wanted_by_apns(&sub, edge.turn_duration_ms) {
+                    continue;
+                }
+                let Some(device) = self.auth_manager.live_device(&sub.device_id) else { continue };
+                if device_sees_session(&device, machine_owned) {
+                    apns_subs.push(sub);
+                }
+            }
+        }
+        let held = || HeldAlert {
+            episode_id: edge.episode_id.clone(),
+            session_ref: edge.session_ref.clone(),
+            kind: edge.kind,
+            turn_duration_ms: edge.turn_duration_ms,
+        };
+        let mut web_now = Vec::new();
+        let mut apns_now = Vec::new();
+        let mut flushes = Vec::new();
+        // One chip per device: a device holding both a Web Push and an APNs subscription still
+        // shows the episode once in its open app.
+        let mut chipped = std::collections::HashSet::new();
+        for sub in web {
+            let key = web_alert_key(&sub.endpoint);
+            let presence = self.recipient_presence(&sub.device_id, muted, sub.loudness.get(kind), now);
+            match self.decision_gate.claim_alert_surface(&edge.episode_id, &key, &presence, desktop_focused, edge.kind) {
+                AlertSurface::Suppress { .. } => {}
+                AlertSurface::ForegroundChip => {
+                    if chipped.insert(sub.device_id.clone()) {
+                        self.publish_alert_chip(&sub.device_id, kind, &edge.session_ref);
+                        chips += 1;
+                    }
+                }
+                AlertSurface::BackgroundPush { .. } => match self.decision_gate.alert_window(&key, held(), now) {
+                    WindowVerdict::Send => web_now.push(sub),
+                    WindowVerdict::Held { flush_in } => flushes.extend(flush_in.map(|wait| (key, wait))),
+                },
+            }
+        }
+        for sub in apns_subs {
+            let key = apns_alert_key(&sub.token);
+            let presence = self.recipient_presence(&sub.device_id, muted, sub.loudness.get(kind), now);
+            match self.decision_gate.claim_alert_surface(&edge.episode_id, &key, &presence, desktop_focused, edge.kind) {
+                AlertSurface::Suppress { .. } => {}
+                AlertSurface::ForegroundChip => {
+                    if chipped.insert(sub.device_id.clone()) {
+                        self.publish_alert_chip(&sub.device_id, kind, &edge.session_ref);
+                        chips += 1;
+                    }
+                }
+                AlertSurface::BackgroundPush { .. } => match self.decision_gate.alert_window(&key, held(), now) {
+                    WindowVerdict::Send => apns_now.push(sub),
+                    WindowVerdict::Held { flush_in } => flushes.extend(flush_in.map(|wait| (key, wait))),
+                },
+            }
+        }
+        for (key, wait) in flushes {
+            let state = Arc::downgrade(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                if let Some(state) = state.upgrade() {
+                    state.flush_alert_batch(&key, std::time::Instant::now()).await;
+                }
+            });
+        }
+        tracing::debug!(chips, kind = kind.state(), "attention alert arbitrated");
+        let refs = [edge.session_ref.clone()];
+        let mut sends = 0;
+        for sub in &web_now {
+            sends += self.send_attention_web(sub, kind, &refs).await;
+        }
+        if let Some(sender) = &apns {
+            for sub in &apns_now {
+                sends += self.send_attention_apns(sender, sub, kind, &refs).await;
+            }
+        }
+        sends
+    }
+
+    /// Sends what one subscription's batch window held. An alert whose session was muted, whose
+    /// kind the subscription no longer wants (preferences changed during the window), or whose
+    /// recipient is now capturing, silenced or in the foreground, is dropped: its surface
+    /// was already claimed as a background push, so it is never re-surfaced as a chip.
+    pub(crate) async fn flush_alert_batch(&self, key: &str, now: std::time::Instant) -> usize {
+        use crate::remote::push::PushKind;
+        let held = self.decision_gate.take_held_alerts(key, now);
+        if held.is_empty() {
+            return 0;
+        }
+        let web = self.push.store.list_subscriptions().into_iter().find(|sub| web_alert_key(&sub.endpoint) == key);
+        let apns = self.push.store.list_apns().into_iter().find(|sub| apns_alert_key(&sub.token) == key);
+        let Some(device_id) = web.as_ref().map(|sub| sub.device_id.clone()).or_else(|| apns.as_ref().map(|sub| sub.device_id.clone())) else {
+            return 0;
+        };
+        let presence = self.recipient_presence(&device_id, false, None, now);
+        if presence.foreground || presence.screen_captured || presence.privacy_silence {
+            return 0;
+        }
+        let held: Vec<_> = held
+            .into_iter()
+            .filter(|alert| !self.push.store.is_session_muted(&alert.session_ref))
+            .collect();
+        // One notification per kind: errors and finished turns keep their own severity.
+        let mut sends = 0;
+        for kind in [PushKind::Error, PushKind::Finished] {
+            let refs = |wanted: &dyn Fn(Option<u64>) -> bool| -> Vec<String> {
+                held.iter()
+                    .filter(|alert| PushKind::from_alert_kind(alert.kind) == kind && wanted(alert.turn_duration_ms))
+                    .map(|alert| alert.session_ref.clone())
+                    .collect()
+            };
+            if let Some(sub) = &web {
+                let refs = refs(&|ms| kind.wanted_by(sub, ms));
+                if !refs.is_empty() {
+                    sends += self.send_attention_web(sub, kind, &refs).await;
+                }
+            }
+            if let Some(sub) = &apns {
+                let refs = refs(&|ms| kind.wanted_by_apns(sub, ms));
+                if !refs.is_empty() {
+                    if let Some(sender) = self.push.apns().await {
+                        sends += self.send_attention_apns(&sender, sub, kind, &refs).await;
+                    }
+                }
+            }
+        }
+        sends
+    }
+
+    async fn attention_labels(&self, refs: &[String]) -> (String, Option<String>) {
+        use ferryx_hub::supervisor::panel_contract::SessionRef;
+        match refs {
+            [only] => {
+                let backend = SessionRef::parse(only)
+                    .map(|parsed| parsed.backend_session_id().to_string())
+                    .unwrap_or_else(|_| only.clone());
+                self.push_labels(&backend).await
+            }
+            _ => (String::new(), None),
+        }
+    }
+
+    async fn send_attention_web(
+        &self,
+        sub: &crate::remote::push::StoredSubscription,
+        kind: crate::remote::push::PushKind,
+        refs: &[String],
+    ) -> usize {
+        let (agent, worktree) = self.attention_labels(refs).await;
+        let notification = crate::remote::push::attention_notification(kind, refs, &agent, worktree.as_deref());
+        if let crate::remote::push::SendOutcome::Failed(error) = self.push.send(sub, &notification).await {
+            tracing::warn!("attention push failed: {error}");
+        }
+        1
+    }
+
+    async fn send_attention_apns(
+        &self,
+        sender: &crate::remote::apns::SharedApns,
+        sub: &crate::remote::apns::ApnsSubscription,
+        kind: crate::remote::push::PushKind,
+        refs: &[String],
+    ) -> usize {
+        let (agent, worktree) = self.attention_labels(refs).await;
+        let notification = crate::remote::push::attention_notification(kind, refs, &agent, worktree.as_deref());
+        if let crate::remote::push::SendOutcome::Failed(error) = self.push.send_apns(sender, sub, &notification).await {
+            tracing::warn!("attention push failed: {error}");
+        }
+        1
+    }
+
+    /// The foreground surface: an in-app chip event for the recipient device's open app, on the
+    /// machine event stream. It names the kind, the session and its canonical link, nothing more.
+    fn publish_alert_chip(&self, device_id: &str, kind: crate::remote::push::PushKind, session_ref: &str) {
+        let Some(services) = &self.machine_services else { return };
+        services.workspaces.machine_events.publish(
+            "alertChip",
+            None,
+            None,
+            serde_json::json!({
+                "deviceId": device_id,
+                "kind": kind.state(),
+                "sessionRef": session_ref,
+                "url": ferryx_hub::supervisor::push_policy::session_deep_link(session_ref),
+            }),
+        );
+    }
+
+    /// Whether a session ref (or a bare session id) is machine-owned, as the push visibility
+    /// rule needs it.
+    fn ref_is_machine_owned(&self, session_ref: &str) -> bool {
+        use ferryx_hub::supervisor::panel_contract::SessionRef;
+        match SessionRef::parse(session_ref) {
+            Ok(parsed) => self.session_ref_is_machine_owned(&parsed),
+            Err(_) => self.session_is_machine_owned(session_ref),
+        }
     }
 
     /// The decision push policy (hub `push_policy`): not muted, a card this session has not
@@ -1799,7 +2075,7 @@ impl RemoteGatewayState {
             .collect();
         let mut targets = Vec::new();
         for sub in self.push.store.list_subscriptions() {
-            if !crate::remote::push::PushKind::Decision.wanted_by(&sub) {
+            if !crate::remote::push::PushKind::Decision.wanted_by(&sub, None) {
                 continue;
             }
             let Some(device) = self.auth_manager.live_device(&sub.device_id) else {
@@ -2155,6 +2431,16 @@ fn install_agent_stamp_persistence(
 #[cfg(test)]
 #[path = "agent_observation_journal_tests.rs"]
 mod agent_observation_journal_tests;
+
+/// The batch-window and surface key of a Web Push subscription.
+fn web_alert_key(endpoint: &str) -> String {
+    format!("web:{endpoint}")
+}
+
+/// The batch-window and surface key of an APNs registration.
+fn apns_alert_key(token: &str) -> String {
+    format!("apns:{token}")
+}
 
 /// The `/api/v1/sessions` visibility rule applied to pushes: a Machine-scope Control device
 /// sees machine-owned sessions; a Mirror device sees mirrored (desktop) sessions only.

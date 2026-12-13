@@ -6,7 +6,13 @@ import { useNativeTerminalVisibilityState, resetNativeTerminalVisibilityForTests
 import { RemoteSidebar } from "../../remote/RemoteSidebar";
 import { sidebarModelFixture } from "../../remote/remoteSidebarTestUtils";
 import { SidebarWorktreeRow } from "./SidebarWorktreeRow";
-import { SidebarHoverCardDndMonitor, SidebarHoverCardProvider, useSidebarHoverCardTrigger } from "./SidebarHoverCard";
+import { setNativeTerminalDomOverlayInput } from "../../lib/tauri";
+import {
+  SidebarHoverCardDndMonitor,
+  SidebarHoverCardProvider,
+  useSidebarHoverCardTrigger,
+  type SidebarHoverPreload,
+} from "./SidebarHoverCard";
 
 const platform = vi.hoisted(() => ({ mac: false }));
 vi.mock("../../lib/shortcuts", () => ({ isMacShortcutPlatform: () => platform.mac }));
@@ -21,8 +27,8 @@ class BoundaryObserver {
   disconnect() { resizeCallbacks.delete(this.callback); }
 }
 
-function Trigger({ id = "first", disabled = false }: { id?: string; disabled?: boolean }) {
-  const props = useSidebarHoverCardTrigger({ id, disabled, payload: {
+function Trigger({ id = "first", disabled = false, onPreload }: { id?: string; disabled?: boolean; onPreload?: SidebarHoverPreload }) {
+  const props = useSidebarHoverCardTrigger({ id, disabled, onPreload, payload: {
     title: `${id} full name`, hostLabel: "Build machine", hostPlatform: "linux",
     hostConnectivity: "online", activityLabel: "Running", detail: `/repo/${id}/full/path`,
   } });
@@ -36,6 +42,11 @@ function Harness({ disabled = false, nested = false }: { disabled?: boolean; nes
   const rows = <><Trigger /><Trigger id="second" /><Trigger id="overlay" disabled /><Visibility /></>;
   return <SidebarHoverCardProvider disabled={disabled}><div data-sidebar-boundary="true">
     {nested ? <SidebarHoverCardProvider>{rows}</SidebarHoverCardProvider> : rows}
+  </div></SidebarHoverCardProvider>;
+}
+function PreloadHarness({ first, second, disabled = false }: { first: SidebarHoverPreload; second: SidebarHoverPreload; disabled?: boolean }) {
+  return <SidebarHoverCardProvider disabled={disabled}><div data-sidebar-boundary="true">
+    <Trigger onPreload={first} /><Trigger id="second" onPreload={second} /><Visibility />
   </div></SidebarHoverCardProvider>;
 }
 function keyboardFocus(button: HTMLElement) {
@@ -222,6 +233,77 @@ describe("shared sidebar hover card", () => {
     expect(row.querySelector("[title]")).toBeNull();
     keyboardFocus(row);
     expect(screen.getByRole("tooltip")).toHaveTextContent("SSH");
+  });
+});
+
+describe("50ms hover preload", () => {
+  it("fires one data preload at exactly 50ms and never attaches a native surface", () => {
+    const release = vi.fn();
+    const first = vi.fn<SidebarHoverPreload>(() => release);
+    render(<PreloadHarness first={first} second={vi.fn()} />);
+    // <Visibility /> subscribes on mount and reports the initial `false` owner state once.
+    vi.mocked(setNativeTerminalDomOverlayInput).mockClear();
+    const row = screen.getByRole("button", { name: "first" });
+    hover(row);
+    act(() => vi.advanceTimersByTime(49));
+    expect(first).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1));
+    expect(first).toHaveBeenCalledOnce();
+    const signal = first.mock.calls[0][0];
+    expect(signal.aborted).toBe(false);
+    act(() => vi.advanceTimersByTime(400));
+    expect(first).toHaveBeenCalledOnce();
+    expect(JSON.parse(screen.getByTestId("visibility").textContent!)).toEqual({ visible: true, interactive: true });
+    expect(setNativeTerminalDomOverlayInput).not.toHaveBeenCalled();
+    fireEvent.pointerLeave(row);
+    expect(signal.aborted).toBe(true);
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it("cancels row A when the pointer reaches row B within 30ms so only B preloads", () => {
+    const first = vi.fn<SidebarHoverPreload>();
+    const second = vi.fn<SidebarHoverPreload>();
+    render(<PreloadHarness first={first} second={second} />);
+    hover(screen.getByRole("button", { name: "first" }));
+    act(() => vi.advanceTimersByTime(30));
+    fireEvent.pointerLeave(screen.getByRole("button", { name: "first" }));
+    hover(screen.getByRole("button", { name: "second" }));
+    act(() => vi.advanceTimersByTime(49));
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1));
+    expect(first).not.toHaveBeenCalled();
+    expect(second).toHaveBeenCalledOnce();
+  });
+
+  it("keeps at most one live slot, aborting A before B starts even without a pointer leave", () => {
+    const signals: Array<{ id: string; signal: AbortSignal }> = [];
+    const record = (id: string): SidebarHoverPreload => (signal) => { signals.push({ id, signal }); };
+    render(<PreloadHarness first={record("first")} second={record("second")} />);
+    hover(screen.getByRole("button", { name: "first" }));
+    act(() => vi.advanceTimersByTime(50));
+    hover(screen.getByRole("button", { name: "second" }));
+    expect(signals.map((entry) => [entry.id, entry.signal.aborted])).toEqual([["first", true]]);
+    act(() => vi.advanceTimersByTime(50));
+    expect(signals.map((entry) => entry.id)).toEqual(["first", "second"]);
+    expect(signals.filter((entry) => !entry.signal.aborted)).toHaveLength(1);
+  });
+
+  it("ignores touch and disabled providers, and releases on unmount", () => {
+    const first = vi.fn<SidebarHoverPreload>();
+    const view = render(<PreloadHarness first={first} second={vi.fn()} />);
+    hover(screen.getByRole("button", { name: "first" }), "touch");
+    act(() => vi.advanceTimersByTime(100));
+    expect(first).not.toHaveBeenCalled();
+    view.rerender(<PreloadHarness first={first} second={vi.fn()} disabled />);
+    hover(screen.getByRole("button", { name: "first" }));
+    act(() => vi.advanceTimersByTime(100));
+    expect(first).not.toHaveBeenCalled();
+    view.rerender(<PreloadHarness first={first} second={vi.fn()} />);
+    hover(screen.getByRole("button", { name: "first" }));
+    view.unmount();
+    act(() => vi.advanceTimersByTime(100));
+    expect(first).not.toHaveBeenCalled();
   });
 });
 

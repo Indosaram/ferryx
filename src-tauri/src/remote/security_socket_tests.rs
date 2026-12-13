@@ -1095,6 +1095,98 @@ async fn ssh_reconnect_safety_web_grid_status_input_probe() {
     ssh_input_probe("/api/v1/terminal/session?render=grid").await;
 }
 
+/// Reads raw-socket frames until a control frame of `kind`, keeping the terminal output passed on
+/// the way; any other control frame first is a failure.
+async fn control_frame(socket: &mut tokio::net::TcpStream, kind: &str) -> (serde_json::Value, String) {
+    let mut output = String::new();
+    loop {
+        match frame(socket).await {
+            ServerWebSocketFrame::Text(text) => {
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["type"], kind, "unexpected control frame: {value}");
+                return (value, output);
+            }
+            ServerWebSocketFrame::Binary(bytes) => output.push_str(&String::from_utf8_lossy(&bytes)),
+            ServerWebSocketFrame::Close => panic!("socket closed before {kind}"),
+        }
+    }
+}
+
+fn sequenced_write(generation: &str, data: &str, client: &str, incarnation: &str, epoch: u64, seq: u64) -> Vec<u8> {
+    use sha2::Digest;
+    let digest: String = sha2::Sha256::digest(data.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+    serde_json::json!({
+        "type": "remoteWrite",
+        "generation": generation,
+        "data": data,
+        "clientInstanceId": client,
+        "ptyIncarnation": incarnation,
+        "inputEpoch": epoch,
+        "inputSeq": seq,
+        "payloadSha256": digest,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// IS-9: an SSH terminal socket that asked for `inputAck=1` acknowledges sequenced keystrokes,
+/// never writes a replayed sequence twice, and resets the stream when a reconnect moves the
+/// generation it fences input on.
+#[tokio::test]
+async fn ssh_sequenced_input_is_acknowledged_deduplicated_and_reset_by_a_reconnect() {
+    use crate::remote::backend::RemoteRecoveryStatus;
+    use crate::terminal::remote::RemoteConnectionState::*;
+    let mut backend = SocketBackend::new(None);
+    let (tx, _) = tokio::sync::watch::channel(RemoteRecoveryStatus {
+        state: Connected,
+        generation: 7,
+    });
+    Arc::get_mut(&mut backend).unwrap().recovery_tx = Some(tx.clone());
+    let state = socket_state(backend.clone());
+    let (token, _) = pair(&state, DevicePermission::Control);
+    let server = SecurityServer::start(state).await;
+    let mut socket = open_ws_stream(server.addr, "/api/v1/terminal/session?inputAck=1", Some(&token)).await;
+
+    let (status, _) = control_frame(&mut socket, "remoteStatus").await;
+    assert_eq!(status["generation"], "7");
+    assert_eq!(status["ptyIncarnation"], "ssh:7");
+    assert_eq!(status["capabilities"], serde_json::json!([crate::daemon::protocol::INPUT_ACK_V1]));
+
+    let client = uuid::Uuid::new_v4().to_string();
+    write_client_ws_frame(&mut socket, 1, &sequenced_write("7", "KEY", &client, "ssh:7", 1, 1)).await;
+    let (ack, _) = control_frame(&mut socket, "inputAck").await;
+    assert_eq!((ack["acceptedSeq"].as_u64(), ack["committedSeq"].as_u64()), (Some(1), Some(1)));
+    assert_eq!(ack["ptyIncarnation"], "ssh:7");
+    assert_eq!(backend.completed_inputs.load(Ordering::SeqCst), 1);
+
+    // The same sequence again (its ACK was lost) is acknowledged without a second write.
+    write_client_ws_frame(&mut socket, 1, &sequenced_write("7", "KEY", &client, "ssh:7", 1, 1)).await;
+    let (replayed, _) = control_frame(&mut socket, "inputAck").await;
+    assert_eq!(replayed["committedSeq"].as_u64(), Some(1));
+    assert_eq!(backend.completed_inputs.load(Ordering::SeqCst), 1);
+
+    tx.send_replace(RemoteRecoveryStatus {
+        state: Connected,
+        generation: 8,
+    });
+    let (status, _) = control_frame(&mut socket, "remoteStatus").await;
+    assert_eq!(status["ptyIncarnation"], "ssh:8");
+
+    write_client_ws_frame(&mut socket, 1, &sequenced_write("8", "OLD", &client, "ssh:7", 1, 2)).await;
+    let (reset, _) = control_frame(&mut socket, "inputReset").await;
+    assert_eq!(reset["reason"], "incarnationChanged");
+    assert_eq!(reset["ptyIncarnation"], "ssh:8");
+    assert_eq!(backend.completed_inputs.load(Ordering::SeqCst), 1);
+
+    let epoch = reset["nextEpoch"].as_u64().expect("next epoch");
+    write_client_ws_frame(&mut socket, 1, &sequenced_write("8", "NEXT", &client, "ssh:8", epoch, 1)).await;
+    let (ack, _) = control_frame(&mut socket, "inputAck").await;
+    assert_eq!(ack["committedSeq"].as_u64(), Some(1));
+    assert_eq!(backend.completed_inputs.load(Ordering::SeqCst), 2);
+    drop(socket);
+    server.stop().await;
+}
+
 async fn revocation_closes_device_sockets(path: &str) {
     // Given two open sockets for the victim and one for an unrelated device.
     let backend = SocketBackend::new(None);

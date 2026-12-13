@@ -65,6 +65,8 @@ pub fn parse_copilot_prompt(screen: &str) -> Option<ScreenPromptCard> {
         .iter()
         .map(|row| Some(vec![ReferenceKeyStep::typed(row.0.to_string())]))
         .collect();
+    // The `❯` row: exactly one, checked above.
+    let selected_index = rows.iter().position(|row| row.2);
     Some(ScreenPromptCard::new(
         ReferencePromptFamily::Copilot,
         ReferencePromptKind::Approval,
@@ -74,6 +76,7 @@ pub fn parse_copilot_prompt(screen: &str) -> Option<ScreenPromptCard> {
         rows.into_iter().map(|row| row.1).collect(),
         option_keys,
         None,
+        selected_index,
     ))
 }
 
@@ -117,6 +120,7 @@ mod tests {
     #[test]
     fn copilot_answers_each_row_with_its_number_key() {
         let card = parse_copilot_prompt(APPROVAL).unwrap();
+        assert_eq!(card.selected_index, Some(0), "the `❯` row is the highlighted one");
         assert_eq!(card.answer_steps(&pick(0)).unwrap(), vec![ReferenceKeyStep::typed("1")]);
         assert_eq!(card.answer_steps(&pick(2)).unwrap(), vec![ReferenceKeyStep::typed("3")]);
         assert!(card.answer_steps(&pick(3)).is_err());

@@ -1,0 +1,921 @@
+use super::*;
+use ferryx_hub::supervisor::panel_contract::{
+    Attention, AttentionAxes, AttentionGroup, AttentionOwnership,
+};
+use serde_json::json;
+use std::collections::VecDeque;
+use tokio::sync::{mpsc, Semaphore};
+
+const HOST: &str = "https://relay.ferryx.dev/host/peer-1";
+const LABEL: &str = "Peer One";
+const OWN: &str = "peer-own";
+const WAIT: Duration = Duration::from_secs(600);
+
+enum Plan {
+    Accept,
+    Refuse(AttachError),
+    Hang,
+}
+
+struct Fake {
+    hosts: parking_lot::Mutex<Option<Vec<WatchedHost>>>,
+    sessions: parking_lot::Mutex<Vec<Value>>,
+    reads: parking_lot::Mutex<HashMap<String, Value>>,
+    list_gate: parking_lot::Mutex<Option<Arc<Semaphore>>>,
+    read_gate: parking_lot::Mutex<Option<Arc<Semaphore>>>,
+    plans: parking_lot::Mutex<VecDeque<Plan>>,
+    refuse_all: parking_lot::Mutex<Option<AttachError>>,
+    sockets: parking_lot::Mutex<Vec<mpsc::UnboundedSender<String>>>,
+    list_calls: watch::Sender<usize>,
+    read_calls: watch::Sender<Vec<String>>,
+    attaches: watch::Sender<Vec<Instant>>,
+}
+
+impl Fake {
+    fn new(sessions: Vec<Value>) -> Arc<Self> {
+        Arc::new(Self {
+            hosts: parking_lot::Mutex::new(Some(vec![WatchedHost {
+                host_id: HOST.into(),
+                label: LABEL.into(),
+                online: true,
+            }])),
+            sessions: parking_lot::Mutex::new(sessions),
+            reads: parking_lot::Mutex::new(HashMap::new()),
+            list_gate: parking_lot::Mutex::new(None),
+            read_gate: parking_lot::Mutex::new(None),
+            plans: parking_lot::Mutex::new(VecDeque::new()),
+            refuse_all: parking_lot::Mutex::new(None),
+            sockets: parking_lot::Mutex::new(Vec::new()),
+            list_calls: watch::channel(0).0,
+            read_calls: watch::channel(Vec::new()).0,
+            attaches: watch::channel(Vec::new()).0,
+        })
+    }
+
+    fn set_online(&self, online: bool) {
+        if let Some(hosts) = self.hosts.lock().as_mut() {
+            hosts[0].online = online;
+        }
+    }
+
+    fn send(&self, frame: Value) {
+        self.send_text(frame.to_string());
+    }
+
+    fn send_text(&self, text: String) {
+        self.sockets
+            .lock()
+            .last()
+            .expect("an open socket")
+            .send(text)
+            .expect("the watcher holds the socket");
+    }
+
+    fn close_newest_socket(&self) {
+        self.sockets.lock().pop();
+    }
+
+    async fn attached(&self, count: usize) -> Instant {
+        let mut attaches = self.attaches.subscribe();
+        let attaches = tokio::time::timeout(WAIT, attaches.wait_for(|at| at.len() >= count))
+            .await
+            .expect("the attach within the wait")
+            .expect("open");
+        attaches[count - 1]
+    }
+
+    async fn listed(&self, count: usize) {
+        let mut calls = self.list_calls.subscribe();
+        tokio::time::timeout(WAIT, calls.wait_for(|calls| *calls >= count))
+            .await
+            .expect("the list within the wait")
+            .expect("open");
+    }
+
+    fn lists(&self) -> usize {
+        *self.list_calls.borrow()
+    }
+
+    fn read_ids(&self) -> Vec<String> {
+        self.read_calls.borrow().clone()
+    }
+}
+
+async fn pass(gate: Option<Arc<Semaphore>>) -> Result<(), String> {
+    if let Some(gate) = gate {
+        drop(gate.acquire().await.map_err(|_| "closed".to_owned())?);
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl FleetTransport for Fake {
+    async fn hosts(&self) -> Option<Vec<WatchedHost>> {
+        self.hosts.lock().clone()
+    }
+
+    async fn list(&self, host_id: &str) -> Result<Value, String> {
+        assert_eq!(host_id, HOST);
+        self.list_calls.send_modify(|calls| *calls += 1);
+        let gate = self.list_gate.lock().clone();
+        pass(gate).await?;
+        let sessions = self.sessions.lock().clone();
+        Ok(json!({ "sessions": sessions }))
+    }
+
+    async fn read(&self, host_id: &str, session_id: &str) -> Result<Value, String> {
+        assert_eq!(host_id, HOST);
+        self.read_calls.send_modify(|calls| calls.push(session_id.to_owned()));
+        let gate = self.read_gate.lock().clone();
+        pass(gate).await?;
+        let session = self.reads.lock().get(session_id).cloned();
+        session
+            .map(|session| json!({ "session": session }))
+            .ok_or_else(|| "NOT_FOUND".to_owned())
+    }
+
+    async fn attach(&self, host_id: &str) -> Result<HostEvents, AttachError> {
+        assert_eq!(host_id, HOST);
+        self.attaches.send_modify(|at| at.push(Instant::now()));
+        let refuse_all = self.refuse_all.lock().clone();
+        let plan = self.plans.lock().pop_front();
+        let plan = plan.unwrap_or_else(|| refuse_all.map_or(Plan::Accept, Plan::Refuse));
+        match plan {
+            Plan::Accept => {}
+            Plan::Refuse(error) => return Err(error),
+            Plan::Hang => std::future::pending::<()>().await,
+        }
+        let (sender, receiver) = mpsc::unbounded_channel::<String>();
+        self.sockets.lock().push(sender);
+        Ok(HostEvents {
+            own_host_id: Some(OWN.into()),
+            frames: Box::pin(futures_util::stream::unfold(receiver, |mut receiver| async move {
+                receiver.recv().await.map(|frame| (frame, receiver))
+            })),
+        })
+    }
+}
+
+fn entry(id: &str, state: &str, prompt: Option<&str>) -> Value {
+    let attention = Attention::of(AttentionAxes {
+        demand: if prompt.is_some() {
+            AttentionDemand::Question
+        } else {
+            AttentionDemand::None
+        },
+        activity: if state == "working" {
+            AttentionActivity::Working
+        } else {
+            AttentionActivity::Stopped
+        },
+        completion: AttentionCompletion::None,
+        read: AttentionRead::Unread,
+        ownership: AttentionOwnership::Owner,
+    });
+    let mut value = json!({
+        "sessionId": id, "state": state, "stateSource": "provider", "cwd": "/work/ferryx",
+        "agent": "claude", "observedAt": 1_000, "attention": attention,
+    });
+    if let Some(prompt) = prompt {
+        value["pending"] = json!({
+            "id": prompt, "kind": "question", "question": format!("Question {prompt}?"),
+            "options": [{"label": "Yes"}, {"label": "No"}],
+        });
+    }
+    value
+}
+
+fn slim(host: &str, id: &str, state: &str, prompt: Option<&str>) -> Value {
+    json!({
+        "type": "panel.session", "sequence": 7, "sessionRef": format!("{host}:{id}"),
+        "sessionId": id, "state": state, "stateSource": "provider", "tier": "native",
+        "promptId": prompt, "kind": null, "screenRevision": null, "stateSince": 100,
+        "screenChangedAt": null, "read": false, "completedAtMs": null, "lastSeenAtMs": null,
+        "leaseExpiresAtMs": null,
+    })
+}
+
+fn boundary_of(ids: &[&str], completeness: &str) -> Value {
+    let sessions: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"target": {"machineId": "m-1", "daemonEpoch": "1", "sessionId": id}}))
+        .collect();
+    json!({
+        "sequence": "1", "revision": "1", "type": "inventoryInvalidated", "reason": "subscribe",
+        "payload": {"completeness": completeness, "sessions": {
+            "revision": "1", "completeness": completeness, "sessions": sessions,
+            "unavailableWorkspaceIds": [],
+        }},
+    })
+}
+
+fn boundary(ids: &[&str]) -> Value {
+    boundary_of(ids, "complete")
+}
+
+fn reference(id: &str) -> SessionRef {
+    SessionRef::new(HOST, id)
+}
+
+fn start(fake: &Arc<Fake>) -> Arc<PairedFleetWatcher> {
+    PairedFleetWatcher::spawn_with(Arc::clone(fake) as Arc<dyn FleetTransport>, None, || true)
+}
+
+async fn next(changes: &mut broadcast::Receiver<FleetChange>) -> FleetChange {
+    tokio::time::timeout(WAIT, changes.recv())
+        .await
+        .expect("a change within the wait")
+        .expect("the change feed is open")
+}
+
+async fn upserted(changes: &mut broadcast::Receiver<FleetChange>) -> FleetSession {
+    match next(changes).await {
+        FleetChange::Upserted(session) => session,
+        other => panic!("expected an upsert, got {other:?}"),
+    }
+}
+
+async fn connect(
+    fake: &Arc<Fake>,
+    watcher: &Arc<PairedFleetWatcher>,
+    ids: &[&str],
+) -> broadcast::Receiver<FleetChange> {
+    let mut changes = watcher.subscribe();
+    fake.attached(1).await;
+    fake.send(boundary(ids));
+    for _ in ids {
+        let row = upserted(&mut changes).await;
+        assert!(!row.stale, "a seeded row is fresh: {row:?}");
+    }
+    changes
+}
+
+fn ids(watcher: &PairedFleetWatcher) -> Vec<String> {
+    let mut ids: Vec<String> = watcher
+        .snapshot()
+        .iter()
+        .map(|row| row.session_ref.backend_session_id().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn drain(changes: &mut broadcast::Receiver<FleetChange>) -> Vec<FleetChange> {
+    std::iter::from_fn(|| changes.try_recv().ok()).collect()
+}
+
+/// Paused time fires timers on whole milliseconds, so a delay may land up to a tick late.
+fn assert_near(actual: Duration, expected: Duration) {
+    assert!(
+        actual >= expected && actual <= expected + Duration::from_millis(10),
+        "expected {expected:?}, got {actual:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slim_heartbeat_updates_the_row_in_place_without_a_read() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+
+    let mut heartbeat = slim("local", "s1", "working", None);
+    heartbeat["leaseExpiresAtMs"] = json!(50_000);
+    fake.send(heartbeat.clone());
+    let row = upserted(&mut changes).await;
+    assert_eq!(row.lease_expires_at_ms, Some(50_000));
+    assert_eq!(row.state, "working");
+
+    // The same heartbeat again changes nothing, so the next change is the idle edge.
+    fake.send(heartbeat);
+    let mut idle = slim("local", "s1", "idle", None);
+    idle["leaseExpiresAtMs"] = json!(50_000);
+    idle["completedAtMs"] = json!(60_000);
+    fake.send(idle);
+    let row = upserted(&mut changes).await;
+    assert_eq!(row.state, "idle");
+    assert_eq!(row.completed_at_ms, Some(60_000));
+    assert_eq!(row.attention.expect("attention").group, AttentionGroup::Unread);
+    assert!(fake.read_ids().is_empty(), "a heartbeat is never read: {:?}", fake.read_ids());
+    assert_eq!(fake.lists(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_prompt_id_reads_the_session_once() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    fake.reads.lock().insert("s1".into(), entry("s1", "blocked", Some("p1")));
+    let gate = Arc::new(Semaphore::new(0));
+    *fake.read_gate.lock() = Some(Arc::clone(&gate));
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+
+    fake.send(slim("local", "s1", "blocked", Some("p1")));
+    let row = upserted(&mut changes).await;
+    assert_eq!(row.state, "blocked", "the slim fields apply while the read runs");
+    // The same prompt again, and a heartbeat on it, while the read is in flight.
+    fake.send(slim("local", "s1", "blocked", Some("p1")));
+    let mut heartbeat = slim("local", "s1", "blocked", Some("p1"));
+    heartbeat["leaseExpiresAtMs"] = json!(70_000);
+    fake.send(heartbeat.clone());
+    assert_eq!(upserted(&mut changes).await.lease_expires_at_ms, Some(70_000));
+    let mut current = entry("s1", "blocked", Some("p1"));
+    current["leaseExpiresAtMs"] = json!(70_000);
+    fake.reads.lock().insert("s1".into(), current);
+    gate.add_permits(2);
+    let row = loop {
+        let row = upserted(&mut changes).await;
+        if fake.read_ids().len() == 2 && row.pending_prompt.is_some() {
+            break row;
+        }
+    };
+    let prompt = row.pending_prompt.expect("the read brings the prompt");
+    assert_eq!(prompt.prompt_id, "p1");
+    assert_eq!(prompt.question, "Question p1?");
+    assert_eq!(row.lease_expires_at_ms, Some(70_000), "the newer heartbeat survives the read");
+    assert_eq!(fake.read_ids(), vec!["s1", "s1"], "frames during a read cost one more read");
+    *fake.read_gate.lock() = None;
+
+    // A frame on the prompt the row already has is not read again; a new prompt is.
+    fake.send(heartbeat);
+    fake.reads.lock().insert("s1".into(), entry("s1", "blocked", Some("p2")));
+    fake.send(slim("local", "s1", "blocked", Some("p2")));
+    loop {
+        let row = upserted(&mut changes).await;
+        if row.pending_prompt.is_some_and(|prompt| prompt.prompt_id == "p2") {
+            break;
+        }
+    }
+    assert_eq!(fake.read_ids(), vec!["s1", "s1", "s1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn frames_are_remapped_to_the_inventory_host_and_foreign_hosts_are_dropped() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    fake.reads.lock().insert("s2".into(), entry("s2", "working", None));
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+
+    // An unseen session on `local` is read once and filed under the inventory host.
+    fake.send(slim("local", "s2", "working", None));
+    let row = upserted(&mut changes).await;
+    assert_eq!(row.session_ref, reference("s2"));
+    assert_eq!(row.host_id, HOST);
+    assert_eq!(row.host_label, LABEL);
+
+    fake.send(slim("stranger", "s3", "working", None));
+    // An owner frame naming the host's own id is taken whole and remapped.
+    let labels = HashMap::from([(OWN.to_owned(), "This computer".to_owned())]);
+    let owned = |id: &str| {
+        merge_sessions(
+            &labels,
+            &[InventoryEntry {
+                host_id: OWN.into(),
+                sessions: vec![entry(id, "working", None)],
+                error: None,
+                stale: false,
+            }],
+            1,
+        )
+        .remove(0)
+    };
+    fake.send(json!({"type": "panel.session", "sessionRef": format!("{OWN}:s4"),
+        "sessionId": "s4", "state": "working", "session": owned("s4")}));
+    let row = upserted(&mut changes).await;
+    assert_eq!(row.session_ref, reference("s4"));
+    assert_eq!(row.host_label, LABEL);
+    fake.send(json!({"type": "panel.session", "sessionRef": "stranger:s5",
+        "sessionId": "s5", "state": "working", "session": owned("s5")}));
+    fake.send(slim("stranger", "s1", "idle", None));
+
+    let mut marker = slim("local", "s1", "working", None);
+    marker["leaseExpiresAtMs"] = json!(1);
+    fake.send(marker);
+    let row = upserted(&mut changes).await;
+    assert_eq!(row.session_ref, reference("s1"));
+    assert_eq!(row.state, "working", "a foreign frame naming s1 changed nothing");
+    assert_eq!(row.lease_expires_at_ms, Some(1));
+    assert_eq!(fake.read_ids(), vec!["s2"]);
+    assert_eq!(ids(&watcher), vec!["s1", "s2", "s4"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_pane_is_removed_within_two_seconds() {
+    let fake = Fake::new(vec![entry("s1", "working", None), entry("s2", "idle", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1", "s2"]).await;
+
+    let closed = Instant::now();
+    fake.send(json!({"sequence": "9", "revision": "9", "type": "sessionExited",
+        "workspaceId": "w-1", "sessionId": "s1", "payload": {"sessionId": "s1"}}));
+    let change = tokio::time::timeout(Duration::from_secs(2), changes.recv())
+        .await
+        .expect("removed within 2 s")
+        .expect("open");
+    assert_eq!(change, FleetChange::Removed(reference("s1")));
+    assert!(closed.elapsed() < Duration::from_secs(2));
+    assert_eq!(ids(&watcher), vec!["s2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_missing_from_the_next_complete_boundary_is_removed() {
+    let fake = Fake::new(vec![entry("s1", "working", None), entry("s2", "idle", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1", "s2"]).await;
+
+    // A partial boundary proves nothing about what is gone.
+    fake.send(boundary_of(&["s2"], "partial"));
+    fake.send(boundary(&["s2"]));
+    assert_eq!(next(&mut changes).await, FleetChange::Removed(reference("s1")));
+    assert_eq!(ids(&watcher), vec!["s2"]);
+    assert_eq!(fake.lists(), 1, "a later boundary is a diff, not a list");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resync_reseeds_from_the_list() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+
+    *fake.sessions.lock() = vec![entry("s7", "working", None)];
+    fake.send(json!({"type": "panel.resync", "reason": "lagged", "skipped": 3, "sessionRef": null}));
+    let mut seen = vec![next(&mut changes).await, next(&mut changes).await];
+    seen.sort_by_key(|change| matches!(change, FleetChange::Upserted(_)));
+    assert_eq!(seen[0], FleetChange::Removed(reference("s1")));
+    assert!(matches!(&seen[1], FleetChange::Upserted(row) if row.session_ref == reference("s7")));
+    assert_eq!(fake.lists(), 2);
+    assert_eq!(ids(&watcher), vec!["s7"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_without_panel_session_events_is_polled_every_ten_seconds() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    *fake.refuse_all.lock() = Some(AttachError::Unsupported);
+    let watcher = start(&fake);
+    let mut changes = watcher.subscribe();
+    let first = fake.attached(1).await;
+    fake.listed(4).await;
+    assert_near(first.elapsed(), FALLBACK_POLL_INTERVAL * 3);
+    assert_eq!(fake.attaches.borrow().len(), 1, "the socket is not retried while polling");
+    assert!(matches!(next(&mut changes).await, FleetChange::Upserted(row) if row.state == "working"));
+
+    let changed = Instant::now();
+    *fake.sessions.lock() = vec![entry("s1", "idle", None)];
+    let row = upserted(&mut changes).await;
+    assert_eq!(row.state, "idle");
+    assert!(changed.elapsed() <= FALLBACK_POLL_INTERVAL);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_with_panel_session_events_makes_no_list_call_after_its_seed() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+
+    for tick in 0..12_i64 {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut heartbeat = slim("local", "s1", "working", None);
+        heartbeat["leaseExpiresAtMs"] = json!(tick);
+        fake.send(heartbeat);
+        assert_eq!(upserted(&mut changes).await.lease_expires_at_ms, Some(tick));
+    }
+    fake.send(boundary(&["s1"]));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(fake.lists(), 1, "push works: zero list calls after the seed");
+    assert!(fake.read_ids().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_hourly_relay_cut_reconnects_without_going_stale_within_grace() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    let cut = Instant::now();
+    fake.close_newest_socket();
+    let reattached = fake.attached(2).await;
+    assert!(reattached - cut <= RECONNECT_JITTER_MAX, "jittered reconnect: {:?}", reattached - cut);
+    fake.send(boundary(&["s1"]));
+    fake.listed(2).await;
+    tokio::time::sleep(CUT_GRACE + Duration::from_secs(5)).await;
+    for change in drain(&mut changes) {
+        assert!(!matches!(change, FleetChange::Upserted(ref row) if row.stale), "{change:?}");
+    }
+    assert!(watcher.snapshot().iter().all(|row| !row.stale));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_host_goes_stale_only_after_the_grace() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+
+    *fake.refuse_all.lock() = Some(AttachError::Failed("HOST_UNAVAILABLE".into()));
+    let cut = Instant::now();
+    fake.close_newest_socket();
+    let row = upserted(&mut changes).await;
+    assert!(row.stale);
+    assert_near(cut.elapsed(), CUT_GRACE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_socket_closed_before_its_boundary_backs_off_exponentially() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let _watcher = start(&fake);
+    let mut attempts = Vec::new();
+    for count in 1..=9 {
+        attempts.push(fake.attached(count).await);
+        fake.close_newest_socket();
+    }
+    let gaps: Vec<u64> = attempts.windows(2).map(|pair| (pair[1] - pair[0]).as_secs()).collect();
+    assert_eq!(gaps, vec![1, 2, 4, 8, 16, 32, 60, 60]);
+    assert_eq!(fake.lists(), 0, "a socket without a boundary is never seeded");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_attach_waits_out_retry_after() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    fake.plans.lock().push_back(Plan::Refuse(AttachError::RateLimited {
+        retry_after: Duration::from_secs(30),
+    }));
+    let _watcher = start(&fake);
+    let first = fake.attached(1).await;
+    let second = fake.attached(2).await;
+    assert_near(second - first, Duration::from_secs(30));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_attach_and_a_hung_list_are_bounded() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    fake.plans.lock().push_back(Plan::Hang);
+    *fake.list_gate.lock() = Some(Arc::new(Semaphore::new(0)));
+    let _watcher = start(&fake);
+    let hung = fake.attached(1).await;
+    let opened = fake.attached(2).await;
+    assert_near(opened - hung, ATTACH_TIMEOUT + BACKOFF_MIN);
+    fake.send(boundary(&["s1"]));
+    fake.listed(1).await;
+    let retried = fake.attached(3).await;
+    assert_near(retried - opened, AGENT_CALL_TIMEOUT + BACKOFF_MIN * 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_offline_host_marks_its_rows_stale_and_recovers_fresh() {
+    let fake = Fake::new(vec![entry("s1", "working", None), entry("s2", "idle", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1", "s2"]).await;
+
+    fake.set_online(false);
+    assert!(upserted(&mut changes).await.stale);
+    assert!(upserted(&mut changes).await.stale);
+    assert!(watcher.snapshot().iter().all(|row| row.stale));
+    assert_eq!(watcher.snapshot().len(), 2, "an offline host keeps its rows");
+
+    fake.set_online(true);
+    fake.attached(2).await;
+    fake.send(boundary(&["s1", "s2"]));
+    assert!(!upserted(&mut changes).await.stale);
+    assert!(!upserted(&mut changes).await.stale);
+    assert!(watcher.snapshot().iter().all(|row| !row.stale));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forgotten_host_loses_its_rows() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+    *fake.hosts.lock() = Some(Vec::new());
+    assert_eq!(next(&mut changes).await, FleetChange::Removed(reference("s1")));
+    assert!(watcher.snapshot().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_eligible_host_opens_no_socket() {
+    let fake = Fake::new(Vec::new());
+    *fake.hosts.lock() = Some(Vec::new());
+    let watcher = start(&fake);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(fake.attaches.borrow().is_empty());
+    assert_eq!(fake.lists(), 0);
+    assert!(watcher.snapshot().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_and_unknown_frames_are_ignored() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+
+    fake.send_text("not json".into());
+    fake.send_text("{}".into());
+    fake.send_text("x".repeat(3 * 1024 * 1024));
+    fake.send_text(format!(
+        r#"{{"type":"panel.session","sessionRef":"local:s1","state":"idle","pad":"{}"}}"#,
+        "y".repeat(3 * 1024 * 1024)
+    ));
+    for frame in [
+        json!({"type": "panel.session"}),
+        json!({"type": "panel.session", "sessionRef": "no-colon"}),
+        json!({"type": "panel.session", "sessionRef": "local:"}),
+        json!({"type": "panel.session", "sessionRef": "local:s1", "state": 42, "read": "yes"}),
+        json!({"type": "panel.session", "sessionRef": "local:s1", "session": {"bogus": true}}),
+        json!({"type": "somethingNew", "payload": [1, 2, 3]}),
+        json!({"type": "sessionExited"}),
+        json!({"type": "inventoryInvalidated", "reason": "lag", "payload": "garbage"}),
+        json!([1, 2, 3]),
+        json!(null),
+    ] {
+        fake.send(frame);
+    }
+    let mut marker = slim("local", "s1", "working", None);
+    marker["leaseExpiresAtMs"] = json!(5);
+    fake.send(marker);
+    let row = upserted(&mut changes).await;
+    assert_eq!(row.lease_expires_at_ms, Some(5), "the first change is the valid frame");
+    assert_eq!(row.state, "working");
+    assert!(fake.read_ids().is_empty());
+    assert_eq!(fake.lists(), 1);
+    assert_eq!(ids(&watcher), vec!["s1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_socket_dropped_mid_seed_reseeds_on_reconnect() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    let gate = Arc::new(Semaphore::new(0));
+    *fake.list_gate.lock() = Some(Arc::clone(&gate));
+    let watcher = start(&fake);
+    let mut changes = watcher.subscribe();
+    fake.attached(1).await;
+    fake.send(boundary(&["s1"]));
+    fake.listed(1).await;
+    fake.close_newest_socket();
+    gate.add_permits(1);
+    assert!(!upserted(&mut changes).await.stale);
+
+    let cut = Instant::now();
+    let reattached = fake.attached(2).await;
+    assert!(reattached - cut <= RECONNECT_JITTER_MAX);
+    fake.send(boundary(&["s1"]));
+    fake.listed(2).await;
+    assert_eq!(ids(&watcher), vec!["s1"]);
+    assert!(watcher.snapshot().iter().all(|row| !row.stale));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_restores_persisted_rows_as_stale() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join(SNAPSHOT_FILE_NAME);
+    let fake = Fake::new(vec![entry("s1", "working", None), entry("s2", "idle", None)]);
+    let watcher =
+        PairedFleetWatcher::spawn_with(Arc::clone(&fake) as Arc<dyn FleetTransport>, Some(path.clone()), || true);
+    let mut writes = watcher.persisted_writes();
+    let mut changes = connect(&fake, &watcher, &["s1", "s2"]).await;
+    tokio::time::timeout(WAIT, writes.wait_for(|count| *count >= 1))
+        .await
+        .expect("first write")
+        .expect("open");
+    let first = Instant::now();
+
+    for lease in [1_i64, 2] {
+        let mut heartbeat = slim("local", "s1", "working", None);
+        heartbeat["leaseExpiresAtMs"] = json!(lease);
+        fake.send(heartbeat);
+        assert_eq!(upserted(&mut changes).await.lease_expires_at_ms, Some(lease));
+    }
+    tokio::time::timeout(WAIT, writes.wait_for(|count| *count >= 2))
+        .await
+        .expect("second write")
+        .expect("open");
+    assert!(first.elapsed() >= PERSIST_MIN_GAP, "at most one write per {PERSIST_MIN_GAP:?}");
+    let written: Value = serde_json::from_slice(&std::fs::read(&path).expect("snapshot")).expect("json");
+    assert_eq!(written["hosts"][HOST].as_array().map(Vec::len), Some(2));
+    watcher.stop();
+
+    let unreachable = Fake::new(Vec::new());
+    *unreachable.refuse_all.lock() = Some(AttachError::Failed("HOST_UNAVAILABLE".into()));
+    let restarted =
+        PairedFleetWatcher::spawn_with(Arc::clone(&unreachable) as Arc<dyn FleetTransport>, Some(path), || true);
+    let mut restored = restarted.subscribe();
+    let rows = [upserted(&mut restored).await, upserted(&mut restored).await];
+    assert!(rows.iter().all(|row| row.stale && row.host_label == LABEL));
+    unreachable.attached(3).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(ids(&restarted), vec!["s1", "s2"]);
+    assert!(restarted.snapshot().iter().all(|row| row.stale), "restored rows never turn fresh unseen");
+    let s1 = restarted
+        .snapshot()
+        .into_iter()
+        .find(|row| row.session_ref == reference("s1"))
+        .expect("s1");
+    assert_eq!(s1.lease_expires_at_ms, Some(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_corrupt_snapshot_starts_empty() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join(SNAPSHOT_FILE_NAME);
+    std::fs::write(&path, b"{not json").expect("write");
+    let fake = Fake::new(Vec::new());
+    *fake.refuse_all.lock() = Some(AttachError::Failed("HOST_UNAVAILABLE".into()));
+    let watcher =
+        PairedFleetWatcher::spawn_with(Arc::clone(&fake) as Arc<dyn FleetTransport>, Some(path), || true);
+    fake.attached(1).await;
+    assert!(watcher.snapshot().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frame_during_a_read_is_not_lost_to_the_older_answer() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    fake.reads.lock().insert("s9".into(), entry("s9", "working", None));
+    let gate = Arc::new(Semaphore::new(0));
+    *fake.read_gate.lock() = Some(Arc::clone(&gate));
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+
+    fake.send(slim("local", "s9", "working", None));
+    let mut idle = slim("local", "s9", "idle", None);
+    idle["completedAtMs"] = json!(60_000);
+    fake.send(idle);
+    let mut marker = slim("local", "s1", "working", None);
+    marker["leaseExpiresAtMs"] = json!(3);
+    fake.send(marker);
+    assert_eq!(upserted(&mut changes).await.lease_expires_at_ms, Some(3));
+    let mut now_idle = entry("s9", "idle", None);
+    now_idle["completedAtMs"] = json!(60_000);
+    fake.reads.lock().insert("s9".into(), now_idle);
+    gate.add_permits(2);
+    loop {
+        let row = upserted(&mut changes).await;
+        if row.session_ref == reference("s9") && row.state == "idle" {
+            assert_eq!(row.completed_at_ms, Some(60_000));
+            break;
+        }
+    }
+    assert_eq!(fake.read_ids(), vec!["s9", "s9"], "one read at a time, then one more");
+}
+
+#[tokio::test(start_paused = true)]
+async fn watchers_from_spawn_with_are_independent_of_each_other() {
+    let first_host = Fake::new(vec![entry("s1", "working", None)]);
+    let second_host = Fake::new(vec![entry("s2", "idle", None)]);
+    let first = start(&first_host);
+    let second = start(&second_host);
+    let _first_changes = connect(&first_host, &first, &["s1"]).await;
+    let mut second_changes = connect(&second_host, &second, &["s2"]).await;
+    assert_eq!(ids(&first), vec!["s1"]);
+    assert_eq!(ids(&second), vec!["s2"]);
+
+    first.stop();
+    let mut heartbeat = slim("local", "s2", "idle", None);
+    heartbeat["leaseExpiresAtMs"] = json!(9);
+    second_host.send(heartbeat);
+    assert_eq!(upserted(&mut second_changes).await.lease_expires_at_ms, Some(9));
+    assert_eq!(ids(&first), vec!["s1"], "a stopped watcher keeps its rows readable");
+}
+
+#[test]
+fn a_host_without_panel_session_events_is_polled_and_others_back_off() {
+    assert_eq!(attach_error("PAIRED_HOST_CAPABILITY_UNAVAILABLE".into(), "https://a.example"), AttachError::Unsupported);
+    assert_eq!(
+        attach_error("HOST_UNAVAILABLE".into(), "https://a.example"),
+        AttachError::Failed("HOST_UNAVAILABLE".into())
+    );
+}
+
+#[test]
+fn a_rate_limited_attach_waits_for_the_relays_own_gate() {
+    let origin = "https://fleet-watcher-gate.example";
+    assert_eq!(
+        attach_error("RATE_LIMITED".into(), origin),
+        AttachError::RateLimited { retry_after: BACKOFF_MIN },
+        "an open gate falls back to the shortest backoff"
+    );
+    super::super::secure_http::record_rate_limit(origin, Some("30"), std::time::Instant::now());
+    let AttachError::RateLimited { retry_after } = attach_error("RATE_LIMITED".into(), origin) else {
+        panic!("a 429 stays rate limited");
+    };
+    assert!(retry_after > Duration::from_secs(25) && retry_after <= Duration::from_secs(30), "{retry_after:?}");
+}
+
+async fn socket_pair() -> (
+    tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+) {
+    use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    (
+        WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+        WebSocketStream::from_raw_socket(server, Role::Server, None).await,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_half_open_event_socket_ends_after_the_silence_limit() {
+    use futures_util::SinkExt;
+    let (client, mut server) = socket_pair().await;
+    let (_cancel, cancelled) = watch::channel(false);
+    let mut frames = live_text_frames(client, (), cancelled);
+    server.send(tungstenite::Message::Text("hello".into())).await.expect("send");
+    assert_eq!(frames.next().await.as_deref(), Some("hello"));
+    let heard = Instant::now();
+    // The peer never reads again, so no pong comes back.
+    let ended = tokio::time::timeout(WAIT, frames.next()).await.expect("the stream ends");
+    assert_eq!(ended, None);
+    assert_near(heard.elapsed(), SILENCE_LIMIT);
+    drop(server);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answering_event_socket_stays_open_past_the_silence_limit() {
+    let (client, mut server) = socket_pair().await;
+    let (_cancel, cancelled) = watch::channel(false);
+    let mut frames = live_text_frames(client, (), cancelled);
+    let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&pings);
+    let peer = tokio::spawn(async move {
+        while let Some(Ok(message)) = server.next().await {
+            if message.is_ping() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    });
+    assert!(
+        tokio::time::timeout(SILENCE_LIMIT * 4, frames.next()).await.is_err(),
+        "pongs keep the socket open"
+    );
+    assert!(pings.load(std::sync::atomic::Ordering::SeqCst) >= 5);
+    peer.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_answer_older_than_an_applied_frame_is_dropped() {
+    let fake = Fake::new(vec![entry("s1", "working", None)]);
+    fake.reads.lock().insert("s1".into(), entry("s1", "blocked", Some("p1")));
+    let gate = Arc::new(Semaphore::new(0));
+    *fake.read_gate.lock() = Some(Arc::clone(&gate));
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1"]).await;
+
+    fake.send(slim("local", "s1", "blocked", Some("p1")));
+    assert_eq!(upserted(&mut changes).await.state, "blocked");
+    let mut idle = slim("local", "s1", "idle", None);
+    idle["completedAtMs"] = json!(60_000);
+    fake.send(idle);
+    assert_eq!(upserted(&mut changes).await.state, "idle");
+    // The first read answers with the older blocked row; the follow-up read then fails, so only
+    // that older answer could change the row. A gate hands its permit back, so the follow-up read
+    // waits on a gate of its own.
+    let follow_up = Arc::new(Semaphore::new(0));
+    *fake.read_gate.lock() = Some(Arc::clone(&follow_up));
+    let mut reads = fake.read_calls.subscribe();
+    gate.add_permits(1);
+    tokio::time::timeout(WAIT, reads.wait_for(|calls| calls.len() >= 2))
+        .await
+        .expect("the follow-up read")
+        .expect("open");
+    fake.reads.lock().remove("s1");
+    follow_up.add_permits(1);
+    tokio::time::sleep(AGENT_CALL_TIMEOUT * 2).await;
+    for change in drain(&mut changes) {
+        assert!(!matches!(change, FleetChange::Upserted(ref row) if row.state != "idle"), "{change:?}");
+    }
+    let row = watcher.snapshot().remove(0);
+    assert_eq!(row.state, "idle");
+    assert_eq!(row.completed_at_ms, Some(60_000));
+    assert!(row.pending_prompt.is_none());
+}
+
+/// The daemon's watcher reads its hosts from the paired-host service on every refresh, so a
+/// host another process pairs (`ferryx-cli cloud`) is followed without a restart, and a fenced
+/// inventory comes back as soon as the file is valid again.
+#[tokio::test]
+async fn the_daemon_transport_follows_hosts_another_process_writes() {
+    use crate::paired_host::inventory::{GrantScope, Inventory, Pairing};
+    let root = tempfile::tempdir().expect("temp dir");
+    let file = root.path().join("paired-hosts.v1.json");
+    let transport = DaemonTransport {
+        service: PairedHostService::open(root.path().to_path_buf()),
+        client: MachineClient::new(),
+    };
+    let followed = |hosts: Option<Vec<WatchedHost>>| -> Vec<String> {
+        hosts.expect("the inventory is readable").into_iter().map(|host| host.host_id).collect()
+    };
+    assert_eq!(followed(transport.hosts().await), Vec::<String>::new());
+
+    let host = Inventory::open(root.path())
+        .unwrap()
+        .pair(&Pairing {
+            relay_origin: "https://relay.example".into(),
+            machine_id: "cloud-box".into(),
+            display_label: "Cloud box".into(),
+            grant_scope: GrantScope::Machine,
+            device_token: "fixture-token-cloud-box".into(),
+        })
+        .unwrap();
+    assert_eq!(followed(transport.hosts().await), vec![host.host_id.clone()]);
+
+    let valid = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"{not json").unwrap();
+    assert_eq!(followed(transport.hosts().await), Vec::<String>::new(), "a fenced inventory grants no host");
+    std::fs::write(&file, &valid).unwrap();
+    assert_eq!(followed(transport.hosts().await), vec![host.host_id]);
+}

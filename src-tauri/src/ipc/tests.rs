@@ -1296,6 +1296,7 @@ async fn remote_terminal_spawn_admits_only_agent_resume_as_explicit_startup() {
         TerminalStartup::AgentLaunch {
             command: "claude".into(),
             args: Vec::new(),
+            account_id: None,
         },
         TerminalStartup::PairedDaemon {
             host_id: "host".into(),

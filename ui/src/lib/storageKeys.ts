@@ -36,6 +36,19 @@ export const UPDATE_BACKGROUND_DOWNLOAD_STORAGE_KEY = "ferryx.updater.background
 export const PERMISSIONS_ONBOARDING_DISMISSED_STORAGE_KEY = "ferryx.permissions.onboarding-dismissed";
 export const SSH_CONFIG_PATH_STORAGE_KEY = "ferryx.ssh.configPath";
 export const REMOTE_INSTALLATION_ID_STORAGE_KEY = "ferryx.remote.installation-id";
+/**
+ * Per-host direct-route record prefix: `ferryx.remote.directCandidates.<hostId>` holds the host's
+ * direct candidates, its transport preference and the last authenticated winning route. Read
+ * through `readRemoteDirectCandidatesItem`, which falls back to the legacy
+ * `ferryx_remote_direct_candidates_<hostId>` key.
+ */
+export const REMOTE_DIRECT_CANDIDATES_PREFIX = "ferryx.remote.directCandidates.";
+/** Pre-rename per-host direct candidate key prefix, still written by the remote app until it moves. */
+export const LEGACY_REMOTE_DIRECT_CANDIDATES_PREFIX = "ferryx_remote_direct_candidates_";
+/** Voice dictation vocabulary hints (project and agent names) passed to the recognizer. */
+export const VOICE_DICTIONARY_HINTS_STORAGE_KEY = "ferryx.voice.dictionaryHints";
+/** The agent account the user picked last, preselected the next time an account is chosen. */
+export const AGENT_ACCOUNT_LAST_USED_STORAGE_KEY = "ferryx.agentAccount.lastUsed";
 /** Remote terminal typing surface: "direct" (keystrokes stream) or "line" (edit, then send). */
 export const REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY = "ferryx.remote.terminalInputMode";
 /** Remote terminal "Keep screen on" (Screen Wake Lock) preference: "true" or "false". */
@@ -71,6 +84,59 @@ export function sidebarWidthStorageKey(mode: string): string {
  */
 export function diffNotesStorageKey(worktreePath: string): string {
   return `ferryx.diffNotes.${worktreePath}`;
+}
+
+/** The canonical per-host direct-route key: `ferryx.remote.directCandidates.<hostId>`. */
+export function remoteDirectCandidatesStorageKey(hostId: string): string {
+  return `${REMOTE_DIRECT_CANDIDATES_PREFIX}${hostId}`;
+}
+
+/** The pre-rename per-host key: `ferryx_remote_direct_candidates_<hostId>`. */
+export function legacyRemoteDirectCandidatesStorageKey(hostId: string): string {
+  return `${LEGACY_REMOTE_DIRECT_CANDIDATES_PREFIX}${hostId}`;
+}
+
+/**
+ * Reads a host's direct-route record, copying a legacy-only value forward to the canonical key.
+ *
+ * Unlike `getMigratedItem`, the legacy entry is kept: the remote app still reads and writes it
+ * until it moves to the canonical key, and consuming it here would lose that app's hints.
+ * `removeRemoteDirectCandidatesItem` clears both names so a removal cannot be resurrected.
+ */
+export function readRemoteDirectCandidatesItem(
+  hostId: string,
+  storage: Pick<Storage, "getItem" | "setItem"> | null = typeof window !== "undefined" && window.localStorage ? window.localStorage : null,
+): string | null {
+  if (!storage) return null;
+  try {
+    const canonicalKey = remoteDirectCandidatesStorageKey(hostId);
+    const value = storage.getItem(canonicalKey);
+    if (value !== null) return value;
+    const legacy = storage.getItem(legacyRemoteDirectCandidatesStorageKey(hostId));
+    if (legacy === null) return null;
+    try {
+      storage.setItem(canonicalKey, legacy);
+    } catch {
+      // ignore quota or disabled storage error; the legacy value is still returned
+    }
+    return legacy;
+  } catch {
+    return null;
+  }
+}
+
+/** Removes a host's direct-route record under both its canonical and legacy names. */
+export function removeRemoteDirectCandidatesItem(
+  hostId: string,
+  storage: Pick<Storage, "removeItem"> | null = typeof window !== "undefined" && window.localStorage ? window.localStorage : null,
+): void {
+  if (!storage) return;
+  try {
+    storage.removeItem(remoteDirectCandidatesStorageKey(hostId));
+    storage.removeItem(legacyRemoteDirectCandidatesStorageKey(hostId));
+  } catch {
+    // ignore disabled storage
+  }
 }
 
 export const LEGACY_STORAGE_KEY_MAP: Record<string, string[]> = {

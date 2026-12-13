@@ -67,6 +67,8 @@ pub fn parse_aider_prompt(screen: &str) -> Option<ScreenPromptCard> {
         labels,
         option_keys,
         None,
+        // A typed prefix answers each choice: the line has no highlighted row.
+        None,
     ))
 }
 
@@ -100,6 +102,7 @@ mod tests {
             Some(r#"python3 -c "import calc; print(calc.sub(5,3))""#)
         );
         assert_eq!(labels(&shell), vec!["Yes", "No", "Don't ask again"]);
+        assert_eq!(shell.selected_index, None, "a confirm line has no highlighted row");
 
         let add = parse_aider_prompt(ADD_FILE).expect("the add-file confirm is a prompt");
         assert_eq!(add.prompt.question, "Add file to the chat?");

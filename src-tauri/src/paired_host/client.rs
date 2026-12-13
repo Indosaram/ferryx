@@ -807,6 +807,12 @@ impl Operation {
                 r.capability = Some(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
                 match op {
                     crate::agent_control::AgentControlOp::List => {}
+                    // Placement's resource read is answered by the host's resources route,
+                    // which every host with `resourceUsageV1` serves.
+                    crate::agent_control::AgentControlOp::HostResources(_) => {
+                        path = "resources";
+                        r.capability = Some(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
+                    }
                     crate::agent_control::AgentControlOp::Read { session_id }
                     | crate::agent_control::AgentControlOp::Send { session_id, .. }
                     | crate::agent_control::AgentControlOp::Deliver { session_id, .. }
@@ -838,6 +844,25 @@ impl Operation {
                         path = "agent-control/spawn";
                         // A host that cannot spawn is never sent one.
                         r.capability = Some(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
+                    }
+                    crate::agent_control::AgentControlOp::Ask(_)
+                    | crate::agent_control::AgentControlOp::InboxAnswer(_)
+                    | crate::agent_control::AgentControlOp::InboxCancel(_)
+                    | crate::agent_control::AgentControlOp::Triage(_)
+                    | crate::agent_control::AgentControlOp::ScheduledSend(_)
+                    | crate::agent_control::AgentControlOp::ClearUnknownDraft(_) => {
+                        if op.team_session_id().is_some_and(|session_id| {
+                            !crate::agent_transcript::is_valid_session_id(session_id)
+                        }) {
+                            return Err(ClientError::local("INVALID_REQUEST"));
+                        }
+                        // Every op of this arm carries a team-machine op; a host that does not
+                        // advertise its capability is never sent it.
+                        if let Some(team) = op.team_machine_op() {
+                            path = team_machine_route(team);
+                            r.capability = Some(team.capability());
+                            r.method = Method::POST;
+                        }
                     }
                 }
                 // A delivery rides the send route with `observeMs`, but only to a host that
@@ -926,7 +951,15 @@ impl Operation {
                 }
                 crate::agent_control::AgentControlOp::List
                 | crate::agent_control::AgentControlOp::Events { .. }
-                | crate::agent_control::AgentControlOp::Spawn { .. } => {}
+                | crate::agent_control::AgentControlOp::Spawn { .. }
+                | crate::agent_control::AgentControlOp::HostResources(_) => {}
+                // The team-machine route names its op in the path; its body names the pane.
+                crate::agent_control::AgentControlOp::Ask(_)
+                | crate::agent_control::AgentControlOp::InboxAnswer(_)
+                | crate::agent_control::AgentControlOp::InboxCancel(_)
+                | crate::agent_control::AgentControlOp::Triage(_)
+                | crate::agent_control::AgentControlOp::ScheduledSend(_)
+                | crate::agent_control::AgentControlOp::ClearUnknownDraft(_) => {}
             },
             Self::Operation { request_id } => {
                 if uuid::Uuid::parse_str(request_id).is_err() {
@@ -1027,7 +1060,11 @@ impl Operation {
                 r.body = Some(serde_json::to_vec(&serde_json::json!({ "expectedEpisode": episode }))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?);
             }
-            Self::AgentControl { op, fence } if op.is_input_mutation() => {
+            // A plain read of `GET /api/v1/resources`: no body, no journal.
+            Self::AgentControl { op: crate::agent_control::AgentControlOp::HostResources(_), .. } => {}
+            Self::AgentControl { op, fence }
+                if op.is_input_mutation() || op.team_machine_op().is_some() =>
+            {
                 r.method = Method::POST;
                 // The request id stays off `route.request_id` so the workspace journal is not
                 // consulted. Transport loss is relabeled from `agent_control_mutation_id`.
@@ -1392,6 +1429,21 @@ pub struct PairedTcpForward {
 pub struct PairedDagStream {
     pub socket: super::secure_http::PairedSocket,
     pub lease: CredentialLease,
+}
+
+/// Ticket target of the machine event socket.
+pub const MACHINE_EVENTS_SOCKET_TARGET: &str = "/api/v1/events";
+/// Largest machine event frame: an inventory boundary carries up to 1 MiB of payload.
+pub const MACHINE_EVENTS_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+/// A live authenticated machine event socket (`/api/v1/events`). Holding the lease keeps it
+/// bound to the generation that authorized it.
+pub struct PairedMachineEvents {
+    pub socket: super::secure_http::PairedSocket,
+    pub lease: CredentialLease,
+    /// The host's own reference host id: besides `local`, the only host a session ref on this
+    /// socket may name. `None` from a host that does not publish one.
+    pub reference_host_id: Option<String>,
 }
 
 /// Transport route taken by a remote desktop socket.
@@ -2008,6 +2060,53 @@ impl MachineClient {
             .current_generation(host.host_id.clone(), generation)
             .await?;
         Ok(PairedDagStream { socket, lease })
+    }
+
+    /// Opens the paired host's machine event socket (`/api/v1/events`).
+    ///
+    /// The capability round trip runs through the same executor as every machine operation,
+    /// so the host's `machineId` and its machine/control grant are bound before any frame is
+    /// read. A host that does not advertise [`m::PANEL_SESSION_EVENTS_CAPABILITY`] is refused
+    /// with `PAIRED_HOST_CAPABILITY_UNAVAILABLE`, which the fleet watcher answers by polling.
+    pub async fn attach_machine_events(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+    ) -> Result<PairedMachineEvents> {
+        let response = self
+            .execute_with_capability(
+                service,
+                OperationRequest {
+                    host_id: host_id.clone(),
+                    generation,
+                    operation: Operation::Capabilities,
+                },
+                Some(m::PANEL_SESSION_EVENTS_CAPABILITY),
+            )
+            .await?;
+        let OperationResult::Capabilities(caps) = response.result else {
+            return Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE"));
+        };
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        let (socket, _) = self
+            .open_socket(
+                &host,
+                &lease,
+                &["api", "v1", "events"].map(str::to_owned),
+                &[],
+                MACHINE_EVENTS_SOCKET_TARGET,
+                MACHINE_EVENTS_MAX_FRAME_BYTES,
+            )
+            .await?;
+        service
+            .current_generation(host.host_id.clone(), generation)
+            .await?;
+        Ok(PairedMachineEvents {
+            socket,
+            lease,
+            reference_host_id: caps.reference_host_id,
+        })
     }
 
     /// Opens a ticketed WebSocket on the paired host. The ticket and the socket
@@ -3202,6 +3301,21 @@ fn map_result(
     })
 }
 
+/// The machine route of one team-machine operation: `agent-control/team/<op>`, its body the
+/// payload. The host replies with the operation's own result.
+fn team_machine_route(op: crate::agent_control::TeamMachineOp) -> &'static str {
+    use crate::agent_control::TeamMachineOp;
+    match op {
+        TeamMachineOp::Ask => "agent-control/team/ask",
+        TeamMachineOp::InboxAnswer => "agent-control/team/inboxAnswer",
+        TeamMachineOp::InboxCancel => "agent-control/team/inboxCancel",
+        TeamMachineOp::Triage => "agent-control/team/triage",
+        TeamMachineOp::ScheduledSend => "agent-control/team/scheduledSend",
+        TeamMachineOp::ClearUnknownDraft => "agent-control/team/clearUnknownDraft",
+        TeamMachineOp::HostResources => "agent-control/team/hostResources",
+    }
+}
+
 fn agent_control_body(
     op: &crate::agent_control::AgentControlOp,
     fence: Option<&crate::agent_control::fence::SupervisorFence>,
@@ -3238,7 +3352,13 @@ fn agent_control_body(
         crate::agent_control::AgentControlOp::Stop { request_id, .. } => {
             serde_json::json!({ "requestId": request_id })
         }
-        crate::agent_control::AgentControlOp::Spawn { .. } => {
+        crate::agent_control::AgentControlOp::Spawn { .. }
+        | crate::agent_control::AgentControlOp::Ask(_)
+        | crate::agent_control::AgentControlOp::InboxAnswer(_)
+        | crate::agent_control::AgentControlOp::InboxCancel(_)
+        | crate::agent_control::AgentControlOp::Triage(_)
+        | crate::agent_control::AgentControlOp::ScheduledSend(_)
+        | crate::agent_control::AgentControlOp::ClearUnknownDraft(_) => {
             // The op's own camelCase fields, minus its tag.
             let mut body = serde_json::to_value(op).unwrap_or(serde_json::Value::Null);
             if let Some(fields) = body.as_object_mut() {
@@ -3246,7 +3366,12 @@ fn agent_control_body(
             }
             body
         }
-        _ => serde_json::Value::Null,
+        crate::agent_control::AgentControlOp::List
+        | crate::agent_control::AgentControlOp::Read { .. }
+        | crate::agent_control::AgentControlOp::Wait { .. }
+        | crate::agent_control::AgentControlOp::Events { .. }
+        | crate::agent_control::AgentControlOp::Acknowledge { .. }
+        | crate::agent_control::AgentControlOp::HostResources(_) => serde_json::Value::Null,
     };
     if let (Some(fence), Some(fields)) = (fence, body.as_object_mut()) {
         fields.insert("supervisorFence".into(), serde_json::json!(fence.fence));
@@ -3473,6 +3598,16 @@ mod rd_dgram_header_tests {
 mod capabilities_cache_tests {
     use super::*;
 
+    #[test]
+    fn capabilities_carry_the_hosts_reference_host_id_when_it_names_one() {
+        let mut wire = serde_json::to_value(sample_caps("m-1")).unwrap();
+        assert!(wire.get("referenceHostId").is_none());
+        assert_eq!(serde_json::from_value::<m::Capabilities>(wire.clone()).unwrap().reference_host_id, None);
+        wire["referenceHostId"] = serde_json::json!("peer-own");
+        let decoded: m::Capabilities = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.reference_host_id.as_deref(), Some("peer-own"));
+    }
+
     fn sample_caps(machine_id: &str) -> m::Capabilities {
         m::Capabilities {
             api_version: 1,
@@ -3486,7 +3621,10 @@ mod capabilities_cache_tests {
                 directory_entries: 1000,
                 terminal_sessions: 64,
             },
+            schema_fingerprint: None,
+            schema_major: None,
             published_origins: Vec::new(),
+            reference_host_id: None,
         }
     }
 

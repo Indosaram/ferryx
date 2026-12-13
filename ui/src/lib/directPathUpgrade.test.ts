@@ -1,11 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  availableTransports,
+  createEndpointRefreshController,
   DEFAULT_PROBE_TIMEOUT_MS,
+  detectDirectRuntime,
+  ENDPOINT_REFRESH_INTERVAL_MS,
+  fetchCapabilitiesPublishedOrigins,
   probeCandidate,
   normalizeDirectCandidateOrigin,
   selectBestDirectCandidate,
+  type AuthenticatedProbeVerdict,
   type CandidateEndpoint,
+  type EndpointRefreshTimers,
+  type EndpointRefreshVisibility,
+  type ProbeRoute,
+  type PublishedOriginRecord,
 } from "./directPathUpgrade";
 
 const LAN: CandidateEndpoint = {
@@ -346,5 +356,286 @@ describe("selectBestDirectCandidate", () => {
   it("returns null for a relay-only candidate list without probing", async () => {
     expect(await selectBestDirectCandidate([RELAY])).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+// A syntactically valid 32-byte key - not a real machine key.
+const PINNED_KEY = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE";
+const OTHER_KEY = "ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210-_ZyXwV";
+const MDNS: CandidateEndpoint = { type: "lan", url: "http://maho-mac.local:8787", priority: 30 };
+
+function authenticated(rttMs: number, key = PINNED_KEY): AuthenticatedProbeVerdict {
+  return { ok: true, rttMs, authenticatedAttachPublicKey: key };
+}
+
+function probeBy(verdicts: Record<string, AuthenticatedProbeVerdict>) {
+  return vi.fn<ProbeRoute>(async (candidate) => verdicts[candidate.url] ?? { ok: false, code: "UNREACHABLE" });
+}
+
+describe("runtime and transport availability", () => {
+  it("keeps the web/PWA runtime relay-only", () => {
+    expect(availableTransports("web")).toEqual(["relay"]);
+    expect(availableTransports("native-mobile")).toEqual(["direct", "relay"]);
+  });
+
+  it("treats only Tauri on a phone or tablet as the native mobile shell", () => {
+    const iphone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)";
+    const mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0)";
+    expect(detectDirectRuntime({ isTauri: false, userAgent: iphone })).toBe("web");
+    expect(detectDirectRuntime({ isTauri: true, userAgent: iphone })).toBe("native-mobile");
+    expect(detectDirectRuntime({ isTauri: true, userAgent: mac, maxTouchPoints: 0 })).toBe("web");
+    expect(detectDirectRuntime({ isTauri: true, userAgent: mac, maxTouchPoints: 5 })).toBe("native-mobile");
+  });
+});
+
+describe("selectBestDirectCandidate authenticated race", () => {
+  it("never probes on the web/PWA runtime and refuses a forced direct mode there", async () => {
+    const probeRoute = probeBy({ [LAN.url]: authenticated(5) });
+    const base = { probeRoute, pinnedAttachPubKey: PINNED_KEY, runtime: "web" as const };
+
+    expect(await selectBestDirectCandidate([LAN, RELAY], { ...base, transportPreference: "auto" }))
+      .toEqual({ transport: "relay", reason: "PWA_RELAY_ONLY_MIXED_CONTENT", rejected: [] });
+    expect(await selectBestDirectCandidate([LAN, RELAY], { ...base, transportPreference: "direct" }))
+      .toMatchObject({ transport: "none", code: "PWA_RELAY_ONLY_MIXED_CONTENT" });
+    expect(probeRoute).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("never probes when the host is set to relay", async () => {
+    const probeRoute = probeBy({ [LAN.url]: authenticated(5) });
+    const decision = await selectBestDirectCandidate([LAN], {
+      probeRoute, pinnedAttachPubKey: PINNED_KEY, runtime: "native-mobile", transportPreference: "relay",
+    });
+    expect(decision).toEqual({ transport: "relay", reason: "RELAY_PREFERRED", rejected: [] });
+    expect(probeRoute).not.toHaveBeenCalled();
+  });
+
+  it("rejects a spoofed LAN peer and picks the authenticated route, caching it", async () => {
+    const probeRoute = probeBy({
+      [LAN.url]: { ok: false, code: "HANDSHAKE_FAILED" },
+      [TAILSCALE.url]: authenticated(42),
+    });
+    const decision = await selectBestDirectCandidate([LAN, TAILSCALE, RELAY], {
+      probeRoute, pinnedAttachPubKey: PINNED_KEY, runtime: "native-mobile", now: () => 1234,
+    });
+    expect(decision).toEqual({
+      transport: "direct",
+      candidate: TAILSCALE,
+      route: { origin: TAILSCALE.url, kind: "tailscale", rttMs: 42, observedAtMs: 1234 },
+      rejected: [{ candidate: LAN, code: "HANDSHAKE_FAILED" }],
+    });
+    expect(probeRoute.mock.calls.map(([candidate, key, signal]) => [candidate.url, key, signal instanceof AbortSignal]))
+      .toEqual([[LAN.url, PINNED_KEY, true], [TAILSCALE.url, PINNED_KEY, true]]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("picks the lowest-RTT authenticated route regardless of priority", async () => {
+    const probeRoute = probeBy({ [LAN.url]: authenticated(40), [TAILSCALE.url]: authenticated(12) });
+    const decision = await selectBestDirectCandidate([LAN, TAILSCALE], {
+      probeRoute, pinnedAttachPubKey: PINNED_KEY, runtime: "native-mobile",
+    });
+    expect(decision).toMatchObject({ transport: "direct", candidate: TAILSCALE, route: { rttMs: 12 } });
+  });
+
+  it("accepts an mDNS .local route and a base64 spelling of the pinned key", async () => {
+    const base64Spelling = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCdE=";
+    const probeRoute = probeBy({ [MDNS.url]: authenticated(3, base64Spelling) });
+    const decision = await selectBestDirectCandidate([MDNS], {
+      probeRoute, pinnedAttachPubKey: PINNED_KEY, runtime: "native-mobile",
+    });
+    expect(decision).toMatchObject({ transport: "direct", route: { origin: MDNS.url, kind: "lan" } });
+  });
+
+  it("refuses a success verdict that proved no key, such as a health response", async () => {
+    const healthOnly = { ok: true, rttMs: 1 } as unknown as AuthenticatedProbeVerdict;
+    const decision = await selectBestDirectCandidate([LAN], {
+      probeRoute: probeBy({ [LAN.url]: healthOnly }), pinnedAttachPubKey: PINNED_KEY, runtime: "native-mobile",
+    });
+    expect(decision).toEqual({
+      transport: "relay",
+      reason: "NO_AUTHENTICATED_DIRECT_ROUTE",
+      rejected: [{ candidate: LAN, code: "UNAUTHENTICATED" }],
+    });
+  });
+
+  it("rejects a route proving a different machine key as MACHINE_KEY_CHANGED", async () => {
+    const decision = await selectBestDirectCandidate([LAN], {
+      probeRoute: probeBy({ [LAN.url]: authenticated(1, OTHER_KEY) }),
+      pinnedAttachPubKey: PINNED_KEY,
+      runtime: "native-mobile",
+    });
+    expect(decision).toEqual({
+      transport: "relay",
+      reason: "MACHINE_KEY_CHANGED",
+      rejected: [{ candidate: LAN, code: "MACHINE_KEY_CHANGED" }],
+    });
+  });
+
+  it("refuses with DIRECT_ROUTE_UNAVAILABLE in forced direct mode instead of using the relay", async () => {
+    const probeRoute = probeBy({
+      [LAN.url]: { ok: false, code: "HANDSHAKE_FAILED" },
+      [TAILSCALE.url]: authenticated(1, OTHER_KEY),
+    });
+    const decision = await selectBestDirectCandidate([LAN, TAILSCALE, RELAY], {
+      probeRoute, pinnedAttachPubKey: PINNED_KEY, runtime: "native-mobile", transportPreference: "direct",
+    });
+    expect(decision).toMatchObject({ transport: "none", code: "DIRECT_ROUTE_UNAVAILABLE", machineKeyChanged: true });
+    expect(probeRoute.mock.calls.some(([candidate]) => candidate.type === "relay")).toBe(false);
+  });
+
+  it("times out a probe that ignores its abort signal and skips untrusted origins", async () => {
+    clock = installManualClock();
+    const signals: AbortSignal[] = [];
+    const probeRoute = vi.fn<ProbeRoute>((_candidate, _key, signal) => {
+      signals.push(signal);
+      return new Promise<AuthenticatedProbeVerdict>(() => {});
+    });
+    const pending = selectBestDirectCandidate([LAN, { ...LAN, url: "https://evil.example" }], {
+      probeRoute, pinnedAttachPubKey: PINNED_KEY, runtime: "native-mobile", transportPreference: "direct", timeoutMs: 900,
+    });
+    clock.advance(900);
+
+    expect(await pending).toMatchObject({
+      transport: "none",
+      code: "DIRECT_ROUTE_UNAVAILABLE",
+      rejected: [{ candidate: LAN, code: "TIMEOUT" }],
+    });
+    expect(probeRoute).toHaveBeenCalledTimes(1);
+    expect(signals[0].aborted).toBe(true);
+    expect(clock.pendingCount()).toBe(0);
+  });
+});
+
+function fakeIntervals() {
+  const active = new Map<number, { callback: () => void; ms: number }>();
+  let nextId = 0;
+  const timers: EndpointRefreshTimers = {
+    setInterval(callback, ms) {
+      nextId += 1;
+      active.set(nextId, { callback, ms });
+      return nextId;
+    },
+    clearInterval(handle) {
+      active.delete(handle as number);
+    },
+  };
+  return { timers, active, fire: () => [...active.values()].forEach((entry) => entry.callback()) };
+}
+
+function fakeVisibility(initial: string) {
+  let state = initial;
+  const listeners = new Set<() => void>();
+  const visibility: EndpointRefreshVisibility = {
+    state: () => state,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  return {
+    visibility,
+    listenerCount: () => listeners.size,
+    set(next: string) {
+      state = next;
+      listeners.forEach((listener) => listener());
+    },
+  };
+}
+
+const PUBLISHED: PublishedOriginRecord[] = [
+  { kind: "lan", origin: "http://192.168.1.30:43821/", observedAt: 7 },
+  { kind: "lan", origin: "https://evil.example", observedAt: 7 },
+];
+
+describe("createEndpointRefreshController", () => {
+  it("replaces hints every 5 minutes only while connected and visible", async () => {
+    const intervals = fakeIntervals();
+    const page = fakeVisibility("visible");
+    let resolveReplaced!: (rows: PublishedOriginRecord[]) => void;
+    const replaced = new Promise<PublishedOriginRecord[]>((resolve) => { resolveReplaced = resolve; });
+    const fetchPublishedOrigins = vi.fn(async () => PUBLISHED);
+    const controller = createEndpointRefreshController({
+      fetchPublishedOrigins, replaceHints: resolveReplaced, timers: intervals.timers, visibility: page.visibility,
+    });
+
+    expect(intervals.active.size).toBe(0);
+    controller.setConnected(true);
+    expect([...intervals.active.values()].map((entry) => entry.ms)).toEqual([ENDPOINT_REFRESH_INTERVAL_MS]);
+    expect(ENDPOINT_REFRESH_INTERVAL_MS).toBe(300_000);
+    expect(fetchPublishedOrigins).not.toHaveBeenCalled();
+
+    intervals.fire();
+    expect(await replaced).toEqual([{ kind: "lan", origin: "http://192.168.1.30:43821", observedAt: 7 }]);
+
+    page.set("hidden");
+    expect(controller.isActive()).toBe(false);
+    expect(intervals.active.size).toBe(0);
+
+    page.set("visible");
+    expect(intervals.active.size).toBe(1);
+    controller.setConnected(false);
+    expect(intervals.active.size).toBe(0);
+    expect(await controller.refreshNow()).toBe(false);
+    expect(fetchPublishedOrigins).toHaveBeenCalledTimes(1);
+
+    controller.dispose();
+    expect(page.listenerCount()).toBe(0);
+  });
+
+  it("discards a read that finishes after the page was hidden", async () => {
+    const intervals = fakeIntervals();
+    const page = fakeVisibility("visible");
+    let finish!: (rows: PublishedOriginRecord[]) => void;
+    let observedSignal: AbortSignal | undefined;
+    const replaceHints = vi.fn();
+    const controller = createEndpointRefreshController({
+      fetchPublishedOrigins: (signal) => {
+        observedSignal = signal;
+        return new Promise((resolve) => { finish = resolve; });
+      },
+      replaceHints,
+      timers: intervals.timers,
+      visibility: page.visibility,
+    });
+    controller.setConnected(true);
+
+    const pending = controller.refreshNow();
+    page.set("hidden");
+    expect(observedSignal?.aborted).toBe(true);
+    finish(PUBLISHED);
+
+    expect(await pending).toBe(false);
+    expect(replaceHints).not.toHaveBeenCalled();
+  });
+
+  it("keeps the previous hints when the read fails", async () => {
+    const page = fakeVisibility("visible");
+    const replaceHints = vi.fn();
+    const onError = vi.fn();
+    const controller = createEndpointRefreshController({
+      fetchPublishedOrigins: async () => { throw new Error("offline"); },
+      replaceHints,
+      onError,
+      timers: fakeIntervals().timers,
+      visibility: page.visibility,
+    });
+    controller.setConnected(true);
+
+    expect(await controller.refreshNow()).toBe(false);
+    expect(replaceHints).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads publishedOrigins from the authenticated capabilities route", async () => {
+    const fetchCapabilities = vi.fn(async () => ({
+      status: 200,
+      body: JSON.stringify({ machineId: "m1", publishedOrigins: PUBLISHED }),
+    }));
+    const rows = await fetchCapabilitiesPublishedOrigins(fetchCapabilities, new AbortController().signal);
+    expect(fetchCapabilities).toHaveBeenCalledWith("/api/v1/capabilities", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(rows).toEqual([{ kind: "lan", origin: "http://192.168.1.30:43821", observedAt: 7 }]);
+
+    const denied = vi.fn(async () => ({ status: 401, body: "" }));
+    await expect(fetchCapabilitiesPublishedOrigins(denied, new AbortController().signal)).rejects.toThrow("CAPABILITIES_UNAVAILABLE");
   });
 });

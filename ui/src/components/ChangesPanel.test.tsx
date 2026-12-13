@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { clearNotes, formatDiffNotes, getNotes } from "../lib/diffNotes";
@@ -17,7 +18,13 @@ const renderSpies = vi.hoisted(() => ({
   cnCall: vi.fn(),
 }));
 
+const events = vi.hoisted(() => ({
+  handlers: new Map<string, (event: { payload: unknown }) => void>(),
+  listen: vi.fn(),
+}));
+
 vi.mock("@tauri-apps/api/core", () => core);
+vi.mock("@tauri-apps/api/event", () => ({ listen: events.listen }));
 
 vi.mock("./ui/SegmentedControl", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./ui/SegmentedControl")>();
@@ -43,6 +50,22 @@ vi.mock("../lib/cn", async (importOriginal) => {
 
 const worktree = { wsId: "ws-main", slug: "feature" };
 const request = { workspaceId: "workspace-main", worktree };
+const HEAD = "a".repeat(40);
+const BRANCH = "ferryx/ws-main/feature";
+
+function worktreeRow(head = HEAD) {
+  return { path: "/repo/wt/feature", head, branch: `refs/heads/${BRANCH}`, bare: false, detached: false, locked: null, prunable: null };
+}
+
+/** Opens the confirmation for Commit (with `message`) or Push and waits for the git state. */
+async function openWrite(kind: "Commit" | "Push", message = "qa commit") {
+  if (kind === "Commit") fireEvent.change(screen.getByRole("textbox", { name: "Commit message" }), { target: { value: message } });
+  fireEvent.click(screen.getByRole("button", { name: kind }));
+  const dialog = await screen.findByRole("dialog");
+  const confirm = within(dialog).getByRole("button", { name: `Confirm ${kind.toLowerCase()}` });
+  await waitFor(() => expect(confirm).toBeEnabled());
+  return { dialog, confirm };
+}
 
 const README_PATCH = [
   "diff --git a/README.md b/README.md",
@@ -68,6 +91,8 @@ function mockIpc(options: { status: () => Status; commit?: () => Promise<unknown
       case "cmd_worktree_stage":
       case "cmd_worktree_unstage":
         return undefined;
+      case "cmd_worktree_list":
+        return [worktreeRow()];
       case "cmd_worktree_commit":
         return options.commit ? options.commit() : "abcdef0123";
       case "cmd_worktree_push":
@@ -206,12 +231,14 @@ describe("ChangesPanel", () => {
     renderPanel();
     await screen.findByRole("checkbox", { name: "Stage README.md" });
 
-    fireEvent.change(screen.getByRole("textbox", { name: "Commit message" }), { target: { value: "qa commit" } });
-    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    const { dialog, confirm } = await openWrite("Commit");
+    fireEvent.click(confirm);
 
-    const alert = await screen.findByRole("alert");
+    const alert = await within(dialog).findByTestId("git-write-error");
     expect(alert.getAttribute("data-error-code")).toBe("GIT_NOTHING_TO_COMMIT");
-    expect(core.invoke).toHaveBeenCalledWith("cmd_worktree_commit", { request: { ...request, message: "qa commit" } });
+    expect(core.invoke).toHaveBeenCalledWith("cmd_worktree_commit", {
+      request: { ...request, message: "qa commit", requestId: expect.any(String), expectedHead: HEAD, expectedBranch: BRANCH },
+    });
   });
 
   it("sends one commit when Cmd+Enter is pressed twice while the first is in flight", async () => {
@@ -229,13 +256,16 @@ describe("ChangesPanel", () => {
     const box = screen.getByRole("textbox", { name: "Commit message" });
     fireEvent.change(box, { target: { value: "qa commit" } });
     fireEvent.keyDown(box, { key: "Enter", metaKey: true });
-    fireEvent.keyDown(box, { key: "Enter", metaKey: true });
-    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Confirm commit" })).toBeEnabled());
+    fireEvent.keyDown(dialog, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(dialog, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(dialog, { key: "Enter", ctrlKey: true });
 
     const commitCalls = () => core.invoke.mock.calls.filter(([command]) => command === "cmd_worktree_commit").length;
     expect(commitCalls()).toBe(1);
     resolveCommit("abcdef0123");
-    await screen.findByText(/abcdef01/);
+    expect(await within(dialog).findByTestId("git-write-receipt")).toHaveTextContent("abcdef01");
     expect(commitCalls()).toBe(1);
   });
 
@@ -247,9 +277,14 @@ describe("ChangesPanel", () => {
     renderPanel();
     await screen.findByRole("status");
 
-    fireEvent.click(screen.getByRole("button", { name: "Push" }));
-    const alert = await screen.findByRole("alert");
+    const { dialog, confirm } = await openWrite("Push");
+    expect(within(dialog).queryByText(/force/i)).toBeNull();
+    fireEvent.click(confirm);
+    const alert = await within(dialog).findByTestId("git-write-error");
     expect(alert.getAttribute("data-error-code")).toBe("GIT_NO_REMOTE");
+    expect(core.invoke).toHaveBeenCalledWith("cmd_worktree_push", {
+      request: { ...request, requestId: expect.any(String), expectedHead: HEAD, expectedBranch: BRANCH },
+    });
   });
 
   it("does not re-render the file tree or diff view while typing a commit message", async () => {
@@ -280,8 +315,9 @@ describe("ChangesPanel", () => {
 
     renderSpies.diffViewRender.mockClear();
 
-    fireEvent.click(screen.getByRole("button", { name: "Push" }));
-    const alert = await screen.findByRole("alert");
+    const { dialog, confirm } = await openWrite("Push");
+    fireEvent.click(confirm);
+    const alert = await within(dialog).findByTestId("git-write-error");
     expect(alert.getAttribute("data-error-code")).toBe("GIT_NO_REMOTE");
     expect(renderSpies.diffViewRender).not.toHaveBeenCalled();
   });
@@ -588,5 +624,474 @@ describe("ChangesPanel send notes to agent", () => {
 
     await waitFor(() => expect(getNotes(WT_PATH)).toEqual([]));
     expect(agentCalls()).toEqual([["cmd_agent_deliver", expect.objectContaining({ sessionId: "backend-b" })]]);
+  });
+});
+
+describe("ChangesPanel review scopes", () => {
+  const WT_PATH = "/repo/wt/feature";
+  const SHA = "abc1234";
+  const diffCalls = () =>
+    core.invoke.mock.calls
+      .filter(([command]) => command === "cmd_worktree_diff")
+      .map(([, args]) => (args as { request: { scope: { kind: string }; file: string | null } }).request);
+  let why: () => Promise<unknown>;
+
+  const seedAgent = (backendSessionId: string) => {
+    const session = {
+      id: "pane-agent",
+      cwd: WT_PATH,
+      worktreePath: WT_PATH,
+      workspaceId: "workspace-main",
+      worktree,
+      backendSessionId,
+      lifecycle: "running",
+      agentType: "claude",
+    } as TerminalSession;
+    setWorkspaceSnapshot("workspace-main", {
+      workspaceId: "workspace-main",
+      worktrees: [],
+      activeWorktreePath: WT_PATH,
+      sessions: { [session.id]: session },
+      layout: { tabs: [], activeTabId: null, layoutsByTabId: {} },
+      unreadTabIds: {},
+      unreadWorktreePaths: {},
+    } as WorkspaceState);
+  };
+
+  beforeEach(() => {
+    core.invoke.mockReset();
+    clearWorkspaceSnapshot();
+    why = async () => ({ sha: "f".repeat(40), committed_at_ms: 1, files: [], candidates: [] });
+    core.invoke.mockImplementation(async (command: string, args?: { request?: { scope?: { kind: string } } }) => {
+      switch (command) {
+        case "cmd_worktree_changes_status":
+          return { isDirty: false, files: [] };
+        case "cmd_worktree_diff":
+          return args?.request?.scope?.kind === "workingTree" ? "" : README_PATCH + APP_PATCH;
+        case "cmd_attribution_why":
+          return why();
+        default:
+          throw new Error(`unexpected command ${command}`);
+      }
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearWorkspaceSnapshot();
+  });
+
+  const pickScope = (scope: string) => fireEvent.change(screen.getByRole("combobox", { name: "Diff scope" }), { target: { value: scope } });
+
+  it("offers all five scopes", () => {
+    renderPanel();
+    const options = within(screen.getByRole("combobox", { name: "Diff scope" })).getAllByRole("option");
+    expect(options.map((option) => option.textContent)).toEqual(["Uncommitted", "Staged", "Branch (vs base)", "Turn", "Commit"]);
+  });
+
+  it("diffs the branch against its base and lists each file of the patch", async () => {
+    renderPanel();
+    pickScope("branch");
+
+    const files = await screen.findByRole("list", { name: "Branch (vs base) files" });
+    expect(within(files).getAllByRole("button").map((button) => button.textContent)).toEqual(["README.md", "src/app.ts"]);
+    expect(diffCalls()).toContainEqual({ ...request, scope: { kind: "branch", base: "main" }, file: null });
+    await waitFor(() => expect(screen.getAllByTestId("diff-row").some((row) => row.textContent?.includes("+new line"))).toBe(true));
+
+    fireEvent.click(within(files).getByRole("button", { name: "src/app.ts" }));
+    await waitFor(() => expect(screen.getAllByTestId("diff-row").some((row) => row.textContent?.includes("+const b = 2;"))).toBe(true));
+  });
+
+  it("shows the typed unavailable notice for a turn scope without a boundary signal, never an empty diff", async () => {
+    render(
+      <ChangesPanel
+        workspaceId="workspace-main"
+        worktree={worktree}
+        worktreePath={WT_PATH}
+        turnSources={[{ label: "Chat", availability: { state: "unavailable", reason: "NO_TURN_BOUNDARY_SIGNAL" } }]}
+      />,
+    );
+    pickScope("turn");
+
+    const notice = await screen.findByTestId("turn-diff-unavailable");
+    expect(notice).toHaveTextContent("Unavailable \u2014 no turn boundary signal for this session");
+    expect(screen.getByTestId("turn-diff-unavailable-view").getAttribute("data-reason")).toBe("NO_TURN_BOUNDARY_SIGNAL");
+    expect(screen.queryAllByTestId("diff-row")).toHaveLength(0);
+    expect(diffCalls().filter((call) => call.scope.kind === "tree")).toEqual([]);
+  });
+
+  it("treats a session with no turn sources as having no boundary signal", async () => {
+    renderPanel();
+    pickScope("turn");
+    expect((await screen.findByTestId("turn-diff-unavailable")).getAttribute("data-reason")).toBe("NO_TURN_BOUNDARY_SIGNAL");
+  });
+
+  it("diffs the newest snapshotted turn's trees", async () => {
+    const turn = { turnId: "t-1", beforeTreeOid: "b".repeat(40), afterTreeOid: "c".repeat(40), capturedAtMs: 1 };
+    render(
+      <ChangesPanel
+        workspaceId="workspace-main"
+        worktree={worktree}
+        worktreePath={WT_PATH}
+        turnSources={[{ label: "Terminal", availability: { state: "available", turns: [turn] } }]}
+      />,
+    );
+    pickScope("turn");
+
+    await waitFor(() =>
+      expect(diffCalls()).toContainEqual({ ...request, scope: { kind: "tree", from: turn.beforeTreeOid, to: turn.afterTreeOid }, file: null }),
+    );
+    expect(screen.getByRole("button", { name: /Turn 1/ })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByTestId("turn-diff-unavailable-view")).toBeNull();
+  });
+
+  it("shows a commit with its file-overlap attribution and opens an exited session in history", async () => {
+    why = async () => ({
+      sha: "f".repeat(40),
+      committed_at_ms: 1,
+      files: ["src/app.ts"],
+      candidates: [
+        {
+          session_id: "backend-gone",
+          token: null,
+          agent: "codex",
+          confidence: 0.72,
+          source: "file_overlap",
+          evidence: { matched_files: ["src/app.ts", "README.md"], delta_ms: 5, session_alive: false, public_model: null },
+        },
+      ],
+    });
+    render(<ChangesPanel workspaceId="workspace-main" worktree={worktree} worktreePath={WT_PATH} onOpenSession={vi.fn()} />);
+    pickScope("commit");
+    fireEvent.change(screen.getByRole("textbox", { name: "Commit" }), { target: { value: SHA } });
+    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+
+    const pill = await screen.findByTestId("attribution-pill");
+    expect(pill).toHaveTextContent("File overlap \u00b7 72%");
+    expect(pill.getAttribute("title")).toBe("src/app.ts\nREADME.md");
+    expect(core.invoke).toHaveBeenCalledWith("cmd_attribution_why", { repo: WT_PATH, sha: SHA });
+    expect(diffCalls()).toContainEqual({ ...request, scope: { kind: "commit", sha: SHA }, file: null });
+    expect(screen.queryByRole("button", { name: "Open session" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Exited \u2014 open in history" })).toBeInTheDocument();
+  });
+
+  it("jumps to the live session a trailer attributes the commit to", async () => {
+    seedAgent("backend-agent");
+    why = async () => ({
+      sha: "f".repeat(40),
+      committed_at_ms: 1,
+      files: [],
+      candidates: [
+        {
+          session_id: "backend-agent",
+          token: null,
+          agent: "claude",
+          confidence: 1,
+          source: "trailer",
+          evidence: { matched_files: [], delta_ms: null, session_alive: null, public_model: null },
+        },
+      ],
+    });
+    const onOpenSession = vi.fn();
+    render(<ChangesPanel workspaceId="workspace-main" worktree={worktree} worktreePath={WT_PATH} onOpenSession={onOpenSession} />);
+    pickScope("commit");
+    fireEvent.change(screen.getByRole("textbox", { name: "Commit" }), { target: { value: SHA } });
+    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+
+    expect(await screen.findByTestId("attribution-pill")).toHaveTextContent("Trailer \u00b7 100%");
+    fireEvent.click(screen.getByRole("button", { name: "Open session" }));
+    expect(onOpenSession).toHaveBeenCalledWith("backend-agent");
+  });
+});
+
+describe("ChangesPanel per-hunk Ask agent", () => {
+  const WT_PATH = "/repo/wt/feature";
+  let agentReply: () => Promise<unknown>;
+  const started = { delivery: { stage: "started", requestId: "r", sessionId: "backend-agent", runId: "run-1" } };
+
+  beforeEach(() => {
+    core.invoke.mockReset();
+    clearWorkspaceSnapshot();
+    agentReply = async () => started;
+    setWorkspaceSnapshot("workspace-main", {
+      workspaceId: "workspace-main",
+      worktrees: [],
+      activeWorktreePath: WT_PATH,
+      sessions: {
+        "pane-agent": {
+          id: "pane-agent",
+          cwd: WT_PATH,
+          worktreePath: WT_PATH,
+          workspaceId: "workspace-main",
+          worktree,
+          backendSessionId: "backend-agent",
+          lifecycle: "running",
+          agentType: "claude",
+        } as TerminalSession,
+      },
+      layout: { tabs: [], activeTabId: null, layoutsByTabId: {} },
+      unreadTabIds: {},
+      unreadWorktreePaths: {},
+    } as WorkspaceState);
+    core.invoke.mockImplementation(async (command: string) => {
+      switch (command) {
+        case "cmd_worktree_changes_status":
+          return { isDirty: true, files: [{ statusCode: " M", path: "README.md" }] };
+        case "cmd_worktree_diff":
+          return README_PATCH;
+        case "cmd_agent_deliver":
+          return agentReply();
+        default:
+          throw new Error(`unexpected command ${command}`);
+      }
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearWorkspaceSnapshot();
+  });
+
+  const deliverCalls = () =>
+    core.invoke.mock.calls.filter(([command]) => command === "cmd_agent_deliver").map(([, args]) => args as { sessionId: string; text: string; requestId: string });
+
+  it("delivers the hunk with its path, line range and fenced diff through the agent delivery seam", async () => {
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Ask agent about hunk at line 1" }));
+
+    await screen.findByTestId("agent-delivery-sent");
+    const [call] = deliverCalls();
+    expect(call.sessionId).toBe("backend-agent");
+    expect(call.requestId).toEqual(expect.any(String));
+    expect(call.text).toContain("/repo/wt/feature/README.md (lines 1-2)");
+    expect(call.text).toContain("```diff\n@@ -1,2 +1,2 @@\n # demo\n-old line\n+new line\n```");
+  });
+
+  it("keeps one request id when the same hunk is retried after a refusal", async () => {
+    agentReply = () => Promise.reject({ code: "FORBIDDEN", message: "agent control is off", details: {} });
+    renderPanel();
+    const ask = await screen.findByRole("button", { name: "Ask agent about hunk at line 1" });
+    fireEvent.click(ask);
+    expect((await screen.findByTestId("diff-notes-send-error")).getAttribute("data-error-code")).toBe("FORBIDDEN");
+
+    agentReply = async () => started;
+    fireEvent.click(ask);
+    await screen.findByTestId("agent-delivery-sent");
+    const ids = deliverCalls().map((call) => call.requestId);
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).toBe(ids[0]);
+  });
+});
+
+describe("ChangesPanel confirmed git writes", () => {
+  const WT_PATH = "/repo/wt/feature";
+  const HEAD2 = "b".repeat(40);
+  let head: string;
+  let commitReply: () => Promise<unknown>;
+  let landReply: () => Promise<unknown>;
+
+  beforeEach(() => {
+    core.invoke.mockReset();
+    events.listen.mockReset();
+    events.handlers.clear();
+    clearWorkspaceSnapshot();
+    head = HEAD;
+    commitReply = async () => "c".repeat(40);
+    landReply = async () => ({ kind: "upToDate", upstreamHead: HEAD });
+    events.listen.mockImplementation(async (name: string, handler: (event: { payload: unknown }) => void) => {
+      events.handlers.set(name, handler);
+      return () => events.handlers.delete(name);
+    });
+    core.invoke.mockImplementation(async (command: string) => {
+      switch (command) {
+        case "cmd_worktree_changes_status":
+          return { isDirty: true, files: [{ statusCode: "M ", path: "README.md" }] };
+        case "cmd_worktree_diff":
+          return README_PATCH;
+        case "cmd_worktree_list":
+          return [worktreeRow(head)];
+        case "cmd_worktree_commit":
+          return commitReply();
+        case "cmd_worktree_land":
+          return landReply();
+        default:
+          throw new Error(`unexpected command ${command}`);
+      }
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearWorkspaceSnapshot();
+  });
+
+  const commitCalls = () =>
+    core.invoke.mock.calls
+      .filter(([command]) => command === "cmd_worktree_commit")
+      .map(([, args]) => (args as { request: Record<string, unknown> }).request);
+
+  it("shows the fenced branch and head and sends one commit for a double click", async () => {
+    renderPanel();
+    await screen.findByRole("checkbox", { name: "Unstage README.md" });
+    const { dialog, confirm } = await openWrite("Commit");
+
+    expect(within(dialog).getByTestId("git-write-head-branch")).toHaveTextContent(BRANCH);
+    expect(within(dialog).getByTestId("git-write-expected-head")).toHaveTextContent(HEAD.slice(0, 8));
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+
+    await within(dialog).findByTestId("git-write-receipt");
+    expect(commitCalls()).toEqual([
+      { ...request, message: "qa commit", requestId: expect.any(String), expectedHead: HEAD, expectedBranch: BRANCH },
+    ]);
+  });
+
+  it("re-reads the git state on GIT_HEAD_MOVED and needs a new confirmation with a new request id", async () => {
+    commitReply = () => {
+      head = HEAD2;
+      return Promise.reject({ code: "GIT_HEAD_MOVED", message: "HEAD moved", details: {} });
+    };
+    renderPanel();
+    await screen.findByRole("checkbox", { name: "Unstage README.md" });
+    const { dialog, confirm } = await openWrite("Commit");
+    fireEvent.click(confirm);
+
+    expect((await within(dialog).findByTestId("git-write-moved")).getAttribute("data-error-code")).toBe("GIT_HEAD_MOVED");
+    await waitFor(() => expect(within(dialog).getByTestId("git-write-expected-head")).toHaveTextContent(HEAD2.slice(0, 8)));
+    expect(commitCalls()).toHaveLength(1);
+
+    commitReply = async () => "c".repeat(40);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Confirm commit" }));
+    await within(dialog).findByTestId("git-write-receipt");
+    const [first, second] = commitCalls();
+    expect(second.expectedHead).toBe(HEAD2);
+    expect(second.requestId).not.toBe(first.requestId);
+  });
+
+  it("holds an OPERATION_OUTCOME_UNKNOWN commit and never offers to send it again", async () => {
+    commitReply = () => Promise.reject({ code: "OPERATION_OUTCOME_UNKNOWN", message: "unknown", details: {} });
+    renderPanel();
+    await screen.findByRole("checkbox", { name: "Unstage README.md" });
+    const { dialog, confirm } = await openWrite("Commit");
+    fireEvent.click(confirm);
+
+    const held = await within(dialog).findByTestId("git-write-held");
+    expect(held.getAttribute("data-state")).toBe("unknown");
+    expect(held).toHaveTextContent("do not resend");
+    expect(within(dialog).getByRole("button", { name: "Confirm commit" })).toBeDisabled();
+
+    const reads = () => core.invoke.mock.calls.filter(([command]) => command === "cmd_worktree_list").length;
+    const before = reads();
+    fireEvent.click(within(held).getByRole("button", { name: "Refresh git state" }));
+    await waitFor(() => expect(reads()).toBe(before + 1));
+    expect(within(dialog).getByRole("button", { name: "Confirm commit" })).toBeDisabled();
+    fireEvent.keyDown(dialog, { key: "Enter", metaKey: true });
+    expect(commitCalls()).toHaveLength(1);
+  });
+
+  it("attributes the commit to the active session only when the box is ticked", async () => {
+    setWorkspaceSnapshot("workspace-main", {
+      workspaceId: "workspace-main",
+      worktrees: [],
+      activeWorktreePath: WT_PATH,
+      sessions: {
+        "pane-agent": {
+          id: "pane-agent",
+          cwd: WT_PATH,
+          worktreePath: WT_PATH,
+          workspaceId: "workspace-main",
+          worktree,
+          backendSessionId: "backend-agent",
+          lifecycle: "running",
+          agentType: "claude",
+        } as TerminalSession,
+      },
+      layout: { tabs: [], activeTabId: null, layoutsByTabId: {} },
+      unreadTabIds: {},
+      unreadWorktreePaths: {},
+    } as WorkspaceState);
+    renderPanel();
+    await screen.findByRole("checkbox", { name: "Unstage README.md" });
+    const { dialog, confirm } = await openWrite("Commit");
+
+    const box = within(dialog).getByRole("checkbox", { name: /Attribute commit to active session/ });
+    expect(box).not.toBeChecked();
+    fireEvent.click(box);
+    fireEvent.click(confirm);
+    await within(dialog).findByTestId("git-write-receipt");
+    expect(commitCalls()[0].attributeSessionId).toBe("backend-agent");
+  });
+
+  it("lands with a digest bound to the confirmed fields, streams its own progress and offers retirement", async () => {
+    let resolveLand: (value: unknown) => void = () => undefined;
+    landReply = () => new Promise((resolve) => {
+      resolveLand = resolve;
+    });
+    renderPanel();
+    await screen.findByRole("checkbox", { name: "Unstage README.md" });
+    fireEvent.click(screen.getByRole("button", { name: "Land" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByTestId("git-write-irreversible")).toBeInTheDocument();
+    const confirm = within(dialog).getByRole("button", { name: "Confirm land" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+
+    await waitFor(() => expect(core.invoke).toHaveBeenCalledWith("cmd_worktree_land", expect.anything()));
+    const landCall = core.invoke.mock.calls.find(([command]) => command === "cmd_worktree_land")!;
+    const landIndex = core.invoke.mock.calls.indexOf(landCall);
+    expect(events.listen.mock.invocationCallOrder[0]).toBeLessThan(core.invoke.mock.invocationCallOrder[landIndex]);
+    const { confirmation } = (landCall[1] as { request: { workspaceId: string; slug: string; confirmation: Record<string, unknown> } }).request;
+    const requestId = confirmation.requestId as string;
+    const repoId = "workspace-main/workspace-main/feature";
+    const digest = createHash("sha256")
+      .update(JSON.stringify(["ferryx.write-confirmation.v1", "land", repoId, BRANCH, "main", HEAD, requestId, null]))
+      .digest("hex");
+    expect(landCall[1]).toEqual({
+      request: {
+        workspaceId: "workspace-main",
+        slug: "feature",
+        confirmation: { repoId, headBranch: BRANCH, baseBranch: "main", expectedHeadSha: HEAD, action: "land", requestId, prNumber: null, confirmationDigest: digest },
+      },
+    });
+
+    const emit = events.handlers.get("worktree_land_progress")!;
+    act(() => emit({ payload: { requestId: "someone-else", stage: "pushing", attempt: 1 } }));
+    expect(within(dialog).queryByTestId("land-progress")).toBeNull();
+    act(() => emit({ payload: { requestId, workspaceId: "workspace-main", slug: "feature", stage: "replaying", attempt: 1, completed: 1, total: 3 } }));
+    expect(within(dialog).getByTestId("land-progress")).toHaveTextContent("Replaying commits 1/3");
+
+    const duplicate = "d".repeat(40);
+    await act(async () => {
+      resolveLand({
+        kind: "landed",
+        receipt: { requestId, op: "land", repoId, branch: "main", resultingHead: "e".repeat(40), remoteRef: "origin/main", status: "applied", recordedAtMs: 1 },
+        replayedShas: [HEAD],
+        skippedDuplicateShas: [duplicate],
+        skippedMergeShas: [],
+        pushAttempts: 1,
+      });
+    });
+    const receipt = await within(dialog).findByTestId("git-write-receipt");
+    expect(receipt.getAttribute("data-outcome")).toBe("landed");
+    expect(receipt).toHaveTextContent("Skipped duplicates");
+    expect(receipt).toHaveTextContent(duplicate.slice(0, 8));
+    expect(within(receipt).getByRole("button", { name: "Retire worktree..." })).toBeInTheDocument();
+    expect(events.handlers.has("worktree_land_progress")).toBe(false);
+  });
+
+  it("reports a land conflict and pushes nothing", async () => {
+    landReply = async () => ({ kind: "conflict", offendingSha: "d".repeat(40), conflictingPaths: ["README.md"], remainingShas: [], upstreamHead: HEAD2 });
+    renderPanel();
+    await screen.findByRole("checkbox", { name: "Unstage README.md" });
+    fireEvent.click(screen.getByRole("button", { name: "Land" }));
+    const dialog = await screen.findByRole("dialog");
+    const confirm = within(dialog).getByRole("button", { name: "Confirm land" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+
+    const receipt = await within(dialog).findByTestId("git-write-receipt");
+    expect(receipt.getAttribute("data-outcome")).toBe("conflict");
+    expect(receipt).toHaveTextContent("README.md");
+    expect(within(receipt).queryByRole("button", { name: "Retire worktree..." })).toBeNull();
   });
 });

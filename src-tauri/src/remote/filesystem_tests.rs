@@ -2,6 +2,23 @@ use super::*;
 use futures_util::FutureExt;
 use std::{sync::Arc, time::Duration};
 
+/// Whether a gateway whose serve task has returned still answers HTTP at `addr`. A bare
+/// `connect` is no proof: macOS has no atomic close-on-exec for sockets, so a child another
+/// test spawns between `socket()` and `FD_CLOEXEC` can inherit the listener and keep the port
+/// accepting after the server dropped its copy. Nothing serves through that copy, so a request
+/// errors (refused, or no answer within the bound) unless this gateway is still running.
+async fn stopped_gateway_answers(addr: std::net::SocketAddr) -> bool {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap()
+        .get(format!("http://{addr}/api/v1/health"))
+        .send()
+        .await
+        .is_ok()
+}
+
 #[test]
 fn a06_budget_inspected_children_exact_cutoff() {
     use std::sync::atomic::AtomicBool;
@@ -333,7 +350,7 @@ async fn auth_boundary_fixture(revoke: bool, inject: bool) {
         .await
         .unwrap()
         .unwrap();
-    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    assert!(!stopped_gateway_answers(addr).await, "the stopped gateway still serves");
     limits.4.lock().take();
     tokio::time::timeout(Duration::from_secs(5), async {
         while done_rx.recv().await.is_some() {
@@ -618,40 +635,53 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             .unwrap();
         let capabilities: serde_json::Value =
             serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        // A Machine+Control caller also receives every team-machine flag, in declaration order.
+        let mut expected_capabilities = vec![
+            "directoryBrowseV1",
+            "machineWorkspaceV1",
+            "managedWorktreesV1",
+            "pairedPasteUploadV1",
+            "pairedPasteUploadV2",
+            "pairedFileReadV1",
+            "pairedFileWriteV1",
+            "vaultSyncV1",
+            "pairedFileListV1",
+            "pairedFileMkdirV1",
+            "layoutSyncV1",
+            "repoDiscoveryV1",
+            "resourceUsageV1",
+            "terminalCreateV1",
+            "terminalStreamV1",
+            "externalWorktreeSpawnV1",
+            "terminalContinueV1",
+            "referenceHistoryDeltaV1",
+            "referencePayloadV1",
+            "referenceComposerControlV1",
+            "dagStreamingV1",
+            "socket_forward_v1",
+            "execV1",
+            "tcp_forward_v1",
+            "agentControlV1",
+            "agentControlRemoteV1",
+            "agentControlEpochCursorV1",
+            "agentControlReceiptsV1",
+            "agentControlAckV1",
+            "agentControlEpisodeAckV1",
+            "supervisorFenceV1",
+            "agentControlSpawnV1",
+            "panelSessionEventsV1",
+            "browserRemoteV1",
+        ];
+        #[cfg(feature = "remote-desktop")]
+        if request_state.remote_desktop.is_capable().await {
+            expected_capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
+        }
+        expected_capabilities.extend(crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES);
+        // This device is the host owner (Machine+Control, no account machine id), so mail is offered.
+        expected_capabilities.push(crate::daemon::mail_service::MAIL_CAPABILITY);
         assert_eq!(
             capabilities["capabilities"],
-            serde_json::json!([
-                "directoryBrowseV1",
-                "machineWorkspaceV1",
-                "managedWorktreesV1",
-                "pairedPasteUploadV1",
-                "pairedPasteUploadV2",
-                "pairedFileReadV1",
-                "pairedFileWriteV1",
-                "vaultSyncV1",
-                "pairedFileListV1",
-                "pairedFileMkdirV1",
-                "layoutSyncV1",
-                "repoDiscoveryV1",
-                "resourceUsageV1",
-                "terminalCreateV1",
-                "terminalStreamV1",
-                "terminalContinueV1",
-                "referenceHistoryDeltaV1",
-                "referencePayloadV1",
-                "referenceComposerControlV1",
-                "dagStreamingV1",
-                "socket_forward_v1",
-                "agentControlV1",
-                "agentControlRemoteV1",
-                "agentControlEpochCursorV1",
-                "agentControlReceiptsV1",
-                "agentControlAckV1",
-                "agentControlEpisodeAckV1",
-                "supervisorFenceV1",
-                "agentControlSpawnV1",
-                "browserRemoteV1"
-            ])
+            serde_json::json!(expected_capabilities)
         );
         // Subscribe before triggering work; revocation must win while enumeration is blocked.
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -914,7 +944,7 @@ async fn r6_http_disconnect_retains_worker_slot() {
         .await
         .unwrap()
         .unwrap();
-    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    assert!(!stopped_gateway_answers(addr).await, "the stopped gateway still serves");
     drop(state);
     drop(daemon);
     fixture.close().unwrap();
@@ -1024,7 +1054,7 @@ async fn service_less_fixture(inject_failure: bool) {
         .await
         .unwrap()
         .unwrap();
-    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    assert!(!stopped_gateway_answers(addr).await, "the stopped gateway still serves");
     println!(
         "R6 service-less cleanup: listener joined, connection refused, injected={inject_failure}"
     );

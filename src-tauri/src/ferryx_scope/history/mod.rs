@@ -11,6 +11,7 @@ mod readers_envelope;
 mod readers_json;
 mod readers_pi;
 mod readers_sqlite;
+pub mod index;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -174,7 +175,7 @@ fn accepts(provider: CanonicalProvider, name: &str) -> bool {
 }
 fn decode(provider: CanonicalProvider, cand: &Candidate, budget: usize) -> Result<Decoded> {
     use CanonicalProvider::*;
-    match provider {
+    let mut decoded = match provider {
         Codex | Claude => {
             let bytes = load(&cand.root, &cand.path, budget)?;
             let (entry, messages, warnings) = parse(provider, &bytes)?;
@@ -190,7 +191,16 @@ fn decode(provider: CanonicalProvider, cand: &Candidate, budget: usize) -> Resul
         Crush => readers_sqlite::crush(cand),
         Cursor => readers_sqlite::cursor(cand),
         Antigravity => readers_sqlite::antigravity(cand, budget),
+    }?;
+    for message in &mut decoded.messages {
+        if message.id.is_none() {
+            message.id = Some(message_identity(provider, &decoded.entry.provider_session.id, message));
+        }
     }
+    Ok(decoded)
+}
+fn message_identity(provider: CanonicalProvider, session: &str, message: &Message) -> String {
+    digest(format!("{}:{session}:{}:{}", provider_wire(provider), message.ordinal, message.role).as_bytes())
 }
 // Layered containment defences:
 // 1. The walk never descends into symlinked entries (`SYMLINK_REJECTED`).

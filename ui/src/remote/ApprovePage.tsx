@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
-import { Check, LoaderCircle, Terminal } from "lucide-react";
+import React, { useEffect, useId, useRef, useState } from "react";
+import { Check, LoaderCircle, Terminal, X } from "lucide-react";
 import { SuccessCheck } from "./motionPrimitives";
 import { AccountLoginPage } from "./AccountLoginPage";
 import {
@@ -15,7 +15,7 @@ import {
 } from "./accountSession";
 import { MachineApprovalCard, machineApprovalErrorMessage, type MachineApprovalOutcome } from "../components/settings/remote/MachineApprovalCard";
 import { Button } from "../components/ui/button";
-import { Input } from "../components/ui/input";
+import "./approveStage.css";
 
 export const APPROVE_ROUTE_PATH = "/approve";
 /** Holds the approval code across the sign-in detour; the URL copy is removed on entry. */
@@ -65,6 +65,81 @@ function clearStoredPendingCode(): void {
   try {
     sessionStore()?.removeItem(APPROVE_PENDING_CODE_KEY);
   } catch {}
+}
+
+function ApproveStageBackdrop() {
+  const uid = useId().replace(/:/g, "");
+  const basePatternId = `approve-dots-base-${uid}`;
+  const litPatternId = `approve-dots-lit-${uid}`;
+  const ringGradId = `approve-ring-grad-${uid}`;
+  const ringMaskId = `approve-ring-mask-${uid}`;
+
+  return (
+    <>
+      <div className="approve-grid" aria-hidden="true">
+        <svg
+          className="approve-grid-svg"
+          viewBox="0 0 1440 900"
+          preserveAspectRatio="xMidYMid slice"
+          focusable="false"
+        >
+          <defs>
+            <pattern id={basePatternId} width="26" height="26" patternUnits="userSpaceOnUse">
+              <circle cx="13" cy="13" r="1.25" className="approve-dot-base" />
+            </pattern>
+            <pattern id={litPatternId} width="26" height="26" patternUnits="userSpaceOnUse">
+              <circle cx="13" cy="13" r="1.35" className="approve-dot-lit" />
+            </pattern>
+            <radialGradient id={ringGradId} cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stopColor="black" />
+              <stop offset="68%" stopColor="black" />
+              <stop offset="84%" stopColor="white" />
+              <stop offset="100%" stopColor="black" />
+            </radialGradient>
+            <mask id={ringMaskId}>
+              <rect width="1440" height="900" fill="black" />
+              <circle
+                cx="720"
+                cy="396"
+                r="460"
+                fill={`url(#${ringGradId})`}
+                className="approve-wave-ring"
+              />
+            </mask>
+          </defs>
+          <rect width="1440" height="900" fill={`url(#${basePatternId})`} />
+          <rect width="1440" height="900" fill={`url(#${litPatternId})`} mask={`url(#${ringMaskId})`} />
+        </svg>
+      </div>
+      <div className="approve-vignette" aria-hidden="true" />
+    </>
+  );
+}
+
+function ApproveBrandMark({ completion }: { completion?: MachineApprovalOutcome | null }) {
+  return (
+    <div className="approve-mark-wrap" aria-hidden="true">
+      <div className="approve-mark-halo" />
+      <img
+        src="/icon-192.png"
+        alt=""
+        width={84}
+        height={84}
+        className="approve-mark-img"
+      />
+      {completion ? (
+        <span
+          className={
+            completion === "approved"
+              ? "absolute -right-1 -bottom-1 z-10 grid size-6 place-items-center rounded-full bg-status-success text-background ring-2 ring-background"
+              : "absolute -right-1 -bottom-1 z-10 grid size-6 place-items-center rounded-full border border-border bg-secondary text-foreground ring-2 ring-background"
+          }
+        >
+          {completion === "approved" ? <Check className="size-3.5 stroke-[2.6]" /> : <X className="size-3.5 stroke-[2.4]" />}
+        </span>
+      ) : null}
+    </div>
+  );
 }
 
 interface ApprovePageProps {
@@ -133,8 +208,12 @@ export const ApprovePage: React.FC<ApprovePageProps> = ({ relayUrl }) => {
 
   if (!origin) {
     return (
-      <main className="remote-app-root flex min-h-dvh items-center justify-center bg-background pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] text-foreground">
-        <LoaderCircle className="size-5 animate-spin motion-reduce:animate-none text-muted-foreground" aria-label="Loading" />
+      <main className="remote-app-root approve-stage" data-tone="neutral" data-busy="true">
+        <ApproveStageBackdrop />
+        <div className="approve-mid">
+          <ApproveBrandMark />
+          <LoaderCircle className="size-5 animate-spin motion-reduce:animate-none text-muted-foreground" aria-label="Loading" />
+        </div>
       </main>
     );
   }
@@ -179,23 +258,62 @@ export const ApprovePage: React.FC<ApprovePageProps> = ({ relayUrl }) => {
     setToken(null);
   };
 
-  return (
-    <main className="remote-app-root flex min-h-dvh items-start justify-center bg-background px-4 pt-[max(env(safe-area-inset-top),1rem)] pb-[max(env(safe-area-inset-bottom),1rem)] text-foreground sm:items-center sm:p-6">
-      <div className="w-full max-w-sm space-y-4">
-        <header className="space-y-2 pb-1">
-          <p className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.11em] text-muted-foreground">
-            <span className="size-1.5 rounded-[2px] bg-primary" aria-hidden="true" />
-            Ferryx
-          </p>
-          <h1 className="text-[22px] font-semibold leading-tight tracking-tight">Approve a computer</h1>
-          <p className="text-sm leading-relaxed text-muted-foreground">
-            A computer asked to join your Ferryx account. Check its details before you decide.
-          </p>
-        </header>
+  const computerName = request ? request.displayName || request.machineId : "";
+  const stageTone = completion === "approved"
+    ? "success"
+    : completion === "denied"
+      ? "warning"
+      : error
+        ? "error"
+        : "neutral";
 
-        {request ? (
+  return (
+    <main
+      className="remote-app-root approve-stage"
+      data-tone={stageTone}
+      data-busy={loading ? "true" : undefined}
+    >
+      <ApproveStageBackdrop />
+      <div className="approve-mid">
+        <ApproveBrandMark completion={completion} />
+
+        {request && completion ? (
           <>
+            <div data-testid="approve-page-done" role="status" className="approve-copy">
+              <h1>{completion === "approved" ? "Computer approved" : "Request denied"}</h1>
+              <p>
+                {completion === "approved"
+                  ? `You are not signed in here. Go back to your terminal on ${computerName} — it finishes enrolling on its own. You can close this tab.`
+                  : `${computerName} was not added to your account. It can request access again from its terminal.`}
+              </p>
+            </div>
+            <div className="approve-act">
+              <button type="button" className="approve-ghost-btn w-full" onClick={clearPendingCode}>
+                Approve another computer
+              </button>
+              <button
+                type="button"
+                data-testid="approve-page-sign-out"
+                onClick={signOut}
+                className="approve-link-btn w-full"
+              >
+                Not your account? Sign out
+              </button>
+            </div>
+          </>
+        ) : request ? (
+          <>
+            <header className="approve-copy">
+              <h1>Approve a computer</h1>
+              <p>Check that the code and details match your terminal.</p>
+            </header>
+            {userCode ? (
+              <p data-testid="approve-page-code-display" aria-label="Approval code" className="approve-code-pill">
+                {userCode}
+              </p>
+            ) : null}
             <MachineApprovalCard
+              variant="stage"
               request={request}
               onApprove={() => approveMachineRequest(origin, token, request.requestId, userCode)}
               onDeny={() => denyMachineRequest(origin, token, request.requestId, userCode)}
@@ -225,50 +343,77 @@ export const ApprovePage: React.FC<ApprovePageProps> = ({ relayUrl }) => {
                 </p>
               </div>
             ) : null}
-            <Button type="button" variant="outline" className="h-11 w-full text-sm" onClick={clearPendingCode}>
-              {completion ? "Approve another computer" : "Enter a different code"}
-            </Button>
+            <div className="flex w-full flex-col items-center gap-0.5">
+              <Button type="button" variant="outline" className="h-11 w-full text-sm" onClick={clearPendingCode}>
+                {completion ? "Approve another computer" : "Enter a different code"}
+              </Button>
+              <button
+                type="button"
+                data-testid="approve-page-sign-out"
+                onClick={signOut}
+                className="approve-link-btn w-full"
+              >
+                Not your account? Sign out
+              </button>
+            </div>
           </>
         ) : (
-          <form className="space-y-3" onSubmit={submitCode}>
-            <label htmlFor="approve-page-code" className="block text-sm font-medium">Approval code</label>
-            <Input
-              id="approve-page-code"
-              aria-label="Approval code"
-              autoComplete="off"
-              autoCapitalize="characters"
-              spellCheck={false}
-              maxLength={9}
-              placeholder="XXXX-XXXX"
-              className="h-11 font-mono text-base uppercase tracking-wider"
-              disabled={loading}
-              value={codeDraft}
-              onChange={(e) => setCodeDraft(e.target.value)}
-            />
-            {loading ? (
-              <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
-                <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-                Looking up the computer...
-              </p>
-            ) : null}
-            {error ? (
-              <div role="alert" className="rounded-lg bg-destructive/10 p-3.5 text-sm leading-relaxed text-foreground">
-                <span className="break-words">{error}</span>
+          <>
+            <header className="approve-copy">
+              <h1>Approve a computer</h1>
+              <p>Enter the code shown in your terminal to review and approve it.</p>
+            </header>
+            <form className="approve-act" onSubmit={submitCode}>
+              <div className="space-y-2">
+                <label htmlFor="approve-page-code" className="block text-xs font-medium text-muted-foreground">
+                  Approval code
+                </label>
+                <input
+                  id="approve-page-code"
+                  aria-label="Approval code"
+                  autoComplete="off"
+                  autoCapitalize="characters"
+                  spellCheck={false}
+                  maxLength={9}
+                  placeholder="XXXX-XXXX"
+                  className="approve-code-input"
+                  disabled={loading}
+                  value={codeDraft}
+                  onChange={(e) => setCodeDraft(e.target.value)}
+                />
               </div>
-            ) : null}
-            <Button type="submit" className="h-11 w-full text-sm" disabled={loading || !codeDraft.trim()}>
-              Find computer
-            </Button>
-          </form>
+              {loading ? (
+                <p role="status" className="flex items-center justify-center gap-2 text-sm text-muted-foreground">
+                  <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                  Looking up the computer...
+                </p>
+              ) : null}
+              {error ? (
+                <div role="alert" className="rounded-[11px] bg-destructive/10 px-4 py-3 text-sm leading-relaxed text-destructive">
+                  <span className="break-words">{error}</span>
+                </div>
+              ) : null}
+              <button
+                type="submit"
+                className="approve-primary-btn w-full"
+                disabled={loading || !codeDraft.trim()}
+              >
+                <span className="inline-grid place-items-center">
+                  <span className="invisible col-start-1 row-start-1" aria-hidden="true">Looking up...</span>
+                  <span className="col-start-1 row-start-1">{loading ? "Looking up..." : "Find computer"}</span>
+                </span>
+              </button>
+            </form>
+            <button
+              type="button"
+              data-testid="approve-page-sign-out"
+              onClick={signOut}
+              className="approve-link-btn w-full"
+            >
+              Not your account? Sign out
+            </button>
+          </>
         )}
-        <button
-          type="button"
-          data-testid="approve-page-sign-out"
-          onClick={signOut}
-          className="flex h-11 w-full items-center justify-center rounded-lg text-sm font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          Not your account? Sign out
-        </button>
       </div>
     </main>
   );

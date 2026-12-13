@@ -44,6 +44,17 @@ pub struct TerminalContext {
     /// `program_status_replies`, for the owner to write itself. Every other write stays dropped.
     pub program_status_reply_capture: AtomicBool,
     pub program_status_replies: Mutex<Vec<Vec<u8>>>,
+    /// Clipboard writes (OSC 52, OSC 1337 Copy, OSC 5522) the terminal asked for and Ferryx
+    /// denied. Terminal-originated clipboard access is never honoured, so this only counts.
+    pub clipboard_write_denied_count: AtomicU64,
+}
+
+impl TerminalContext {
+    /// Number of terminal-originated clipboard writes denied so far.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn clipboard_write_denied_count(&self) -> u64 {
+        self.clipboard_write_denied_count.load(Ordering::Acquire)
+    }
 }
 
 #[repr(C)]
@@ -95,6 +106,26 @@ pub unsafe extern "C" fn terminal_bell_callback(_terminal: GhosttyTerminal, user
     // userdata is guaranteed by NativeTerminal to point to a valid pinned heap TerminalContext.
     let ctx = unsafe { &*(userdata as *const TerminalContext) };
     ctx.bell_counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Safe C callback that denies every clipboard write a running program requests.
+///
+/// libghostty-vt treats returning without calling `write->reply` as
+/// `GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED`, so the request is never answered and no OS
+/// clipboard API is touched. Prevents unwinding across the foreign ABI and makes no
+/// re-entrant terminal calls.
+pub unsafe extern "C" fn terminal_clipboard_write_deny_callback(
+    _terminal: GhosttyTerminal,
+    userdata: *mut c_void,
+    _write: *const c_void,
+) {
+    if userdata.is_null() {
+        return;
+    }
+    // SAFETY: FFI pointer dereference invariant.
+    // userdata is guaranteed by NativeTerminal to point to a valid pinned heap TerminalContext.
+    let ctx = unsafe { &*(userdata as *const TerminalContext) };
+    ctx.clipboard_write_denied_count.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Safe C callback for OSC title changed events.

@@ -128,7 +128,8 @@ pub(crate) async fn http_panel(
 /// `GET /api/v1/supervisor/prs`: the pull-request lane, ordered by who acts next. Owner only,
 /// like the panel. Before the hub's first refresh (or without a hub generation in this daemon)
 /// it is an empty lane with `outage: null` and `refreshedAtMs: 0`; a signed-out or missing `gh`
-/// is an empty lane naming the outage, never an error status.
+/// is an empty lane naming the outage, never an error status. The body is the lane's feed
+/// (`{status, prs, outage, refreshedAtMs}`), the same shape as the desktop read and `panel.prs`.
 pub(crate) async fn http_prs(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -141,7 +142,7 @@ pub(crate) async fn http_prs(
         outage: None,
         refreshed_at_ms: 0,
     });
-    no_store(serde_json::json!(lane))
+    no_store(serde_json::json!(lane.feed()))
 }
 
 /// `GET /api/v1/fleet/sessions`: `{sessions}` in the fleet shape. Owner only. This gateway has

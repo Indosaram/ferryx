@@ -356,6 +356,14 @@ impl From<WorktreeError> for IpcError {
     fn from(error: WorktreeError) -> Self {
         let message = error.to_string();
         match error {
+            WorktreeError::LockedByActiveSessions { session_ids } => {
+                Self::new(IpcErrorCode::WorktreeBusy, message)
+                    .with_details(json!({ "liveSessionIds": session_ids }))
+            }
+            WorktreeError::RetirementHandleBusy { path } => {
+                Self::new(IpcErrorCode::WorktreeLocked, message)
+                    .with_details(json!({ "path": path }))
+            }
             WorktreeError::WorktreeBusy {
                 path,
                 live_session_ids,

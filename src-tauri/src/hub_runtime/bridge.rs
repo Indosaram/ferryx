@@ -38,7 +38,18 @@ pub fn to_agent_control_op(op: &AgentOp) -> Result<AgentControlOp, String> {
             timeout_ms: *timeout_ms,
         },
         AgentOp::Events { instance, after } => AgentControlOp::Events { instance: instance.clone(), after: *after },
+        // A read; its request id only correlates the reply, so a fresh one is minted.
+        AgentOp::HostResources => AgentControlOp::HostResources(crate::agent_control::HostResourcesPayload {
+            request_id: uuid::Uuid::new_v4().to_string(),
+        }),
     })
+}
+
+/// The lane admission gate's reading of this machine: the daemon's shared resource sampler,
+/// host-wide, in the shape placement scores. Blocking; `None` only if the shape cannot parse.
+pub(super) fn hub_resource_sample() -> Option<ferryx_hub::lanes::placement::ResourceSample> {
+    let snapshot = crate::remote::resources_api::sample_host_blocking();
+    serde_json::from_value(crate::remote::resources_api::placement_value(snapshot)).ok()
 }
 
 /// Text lines from a ferryx transcript parser. Callers that only have a screen use the
@@ -661,21 +672,105 @@ impl TaskLauncher for DaemonBridge {
         } else {
             Some(command.join(" "))
         };
+        let options = crate::daemon::session_service::SpawnOptions {
+            worktree: None,
+            cwd: Some(cwd.to_owned()),
+            cols: 100,
+            rows: 32,
+            shell,
+        };
+        // Only an owner chain switches the account; an empty one keeps the daemon's default env.
+        if let Some(pane) = automatic_account_pane(command).await {
+            if let Some(services) = self.gateway.as_ref().and_then(|gateway| gateway.machine_services.as_ref()) {
+                return services
+                    .sessions
+                    .handle_spawn_with_pane_env(
+                        &hub_spawn_request_id(),
+                        &workspace,
+                        options.with_pane_env(pane),
+                        None,
+                        #[cfg(test)]
+                        None,
+                    )
+                    .await
+                    .map_err(|error| HubError::message(error.to_string()));
+            }
+            tracing::warn!("automatic account routing needs the in-process session service; launching on the default account");
+        }
         self.client
-            .spawn_terminal(
-                hub_spawn_request_id(),
-                workspace,
-                crate::daemon::session_service::SpawnOptions {
-                    worktree: None,
-                    cwd: Some(cwd.to_owned()),
-                    cols: 100,
-                    rows: 32,
-                    shell,
-                },
-            )
+            .spawn_terminal(hub_spawn_request_id(), workspace, options)
             .await
             .map_err(|error| HubError::message(error.to_string()))
     }
+}
+
+/// The account an automatic hub launch of `command` runs under, chosen by the owner-chain round
+/// robin (`crate::agent_accounts::routing`) and audited in the hub database. `None` keeps the
+/// daemon's default environment: a command that is not Claude/Codex, an empty owner chain, or
+/// any routing failure (logged). Model pins are not consulted or changed here.
+pub(super) async fn automatic_account_pane(command: &[String]) -> Option<crate::daemon::session_service::PaneSpawnOptions> {
+    use crate::agent_accounts::{routing, AgentAccountStore};
+    let provider = crate::agent_accounts::AccountProvider::from_command(command)?;
+    let store = AgentAccountStore::from_env().ok()?;
+    let loaded = {
+        let store = store.clone();
+        crate::ipc::run_blocking(move || store.load().map_err(crate::ipc::error::IpcError::internal)).await
+    };
+    let file = match loaded {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(%error, "agent accounts were not read; launching on the default account");
+            return None;
+        }
+    };
+    let owner_chain = file.fallback_chains.get(&provider).cloned().unwrap_or_default();
+    if ferryx_hub::spend_guard::account_fallback_chain(provider.as_str(), &owner_chain).is_empty() {
+        return None;
+    }
+    let pool = supervisor_view().map(|(hub, _)| hub.pool.clone());
+    let cursor = match &pool {
+        Some(pool) => ferryx_hub::account_routing::read_cursor(pool, provider.as_str()).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "account routing cursor was not read; starting at 0");
+            0
+        }),
+        None => 0,
+    };
+    let now_ms = crate::agent_accounts::now_ms();
+    let selected = match routing::select_automatic_account(provider, &file.profiles, &owner_chain, cursor, now_ms) {
+        Ok(Some(selected)) => selected,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(code = error.code(), provider = provider.as_str(), "no chain account was selected; launching on the default account");
+            return None;
+        }
+    };
+    let account_id = selected.account_id.clone();
+    let home = crate::ipc::run_blocking(move || store.resolve_account_home(&account_id).map_err(crate::ipc::error::IpcError::internal)).await;
+    let home = match home {
+        Ok(home) => home,
+        Err(error) => {
+            tracing::warn!(%error, "the selected account home was not resolved; launching on the default account");
+            return None;
+        }
+    };
+    if let Some(pool) = &pool {
+        let selection = ferryx_hub::account_routing::AccountSelection {
+            provider: provider.as_str(),
+            lane_id: None,
+            from_account_id: None,
+            to_account_id: &selected.account_id,
+            reason: selected.reason,
+            next_cursor: selected.next_cursor,
+        };
+        if let Err(error) = ferryx_hub::account_routing::record_selection(pool, selection, i64::try_from(now_ms).unwrap_or(i64::MAX)).await {
+            tracing::warn!(%error, "account routing audit was not recorded");
+        }
+    }
+    Some(crate::daemon::session_service::PaneSpawnOptions {
+        account_id: Some(selected.account_id),
+        resolved_account_home: Some(home),
+        ..Default::default()
+    })
 }
 
 /// A fresh daemon spawn request id for each pane the hub launches. The daemon treats a reused

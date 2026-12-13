@@ -2,6 +2,11 @@
 // so every native release setting lives here). Each function maps the generated
 // file text to the patched text and throws when an anchor is missing, so a CLI
 // template drift fails loudly instead of shipping an unpatched project.
+// `installBiometricBridge` and `installNotificationTapBridge` copy committed Kotlin sources (plus
+// their R8 keep rules) into the generated project; `installNetworkSecurityConfig` copies the
+// loopback-only cleartext policy.
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 
 // API 36 needs AGP >= 8.9.1 (AGP 8.11 release notes: "maximum API level ... 36",
 // minimum Gradle 8.13). We pin the latest 8.x line known on Google Maven.
@@ -11,6 +16,32 @@ export const GRADLE_VERSION = "8.14.3";
 // r28+ links native libraries with 16 KB ELF alignment (Play requirement for API 35+).
 export const NDK_VERSION = "28.2.13676358";
 export const SHELL_BACKGROUND = "#0a0a0a";
+// BiometricPrompt for the on-device secret store (android-templates/BiometricSecretBridge.kt).
+export const BIOMETRIC_DEPENDENCY = "androidx.biometric:biometric:1.1.0";
+export const BIOMETRIC_BRIDGE_TEMPLATE = "android-templates/BiometricSecretBridge.kt";
+export const BIOMETRIC_BRIDGE_TARGET = "app/src/main/java/com/ferryx/mobile/BiometricSecretBridge.kt";
+// Release builds minify with R8; app/build.gradle.kts feeds every app/**/*.pro to proguardFiles,
+// and nothing else keeps the @JvmStatic methods the Rust side only reaches over JNI.
+export const BIOMETRIC_BRIDGE_PROGUARD = "app/proguard-biometric-bridge.pro";
+export const BIOMETRIC_BRIDGE_KEEP_RULE = `-keep class com.ferryx.mobile.BiometricSecretBridge {
+    public static *;
+}
+`;
+// Notification taps (android-templates/NotificationTapBridge.kt): MainActivity hands it every
+// launch/resume intent and its JNI-only `nativeOnTap` lands in src-tauri/src/android_notify.rs.
+export const NOTIFICATION_TAP_BRIDGE_TEMPLATE = "android-templates/NotificationTapBridge.kt";
+export const NOTIFICATION_TAP_BRIDGE_TARGET = "app/src/main/java/com/ferryx/mobile/NotificationTapBridge.kt";
+export const NOTIFICATION_TAP_BRIDGE_PROGUARD = "app/proguard-notification-tap-bridge.pro";
+export const NOTIFICATION_TAP_BRIDGE_KEEP_RULE = `-keep class com.ferryx.mobile.NotificationTapBridge {
+    public static *;
+}
+`;
+// Release builds allow cleartext only to the loopback preview listener; debug builds keep the
+// cleartext dev server (`tauri android dev`) reachable.
+export const NETWORK_SECURITY_TEMPLATE = "android-templates/network_security_config.xml";
+export const NETWORK_SECURITY_TARGET = "app/src/main/res/xml/network_security_config.xml";
+export const NETWORK_SECURITY_DEBUG_TARGET = "app/src/debug/res/xml/network_security_config.xml";
+export const NETWORK_SECURITY_ATTRIBUTE = `android:networkSecurityConfig="@xml/network_security_config"`;
 
 function replaceRequired(source, pattern, replacement, label) {
   if (!pattern.test(source)) throw new Error(`android patch anchor missing: ${label}`);
@@ -71,6 +102,7 @@ export function patchAppGradle(source) {
     `getByName("release") {\n            signingConfigs.findByName("release")?.let { signingConfig = it }\n`,
     "release buildType",
   );
+  s = replaceRequired(s, /\ndependencies \{\n/, `\ndependencies {\n    implementation("${BIOMETRIC_DEPENDENCY}")\n`, "dependencies block");
   // Older templates used the AGP 9 DSL; keep the plain flag for AGP 8.
   return s.replace(/optimization\s*\{\s*enable = true\s*\}/, "isMinifyEnabled = true");
 }
@@ -100,6 +132,7 @@ export function patchColors(source) {
 // so the UI only needs to push history entries for in-app screens.
 export const MAIN_ACTIVITY = `package com.ferryx.mobile
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
@@ -110,6 +143,10 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge(SystemBarStyle.dark(0xFF0A0A0A.toInt()), SystemBarStyle.dark(0xFF0A0A0A.toInt()))
     super.onCreate(savedInstanceState)
+    // The biometric secret store shows its BiometricPrompt over this activity.
+    BiometricSecretBridge.attach(this)
+    // A notification tapped while the app was not running arrives as the launch intent.
+    NotificationTapBridge.handleIntent(intent)
     val content = findViewById<android.view.View>(android.R.id.content)
     // Inset padding exposes the window background; match the app shell instead of a light strip.
     content.setBackgroundColor(0xFF0A0A0A.toInt())
@@ -122,6 +159,13 @@ class MainActivity : TauriActivity() {
       WindowInsetsCompat.CONSUMED
     }
   }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    // A notification tapped while the app was already running.
+    NotificationTapBridge.handleIntent(intent)
+  }
 }
 `;
 
@@ -132,4 +176,72 @@ export function patchBuildTask(source, cli) {
     `listOf("${cli.replaceAll("\\", "/")}", "android", "android-studio-script")`,
     "BuildTask tauri command",
   );
+}
+
+/**
+ * Copies the committed BiometricSecretBridge.kt from `mobileRoot` into the generated Android
+ * project at `genRoot`, next to MainActivity (same `com.ferryx.mobile` package). Throws when the
+ * template no longer declares that package or the bridge object the Rust JNI side loads. Also
+ * writes the R8 keep rule so release minification keeps the JNI-only static methods.
+ */
+export function installBiometricBridge(mobileRoot, genRoot) {
+  const source = readFileSync(path.join(mobileRoot, BIOMETRIC_BRIDGE_TEMPLATE), "utf8");
+  if (!/^package com\.ferryx\.mobile$/m.test(source) || !/\bobject BiometricSecretBridge\b/.test(source)) {
+    throw new Error("android patch anchor missing: BiometricSecretBridge template");
+  }
+  const target = path.join(genRoot, BIOMETRIC_BRIDGE_TARGET);
+  mkdirSync(path.dirname(target), { recursive: true });
+  writeFileSync(target, source);
+  writeFileSync(path.join(genRoot, BIOMETRIC_BRIDGE_PROGUARD), BIOMETRIC_BRIDGE_KEEP_RULE);
+  return target;
+}
+
+/**
+ * Copies the committed NotificationTapBridge.kt beside MainActivity and writes its R8 keep rule.
+ * Throws when the template left the app package or no longer declares the bridge object and its
+ * JNI entry point.
+ */
+export function installNotificationTapBridge(mobileRoot, genRoot) {
+  const source = readFileSync(path.join(mobileRoot, NOTIFICATION_TAP_BRIDGE_TEMPLATE), "utf8");
+  if (
+    !/^package com\.ferryx\.mobile$/m.test(source)
+    || !/\bobject NotificationTapBridge\b/.test(source)
+    || !/\bexternal fun nativeOnTap\(url: String\)/.test(source)
+  ) {
+    throw new Error("android patch anchor missing: NotificationTapBridge template");
+  }
+  const target = path.join(genRoot, NOTIFICATION_TAP_BRIDGE_TARGET);
+  mkdirSync(path.dirname(target), { recursive: true });
+  writeFileSync(target, source);
+  writeFileSync(path.join(genRoot, NOTIFICATION_TAP_BRIDGE_PROGUARD), NOTIFICATION_TAP_BRIDGE_KEEP_RULE);
+  return target;
+}
+
+/**
+ * Writes the release network policy (cleartext only to 127.0.0.1) and a debug override that keeps
+ * the cleartext dev server reachable. Throws when the template stops being loopback-only.
+ */
+export function installNetworkSecurityConfig(mobileRoot, genRoot) {
+  const source = readFileSync(path.join(mobileRoot, NETWORK_SECURITY_TEMPLATE), "utf8");
+  const domains = [...source.matchAll(/<domain(?:\s[^>]*)?>([^<]*)<\/domain>/g)].map(match => match[1].trim());
+  if (
+    !/<base-config cleartextTrafficPermitted="false"\s*\/>/.test(source)
+    || domains.length !== 1
+    || domains[0] !== "127.0.0.1"
+  ) {
+    throw new Error("android patch anchor missing: loopback-only network_security_config template");
+  }
+  const release = path.join(genRoot, NETWORK_SECURITY_TARGET);
+  const debug = path.join(genRoot, NETWORK_SECURITY_DEBUG_TARGET);
+  mkdirSync(path.dirname(release), { recursive: true });
+  mkdirSync(path.dirname(debug), { recursive: true });
+  writeFileSync(release, source);
+  writeFileSync(debug, source.replace(/<base-config cleartextTrafficPermitted="false"/, `<base-config cleartextTrafficPermitted="true"`));
+  return { release, debug };
+}
+
+/** AndroidManifest.xml: point the application at the network policy. Idempotent. */
+export function patchManifestNetworkSecurity(source) {
+  if (source.includes(NETWORK_SECURITY_ATTRIBUTE)) return source;
+  return replaceRequired(source, /<application\b/, `<application\n        ${NETWORK_SECURITY_ATTRIBUTE}`, "AndroidManifest application element");
 }

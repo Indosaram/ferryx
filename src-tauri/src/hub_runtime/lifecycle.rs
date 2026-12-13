@@ -169,6 +169,8 @@ pub(super) async fn start_generation(
     launch: &HubLaunch,
 ) -> Result<bool, HubStartError> {
     let lease = lease_gate();
+    // The admission gate reads this daemon's sampler instead of its own `/proc` probes.
+    ferryx_hub::lanes::guard::install_resource_source(Box::new(hub_resource_sample));
     gated_start(running, &launch.hub.pool, lease.as_deref(), || open_generation(launch)).await
 }
 
@@ -269,11 +271,7 @@ pub(super) async fn open_generation(launch: &HubLaunch) -> Generation {
             launch.effects.launch_pane(launch, &preset.cwd.to_string_lossy(), &preset.command).await;
         }
     }
-    let generation = launch.effects.spawn(launch).await;
-    // A start or promotion puts it in the slot while holding the slot lock, so a woken reader
-    // of the slot sees it.
-    PANEL_CONSUMERS_CHANGED.notify_waiters();
-    generation
+    launch.effects.spawn(launch).await
 }
 
 /// The generation a booting hub runs: none while the owner stopped it, none on a standby.
@@ -295,7 +293,6 @@ pub(super) async fn boot_hub(
     let generation = boot_generation(launch, stopped, lease).await;
     let running = Arc::new(tokio::sync::Mutex::new(generation));
     publish_hub(launch, &running);
-    PANEL_CONSUMERS_CHANGED.notify_waiters();
     running
 }
 

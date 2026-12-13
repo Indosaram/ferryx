@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Release network policy: no cleartext anywhere except the companion's own loopback preview
+     listener (mobile/src-tauri/src/preview_proxy.rs), which only ever binds 127.0.0.1. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>

@@ -1,4 +1,8 @@
 import { useEffect } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { isDesktopShell } from "./clientRuntime";
+import { currentWindowLabel } from "./windowIdentity";
 import { classifyNavigatorPlatform, getRuntimeProcessPlatform } from "./platform";
 import { switchDebug } from "./switchDebug";
 import { shortcutChord, shortcutContext, traceShortcutAction } from "./shortcutDiagnostics";
@@ -71,7 +75,9 @@ export type ShortcutActionId =
   | "activity.mode2"
   | "activity.mode3"
   | "activity.mode4"
-  | "activity.mode5";
+  | "activity.mode5"
+  | "global.summonFerryx"
+  | "help.showShortcuts";
 
 export type ShortcutBinding = {
   key: string;
@@ -89,9 +95,20 @@ export type ShortcutDefinition = {
   binding: ShortcutBinding;
   aliases?: readonly ShortcutBinding[];
   source: "original" | "ferryx";
+  menu?: { section: MenuSection; order: number; label?: string; role?: string };
+  palette?: { include: boolean; group?: string };
+  webBinding?: ShortcutBinding;
+  when?: ShortcutEnableKey;
+  handledByNativeMenu?: boolean;
+  overridden?: boolean;
 };
 
-export const SHORTCUTS: readonly ShortcutDefinition[] = [
+export type MenuSection = "File" | "Edit" | "View" | "Session" | "Worktree" | "Window" | "Help";
+export type ShortcutEnableKey = "hasActiveTab" | "hasActiveWorktree" | "canSplitActiveLeaf" | "hasRemoteConnection" | "isDesktop" | "hasMultipleTabs";
+export type ShortcutCommandContext = Partial<Record<ShortcutEnableKey, boolean>> & { readonly isMac?: boolean };
+export type ShortcutHandlers = Partial<Record<ShortcutActionId, () => void>>;
+
+export const SHORTCUTS: readonly ShortcutDefinition[] = ([
   {
     id: "tab.newTerminal",
     title: "New terminal tab",
@@ -576,7 +593,45 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = [
     binding: { key: "5", mod: true, control: true, nonMac: { mod: false, alt: true, shift: true } },
     source: "ferryx",
   },
-] as const;
+  {
+    id: "global.summonFerryx",
+    title: "Show or hide Ferryx",
+    group: "Global",
+    binding: { key: "" },
+    when: "isDesktop",
+    palette: { include: false },
+    source: "ferryx",
+  },
+  {
+    id: "help.showShortcuts",
+    title: "Show keyboard shortcuts",
+    group: "Global",
+    // No bare `?` alias: a modifier-less chord would hijack typing in terminals and text fields.
+    binding: { key: "/", mod: true },
+    menu: { section: "Help", order: 0 },
+    source: "ferryx",
+  },
+] satisfies ShortcutDefinition[]).map((entry, order): ShortcutDefinition => {
+  const shortcut: ShortcutDefinition = entry;
+  const section: MenuSection = shortcut.id.startsWith("terminal.") ? "Session"
+    : shortcut.group === "Workspaces" ? "Worktree"
+    : shortcut.id === "window.new" ? "Window"
+    : shortcut.group === "View" || shortcut.group === "Appearance" || shortcut.id.startsWith("activity.") ? "View"
+    : shortcut.id.startsWith("browser.") ? "Edit" : "File";
+  const when: ShortcutEnableKey | undefined = shortcut.id === "window.new" ? "isDesktop"
+    : shortcut.id === "tab.close" || shortcut.id.startsWith("browser.") ? "hasActiveTab"
+    : shortcut.id === "tab.next" || shortcut.id === "tab.previous" ? "hasMultipleTabs"
+    : shortcut.id === "terminal.splitRight" || shortcut.id === "terminal.splitDown" ? "canSplitActiveLeaf"
+    : shortcut.id.startsWith("terminal.") ? "hasActiveWorktree" : undefined;
+  return {
+    ...shortcut,
+    // The global summon hotkey is an OS-level registration configured in Settings, not a menu item.
+    menu: shortcut.id === "global.summonFerryx" ? undefined : { section, order, ...shortcut.menu },
+    palette: { include: true, ...shortcut.palette },
+    when: shortcut.when ?? when,
+    handledByNativeMenu: shortcut.id !== "global.summonFerryx",
+  };
+});
 
 /** Sparse user remaps: a binding replaces the primary chord and drops aliases; `null` unbinds. */
 export type ShortcutOverrideMap = Partial<Record<ShortcutActionId, ShortcutBinding | null>>;
@@ -633,9 +688,10 @@ export function resolvedShortcuts(
   overrides: ShortcutOverrideMap = NO_OVERRIDES,
   preset: ShortcutPreset = "default",
   isMac = detectMacPlatform(),
+  isTauriRuntime = defaultNativeShortcutRuntime(),
 ): readonly ShortcutDefinition[] {
   const layer = shortcutPresetLayer(preset, isMac);
-  if (!layer && Object.keys(overrides).length === 0) return SHORTCUTS;
+  if (isTauriRuntime && !layer && Object.keys(overrides).length === 0) return SHORTCUTS;
   const resolved: ShortcutDefinition[] = [];
   for (const original of SHORTCUTS) {
     const replacement = layer?.[original.id];
@@ -653,9 +709,102 @@ export function resolvedShortcuts(
     const binding = overrides[shortcut.id];
     if (!binding) continue;
     const { aliases: _aliases, ...rest } = shortcut;
-    resolved.push({ ...rest, binding });
+    resolved.push({ ...rest, binding, overridden: true });
   }
-  return resolved;
+  return isTauriRuntime ? resolved : webPresetLayer(resolved, isMac);
+}
+
+function defaultNativeShortcutRuntime(): boolean {
+  // SSR and unit-test process hosts retain the platform registry. Real web clients have no process host.
+  return isDesktopShell(isTauri()) || getRuntimeProcessPlatform() !== null;
+}
+
+/** Browser-owned chords must never survive as primary bindings or aliases in the web client. */
+export function webPresetLayer(shortcuts: readonly ShortcutDefinition[], isMac = detectMacPlatform()): readonly ShortcutDefinition[] {
+  const reserved = (raw: ShortcutBinding) => {
+    const b = resolveBinding(raw, isMac);
+    return Boolean((b.mod || (!isMac && b.control)) && !(isMac && b.control) && !b.alt
+      && ("wtnrl0123456789".includes(b.key.toLowerCase()) || b.key === "Tab" || b.key === "PageUp" || b.key === "PageDown"));
+  };
+  return shortcuts.map((shortcut) => {
+    const binding = resolveBinding(shortcut.binding, isMac);
+    // Tab digits move to Alt+Shift+N and workspace digits to Ctrl+Alt+N, which keeps both clear of
+    // terminal-first's Alt(+Shift)+N and of activity.modeN (Ctrl+Cmd+N on macOS, Ctrl+Alt+Shift+N elsewhere).
+    const webBinding = shortcut.webBinding ?? (!reserved(binding) ? binding
+      : shortcut.id.startsWith("workspace.") ? { key: binding.key, alt: true, control: true }
+      : { key: binding.key, alt: true, shift: true, control: Boolean(binding.shift) });
+    return { ...shortcut, binding: webBinding, aliases: shortcut.aliases?.filter((alias) => !reserved(alias)) };
+  });
+}
+
+export function isShortcutEnabled(shortcut: ShortcutDefinition, context: ShortcutCommandContext): boolean {
+  return !shortcut.when || context[shortcut.when] === true;
+}
+
+export type NativeMenuItemSpec = {
+  readonly id: ShortcutActionId;
+  readonly label: string;
+  readonly enabled: boolean;
+  readonly shortcut?: string;
+  readonly role?: string;
+};
+export type NativeMenuSectionSpec = { readonly label: MenuSection; readonly items: readonly NativeMenuItemSpec[] };
+
+export function buildNativeMenuTable(resolved: readonly ShortcutDefinition[], context: ShortcutCommandContext): NativeMenuSectionSpec[] {
+  const sections: MenuSection[] = ["File", "Edit", "View", "Session", "Worktree", "Window", "Help"];
+  return sections.map((label) => ({ label, items: resolved.filter((s) => s.menu?.section === label)
+    .sort((a, b) => (a.menu?.order ?? 0) - (b.menu?.order ?? 0))
+    .map((shortcut) => {
+      const binding = resolveBinding(shortcut.binding, context.isMac ?? detectMacPlatform());
+      const isMac = context.isMac ?? detectMacPlatform();
+      const keyNames: Readonly<Record<string, string>> = { ",": "Comma", "/": "Slash", "=": "Equal", "+": "Equal", "-": "Minus", "[": "BracketLeft", "]": "BracketRight", ArrowLeft: "Left", ArrowRight: "Right", ArrowUp: "Up", ArrowDown: "Down" };
+      return { id: shortcut.id, label: shortcut.menu?.label ?? shortcut.title,
+        enabled: isShortcutEnabled(shortcut, context), role: shortcut.menu?.role,
+        shortcut: binding.key ? [binding.mod ? "CmdOrCtrl" : null, binding.control && !(binding.mod && !isMac) ? "Ctrl" : null,
+          binding.alt ? "Alt" : null, binding.shift ? "Shift" : null, keyNames[binding.key] ?? (binding.key.length === 1 ? binding.key.toUpperCase() : binding.key)].filter(Boolean).join("+") : undefined };
+    }) }));
+}
+
+export function buildPaletteCommandsFromRegistry(resolved: readonly ShortcutDefinition[], context: ShortcutCommandContext, handlers: ShortcutHandlers) {
+  return resolved.filter((shortcut) => shortcut.palette?.include !== false).map((shortcut) => ({
+    id: shortcut.id, title: shortcut.title, label: shortcut.title, group: shortcut.palette?.group ?? shortcut.group,
+    shortcut: shortcut.binding.key ? formatBindingLabel(shortcut.binding, context.isMac) : "",
+    enabled: isShortcutEnabled(shortcut, context) && Boolean(handlers[shortcut.id]),
+    execute: () => {
+      if (isShortcutEnabled(shortcut, context)) handlers[shortcut.id]?.();
+    },
+  }));
+}
+
+export function buildShortcutHelpGroups(resolved: readonly ShortcutDefinition[], isMac: boolean, isWeb: boolean) {
+  const shortcuts = isWeb ? webPresetLayer(resolved, isMac) : resolved;
+  return [...new Set(shortcuts.map((s) => s.group))].map((group) => ({ group,
+    shortcuts: shortcuts.filter((s) => s.group === group).map((shortcut) => ({
+      id: shortcut.id, title: shortcut.title, label: shortcut.binding.key ? formatBindingLabel(shortcut.binding, isMac) : "",
+      aliases: shortcut.aliases?.map((alias) => formatBindingLabel(alias, isMac)) ?? [],
+      overridden: shortcut.overridden === true,
+      conflict: Boolean(shortcut.binding.key) && shortcuts.some((other) => other.id !== shortcut.id && !surfacesAreExclusive(shortcut.id, other.id)
+        && effectiveChord(other.binding, isMac) === effectiveChord(shortcut.binding, isMac)),
+    })),
+  }));
+}
+
+/** Opposite sources within one accelerator delivery are consumed once; repeated same-source presses stay live. */
+export function createShortcutDispatcher(handlers: ShortcutHandlers, now: () => number = () => performance.now()) {
+  const deliveries = new Map<ShortcutActionId, { source: "keydown" | "menu"; at: number }>();
+  return (id: ShortcutActionId, source: "keydown" | "menu", enabled = true) => {
+    const handler = handlers[id];
+    if (!handler || !enabled) return false;
+    const at = now();
+    const previous = deliveries.get(id);
+    if (previous && previous.source !== source && at - previous.at >= 0 && at - previous.at < 50) {
+      deliveries.delete(id);
+      return false;
+    }
+    deliveries.set(id, { source, at });
+    handler();
+    return true;
+  };
 }
 
 function resolvedShortcut(
@@ -841,16 +990,41 @@ export function isBrowserModeBlockedByModal(doc: Document = document): boolean {
 
 export function useShortcuts(
   handlers: Partial<Record<ShortcutActionId, () => void>>,
-  options: { isMac?: boolean; overrides?: ShortcutOverrideMap; preset?: ShortcutPreset; browserMode?: boolean } = {},
+  options: { isMac?: boolean; overrides?: ShortcutOverrideMap; preset?: ShortcutPreset; browserMode?: boolean;
+    context?: ShortcutCommandContext; isTauriRuntime?: boolean; now?: () => number } = {},
 ) {
   const isMac = options.isMac ?? detectMacPlatform();
   const overrides = options.overrides ?? NO_OVERRIDES;
   const preset = options.preset ?? "default";
   const browserMode = options.browserMode ?? false;
+  const context = options.context;
+  const nativeRuntime = options.isTauriRuntime ?? defaultNativeShortcutRuntime();
+  const now = options.now;
 
   useEffect(() => {
     const registration = ++shortcutRegistration;
-    const shortcuts = resolvedShortcuts(overrides, preset, isMac);
+    const shortcuts = resolvedShortcuts(overrides, preset, isMac, nativeRuntime);
+    const dispatch = createShortcutDispatcher(handlers, now);
+    const enabled = (shortcut: ShortcutDefinition) => !context || isShortcutEnabled(shortcut, context);
+    const handleMenu = (event: Event) => {
+      if (!(event instanceof CustomEvent) || typeof event.detail !== "object" || event.detail === null) return;
+      const id: unknown = event.detail.id;
+      const shortcut = shortcuts.find((candidate) => candidate.id === id);
+      if (shortcut?.handledByNativeMenu) dispatch(shortcut.id, "menu", enabled(shortcut));
+    };
+    let disposed = false;
+    let unlistenMenu: UnlistenFn | undefined;
+    if (isDesktopShell(isTauri())) {
+      void listen<{ id: string }>("ferryx://menu-action", (event) => {
+        const shortcut = shortcuts.find((candidate) => candidate.id === event.payload.id);
+        if (!disposed && shortcut?.handledByNativeMenu) dispatch(shortcut.id, "menu", enabled(shortcut));
+      }, { target: currentWindowLabel() }).then((unlisten) => {
+        if (disposed) unlisten();
+        else unlistenMenu = unlisten;
+      }).catch((error: unknown) => {
+        console.warn("Failed to listen for shortcut menu actions", error);
+      });
+    }
     switchDebug("shortcut.hook.register", { registration, isMac, ...shortcutContext(),
       enabled: shortcuts.filter(({ id }) => handlers[id]).map(({ id }) => id),
       disabled: shortcuts.filter(({ id }) => !handlers[id]).map(({ id }) => id) });
@@ -879,7 +1053,7 @@ export function useShortcuts(
       }
       for (const shortcut of shortcuts) {
         const handler = handlers[shortcut.id];
-        if (!handler) {
+        if (!handler || !enabled(shortcut) || !shortcut.binding.key) {
           trace("reject", { action: shortcut.id, reason: "handler-disabled" });
           continue;
         }
@@ -895,6 +1069,13 @@ export function useShortcuts(
           continue;
         }
         trace("match", { action: shortcut.id });
+        // A chord without Ctrl/Cmd/Alt (`?`, Shift+letter, a bare key) is typing: never claim it from a
+        // terminal or a text field, whatever the binding or the action's editable-target exemption.
+        if (!event.ctrlKey && !event.metaKey && !event.altKey
+          && (isEditableTarget(event.target) || isTerminalTarget(event.target))) {
+          trace("reject", { action: shortcut.id, reason: "unmodified-typing-target" });
+          continue;
+        }
         if (shouldYieldControlLetterToTerminal(event, isMac, preset)) {
           trace("reject", { action: shortcut.id, reason: "terminal-control-letter" });
           continue;
@@ -913,18 +1094,22 @@ export function useShortcuts(
           continue;
         }
         event.preventDefault();
-        traceShortcutAction(shortcut.id, handler, { registration, source: "keydown" });
+        traceShortcutAction(shortcut.id, () => dispatch(shortcut.id, "keydown"), { registration, source: "keydown" });
         return;
       }
       trace("unhandled");
     };
 
     window.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("ferryx://menu-action", handleMenu);
     return () => {
+      disposed = true;
+      unlistenMenu?.();
       window.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("ferryx://menu-action", handleMenu);
       switchDebug("shortcut.hook.unregister", { registration });
     };
-  }, [browserMode, handlers, isMac, overrides, preset]);
+  }, [browserMode, handlers, isMac, overrides, preset, context, nativeRuntime, now]);
 }
 
 export function isMacShortcutPlatform() {

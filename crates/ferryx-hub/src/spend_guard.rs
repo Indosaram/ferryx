@@ -270,6 +270,145 @@ pub fn offer_id(value: &serde_json::Value) -> Option<String> {
         .map(|id| format!("{}:{id}", classify(value).map_or("other", Refusal::as_str)))
 }
 
+pub fn account_fallback_chain(provider: &str, daemon_chain: &[String]) -> Vec<String> {
+    let provider: String = provider.chars().map(|c| {
+        if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }
+    }).collect();
+    match crate::hub_env::var(&format!("FERRYX_HUB_ACCOUNT_CHAIN_{provider}")) {
+        Ok(raw) => raw.split(',').map(str::trim).filter(|id| !id.is_empty())
+            .map(str::to_owned).collect(),
+        Err(_) => daemon_chain.to_vec(),
+    }
+}
+
+pub fn in_account_chain(provider: &str, candidate_account: &str, daemon_chain: &[String]) -> bool {
+    !candidate_account.is_empty()
+        && account_fallback_chain(provider, daemon_chain).iter().any(|id| id == candidate_account)
+}
+
+/// Human authority applies only to account selection, never billing or model policy.
+pub fn authorize_account_switch(
+    provider: &str,
+    candidate_account: &str,
+    daemon_chain: &[String],
+    is_manual_human_launch: bool,
+) -> std::result::Result<(), Refusal> {
+    if is_manual_human_launch || in_account_chain(provider, candidate_account, daemon_chain) {
+        Ok(())
+    } else {
+        Err(Refusal::AccountSwitch)
+    }
+}
+
+pub const DEFAULT_SUMMARY_DAILY_CAP_MICROUSD: i64 = 1_000_000;
+
+#[derive(Debug, Error)]
+pub enum SummaryBudgetError {
+    #[error("summary model pricing is unknown")]
+    UnknownModelPricing,
+    #[error("summary daily cap exceeded")]
+    DailyCapExceeded,
+    #[error("judge remaining budget exceeded")]
+    JudgeCapExceeded,
+    #[error("summary cost must be nonnegative and fit in microdollars")]
+    InvalidCost,
+    #[error("summary reservation is missing, finalized, or smaller than the settlement")]
+    InvalidReservation,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+pub fn summary_daily_cap_microusd() -> i64 {
+    crate::hub_env::var("FERRYX_SUMMARY_DAILY_CAP_MICROUSD").ok()
+        .map(|raw| raw.parse::<i64>().ok().filter(|cap| *cap >= 0).unwrap_or(0))
+        .unwrap_or(DEFAULT_SUMMARY_DAILY_CAP_MICROUSD)
+}
+
+pub fn estimate_summary_cost_microusd(
+    model_id: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> std::result::Result<i64, SummaryBudgetError> {
+    // Uncached USD per million tokens: https://developers.openai.com/api/docs/models/gpt-4o-mini
+    let (input_rate, output_rate): (u128, u128) = match model_id {
+        "openai/gpt-4o-mini" | "openai/gpt-4o-mini-2024-07-18" => (150_000, 600_000),
+        _ => return Err(SummaryBudgetError::UnknownModelPricing),
+    };
+    let numerator = u128::from(input_tokens) * input_rate + u128::from(output_tokens) * output_rate;
+    i64::try_from(numerator.div_ceil(1_000_000)).map_err(|_| SummaryBudgetError::InvalidCost)
+}
+
+/// Supply Judge's remaining daily allowance after settled spend, before subtracting
+/// outstanding summary reservations; those are subtracted atomically here.
+pub async fn reserve_summary_budget(
+    pool: &SqlitePool,
+    reservation_id: &str,
+    utc_day: &str,
+    session_id: &str,
+    estimated_microusd: i64,
+    now_ms: i64,
+    judge_remaining_microusd: Option<i64>,
+) -> std::result::Result<(), SummaryBudgetError> {
+    if estimated_microusd < 0 {
+        return Err(SummaryBudgetError::InvalidCost);
+    }
+    let mut tx = pool.begin_write().await?;
+    let (spent, outstanding): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(CASE status WHEN 'reserved' THEN reserved_microusd
+                   WHEN 'settled' THEN settled_microusd ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_microusd ELSE 0 END), 0)
+         FROM summary_spend_ledger WHERE utc_day = ?",
+    ).bind(utc_day).fetch_one(&mut *tx).await?;
+    if spent.checked_add(estimated_microusd)
+        .is_none_or(|total| total > summary_daily_cap_microusd()) {
+        tx.rollback().await?;
+        return Err(SummaryBudgetError::DailyCapExceeded);
+    }
+    if judge_remaining_microusd.is_some_and(|remaining| {
+        outstanding.checked_add(estimated_microusd).is_none_or(|total| total > remaining)
+    }) {
+        tx.rollback().await?;
+        return Err(SummaryBudgetError::JudgeCapExceeded);
+    }
+    sqlx::query("INSERT INTO summary_spend_ledger
+        (reservation_id, utc_day, session_id, reserved_microusd, status, created_at_ms)
+        VALUES (?, ?, ?, ?, 'reserved', ?)")
+        .bind(reservation_id).bind(utc_day).bind(session_id).bind(estimated_microusd).bind(now_ms)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Settlement cannot raise the authorized cost; reserve an upper bound before dispatch.
+pub async fn settle_summary_budget(
+    pool: &SqlitePool,
+    reservation_id: &str,
+    actual_microusd: i64,
+) -> std::result::Result<(), SummaryBudgetError> {
+    if actual_microusd < 0 {
+        return Err(SummaryBudgetError::InvalidCost);
+    }
+    let changed = sqlx::query("UPDATE summary_spend_ledger
+        SET settled_microusd = ?, status = 'settled'
+        WHERE reservation_id = ? AND status = 'reserved' AND reserved_microusd >= ?")
+        .bind(actual_microusd).bind(reservation_id).bind(actual_microusd)
+        .execute(pool).await?.rows_affected();
+    if changed != 1 {
+        return Err(SummaryBudgetError::InvalidReservation);
+    }
+    Ok(())
+}
+
+pub async fn release_summary_budget(
+    pool: &SqlitePool,
+    reservation_id: &str,
+) -> std::result::Result<(), SummaryBudgetError> {
+    sqlx::query("UPDATE summary_spend_ledger SET status = 'released'
+        WHERE reservation_id = ? AND status = 'reserved'")
+        .bind(reservation_id).execute(pool).await?;
+    Ok(())
+}
+
 /// Records an offer and returns whether this offer fenced the session. Uses one write
 /// transaction and `INSERT OR IGNORE`, so a replay or two processes recording the same event
 /// cannot double-count.
@@ -634,5 +773,112 @@ mod tests {
         assert!(text_offers_spend("please Enable overage billing now"));
         assert!(text_offers_spend("buy credit to continue"));
         assert!(!text_offers_spend("the model answered with a summary"));
+    }
+
+    #[test]
+    fn account_switch_requires_owner_chain_or_manual_launch() {
+        let chain = vec!["primary".to_owned(), "secondary".to_owned()];
+        assert_eq!(authorize_account_switch("unit-test-provider", "secondary", &[], false),
+            Err(Refusal::AccountSwitch));
+        assert_eq!(account_fallback_chain("unit-test-provider", &chain), chain);
+        assert_eq!(authorize_account_switch("unit-test-provider", "secondary", &chain, false), Ok(()));
+        assert_eq!(authorize_account_switch("unit-test-provider", "other", &chain, false),
+            Err(Refusal::AccountSwitch));
+        assert_eq!(authorize_account_switch("unit-test-provider", "other", &[], true), Ok(()));
+        assert!(refuse(Refusal::CreditPurchase).is_err());
+        assert!(refuse(Refusal::QuotaReset).is_err());
+        assert!(refuse(Refusal::OverageEnable).is_err());
+    }
+
+    #[tokio::test]
+    async fn summary_and_account_migrations_upgrade_from_0074() {
+        let pool = crate::storage::memory().await.unwrap();
+        for table in ["session_summaries", "summary_spend_ledger", "account_routing_state", "account_routing_events"] {
+            sqlx::query(&format!("DROP TABLE {table}")).execute(&pool).await.unwrap();
+        }
+        // A database migrated by a build without 0075/0076 already ran every later migration
+        // (0077+ ship on both lines): only these two are missing, and sqlx applies them out of
+        // order without re-running the later ones.
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version IN (75, 76)")
+            .execute(&pool).await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version IN (75,76)")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 2);
+        assert!(sqlx::query("INSERT INTO summary_spend_ledger VALUES ('bad','2026-12-10','s',1,NULL,'invalid',0)")
+            .execute(&pool).await.is_err());
+        sqlx::query("INSERT INTO account_routing_state(provider, updated_at_ms) VALUES ('test',0)")
+            .execute(&pool).await.unwrap();
+        let cursor: i64 = sqlx::query_scalar("SELECT round_robin_cursor FROM account_routing_state")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(cursor, 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_summary_reservations_cannot_exceed_daily_cap() {
+        let pool = crate::storage::memory().await.unwrap();
+        let (a, b) = tokio::join!(
+            reserve_summary_budget(&pool, "a", "2026-12-10", "s", 600_000, 0, None),
+            reserve_summary_budget(&pool, "b", "2026-12-10", "s", 600_000, 0, None),
+        );
+        assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+        assert!(matches!(a, Err(SummaryBudgetError::DailyCapExceeded))
+            || matches!(b, Err(SummaryBudgetError::DailyCapExceeded)));
+        let total: i64 = sqlx::query_scalar("SELECT SUM(reserved_microusd) FROM summary_spend_ledger")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(total, 600_000);
+    }
+
+    #[tokio::test]
+    async fn summary_judge_cap_counts_outstanding_reservations() {
+        let pool = crate::storage::memory().await.unwrap();
+        reserve_summary_budget(&pool, "a", "day", "s", 300_000, 0, Some(500_000)).await.unwrap();
+        assert!(matches!(reserve_summary_budget(&pool, "b", "day", "s", 300_000, 0, Some(500_000)).await,
+            Err(SummaryBudgetError::JudgeCapExceeded)));
+        release_summary_budget(&pool, "a").await.unwrap();
+        reserve_summary_budget(&pool, "b", "day", "s", 300_000, 0, Some(500_000)).await.unwrap();
+        assert!(matches!(settle_summary_budget(&pool, "b", 300_001).await,
+            Err(SummaryBudgetError::InvalidReservation)));
+        settle_summary_budget(&pool, "b", 200_000).await.unwrap();
+        release_summary_budget(&pool, "b").await.unwrap();
+        let row: (String, i64) = sqlx::query_as(
+            "SELECT status, settled_microusd FROM summary_spend_ledger WHERE reservation_id = 'b'"
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(row, ("settled".to_owned(), 200_000));
+        assert!(matches!(reserve_summary_budget(&pool, "c", "day", "s", 800_001, 0, None).await,
+            Err(SummaryBudgetError::DailyCapExceeded)));
+        reserve_summary_budget(&pool, "c", "tomorrow", "s", 800_001, 0, None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_summary_pricing_leaves_no_reservation() {
+        let pool = crate::storage::memory().await.unwrap();
+        let dispatch = async {
+            let estimate = estimate_summary_cost_microusd("unknown/model", 10, 10)?;
+            reserve_summary_budget(&pool, "unknown", "day", "s", estimate, 0, None).await
+        }.await;
+        assert!(matches!(dispatch,
+            Err(SummaryBudgetError::UnknownModelPricing)));
+        assert_eq!(estimate_summary_cost_microusd("openai/gpt-4o-mini", 1_000_000, 1_000_000).unwrap(), 750_000);
+        assert_eq!(estimate_summary_cost_microusd("openai/gpt-4o-mini", 1, 0).unwrap(), 1);
+        assert!(matches!(estimate_summary_cost_microusd("openai/gpt-4o-mini", u64::MAX, u64::MAX),
+            Err(SummaryBudgetError::InvalidCost)));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM summary_spend_ledger")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_reservation_rolls_back_and_releases_connection() {
+        let pool = crate::storage::memory().await.unwrap();
+        reserve_summary_budget(&pool, "a", "day", "s", 1, 0, None).await.unwrap();
+        assert!(matches!(reserve_summary_budget(&pool, "a", "day", "s", 1, 0, None).await,
+            Err(SummaryBudgetError::Database(_))));
+        assert!(matches!(reserve_summary_budget(&pool, "negative", "day", "s", -1, 0, None).await,
+            Err(SummaryBudgetError::InvalidCost)));
+        reserve_summary_budget(&pool, "b", "day", "s", 1, 0, None).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM summary_spend_ledger")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 2);
     }
 }

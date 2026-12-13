@@ -73,6 +73,7 @@ describe("ApprovePage", () => {
     await flush();
 
     expect(lookup).toHaveBeenCalledWith(relayUrl, "tok", "ABCD-EFGH");
+    expect(screen.getByTestId("approve-page-code-display")).toHaveTextContent("ABCD-EFGH");
     expect(screen.getByTestId("machine-approval-card")).toHaveTextContent("noye");
     expect(screen.getByRole("button", { name: "Deny" })).toHaveFocus();
 
@@ -131,9 +132,10 @@ describe("ApprovePage", () => {
     // When: the user completes the selected decision.
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: decision })); });
 
-    // Then: confirmation replaces the decision actions and never funnels into the web app.
+    // Then: confirmation replaces the approval card and never funnels into the web app.
     expect({ Approve: approve, Deny: deny }[decision]).toHaveBeenCalledWith(relayUrl, "tok", "req-1", "ABCD-EFGH");
     expect(screen.getByRole("status")).toBeInTheDocument();
+    expect(screen.queryByTestId("machine-approval-card")).toBeNull();
     // Only an approval promises that the terminal takes over; a denial says the opposite.
     expect(screen.getByTestId("approve-page-done")).toHaveTextContent(
       { Approve: "You are not signed in here", Deny: "was not added to your account" }[decision],

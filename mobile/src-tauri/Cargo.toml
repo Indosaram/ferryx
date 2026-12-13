@@ -18,10 +18,40 @@ tauri-plugin-opener = "=2.7.2"
 # `request_push_permission` returns a named struct, which a Tauri command must serialize.
 # Same major as the one `tauri` itself resolves to, so this adds no second copy.
 serde = { version = "1", features = ["derive"] }
+# Biometric secret hand-off (src/biometric): the phone seals the unlocked secret in Rust with the
+# same X25519 + HKDF-SHA256 + XChaCha20-Poly1305 versions the desktop crate locks.
+serde_json = "1"
+x25519-dalek = { version = "=2.0.1", features = ["static_secrets"] }
+chacha20poly1305 = "=0.10.1"
+hmac = "=0.12.1"
+sha2 = "0.10"
+zeroize = "1.9"
+base64 = "0.22"
+rand = "0.8"
+# Noise IK attach transport shared with the desktop (crates/ferryx-attach-core): native direct
+# probe (src/attach_bridge) and the loopback dev-server preview proxy (src/preview_proxy).
+ferryx-attach-core = { path = "../../crates/ferryx-attach-core" }
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 
 [target.'cfg(target_os = "ios")'.dependencies]
+security-framework = "3.7.0"
+security-framework-sys = "2.17"
+core-foundation = "0.10"
+objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "LAContext"] }
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSError", "NSObject", "NSData", "NSPathUtilities"] }
 objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "block2", "UIActivity", "UIActivityViewController", "UIViewController", "UIResponder", "UIApplication"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter"] }
+
+[dev-dependencies]
+tempfile = "3.17"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1.1"

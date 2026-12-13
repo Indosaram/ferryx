@@ -2,7 +2,14 @@
 //!
 //! An iOS WKWebView has no `PushManager`, so the remote UI cannot use Web Push on the installed
 //! app. This module registers with APNs and hands the device token to the web shell.
+//!
+//! It also owns the notification tap path shared by iOS and Android (`android_notify`): a tapped
+//! notification's deep link is checked against the canonical relative forms, held in
+//! [`PendingTapUrl`] until the page drains it with `take_pending_notification_url`, and forwarded
+//! as a `ferryx:native-open-url` window event. On iOS the same delegate suppresses the OS banner
+//! while the app is in front or the screen is being captured, and reports capture changes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
@@ -71,6 +78,226 @@ fn resolve_sandbox(override_value: Option<&str>, debug_build: bool) -> bool {
         Some("1") | Some("true") => true,
         Some("0") | Some("false") => false,
         _ => debug_build,
+    }
+}
+
+/// The window event a tapped notification's link arrives as (`detail.url`); the page side is
+/// `ui/src/remote/decisionDeepLink.ts`.
+pub const NATIVE_OPEN_URL_EVENT: &str = "ferryx:native-open-url";
+/// Where links tapped before the page listened are queued for `useDecisionDeepLink`.
+pub const NATIVE_PENDING_OPEN_URLS_KEY: &str = "__ferryxPendingOpenUrls";
+/// The window event carrying `{ captured: bool }` when screen recording or mirroring toggles.
+pub const SCREEN_CAPTURE_EVENT: &str = "ferryx:screen-capture-changed";
+
+const TAP_URL_PREFIXES: [&str; 3] = [
+    "/?panel=decision&session=",
+    "/?panel=session&session=",
+    "/#/supervisor?session=",
+];
+/// The hub's link that opens the decision panel without naming a card.
+const PANEL_ONLY_TAP_URL: &str = "/?panel=decision";
+const MAX_TAP_URL_LEN: usize = 2048;
+
+/// Accepts only the relative links the hub mints (`push_policy::{decision,session}_deep_link`,
+/// plus the legacy `/#/supervisor?session=` form). The session value must be form-urlencoded
+/// ASCII whose escapes decode to printable ASCII, so a scheme (`javascript:`, `https://`), a
+/// protocol-relative `//host`, a raw or escaped control character, and any bidi override are all
+/// refused before the link reaches the page.
+pub fn validate_tap_url(raw: &str) -> Option<String> {
+    if raw.len() > MAX_TAP_URL_LEN {
+        return None;
+    }
+    if raw == PANEL_ONLY_TAP_URL {
+        return Some(raw.to_owned());
+    }
+    let session = TAP_URL_PREFIXES.iter().find_map(|prefix| raw.strip_prefix(prefix))?;
+    session_value_is_safe(session).then(|| raw.to_owned())
+}
+
+fn session_value_is_safe(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                let Some(decoded) = bytes
+                    .get(index + 1..index + 3)
+                    .and_then(|hex| std::str::from_utf8(hex).ok())
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                else {
+                    return false;
+                };
+                if !(0x20..0x7f).contains(&decoded) {
+                    return false;
+                }
+                index += 3;
+            }
+            byte if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'*' | b'+') => {
+                index += 1;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// What a validated tap turned into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TapDelivery {
+    /// Not a canonical link; nothing is kept or forwarded.
+    Dropped,
+    /// The page has not drained the queue yet (cold launch): kept for
+    /// `take_pending_notification_url`, and offered to any early listener as well.
+    Queued(String),
+    /// The page already drained once and is listening: forward it now.
+    Dispatch(String),
+}
+
+/// The single-slot buffer for a tapped link. A tap that lands before the page subscribed (a cold
+/// launch, or a reload) waits here; the newest tap wins, and the first drain also marks the page
+/// as listening, so later taps go straight to the event.
+#[derive(Debug, Default)]
+pub struct PendingTapUrl {
+    slot: Mutex<Option<String>>,
+    listening: AtomicBool,
+}
+
+impl PendingTapUrl {
+    pub const fn new() -> Self {
+        Self { slot: Mutex::new(None), listening: AtomicBool::new(false) }
+    }
+
+    pub fn offer(&self, raw: &str) -> TapDelivery {
+        let Some(url) = validate_tap_url(raw) else {
+            return TapDelivery::Dropped;
+        };
+        if self.listening.load(Ordering::Acquire) {
+            return TapDelivery::Dispatch(url);
+        }
+        *self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(url.clone());
+        TapDelivery::Queued(url)
+    }
+
+    /// Hands out the queued link at most once.
+    pub fn take(&self) -> Option<String> {
+        self.listening.store(true, Ordering::Release);
+        self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    /// Puts a link back when it could not be forwarded (no webview yet).
+    fn requeue(&self, url: String) {
+        let mut slot = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(url);
+        }
+    }
+}
+
+static PENDING_TAP: PendingTapUrl = PendingTapUrl::new();
+static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+/// Keeps the handle the native tap and capture callbacks forward through.
+pub fn remember_app(app: tauri::AppHandle) {
+    let _ = APP.set(app);
+}
+
+/// The script that forwards a link to the page. The URL is embedded only as a JSON string
+/// literal, so no character of it can break out of the expression.
+pub fn native_open_url_script(url: &str, queue_for_cold_launch: bool) -> String {
+    let url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
+    let event = serde_json::to_string(NATIVE_OPEN_URL_EVENT).unwrap_or_default();
+    let key = serde_json::to_string(NATIVE_PENDING_OPEN_URLS_KEY).unwrap_or_default();
+    let queue = if queue_for_cold_launch {
+        format!("var q=w[{key}];if(!Array.isArray(q)){{q=[];w[{key}]=q;}}q.push(u);")
+    } else {
+        String::new()
+    };
+    format!(
+        "(function(){{var w=window;var u={url};{queue}w.dispatchEvent(new CustomEvent({event},{{detail:{{url:u}}}}));}})();"
+    )
+}
+
+pub fn screen_capture_script(captured: bool) -> String {
+    let event = serde_json::to_string(SCREEN_CAPTURE_EVENT).unwrap_or_default();
+    format!("window.dispatchEvent(new CustomEvent({event},{{detail:{{captured:{captured}}}}}));")
+}
+
+fn eval_in_main_webview(script: &str) -> bool {
+    use tauri::Manager;
+    APP.get()
+        .and_then(|app| app.get_webview_window("main"))
+        .is_some_and(|window| window.eval(script).is_ok())
+}
+
+/// Entry point for a tapped notification on any platform.
+pub fn deliver_notification_tap(raw: &str) -> TapDelivery {
+    let delivery = PENDING_TAP.offer(raw);
+    match &delivery {
+        TapDelivery::Dropped => {}
+        TapDelivery::Queued(url) => {
+            let _ = eval_in_main_webview(&native_open_url_script(url, true));
+        }
+        TapDelivery::Dispatch(url) => {
+            if !eval_in_main_webview(&native_open_url_script(url, false)) {
+                PENDING_TAP.requeue(url.clone());
+            }
+        }
+    }
+    delivery
+}
+
+/// Drains the link a notification tap queued before the page listened, at most once.
+#[tauri::command]
+pub fn take_pending_notification_url() -> Option<String> {
+    PENDING_TAP.take()
+}
+
+/// Whether the screen is being recorded, mirrored or AirPlayed. Only iOS reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenCaptureState {
+    pub supported: bool,
+    pub captured: bool,
+}
+
+static SCREEN_CAPTURED: AtomicBool = AtomicBool::new(false);
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+fn set_screen_captured(captured: bool) {
+    if SCREEN_CAPTURED.swap(captured, Ordering::AcqRel) != captured {
+        let _ = eval_in_main_webview(&screen_capture_script(captured));
+    }
+}
+
+#[tauri::command]
+pub fn get_screen_captured() -> ScreenCaptureState {
+    ScreenCaptureState {
+        supported: cfg!(target_os = "ios"),
+        captured: cfg!(target_os = "ios") && SCREEN_CAPTURED.load(Ordering::Acquire),
+    }
+}
+
+/// `UNNotificationPresentationOptions` bits.
+const PRESENT_SOUND: usize = 1 << 1;
+const PRESENT_LIST: usize = 1 << 3;
+const PRESENT_BANNER: usize = 1 << 4;
+/// `UNNotificationInterruptionLevel.passive`.
+const INTERRUPTION_PASSIVE: usize = 0;
+
+/// The banner decision for a notification arriving while the app runs. In front (the in-app
+/// alert chip already covers it) or while the screen is captured (nothing may leak into a
+/// recording) the OS shows nothing; otherwise a passive alert only lands in the list.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+fn presentation_options(app_active: bool, captured: bool, interruption_level: usize) -> usize {
+    if app_active || captured {
+        0
+    } else if interruption_level == INTERRUPTION_PASSIVE {
+        PRESENT_LIST
+    } else {
+        PRESENT_BANNER | PRESENT_LIST | PRESENT_SOUND
     }
 }
 
@@ -318,6 +545,250 @@ mod ios {
                 // methods added, no token and no failure). Setting it again makes UIKit re-read.
                 reassign_app_delegate();
                 observe_did_become_active();
+                install_notification_delegate();
+                observe_screen_capture();
+        });
+    }
+
+    type DidReceiveImp = unsafe extern "C-unwind" fn(
+        &AnyObject,
+        Sel,
+        *mut AnyObject,
+        *mut AnyObject,
+        &block2::Block<dyn Fn()>,
+    );
+    type WillPresentImp = unsafe extern "C-unwind" fn(
+        &AnyObject,
+        Sel,
+        *mut AnyObject,
+        *mut AnyObject,
+        &block2::Block<dyn Fn(usize)>,
+    );
+    use objc2::runtime::{AnyClass, AnyObject, Sel};
+
+    /// An implementation another framework (tao, a CarPlay scene, a push SDK) had already put on
+    /// the delegate. Ours runs first and then hands the call, completion handler included, to it.
+    static PREVIOUS_DID_RECEIVE: std::sync::OnceLock<DidReceiveImp> = std::sync::OnceLock::new();
+    static PREVIOUS_WILL_PRESENT: std::sync::OnceLock<WillPresentImp> = std::sync::OnceLock::new();
+
+    extern "C-unwind" fn did_receive_response(
+        this: &AnyObject,
+        cmd: Sel,
+        center: *mut AnyObject,
+        response: *mut AnyObject,
+        completion: &block2::Block<dyn Fn()>,
+    ) {
+        // SAFETY: UIKit passes a live UNNotificationResponse (or nil).
+        if let Some(url) = unsafe { response_url(response) } {
+            let delivery = super::deliver_notification_tap(&url);
+            record_launch_note(match delivery {
+                super::TapDelivery::Dropped => "notification tap dropped: not a canonical link",
+                super::TapDelivery::Queued(_) => "notification tap queued",
+                super::TapDelivery::Dispatch(_) => "notification tap forwarded",
+            });
+        }
+        match PREVIOUS_DID_RECEIVE.get() {
+            // SAFETY: the stored implementation has exactly this selector's signature.
+            Some(previous) => unsafe { previous(this, cmd, center, response, completion) },
+            None => completion.call(()),
+        }
+    }
+
+    extern "C-unwind" fn will_present_notification(
+        this: &AnyObject,
+        cmd: Sel,
+        center: *mut AnyObject,
+        notification: *mut AnyObject,
+        completion: &block2::Block<dyn Fn(usize)>,
+    ) {
+        let captured = super::SCREEN_CAPTURED.load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: UIKit calls this on the main thread with a live UNNotification.
+        let (active, level) = unsafe { (app_is_active(), interruption_level(notification)) };
+        if active || captured {
+            completion.call((0,));
+            return;
+        }
+        match PREVIOUS_WILL_PRESENT.get() {
+            // SAFETY: the stored implementation has exactly this selector's signature.
+            Some(previous) => unsafe { previous(this, cmd, center, notification, completion) },
+            None => completion.call((super::presentation_options(active, captured, level),)),
+        }
+    }
+
+    unsafe fn app_is_active() -> bool {
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return false;
+        };
+        let app = objc2_ui_kit::UIApplication::sharedApplication(mtm);
+        // `UIApplicationStateActive` is 0.
+        let state: isize = objc2::msg_send![&*app, applicationState];
+        state == 0
+    }
+
+    unsafe fn interruption_level(notification: *mut AnyObject) -> usize {
+        let Some(notification) = notification.as_ref() else {
+            return 1;
+        };
+        let request: *mut AnyObject = objc2::msg_send![notification, request];
+        let Some(request) = request.as_ref() else {
+            return 1;
+        };
+        let content: *mut AnyObject = objc2::msg_send![request, content];
+        match content.as_ref() {
+            Some(content) => objc2::msg_send![content, interruptionLevel],
+            None => 1,
+        }
+    }
+
+    /// `response.notification.request.content.userInfo["url"]`, when it is a string.
+    unsafe fn response_url(response: *mut AnyObject) -> Option<String> {
+        let response = response.as_ref()?;
+        let notification: *mut AnyObject = objc2::msg_send![response, notification];
+        let request: *mut AnyObject = objc2::msg_send![notification.as_ref()?, request];
+        let content: *mut AnyObject = objc2::msg_send![request.as_ref()?, content];
+        let user_info: *mut AnyObject = objc2::msg_send![content.as_ref()?, userInfo];
+        let key = objc2_foundation::NSString::from_str("url");
+        let value: *mut AnyObject = objc2::msg_send![user_info.as_ref()?, objectForKey: &*key];
+        let value = value.as_ref()?;
+        let string_class = AnyClass::get(c"NSString")?;
+        let is_string: objc2::runtime::Bool = objc2::msg_send![value, isKindOfClass: string_class];
+        if !is_string.as_bool() {
+            return None;
+        }
+        let utf8: *const std::ffi::c_char = objc2::msg_send![value, UTF8String];
+        if utf8.is_null() {
+            return None;
+        }
+        Some(std::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned())
+    }
+
+    /// Puts our method on `class`, or, when the class already answers the selector, swaps ours in
+    /// and keeps the original so it still runs after us. Returns the original, if any.
+    unsafe fn add_or_wrap(
+        class: &AnyClass,
+        selector: Sel,
+        implementation: objc2::runtime::Imp,
+        types: &std::ffi::CStr,
+    ) -> Option<objc2::runtime::Imp> {
+        match class.instance_method(selector) {
+            Some(method) => Some(method.set_implementation(implementation)),
+            None => {
+                let raw = class as *const AnyClass as *mut AnyClass;
+                let added = objc2::ffi::class_addMethod(raw, selector, implementation, types.as_ptr());
+                if !added.as_bool() {
+                    record_launch_note("notification delegate method could not be added");
+                }
+                None
+            }
+        }
+    }
+
+    /// Becomes (or extends) the `UNUserNotificationCenter` delegate. A delegate another framework
+    /// installed first keeps its object and its behaviour: our methods wrap its own.
+    unsafe fn install_notification_delegate() {
+        use objc2::rc::Retained;
+        let Some(center_class) = AnyClass::get(c"UNUserNotificationCenter") else {
+            record_launch_note("notification delegate skipped: UNUserNotificationCenter not found");
+            return;
+        };
+        let center: Retained<AnyObject> = objc2::msg_send![center_class, currentNotificationCenter];
+        let existing: Option<Retained<AnyObject>> = objc2::msg_send![&*center, delegate];
+        let target = match existing.clone() {
+            Some(delegate) => delegate,
+            None => {
+                let Some(mtm) = objc2::MainThreadMarker::new() else {
+                    record_launch_note("notification delegate skipped: off the main thread");
+                    return;
+                };
+                let app = objc2_ui_kit::UIApplication::sharedApplication(mtm);
+                let delegate: Option<Retained<AnyObject>> = objc2::msg_send![&*app, delegate];
+                let Some(delegate) = delegate else {
+                    record_launch_note("notification delegate skipped: nil app delegate");
+                    return;
+                };
+                delegate
+            }
+        };
+        let class = target.class();
+        const DELEGATE_TYPES: &std::ffi::CStr = c"v@:@@@?";
+        let did_receive = std::mem::transmute::<
+            extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject, *mut AnyObject, &block2::Block<dyn Fn()>),
+            objc2::runtime::Imp,
+        >(did_receive_response);
+        let will_present = std::mem::transmute::<
+            extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject, *mut AnyObject, &block2::Block<dyn Fn(usize)>),
+            objc2::runtime::Imp,
+        >(will_present_notification);
+        if let Some(previous) = add_or_wrap(
+            class,
+            Sel::register(c"userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:"),
+            did_receive,
+            DELEGATE_TYPES,
+        ) {
+            let _ = PREVIOUS_DID_RECEIVE.set(std::mem::transmute::<objc2::runtime::Imp, DidReceiveImp>(previous));
+        }
+        if let Some(previous) = add_or_wrap(
+            class,
+            Sel::register(c"userNotificationCenter:willPresentNotification:withCompletionHandler:"),
+            will_present,
+            DELEGATE_TYPES,
+        ) {
+            let _ = PREVIOUS_WILL_PRESENT.set(std::mem::transmute::<objc2::runtime::Imp, WillPresentImp>(previous));
+        }
+        // Assigning (or re-assigning) the delegate makes UNUserNotificationCenter re-read which
+        // optional methods it answers, the same cache refresh `reassign_app_delegate` needs.
+        let _: () = objc2::msg_send![&*center, setDelegate: std::ptr::null_mut::<AnyObject>()];
+        let _: () = objc2::msg_send![&*center, setDelegate: &*target];
+        std::mem::forget(target);
+        record_launch_note(if existing.is_some() {
+            "notification delegate wrapped the installed one"
+        } else {
+            "notification delegate installed on the app delegate"
+        });
+    }
+
+    unsafe fn screen_is_captured() -> bool {
+        let Some(screen_class) = AnyClass::get(c"UIScreen") else {
+            return false;
+        };
+        let screen: *mut AnyObject = objc2::msg_send![screen_class, mainScreen];
+        match screen.as_ref() {
+            Some(screen) => {
+                let captured: objc2::runtime::Bool = objc2::msg_send![screen, isCaptured];
+                captured.as_bool()
+            }
+            None => false,
+        }
+    }
+
+    /// Seeds the capture state and follows `UIScreenCapturedDidChangeNotification`.
+    unsafe fn observe_screen_capture() {
+        use objc2::rc::Retained;
+        super::set_screen_captured(screen_is_captured());
+        let (Some(center_class), Some(queue_class)) =
+            (AnyClass::get(c"NSNotificationCenter"), AnyClass::get(c"NSOperationQueue"))
+        else {
+            record_launch_note("capture observer skipped: Foundation classes not found");
+            return;
+        };
+        let center: Retained<AnyObject> = objc2::msg_send![center_class, defaultCenter];
+        let main_queue: Retained<AnyObject> = objc2::msg_send![queue_class, mainQueue];
+        let name = objc2_foundation::NSString::from_str("UIScreenCapturedDidChangeNotification");
+        let block = block2::RcBlock::new(|_notification: *mut AnyObject| {
+            // SAFETY: the observer runs on the main operation queue.
+            super::set_screen_captured(unsafe { screen_is_captured() });
+        });
+        let observer: Option<Retained<AnyObject>> = objc2::msg_send![
+            &*center,
+            addObserverForName: &*name,
+            object: std::ptr::null_mut::<AnyObject>(),
+            queue: &*main_queue,
+            usingBlock: &*block
+        ];
+        record_launch_note(if observer.is_some() {
+            "capture observer installed"
+        } else {
+            "capture observer was not installed"
         });
     }
 
@@ -531,5 +1002,90 @@ mod tests {
         // An unrecognised value must not silently pick the wrong host.
         assert!(resolve_sandbox(Some("yes please"), true));
         assert!(!resolve_sandbox(Some(""), false));
+    }
+
+    #[test]
+    fn only_the_canonical_relative_links_are_accepted() {
+        for url in [
+            "/?panel=decision&session=mac%3As1",
+            "/?panel=session&session=mac%3As1",
+            "/#/supervisor?session=mac%3As1",
+            "/?panel=decision",
+        ] {
+            assert_eq!(validate_tap_url(url).as_deref(), Some(url), "{url}");
+        }
+        for url in [
+            "https://evil.test",
+            "javascript:alert(1)",
+            "//evil.test/?panel=decision&session=a%3Ab",
+            "/?panel=decision&session=",
+            "/?panel=decision&session=a%3Ab&next=https://evil.test",
+            "/?panel=decision&session=a%3Ab\r\nSet-Cookie:x",
+            "/?panel=decision&session=a%0Ab",
+            "/?panel=decision&session=a%E2%80%AEb",
+            "/?panel=decision&session=a\u{202e}b",
+            "/?panel=decision&session=a%3",
+            "/?panel=other&session=a%3Ab",
+            " /?panel=decision&session=a%3Ab",
+        ] {
+            assert_eq!(validate_tap_url(url), None, "{url:?}");
+        }
+        let long = format!("/?panel=decision&session={}", "a".repeat(MAX_TAP_URL_LEN));
+        assert_eq!(validate_tap_url(&long), None);
+    }
+
+    #[test]
+    fn a_cold_launch_tap_waits_and_is_drained_exactly_once() {
+        let pending = PendingTapUrl::new();
+        assert_eq!(pending.offer("javascript:alert(1)"), TapDelivery::Dropped);
+        let first = "/?panel=session&session=mac%3As1";
+        let newest = "/?panel=decision&session=mac%3As2";
+        assert_eq!(pending.offer(first), TapDelivery::Queued(first.into()));
+        assert_eq!(pending.offer(newest), TapDelivery::Queued(newest.into()));
+        assert_eq!(pending.offer("https://evil.test"), TapDelivery::Dropped);
+        assert_eq!(pending.take().as_deref(), Some(newest), "the newest tap wins");
+        assert_eq!(pending.take(), None, "a drained tap never replays");
+        // Once drained the page is listening, so a later tap is forwarded instead of queued.
+        assert_eq!(pending.offer(first), TapDelivery::Dispatch(first.into()));
+        assert_eq!(pending.take(), None);
+        pending.requeue(first.into());
+        assert_eq!(pending.take().as_deref(), Some(first), "an undeliverable tap is kept");
+    }
+
+    #[test]
+    fn the_forwarding_script_embeds_the_link_as_a_json_string_only() {
+        let hostile = "/?panel=decision&session=a\"));alert(1);//";
+        let script = native_open_url_script(hostile, false);
+        let encoded = serde_json::to_string(hostile).unwrap();
+        assert!(script.contains(&format!("var u={encoded};")));
+        assert!(script.contains("new CustomEvent(\"ferryx:native-open-url\",{detail:{url:u}})"));
+        assert!(!script.contains("__ferryxPendingOpenUrls"));
+        let queued = native_open_url_script("/?panel=decision", true);
+        assert!(queued.contains("w[\"__ferryxPendingOpenUrls\"]"));
+        assert!(queued.contains("q.push(u);"));
+        assert_eq!(
+            screen_capture_script(true),
+            "window.dispatchEvent(new CustomEvent(\"ferryx:screen-capture-changed\",{detail:{captured:true}}));"
+        );
+    }
+
+    #[test]
+    fn banners_are_suppressed_in_front_and_while_captured() {
+        assert_eq!(presentation_options(true, false, 1), 0);
+        assert_eq!(presentation_options(false, true, 2), 0);
+        assert_eq!(presentation_options(false, false, INTERRUPTION_PASSIVE), PRESENT_LIST);
+        assert_eq!(
+            presentation_options(false, false, 2),
+            PRESENT_BANNER | PRESENT_LIST | PRESENT_SOUND
+        );
+    }
+
+    #[test]
+    fn only_ios_reports_screen_capture() {
+        let state = get_screen_captured();
+        assert_eq!(state.supported, cfg!(target_os = "ios"));
+        if !state.supported {
+            assert!(!state.captured);
+        }
     }
 }

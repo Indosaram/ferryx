@@ -69,6 +69,7 @@ pub fn parse_kimi_prompt(screen: &str) -> Option<ScreenPromptCard> {
         OPTIONS.iter().map(|label| label.to_string()).collect(),
         option_keys,
         None,
+        Some(selected[0]),
     ))
 }
 
@@ -126,8 +127,10 @@ mod tests {
                 ReferenceKeyStep::keys(["enter"]),
             ]
         );
+        assert_eq!(card.selected_index, Some(0));
         let moved = parse_kimi_prompt(&panel(1)).unwrap();
         assert_eq!(moved.prompt.id, card.prompt.id, "the cursor is not part of the id");
+        assert_eq!(moved.selected_index, Some(1), "the `→` row is the highlighted one");
         assert_eq!(
             moved.answer_steps(&pick(0)).unwrap(),
             vec![ReferenceKeyStep::keys(["up"]), ReferenceKeyStep::keys(["enter"])]

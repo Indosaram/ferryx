@@ -2139,6 +2139,170 @@ mod tests {
         assert!(terminal.render_handles.lock().is_some());
     }
 
+    /// Base64 of the clipboard payload `Hello`, and the decoded text itself.
+    const CLIPBOARD_PAYLOAD_B64: &[u8] = b"SGVsbG8=";
+    const CLIPBOARD_PAYLOAD_TEXT: &[u8] = b"Hello";
+
+    fn feed_one_byte_at_a_time(terminal: &mut NativeTerminal, bytes: &[u8]) {
+        for byte in bytes {
+            terminal
+                .feed(std::slice::from_ref(byte))
+                .expect("feed one byte");
+        }
+    }
+
+    fn pty_reply_bytes(terminal: &NativeTerminal) -> Vec<u8> {
+        terminal
+            .buffered_pty_writes()
+            .into_iter()
+            .flat_map(|record| record.data)
+            .collect()
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|window| window == needle)
+    }
+
+    /// No clipboard contents and no successful clipboard reply reached the PTY.
+    fn assert_no_clipboard_reply(terminal: &NativeTerminal, case: &str) {
+        let replies = pty_reply_bytes(terminal);
+        for forbidden in [
+            CLIPBOARD_PAYLOAD_B64,
+            CLIPBOARD_PAYLOAD_TEXT,
+            b"\x1b]52;".as_slice(),
+            b"\x1b]1337;".as_slice(),
+            b"status=DONE".as_slice(),
+            b"status=OK".as_slice(),
+        ] {
+            assert!(
+                !contains(&replies, forbidden),
+                "{case}: PTY reply carries clipboard bytes {:?}: {:?}",
+                String::from_utf8_lossy(forbidden),
+                String::from_utf8_lossy(&replies)
+            );
+        }
+    }
+
+    #[test]
+    fn osc_52_clipboard_reads_are_ignored_for_bel_and_st_terminators() {
+        let mut terminal = NativeTerminal::new(80, 24).expect("create live native terminal");
+        terminal.feed(b"\x1b]52;c;?\x07").expect("feed BEL read");
+        terminal.feed(b"\x1b]52;c;?\x1b\\").expect("feed ST read");
+        feed_one_byte_at_a_time(&mut terminal, b"\x1b]52;p;?\x1b\\");
+
+        assert!(
+            pty_reply_bytes(&terminal).is_empty(),
+            "an OSC 52 read must get no reply at all: {:?}",
+            String::from_utf8_lossy(&pty_reply_bytes(&terminal))
+        );
+        assert_eq!(terminal.context.clipboard_write_denied_count(), 0);
+        assert_eq!(terminal.take_bell_count(), 0, "BEL terminating an OSC is not a bell");
+    }
+
+    #[test]
+    fn osc_52_clipboard_writes_reach_the_deny_callback_and_never_the_pty() {
+        let mut terminal = NativeTerminal::new(80, 24).expect("create live native terminal");
+        let mut write = b"\x1b]52;c;".to_vec();
+        write.extend_from_slice(CLIPBOARD_PAYLOAD_B64);
+        write.push(0x07);
+
+        terminal.feed(&write).expect("feed OSC 52 write");
+        assert_eq!(
+            terminal.context.clipboard_write_denied_count(),
+            1,
+            "the OSC 52 write did not reach the deny callback"
+        );
+
+        // The same write delivered one byte per feed call, across the ESC boundary.
+        feed_one_byte_at_a_time(&mut terminal, &write);
+        assert_eq!(
+            terminal.context.clipboard_write_denied_count(),
+            2,
+            "a chunk-split OSC 52 write did not reach the deny callback"
+        );
+
+        // An empty payload asks to clear the clipboard; it is denied the same way if it is
+        // delivered at all, and never answered.
+        terminal.feed(b"\x1b]52;c;\x07").expect("feed OSC 52 clear");
+        assert!(terminal.context.clipboard_write_denied_count() >= 2);
+
+        assert!(
+            pty_reply_bytes(&terminal).is_empty(),
+            "OSC 52 has no write acknowledgement, so nothing may reach the PTY: {:?}",
+            String::from_utf8_lossy(&pty_reply_bytes(&terminal))
+        );
+        let screen = terminal.render_snapshot().expect("snapshot");
+        assert!(
+            (0..screen.rows as usize).all(|row| !screen.row_text(row).contains("SGVsbG8")),
+            "clipboard payload leaked onto the screen"
+        );
+    }
+
+    #[test]
+    fn osc_1337_copy_to_clipboard_is_denied() {
+        let mut terminal = NativeTerminal::new(80, 24).expect("create live native terminal");
+        let mut copy = b"\x1b]1337;Copy=:".to_vec();
+        copy.extend_from_slice(CLIPBOARD_PAYLOAD_B64);
+        copy.push(0x07);
+        let mut copy_to_clipboard = b"\x1b]1337;CopyToClipboard=\x07".to_vec();
+        copy_to_clipboard.extend_from_slice(b"\x1b]1337;EndCopy\x1b\\");
+
+        terminal.feed(&copy).expect("feed OSC 1337 Copy");
+        terminal.feed(&copy_to_clipboard).expect("feed OSC 1337 CopyToClipboard");
+        feed_one_byte_at_a_time(&mut terminal, &copy);
+
+        assert_no_clipboard_reply(&terminal, "OSC 1337");
+        assert!(
+            pty_reply_bytes(&terminal).is_empty(),
+            "OSC 1337 has no write acknowledgement, so nothing may reach the PTY"
+        );
+    }
+
+    #[test]
+    fn kitty_osc_5522_clipboard_reads_and_writes_are_refused() {
+        let mut terminal = NativeTerminal::new(80, 24).expect("create live native terminal");
+        let read = b"\x1b]5522;type=read;dGV4dC9wbGFpbg==\x1b\\".as_slice();
+        let mut write = b"\x1b]5522;type=write\x1b\\".to_vec();
+        write.extend_from_slice(b"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;");
+        write.extend_from_slice(CLIPBOARD_PAYLOAD_B64);
+        write.extend_from_slice(b"\x1b\\\x1b]5522;type=wdata\x1b\\");
+
+        terminal.feed(read).expect("feed OSC 5522 read");
+        terminal.feed(&write).expect("feed OSC 5522 write");
+        feed_one_byte_at_a_time(&mut terminal, read);
+        feed_one_byte_at_a_time(&mut terminal, &write);
+
+        // A zero write limit fails each transaction with EFBIG before the callback, and a
+        // missing read callback answers EPERM: only those statuses may reach the PTY.
+        assert_no_clipboard_reply(&terminal, "OSC 5522");
+        assert_eq!(
+            terminal.context.clipboard_write_denied_count(),
+            0,
+            "an over-limit OSC 5522 write must fail before reaching the write callback"
+        );
+    }
+
+    #[test]
+    fn kitty_paste_events_mode_leaves_explicit_paste_encoding_unchanged() {
+        let mut terminal = NativeTerminal::new(80, 24).expect("create live native terminal");
+        let before = terminal.encode_paste("Hello").expect("encode paste");
+        let before_multiline = terminal.encode_paste("a\nb").expect("encode multiline");
+
+        feed_one_byte_at_a_time(&mut terminal, b"\x1b[?5522h");
+
+        assert_eq!(terminal.encode_paste("Hello").expect("encode paste"), before);
+        assert_eq!(
+            terminal.encode_paste("a\nb").expect("encode multiline"),
+            before_multiline
+        );
+        assert_eq!(before, b"Hello");
+        assert_no_clipboard_reply(&terminal, "mode 5522");
+        assert!(
+            pty_reply_bytes(&terminal).is_empty(),
+            "enabling mode 5522 must not write anything to the PTY"
+        );
+    }
+
     #[test]
     fn release_render_caches_keeps_scrollback_and_selection_and_rebuilds_on_next_snapshot() {
         let mut terminal = NativeTerminal::new(20, 4).expect("create native terminal");

@@ -35,6 +35,8 @@ export function worktreeRowSlot(input: {
     : undefined;
   const aggregateIndicator = resolveActivityIndicator(displaySummary);
   if (aggregateIndicator) return slotStateFor(aggregateIndicator);
+  // Only unreachable paired sessions remain: drawn like the host's offline state.
+  if (displaySummary?.hasStale) return "stale";
   // No activity summary (a row the publishing side has no sessions for): the bare agent state, then
   // the bell mark, so the row reads the same whether or not an empty summary was attached.
   if (activitySummary !== undefined) return null;

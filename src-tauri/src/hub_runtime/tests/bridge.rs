@@ -314,3 +314,22 @@ async fn an_engine_action_without_an_installed_engine_is_mhc_not_running() {
     }
     assert_eq!(SupervisorEngineError::Unavailable.code(), "SUPERVISOR_UNAVAILABLE");
 }
+
+#[test]
+fn a_host_resources_op_maps_to_the_daemon_read_with_a_fresh_request_id() {
+    let first = to_agent_control_op(&AgentOp::HostResources).unwrap();
+    let second = to_agent_control_op(&AgentOp::HostResources).unwrap();
+    let (AgentControlOp::HostResources(first), AgentControlOp::HostResources(second)) = (first, second) else {
+        panic!("expected host resource reads");
+    };
+    assert!(!first.request_id.is_empty());
+    assert_ne!(first.request_id, second.request_id);
+}
+
+#[test]
+fn the_hub_admission_reading_parses_into_a_placement_sample() {
+    let sample = hub_resource_sample().expect("the shared sampler's shape parses");
+    assert!(sample.cpu_count >= 1);
+    assert!(sample.sampled_at_ms > 0);
+    assert!(sample.held_cores >= 0.0);
+}

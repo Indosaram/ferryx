@@ -5,6 +5,7 @@ import {
   GitBranch,
   GitCompare,
   Globe,
+  Keyboard,
   Mail,
   Monitor,
   Palette,
@@ -14,7 +15,15 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from "react";
 
 import { cycleAppearanceTheme, openAppearanceSurface } from "../lib/appearanceCommands";
 import {
@@ -24,11 +33,19 @@ import {
   type AppearanceTheme,
   type useAppearanceSettings,
 } from "../lib/appearanceSettings";
-import { isMacShortcutPlatform, resolvedShortcuts, shortcutLabel } from "../lib/shortcuts";
+import { filterFuzzy, fuzzyScore, type FuzzyRange } from "../lib/fuzzy";
+import {
+  buildPaletteCommandsFromRegistry,
+  isMacShortcutPlatform,
+  resolvedShortcuts,
+  shortcutLabel,
+  type ShortcutCommandContext,
+  type ShortcutHandlers,
+} from "../lib/shortcuts";
 import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
 import { staticTabLabel } from "../lib/tabTitle";
 import { CURATED_THEMES, themeDefinitionToDocument } from "../lib/themePalettes";
-import type { WorkspaceTab, Worktree } from "../lib/types";
+import { isTerminalTab, type WorkspaceTab, type Worktree } from "../lib/types";
 
 export type CommandPaletteProps = {
   open: boolean;
@@ -48,10 +65,30 @@ export type CommandPaletteProps = {
   onOpenMail?: () => void;
   appearance?: Pick<ReturnType<typeof useAppearanceSettings>, "settings" | "updateSettings"> & { onOpen: () => void };
   initialMode?: "default" | "themes";
+  /** Handlers for the shortcut registry; when set, every registry action is listed as a command. */
+  shortcutHandlers?: ShortcutHandlers;
+  /** Enablement context for registry commands; a disabled command is shown but never runs. */
+  shortcutContext?: ShortcutCommandContext;
+  /** Moves the chosen tab into a split beside the focused pane (Alt+Enter or the row's Split button). */
+  onOpenTabInSplit?: (tabId: string) => void;
+  /** Returns false when that split would be refused, e.g. `planPaletteOpenInSplit` reports it redundant. */
+  canOpenTabInSplit?: (tabId: string) => boolean;
   onClose: () => void;
 };
 
-type PaletteCommand = { id: string; title: string; run: () => void; icon: LucideIcon; keepOpen?: boolean };
+type PaletteCommand = {
+  id: string;
+  title: string;
+  run: () => void;
+  icon: LucideIcon;
+  keepOpen?: boolean;
+  enabled?: boolean;
+  shortcut?: string;
+};
+
+type PaletteRow = { enabled: boolean; activate: () => void; split?: () => void; preview?: () => void };
+
+const SELF_COMMAND_IDS = new Set(["commandPalette.open"]);
 
 const focusableSelector = 'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
 
@@ -76,10 +113,16 @@ export function CommandPalette({
   onOpenMail,
   appearance,
   initialMode = "default",
+  shortcutHandlers,
+  shortcutContext,
+  onOpenTabInSplit,
+  canOpenTabInSplit,
   onClose,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<"default" | "themes">(initialMode);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
@@ -88,6 +131,10 @@ export function CommandPalette({
   const { overrides: shortcutOverrides } = useShortcutOverrides();
   const { preset: shortcutPreset } = useShortcutPreset(isMac);
   const normalizedQuery = query.trim().toLowerCase();
+  const resolved = useMemo(
+    () => resolvedShortcuts(shortcutOverrides, shortcutPreset, isMac),
+    [isMac, shortcutOverrides, shortcutPreset],
+  );
 
   useEffect(() => {
     if (open) setMode(initialMode);
@@ -98,7 +145,7 @@ export function CommandPalette({
   }, [initialMode, open]);
 
   const filteredWorktrees = useMemo(
-    () => worktrees.filter((worktree) => worktreeSearchText(worktree).includes(normalizedQuery)),
+    () => filterFuzzy(worktrees, normalizedQuery, worktreeName, (worktree) => [branchName(worktree), worktree.path]),
     [normalizedQuery, worktrees],
   );
 
@@ -145,13 +192,38 @@ export function CommandPalette({
         });
       }
     }
-    return commands.filter((command) => command.title.toLowerCase().includes(normalizedQuery));
-  }, [appearance, normalizedQuery, onNewWindow, onOpenMail, onShowChanges, onSplitWithBrowser, onSplitWithRemoteDesktop, onSplitWithMail]);
+    if (shortcutHandlers) {
+      const listed = new Set(commands.map((command) => command.id));
+      for (const command of buildPaletteCommandsFromRegistry(resolved, { ...shortcutContext, isMac }, shortcutHandlers)) {
+        if (listed.has(command.id) || SELF_COMMAND_IDS.has(command.id)) continue;
+        if (!appearance && command.id.startsWith("appearance.")) continue;
+        commands.push({
+          id: command.id,
+          title: command.title,
+          run: command.execute,
+          icon: Keyboard,
+          enabled: command.enabled,
+          shortcut: command.shortcut,
+        });
+      }
+    }
+    return filterFuzzy(commands, normalizedQuery, (command) => command.title);
+  }, [
+    appearance,
+    isMac,
+    normalizedQuery,
+    onNewWindow,
+    onOpenMail,
+    onShowChanges,
+    onSplitWithBrowser,
+    onSplitWithRemoteDesktop,
+    onSplitWithMail,
+    resolved,
+    shortcutContext,
+    shortcutHandlers,
+  ]);
 
-  const filteredTabs = useMemo(
-    () => tabs.filter((tab) => staticTabLabel(tab).toLowerCase().includes(normalizedQuery)),
-    [normalizedQuery, tabs],
-  );
+  const filteredTabs = useMemo(() => filterFuzzy(tabs, normalizedQuery, staticTabLabel), [normalizedQuery, tabs]);
 
   const themePickerItems = useMemo(() => {
     if (!appearance) return [];
@@ -221,12 +293,100 @@ export function CommandPalette({
       });
     }
 
-    return items.filter(
-      (item) =>
-        item.label.toLowerCase().includes(normalizedQuery) ||
-        item.subtitle.toLowerCase().includes(normalizedQuery),
-    );
+    return filterFuzzy(items, normalizedQuery, (item) => item.label, (item) => [item.subtitle]);
   }, [appearance, normalizedQuery, publishedThemes]);
+
+  const canSplitTab = (tabId: string) => Boolean(onOpenTabInSplit) && canOpenTabInSplit?.(tabId) !== false;
+  const splitTab = (tabId: string) => {
+    if (!onOpenTabInSplit || !canSplitTab(tabId)) return;
+    onOpenTabInSplit(tabId);
+    onClose();
+  };
+
+  const rows: PaletteRow[] =
+    mode === "themes"
+      ? themePickerItems.map(({ item }) => ({
+          enabled: true,
+          preview: item.onPreview,
+          activate: () => {
+            item.onSelect();
+            onClose();
+          },
+        }))
+      : [
+          ...filteredCommands.map(({ item: command }) => ({
+            enabled: command.enabled !== false,
+            activate: () => {
+              if (command.enabled === false) return;
+              command.run();
+              if (!command.keepOpen) onClose();
+            },
+          })),
+          ...filteredWorktrees.map(({ item: worktree }) => ({
+            enabled: true,
+            activate: () => {
+              onSelectWorktree(worktree);
+              onClose();
+            },
+          })),
+          ...filteredTabs.map(({ item: tab }) => ({
+            enabled: true,
+            split: () => splitTab(tab.id),
+            activate: () => {
+              onSelectTab(tab.id);
+              onClose();
+            },
+          })),
+        ];
+  const active = rows.length === 0 ? -1 : Math.min(activeIndex, rows.length - 1);
+  const rowId = (index: number) => `${listId}-row-${index}`;
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [mode, normalizedQuery]);
+
+  useEffect(() => {
+    if (active < 0) return;
+    const row = document.getElementById(`${listId}-row-${active}`);
+    if (row && typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "nearest" });
+  }, [active, listId]);
+
+  const moveActive = (next: number) => {
+    if (rows.length === 0) return;
+    const index = ((next % rows.length) + rows.length) % rows.length;
+    setActiveIndex(index);
+    rows[index].preview?.();
+  };
+
+  const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || rows.length === 0) return;
+    switch (event.key) {
+      case "ArrowDown":
+        event.preventDefault();
+        moveActive(active + 1);
+        return;
+      case "ArrowUp":
+        event.preventDefault();
+        moveActive(active - 1);
+        return;
+      case "Home":
+        event.preventDefault();
+        moveActive(0);
+        return;
+      case "End":
+        event.preventDefault();
+        moveActive(rows.length - 1);
+        return;
+      case "Enter": {
+        event.preventDefault();
+        const row = rows[active];
+        if (!row) return;
+        if (event.altKey) row.split?.();
+        else if (row.enabled) row.activate();
+        return;
+      }
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -318,6 +478,12 @@ export function CommandPalette({
             ref={inputRef}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={handleInputKeyDown}
+            role="combobox"
+            aria-expanded="true"
+            aria-autocomplete="list"
+            aria-controls={listId}
+            aria-activedescendant={active >= 0 ? rowId(active) : undefined}
             aria-label={mode === "themes" ? "Search themes" : "Search commands"}
             placeholder={
               mode === "themes"
@@ -339,26 +505,28 @@ export function CommandPalette({
           </button>
         </div>
 
-        <div className="max-h-[55vh] overflow-y-auto p-2 scrollbar-sleek">
+        <div id={listId} className="max-h-[55vh] overflow-y-auto p-2 scrollbar-sleek">
           {mode === "themes" ? (
             <section aria-label="Theme picker" className="mb-2">
               <h2 className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                 Themes (hover to preview)
               </h2>
-              {themePickerItems.map((item) => (
+              {themePickerItems.map(({ item, ranges }, index) => (
                 <button
                   key={item.key}
+                  id={rowId(index)}
                   type="button"
-                  onMouseEnter={item.onPreview}
-                  onFocus={item.onPreview}
-                  onClick={() => {
-                    item.onSelect();
-                    onClose();
+                  data-active={index === active ? "true" : undefined}
+                  onMouseEnter={() => {
+                    setActiveIndex(index);
+                    item.onPreview();
                   }}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm text-foreground hover:bg-accent"
+                  onFocus={item.onPreview}
+                  onClick={() => rows[index].activate()}
+                  className={rowClassName(index === active, "text-foreground")}
                 >
                   <Palette className="size-4 shrink-0 text-muted-foreground" />
-                  <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                  <span className="min-w-0 flex-1 truncate"><Highlighted text={item.label} ranges={ranges} /></span>
                   <span className="text-[11px] text-muted-foreground">{item.subtitle}</span>
                   {item.active ? <Check className="size-3.5 text-primary" aria-hidden="true" /> : null}
                 </button>
@@ -372,23 +540,26 @@ export function CommandPalette({
               {filteredCommands.length > 0 ? (
                 <section aria-label="Commands" className="mb-2">
                   <h2 className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Commands</h2>
-                  {filteredCommands.map((command) => (
+                  {filteredCommands.map(({ item: command, ranges }, index) => (
                     <button
                       key={command.id}
+                      id={rowId(index)}
                       type="button"
                       data-command-id={command.id}
-                      onClick={() => {
-                        command.run();
-                        if (!command.keepOpen) onClose();
-                      }}
-                      className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm text-foreground hover:bg-accent"
+                      data-active={index === active ? "true" : undefined}
+                      aria-disabled={command.enabled === false ? "true" : undefined}
+                      onMouseEnter={() => setActiveIndex(index)}
+                      onClick={() => rows[index].activate()}
+                      className={rowClassName(index === active, command.enabled === false ? "cursor-default text-muted-foreground" : "text-foreground")}
                     >
                       <command.icon className="size-4 shrink-0 text-muted-foreground" />
-                      <span className="min-w-0 flex-1 truncate">{command.title}</span>
+                      <span className="min-w-0 flex-1 truncate"><Highlighted text={command.title} ranges={ranges} /></span>
                       {command.id === "appearance.cycleTheme" || command.id === "appearance.openSettings" ? (
                         <kbd className="rounded border border-border bg-muted px-1 py-px text-[10px] text-foreground">
                           {shortcutLabel(command.id, isMac, shortcutOverrides, shortcutPreset)}
                         </kbd>
+                      ) : command.shortcut ? (
+                        <kbd className="rounded border border-border bg-muted px-1 py-px text-[10px] text-foreground">{command.shortcut}</kbd>
                       ) : null}
                     </button>
                   ))}
@@ -398,43 +569,69 @@ export function CommandPalette({
               {filteredWorktrees.length > 0 ? (
                 <section aria-label="Worktrees" className="mb-2">
                   <h2 className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Worktrees</h2>
-                  {filteredWorktrees.map((worktree) => (
-                    <button
-                      key={worktree.path}
-                      type="button"
-                      onClick={() => {
-                        onSelectWorktree(worktree);
-                        onClose();
-                      }}
-                      className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-accent"
-                    >
-                      <GitBranch className="size-4 shrink-0 text-muted-foreground" />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-foreground">{worktreeName(worktree)}</span>
-                        <span className="block truncate font-mono text-[10px] text-muted-foreground">{branchName(worktree)}</span>
-                      </span>
-                    </button>
-                  ))}
+                  {filteredWorktrees.map(({ item: worktree, ranges }, worktreeIndex) => {
+                    const index = filteredCommands.length + worktreeIndex;
+                    const branch = branchName(worktree);
+                    const branchRanges = ranges.length === 0 ? (fuzzyScore(normalizedQuery, branch)?.ranges ?? []) : [];
+                    return (
+                      <button
+                        key={worktree.path}
+                        id={rowId(index)}
+                        type="button"
+                        data-active={index === active ? "true" : undefined}
+                        onMouseEnter={() => setActiveIndex(index)}
+                        onClick={() => rows[index].activate()}
+                        className={rowClassName(index === active)}
+                      >
+                        <GitBranch className="size-4 shrink-0 text-muted-foreground" />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-foreground"><Highlighted text={worktreeName(worktree)} ranges={ranges} /></span>
+                          <span className="block truncate font-mono text-[10px] text-muted-foreground"><Highlighted text={branch} ranges={branchRanges} /></span>
+                        </span>
+                      </button>
+                    );
+                  })}
                 </section>
               ) : null}
 
               {filteredTabs.length > 0 ? (
-                <section aria-label="Terminal tabs">
-                  <h2 className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Terminal tabs</h2>
-                  {filteredTabs.map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectTab(tab.id);
-                        onClose();
-                      }}
-                      className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm text-foreground hover:bg-accent"
-                    >
-                      <TerminalSquare className="size-4 shrink-0 text-muted-foreground" />
-                      <span className="min-w-0 flex-1 truncate">{staticTabLabel(tab)}</span>
-                    </button>
-                  ))}
+                <section aria-label="Sessions / Tabs">
+                  <h2 className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Sessions / Tabs</h2>
+                  {filteredTabs.map(({ item: tab, ranges }, tabIndex) => {
+                    const index = filteredCommands.length + filteredWorktrees.length + tabIndex;
+                    const isActive = index === active;
+                    const TabIcon = isTerminalTab(tab) ? TerminalSquare : AppWindow;
+                    return (
+                      <div
+                        key={tab.id}
+                        data-active={isActive ? "true" : undefined}
+                        onMouseEnter={() => setActiveIndex(index)}
+                        className={`flex items-center gap-1 rounded-md pr-1 ${isActive ? "bg-accent" : "hover:bg-accent"}`}
+                      >
+                        <button
+                          id={rowId(index)}
+                          type="button"
+                          onClick={() => rows[index].activate()}
+                          className="flex min-w-0 flex-1 items-center gap-2 px-2 py-2 text-left text-sm text-foreground"
+                        >
+                          <TabIcon className="size-4 shrink-0 text-muted-foreground" />
+                          <span className="min-w-0 flex-1 truncate"><Highlighted text={staticTabLabel(tab)} ranges={ranges} /></span>
+                        </button>
+                        {onOpenTabInSplit && isActive ? (
+                          <button
+                            type="button"
+                            aria-label="Open in split"
+                            title="Open in split (Alt+Enter)"
+                            disabled={!canSplitTab(tab.id)}
+                            onClick={() => splitTab(tab.id)}
+                            className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            Split
+                          </button>
+                        ) : null}
+                      </div>
+                    );
+                  })}
                 </section>
               ) : null}
 
@@ -446,7 +643,7 @@ export function CommandPalette({
         </div>
 
         <div className="flex flex-wrap gap-x-3 gap-y-1 border-t border-border px-3 py-2 text-[10px] text-muted-foreground">
-          {resolvedShortcuts(shortcutOverrides, shortcutPreset, isMac)
+          {resolved
             .filter((shortcut) => appearance || !shortcut.id.startsWith("appearance."))
             .map((shortcut) => (
               <span key={shortcut.id} className="inline-flex items-center gap-1">
@@ -470,6 +667,23 @@ function worktreeName(worktree: Worktree) {
   return worktree.path.split(/[\\/]/).filter(Boolean).pop() ?? worktree.path;
 }
 
-function worktreeSearchText(worktree: Worktree) {
-  return `${worktreeName(worktree)} ${branchName(worktree)} ${worktree.path}`.toLowerCase();
+function rowClassName(active: boolean, tone = "") {
+  return `flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm ${tone} ${active ? "bg-accent" : "hover:bg-accent"}`;
+}
+
+function Highlighted({ text, ranges }: { text: string; ranges: readonly FuzzyRange[] }) {
+  if (ranges.length === 0) return <>{text}</>;
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  for (const [start, end] of ranges) {
+    if (start > cursor) parts.push(text.slice(cursor, start));
+    parts.push(
+      <mark key={start} className="rounded-[2px] bg-primary/15 text-foreground">
+        {text.slice(start, end)}
+      </mark>,
+    );
+    cursor = end;
+  }
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return <>{parts}</>;
 }

@@ -17,6 +17,26 @@ use std::time::SystemTime;
 
 /// Directory, under the repository root, that new managed worktrees are created in.
 pub const WORKTREE_DIR: &str = ".ferryx-worktrees";
+pub const WORKTREE_LOCK_REASON_PREFIX: &str = "ferryx:";
+pub const WORKTREE_ARCHIVE_DIR: &str = ".archive";
+pub const WORKTREE_TRASH_DIR: &str = ".trash";
+pub const WORKTREE_TRASH_RETENTION_DAYS: u64 = 14;
+
+pub fn format_lock_reason(session_id: &str) -> String {
+    format!("{WORKTREE_LOCK_REASON_PREFIX}{session_id}")
+}
+
+pub fn parse_lock_holder(reason: &str) -> Option<&str> {
+    reason.strip_prefix(WORKTREE_LOCK_REASON_PREFIX).filter(|id| !id.is_empty())
+}
+
+pub fn archive_dir_for(managed_root: &Path, ws_id: &str, slug: &str, ts_ms: u64) -> PathBuf {
+    managed_root.join(WORKTREE_ARCHIVE_DIR).join(ws_id).join(format!("{slug}-{ts_ms}"))
+}
+
+pub fn trash_dir_for(managed_root: &Path, ws_id: &str, slug: &str, ts_ms: u64) -> PathBuf {
+    managed_root.join(WORKTREE_TRASH_DIR).join(ws_id).join(format!("{slug}-{ts_ms}"))
+}
 /// Directories older builds created managed worktrees in. Recognized, never created anew.
 pub const LEGACY_WORKTREE_DIRS: [&str; 1] = [".orca-worktrees"];
 /// Branch prefix for repositories with no managed worktrees and no configured prefix.

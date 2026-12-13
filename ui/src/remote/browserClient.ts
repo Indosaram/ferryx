@@ -28,6 +28,7 @@ import {
   type ServerMessage,
 } from "./browserProtocol";
 import type { TunnelWebSocket } from "./attachTunnel";
+import { redactUrl } from "./redactUrl";
 
 /** A native WebSocket, or one carried inside an encrypted attach tunnel. */
 type BrowserSocket = WebSocket | TunnelWebSocket;
@@ -102,10 +103,7 @@ export class BrowserSocketClosedError extends Error {
   }
 }
 
-/** Socket URL without query/fragment: single-use tickets travel in the query string. */
-function redactSocketUrl(url: string): string {
-  return url.split(/[?#]/)[0];
-}
+export { redactErrorText, redactUrl } from "./redactUrl";
 
 type PendingResponseType = ServerMessage["type"];
 
@@ -167,7 +165,7 @@ export class BrowserClient {
       const waiters = this.openWaiters;
       this.openWaiters = [];
       for (const waiter of waiters) waiter.reject(new Error("WebSocket error before opening"));
-      const error = new Error(`WebSocket error on ${redactSocketUrl(this.url)}`);
+      const error = new Error(`WebSocket error on ${redactUrl(this.url)}`);
       for (const listener of this.errorListeners) {
         listener(error);
       }

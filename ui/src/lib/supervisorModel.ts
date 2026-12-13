@@ -1,5 +1,7 @@
 // The hub supervisor's pure model: snapshot shape, per-pane derivation, and expiry timing.
 // No Tauri or transport imports, so the desktop feed and the remote phone client share it.
+import type { CanonicalDeliveryState } from "./scopedContracts";
+import { deliveryStateOfRefusal } from "./supervisorPanel/model";
 import { normalizeUnified, type UnifiedSupervisorView } from "./unifiedSupervisor";
 import { normalizeSetupStatus, type SetupStatus } from "./supervisorSetupModel";
 /** How long a supervisor keystroke keeps its pane bar in the active fill. */
@@ -424,6 +426,16 @@ export function paneSupervision(
   // A stopped hub watches nothing; claiming "Supervised" there would be a lie.
   if (!snapshot.hub.running) return null;
   return { kind: "watching", lane };
+}
+
+/**
+ * One supervisor input in the canonical delivery vocabulary. A refusal because the person is
+ * typing is `queued(draft held)`, offline/throttled/busy are queued too, and an unknown outcome is
+ * held, never failed, so nothing offers to resend it.
+ */
+export function supervisorActionDeliveryState(action: SupervisorAction): CanonicalDeliveryState {
+  if (action.code === "OK") return { state: "sent", receipt: { requestId: action.requestId ?? "" } };
+  return deliveryStateOfRefusal(action.code, action.text ?? "");
 }
 
 /** Session ids the supervisor typed into within the acting window. */

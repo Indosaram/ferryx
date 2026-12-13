@@ -23,7 +23,7 @@ describe("StatusDot", () => {
     expect(waiting.className).toMatch(/\bbg-status-warning\b/);
   });
 
-  it.each<StatusDotState>(["working", "starting", "waiting", "unread", "done", "exited", "failed"])(
+  it.each<StatusDotState>(["working", "starting", "waiting", "unread", "done", "exited", "failed", "stale"])(
     "never draws a decorative halo ring for %s",
     (state) => {
       expect(dot(state).getAttribute("class") ?? "").not.toMatch(/\bring-\d/);

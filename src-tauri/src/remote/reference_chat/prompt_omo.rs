@@ -172,6 +172,10 @@ pub struct OmoCard {
     pub multi_plan: Option<OmoMultiPlan>,
     /// The option the card itself answers with Escape. OmO has none.
     pub reject_with_escape_index: Option<usize>,
+    /// The row the form's highlight stands on, as the screen draws it, or `None` where no row is
+    /// highlighted in view (the walk then starts from the top and cannot be verified) or the card
+    /// is not a menu of rows (the folded widget, the typed answer's Save/Discard).
+    pub selected_index: Option<usize>,
 }
 
 /// The tab bar's line span and tabs. Upstream `OmoForm`.
@@ -1199,6 +1203,7 @@ fn parse_omo_question(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> 
         custom_plan: Some(OmoCustomPlan { lead: custom_lead, tail: key_steps(&["enter"]) }),
         multi_plan: Some(OmoMultiPlan { cursor: selected_index, rows, checked }),
         reject_with_escape_index: None,
+        selected_index,
     }))
 }
 
@@ -1285,6 +1290,7 @@ fn parse_omo_typing(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Op
         custom_plan: None,
         multi_plan: None,
         reject_with_escape_index: None,
+        selected_index: None,
     }))
 }
 
@@ -1477,6 +1483,7 @@ fn parse_omo_review(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Op
         }),
         multi_plan: None,
         reject_with_escape_index: None,
+        selected_index,
     }))
 }
 
@@ -1544,6 +1551,8 @@ fn parse_omo_pending(lines: &[String], pending: &[OmoAsk]) -> Option<OmoCard> {
         custom_plan: Some(OmoCustomPlan { lead: Vec::new(), tail: Vec::new() }),
         multi_plan: Some(OmoMultiPlan { cursor: None, rows: option_count, checked: None }),
         reject_with_escape_index: None,
+        // The widget draws no rows: the opened form's own highlight is read instead.
+        selected_index: None,
     }))
 }
 
@@ -1574,6 +1583,7 @@ struct OmoCardParts<'a> {
     custom_plan: Option<OmoCustomPlan>,
     multi_plan: Option<OmoMultiPlan>,
     reject_with_escape_index: Option<usize>,
+    selected_index: Option<usize>,
 }
 
 /// The card's id: what the prompt says, and which asking of it this is. An answer names it, and
@@ -1625,6 +1635,7 @@ fn finish_omo_card(parts: OmoCardParts<'_>) -> OmoCard {
         custom_plan: parts.custom_plan,
         multi_plan: parts.multi_plan,
         reject_with_escape_index: parts.reject_with_escape_index,
+        selected_index: parts.selected_index,
     })
 }
 

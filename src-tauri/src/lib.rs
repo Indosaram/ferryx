@@ -12,9 +12,11 @@
 #![recursion_limit = "512"]
 
 pub mod account;
+pub mod agent_accounts;
 pub mod agent_control;
 pub mod agent_detect;
 pub mod agent_transcript;
+pub mod attribution;
 pub mod browser;
 pub mod cli;
 pub mod clipboard_image;
@@ -54,6 +56,8 @@ mod shortcut_dispatch;
 pub mod ssh;
 pub mod terminal;
 pub mod theme;
+#[cfg(feature = "desktop")]
+pub mod tray;
 pub mod util;
 pub mod vault;
 #[cfg(feature = "desktop")]
@@ -257,88 +261,179 @@ mod file_descriptor_limit_tests {
     }
 }
 
-#[cfg(feature = "desktop")]
+/// Main-window chrome the frontend menu table is attached to: the global app menu bar on macOS
+/// and the window menu bar on Windows. Linux gets no menu bar: GTK packs it into the window's
+/// default vbox ahead of the webview, which breaks the browser overlay (it wraps the vbox's first
+/// child) and offsets X11/Wayland native terminal child surfaces by the bar's height. There the
+/// same `SHORTCUTS` table is reachable through the command palette and the shortcuts help dialog.
+#[cfg(all(feature = "desktop", not(target_os = "linux")))]
 #[cfg(target_os = "macos")]
-fn install_app_menu<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
-    use tauri::menu::{Menu, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+const APP_MENU_PLATFORM: browser::bridge::menu_table::MenuPlatform =
+    browser::bridge::menu_table::MenuPlatform::Macos;
+#[cfg(all(feature = "desktop", not(target_os = "linux")))]
+#[cfg(not(target_os = "macos"))]
+const APP_MENU_PLATFORM: browser::bridge::menu_table::MenuPlatform =
+    browser::bridge::menu_table::MenuPlatform::Windows;
 
-    let app_menu = SubmenuBuilder::new(app, "Ferryx")
-        .about(Some(tauri::menu::AboutMetadata {
-            name: Some("Ferryx".to_string()),
-            version: Some(env!("CARGO_PKG_VERSION").to_string()),
-            ..Default::default()
-        }))
-        .separator()
-        .services()
-        .separator()
-        .hide()
-        .hide_others()
-        .show_all()
-        .separator()
-        .quit()
-        .build()?;
+/// The last menu table the frontend pushed (`cmd_menu_set_table`), so an identical push does not
+/// rebuild the menu.
+#[cfg(all(feature = "desktop", not(target_os = "linux")))]
+#[derive(Default)]
+struct AppMenuTable(parking_lot::Mutex<Option<Vec<browser::bridge::menu_table::MenuSectionSpec>>>);
 
-    let new_terminal = MenuItemBuilder::with_id("tab.newTerminal", "New Terminal Tab")
-        .build(app)?;
-    new_terminal.set_accelerator(browser::bridge::keys::menu_accelerator(
-        "tab.newTerminal",
-        "CmdOrCtrl+T",
-    ))?;
-    let close_tab = MenuItemBuilder::with_id("tab.close", "Close Tab")
-        .build(app)?;
-    close_tab.set_accelerator(browser::bridge::keys::menu_accelerator(
-        "tab.close",
-        "CmdOrCtrl+W",
-    ))?;
+/// A bare Control+letter belongs to the terminal (readline, signals); a native accelerator would
+/// take it before the webview's `shouldYieldControlLetterToTerminal` check could hand it back.
+#[cfg(any(all(feature = "desktop", target_os = "macos"), test))]
+fn accelerator_claims_terminal_control_letter(accelerator: &str) -> bool {
+    let parts: Vec<&str> = accelerator.split('+').collect();
+    let Some((key, modifiers)) = parts.split_last() else {
+        return false;
+    };
+    modifiers == ["Ctrl"] && key.len() == 1 && key.chars().all(|ch| ch.is_ascii_alphabetic())
+}
 
-    let file_menu = SubmenuBuilder::new(app, "File")
-        .item(&new_terminal)
-        .separator()
-        .item(&close_tab)
-        .build()?;
-
-    let edit_menu = SubmenuBuilder::new(app, "Edit")
-        .undo()
-        .redo()
-        .separator()
-        .cut()
-        .copy()
-        .paste()
-        .select_all()
-        .build()?;
-
-    let close_window = MenuItemBuilder::with_id("window.close", "Close Window")
-        .accelerator("CmdOrCtrl+Shift+W")
-        .build(app)?;
-
-    let view_menu = SubmenuBuilder::new(app, "View").fullscreen().build()?;
-
-    let mut window_menu = SubmenuBuilder::new(app, "Window")
-        .minimize()
-        .item(&PredefinedMenuItem::maximize(app, None)?)
-        .separator();
-    // Multi-window is experimental: without the opt-in the menu is unchanged and Cmd+Shift+N
-    // reaches the webview, whose own `window.new` shortcut calls `cmd_window_new`.
-    if crate::ipc::window::multi_window_enabled() {
-        let new_window = MenuItemBuilder::with_id("window.new", "New Window")
-            .accelerator("CmdOrCtrl+Shift+N")
-            .build(app)?;
-        window_menu = window_menu.item(&new_window);
+/// One menu entry for a registry command. Clicks reach the frontend only through
+/// `ipc::native_menu::register_menu_event_forwarder` (`ferryx://menu-action`), so a command has
+/// exactly one native dispatch path; the frontend dispatcher drops the matching webview keydown.
+#[cfg(all(feature = "desktop", not(target_os = "linux")))]
+fn table_menu_item<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    sections: &[browser::bridge::menu_table::MenuSectionSpec],
+    item: &browser::bridge::menu_table::MenuItemSpec,
+) -> tauri::Result<tauri::menu::MenuItem<R>> {
+    let accelerator =
+        browser::bridge::menu_table::menu_accelerator(sections, &item.id, APP_MENU_PLATFORM);
+    // Windows: the chord is shown, not registered. A registered accelerator is translated in the
+    // message loop before WebView2 sees the key, so Ctrl+letter would never reach the terminal.
+    #[cfg(not(target_os = "macos"))]
+    let label = match &accelerator {
+        Some(accelerator) => format!("{}\t{}", item.label, accelerator),
+        None => item.label.clone(),
+    };
+    #[cfg(target_os = "macos")]
+    let label = item.label.clone();
+    let menu_item =
+        tauri::menu::MenuItem::with_id(app, item.id.as_str(), &label, item.enabled, None::<&str>)?;
+    #[cfg(target_os = "macos")]
+    if let Some(accelerator) =
+        accelerator.filter(|accelerator| !accelerator_claims_terminal_control_letter(accelerator))
+    {
+        // An accelerator the platform cannot parse costs only that chord, never the menu.
+        if let Err(error) = menu_item.set_accelerator(Some(accelerator.as_str())) {
+            tracing::warn!(id = %item.id, %accelerator, ?error, "Menu accelerator rejected");
+        }
     }
-    let window_menu = window_menu.item(&close_window).build()?;
+    Ok(menu_item)
+}
 
-    let menu = Menu::new(app.handle())?;
-    menu.append(&app_menu)?;
-    menu.append(&file_menu)?;
-    menu.append(&edit_menu)?;
-    menu.append(&view_menu)?;
-    menu.append(&window_menu)?;
+#[cfg(all(feature = "desktop", not(target_os = "linux")))]
+fn app_menu_section<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: &str,
+    items: &[tauri::menu::MenuItem<R>],
+) -> tauri::Result<Option<tauri::menu::Submenu<R>>> {
+    use tauri::menu::{MenuItemBuilder, SubmenuBuilder};
+
+    let mut builder = SubmenuBuilder::new(app, label);
+    let mut has_entries = false;
+    // Edit actions in a WKWebView need the predefined items; Windows' webview handles them.
+    #[cfg(target_os = "macos")]
+    if label == "Edit" {
+        builder = builder.undo().redo().separator().cut().copy().paste().select_all();
+        has_entries = true;
+    }
+    #[cfg(target_os = "macos")]
+    if label == "Window" {
+        builder = builder
+            .minimize()
+            .item(&tauri::menu::PredefinedMenuItem::maximize(app, None)?);
+        has_entries = true;
+    }
+    if has_entries && !items.is_empty() {
+        builder = builder.separator();
+    }
+    for item in items {
+        builder = builder.item(item);
+        has_entries = true;
+    }
+    #[cfg(target_os = "macos")]
+    if label == "View" {
+        if has_entries {
+            builder = builder.separator();
+        }
+        builder = builder.fullscreen();
+        has_entries = true;
+    }
+    if label == "Window" {
+        // "Close Window" has no registry action, so it keeps a fixed id handled in Rust.
+        let close_window = MenuItemBuilder::with_id("window.close", "Close Window");
+        #[cfg(target_os = "macos")]
+        let close_window = close_window.accelerator("CmdOrCtrl+Shift+W");
+        if has_entries {
+            builder = builder.separator();
+        }
+        builder = builder.item(&close_window.build(app)?);
+        has_entries = true;
+    }
+    if !has_entries {
+        return Ok(None);
+    }
+    builder.build().map(Some)
+}
+
+/// Builds the menu bar from the frontend's `SHORTCUTS` table (`buildNativeMenuTable`). Setup
+/// installs it with an empty table, so the predefined Edit/View/Window entries exist before the
+/// first push.
+#[cfg(all(feature = "desktop", not(target_os = "linux")))]
+fn install_app_menu<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    sections: &[browser::bridge::menu_table::MenuSectionSpec],
+) -> tauri::Result<()> {
+    let menu = tauri::menu::Menu::new(app)?;
+    #[cfg(target_os = "macos")]
+    menu.append(
+        &tauri::menu::SubmenuBuilder::new(app, "Ferryx")
+            .about(Some(tauri::menu::AboutMetadata {
+                name: Some("Ferryx".to_string()),
+                version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                ..Default::default()
+            }))
+            .separator()
+            .services()
+            .separator()
+            .hide()
+            .hide_others()
+            .show_all()
+            .separator()
+            .quit()
+            .build()?,
+    )?;
+    let mut labels: Vec<&str> = sections.iter().map(|section| section.label.as_str()).collect();
+    for required in ["Edit", "View", "Window"] {
+        if !labels.contains(&required) {
+            let before_help = labels.iter().position(|label| *label == "Help").unwrap_or(labels.len());
+            labels.insert(before_help, required);
+        }
+    }
+    for label in labels {
+        let items = sections
+            .iter()
+            .filter(|section| section.label == label)
+            .flat_map(|section| &section.items)
+            .map(|item| table_menu_item(app, sections, item))
+            .collect::<tauri::Result<Vec<_>>>()?;
+        if let Some(submenu) = app_menu_section(app, label, &items)? {
+            menu.append(&submenu)?;
+        }
+    }
     app.set_menu(menu)?;
-    app.manage(NativeMenuItems {
-        new_terminal: new_terminal.clone(),
-        close_tab: close_tab.clone(),
-    });
+    Ok(())
+}
 
+/// Handles the one Rust-owned menu id; every other click is forwarded to the frontend by
+/// `ipc::native_menu::register_menu_event_forwarder`. Registered once: menu rebuilds keep ids.
+#[cfg(all(feature = "desktop", not(target_os = "linux")))]
+fn install_app_menu_event_handler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     // TEMPORARY-DIAGNOSTIC: same opt-in as switchDebug's native sink.
     let shortcut_debug = crate::ipc::debug::switch_debug_sink_enabled(
         cfg!(debug_assertions),
@@ -359,67 +454,133 @@ fn install_app_menu<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()>
                 "TEMPORARY-DIAGNOSTIC before menu dispatch"
             );
         }
-        match event_id {
-            "tab.newTerminal" => {
-                shortcut_dispatch::dispatch(app, "menu_new_terminal_tab", ());
+        if event_id == "window.close" {
+            if let Some(window) = window_registry::focused_window(app) {
+                let _ = window.close();
             }
-            "tab.close" => {
-                shortcut_dispatch::dispatch(app, "menu_close_tab", ());
-            }
-            "window.close" => {
-                if let Some(window) = window_registry::focused_window(app) {
-                    let _ = window.close();
-                }
-            }
-            "window.new" => {
-                shortcut_dispatch::dispatch(app, "menu_new_window", ());
-            }
-            _ => {}
         }
     });
-    Ok(())
 }
 
 #[cfg(feature = "desktop")]
-/// Menu items whose accelerators follow the user's bindings (todo 18). "Close Window" has no
-/// TS shortcut action, so it keeps its fixed accelerator.
-#[cfg(target_os = "macos")]
-struct NativeMenuItems<R: tauri::Runtime> {
-    new_terminal: tauri::menu::MenuItem<R>,
-    close_tab: tauri::menu::MenuItem<R>,
-}
-
-#[cfg(feature = "desktop")]
-#[cfg(target_os = "macos")]
-fn rebind_menu_accelerators<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    use browser::bridge::keys::menu_accelerator;
-    let Some(items) = app.try_state::<NativeMenuItems<R>>() else {
-        return;
-    };
-    for (item, ts_id, default) in [
-        (&items.new_terminal, "tab.newTerminal", "CmdOrCtrl+T"),
-        (&items.close_tab, "tab.close", "CmdOrCtrl+W"),
-    ] {
-        if let Err(error) = item.set_accelerator(menu_accelerator(ts_id, default)) {
-            tracing::warn!(ts_id, ?error, "Failed to rebind menu accelerator");
+/// Replaces the menu bar with the frontend's `SHORTCUTS` table: labels, enablement and the
+/// user's resolved bindings. A push identical to the installed table is a no-op.
+#[tauri::command]
+fn cmd_menu_set_table<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    sections: Vec<browser::bridge::menu_table::MenuSectionSpec>,
+) -> Result<(), ipc::IpcError> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let table = app.state::<AppMenuTable>();
+        let mut installed = table.0.lock();
+        if installed.as_deref() == Some(sections.as_slice()) {
+            return Ok(());
         }
+        install_app_menu(&app, &sections).map_err(|error| {
+            ipc::IpcError::new(ipc::IpcErrorCode::InternalError, format!("menu rebuild failed: {error}"))
+        })?;
+        *installed = Some(sections);
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (app, sections);
+        Ok(())
     }
 }
 
 #[cfg(feature = "desktop")]
 /// Pushes the user's shortcut overrides (sparse, keyed by TS action id; `null` unbinds) to
-/// every native key source: the macOS key monitor and menu, and the guest browser key
-/// sources on all platforms. An empty table restores the built-in defaults.
+/// the native key sources: the macOS key monitor and the guest browser key sources on all
+/// platforms. Menu accelerators follow `cmd_menu_set_table`, whose table already carries the
+/// resolved bindings. An empty table restores the built-in defaults.
 #[tauri::command]
-fn cmd_shortcuts_set_native_table<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    table: Option<browser::bridge::keys::NativeOverrides>,
-) {
+fn cmd_shortcuts_set_native_table(table: Option<browser::bridge::keys::NativeOverrides>) {
     browser::bridge::keys::set_native_overrides(table);
-    #[cfg(target_os = "macos")]
-    rebind_menu_accelerators(&app);
-    #[cfg(not(target_os = "macos"))]
-    let _ = app;
+}
+
+/// Why the main window is being shown. Startup reasons reveal at most once; an explicit user
+/// action (a notification click) always shows the window.
+#[cfg(feature = "desktop")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainWindowRevealReason {
+    /// The frontend painted meaningful content (`cmd_window_reveal`).
+    FirstPaint,
+    /// [`MAIN_WINDOW_REVEAL_DEADLINE`] passed without a first paint.
+    Deadline,
+    NotificationActivation,
+}
+
+#[cfg(feature = "desktop")]
+impl MainWindowRevealReason {
+    fn is_startup(self) -> bool {
+        matches!(self, Self::FirstPaint | Self::Deadline)
+    }
+}
+
+/// The main window starts hidden (`"visible": false`) and is shown on first meaningful paint;
+/// this deadline shows it anyway, so a stalled or failed frontend never leaves an invisible app.
+#[cfg(feature = "desktop")]
+pub const MAIN_WINDOW_REVEAL_DEADLINE: std::time::Duration = std::time::Duration::from_millis(1_200);
+
+/// Shows, unminimizes and focuses the main window. Returns whether it was shown.
+///
+/// Every path shares the tray's reveal latch (`tray::mark_main_window_revealed`): a startup
+/// reason after any earlier reveal (first paint, deadline, tray, summon hotkey) is a no-op, so the
+/// window is shown by startup exactly once and never re-shown over a user's hide. The window is
+/// looked up as a `Window`, not a `WebviewWindow`, because browser panes add child webviews to
+/// it; showing it never touches those children or the native terminal surfaces.
+#[cfg(feature = "desktop")]
+pub fn reveal_main_window<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    reason: MainWindowRevealReason,
+) -> bool {
+    let Some(window) = app.get_window(window_registry::PRIMARY_WINDOW_LABEL) else {
+        return false;
+    };
+    let first = crate::tray::mark_main_window_revealed(app);
+    if reason.is_startup() && !first {
+        return false;
+    }
+    tracing::info!(?reason, first, "Revealing main window");
+    if window.is_minimized().unwrap_or(false) {
+        if let Err(error) = window.unminimize() {
+            tracing::warn!(?reason, "failed to unminimize main window: {error}");
+        }
+    }
+    if let Err(error) = window.show() {
+        tracing::warn!(?reason, "failed to show main window: {error}");
+    }
+    if let Err(error) = window.set_focus() {
+        tracing::warn!(?reason, "failed to focus main window: {error}");
+    }
+    true
+}
+
+#[cfg(feature = "desktop")]
+/// Called once the frontend painted meaningful content. Only the primary window starts hidden,
+/// so a call from a secondary window is a no-op. Synchronous, so it runs on the main thread.
+#[tauri::command]
+fn cmd_window_reveal<R: tauri::Runtime>(window: tauri::Window<R>) -> bool {
+    if window.label() != window_registry::PRIMARY_WINDOW_LABEL {
+        return false;
+    }
+    reveal_main_window(window.app_handle(), MainWindowRevealReason::FirstPaint)
+}
+
+/// Shows the main window at [`MAIN_WINDOW_REVEAL_DEADLINE`] unless a paint revealed it first.
+#[cfg(feature = "desktop")]
+fn spawn_main_window_reveal_deadline<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(MAIN_WINDOW_REVEAL_DEADLINE).await;
+        let handle = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            reveal_main_window(&handle, MainWindowRevealReason::Deadline);
+        }) {
+            tracing::error!("main window reveal deadline could not reach the main thread: {error}");
+        }
+    });
 }
 
 /// The chords one AppKit key event can stand for, in the legacy predicates' terms: the
@@ -1422,8 +1583,16 @@ fn install_macos_terminal_scroll_monitor<R: tauri::Runtime>(
                                         Ok(crate::native_terminal::TerminalWheelOutcome::WritePty(bytes)) => {
                                             let daemon = daemon_client.clone();
                                             let sid = session_id.clone();
+                                            // A remote (SSH/paired) session only accepts input
+                                            // tagged with its observed generation; an untagged
+                                            // write is refused and the wheel report is lost.
+                                            let generation =
+                                                surface_host.session_remote_generation(&session_id);
                                             tauri::async_runtime::spawn(async move {
-                                                if let Err(error) = daemon.write_terminal(&sid, bytes).await {
+                                                if let Err(error) = daemon
+                                                    .write_terminal_at_generation(&sid, generation, bytes)
+                                                    .await
+                                                {
                                                     tracing::warn!(session_id = %sid, %error, "Native wheel input rejected");
                                                 }
                                             });
@@ -1578,7 +1747,14 @@ fn install_notification_activation_routing<R: tauri::Runtime>(
             // AppKit/window ops must run on the main thread; schedule rather
             // than touch the window from the notification callback thread.
             let main_window = window.clone();
+            let reveal_app = app_handle.clone();
             if let Err(error) = window.run_on_main_thread(move || {
+                // The primary window shares the startup reveal latch, so a click during startup
+                // shows it once and the deadline does not show it again.
+                if main_window.label() == window_registry::PRIMARY_WINDOW_LABEL {
+                    reveal_main_window(&reveal_app, MainWindowRevealReason::NotificationActivation);
+                    return;
+                }
                 let result = main_window
                     .unminimize()
                     .and_then(|_| main_window.show())
@@ -1975,8 +2151,15 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                     "Could not arm the daemon supervisor; the daemon will be spawned detached"
                 ),
             });
-            #[cfg(target_os = "macos")]
-            install_app_menu(app)?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                // A menu the platform refuses must not stop the app: the palette and the
+                // shortcuts help dialog list the same commands.
+                if let Err(error) = install_app_menu(app.handle(), &[]) {
+                    tracing::error!(?error, "Could not install the app menu");
+                }
+                install_app_menu_event_handler(app.handle());
+            }
             #[cfg(target_os = "macos")]
             install_macos_key_monitor(app)?;
             // The initial window keeps today's setup: chrome, first responder, focus and the
@@ -1987,6 +2170,13 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                     "main window is missing during setup; it gets no window chrome or file drops"
                 ),
             }
+            // The main window starts hidden; the frontend reveals it on first meaningful paint and
+            // this deadline reveals it regardless.
+            spawn_main_window_reveal_deadline(app.handle().clone());
+            // Blocking (Linux probes the session bus), so it runs here on the main thread. A
+            // platform without a tray reports `supported: false` through `cmd_tray_status`.
+            let tray_status = crate::tray::install(app.handle());
+            tracing::info!(?tray_status, "Tray initialized");
             if crate::ipc::window::multi_window_enabled() {
                 let restore_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -2072,6 +2262,9 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
+        // The summon hotkey (`tray::hotkey`) registers through this plugin; without it
+        // `cmd_global_hotkey_set` reports `GLOBAL_SHORTCUT_PLUGIN_UNAVAILABLE`.
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         // Restore the main window's size, position, and maximized state from the last run.
         .plugin({
             let window_state = tauri_plugin_window_state::Builder::default()
@@ -2112,6 +2305,8 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         .manage(in_process_backend)
         .manage(crate::ipc::updater::UpdaterDownloadState::default());
     let builder = builder.manage(window_registry::WindowRegistry::default());
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder.manage(AppMenuTable::default());
     let builder = builder.manage(crate::ipc::window::PendingWindowAdoptions::default());
     let builder = builder.manage(crate::ipc::mail_window::PendingMailComposeInit::default());
     let builder = match file_preview_service {
@@ -2139,6 +2334,33 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
     let product_handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
         cmd_native_qa_enabled,
         cmd_shortcuts_set_native_table,
+        cmd_menu_set_table,
+        cmd_window_reveal,
+        crate::tray::cmd_tray_status,
+        crate::tray::cmd_global_hotkey_set,
+        crate::ipc::agent_accounts::cmd_agent_accounts_list,
+        crate::ipc::agent_accounts::cmd_agent_accounts_upsert,
+        crate::ipc::agent_accounts::cmd_agent_accounts_delete,
+        crate::ipc::agent_accounts::cmd_agent_accounts_set_chain,
+        crate::ipc::agent_accounts::cmd_agent_accounts_probe_now,
+        crate::ipc::agent_accounts::cmd_agent_accounts_toggle,
+        crate::ipc::web_login::cmd_remote_open_in_browser,
+        crate::ipc::worktree_custody::cmd_worktree_checkpoint_create,
+        crate::ipc::worktree_custody::cmd_worktree_checkpoint_list,
+        crate::ipc::worktree_custody::cmd_worktree_checkpoint_restore,
+        crate::ipc::worktree_custody::cmd_worktree_checkpoint_delete,
+        crate::ipc::worktree_custody::cmd_worktree_restore_retired,
+        crate::ipc::worktree_custody::cmd_worktree_preview_purge_retired,
+        crate::ipc::worktree_custody::cmd_worktree_purge_retired,
+        crate::ipc::github_pr_write::cmd_github_pr_create,
+        crate::ipc::github_pr_write::cmd_github_pr_merge,
+        crate::ipc::github_pr_write::cmd_worktree_land,
+        crate::ipc::summary::cmd_summary_dry_run_estimate,
+        crate::ipc::summary::cmd_summary_set_enabled,
+        crate::ipc::worktree::cmd_worktree_turn_sources,
+        crate::ipc::agent_history::cmd_agent_history_index_status,
+        crate::ipc::agent_history::cmd_agent_history_index_rebuild,
+        crate::attribution::cmd_attribution_why,
         crate::ipc::account::cmd_account_enrollment_status,
         crate::ipc::account::cmd_account_enroll_this_machine,
         crate::ipc::paired_host::paired_host_list,
@@ -2392,6 +2614,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         ipc::supervisor::cmd_supervisor_prs,
         ipc::supervisor::cmd_agent_spawn,
         ipc::supervisor::cmd_agent_deliver,
+        ipc::supervisor::cmd_agent_control_team,
         ipc::supervisor::cmd_supervisor_move_here,
         ipc::supervisor::cmd_supervisor_setup_status,
         ipc::supervisor::cmd_supervisor_setup_run,
@@ -3703,6 +3926,90 @@ mod window_lifecycle_tests {
         let main_events = record(&main);
         handle_window_destroyed(&secondary.as_ref().window());
         assert!(main_events.try_recv().is_err());
+    }
+}
+
+#[cfg(all(test, feature = "desktop"))]
+mod reveal_main_window_tests {
+    use super::*;
+
+    fn app_with_main_window() -> tauri::App<tauri::test::MockRuntime> {
+        let app = tauri::test::mock_app();
+        tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+            .build()
+            .expect("main window");
+        app
+    }
+
+    #[test]
+    fn reveal_main_window_shows_the_window_once_for_startup() {
+        let app = app_with_main_window();
+        assert!(!crate::tray::main_window_revealed(app.handle()));
+
+        // First paint reveals and sets the latch; the deadline and a duplicate call are no-ops.
+        assert!(reveal_main_window(app.handle(), MainWindowRevealReason::FirstPaint));
+        assert!(crate::tray::main_window_revealed(app.handle()));
+        assert!(!reveal_main_window(app.handle(), MainWindowRevealReason::Deadline));
+        assert!(!reveal_main_window(app.handle(), MainWindowRevealReason::FirstPaint));
+    }
+
+    #[test]
+    fn reveal_main_window_deadline_defers_to_an_earlier_summon() {
+        let app = app_with_main_window();
+        // The tray or the summon hotkey revealed the window before startup finished.
+        assert!(crate::tray::mark_main_window_revealed(app.handle()));
+        assert!(!reveal_main_window(app.handle(), MainWindowRevealReason::Deadline));
+        // A notification click is a user action and still brings the window forward.
+        assert!(reveal_main_window(app.handle(), MainWindowRevealReason::NotificationActivation));
+    }
+
+    #[test]
+    fn reveal_main_window_without_a_main_window_keeps_the_latch_open() {
+        let app = tauri::test::mock_app();
+        assert!(!reveal_main_window(app.handle(), MainWindowRevealReason::Deadline));
+        assert!(!crate::tray::main_window_revealed(app.handle()));
+    }
+
+    #[test]
+    fn reveal_main_window_finds_a_window_that_hosts_browser_children() {
+        let app = tauri::test::mock_app();
+        let main = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+            .build()
+            .expect("main window");
+        main.as_ref()
+            .window()
+            .add_child(
+                tauri::WebviewBuilder::new("browser-test", tauri::WebviewUrl::default()),
+                tauri::LogicalPosition::new(0.0, 0.0),
+                tauri::LogicalSize::new(400.0, 300.0),
+            )
+            .expect("browser child");
+        // A browser pane makes "main" a multi-webview window, which a webview-window lookup misses.
+        assert!(app.get_webview_window("main").is_none());
+        assert!(reveal_main_window(app.handle(), MainWindowRevealReason::Deadline));
+    }
+
+    #[test]
+    fn reveal_main_window_command_ignores_secondary_windows() {
+        let app = app_with_main_window();
+        let secondary =
+            tauri::WebviewWindowBuilder::new(&app, "ws-test", tauri::WebviewUrl::default())
+                .build()
+                .expect("secondary window");
+        assert!(!cmd_window_reveal(secondary.as_ref().window()));
+        assert!(!crate::tray::main_window_revealed(app.handle()));
+        let main = app.get_window("main").expect("main window");
+        assert!(cmd_window_reveal(main.clone()));
+        assert!(!cmd_window_reveal(main));
+    }
+
+    #[test]
+    fn menu_accelerators_leave_bare_control_letters_to_the_terminal() {
+        assert!(accelerator_claims_terminal_control_letter("Ctrl+R"));
+        assert!(!accelerator_claims_terminal_control_letter("Super+R"));
+        assert!(!accelerator_claims_terminal_control_letter("Ctrl+Shift+R"));
+        assert!(!accelerator_claims_terminal_control_letter("Ctrl+Tab"));
+        assert!(!accelerator_claims_terminal_control_letter("Ctrl+1"));
     }
 }
 

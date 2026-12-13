@@ -3,17 +3,23 @@ import { beforeEach, describe, expect, it } from "vitest";
 import * as storageKeys from "./storageKeys";
 import {
   ACTIVE_PROJECT_STORAGE_KEY,
+  AGENT_ACCOUNT_LAST_USED_STORAGE_KEY,
   GENERAL_SETTINGS_STORAGE_KEY,
   getMigratedItem,
   LEGACY_STORAGE_KEY_MAP,
   NOTIFICATION_SETTINGS_STORAGE_KEY,
   PROJECTS_STORAGE_KEY,
+  readRemoteDirectCandidatesItem,
+  REMOTE_DIRECT_CANDIDATES_PREFIX,
+  remoteDirectCandidatesStorageKey,
+  removeRemoteDirectCandidatesItem,
   removeRetiredStorageKeys,
   RETIRED_STORAGE_KEYS,
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY,
   SIDEBAR_OPEN_STORAGE_KEY,
   SIDEBAR_WIDTH_STORAGE_KEY,
   TERMINAL_SETTINGS_STORAGE_KEY,
+  VOICE_DICTIONARY_HINTS_STORAGE_KEY,
 } from "./storageKeys";
 
 describe("storageKeys unification and migration", () => {
@@ -31,6 +37,9 @@ describe("storageKeys unification and migration", () => {
       TERMINAL_SETTINGS_STORAGE_KEY,
       NOTIFICATION_SETTINGS_STORAGE_KEY,
       GENERAL_SETTINGS_STORAGE_KEY,
+      REMOTE_DIRECT_CANDIDATES_PREFIX,
+      VOICE_DICTIONARY_HINTS_STORAGE_KEY,
+      AGENT_ACCOUNT_LAST_USED_STORAGE_KEY,
     ];
     for (const key of keys) {
       expect(key.startsWith("ferryx.")).toBe(true);
@@ -134,6 +143,34 @@ describe("storageKeys unification and migration", () => {
       expect(legacy).not.toContain(key);
     }
     expect(Object.values(storageKeys)).not.toContain("ferryx.notifications.history:v1");
+  });
+
+  it("registers the remote direct-route, voice hint and agent account keys", () => {
+    expect(REMOTE_DIRECT_CANDIDATES_PREFIX).toBe("ferryx.remote.directCandidates.");
+    expect(VOICE_DICTIONARY_HINTS_STORAGE_KEY).toBe("ferryx.voice.dictionaryHints");
+    expect(AGENT_ACCOUNT_LAST_USED_STORAGE_KEY).toBe("ferryx.agentAccount.lastUsed");
+    expect(remoteDirectCandidatesStorageKey("relay/host/m1")).toBe("ferryx.remote.directCandidates.relay/host/m1");
+  });
+
+  it("reads legacy direct candidates through the canonical key without losing the legacy copy", () => {
+    const hostId = "local:https://relay.example.com";
+    const legacy = JSON.stringify([{ type: "lan", url: "http://192.168.1.20:43821", priority: 30 }]);
+    localStorage.setItem(`ferryx_remote_direct_candidates_${hostId}`, legacy);
+
+    expect(readRemoteDirectCandidatesItem(hostId, localStorage)).toBe(legacy);
+    expect(localStorage.getItem(remoteDirectCandidatesStorageKey(hostId))).toBe(legacy);
+    expect(localStorage.getItem(`ferryx_remote_direct_candidates_${hostId}`)).toBe(legacy);
+
+    localStorage.setItem(remoteDirectCandidatesStorageKey(hostId), "[]");
+    expect(readRemoteDirectCandidatesItem(hostId, localStorage)).toBe("[]");
+
+    removeRemoteDirectCandidatesItem(hostId, localStorage);
+    expect(readRemoteDirectCandidatesItem(hostId, localStorage)).toBeNull();
+  });
+
+  it("returns null for a host without any stored direct candidates", () => {
+    expect(readRemoteDirectCandidatesItem("unknown-host", localStorage)).toBeNull();
+    expect(readRemoteDirectCandidatesItem("unknown-host", null)).toBeNull();
   });
 });
 

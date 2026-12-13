@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
 } from "react";
 import {
   Activity,
@@ -16,7 +17,9 @@ import {
   ArrowUpCircle,
   ChevronDown,
   ChevronRight,
+  Cloud,
   FolderGit2,
+  Info,
   Laptop,
   Layers,
   LoaderCircle,
@@ -24,36 +27,53 @@ import {
   Search,
   Server,
   Terminal,
+  UserRound,
   X,
 } from "lucide-react";
 
 import {
+  PLACEMENT_REJECT_LABEL,
   RESOURCE_SAMPLE_INTERVAL_MS,
   SSH_RESOURCE_SAMPLE_INTERVAL_MS,
   appendHistory,
+  displaySafeText,
   fetchPairedResources,
   fetchSshResources,
   fetchSystemResources,
   formatBytes,
   formatDuration,
   formatPercent,
+  formatScore,
   groupSessionsByWorktree,
+  placementMetrics,
   resourceHosts,
   sshResourceHosts,
   unavailableLabel,
   usageRatio,
+  type CloudPoolLease,
   type HostResourceSnapshot,
+  type MemoryPressureLevel,
   type PairedResourceResult,
+  type PlacementMetrics,
   type ResourceHistory,
   type ResourceSort,
   type SessionResourceUsage,
 } from "../lib/systemResources";
+import {
+  PROVIDER_LABEL,
+  useFleetAccountToggles,
+  type AgentAccountProfile,
+  type FleetToggleSummary,
+  type HostAccountToggle,
+} from "../lib/agentAccounts";
 import { closeTerminal } from "../lib/tauri";
 import { listSshHosts, type SshHost } from "../lib/sshHosts";
 import { remoteHostStore, type HostEndpoint } from "../state/remoteHostStore";
 import { cn } from "../lib/cn";
+import { StatusDot } from "./ui/StatusDot";
 import { floatingSurface } from "../lib/surface";
 import { IconButton } from "./ui/IconButton";
+import { Switch } from "./ui/switch";
 
 // Recharts stays out of the initial bundle: it loads the first time a history view is opened.
 const ResourceHistoryChart = lazy(() => import("./charts/ResourceHistoryChart"));
@@ -75,6 +95,7 @@ type MachineEntry = {
   readonly history: ResourceHistory | undefined;
   readonly notice: string | null;
   readonly onKill: ((session: SessionResourceUsage) => void) | null;
+  readonly placement: PlacementMetrics | null;
 };
 
 const ORIGIN_LABEL: Record<MachineOrigin, string> = {
@@ -107,12 +128,30 @@ function meterFillClass(ratio: number | null): string {
   return "bg-status-success";
 }
 
-function Meter({ label, detail, ratio }: { label: string; detail: string; ratio: number | null }) {
+function Meter({
+  label,
+  detail,
+  ratio,
+  hint,
+}: {
+  label: string;
+  detail: string;
+  ratio: number | null;
+  /** Secondary diagnostic shown only as a tooltip. */
+  hint?: string;
+}) {
   const clamped = ratio === null ? 0 : Math.min(100, Math.max(0, Math.round(ratio * 100)));
   return (
     <div className="px-4 py-2.5">
       <div className="flex items-baseline justify-between gap-2">
-        <span className="text-[10.5px] font-medium text-muted-foreground">{label}</span>
+        <span className="flex items-center gap-1 text-[10.5px] font-medium text-muted-foreground">
+          {label}
+          {hint ? (
+            <span title={hint} aria-label={hint} role="img" data-testid={`meter-hint-${label.toLowerCase()}`}>
+              <Info aria-hidden="true" className="size-3 text-muted-foreground/70" />
+            </span>
+          ) : null}
+        </span>
         <span className="text-[13px] font-semibold tabular-nums text-foreground">
           {ratio === null ? "—" : `${clamped}%`}
         </span>
@@ -203,7 +242,7 @@ function MachineStatusDot({ status }: { status: MachineStatus }) {
   if (status === "loading") {
     return <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-status-idle" />;
   }
-  return <span aria-hidden="true" className="size-2 shrink-0 rounded-full border border-muted-foreground/70 bg-transparent" />;
+  return <StatusDot state="stale" />;
 }
 
 function MachineStatusPill({ status }: { status: MachineStatus }) {
@@ -226,6 +265,207 @@ function MachineStatusPill({ status }: { status: MachineStatus }) {
     <span className="shrink-0 rounded-xs bg-status-idle-container px-1.5 py-0.5 text-[10px] font-medium text-status-idle-on">
       Offline
     </span>
+  );
+}
+
+type PillTone = "success" | "warning" | "critical" | "idle" | "working";
+
+const PILL_TONE: Record<PillTone, string> = {
+  success: "bg-status-success-container text-status-success-on",
+  warning: "bg-status-warning-container text-status-warning-on",
+  critical: "bg-destructive/10 text-destructive",
+  idle: "bg-status-idle-container text-status-idle-on",
+  working: "bg-status-working-container text-status-working-on",
+};
+
+function Pill({ tone, children, title, testId }: { tone: PillTone; children: ReactNode; title?: string; testId?: string }) {
+  return (
+    <span
+      title={title}
+      data-testid={testId}
+      className={cn("inline-flex shrink-0 items-center rounded-xs px-1.5 py-0.5 text-[10px] font-medium leading-none", PILL_TONE[tone])}
+    >
+      {children}
+    </span>
+  );
+}
+
+const PRESSURE_TONE: Record<MemoryPressureLevel | "Unavailable", PillTone> = {
+  Nominal: "success",
+  Warning: "warning",
+  Critical: "critical",
+  Unavailable: "idle",
+};
+
+function PlacementStat({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <span className="inline-flex items-baseline gap-1">
+      <span className="text-muted-foreground">{label}</span>
+      <span className="font-medium tabular-nums text-foreground">{children}</span>
+    </span>
+  );
+}
+
+function PlacementStrip({ placement, diskFreeBytes }: { placement: PlacementMetrics; diskFreeBytes: number | null }) {
+  return (
+    <div
+      data-testid="resource-placement"
+      className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-border bg-background/40 px-4 py-2 text-[11px]"
+    >
+      <PlacementStat label="CPU idle">{formatPercent(placement.idleRatio)}</PlacementStat>
+      <span className="inline-flex items-center gap-1">
+        <span className="text-muted-foreground">Memory pressure</span>
+        <Pill tone={PRESSURE_TONE[placement.memoryPressure]} testId="memory-pressure">
+          {placement.memoryPressure}
+        </Pill>
+      </span>
+      <PlacementStat label="Disk free">
+        <span className={placement.diskBelowFloor === false ? undefined : "text-destructive"} data-testid="disk-vs-floor">
+          {formatBytes(diskFreeBytes)} / floor {formatBytes(placement.diskFloorBytes)}
+        </span>
+      </PlacementStat>
+      <PlacementStat label="Seats">
+        <span data-testid="placement-seats">
+          {placement.working} / {placement.seatCap}
+        </span>
+      </PlacementStat>
+      <PlacementStat label="Score">
+        <span data-testid="placement-score">{formatScore(placement.score)}</span>
+      </PlacementStat>
+      {placement.reject ? (
+        <Pill tone={placement.reject === "STALE_SAMPLE" ? "idle" : "warning"} testId="placement-reject">
+          {PLACEMENT_REJECT_LABEL[placement.reject]}
+        </Pill>
+      ) : null}
+      {placement.heavyWindow ? (
+        <Pill
+          tone="working"
+          testId="heavy-window"
+          title="A heavy workload window is active: quiet windows are paused and these cores are held from placement."
+        >
+          Heavy window · {placement.heldCores} cores held
+        </Pill>
+      ) : null}
+      {placement.stale ? (
+        <Pill tone="idle" testId="stale-sample" title="Samples older than 90 s are not used for placement.">
+          Stale · {Math.round(placement.ageMs / 1000)} s old
+        </Pill>
+      ) : null}
+    </div>
+  );
+}
+
+function HostAccountSwitches({
+  hostId,
+  hostTitle,
+  accounts,
+  enabledOn,
+  isPending,
+  onToggle,
+}: {
+  hostId: string;
+  hostTitle: string;
+  accounts: readonly AgentAccountProfile[];
+  enabledOn: (hostId: string, profile: AgentAccountProfile) => boolean;
+  isPending: (hostId: string, accountId: string) => boolean;
+  onToggle: (hostIds: readonly string[], profile: AgentAccountProfile, enabled: boolean) => void;
+}) {
+  return (
+    <div data-testid="host-account-switches" className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-border bg-background/40 px-4 py-2">
+      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+        <UserRound aria-hidden="true" className="size-3.5" />
+        Accounts
+      </span>
+      {accounts.map((profile) => (
+        <label key={profile.id} className="inline-flex items-center gap-1.5 text-[11px] text-foreground">
+          <Switch
+            aria-label={`${profile.label} on ${hostTitle}`}
+            checked={enabledOn(hostId, profile)}
+            disabled={isPending(hostId, profile.id)}
+            onCheckedChange={(checked) => onToggle([hostId], profile, checked)}
+          />
+          <span className="truncate">{profile.label}</span>
+          <span className="text-muted-foreground">{PROVIDER_LABEL[profile.provider]}</span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+function FleetToggleSummaryBanner({
+  summary,
+  titleOf,
+  onDismiss,
+}: {
+  summary: FleetToggleSummary;
+  titleOf: (hostId: string) => string;
+  onDismiss: () => void;
+}) {
+  return (
+    <div role="alert" data-testid="fleet-toggle-summary" className="rounded-lg bg-status-warning-container px-3.5 py-2.5 text-xs text-status-warning-on">
+      <div className="flex items-start gap-2">
+        <AlertCircle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
+        <div className="min-w-0 flex-1 space-y-1">
+          <p className="font-medium">
+            {summary.enabled ? "Enabling" : "Disabling"} {summary.accountId} failed on {summary.failed.length} of{" "}
+            {summary.failed.length + summary.succeeded.length} hosts; only those hosts were reverted.
+          </p>
+          {summary.succeeded.length > 0 ? (
+            <p data-testid="fleet-toggle-succeeded">Updated: {summary.succeeded.map(titleOf).join(", ")}</p>
+          ) : null}
+          <ul className="space-y-0.5">
+            {summary.failed.map((failure) => (
+              <li key={failure.hostId} data-testid="fleet-toggle-failure" data-host-id={failure.hostId} data-code={failure.code}>
+                {titleOf(failure.hostId)}: <span className="font-mono">{failure.code}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+        <button
+          type="button"
+          onClick={onDismiss}
+          className="min-h-6 shrink-0 rounded-sm px-1.5 text-[11px] font-medium hover:bg-surface-hover/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          Dismiss
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function CloudPoolSnapshot({ leases }: { leases: readonly CloudPoolLease[] }) {
+  return (
+    <section
+      aria-label="Cloud host pool"
+      data-testid="cloud-pool"
+      className="rounded-xl border border-border bg-panel px-4 py-3 shadow-elevation-1"
+    >
+      <div className="flex items-center gap-2">
+        <Cloud aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+        <h3 className="text-xs font-semibold text-foreground">Cloud host pool</h3>
+        <span className="text-[11px] tabular-nums text-muted-foreground">
+          {leases.length} active {leases.length === 1 ? "lease" : "leases"} · read-only
+        </span>
+      </div>
+      {leases.length === 0 ? (
+        <p className="mt-1.5 text-[11px] text-muted-foreground">No cloud host is leased right now.</p>
+      ) : (
+        <ul className="mt-1.5 flex flex-wrap gap-1.5">
+          {leases.map((lease) => (
+            <li
+              key={lease.leaseId}
+              data-testid="cloud-pool-lease"
+              className="rounded-md bg-muted px-2 py-1 text-[11px] text-foreground"
+            >
+              <span className="font-medium">{displaySafeText(lease.machine)}</span>
+              {lease.taskId ? (
+                <span className="text-muted-foreground"> · {displaySafeText(lease.taskId)}</span>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
 
@@ -333,13 +573,16 @@ const MachineSection = memo(function MachineSection({
   history,
   notice,
   onKill,
+  placement,
   sort,
   collapsed,
   onToggle,
+  accountSwitches,
 }: MachineEntry & {
   sort: ResourceSort;
   collapsed: ReadonlySet<string>;
   onToggle: (key: string) => void;
+  accountSwitches?: ReactNode;
 }) {
   const isCollapsed = collapsed.has(machineKey);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -487,10 +730,11 @@ const MachineSection = memo(function MachineSection({
                 <Meter
                   label="CPU"
                   ratio={snapshot.cpuUtilization}
-                  detail={
+                  detail={`${formatPercent(placement?.idleRatio ?? null)} idle`}
+                  hint={
                     snapshot.loadAverage1m === null
-                      ? formatPercent(snapshot.cpuUtilization)
-                      : `load ${snapshot.loadAverage1m.toFixed(2)}`
+                      ? undefined
+                      : `Load average (1 min) ${snapshot.loadAverage1m.toFixed(2)} — diagnostic only — not used for placement`
                   }
                 />
                 <Meter
@@ -513,6 +757,9 @@ const MachineSection = memo(function MachineSection({
                   }
                 />
               </div>
+
+              {placement ? <PlacementStrip placement={placement} diskFreeBytes={snapshot.diskFreeBytes} /> : null}
+              {accountSwitches}
 
               <div className="bg-background/65" data-testid="resource-sessions-region">
                 <div className="flex items-center gap-2 border-b border-border/60 bg-muted/20 px-4 py-1.5">
@@ -661,9 +908,26 @@ const MachineSection = memo(function MachineSection({
 export function SystemResourcesDialog({
   onClose,
   killSession = closeTerminal,
+  now = Date.now,
+  workingAgents,
+  diskFreeMinGb,
+  accounts,
+  toggleAccountOnHost,
+  cloudPool,
 }: {
   onClose: () => void;
   killSession?: (backendSessionId: string) => Promise<void>;
+  /** Clock for the stale-sample badge; injected by tests. */
+  now?: () => number;
+  /** Working agents per machine key; a machine without an entry counts its sessions. */
+  workingAgents?: Readonly<Record<string, number>>;
+  /** Free-disk floor placement applies, in GiB (hub default 50). */
+  diskFreeMinGb?: number;
+  /** Account profiles offered as per-host switches; nothing renders without `toggleAccountOnHost`. */
+  accounts?: readonly AgentAccountProfile[];
+  toggleAccountOnHost?: HostAccountToggle;
+  /** Active cloud-host pool leases (`cloud_host::pool`), shown read-only when known. */
+  cloudPool?: readonly CloudPoolLease[] | null;
 }) {
   const [snapshot, setSnapshot] = useState<HostResourceSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -680,6 +944,8 @@ export function SystemResourcesDialog({
   const [killing, setKilling] = useState(false);
   const [killError, setKillError] = useState<string | null>(null);
   const alive = useRef(true);
+  const fleet = useFleetAccountToggles(toggleAccountOnHost);
+  const fleetAccounts = toggleAccountOnHost && accounts && accounts.length > 0 ? accounts : null;
   const dialogRef = useRef<HTMLDivElement>(null);
   // The dialog plays its exit animation before the parent unmounts it. With no running
   // animation (reduced motion, or an environment without the Web Animations API) it closes at once.
@@ -968,6 +1234,16 @@ export function SystemResourcesDialog({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [requestClose, killTarget, killing]);
 
+  const nowMs = now();
+  const placementOf = (machineKey: string, sample: HostResourceSnapshot | null): PlacementMetrics | null =>
+    sample
+      ? placementMetrics(sample, {
+          nowMs,
+          working: workingAgents?.[machineKey] ?? sample.sessions.length,
+          diskFreeMinGb,
+        })
+      : null;
+
   const machines: MachineEntry[] = [
     {
       machineKey: LOCAL_KEY,
@@ -978,6 +1254,7 @@ export function SystemResourcesDialog({
       history: history[LOCAL_KEY],
       notice: loading && !snapshot ? "Reading host resources from the background service…" : null,
       onKill: handleRequestKill,
+      placement: placementOf(LOCAL_KEY, snapshot),
     },
     ...hosts.map((host): MachineEntry => {
       const result = paired[host.hostId];
@@ -989,15 +1266,17 @@ export function SystemResourcesDialog({
           : result.status === "update-required"
             ? `Update Ferryx on ${label} to see its resources.`
             : null;
+      const sample = result?.status === "sampled" ? result.snapshot : null;
       return {
         machineKey: host.hostId,
         title: label,
         origin: "paired",
         status: result ? result.status : "loading",
-        snapshot: result?.status === "sampled" ? result.snapshot : null,
+        snapshot: sample,
         history: history[host.hostId],
         notice,
         onKill: null,
+        placement: placementOf(host.hostId, sample),
       };
     }),
     ...sshTargets.map((host): MachineEntry => {
@@ -1010,18 +1289,26 @@ export function SystemResourcesDialog({
           : result.status === "update-required"
             ? `Update Ferryx on ${host.label} to see its resources.`
             : null;
+      const sample = result?.status === "sampled" ? result.snapshot : null;
       return {
         machineKey,
         title: host.label,
         origin: "ssh",
         status: result ? result.status : "loading",
-        snapshot: result?.status === "sampled" ? result.snapshot : null,
+        snapshot: sample,
         history: history[machineKey],
         notice,
         onKill: null,
+        placement: placementOf(machineKey, sample),
       };
     }),
   ];
+
+  const machineTitle = (machineKey: string) =>
+    machines.find((entry) => entry.machineKey === machineKey)?.title ?? machineKey;
+  const toggleFleetAccount = (hostIds: readonly string[], profile: AgentAccountProfile, enabled: boolean) => {
+    void fleet.toggle(hostIds, profile, enabled);
+  };
 
   const totalMachines = machines.length;
   const totalSessions = machines.reduce((sum, entry) => sum + (entry.snapshot?.sessions.length ?? 0), 0);
@@ -1256,6 +1543,45 @@ export function SystemResourcesDialog({
                 </p>
               ) : null}
 
+              {fleet.summary ? (
+                <FleetToggleSummaryBanner summary={fleet.summary} titleOf={machineTitle} onDismiss={fleet.dismissSummary} />
+              ) : null}
+
+              {fleetAccounts ? (
+                <section
+                  aria-label="Fleet accounts"
+                  data-testid="fleet-accounts"
+                  className="rounded-xl border border-border bg-panel px-4 py-3 shadow-elevation-1"
+                >
+                  <h3 className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <UserRound aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                    Fleet accounts
+                  </h3>
+                  <ul className="mt-2 space-y-1.5">
+                    {fleetAccounts.map((profile) => (
+                      <li key={profile.id} className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="min-w-0 flex-1 truncate text-foreground">
+                          {profile.label}{" "}
+                          <span className="text-muted-foreground">{PROVIDER_LABEL[profile.provider]}</span>
+                        </span>
+                        {([true, false] as const).map((enabled) => (
+                          <button
+                            key={String(enabled)}
+                            type="button"
+                            onClick={() => toggleFleetAccount(machines.map((entry) => entry.machineKey), profile, enabled)}
+                            className="min-h-6 rounded-md border border-border px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                          >
+                            {enabled ? "Enable" : "Disable"} {profile.label} on all
+                          </button>
+                        ))}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              ) : null}
+
+              {cloudPool ? <CloudPoolSnapshot leases={cloudPool} /> : null}
+
               {visibleMachines.map((entry) => (
                 <MachineSection
                   key={entry.machineKey}
@@ -1263,6 +1589,18 @@ export function SystemResourcesDialog({
                   sort={sort}
                   collapsed={collapsed}
                   onToggle={toggle}
+                  accountSwitches={
+                    fleetAccounts && entry.snapshot ? (
+                      <HostAccountSwitches
+                        hostId={entry.machineKey}
+                        hostTitle={entry.title}
+                        accounts={fleetAccounts}
+                        enabledOn={fleet.enabledOn}
+                        isPending={fleet.isPending}
+                        onToggle={toggleFleetAccount}
+                      />
+                    ) : undefined
+                  }
                 />
               ))}
             </div>

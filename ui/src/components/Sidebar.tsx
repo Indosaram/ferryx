@@ -75,8 +75,35 @@ import { SidebarWorktreeRow } from "./sidebar/SidebarWorktreeRow";
 import { SidebarHoverCardDndMonitor, SidebarHoverCardProvider } from "./sidebar/SidebarHoverCard";
 import type { SectionId } from "./settings/types";
 import { openProjectMenu } from "./sidebarProjectMenu";
-import { agentsByWorktreePath, isSameWorktreePath, SortableWorktreeRow, WorktreeRow, worktreeListRowProps, worktreeSortableId, worktreeUnavailableReason } from "./WorktreeList";
-import { useSupervisor } from "../lib/supervisor";
+import { agentsByWorktreePath, isSameWorktreePath, SortableWorktreeRow, WorktreeRow, worktreeListRowProps, worktreeSortableId, worktreeUnavailableReason, type WorktreeRowHoverPreloadProps, type WorktreeRowScrubProps } from "./WorktreeList";
+import { getSupervisorSnapshot, startSupervisorFeed, subscribeSupervisorSnapshot } from "../lib/supervisor";
+import { nextSupervisionExpiry } from "../lib/supervisorModel";
+import { createSidebarScrubController } from "../lib/sidebarScrub";
+import { preloadWorkspaceSnapshots } from "../state/workspaceRestore";
+import { useStartupSettled } from "../state/startupSettled";
+import { SIDEBAR_HOVER_PRELOAD_DELAY_MS } from "./sidebar/SidebarHoverCard";
+
+/**
+ * `useSupervisor` without the mount-time fetch: the supervisor feed is a secondary query, so it
+ * starts only once startup has settled. The snapshot store and expiry clock behave the same.
+ */
+function useSettledSupervisor(settled: boolean) {
+  const snapshot = useSyncExternalStore(subscribeSupervisorSnapshot, getSupervisorSnapshot, getSupervisorSnapshot);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (settled) void startSupervisorFeed();
+  }, [settled]);
+  useEffect(() => {
+    setNow(Date.now());
+  }, [snapshot]);
+  useEffect(() => {
+    const expiry = nextSupervisionExpiry(snapshot, now);
+    if (expiry === null) return;
+    const timer = setTimeout(() => setNow(Date.now()), expiry - now + 16);
+    return () => clearTimeout(timer);
+  }, [snapshot, now]);
+  return { snapshot, now };
+}
 
 export {
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY,
@@ -448,7 +475,54 @@ export function Sidebar({
 
   // The filter is session-only UI state: never persisted.
   const [filterQuery, setFilterQuery] = useState("");
-  const { snapshot: supervisorSnapshot, now: supervisorNow } = useSupervisor();
+  const startupSettled = useStartupSettled().settled;
+  const { snapshot: supervisorSnapshot, now: supervisorNow } = useSettledSupervisor(startupSettled);
+
+  // Hover preload warms a parked workspace's restore data only (no PTY, no native surface), and
+  // only after startup settled. A workspace with a live parked snapshot already has fresher state.
+  const preloadTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  useEffect(() => {
+    const timers = preloadTimers.current;
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
+  const hoverPreloadByWorkspace = useMemo(() => {
+    const byWorkspace = new Map<string, WorktreeRowHoverPreloadProps>();
+    if (!startupSettled) return byWorkspace;
+    for (const project of projects) {
+      const workspaceId = project.workspaceId;
+      if (workspaceId === activeProjectId) continue;
+      byWorkspace.set(workspaceId, {
+        onHoverStart: () => {
+          if (preloadTimers.current.has(workspaceId) || getWorkspaceSnapshot(workspaceId)) return;
+          preloadTimers.current.set(workspaceId, setTimeout(() => {
+            preloadTimers.current.delete(workspaceId);
+            void preloadWorkspaceSnapshots([workspaceId]).catch((error: unknown) => {
+              console.warn("Sidebar hover preload skipped:", error);
+            });
+          }, SIDEBAR_HOVER_PRELOAD_DELAY_MS));
+        },
+        onHoverEnd: () => {
+          const timer = preloadTimers.current.get(workspaceId);
+          if (timer === undefined) return;
+          clearTimeout(timer);
+          preloadTimers.current.delete(workspaceId);
+        },
+      });
+    }
+    return byWorkspace;
+  }, [activeProjectId, projects, startupSettled]);
+  const scrubPropsCache = useRef(new Map<string, WorktreeRowScrubProps>());
+  const scrubPropsFor = (rowId: string) => {
+    let props = scrubPropsCache.current.get(rowId);
+    if (!props) {
+      props = { rowId };
+      scrubPropsCache.current.set(rowId, props);
+    }
+    return props;
+  };
   const typingPathsKey = useMemo(() => [...new Set(model.projects.flatMap((project) =>
     project.worktrees.filter((row) => supervisorTypingIn(supervisorSnapshot, supervisorNow, row.path)).map((row) => row.path),
   ))].sort().join("\u0000"), [model, supervisorSnapshot, supervisorNow]);
@@ -579,9 +653,12 @@ export function Sidebar({
     }
     const worktree = worktreeByKey.get(row.key);
     if (!worktree) return null;
+    const hoverPreloadProps = hoverPreloadByWorkspace.get(worktree.workspaceId ?? project.workspaceId);
     return (
       <SortableWorktreeRow
         workspaceId={node.groupId}
+        scrubProps={scrubPropsFor(row.key)}
+        {...(hoverPreloadProps ? { hoverPreloadProps } : {})}
         {...worktreeListRowProps(worktree, {
           repoRoot: project.repoRoot,
           activePath: rowLive.active ? activePath : "",
@@ -775,6 +852,28 @@ export function Sidebar({
             worktreeSortableId(activeDrag.workspaceId, activeDrag.worktreePath, activeDrag.rowWorkspaceId))
       : undefined;
 
+  // Press-and-drag across rows selects each one; any dnd-kit drag aborts the sweep.
+  const asideRef = useRef<HTMLElement | null>(null);
+  const activeDragRef = useRef(activeDrag);
+  activeDragRef.current = activeDrag;
+  const selectScrubRowRef = useRef<(rowId: string) => void>(() => undefined);
+  selectScrubRowRef.current = (rowId) => {
+    const worktree = worktreeByKey.get(rowId);
+    if (worktree && !worktreeUnavailableReason(worktree)) onSelectWorktree(worktree);
+  };
+  useEffect(() => {
+    const container = asideRef.current;
+    if (!open || !container) return;
+    const controller = createSidebarScrubController({
+      container,
+      getRowIdAtPoint: (x, y) =>
+        document.elementFromPoint?.(x, y)?.closest<HTMLElement>("[data-sidebar-scrub-row]")?.dataset.sidebarScrubRow ?? null,
+      onSelectRow: (rowId) => selectScrubRowRef.current(rowId),
+      isDndDragging: () => activeDragRef.current !== null,
+    });
+    return () => controller.destroy();
+  }, [open]);
+
   if (!open) {
     return null;
   }
@@ -786,6 +885,7 @@ export function Sidebar({
     <DndContext sensors={sensors} onDragStart={handleDragStart} onDragEnd={handleDragEnd} onDragCancel={() => setActiveDrag(null)}>
       <SidebarHoverCardDndMonitor />
       <aside
+        ref={asideRef}
         data-sidebar-boundary="true"
         data-slot="sidebar"
         className="relative flex h-full shrink-0 flex-col overflow-hidden bg-worktree-sidebar text-worktree-sidebar-foreground"

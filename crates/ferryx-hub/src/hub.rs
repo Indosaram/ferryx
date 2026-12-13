@@ -13,6 +13,7 @@ use crate::chat::session::SessionKey;
 use crate::config::HubConfig;
 use crate::error::Result;
 use crate::import::import_once;
+use crate::sessions::summary::{Summarizer, SummaryConfig};
 use crate::sessions::watch::ObserveOutcome;
 use crate::sessions::watch::{owner_actionable, owner_post, NotifyPolicy, Observation, Watcher};
 
@@ -25,6 +26,8 @@ pub struct Hub {
     latest: std::sync::Mutex<HashMap<String, Observation>>,
     /// Earliest armed wake per target. One timer per target, never a poll.
     wakes: std::sync::Mutex<HashMap<String, DateTime<Utc>>>,
+    /// Opt-in rolling summaries, run on a session's streaming-to-idle edge (default OFF).
+    summaries: Arc<Summarizer>,
     #[cfg(test)]
     timer_applied: tokio::sync::Notify,
 }
@@ -127,6 +130,7 @@ impl Hub {
         policy: NotifyPolicy,
     ) -> Arc<Self> {
         let watcher = Arc::new(Watcher::new(pool.clone(), policy));
+        let summaries = Arc::new(Summarizer::production(Arc::clone(&control)));
         Arc::new(Self {
             pool,
             control,
@@ -134,6 +138,7 @@ impl Hub {
             config,
             latest: std::sync::Mutex::new(HashMap::new()),
             wakes: std::sync::Mutex::new(HashMap::new()),
+            summaries,
             #[cfg(test)]
             timer_applied: tokio::sync::Notify::new(),
         })
@@ -206,10 +211,14 @@ impl Hub {
     /// time; when it fires, the latest observation of that target is applied again, so a
     /// question that is still on screen is sent and one that went away is not.
     pub async fn ingest(self: &Arc<Self>, observation: &Observation) -> Result<ObserveOutcome> {
-        self.latest
+        let previous = self
+            .latest
             .lock()
             .expect("hub latest lock")
             .insert(observation.target.clone(), observation.clone());
+        if previous.is_some_and(|previous| previous.streaming) && !observation.streaming {
+            self.summarize_on_idle(observation);
+        }
         let outcome = match self.apply(observation, Utc::now()).await {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -221,6 +230,33 @@ impl Hub {
             self.arm(observation.target.clone(), at);
         }
         Ok(outcome)
+    }
+
+    /// A turn stopped: run one opt-in summary pass off the ingest path. With summaries OFF (the
+    /// default) the spawned task only reads the switch and returns; every other gate lives in
+    /// [`Summarizer::on_idle`].
+    fn summarize_on_idle(self: &Arc<Self>, observation: &Observation) {
+        let hub = Arc::clone(self);
+        let session_id = observation.session_id.clone();
+        let message_count = observation.message_count;
+        tokio::spawn(async move {
+            // The switch is read fresh from the hub env file, so it is read off the runtime.
+            let config = match tokio::task::spawn_blocking(SummaryConfig::from_env).await {
+                Ok(config) => config,
+                Err(error) => {
+                    tracing::warn!(%error, "session summary settings were not read");
+                    return;
+                }
+            };
+            if !config.enabled {
+                return;
+            }
+            let now_ms = Utc::now().timestamp_millis();
+            match hub.summaries.on_idle(&hub.pool, &config, &session_id, message_count, now_ms).await {
+                Ok(outcome) => tracing::debug!(?outcome, "session summary pass finished"),
+                Err(error) => tracing::warn!(%error, "session summary pass failed"),
+            }
+        });
     }
 
     async fn apply(&self, observation: &Observation, now: DateTime<Utc>) -> Result<ObserveOutcome> {
@@ -448,9 +484,11 @@ mod tests {
         config: HubConfig,
         mode: NotifyMode,
     ) -> Arc<Hub> {
+        let control: Arc<dyn AgentControl> = Arc::new(RecordingControl::default());
         Arc::new(Hub {
             pool: pool.clone(),
-            control: Arc::new(RecordingControl::default()),
+            summaries: Arc::new(Summarizer::production(Arc::clone(&control))),
+            control,
             watcher: Arc::new(Watcher::new(
                 pool,
                 NotifyPolicy {

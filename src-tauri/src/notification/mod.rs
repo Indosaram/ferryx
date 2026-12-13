@@ -8,6 +8,8 @@ pub mod activation;
 #[cfg(feature = "desktop")]
 pub mod audio;
 pub mod badge;
+/// Screen-capture / privacy suppression of alerts; desktop capture is honestly `Unknown`.
+pub mod capture_guard;
 #[cfg(target_os = "macos")]
 pub mod macos_delegate;
 #[cfg(target_os = "macos")]

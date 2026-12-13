@@ -792,6 +792,56 @@ mod tests {
         assert_eq!(serde_json::from_str::<ScreenSeed>(&json).unwrap(), seed);
     }
 
+    /// Feeds enough history to overflow the mirror's scrollback limit, so the oldest rows are
+    /// evicted, then turns on normal mouse reporting with SGR encoding.
+    fn evicted_history_with_mouse_reporting() -> ScreenMirror {
+        let mut mirror = ScreenMirror::new(40, 6).unwrap();
+        let mut input = Vec::new();
+        for line in 0..(MIRROR_SCROLLBACK_LINES * 4) {
+            input.extend_from_slice(format!("history {line:06}\r\n").as_bytes());
+        }
+        input.extend_from_slice(b"\x1b[?1000h\x1b[?1006hprompt$ ");
+        mirror.feed(&input);
+        assert!(!mirror_rows(&mirror).iter().any(|row| row == "history 000000"), "oldest rows evicted");
+        mirror
+    }
+
+    fn screen_rows(mirror: &ScreenMirror) -> Vec<String> {
+        let rows = mirror_rows(mirror);
+        let screen = usize::from(mirror.terminal.rows().unwrap());
+        rows[rows.len() - screen..].to_vec()
+    }
+
+    #[test]
+    fn seed_keeps_primary_screen_placement_and_mouse_reporting_after_eviction() {
+        let mut mirror = evicted_history_with_mouse_reporting();
+        let rebuilt = ScreenMirror::from_seed(&mirror.seed().unwrap()).unwrap();
+        assert!(!rebuilt.is_alternate_screen());
+        assert!(rebuilt.terminal.mouse_tracking_enabled().unwrap());
+        assert_eq!(screen_rows(&rebuilt), screen_rows(&mirror));
+        assert_eq!(rebuilt.terminal.cursor_position().unwrap(), mirror.terminal.cursor_position().unwrap());
+    }
+
+    #[test]
+    fn seed_keeps_alternate_screen_placement_and_mouse_reporting_after_eviction() {
+        let mut mirror = evicted_history_with_mouse_reporting();
+        mirror.feed(b"\x1b[?1049h\x1b[H\x1b[2Jalt frame top\x1b[4;3Halt frame row 4");
+        assert!(mirror.is_alternate_screen());
+        let mut rebuilt = ScreenMirror::from_seed(&mirror.seed().unwrap()).unwrap();
+        assert!(rebuilt.is_alternate_screen(), "the seed rebuilds onto the alternate screen");
+        assert!(rebuilt.terminal.mouse_tracking_enabled().unwrap());
+        assert_eq!(screen_rows(&rebuilt), screen_rows(&mirror));
+        assert_eq!(screen_rows(&rebuilt)[0], "alt frame top");
+        assert_eq!(rebuilt.terminal.cursor_position().unwrap(), mirror.terminal.cursor_position().unwrap());
+
+        // Live output after the seed keeps landing on the same screen.
+        for target in [&mut mirror, &mut rebuilt] {
+            target.feed(b"\x1b[6;1Hstatus\x1b[?1049l");
+            assert!(!target.is_alternate_screen());
+            assert!(target.terminal.mouse_tracking_enabled().unwrap());
+        }
+    }
+
     /// A seed taken by the previous libghostty-vt pin (6a508fd) crosses a rolling handover into
     /// this build's mirror. The fixture holds the rows, cursor and screen the old build saw; this
     /// parser must rebuild exactly that screen from the old seed bytes.

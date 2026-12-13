@@ -517,7 +517,17 @@ pub fn classify_argv(argv: &[String], cwd: Option<&str>) -> Classification {
 }
 
 pub fn classify_command(command: &str, cwd: Option<&str>) -> Classification {
+    classify_command_inner(command, cwd, 0)
+}
+
+// Keep decoding bounded identically to ssh/agent_guard_core.rs without a crate dependency.
+const MAX_DECODE_DEPTH: usize = 6;
+
+fn classify_command_inner(command: &str, cwd: Option<&str>, depth: usize) -> Classification {
     let trimmed = command.trim();
+    if depth > MAX_DECODE_DEPTH {
+        return Classification::new(Effect::Unknown, "shell", resolve_target_scope(None, cwd), trimmed);
+    }
     if trimmed.is_empty() {
         return Classification::new(Effect::Unknown, "empty", "", "empty command");
     }
@@ -544,7 +554,7 @@ pub fn classify_command(command: &str, cwd: Option<&str>) -> Classification {
                 }
                 continue;
             }
-            let c = classify_command(body, next_cwd.as_deref());
+            let c = classify_command_inner(body, next_cwd.as_deref(), depth);
             if worst
                 .as_ref()
                 .is_none_or(|w| c.effect.rank() > w.effect.rank())
@@ -588,8 +598,20 @@ pub fn classify_command(command: &str, cwd: Option<&str>) -> Classification {
     }
 
     let prog0 = basename(&tokens[0]);
-    if matches!(prog0, "sh" | "bash" | "zsh") && tokens.len() >= 3 && tokens[1] == "-c" {
-        return classify_command(&tokens[2], cwd_ref);
+    let nested = match prog0 {
+        "sh" | "bash" | "zsh" | "dash" => tokens.iter()
+            .position(|t| t == "-c" || t == "-lc")
+            .and_then(|i| tokens.get(i + 1)).cloned(),
+        "eval" => Some(tokens[1..].join(" ")),
+        "ssh" => ssh_command_body(&tokens[1..]),
+        _ => None,
+    };
+    if let Some(nested) = nested {
+        let mut classified = classify_command_inner(&nested, if prog0 == "ssh" { None } else { cwd_ref }, depth + 1);
+        classified.summary = trimmed.to_string();
+        // Bind a precedent to the transport/host and every wrapper as well as its decoded body.
+        classified.signature = format!("{}|{:016x}", classified.signature, code_hash(trimmed));
+        return classified;
     }
 
     classify_tokens(tokens, cwd_ref, trimmed)
@@ -614,7 +636,11 @@ fn classify_tokens(tokens: &[String], cwd: Option<&str>, summary: &str) -> Class
             let (_, positionals) = split_flags_and_positionals(args, &[]);
             let path = positionals.first().map(String::as_str);
             let target = resolve_target_scope(path, cwd);
-            Classification::new(Effect::Delete, prog, target, summary)
+            let mut classified = Classification::new(Effect::Delete, prog, target, summary);
+            if !rm_targets_confined(tokens, cwd) {
+                classified.signature.push_str("|outside-or-unknown-cwd");
+            }
+            classified
         }
         "find" => {
             let has_delete = args
@@ -1742,6 +1768,72 @@ fn shell_join(argv: &[String]) -> String {
     argv.join(" ")
 }
 
+/// Pure lexical scope proof; physical symlink facts belong to the pre-exec guard.
+/// Mirrors ssh/agent_guard_core.rs without importing the desktop dependency.
+pub fn rm_targets_confined(tokens: &[String], cwd: Option<&str>) -> bool {
+    let Some(cwd) = cwd.filter(|p| Path::new(p).is_absolute()) else { return false; };
+    let normalize = |path: &Path| {
+        let mut out = std::path::PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {},
+                std::path::Component::ParentDir => { out.pop(); },
+                part => out.push(part.as_os_str()),
+            }
+        }
+        out
+    };
+    let root = normalize(Path::new(cwd));
+    let mut positional = false;
+    let mut found = false;
+    for word in tokens.iter().skip(1) {
+        if !positional && word == "--" { positional = true; continue; }
+        if !positional && word.starts_with('-') { continue; }
+        found = true;
+        if word.contains(['$', '~', '*', '?', '[', '{', '`', '%'])
+            || !normalize(&root.join(word)).starts_with(&root) { return false; }
+    }
+    found
+}
+
+fn ssh_command_body(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        if arg == "--" { i += 1; break; }
+        if !arg.starts_with('-') { break; }
+        if matches!(arg.as_str(), "-B" | "-b" | "-c" | "-D" | "-E" | "-e" | "-F" | "-I" | "-i" | "-J" | "-L" | "-l" | "-m" | "-O" | "-o" | "-p" | "-Q" | "-R" | "-S" | "-W" | "-w") { i += 1; }
+        i += 1;
+    }
+    args.get(i)?;
+    let body = args.get(i + 1..)?;
+    if body.is_empty() { None } else { Some(body.join(" ")) }
+}
+
+/// Blank quoted data while preserving byte offsets; see ssh/agent_guard_core.rs.
+pub fn blank_shell_quotes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut quote = None;
+    let mut escaped = false;
+    for c in input.chars() {
+        if escaped {
+            out.extend(std::iter::repeat_n(' ', c.len_utf8()));
+            escaped = false;
+        } else if c == '\\' && quote != Some('\'') {
+            out.push(' ');
+            escaped = true;
+        } else if quote == Some(c) {
+            out.push(' ');
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            out.push(' ');
+            quote = Some(c);
+        } else if quote.is_some() {
+            out.extend(std::iter::repeat_n(' ', c.len_utf8()));
+        } else { out.push(c); }
+    }
+    out
+}
+
 /// `$(..)`, backticks and `<(..)`/`>(..)` outside single quotes.
 fn has_unquoted_substitution(input: &str) -> bool {
     let mut in_single = false;
@@ -1769,16 +1861,21 @@ fn has_unquoted_substitution(input: &str) -> bool {
 
 /// Splits a command line on unquoted `;`, `&&`, `||`, `|`, `&` and newlines.
 fn split_shell_segments(input: &str) -> Vec<String> {
+    let blank = blank_shell_quotes(input);
     let mut segments = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
     let mut in_double = false;
     let mut chars = input.chars().peekable();
+    let mut byte_offset = 0;
     while let Some(c) = chars.next() {
+        let visible = blank.as_bytes().get(byte_offset).copied();
+        byte_offset += c.len_utf8();
         if c == '\\' && !in_single {
             current.push(c);
             if let Some(n) = chars.next() {
                 current.push(n);
+                byte_offset += n.len_utf8();
             }
             continue;
         }
@@ -1787,7 +1884,7 @@ fn split_shell_segments(input: &str) -> Vec<String> {
         } else if c == '"' && !in_single {
             in_double = !in_double;
         }
-        let split = !in_single && !in_double && matches!(c, ';' | '|' | '&' | '\n');
+        let split = matches!(visible, Some(b';' | b'|' | b'&' | b'\n'));
         if split {
             // `>&2` / `2>&1` / `&>` are redirections, not separators.
             if c == '&' && (current.ends_with('>') || chars.peek() == Some(&'>')) {
@@ -1796,6 +1893,7 @@ fn split_shell_segments(input: &str) -> Vec<String> {
             }
             if matches!(c, '|' | '&') && chars.peek() == Some(&c) {
                 chars.next();
+                byte_offset += 1;
             }
             if !current.trim().is_empty() {
                 segments.push(current.trim().to_string());
@@ -1830,6 +1928,9 @@ fn tokenize_shell(input: &str) -> Vec<String> {
                 in_double = false;
             } else if c == '\\' {
                 if let Some(next) = chars.next() {
+                    if !matches!(next, '$' | '`' | '"' | '\\' | '\n') {
+                        current.push('\\');
+                    }
                     current.push(next);
                 }
             } else {
@@ -1862,6 +1963,40 @@ fn tokenize_shell(input: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guard_quote_blanking_preserves_offsets_and_commit_data() {
+        let input = "git commit -m 'rm -rf /; \u{d55c}\u{ae00}'";
+        let blank = blank_shell_quotes(input);
+        assert_eq!(blank.len(), input.len());
+        assert!(!blank.contains("rm"));
+        assert_eq!(effect(input), Effect::VcsLocal);
+    }
+
+    #[test]
+    fn guard_recursive_wrappers_preserve_delete_effect() {
+        for command in ["dash -c \"eval 'rm -rf /tmp/other'\"", "ssh -p 22 host \"eval 'rm -rf /tmp/other'\""] {
+            assert_eq!(effect(command), Effect::Delete, "{command}");
+        }
+        let a = classify_command("ssh first 'rm -rf /tmp/x'", REPO);
+        let b = classify_command("ssh second 'rm -rf /tmp/x'", REPO);
+        assert_ne!(a.signature, b.signature);
+    }
+
+    #[test]
+    fn guard_decode_limit_requires_review() {
+        assert_eq!(effect(&format!("{}rm -rf /", "eval ".repeat(7))), Effect::Unknown);
+        assert_eq!(effect(&format!("{}rm -rf /", "eval ".repeat(6))), Effect::Delete);
+    }
+
+    #[test]
+    fn guard_removal_scope_checks_all_operands() {
+        let root = if cfg!(windows) { "C:\\repo" } else { "/repo" };
+        assert!(rm_targets_confined(&tokenize_shell("rm -rf build ./out"), Some(root)));
+        for command in ["rm -rf build ../sibling", "rm -rf $UNKNOWN_VAR", "rm -rf /", "rm -- ../sibling", "rm -rf"] {
+            assert!(!rm_targets_confined(&tokenize_shell(command), Some(root)), "{command}");
+        }
+    }
 
     const REPO: Option<&str> = Some("/Users/indo/code/project/repo");
 

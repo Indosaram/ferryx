@@ -12,8 +12,11 @@ use crate::ssh::SshHost;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
+#[cfg(test)]
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::process::Command;

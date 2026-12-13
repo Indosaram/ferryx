@@ -94,6 +94,63 @@ pub const BINARY_STREAM_CAPABILITY: &str = "binaryStreamV1";
 /// serves `RemoteDesktopHost{Get,Set,Respond}`. Consent prompts reach the GUI as the remote event
 /// `rd-host-consent` `{requestId, clientName}`.
 pub const REMOTE_DESKTOP_CAPABILITY: &str = "remoteDesktopV1";
+
+// Team-machine capabilities. Each is advertised in `GetCapabilities` only by a daemon that serves
+// the matching requests, so a client negotiates the name on the connection that would carry them
+// and never infers support from another capability. None of them bumps the protocol version.
+
+/// Agent guard rules (`AgentGuardRules{Get,Set}`) and the [`AgentGuardEvent`] stream.
+pub const AGENT_GUARD_V1: &str = "agentGuardV1";
+/// Inbox asks and answers (`agent_control::AskPayload`, `InboxAnswerPayload`, `InboxCancelPayload`).
+pub const INBOX_ASK_V1: &str = "inboxAskV1";
+/// Session triage state (`agent_control::TriagePayload`).
+pub const SESSION_TRIAGE_V1: &str = "sessionTriageV1";
+/// Scheduled and after-turn sends (`agent_control::ScheduledSendPayload`).
+pub const SCHEDULED_SEND_V1: &str = "scheduledSendV1";
+/// Sequenced terminal input with `InputAck` / `InputReset` control frames.
+pub const INPUT_ACK_V1: &str = "inputAckV1";
+/// Replay-safe input: a retried write with the same identity is applied at most once.
+pub const REPLAY_SAFE_V1: &str = "replaySafeV1";
+/// Peers exchange `schemaMajor` / `schemaFingerprint` and classify their skew.
+pub const SCHEMA_GATE_V1: &str = "schemaGateV1";
+/// Device log collection.
+pub const DEVICE_LOGS_V1: &str = "deviceLogsV1";
+/// History search across providers ([`HistorySearchCrossProviderReq`]).
+pub const HISTORY_SEARCH_V1: &str = "historySearchV1";
+/// Commit attribution ([`CommitOwnerResolveReq`]).
+pub const COMMIT_ATTRIBUTION_V1: &str = "commitAttributionV1";
+/// Provider account profiles and their fallback chain.
+pub const ACCOUNT_PROFILES_V1: &str = "accountProfilesV1";
+/// Resource-pressure workload windows ([`WorkloadWindowAcquireReq`]).
+pub const RESOURCE_PRESSURE_V1: &str = "resourcePressureV1";
+/// Worktree custody: who holds a managed worktree.
+pub const WORKTREE_CUSTODY_V1: &str = "worktreeCustodyV1";
+/// Worktree landing (merge back into the base branch).
+pub const WORKTREE_LAND_V1: &str = "worktreeLandV1";
+/// Browser login by cookie handoff.
+pub const WEB_LOGIN_COOKIE_V1: &str = "webLoginCookieV1";
+/// Loopback previews of a host's dev servers.
+pub const PREVIEW_LOOPBACK_V1: &str = "previewLoopbackV1";
+
+/// Every team-machine capability, in declaration order.
+pub const TEAM_MACHINE_CAPABILITIES: [&str; 16] = [
+    AGENT_GUARD_V1,
+    INBOX_ASK_V1,
+    SESSION_TRIAGE_V1,
+    SCHEDULED_SEND_V1,
+    INPUT_ACK_V1,
+    REPLAY_SAFE_V1,
+    SCHEMA_GATE_V1,
+    DEVICE_LOGS_V1,
+    HISTORY_SEARCH_V1,
+    COMMIT_ATTRIBUTION_V1,
+    ACCOUNT_PROFILES_V1,
+    RESOURCE_PRESSURE_V1,
+    WORKTREE_CUSTODY_V1,
+    WORKTREE_LAND_V1,
+    WEB_LOGIN_COOKIE_V1,
+    PREVIEW_LOOPBACK_V1,
+];
 /// Advertised only while this daemon owns the in-process keyferryx writer lock.
 pub const VAULT_BROKER_CAPABILITY: &str = crate::vault::VAULT_BROKER_CAPABILITY;
 /// Error code of a `PasteWrite` chunk that was refused or unwound by `CancelPaste`. Its
@@ -442,8 +499,16 @@ pub enum TerminalStartup {
         mode: ContinueMode,
     },
     /// A fresh agent launch: the command and args the desktop agent settings resolved.
+    /// `account_id` is the account profile the person picked for this launch; the daemon
+    /// resolves its managed home (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`). Absent, the agent
+    /// starts on its default account. An older daemon ignores it.
     #[serde(rename_all = "camelCase")]
-    AgentLaunch { command: String, args: Vec<String> },
+    AgentLaunch {
+        command: String,
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
+    },
     /// A repository's worktree setup command, typed by the user into its settings. The daemon
     /// runs it under `/bin/sh -c` on macOS/Linux and under PowerShell on Windows, then leaves
     /// the pane in the user's shell.
@@ -669,6 +734,10 @@ pub struct DaemonRemoteStatus {
     /// Live pairing code state; absent from a daemon that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_window: Option<crate::remote::auth::PairingWindowStatus>,
+    /// Origins the gateway's listeners publish for a paired device to dial without the relay;
+    /// empty for a loopback-only or stopped gateway and from a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published_origins: Vec<crate::paired_host::inventory::PublishedOrigin>,
 }
 
 /// One action on a lane's goal contract, as the desktop (`cmd_supervisor_goal`), the CLI
@@ -1659,6 +1728,15 @@ pub enum DaemonRequest {
     },
     /// Host load and per-session process cost, sampled by the daemon on demand.
     ResourceUsage,
+    /// The turn-diff sources this daemon recorded for terminal agents in the checkout at
+    /// `worktree_path` (`worktree::turn_snapshots`), optionally for one session. Read-only. An
+    /// older daemon refuses the unknown request, which the client reads as no source.
+    #[serde(rename_all = "camelCase")]
+    TurnSources {
+        worktree_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
     /// The owner's project decisions for a new agent session working in `cwd` (the local hook
     /// reporter asks on SessionStart). Empty when the project's switch is off, nothing applies,
     /// or the hub is not open here. Gated by `agentMemoryBlockV1`.
@@ -2055,6 +2133,36 @@ pub enum DaemonRequest {
     ReferenceChat {
         request: DesktopReferenceChatRequest,
     },
+    /// The agent guard rules in effect. Gated by [`AGENT_GUARD_V1`].
+    #[serde(rename_all = "camelCase")]
+    AgentGuardRulesGet { request: AgentGuardRulesGetReq },
+    /// Replaces the host-wide agent guard rules (compare-and-set on the revision).
+    #[serde(rename_all = "camelCase")]
+    AgentGuardRulesSet { request: AgentGuardRulesSetReq },
+    /// Names the session that wrote a commit. Gated by [`COMMIT_ATTRIBUTION_V1`].
+    #[serde(rename_all = "camelCase")]
+    CommitOwnerResolve { request: CommitOwnerResolveReq },
+    /// Searches the indexed agent history of every provider. Gated by [`HISTORY_SEARCH_V1`].
+    #[serde(rename_all = "camelCase")]
+    HistorySearchCrossProvider { request: HistorySearchCrossProviderReq },
+    /// Takes or renews a workload window lease. Gated by [`RESOURCE_PRESSURE_V1`].
+    #[serde(rename_all = "camelCase")]
+    WorkloadWindowAcquire { request: WorkloadWindowAcquireReq },
+    /// Gives a workload window lease back.
+    #[serde(rename_all = "camelCase")]
+    WorkloadWindowRelease { request: WorkloadWindowReleaseReq },
+    /// Lists provider account profiles. Gated by [`ACCOUNT_PROFILES_V1`].
+    #[serde(rename_all = "camelCase")]
+    AccountProfilesList { request: AccountProfilesListReq },
+    #[serde(rename_all = "camelCase")]
+    AccountProfilesUpsert { request: AccountProfilesUpsertReq },
+    #[serde(rename_all = "camelCase")]
+    AccountProfilesDelete { request: AccountProfilesDeleteReq },
+    #[serde(rename_all = "camelCase")]
+    AccountProfilesSetChain { request: AccountProfilesSetChainReq },
+    /// The input fence the host holds for one sequenced input stream. Gated by [`INPUT_ACK_V1`].
+    #[serde(rename_all = "camelCase")]
+    TerminalInputAckSnapshot { key: crate::remote::input_ack::InputStreamKey },
 }
 
 /// The allowlist: files, control, screen and payload kinds do not deserialize.
@@ -2225,7 +2333,12 @@ impl DaemonRequest {
             | Self::SupervisorHubStart
             | Self::AgentControlEnableOwner
             | Self::VaultOwnerV1 { .. }
-            | Self::SupervisorHandOver { .. } => true,
+            | Self::SupervisorHandOver { .. }
+            // A pane's agent must not rewrite the guard that judges it, nor the accounts it runs as.
+            | Self::AgentGuardRulesSet { .. }
+            | Self::AccountProfilesUpsert { .. }
+            | Self::AccountProfilesDelete { .. }
+            | Self::AccountProfilesSetChain { .. } => true,
             Self::SupervisorSettings { enabled } => enabled.is_some(),
             _ => false,
         }
@@ -2379,6 +2492,10 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     ResourceUsageOk {
         snapshot: crate::daemon::resource_usage::HostResourceSnapshot,
+    },
+    #[serde(rename_all = "camelCase")]
+    TurnSourcesOk {
+        sources: Vec<crate::worktree::turn_snapshots::TurnDiffSourceDto>,
     },
     #[serde(rename_all = "camelCase")]
     AgentPromptGetOk {
@@ -2769,6 +2886,23 @@ pub enum DaemonResponse {
         reply: DesktopReferenceChatReply,
     },
     #[serde(rename_all = "camelCase")]
+    AgentGuardRulesOk { response: AgentGuardRulesResp },
+    #[serde(rename_all = "camelCase")]
+    CommitOwnerResolveOk { response: CommitOwnerResolveResp },
+    #[serde(rename_all = "camelCase")]
+    HistorySearchCrossProviderOk { response: HistorySearchCrossProviderResp },
+    #[serde(rename_all = "camelCase")]
+    WorkloadWindowOk { response: WorkloadWindowResp },
+    /// Answers every `AccountProfiles*` request with the profiles and chains after it.
+    #[serde(rename_all = "camelCase")]
+    AccountProfilesOk { response: AccountProfilesListResp },
+    /// `snapshot` is absent when the host holds no stream under that key.
+    #[serde(rename_all = "camelCase")]
+    TerminalInputAckSnapshotOk {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<TerminalInputAckSnapshotResp>,
+    },
+    #[serde(rename_all = "camelCase")]
     Error {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2865,6 +2999,11 @@ pub enum DaemonStreamMessage<'a> {
             deserialize_with = "deserialize_lenient_option"
         )]
         kind: Option<AgentBlockedKind>,
+        /// The newest action the agent reported for itself (`AgentStateReport::last_action`,
+        /// already bounded), e.g. `Edited auth.rs`. Absent from older producers and omitted
+        /// when unknown, so a frame without one stays byte-identical for older peers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_action: Option<Cow<'a, str>>,
     },
     /// What the daemon reads on this session's screen (its mirror): the agent the screen names and,
     /// on a reading the agent observer published, the activity the screen shows (`working`,
@@ -3050,10 +3189,304 @@ pub struct AgentStateReport {
     /// Present when the agent can name what it is blocked on, so the inbox can show the question.
     #[serde(default)]
     pub detail: Option<String>,
+    /// Files the agent is touching, at most [`AGENT_STATE_REPORT_MAX_FILES`] entries of at most
+    /// [`AGENT_STATE_REPORT_MAX_FILE_CHARS`] characters each. Absent from older reporters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<String>>,
+    /// The agent's last action in one line, at most [`AGENT_STATE_REPORT_MAX_TEXT_CHARS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action: Option<String>,
+    /// Why the agent guard runs in a degraded policy for this session, when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_policy_reason: Option<String>,
     /// The model the agent said it started on (claude and codex SessionStart), so a supervisor
     /// lane can read back a pinned model. Absent from older reporters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+}
+
+/// Most `files` one [`AgentStateReport`] keeps.
+pub const AGENT_STATE_REPORT_MAX_FILES: usize = 32;
+/// Longest file entry, in characters, one [`AgentStateReport`] keeps.
+pub const AGENT_STATE_REPORT_MAX_FILE_CHARS: usize = 512;
+/// Longest `last_action` / `degraded_policy_reason`, in characters; the hook's detail cap.
+pub const AGENT_STATE_REPORT_MAX_TEXT_CHARS: usize = 500;
+
+fn truncate_chars(text: &mut String, max: usize) {
+    if let Some((index, _)) = text.char_indices().nth(max) {
+        text.truncate(index);
+    }
+}
+
+impl AgentStateReport {
+    /// Clamps the optional team-machine fields to their wire bounds. A report from an untrusted
+    /// reporter goes through this before it is stored or forwarded.
+    pub fn clamp_optional_fields(&mut self) {
+        if let Some(files) = self.files.as_mut() {
+            files.truncate(AGENT_STATE_REPORT_MAX_FILES);
+            for file in files.iter_mut() {
+                truncate_chars(file, AGENT_STATE_REPORT_MAX_FILE_CHARS);
+            }
+        }
+        for text in [self.last_action.as_mut(), self.degraded_policy_reason.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            truncate_chars(text, AGENT_STATE_REPORT_MAX_TEXT_CHARS);
+        }
+    }
+}
+
+/// One line on the agent-state socket: an [`AgentStateReport`] plus the hook's guard decision.
+///
+/// `guardEvent` travels on the line rather than on the report because the report is also the
+/// `MachineSessionMetadata` payload, whose fields are pinned by the wire schema fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStateReportLine {
+    #[serde(flatten)]
+    pub report: AgentStateReport,
+    /// The guard decision on the action this report describes, in [`AgentGuardEvent`] shape. A
+    /// shape this build cannot read is dropped rather than failing the whole report.
+    #[serde(default, deserialize_with = "deserialize_lenient_option")]
+    pub guard_event: Option<AgentGuardEvent>,
+}
+
+// Team-machine request/response payloads. They are frozen here as standalone structs; the
+// `DaemonRequest` / `DaemonResponse` arms that carry them land together with their handlers.
+
+/// What an agent guard rule does with a matching action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentGuardAction {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// One agent guard rule: actions whose text matches `pattern` get `action`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGuardRule {
+    pub id: String,
+    pub pattern: String,
+    pub action: AgentGuardAction,
+    /// Limits the rule to one provider; absent applies it to every provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGuardRulesGetReq {
+    pub request_id: String,
+    /// The rules in effect for one session; absent reads the host-wide rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGuardRulesSetReq {
+    pub request_id: String,
+    pub rules: Vec<AgentGuardRule>,
+    /// Compare-and-set: the write is refused when the stored revision differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGuardRulesResp {
+    pub request_id: String,
+    pub revision: u64,
+    pub rules: Vec<AgentGuardRule>,
+}
+
+/// One guard decision on one agent action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGuardEvent {
+    pub event_id: String,
+    pub session_id: String,
+    pub action: AgentGuardAction,
+    /// The rule that decided; absent when the default policy did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    /// The guarded action as the agent stated it, bounded like `AgentStateReport::last_action`.
+    pub summary: String,
+    pub decided_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_policy_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitOwnerResolveReq {
+    pub request_id: String,
+    pub repo_id: String,
+    pub commit_sha: String,
+}
+
+/// How sure an attribution is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommitOwnerConfidence {
+    /// The commit was written through a receipted git write of this session.
+    Recorded,
+    /// Inferred from the session's working tree and timing.
+    Inferred,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitOwner {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_session_id: Option<String>,
+    pub confidence: CommitOwnerConfidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitOwnerResolveResp {
+    pub request_id: String,
+    pub commit_sha: String,
+    /// Absent when no session can be named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<CommitOwner>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySearchCrossProviderReq {
+    pub request_id: String,
+    pub query: String,
+    /// Providers to search; empty searches every indexed provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<String>,
+    pub limit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySearchHit {
+    pub provider: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub snippet: String,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySearchCrossProviderResp {
+    pub request_id: String,
+    pub hits: Vec<HistorySearchHit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// Some provider could not be searched; `hits` covers the rest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkloadWindowAcquireReq {
+    pub request_id: String,
+    /// What the window is for (`build`, `test`, `agent`), as the caller names it.
+    pub workload: String,
+    pub weight: u32,
+    pub ttl_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkloadWindowReleaseReq {
+    pub request_id: String,
+    pub window_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkloadWindowResp {
+    pub request_id: String,
+    pub granted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One provider account profile. It names the account and never carries a credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProfile {
+    pub id: String,
+    pub provider: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProfilesListReq {
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProfilesListResp {
+    pub request_id: String,
+    pub profiles: Vec<AccountProfile>,
+    /// Profile ids in fallback order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProfilesUpsertReq {
+    pub request_id: String,
+    pub profile: AccountProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProfilesDeleteReq {
+    pub request_id: String,
+    pub profile_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProfilesSetChainReq {
+    pub request_id: String,
+    pub provider: String,
+    /// Profile ids in fallback order.
+    pub chain: Vec<String>,
+}
+
+/// The input fence of one PTY as the host holds it: the last sequenced input it accepted and the
+/// last one the PTY writer committed, for the current incarnation and epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalInputAckSnapshotResp {
+    pub session_id: String,
+    pub pty_incarnation: String,
+    pub input_epoch: u64,
+    pub accepted_seq: u64,
+    pub committed_seq: u64,
 }
 
 /// Serialize one daemon streaming message using the production newline-delimited JSON frame.
@@ -3402,6 +3835,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         };
         let line = serde_json::to_string(&frame).unwrap();
         assert!(line.contains("\"origin\":\"processDiscovered\""), "{line}");
@@ -4432,6 +4866,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         };
 
         // When: serialized through the production framing contract.
@@ -4467,6 +4902,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         };
         assert_eq!(
             encode_daemon_stream_frame(&live).expect("encode live frame"),
@@ -4509,6 +4945,7 @@ mod tests {
                 state_source: None,
                 outcome: None,
                 kind: None,
+                last_action: None,
             })
             .expect("encode self-reported frame"),
             "{\"type\":\"agentState\",\"sessionId\":\"pty-1\",\"state\":\"idle\"}\n"
@@ -4527,6 +4964,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         })
         .expect("encode release frame");
         assert!(
@@ -4554,6 +4992,7 @@ mod tests {
             state_source: AgentStateOrigin::Protocol.wire_source(),
             outcome: Some(AgentOutcome::Done),
             kind: Some(AgentBlockedKind::Permission),
+            last_action: None,
         }
     }
 
@@ -4585,6 +5024,7 @@ mod tests {
             state_source: None,
             outcome: None,
             kind: None,
+            last_action: None,
         };
         let encoded = encode_daemon_stream_frame(&plain).unwrap();
         assert_eq!(encoded, "{\"type\":\"agentState\",\"sessionId\":\"pty-1\",\"state\":\"idle\"}\n");
@@ -4663,6 +5103,35 @@ mod tests {
             assert!(!is_snapshot);
             assert_eq!(origin, PreProtocolOrigin::Agent);
         }
+    }
+
+    #[test]
+    fn last_action_round_trips_and_older_peers_still_decode_the_frame() {
+        let mut frame = protocol_frame("working");
+        if let DaemonStreamMessage::AgentState { last_action, .. } = &mut frame {
+            *last_action = Some(Cow::Borrowed("Edited auth.rs"));
+        }
+        let encoded = encode_daemon_stream_frame(&frame).unwrap();
+        let value: serde_json::Value = serde_json::from_str(encoded.trim()).unwrap();
+        assert_eq!(value["lastAction"], "Edited auth.rs");
+        // A protocol report travels as the wire-default origin plus `stateSource`; the consumer
+        // restores it with `from_wire` (see the round-trip test above).
+        let DaemonStreamMessage::AgentState { origin, state_source, last_action, .. } =
+            decode_daemon_stream_frame(&encoded).unwrap()
+        else {
+            panic!("an agentState frame decodes as one");
+        };
+        assert_eq!(AgentStateOrigin::from_wire(origin, state_source), AgentStateOrigin::Protocol);
+        assert_eq!(last_action.as_deref(), Some("Edited auth.rs"));
+        let PreProtocolStreamMessage::AgentState { state, .. } =
+            serde_json::from_str(encoded.trim()).expect("older peer ignores lastAction");
+        assert_eq!(state, "working");
+        // A frame from an older producer has no action.
+        let old = r#"{"type":"agentState","sessionId":"pty-1","state":"idle"}"#;
+        assert!(matches!(
+            decode_daemon_stream_frame(old).unwrap(),
+            DaemonStreamMessage::AgentState { last_action: None, .. }
+        ));
     }
 
     #[test]
@@ -4824,6 +5293,7 @@ mod tests {
                 insecure_modes: Vec::new(),
                 token_configured: false,
                 pairing_window: None,
+                published_origins: Vec::new(),
             },
         };
         let status_json = serde_json::to_string(&remote_status_resp).expect("serialize status");
@@ -5333,6 +5803,7 @@ mod tests {
         let launch = TerminalStartup::AgentLaunch {
             command: "claude".to_string(),
             args: vec!["--model".to_string(), "opus".to_string()],
+            account_id: None,
         };
         let json = serde_json::to_value(&launch).expect("serialize agent launch");
         assert_eq!(

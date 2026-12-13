@@ -36,9 +36,37 @@ pub(super) async fn read(
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(redact_paths(snapshot)),
+        Json(placement_value(snapshot)),
     )
         .into_response()
+}
+
+/// Field placed beside the snapshot: cores a held heavy workload window takes from placement.
+pub(crate) const HELD_CORES_FIELD: &str = "heldCores";
+
+/// What both the paired route and `AgentControlOp::HostResources` answer with: the snapshot
+/// with its paths redacted, plus [`HELD_CORES_FIELD`].
+pub(crate) fn placement_value(snapshot: HostResourceSnapshot) -> serde_json::Value {
+    let held_cores = crate::daemon::workload_window::global().held_cores(snapshot.cpu_count);
+    let mut value = serde_json::to_value(redact_paths(snapshot)).unwrap_or(serde_json::Value::Null);
+    if let Some(fields) = value.as_object_mut() {
+        fields.insert(HELD_CORES_FIELD.into(), serde_json::json!(held_cores));
+    }
+    value
+}
+
+/// This machine's host-wide reading (no process table) for `AgentControlOp::HostResources`.
+pub(crate) async fn host_resources() -> Result<serde_json::Value, crate::ipc::error::IpcError> {
+    let sampler = Arc::clone(&SAMPLER);
+    let disk = crate::daemon::server::get_runtime_dir();
+    let snapshot = crate::ipc::run_blocking(move || Ok(sampler.sample_host(&disk))).await?;
+    Ok(placement_value(snapshot))
+}
+
+/// The same host-wide reading for a synchronous caller (the hub's lane admission gate), from
+/// the shared sampler so its CPU figure is differenced against every other read. Blocking.
+pub fn sample_host_blocking() -> HostResourceSnapshot {
+    SAMPLER.sample_host(&crate::daemon::server::get_runtime_dir())
 }
 
 fn probes(state: &RemoteGatewayState) -> Vec<SessionProbe> {
@@ -82,7 +110,9 @@ mod tests {
             platform: "linux".into(),
             cpu_count: 4,
             cpu_utilization: None,
+            cpu_idle_ratio: None,
             load_average_1m: None,
+            memory_pressure: None,
             memory_total_bytes: None,
             memory_used_bytes: None,
             swap_total_bytes: None,
@@ -125,6 +155,31 @@ mod tests {
             .iter()
             .filter_map(|session| session.worktree_path.as_deref())
             .all(|path| !path.contains('/')));
+    }
+
+    #[test]
+    fn the_placement_value_redacts_paths_and_names_held_cores() {
+        let mut sample = snapshot(&[Some("/home/me/code/app/.ferryx-worktrees/ws/fix-login")]);
+        sample.cpu_idle_ratio = Some(0.9);
+        sample.load_average_1m = Some(99.0);
+        let value = placement_value(sample);
+        assert_eq!(value["sessions"][0]["worktreePath"], "fix-login");
+        assert!(!value.to_string().contains("/home/me"), "no absolute path leaves: {value}");
+        assert!(value[HELD_CORES_FIELD].as_f64().is_some_and(|held| held >= 0.0));
+        assert_eq!(value["cpuIdleRatio"], 0.9);
+        let parsed: HostResourceSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.cpu_count, 4, "the extra field does not break the snapshot type");
+    }
+
+    #[tokio::test]
+    async fn host_resources_reads_the_host_without_a_process_table() {
+        let value = host_resources().await.expect("host reading");
+        assert_eq!(value["platform"], std::env::consts::OS);
+        assert_eq!(value["sessions"], serde_json::json!([]));
+        assert!(value[HELD_CORES_FIELD].is_number());
+        let unavailable: Vec<String> = serde_json::from_value(value["unavailable"].clone()).unwrap();
+        // A pressure level is either reported or named missing, never invented.
+        assert_eq!(value.get("memoryPressure").is_none(), unavailable.iter().any(|name| name == "memory_pressure"));
     }
 
     #[tokio::test]

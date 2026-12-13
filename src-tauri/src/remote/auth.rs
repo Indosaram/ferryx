@@ -2056,6 +2056,21 @@ impl StoreLock {
 ///   contents have not, so a crash can leave an empty or truncated store where a
 ///   valid one is expected.
 pub(crate) fn write_private_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    let lock = lock_private_json(path)?;
+    write_private_json_locked(path, value, &lock)
+}
+
+/// The cross-process writer lock [`write_private_json`] takes for `path`.
+///
+/// A store that must compare the file with its own copy before replacing it holds this across
+/// the read, the compare and [`write_private_json_locked`], so another participating process
+/// cannot rename a newer file in between and have it silently overwritten.
+pub(crate) struct PrivateJsonLock {
+    _store: StoreLock,
+}
+
+/// Creates the owner-only parent directory and takes the writer lock for `path`.
+pub(crate) fn lock_private_json(path: &Path) -> std::io::Result<PrivateJsonLock> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
@@ -2066,8 +2081,17 @@ pub(crate) fn write_private_json<T: Serialize>(path: &Path, value: &T) -> std::i
     }
     // Serialize concurrent writers across processes before touching the store, so a
     // second process cannot interleave its own temp-write-and-rename with this one.
-    let _lock = StoreLock::acquire(path)?;
+    Ok(PrivateJsonLock {
+        _store: StoreLock::acquire(path)?,
+    })
+}
 
+/// [`write_private_json`] for a caller that already holds `path`'s writer lock.
+pub(crate) fn write_private_json_locked<T: Serialize>(
+    path: &Path,
+    value: &T,
+    _lock: &PrivateJsonLock,
+) -> std::io::Result<()> {
     // The temp file is per-process, so two writers cannot clobber each other's
     // staging file even if one of them is not a participant in the lock.
     let temp = path.with_extension(format!("tmp.{}", std::process::id()));

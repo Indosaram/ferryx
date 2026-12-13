@@ -1,7 +1,36 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
-import { MobileKeyDock } from "./MobileKeyDock";
+import {
+  HOLD_REPEAT_INITIAL_DELAY_MS,
+  HOLD_REPEAT_INTERVAL_MS,
+  MobileKeyDock,
+  MODIFIER_LONG_PRESS_MS,
+  trackpadSteps,
+} from "./MobileKeyDock";
+
+// jsdom has no PointerEvent, so pointer coordinates would be dropped from fireEvent.pointer*.
+class TestPointerEvent extends MouseEvent {
+  readonly pointerType: string;
+  readonly pointerId: number;
+  constructor(type: string, init: PointerEventInit = {}) {
+    super(type, init);
+    this.pointerType = init.pointerType ?? "touch";
+    this.pointerId = init.pointerId ?? 1;
+  }
+}
+
+function stubPointerEvents() {
+  vi.stubGlobal("PointerEvent", TestPointerEvent);
+  onTestFinished(() => vi.unstubAllGlobals());
+}
+
+function useFakeTimers() {
+  vi.useFakeTimers();
+  onTestFinished(() => vi.useRealTimers());
+}
+
+const button = (name: string) => screen.getByRole("button", { name });
 
 describe("MobileKeyDock", () => {
   afterEach(cleanup);
@@ -70,5 +99,256 @@ describe("MobileKeyDock", () => {
     const ctrlC = screen.getByRole("button", { name: "Ctrl-C" });
     expect(ctrlC.className).toMatch(/text-chat-danger/);
     expect(ctrlC.className).not.toMatch(/destructive/);
+  });
+
+  describe("hold to repeat", () => {
+    it("sends on press, repeats after the delay at the interval, and stops on pointercancel", () => {
+      useFakeTimers();
+      const onSendKey = vi.fn();
+      render(<MobileKeyDock onSendKey={onSendKey} />);
+      const up = button("Up");
+
+      fireEvent.pointerDown(up);
+      expect(onSendKey.mock.calls).toEqual([["up"]]);
+      act(() => vi.advanceTimersByTime(HOLD_REPEAT_INITIAL_DELAY_MS + HOLD_REPEAT_INTERVAL_MS - 1));
+      expect(onSendKey).toHaveBeenCalledTimes(1);
+      act(() => vi.advanceTimersByTime(1));
+      expect(onSendKey).toHaveBeenCalledTimes(2);
+      act(() => vi.advanceTimersByTime(HOLD_REPEAT_INTERVAL_MS * 2));
+      expect(onSendKey).toHaveBeenCalledTimes(4);
+
+      fireEvent.pointerCancel(up);
+      act(() => vi.advanceTimersByTime(5_000));
+      expect(onSendKey).toHaveBeenCalledTimes(4);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("stops on pointerup, pointerleave, lost capture and window blur", () => {
+      useFakeTimers();
+      const onSendKey = vi.fn();
+      render(<MobileKeyDock onSendKey={onSendKey} />);
+      const backspace = button("Backspace");
+      const release = [
+        () => fireEvent.pointerUp(backspace),
+        () => fireEvent.pointerLeave(backspace),
+        () => fireEvent.lostPointerCapture(backspace),
+        () => fireEvent.blur(window),
+      ];
+      for (const end of release) {
+        onSendKey.mockClear();
+        fireEvent.pointerDown(backspace);
+        act(() => vi.advanceTimersByTime(HOLD_REPEAT_INITIAL_DELAY_MS + HOLD_REPEAT_INTERVAL_MS));
+        expect(onSendKey.mock.calls).toEqual([["backspace"], ["backspace"]]);
+        end();
+        act(() => vi.advanceTimersByTime(1_000));
+        expect(onSendKey).toHaveBeenCalledTimes(2);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+    });
+
+    it("leaves no timer behind when the dock unmounts mid-hold", () => {
+      useFakeTimers();
+      const onSendKey = vi.fn();
+      const view = render(<MobileKeyDock onSendKey={onSendKey} />);
+      fireEvent.pointerDown(button("Left"));
+      act(() => vi.advanceTimersByTime(HOLD_REPEAT_INITIAL_DELAY_MS + 1));
+      view.unmount();
+      expect(vi.getTimerCount()).toBe(0);
+      const sent = onSendKey.mock.calls.length;
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(onSendKey).toHaveBeenCalledTimes(sent);
+    });
+
+    it("sends once for a pointer tap and once for keyboard activation", () => {
+      const onSendKey = vi.fn();
+      render(<MobileKeyDock onSendKey={onSendKey} />);
+      const right = button("Right");
+      fireEvent.pointerDown(right);
+      fireEvent.pointerUp(right);
+      fireEvent.click(right, { detail: 1 });
+      expect(onSendKey.mock.calls).toEqual([["right"]]);
+      fireEvent.click(right, { detail: 0 });
+      expect(onSendKey.mock.calls).toEqual([["right"], ["right"]]);
+    });
+
+    it("applies a one-shot modifier to the first repeat only", () => {
+      useFakeTimers();
+      const onSendKey = vi.fn();
+      render(<MobileKeyDock onSendKey={onSendKey} />);
+      fireEvent.click(button("Shift"));
+      fireEvent.pointerDown(button("Left"));
+      act(() => vi.advanceTimersByTime(HOLD_REPEAT_INITIAL_DELAY_MS + HOLD_REPEAT_INTERVAL_MS));
+      fireEvent.pointerUp(button("Left"));
+      expect(onSendKey.mock.calls).toEqual([["shift-left"], ["left"]]);
+      expect(button("Shift")).toHaveAttribute("data-state", "off");
+    });
+  });
+
+  describe("long press to lock", () => {
+    it("locks a modifier held past the threshold and keeps it locked through the release click", () => {
+      useFakeTimers();
+      render(<MobileKeyDock onSendKey={vi.fn()} />);
+      const alt = button("Alt");
+
+      fireEvent.pointerDown(alt);
+      act(() => vi.advanceTimersByTime(MODIFIER_LONG_PRESS_MS - 1));
+      expect(alt).toHaveAttribute("data-state", "off");
+      act(() => vi.advanceTimersByTime(1));
+      expect(alt).toHaveAttribute("data-state", "locked");
+      expect(alt).toHaveAttribute("aria-pressed", "true");
+      fireEvent.pointerUp(alt);
+      fireEvent.click(alt, { detail: 1 });
+      expect(alt).toHaveAttribute("data-state", "locked");
+
+      // A plain tap on a locked modifier releases it.
+      fireEvent.pointerDown(alt);
+      fireEvent.pointerUp(alt);
+      fireEvent.click(alt, { detail: 1 });
+      expect(alt).toHaveAttribute("data-state", "off");
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("treats a press released before the threshold as a one-shot tap", () => {
+      useFakeTimers();
+      render(<MobileKeyDock onSendKey={vi.fn()} />);
+      const ctrl = button("Ctrl");
+      fireEvent.pointerDown(ctrl);
+      act(() => vi.advanceTimersByTime(MODIFIER_LONG_PRESS_MS - 1));
+      fireEvent.pointerCancel(ctrl);
+      fireEvent.click(ctrl, { detail: 1 });
+      act(() => vi.advanceTimersByTime(MODIFIER_LONG_PRESS_MS));
+      expect(ctrl).toHaveAttribute("data-state", "oneshot");
+    });
+  });
+
+  describe("chords, paging and paste", () => {
+    it("keeps the existing keys and adds PgUp/PgDn and fixed chords that ignore latched modifiers", () => {
+      const onSendKey = vi.fn();
+      render(<MobileKeyDock onSendKey={onSendKey} />);
+      fireEvent.click(button("More keys"));
+      for (const name of ["Esc", "Tab", "Ctrl", "Alt", "Shift", "Ctrl-C", "~", "\\", "Home", "End", "Ctrl-Z", "Ctrl-D"]) {
+        expect(button(name)).toBeInTheDocument();
+      }
+
+      fireEvent.click(button("Page up"));
+      fireEvent.click(button("Page down"));
+      fireEvent.click(button("Alt"));
+      for (const name of ["Ctrl+A", "Ctrl+E", "Ctrl+R", "Ctrl+L", "Ctrl+K", "Ctrl+W", "Shift+Tab"]) {
+        fireEvent.click(button(name));
+      }
+      expect(onSendKey.mock.calls.map(([key]) => key)).toEqual([
+        "pageup", "pagedown", "ctrl-a", "ctrl-e", "ctrl-r", "ctrl-l", "ctrl-k", "ctrl-w", "shift-tab",
+      ]);
+      // The fixed chords did not consume the latched Alt.
+      expect(button("Alt")).toHaveAttribute("data-state", "oneshot");
+    });
+
+    it("reads the clipboard only on an explicit Paste tap and hands the text over", async () => {
+      const readText = vi.fn(async () => "echo hi");
+      Object.defineProperty(navigator, "clipboard", { value: { readText }, configurable: true });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "clipboard"); });
+      const onPasteText = vi.fn();
+      const onSendKey = vi.fn();
+      render(<MobileKeyDock onSendKey={onSendKey} onPasteText={onPasteText} />);
+      expect(readText).not.toHaveBeenCalled();
+
+      fireEvent.click(button("More keys"));
+      await act(async () => { fireEvent.click(button("Paste")); });
+      expect(readText).toHaveBeenCalledTimes(1);
+      expect(onPasteText).toHaveBeenCalledWith("echo hi");
+      expect(onSendKey).not.toHaveBeenCalled();
+    });
+
+    it("hides Paste when nothing can receive the text", () => {
+      render(<MobileKeyDock onSendKey={vi.fn()} />);
+      fireEvent.click(button("More keys"));
+      expect(screen.queryByRole("button", { name: "Paste" })).toBeNull();
+    });
+  });
+
+  describe("arrow pad and trackpad", () => {
+    it("maps drag deltas to arrows past the deadzone, one per step on the dominant axis", () => {
+      expect(trackpadSteps(13, 0)).toMatchObject({ action: null, count: 0 });
+      expect(trackpadSteps(15, 2)).toMatchObject({ action: null, count: 0 });
+      expect(trackpadSteps(40, 3)).toEqual({ action: "right", count: 2, consumedX: 36, consumedY: 0 });
+      expect(trackpadSteps(-5, -37)).toEqual({ action: "up", count: 2, consumedX: 0, consumedY: -36 });
+    });
+
+    it("turns a trackpad drag into arrow keys and stops at release", () => {
+      stubPointerEvents();
+      const onSendKey = vi.fn();
+      render(<MobileKeyDock onSendKey={onSendKey} />);
+      fireEvent.click(button("More keys"));
+      fireEvent.click(button("Arrow pad"));
+      expect(button("Arrow pad")).toHaveAttribute("aria-pressed", "true");
+      const pad = screen.getByTestId("mobile-key-dock-trackpad");
+
+      fireEvent.pointerDown(pad, { clientX: 100, clientY: 100 });
+      fireEvent.pointerMove(pad, { clientX: 110, clientY: 100 });
+      expect(onSendKey).not.toHaveBeenCalled();
+      fireEvent.pointerMove(pad, { clientX: 140, clientY: 100 });
+      fireEvent.pointerMove(pad, { clientX: 140, clientY: 140 });
+      fireEvent.pointerUp(pad, { clientX: 140, clientY: 140 });
+      fireEvent.pointerMove(pad, { clientX: 300, clientY: 300 });
+      expect(onSendKey.mock.calls.map(([key]) => key)).toEqual(["right", "right", "down", "down"]);
+    });
+
+    it("offers a D-pad whose keys hold-repeat like the navigation row", () => {
+      useFakeTimers();
+      const onSendKey = vi.fn();
+      render(<MobileKeyDock onSendKey={onSendKey} />);
+      fireEvent.click(button("More keys"));
+      fireEvent.click(button("Arrow pad"));
+      fireEvent.pointerDown(button("Pad down"));
+      act(() => vi.advanceTimersByTime(HOLD_REPEAT_INITIAL_DELAY_MS + HOLD_REPEAT_INTERVAL_MS));
+      fireEvent.pointerCancel(button("Pad down"));
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(onSendKey.mock.calls).toEqual([["down"], ["down"]]);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  describe("floating mini dock", () => {
+    it("collapses to Esc / Ctrl / Enter / Expand, snaps to the nearer edge after a drag, and expands back", () => {
+      stubPointerEvents();
+      const onSendKey = vi.fn();
+      render(<MobileKeyDock onSendKey={onSendKey} />);
+      fireEvent.click(button("More keys"));
+      fireEvent.click(button("Mini dock"));
+
+      const mini = screen.getByTestId("mobile-key-dock-mini");
+      expect(screen.queryByTestId("mobile-key-dock")).toBeNull();
+      expect(mini).toHaveAttribute("data-side", "right");
+      fireEvent.click(button("Esc"));
+      fireEvent.click(button("Ctrl"));
+      expect(button("Ctrl")).toHaveAttribute("data-state", "oneshot");
+      fireEvent.click(button("Enter"));
+      expect(onSendKey.mock.calls.map(([key]) => key)).toEqual(["esc", "ctrl-enter"]);
+
+      const handle = screen.getByTestId("mobile-key-dock-mini-handle");
+      const startTop = Math.round(window.innerHeight / 2);
+      fireEvent.pointerDown(handle, { clientX: window.innerWidth - 20, clientY: startTop });
+      fireEvent.pointerMove(handle, { clientX: 30, clientY: startTop - 100 });
+      fireEvent.pointerUp(handle, { clientX: 30, clientY: startTop - 100 });
+      expect(mini).toHaveAttribute("data-side", "left");
+      expect(mini.style.top).toBe(`${startTop - 100}px`);
+      expect(mini.style.left).toBe("8px");
+
+      fireEvent.click(button("Expand key dock"));
+      expect(screen.queryByTestId("mobile-key-dock-mini")).toBeNull();
+      expect(screen.getByTestId("mobile-key-dock")).toBeInTheDocument();
+    });
+
+    it("keeps a drag inside the visible viewport", () => {
+      stubPointerEvents();
+      render(<MobileKeyDock onSendKey={vi.fn()} />);
+      fireEvent.click(button("More keys"));
+      fireEvent.click(button("Mini dock"));
+      const handle = screen.getByTestId("mobile-key-dock-mini-handle");
+      fireEvent.pointerDown(handle, { clientX: 900, clientY: 300 });
+      fireEvent.pointerMove(handle, { clientX: 900, clientY: -5_000 });
+      fireEvent.pointerUp(handle, { clientX: 900, clientY: -5_000 });
+      expect(screen.getByTestId("mobile-key-dock-mini").style.top).toBe("8px");
+    });
   });
 });

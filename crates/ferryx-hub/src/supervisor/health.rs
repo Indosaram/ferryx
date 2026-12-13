@@ -186,6 +186,18 @@ mod tests {
             lease_expires_at_ms: None,
             outcome: None,
             workspace_id: None,
+            settled_at_ms: None,
+            snooze_until_ms: None,
+            triage_revision: None,
+            last_action: None,
+            summary_text: None,
+            summary_updated_at_ms: None,
+            summary_stale: None,
+            account_id: None,
+            account_label: None,
+            host_resource_ref: None,
+            delivery_state: None,
+            draft_held: None,
         }
     }
 

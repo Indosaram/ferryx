@@ -43,6 +43,19 @@ pub struct SessionResourceUsage {
     pub process_count: Option<u32>,
 }
 
+/// The operating system's own verdict on memory pressure, normalized across platforms:
+/// macOS `kern.memorystatus_vm_pressure_level`, Linux PSI `some avg10`, Windows
+/// `dwMemoryLoad`. A host that cannot say reports `None`, never `Nominal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MemoryPressureLevel {
+    Nominal,
+    Warning,
+    Critical,
+}
+
+/// Name pushed into [`HostResourceSnapshot::unavailable`] when the OS supplies no pressure level.
+pub const MEMORY_PRESSURE_UNAVAILABLE: &str = "memory_pressure";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostResourceSnapshot {
@@ -52,7 +65,15 @@ pub struct HostResourceSnapshot {
     /// Share of the whole machine's CPU, `0.0..=1.0`, differenced from two counter readings
     /// (the first sample takes its own baseline): `None` when the host has no CPU counters.
     pub cpu_utilization: Option<f32>,
+    /// Idle share of the whole machine's CPU, `0.0..=1.0`: the complement of
+    /// `cpu_utilization`, and `None` exactly when it is. Additive (`resourcePressureV1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_idle_ratio: Option<f64>,
+    /// Informational only: placement never gates on it.
     pub load_average_1m: Option<f32>,
+    /// Additive (`resourcePressureV1`); `None` is named `memory_pressure` in `unavailable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_pressure: Option<MemoryPressureLevel>,
     pub memory_total_bytes: Option<u64>,
     pub memory_used_bytes: Option<u64>,
     pub swap_total_bytes: Option<u64>,
@@ -98,6 +119,7 @@ pub struct ProcessRow {
 struct PlatformReading {
     counters: Option<CpuCounters>,
     memory: MemoryReading,
+    memory_pressure: Option<MemoryPressureLevel>,
     load_average_1m: Option<f32>,
     uptime_seconds: Option<u64>,
     disk: (Option<u64>, Option<u64>),
@@ -131,7 +153,15 @@ impl ResourceSampler {
     /// executor worker.
     pub fn sample(&self, probes: &[SessionProbe], disk_path: &Path) -> HostResourceSnapshot {
         self.prime_cpu_counters();
-        self.sample_reading(probes, platform::read(disk_path))
+        self.sample_reading(probes, platform::read(disk_path, true))
+    }
+
+    /// The host-wide figures only (CPU, memory, pressure, disk): the process table is not
+    /// read, so `processCount` is named unavailable and `sessions` is empty. Placement and the
+    /// lane admission gate read this; blocking exactly as [`Self::sample`].
+    pub fn sample_host(&self, disk_path: &Path) -> HostResourceSnapshot {
+        self.prime_cpu_counters();
+        self.sample_reading(&[], platform::read(disk_path, false))
     }
 
     /// One counter reading is not a utilization, so the first sample takes a baseline and waits
@@ -194,6 +224,11 @@ impl ResourceSampler {
             }
         }
 
+        // Never substituted: a host whose OS cannot report pressure is a gap, not `Nominal`.
+        if reading.memory_pressure.is_none() {
+            unavailable.push(MEMORY_PRESSURE_UNAVAILABLE.to_string());
+        }
+
         if reading.load_average_1m.is_none() {
             unavailable.push("loadAverage1m".to_string());
         }
@@ -238,7 +273,9 @@ impl ResourceSampler {
                 .map(|value| value.get() as u32)
                 .unwrap_or(1),
             cpu_utilization: utilization,
+            cpu_idle_ratio: utilization.map(cpu_idle_ratio),
             load_average_1m: reading.load_average_1m,
+            memory_pressure: reading.memory_pressure,
             memory_total_bytes: memory.total_bytes,
             memory_used_bytes: memory.used_bytes,
             swap_total_bytes: memory.swap_total_bytes,
@@ -295,6 +332,56 @@ fn wall_time_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// The idle complement of a utilization, clamped into `0.0..=1.0`.
+pub fn cpu_idle_ratio(utilization: f32) -> f64 {
+    (1.0 - f64::from(utilization)).clamp(0.0, 1.0)
+}
+
+/// Linux PSI (`/proc/pressure/memory`): the `some avg10` share of the last ten seconds in which
+/// at least one task stalled on memory. `< 10` is nominal, `10..40` warning, `>= 40` critical.
+/// A kernel built without PSI has no file (or refuses the read), and a line without a readable
+/// `avg10` is `None`.
+pub fn parse_linux_psi_memory(text: &str) -> Option<MemoryPressureLevel> {
+    let line = text.lines().find(|line| line.split_whitespace().next() == Some("some"))?;
+    let avg10 = line
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("avg10="))?
+        .parse::<f64>()
+        .ok()?;
+    if !avg10.is_finite() || avg10 < 0.0 {
+        return None;
+    }
+    Some(if avg10 < 10.0 {
+        MemoryPressureLevel::Nominal
+    } else if avg10 < 40.0 {
+        MemoryPressureLevel::Warning
+    } else {
+        MemoryPressureLevel::Critical
+    })
+}
+
+/// macOS `kern.memorystatus_vm_pressure_level`: `1` normal, `2` warn, `4` critical
+/// (`NOTE_MEMORYSTATUS_PRESSURE_*`). Any other value is not a level this reader knows.
+pub fn macos_pressure_level(level: u32) -> Option<MemoryPressureLevel> {
+    match level {
+        1 => Some(MemoryPressureLevel::Nominal),
+        2 => Some(MemoryPressureLevel::Warning),
+        4 => Some(MemoryPressureLevel::Critical),
+        _ => None,
+    }
+}
+
+/// Windows `MEMORYSTATUSEX::dwMemoryLoad`, the percent of physical memory in use:
+/// `< 75` nominal, `75..90` warning, `>= 90` critical. Above 100 is not a percent.
+pub fn windows_pressure_level(memory_load: u32) -> Option<MemoryPressureLevel> {
+    match memory_load {
+        0..75 => Some(MemoryPressureLevel::Nominal),
+        75..90 => Some(MemoryPressureLevel::Warning),
+        90..=100 => Some(MemoryPressureLevel::Critical),
+        _ => None,
+    }
 }
 
 pub fn utilization_from_counters(
@@ -638,7 +725,7 @@ mod platform {
         (memory, unix_disk_usage(disk_path))
     }
 
-    pub(super) fn read(disk_path: &Path) -> PlatformReading {
+    pub(super) fn read(disk_path: &Path, with_processes: bool) -> PlatformReading {
         let uptime_seconds = std::fs::read_to_string("/proc/uptime")
             .ok()
             .and_then(|text| parse_proc_uptime(&text));
@@ -647,12 +734,16 @@ mod platform {
             memory: std::fs::read_to_string("/proc/meminfo")
                 .map(|text| parse_meminfo(&text))
                 .unwrap_or_default(),
+            // A kernel without PSI has no file, or refuses the read with EOPNOTSUPP.
+            memory_pressure: std::fs::read_to_string("/proc/pressure/memory")
+                .ok()
+                .and_then(|text| parse_linux_psi_memory(&text)),
             load_average_1m: std::fs::read_to_string("/proc/loadavg")
                 .ok()
                 .and_then(|text| parse_linux_loadavg(&text)),
             uptime_seconds,
             disk: unix_disk_usage(disk_path),
-            processes: process_table(uptime_seconds),
+            processes: if with_processes { process_table(uptime_seconds) } else { None },
             process_cpu: true,
         }
     }
@@ -734,14 +825,16 @@ mod platform {
         (memory(), unix_disk_usage(disk_path))
     }
 
-    pub(super) fn read(disk_path: &Path) -> PlatformReading {
+    pub(super) fn read(disk_path: &Path, with_processes: bool) -> PlatformReading {
         PlatformReading {
             counters: cpu_counters(),
             memory: memory(),
+            memory_pressure: sysctl_value::<u32>(c"kern.memorystatus_vm_pressure_level")
+                .and_then(macos_pressure_level),
             load_average_1m: load_average_1m(),
             uptime_seconds: uptime_from_boot(),
             disk: unix_disk_usage(disk_path),
-            processes: process_table(),
+            processes: if with_processes { process_table() } else { None },
             process_cpu: true,
         }
     }
@@ -932,19 +1025,21 @@ mod platform {
     }
 
     pub(super) fn admission(disk_path: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
-        (memory(), disk_usage(disk_path))
+        (memory().0, disk_usage(disk_path))
     }
 
-    pub(super) fn read(disk_path: &Path) -> PlatformReading {
+    pub(super) fn read(disk_path: &Path, with_processes: bool) -> PlatformReading {
+        let (memory, memory_pressure) = memory();
         PlatformReading {
             counters: cpu_counters(),
-            memory: memory(),
+            memory,
+            memory_pressure,
             // Windows has no load average, and inventing one from the CPU queue would report a
             // different quantity under the same name.
             load_average_1m: None,
             uptime_seconds: uptime_from_boot(),
             disk: disk_usage(disk_path),
-            processes: process_table(),
+            processes: if with_processes { process_table() } else { None },
             // Per-process CPU would need a second reading per process; the tree reports `None`
             // rather than a fabricated share.
             process_cpu: false,
@@ -965,15 +1060,18 @@ mod platform {
         Some(windows_cpu_counters(filetime(idle), filetime(kernel), filetime(user)))
     }
 
-    fn memory() -> MemoryReading {
+    fn memory() -> (MemoryReading, Option<MemoryPressureLevel>) {
         // SAFETY: plain data; all-zero is a valid value.
         let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         // SAFETY: `status` is a valid out-pointer whose `dwLength` is set.
         if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
-            return MemoryReading::default();
+            return (MemoryReading::default(), None);
         }
-        windows_memory(status.ullTotalPhys, status.ullAvailPhys, status.ullTotalPageFile, status.ullAvailPageFile)
+        (
+            windows_memory(status.ullTotalPhys, status.ullAvailPhys, status.ullTotalPageFile, status.ullAvailPageFile),
+            windows_pressure_level(status.dwMemoryLoad),
+        )
     }
 
     fn disk_usage(path: &Path) -> (Option<u64>, Option<u64>) {
@@ -1045,10 +1143,11 @@ mod platform {
         (MemoryReading::default(), (None, None))
     }
 
-    pub(super) fn read(_: &Path) -> PlatformReading {
+    pub(super) fn read(_: &Path, _: bool) -> PlatformReading {
         PlatformReading {
             counters: None,
             memory: MemoryReading::default(),
+            memory_pressure: None,
             load_average_1m: None,
             uptime_seconds: None,
             disk: (None, None),
@@ -1268,11 +1367,12 @@ SReclaimable:     100000 kB
     fn sampler_names_every_metric_it_could_not_read() {
         let sampler = ResourceSampler::new();
         let snapshot = sampler.sample_reading(&probes(), PlatformReading {
-            counters: None, memory: MemoryReading::default(),
+            counters: None, memory: MemoryReading::default(), memory_pressure: None,
             load_average_1m: None, uptime_seconds: None, disk: (None, None),
             processes: None, process_cpu: false,
         });
         assert!(snapshot.unavailable.contains(&"cpuUtilization".to_string()));
+        assert_eq!(snapshot.cpu_idle_ratio, None, "no utilization, no idle share");
         assert_eq!(snapshot.sessions.len(), 2);
         assert_eq!(snapshot.sessions[1].session_id, "s2");
         assert_eq!(snapshot.sessions[1].pid, None);
@@ -1283,17 +1383,93 @@ SReclaimable:     100000 kB
     fn consecutive_samples_report_utilization_once_counters_exist() {
         let sampler = ResourceSampler::new();
         let reading = |total, idle| PlatformReading {
-            counters: Some(CpuCounters { total, idle }), memory: MemoryReading::default(), load_average_1m: None,
-            uptime_seconds: None, disk: (None, None), processes: None, process_cpu: false,
+            counters: Some(CpuCounters { total, idle }), memory: MemoryReading::default(), memory_pressure: None,
+            load_average_1m: None, uptime_seconds: None, disk: (None, None), processes: None, process_cpu: false,
         };
         let first = sampler.sample_reading(&probes(), reading(100, 50));
         assert!(first.cpu_utilization.is_none());
         sampler.state.lock().sampled_at = Some(Instant::now() - MIN_CPU_DELTA);
         let second = sampler.sample_reading(&probes(), reading(200, 75));
         match second.cpu_utilization {
-            Some(value) => assert!((0.0..=1.0).contains(&value)),
+            Some(value) => {
+                assert!((0.0..=1.0).contains(&value));
+                let idle = second.cpu_idle_ratio.expect("idle share beside utilization");
+                assert!((idle - (1.0 - f64::from(value))).abs() < 1e-6);
+            }
             None => assert!(second.unavailable.contains(&"cpuUtilization".to_string())),
         }
+    }
+
+    #[test]
+    fn linux_psi_memory_maps_some_avg10_onto_the_three_levels() {
+        let psi = |avg10: &str| {
+            format!("some avg10={avg10} avg60=1.00 avg300=0.50 total=1234\nfull avg10=99.00 avg60=0.00 avg300=0.00 total=1\n")
+        };
+        assert_eq!(parse_linux_psi_memory(&psi("0.00")), Some(MemoryPressureLevel::Nominal));
+        assert_eq!(parse_linux_psi_memory(&psi("9.99")), Some(MemoryPressureLevel::Nominal));
+        assert_eq!(parse_linux_psi_memory(&psi("10.00")), Some(MemoryPressureLevel::Warning));
+        assert_eq!(parse_linux_psi_memory(&psi("39.99")), Some(MemoryPressureLevel::Warning));
+        assert_eq!(parse_linux_psi_memory(&psi("40.00")), Some(MemoryPressureLevel::Critical));
+        assert_eq!(parse_linux_psi_memory(&psi("88.10")), Some(MemoryPressureLevel::Critical));
+        // The `full` line never stands in for a missing `some` line.
+        assert_eq!(parse_linux_psi_memory("full avg10=99.00 avg60=0.00 avg300=0.00 total=1\n"), None);
+        assert_eq!(parse_linux_psi_memory(&psi("garbage")), None);
+        assert_eq!(parse_linux_psi_memory(&psi("-1.0")), None);
+        assert_eq!(parse_linux_psi_memory(&psi("NaN")), None);
+        assert_eq!(parse_linux_psi_memory(""), None);
+    }
+
+    #[test]
+    fn macos_and_windows_pressure_levels_map_their_native_scales() {
+        assert_eq!(macos_pressure_level(1), Some(MemoryPressureLevel::Nominal));
+        assert_eq!(macos_pressure_level(2), Some(MemoryPressureLevel::Warning));
+        assert_eq!(macos_pressure_level(4), Some(MemoryPressureLevel::Critical));
+        for unknown in [0, 3, 8] {
+            assert_eq!(macos_pressure_level(unknown), None, "level {unknown}");
+        }
+        assert_eq!(windows_pressure_level(0), Some(MemoryPressureLevel::Nominal));
+        assert_eq!(windows_pressure_level(74), Some(MemoryPressureLevel::Nominal));
+        assert_eq!(windows_pressure_level(75), Some(MemoryPressureLevel::Warning));
+        assert_eq!(windows_pressure_level(89), Some(MemoryPressureLevel::Warning));
+        assert_eq!(windows_pressure_level(90), Some(MemoryPressureLevel::Critical));
+        assert_eq!(windows_pressure_level(100), Some(MemoryPressureLevel::Critical));
+        assert_eq!(windows_pressure_level(101), None);
+    }
+
+    #[test]
+    fn a_host_without_a_pressure_reading_names_the_gap_instead_of_reporting_nominal() {
+        let sampler = ResourceSampler::new();
+        let reading = |memory_pressure| PlatformReading {
+            counters: None, memory: MemoryReading::default(), memory_pressure,
+            load_average_1m: None, uptime_seconds: None, disk: (None, None), processes: None, process_cpu: false,
+        };
+        // A kernel without PSI: `parse_linux_psi_memory` never ran, so nothing was read.
+        let missing = sampler.sample_reading(&[], reading(None));
+        assert_eq!(missing.memory_pressure, None);
+        assert!(missing.unavailable.iter().any(|name| name == MEMORY_PRESSURE_UNAVAILABLE));
+        let wire = serde_json::to_value(&missing).unwrap();
+        assert!(wire.get("memoryPressure").is_none(), "an absent level stays off the wire");
+        assert!(wire.get("cpuIdleRatio").is_none());
+
+        let critical = sampler.sample_reading(&[], reading(Some(MemoryPressureLevel::Critical)));
+        assert_eq!(critical.memory_pressure, Some(MemoryPressureLevel::Critical));
+        assert!(!critical.unavailable.iter().any(|name| name == MEMORY_PRESSURE_UNAVAILABLE));
+        let wire = serde_json::to_value(&critical).unwrap();
+        assert_eq!(wire["memoryPressure"], "Critical");
+
+        // An older peer's snapshot without the additive fields still parses.
+        let mut older = wire.clone();
+        older.as_object_mut().unwrap().remove("memoryPressure");
+        let parsed: HostResourceSnapshot = serde_json::from_value(older).unwrap();
+        assert_eq!(parsed.memory_pressure, None);
+        assert_eq!(parsed.cpu_idle_ratio, None);
+    }
+
+    #[test]
+    fn idle_ratio_is_the_clamped_complement_of_utilization() {
+        assert!((cpu_idle_ratio(0.25) - 0.75).abs() < 1e-6);
+        assert_eq!(cpu_idle_ratio(0.0), 1.0);
+        assert_eq!(cpu_idle_ratio(1.5), 0.0);
     }
 
     const PID_STAT: &str = "4242 (tmux: server (1)) S 4241 4242 4242 0 -1 4194560 300 0 0 0 150 50 0 0 20 0 1 0 9000 123456789 2048 18446744073709551615 1 1 0 0 0 0 0 4096 0 0 0 17 3 0 0 0 0 0";
@@ -1374,7 +1550,7 @@ SReclaimable:     100000 kB
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn platform_reading_sees_this_process_and_the_host_memory() {
-        let reading = platform::read(&std::env::temp_dir());
+        let reading = platform::read(&std::env::temp_dir(), true);
         assert!(reading.memory.total_bytes.is_some_and(|total| total > 0));
         assert!(reading.memory.used_bytes.is_some_and(|used| used > 0));
         assert!(reading.counters.is_some());

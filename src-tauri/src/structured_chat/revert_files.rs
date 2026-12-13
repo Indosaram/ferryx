@@ -163,9 +163,9 @@ pub async fn restore_snapshot(
     .map_err(|error| StructuredChatError::Provider(format!("restore failed: {error}")))
 }
 
-/// A git object id: 40 (SHA-1) or 64 (SHA-256) lowercase hex characters. Anything else is
-/// refused before it can reach a `git` argv.
-fn is_tree_oid(value: &str) -> bool {
+/// A git object id: 40 (SHA-1) or 64 (SHA-256) hex characters. Anything else is refused before
+/// it can reach a `git` argv. Shared with the Changes panel's tree diffs (`worktree::changes`).
+pub(crate) fn is_tree_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -241,12 +241,12 @@ fn prune_empty_parents(cwd: &Path, mut dir: Option<&Path>) {
 ///
 /// The path is unique per snapshot and lives in the system temp dir, never in the repository, so
 /// a crash cannot leave a stray index inside a user's worktree.
-struct TempIndex {
-    path: PathBuf,
+pub(crate) struct TempIndex {
+    pub(crate) path: PathBuf,
 }
 
 impl TempIndex {
-    fn new() -> Result<Self, crate::ipc::IpcError> {
+    pub(crate) fn new() -> Result<Self, crate::ipc::IpcError> {
         let unique = format!(
             "ferryx-revert-{}-{}.index",
             std::process::id(),
@@ -257,7 +257,7 @@ impl TempIndex {
         Ok(Self { path })
     }
 
-    fn run(&self, cwd: &Path, args: &[&str]) -> Result<String, crate::ipc::IpcError> {
+    pub(crate) fn run(&self, cwd: &Path, args: &[&str]) -> Result<String, crate::ipc::IpcError> {
         let output = std::process::Command::new("git")
             .arg("-C")
             .arg(cwd)

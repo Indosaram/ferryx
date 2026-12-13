@@ -1,6 +1,10 @@
-import { FolderTree, GitBranch, LogOut, PanelLeft, Plus, Server, Terminal as TerminalIcon, X } from "lucide-react";
-import React, { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { FolderTree, GitBranch, LogOut, Mic, PanelLeft, Plus, Server, Terminal as TerminalIcon, X } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { SessionPreviewLine } from "../components/SessionPreviewLine";
 import type { SidebarViewId } from "../components/sidebar/SidebarViewTabs";
+import type { SessionPreviewSource } from "../lib/sessionPreview";
+import { MultiTargetVoiceSheet, type VoiceTargetSession } from "./chat/MultiTargetVoiceSheet";
+import type { DictationSubmit, HostSttOption } from "./chat/useMultiDictation";
 import { IconButton } from "../components/ui/IconButton";
 import { buildRemoteInventory, declaresOwnProperty, type RemoteInventoryModel } from "./remoteInventoryView";
 import { normalizeRemotePath } from "./remoteSessionInventory";
@@ -495,6 +499,129 @@ export function getRemoteDocumentTitle(model: RemoteWorkspaceModel): string {
 /** The remote supervisor view the sidebar's Supervisor tab shows: the shared panel. */
 export type RemoteSidebarSupervisor = { readonly content: ReactNode };
 
+/** A horizontal swipe at least this far to the right on a session row starts dictation to it. */
+export const SWIPE_DICTATE_THRESHOLD_PX = 64;
+/** Movement under this is still a tap; past it a mostly vertical gesture is a scroll. */
+const SWIPE_SLOP_PX = 8;
+
+export type SwipeDecision = "pending" | "dictate" | "scroll";
+
+/** A mostly vertical drag is a scroll and never dictates; a rightward drag past 64 px does. */
+export function classifySwipe(dx: number, dy: number): SwipeDecision {
+  const across = Math.abs(dx);
+  const along = Math.abs(dy);
+  if (along > across) return along >= SWIPE_SLOP_PX ? "scroll" : "pending";
+  return dx >= SWIPE_DICTATE_THRESHOLD_PX ? "dictate" : "pending";
+}
+
+type SwipeTrack = { pointerId: number; x: number; y: number; decided: boolean };
+
+/** Pointer handlers for one row; `consumeClick` swallows the click that ends a swipe. */
+export function useSwipeToDictate(onDictate: () => void) {
+  const trackRef = useRef<SwipeTrack | null>(null);
+  const swipedRef = useRef(false);
+  const onDictateRef = useRef(onDictate);
+  onDictateRef.current = onDictate;
+  const reset = useCallback(() => {
+    trackRef.current = null;
+  }, []);
+  const onPointerDown = useCallback((event: React.PointerEvent) => {
+    if (event.button !== 0 && event.pointerType === "mouse") return;
+    swipedRef.current = false;
+    trackRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, decided: false };
+  }, []);
+  const onPointerMove = useCallback((event: React.PointerEvent) => {
+    const track = trackRef.current;
+    if (!track || track.decided || track.pointerId !== event.pointerId) return;
+    const decision = classifySwipe(event.clientX - track.x, event.clientY - track.y);
+    if (decision === "pending") return;
+    track.decided = true;
+    if (decision === "dictate") {
+      swipedRef.current = true;
+      onDictateRef.current();
+    }
+  }, []);
+  const consumeClick = useCallback(() => {
+    const swiped = swipedRef.current;
+    swipedRef.current = false;
+    return swiped;
+  }, []);
+  return {
+    handlers: { onPointerDown, onPointerMove, onPointerUp: reset, onPointerCancel: reset },
+    consumeClick,
+  };
+}
+
+export type RemoteSessionRowProps = {
+  readonly sessionId: string;
+  readonly title: string | null | undefined;
+  readonly activity?: SessionPreviewSource | null;
+  readonly summariesEnabled?: boolean;
+  readonly active?: boolean;
+  readonly onSelect?: () => void;
+  readonly onDictate: () => void;
+};
+
+/**
+ * One session row: its title, the shared preview line (which skips a preview that repeats the
+ * title), and a microphone action. Swiping the row right dictates to that session as well.
+ */
+export function RemoteSessionRow({
+  sessionId,
+  title,
+  activity = null,
+  summariesEnabled = false,
+  active = false,
+  onSelect,
+  onDictate,
+}: RemoteSessionRowProps) {
+  const label = safeContextText(title) ?? "Terminal";
+  const swipe = useSwipeToDictate(onDictate);
+  return (
+    <div
+      data-testid={`remote-session-row-${sessionId}`}
+      data-active={active ? "true" : undefined}
+      {...swipe.handlers}
+      style={{ touchAction: "pan-y" }}
+      className={cn(
+        "flex min-h-11 items-center gap-1 rounded-lg px-1 transition-colors",
+        active ? "bg-chat-surface-raised" : "hover:bg-chat-surface-hover",
+      )}
+    >
+      <button
+        type="button"
+        onClick={() => {
+          if (swipe.consumeClick()) return;
+          onSelect?.();
+        }}
+        className="flex min-h-11 min-w-0 flex-1 flex-col justify-center rounded-md px-2 py-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        <span className="truncate text-sm text-chat-foreground">{label}</span>
+        <SessionPreviewLine title={label} activity={activity} summariesEnabled={summariesEnabled} />
+      </button>
+      <button
+        type="button"
+        data-testid={`remote-session-dictate-${sessionId}`}
+        aria-label={`Dictate to ${label}`}
+        title={`Dictate to ${label}`}
+        onClick={onDictate}
+        className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-foreground active:bg-chat-surface-raised focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        <Mic aria-hidden="true" className="size-5" />
+      </button>
+    </div>
+  );
+}
+
+/** Swipe-to-dictate session rows and their voice sheet; absent leaves the list unchanged. */
+export type RemoteSessionVoice = {
+  /** Posts one scheduled send to `referenceChatRoute(sessionId, "submit")`. */
+  readonly submit: DictationSubmit;
+  readonly activityOf?: (sessionId: string) => SessionPreviewSource | null | undefined;
+  readonly summariesEnabled?: boolean;
+  readonly hostStt?: HostSttOption | null;
+};
+
 type RemoteWorkspaceMirrorProps = {
   model: RemoteWorkspaceModel;
   pending: RemoteContextOption | null;
@@ -516,6 +643,10 @@ type RemoteWorkspaceMirrorProps = {
   sidebarSections?: readonly RemoteSidebarSection[];
   /** Re-probes one machine whose sidebar section is offline or errored; absent hides Retry. */
   onRetrySection?: (machineId: string) => void;
+  /** Opens the connection details for a machine whose worktree read stalled. */
+  onViewConnectionDetails?: (machineId: string) => void;
+  /** Session rows with swipe-to-dictate and preview lines; absent hides them. */
+  sessionVoice?: RemoteSessionVoice;
   /** Account mode: the Supervisor tab's content; absent hides the tab. */
   supervisor?: RemoteSidebarSupervisor;
   onSidebarViewChange?: (view: SidebarViewId) => void;
@@ -675,6 +806,8 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
   activeMachineId = null,
   sidebarSections = [],
   onRetrySection,
+  onViewConnectionDetails,
+  sessionVoice,
   onSelectedMachineChange,
   canCreateTerminal,
   supervisor,
@@ -769,6 +902,58 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
     }
   };
 
+  const voiceSessions = useMemo<VoiceTargetSession[]>(() => {
+    if (!sessionVoice) return [];
+    const seen = new Set<string>();
+    const rows: VoiceTargetSession[] = [];
+    for (const tab of paneTabs) {
+      const sessionId = publishableRemoteSessionId(tab.sessionId);
+      if (!sessionId || seen.has(sessionId) || tab.running === false) continue;
+      seen.add(sessionId);
+      rows.push({ sessionId, label: safeContextText(tab.label) ?? "Terminal" });
+    }
+    return rows;
+  }, [paneTabs, sessionVoice]);
+  const [dictateSessionId, setDictateSessionId] = useState<string | null>(null);
+  const activeSessionId = model.context.activeTerminal?.sessionId ?? null;
+  const sessionRows = sessionVoice && voiceSessions.length > 0 ? (
+    <ul data-testid="remote-session-rows" aria-label="Sessions" className="m-0 flex shrink-0 list-none flex-col gap-0.5 border-b border-chat-border px-2 py-2">
+      {voiceSessions.map((session) => {
+        const tab = paneTabs.find((candidate) => candidate.sessionId === session.sessionId);
+        return (
+          <li key={session.sessionId}>
+            <RemoteSessionRow
+              sessionId={session.sessionId}
+              title={session.label}
+              activity={sessionVoice.activityOf?.(session.sessionId) ?? null}
+              summariesEnabled={sessionVoice.summariesEnabled === true}
+              active={session.sessionId === activeSessionId}
+              onSelect={() => {
+                const option = tab ? paneSelectionOption(model, tab) : null;
+                if (option) selectOption(option);
+              }}
+              onDictate={() => setDictateSessionId(session.sessionId)}
+            />
+          </li>
+        );
+      })}
+    </ul>
+  ) : null;
+  const voiceSheet = sessionVoice ? (
+    <MultiTargetVoiceSheet
+      key={dictateSessionId ?? "closed"}
+      open={dictateSessionId !== null}
+      onOpenChange={(open) => {
+        if (!open) setDictateSessionId(null);
+      }}
+      sessions={voiceSessions}
+      initialSessionIds={dictateSessionId ? [dictateSessionId] : []}
+      submit={sessionVoice.submit}
+      autoStart
+      hostStt={sessionVoice.hostStt ?? null}
+    />
+  ) : null;
+
   const sidebarEmpty = sidebarSections.length === 0;
   const busyTab = pending?.sessionId ? tabs.find((tab) => tab.sessionId === pending.sessionId)?.key ?? null : null;
   const createDisabled = pending !== null || !(canCreateTerminal ?? Boolean(model.context.workspaceId));
@@ -782,6 +967,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
           </IconButton>
         </div>
       )}
+      {sessionRows}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <RemoteSidebar
           sections={sidebarSections}
@@ -796,6 +982,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
           {...(inline || phoneDrawer ? {} : { onViewChange: changeView })}
           {...(supervisor && !inline && !phoneDrawer ? { supervisor } : {})}
           {...(onRetrySection ? { onRetrySection } : {})}
+          {...(onViewConnectionDetails ? { onViewConnectionDetails } : {})}
           {...(onSelectedMachineChange ? { onSelectedMachineChange } : {})}
           status={pickerStatus}
         />
@@ -874,12 +1061,14 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
       >
         {sidebarBody}
         {creationError ? <p role="alert" className="shrink-0 px-3 py-2 text-sm text-chat-danger">{creationError}</p> : null}
+        {voiceSheet}
       </div>
     );
   }
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
+      {voiceSheet}
       {desktopSidebar ? (
         <nav
           data-testid="remote-desktop-sidebar"

@@ -172,9 +172,23 @@ pub(crate) async fn local_fleet_session_over(
     Some(ferryx_hub::fleet::overlay_attention_from_sources(session, sources, unix_ms() - PANEL_LOG_WINDOW_MS).await)
 }
 
-/// Publishes a freshly overlaid `panel.session` for `session_ref` when it is a pane of this
-/// computer: its handling or decision membership changed, which moves its attention group
-/// without moving its agent state. Runs on its own task; a session that cannot be read sends
+/// A paired host's session with this computer's handling entries and decisions overlaid, the
+/// rule the panel snapshot applies. Unchanged, and no store is read, while no autonomy service
+/// is installed.
+pub(crate) async fn overlay_paired_session(
+    session: ferryx_hub::supervisor::panel_contract::FleetSession,
+) -> ferryx_hub::supervisor::panel_contract::FleetSession {
+    let sources = panel_autonomy::panel_sources();
+    if sources.log.is_none() && sources.escalations.is_none() {
+        return session;
+    }
+    ferryx_hub::fleet::overlay_attention_from_sources(session, &sources, unix_ms() - PANEL_LOG_WINDOW_MS).await
+}
+
+/// Publishes a freshly overlaid `panel.session` for `session_ref`: its handling or decision
+/// membership changed, which moves its attention group without moving its agent state. A pane of
+/// this computer goes to the owner panel channel, a paired host's session to the desktop only
+/// ([`refresh_paired_session`]). Runs on its own task; a session that cannot be read sends
 /// nothing.
 pub(crate) fn refresh_panel_session(
     state: std::sync::Weak<RemoteGatewayState>,
@@ -197,14 +211,30 @@ pub(crate) fn refresh_panel_session(
     } else {
         let session_ref = session_ref.clone();
         runtime.spawn(async move {
-            let read = tokio::time::timeout(
-                crate::remote::machine_events::PANEL_SESSION_READ,
-                panel_autonomy::remote_fleet_session_over(&session_ref, &sources),
-            );
-            if let Ok(Some(session)) = read.await {
-                publish_panel_session(&session);
-            }
+            let Some(state) = state.upgrade() else { return };
+            refresh_paired_session(&state, &session_ref, &sources).await;
         });
+    }
+}
+
+/// Sends a paired host's session, read from the daemon's fleet watcher and overlaid with
+/// `sources`, to this computer's desktop only. The owner panel channel would echo it to the
+/// paired hosts' own sockets, and each host pushes its own sessions to the phone. A session the
+/// watcher does not hold sends nothing.
+pub(super) async fn refresh_paired_session(
+    state: &RemoteGatewayState,
+    session_ref: &ferryx_hub::supervisor::panel_contract::SessionRef,
+    sources: &ferryx_hub::fleet::PanelSources,
+) {
+    let Some(session) = panel_autonomy::remote_fleet_session_over(state, session_ref, sources).await else {
+        return;
+    };
+    let sink = state.desktop_event_sink.read().clone();
+    if let Some(sink) = sink {
+        sink(
+            crate::daemon::server::SUPERVISOR_PANEL_EVENT,
+            json!({ "type": "panel.session", "sessionRef": session.session_ref, "session": session }),
+        );
     }
 }
 
@@ -233,18 +263,7 @@ pub(super) static PANEL_EVENTS: std::sync::LazyLock<tokio::sync::broadcast::Send
 
 /// A receiver of the owner panel frames published from now on.
 pub fn subscribe_panel_events() -> tokio::sync::broadcast::Receiver<Value> {
-    let receiver = PANEL_EVENTS.subscribe();
-    PANEL_CONSUMERS_CHANGED.notify_waiters();
-    receiver
-}
-
-/// Wakes work parked until a panel consumer subscribes or a generation starts (the paired-host
-/// fleet sync).
-pub(super) static PANEL_CONSUMERS_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
-
-/// Whether an owner panel channel is subscribed now.
-pub(super) fn panel_watched() -> bool {
-    PANEL_EVENTS.receiver_count() > 0
+    PANEL_EVENTS.subscribe()
 }
 
 /// An escalation appeared (`Some`) or was resolved (`None`) for `session_ref`.
@@ -267,11 +286,6 @@ pub fn publish_panel_session(session: &ferryx_hub::supervisor::panel_contract::F
         "sessionRef": session.session_ref,
         "session": session,
     }));
-}
-
-/// A successful remote inventory no longer contains this session.
-pub fn publish_panel_session_removed(session_ref: &ferryx_hub::supervisor::panel_contract::SessionRef) {
-    let _ = PANEL_EVENTS.send(json!({ "type": "panel.sessionRemoved", "sessionRef": session_ref }));
 }
 
 /// An action-log entry was created or updated in place.
@@ -308,7 +322,7 @@ pub fn publish_panel_prs(lane: &ferryx_hub::supervisor::pr_lane::PrLane) {
         changed
     };
     if changed {
-        let _ = PANEL_EVENTS.send(json!({ "type": PANEL_PRS_EVENT, "lane": lane }));
+        let _ = PANEL_EVENTS.send(json!({ "type": PANEL_PRS_EVENT, "lane": lane.feed() }));
     }
 }
 
@@ -375,14 +389,27 @@ pub async fn supervisor_panel(state: &Arc<RemoteGatewayState>) -> ferryx_hub::su
         }
         Err(_) => PANEL_PAUSED.load(std::sync::atomic::Ordering::Acquire),
     };
-    ferryx_hub::fleet::assemble_panel(
+    let snapshot = ferryx_hub::fleet::assemble_panel(
         &sources,
         sessions,
         paused,
         hub_running(state).await,
         unix_ms() - PANEL_LOG_WINDOW_MS,
     )
-    .await
+    .await;
+    with_pr_lane(snapshot, supervisor_prs().as_ref())
+}
+
+/// The panel snapshot with the pull-request lane's typed feed ([`PrLane::feed`]), every PR's
+/// individual checks included; unchanged before the first lane refresh.
+///
+/// [`PrLane::feed`]: ferryx_hub::supervisor::pr_lane::PrLane::feed
+pub(super) fn with_pr_lane(
+    mut snapshot: ferryx_hub::supervisor::panel_contract::PanelSnapshot,
+    lane: Option<&ferryx_hub::supervisor::pr_lane::PrLane>,
+) -> ferryx_hub::supervisor::panel_contract::PanelSnapshot {
+    snapshot.pr_lane = lane.map(ferryx_hub::supervisor::pr_lane::PrLane::feed);
+    snapshot
 }
 
 /// This daemon's supervisor role for a local reader: `standby` with the holder, or serving.

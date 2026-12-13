@@ -1016,3 +1016,38 @@ describe("TabBar", () => {
     }
   });
 });
+
+describe("TabBar account launch", () => {
+  it("opens the account picker for an account-backed agent and launches through the normal path", async () => {
+    const onLaunchAgent = vi.fn();
+    const agents = [
+      { name: "claude", command: "claude", args: "" },
+      { name: "aider", command: "aider", args: "" },
+    ];
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "main")]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={vi.fn()}
+        agents={agents}
+        onLaunchAgent={onLaunchAgent}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+    expect(menuItems().some((item) => item.id === "agent-account:claude")).toBe(true);
+    expect(menuItems().some((item) => item.id === "agent-account:aider")).toBe(false);
+
+    clickMenuItem("agent-account:claude");
+    expect(await screen.findByTestId("agent-account-launch-dialog")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-account-picker")).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Launch Claude" }));
+    });
+    expect(onLaunchAgent).toHaveBeenCalledWith(agents[0], null);
+    expect(screen.queryByTestId("agent-account-launch-dialog")).toBeNull();
+  });
+});

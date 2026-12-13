@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 
 import { STALE_DECISION_MESSAGE, type PanelActions } from '../../lib/supervisorPanel/actions';
 import type { DecisionView } from '../../lib/supervisorPanel/model';
@@ -17,6 +17,7 @@ export function LiveDecision({
   touch,
   showShortcuts,
   graceMs,
+  renderSecretRequest,
 }: {
   decision: DecisionView;
   actions: PanelActions;
@@ -24,6 +25,8 @@ export function LiveDecision({
   showShortcuts?: boolean;
   /** How long an answer is held before it is sent; the default is ACTION_GRACE_MS. */
   graceMs?: number;
+  /** Draws an `inboxSecret` decision (the `SecretRequestCard`) in place of the option card. */
+  renderSecretRequest?: () => ReactNode;
 }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -69,6 +72,7 @@ export function LiveDecision({
       }
       onCancelQueued={grace.cancel}
       onSendQueuedNow={grace.flush}
+      {...(decision.origin === 'inboxSecret' && renderSecretRequest ? { origin: decision.origin, renderSecretRequest } : {})}
     />
   );
 }

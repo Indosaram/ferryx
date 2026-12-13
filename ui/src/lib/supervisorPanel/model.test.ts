@@ -5,9 +5,23 @@ import { panelSnapshotFixture } from "./fixtures";
 import {
   applyPanelEvent,
   buildPanelView,
+  computeSnoozeUntilMs,
+  deliveryPill,
+  deliveryStateOfRefusal,
+  dropTriageRequest,
   formatStatusLine,
+  holdItemsOf,
   isReplyUnverified,
+  nextSnoozeWakeMs,
   parseMentions,
+  parseMutationFailedEvent,
+  parseSessionTriageUndo,
+  pruneSettledTriageOverlay,
+  sessionTriageRequest,
+  undoSessionTriageRequest,
+  UNKNOWN_DELIVERY_LABEL,
+  withTriageOverlay,
+  type TriageOverlayEntry,
 } from "./model";
 
 const NOW = Date.UTC(2026, 10, 2, 14, 17, 0);
@@ -683,5 +697,170 @@ describe("mention parsing", () => {
       targets: [],
       ambiguous: [],
     });
+  });
+});
+
+const COMPLETED_UNREAD = {
+  axes: { demand: "none", activity: "stopped", completion: "reported", read: "unread", ownership: "owner" },
+  group: "seen",
+} as const;
+
+describe("session triage", () => {
+  it("snoozes for an hour, and until 09:00 today only while that is at least five minutes away", () => {
+    const morning = new Date(2026, 2, 8, 7, 30);
+    expect(computeSnoozeUntilMs("1h", morning)).toBe(morning.getTime() + 3_600_000);
+    expect(computeSnoozeUntilMs("until_0900", morning)).toBe(new Date(2026, 2, 8, 9, 0).getTime());
+    expect(computeSnoozeUntilMs("until_0900", new Date(2026, 2, 8, 8, 56))).toBe(new Date(2026, 2, 9, 9, 0).getTime());
+    expect(computeSnoozeUntilMs("until_0900", new Date(2026, 2, 8, 8, 55))).toBe(new Date(2026, 2, 8, 9, 0).getTime());
+    expect(computeSnoozeUntilMs("until_0900", new Date(2026, 2, 8, 21, 0))).toBe(new Date(2026, 2, 9, 9, 0).getTime());
+  });
+
+  it("lands on 09:00 local wall-clock time across a DST change", () => {
+    // Spring-forward and fall-back nights in both hemispheres; whatever zone the test runs in,
+    // the wake is 09:00 local on the next calendar day.
+    for (const night of [new Date(2026, 2, 7, 23, 0), new Date(2026, 9, 31, 23, 0), new Date(2026, 3, 4, 23, 0)]) {
+      const wake = new Date(computeSnoozeUntilMs("until_0900", night));
+      expect([wake.getHours(), wake.getMinutes()]).toEqual([9, 0]);
+      expect(wake.getDate()).toBe(new Date(night.getFullYear(), night.getMonth(), night.getDate() + 1).getDate());
+    }
+  });
+
+  it("fences a mark on the episode and revision the owner saw", () => {
+    const session = fleetSession({ sessionRef: "mac:s-1", episodeId: "ep-3", triageRevision: 4 });
+    const request = sessionTriageRequest(session, "snooze1h", new Date(NOW), "req-1");
+    expect(request.path).toBe("/api/v1/agent-control/sessions/s-1/triage");
+    expect(request.op).toBe("triage");
+    expect(request.body).toEqual({
+      requestId: "req-1",
+      sessionId: "s-1",
+      state: "snoozed",
+      snoozeUntilMs: NOW + 3_600_000,
+      expectedEpisode: "ep-3",
+      expectedRevision: 4,
+    });
+    expect(sessionTriageRequest(session, "done", new Date(NOW), "req-2").body).not.toHaveProperty("snoozeUntilMs");
+  });
+
+  it("undoes with the daemon's handle as an open mark fenced on the revision it produced", () => {
+    const undo = parseSessionTriageUndo(
+      {
+        kind: "sessionTriage",
+        payload: { sessionId: "s-1", expectedEpisode: "ep-3", expectedRevision: 5, previousSettledAtMs: null, previousSnoozeUntilMs: 77 },
+      },
+      "mac:s-1",
+    );
+    expect(undo).toEqual({ sessionRef: "mac:s-1", expectedEpisode: "ep-3", expectedRevision: 5, previous: { settledAtMs: null, snoozeUntilMs: 77 } });
+    expect(undoSessionTriageRequest(undo!, "req-u").body).toEqual({
+      requestId: "req-u",
+      sessionId: "s-1",
+      state: "open",
+      expectedEpisode: "ep-3",
+      expectedRevision: 5,
+    });
+    expect(parseSessionTriageUndo({ kind: "laneTriage", payload: {} }, "mac:s-1")).toBeNull();
+  });
+
+  it("paints an optimistic mark only on its own episode, and rolls it back without touching a newer one", () => {
+    const session = fleetSession({ episodeId: "ep-1", triageRevision: 1, attention: COMPLETED_UNREAD });
+    const entry: TriageOverlayEntry = {
+      requestId: "req-1",
+      sessionRef: session.sessionRef,
+      episodeId: "ep-1",
+      baseRevision: 1,
+      patch: { settledAtMs: NOW, snoozeUntilMs: null },
+    };
+    const overlay = new Map([[session.sessionRef, entry]]);
+    expect(withTriageOverlay(withSessions([session]), overlay).sessions[0].settledAtMs).toBe(NOW);
+
+    const newerEpisode = withSessions([{ ...session, episodeId: "ep-2" }]);
+    expect(withTriageOverlay(newerEpisode, overlay)).toBe(newerEpisode);
+    const confirmed = withSessions([{ ...session, triageRevision: 2, settledAtMs: NOW - 1 }]);
+    expect(withTriageOverlay(confirmed, overlay).sessions[0].settledAtMs).toBe(NOW - 1);
+
+    const failed = parseMutationFailedEvent({ kind: "mutation.failed", payload: { requestId: "req-1", kind: "triage", code: "REQUEST_CONFLICT", message: "moved" } });
+    expect(failed).toMatchObject({ requestId: "req-1", kind: "triage", code: "REQUEST_CONFLICT" });
+    const rolledBack = dropTriageRequest(overlay, failed!.requestId);
+    expect(rolledBack.dropped).toBe(entry);
+    expect(withTriageOverlay(withSessions([session]), rolledBack.overlay).sessions[0].settledAtMs).toBeUndefined();
+    expect(dropTriageRequest(overlay, "other").overlay).toBe(overlay);
+  });
+
+  it("yields a mark made without a revision to any revision the daemon reports", () => {
+    const session = fleetSession({ episodeId: "ep-1", attention: COMPLETED_UNREAD });
+    delete session.triageRevision;
+    const entry: TriageOverlayEntry = {
+      requestId: "req-1",
+      sessionRef: session.sessionRef,
+      episodeId: "ep-1",
+      baseRevision: null,
+      patch: { settledAtMs: NOW, snoozeUntilMs: null },
+    };
+    const overlay = new Map([[session.sessionRef, entry]]);
+    expect(withTriageOverlay(withSessions([session]), overlay).sessions[0].settledAtMs).toBe(NOW);
+    const reopened = withSessions([{ ...session, triageRevision: 0 }]);
+    expect(withTriageOverlay(reopened, overlay)).toBe(reopened);
+  });
+
+  it("prunes only settled marks the daemon has moved past", () => {
+    const session = fleetSession({ episodeId: "ep-1", triageRevision: 2 });
+    const entry: TriageOverlayEntry = {
+      requestId: "req-1",
+      sessionRef: session.sessionRef,
+      episodeId: "ep-1",
+      baseRevision: 1,
+      patch: { settledAtMs: NOW, snoozeUntilMs: null },
+    };
+    const overlay = new Map([[session.sessionRef, entry]]);
+    expect(pruneSettledTriageOverlay(overlay, [session], new Set(["req-1"]))).toBe(overlay);
+    expect(pruneSettledTriageOverlay(overlay, [{ ...session, triageRevision: 1 }], new Set())).toBe(overlay);
+    expect(pruneSettledTriageOverlay(overlay, [session], new Set()).size).toBe(0);
+    expect(pruneSettledTriageOverlay(overlay, [{ ...session, episodeId: "ep-2", triageRevision: 1 }], new Set()).size).toBe(0);
+  });
+
+  it("shows a snoozed episode as seen and brings it back as unread once the snooze ends", () => {
+    const session = fleetSession({ sessionRef: "mac:snoozed", attention: COMPLETED_UNREAD, snoozeUntilMs: NOW + MIN });
+    const during = buildPanelView(withSessions([session]), options).sessions[0];
+    expect(during.glyph).toBe("idle");
+    expect(during.snoozeUntilMs).toBe(NOW + MIN);
+    const after = buildPanelView(withSessions([session]), { ...options, nowMs: NOW + MIN }).sessions[0];
+    expect(after.glyph).toBe("unread");
+    expect(after.snoozeUntilMs).toBeUndefined();
+    expect(nextSnoozeWakeMs([session, { snoozeUntilMs: NOW + 2 * MIN }, {}], NOW)).toBe(NOW + MIN);
+    expect(nextSnoozeWakeMs([session], NOW + MIN)).toBeNull();
+  });
+
+  it("pins blocking inbox asks above other needs-you rows and maps rows to hold bands", () => {
+    const ask = { promptId: "ask-1", kind: "question" as const, question: "Which DB?", command: null, options: ["pg"], screenRevision: null };
+    const plain = fleetSession({ sessionRef: "mac:plain", state: "blocked", stateSinceMs: NOW - MIN, pendingPrompt: ask });
+    const inbox = fleetSession({ sessionRef: "mac:inbox", state: "blocked", stateSinceMs: NOW - 9 * MIN, pendingPrompt: { ...ask, origin: "inboxAsk" } });
+    const working = fleetSession({ sessionRef: "mac:busy", state: "working" });
+    const view = buildPanelView(withSessions([plain, working, inbox]), options);
+    expect(view.sessions.map((row) => row.sessionRef)).toEqual(["mac:inbox", "mac:plain", "mac:busy"]);
+    expect(view.sessions[0].blocking).toBe(true);
+    expect(holdItemsOf(view.sessions).map((item) => item.band)).toEqual(["blocking", "blocking", "working"]);
+  });
+
+  it("reads waits as queued, never failed, and holds an unknown outcome with resend blocked", () => {
+    expect(deliveryPill(deliveryStateOfRefusal("OFFLINE", "host offline"))).toEqual({ tone: "queued", label: "queued(offline)", resendAllowed: false });
+    expect(deliveryPill(deliveryStateOfRefusal("AGENT_BUSY", "")).label).toBe("queued(agent busy)");
+    expect(deliveryPill(deliveryStateOfRefusal("HumanDraftUnknown", "")).label).toBe("queued(draft held)");
+    expect(deliveryPill(deliveryStateOfRefusal("OPERATION_OUTCOME_UNKNOWN", "timeout"))).toEqual({
+      tone: "unknown",
+      label: UNKNOWN_DELIVERY_LABEL,
+      resendAllowed: false,
+    });
+    expect(deliveryPill(deliveryStateOfRefusal("INVALID_TARGET", "pane gone"))).toEqual({ tone: "failed", label: "failed(pane gone)", resendAllowed: true });
+  });
+
+  it("puts the canonical delivery state and a held unknown draft on the session row", () => {
+    const deliveryState = JSON.stringify({ state: "queued", reason: "HUMAN_DRAFT_UNKNOWN", draftRequestId: "send-9" });
+    const row = buildPanelView(withSessions([fleetSession({ deliveryState, draftHeld: true })]), options).sessions[0];
+    expect(row.delivery?.label).toBe("queued(draft held)");
+    expect(row.heldDraft).toEqual({ unknown: true, draftRequestId: "send-9" });
+    const unknown = buildPanelView(withSessions([fleetSession({ deliveryState: "OPERATION_OUTCOME_UNKNOWN" })]), options).sessions[0];
+    expect(unknown.delivery).toMatchObject({ tone: "unknown", resendAllowed: false });
+    const plain = buildPanelView(withSessions([fleetSession({})]), options).sessions[0];
+    expect(plain).not.toHaveProperty("delivery");
+    expect(plain).not.toHaveProperty("heldDraft");
   });
 });

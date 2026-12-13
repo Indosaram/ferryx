@@ -264,8 +264,8 @@ mod native_transport_tests {
 }
 
 use super::inventory::{
-    self, GrantScope, HostView, Inventory, InventoryError, LegacyCredential, MigrationReceipt,
-    Pairing,
+    self, ExternalChange, GrantScope, HostView, Inventory, InventoryError, LegacyCredential,
+    MigrationReceipt, Pairing,
 };
 use super::direct_connect::stop_direct;
 use super::reachability::{
@@ -653,10 +653,12 @@ impl PairedHostService {
             + 'static,
     ) -> Result<T> {
         let inventory = Arc::clone(&self.inventory);
-        crate::ipc::run_blocking(move || {
+        let (result, external) = crate::ipc::run_blocking(move || {
+            let mut external = ExternalChange::default();
             let result = (|| {
                 let mut owner = inventory.lock().map_err(|_| InventoryError::Unavailable)?;
-                if owner.inventory.is_none() {
+                let loaded_now = owner.inventory.is_none();
+                if loaded_now {
                     #[cfg(test)]
                     let loaded = if owner.loopback_http {
                         Inventory::open_test_loopback(&owner.directory)
@@ -673,20 +675,51 @@ impl PairedHostService {
                         Err(error) => return Err(error),
                     }
                 }
-                operation(
-                    owner
-                        .inventory
-                        .as_mut()
-                        .expect("loaded under gate")
-                        .as_mut()
-                        .map_err(|error| *error)?,
-                )
+                let store = owner
+                    .inventory
+                    .as_mut()
+                    .expect("loaded under gate")
+                    .as_mut()
+                    .map_err(|error| *error)?;
+                if !loaded_now {
+                    // Another process may have rewritten the file since the last call
+                    // (`ferryx-cli cloud`, a handover peer). An invalid file fences the store,
+                    // which is logged and which every operation reports itself; a fenced store
+                    // is re-read here on every call, so a later valid write lifts the fence.
+                    let _ = store.sync_with_disk();
+                }
+                let result = operation(&mut *store);
+                external = store.take_external_change();
+                result
             })();
-            Ok(result)
+            Ok((result, external))
         })
         .await
-        .map_err(|_| ServiceError::unavailable())?
-        .map_err(Into::into)
+        .map_err(|_| ServiceError::unavailable())?;
+        self.announce_external_change(external);
+        result.map_err(Into::into)
+    }
+    /// Applies what another process changed in the file to this process's state: a superseded
+    /// host loses its direct worker, relay streams, reachability and platform view exactly as an
+    /// in-process forget or revoke would, and listeners read the list again.
+    fn announce_external_change(&self, change: ExternalChange) {
+        for (host_id, generation) in &change.superseded {
+            stop_direct(&GLOBAL_DIRECT_ROUTES, host_id, generation.0);
+            super::relay_mux::evict_generation(host_id, generation.0);
+            self.drop_reachability(host_id);
+            if let Ok(mut platform) = self.platform.lock() {
+                platform.remove(host_id);
+            }
+            self.authority_changed(host_id);
+        }
+        if let (true, Some(sink)) = (change.refreshed, &self.event_sink) {
+            sink(InventoryChangeEvent {
+                r#type: "reset".into(),
+                host: None,
+                host_id: None,
+                generation: None,
+            });
+        }
     }
     fn origin(&self, value: &str) -> Result<String> {
         #[cfg(test)]
@@ -697,6 +730,17 @@ impl PairedHostService {
     }
     pub async fn list(&self) -> Result<Vec<HostView>> {
         self.run(|store| Ok(store.list())).await
+    }
+    /// The private directory holding this inventory; daemon state about paired hosts lives
+    /// beside it. `None` when the inventory lock is poisoned.
+    pub(crate) async fn data_directory(&self) -> Option<PathBuf> {
+        let inventory = Arc::clone(&self.inventory);
+        crate::ipc::run_blocking(move || {
+            Ok(inventory.lock().ok().map(|owner| owner.directory.clone()))
+        })
+        .await
+        .ok()
+        .flatten()
     }
     pub(crate) async fn paired_machine_epochs(&self) -> Result<std::collections::BTreeMap<String, String>> {
         self.run(|store| Ok(store.paired_machine_epochs())).await
@@ -1565,5 +1609,56 @@ mod inventory_retry_tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn pairing(machine: &str) -> Pairing {
+        Pairing {
+            relay_origin: "https://relay.example".into(),
+            machine_id: machine.into(),
+            display_label: format!("Machine {machine}"),
+            grant_scope: GrantScope::Machine,
+            device_token: format!("fixture-token-{machine}"),
+        }
+    }
+
+    /// What the daemon saw on Pro: `ferryx-cli cloud` rewrote the file from its own process.
+    /// The service adopts the write on its next call, announces it, and an invalid file fences
+    /// only until a valid one is written again - no daemon restart in between.
+    #[tokio::test]
+    async fn an_external_rewrite_is_adopted_and_an_invalid_one_fences_only_until_repaired() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let file = root.path().join("paired-hosts.v1.json");
+        let a = Inventory::open(root.path()).unwrap().pair(&pairing("a")).unwrap();
+        let mut service = PairedHostService::open(root.path().to_path_buf());
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        service.set_event_sink(Arc::new(move |event| {
+            let _ = tx.send(event);
+        }));
+        let mut authority = service.subscribe_authority();
+        assert!(service.available().await);
+        assert!(events.try_recv().is_err(), "the first load is not an external change");
+
+        let mut other = Inventory::open(root.path()).unwrap();
+        other.forget(&a.host_id, a.generation).unwrap();
+        let b = other.pair(&pairing("b")).unwrap();
+        let valid = std::fs::read(&file).unwrap();
+        assert_eq!(service.list().await.unwrap(), vec![b.clone()]);
+        assert!(service.available().await, "an adopted change is not a fence");
+        assert_eq!(events.try_recv().unwrap().r#type, "reset");
+        assert!(events.try_recv().is_err());
+        assert!(authority.has_changed().unwrap());
+        assert_eq!(authority.borrow_and_update().1, a.host_id, "the forgotten host loses authority");
+
+        std::fs::write(&file, b"{not json").unwrap();
+        assert!(!service.available().await);
+        assert_eq!(events.try_recv().unwrap().r#type, "reset");
+        assert!(!service.available().await, "still fenced while the file is invalid");
+        assert!(events.try_recv().is_err(), "a fence is announced once");
+        assert_eq!(std::fs::read(&file).unwrap(), b"{not json");
+
+        std::fs::write(&file, &valid).unwrap();
+        assert!(service.available().await, "a valid write lifts the fence");
+        assert_eq!(events.try_recv().unwrap().r#type, "reset");
+        assert_eq!(service.list().await.unwrap(), vec![b]);
     }
 }

@@ -191,6 +191,14 @@ pub struct ApnsSubscription {
     pub environment: ApnsEnvironment,
     #[serde(default = "default_true")]
     pub needs_input: bool,
+    /// When a finished turn alerts this install (default: long turns only).
+    #[serde(default)]
+    pub finished_mode: crate::remote::push::FinishedMode,
+    /// Error alerts are on unless the owner turned them off.
+    #[serde(default = "default_true")]
+    pub error_enabled: bool,
+    #[serde(default)]
+    pub loudness: crate::remote::push::LoudnessOverrides,
 }
 
 fn default_true() -> bool {
@@ -227,10 +235,16 @@ pub struct ApnsPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Aps {
     pub alert: ApsAlert,
-    pub sound: String,
+    /// Absent for a passive alert: it is listed quietly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<String>,
     /// Collapse several decisions for one session into the newest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    /// How hard the alert interrupts (`passive`, `active`, `time-sensitive`), decoupled from the
+    /// alert's severity.
+    #[serde(rename = "interruption-level", default, skip_serializing_if = "Option::is_none")]
+    pub interruption_level: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,12 +254,26 @@ pub struct ApsAlert {
 }
 
 impl ApnsPayload {
+    /// A decision alert: time-sensitive by default.
     pub fn decision(title: &str, body: &str, url: Option<String>, agent_id: Option<String>) -> Self {
+        Self::alert(title, body, url, agent_id, crate::remote::push::AlertLoudness::TimeSensitive)
+    }
+
+    /// Any alert at `loudness`. `url` is the canonical deep link the Web Push payload carries.
+    pub fn alert(
+        title: &str,
+        body: &str,
+        url: Option<String>,
+        agent_id: Option<String>,
+        loudness: crate::remote::push::AlertLoudness,
+    ) -> Self {
+        let passive = loudness == crate::remote::push::AlertLoudness::Passive;
         Self {
             aps: Aps {
                 alert: ApsAlert { title: title.to_string(), body: body.to_string() },
-                sound: "default".to_string(),
+                sound: (!passive).then(|| "default".to_string()),
                 thread_id: agent_id.clone(),
+                interruption_level: Some(loudness.interruption_level().to_string()),
             },
             url,
             agent_id,
@@ -500,15 +528,51 @@ mod tests {
         let payload = ApnsPayload::decision(
             "Decision needed",
             "claude in ferryx/pane",
-            Some("/#/supervisor?session=s1".into()),
-            Some("s1".into()),
+            Some("/?panel=decision&session=mac%3As1".into()),
+            Some("mac:s1".into()),
         );
         let json: serde_json::Value = serde_json::from_str(&payload.to_json().unwrap()).unwrap();
         assert_eq!(json["aps"]["alert"]["title"], "Decision needed");
         assert_eq!(json["aps"]["alert"]["body"], "claude in ferryx/pane");
         assert_eq!(json["aps"]["sound"], "default");
-        assert_eq!(json["url"], "/#/supervisor?session=s1");
-        assert_eq!(json["agent_id"], "s1");
+        assert_eq!(json["aps"]["interruption-level"], "time-sensitive");
+        // The same canonical link the Web Push payload carries, so one client parser reads both.
+        assert_eq!(json["url"], "/?panel=decision&session=mac%3As1");
+        assert_eq!(json["agent_id"], "mac:s1");
+    }
+
+    #[test]
+    fn interruption_level_follows_loudness_not_severity() {
+        use crate::remote::push::{AlertLoudness, PushKind};
+        for (loudness, level, sound) in [
+            (AlertLoudness::Passive, "passive", None),
+            (AlertLoudness::Active, "active", Some("default")),
+            (AlertLoudness::TimeSensitive, "time-sensitive", Some("default")),
+        ] {
+            let payload = ApnsPayload::alert(
+                "Turn finished",
+                "claude",
+                Some("/?panel=session&session=mac%3As1".into()),
+                Some("mac:s1".into()),
+                loudness,
+            );
+            let json: serde_json::Value = serde_json::from_str(&payload.to_json().unwrap()).unwrap();
+            assert_eq!(json["aps"]["interruption-level"], level);
+            assert_eq!(json["aps"]["sound"].as_str(), sound);
+            assert_eq!(json["url"], "/?panel=session&session=mac%3As1");
+        }
+        assert_eq!(PushKind::Decision.default_loudness(), AlertLoudness::TimeSensitive);
+        assert_eq!(PushKind::Error.default_loudness(), AlertLoudness::Active);
+        assert_eq!(PushKind::Finished.default_loudness(), AlertLoudness::Passive);
+    }
+
+    #[test]
+    fn an_older_stored_registration_gains_the_default_alert_switches() {
+        let stored: ApnsSubscription =
+            serde_json::from_value(serde_json::json!({"deviceId": "d", "token": "ab".repeat(32)})).unwrap();
+        assert!(stored.needs_input && stored.error_enabled);
+        assert_eq!(stored.finished_mode, crate::remote::push::FinishedMode::LongTurns);
+        assert_eq!(stored.loudness, crate::remote::push::LoudnessOverrides::default());
     }
 
     #[test]

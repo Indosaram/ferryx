@@ -1,5 +1,6 @@
 import { isDesktopShell } from "./clientRuntime";
 import type { SidebarModel } from "../components/sidebar/sidebarModel";
+import type { TurnDiffSource } from "../components/ChangesPanel";
 import type { DagRunSnapshot } from "./dagTypes";
 import type { DeliveryReceipt, RunTarget } from "./scopedContracts";
 import type { PanelEvent, PanelSnapshot, PrLane } from "./supervisorPanel/contract";
@@ -210,6 +211,8 @@ export type SpawnTerminalRequest = {
     kind: "agentLaunch";
     command: string;
     args: string[];
+    /** The account profile picked for this launch; absent, the agent's default account. */
+    accountId?: string | null;
   } | {
     kind: "setupCommand";
     command: string;
@@ -566,6 +569,65 @@ export type GitDiffScope =
 export type GitPushResult = { remote: string; branch: string; setUpstream: boolean };
 
 /**
+ * Optional fence of a git write: the caller's request id, the head and branch it expects, and the
+ * session the write is attributed to. Only the fields a caller sets are sent.
+ */
+export type WorktreeWriteFence = {
+  requestId?: string;
+  expectedHead?: string;
+  expectedBranch?: string;
+  attributeSessionId?: string;
+};
+export type WorktreeCommitRequest = ChangesTarget & WorktreeWriteFence & { message: string };
+export type WorktreePushRequest = ChangesTarget & WorktreeWriteFence;
+
+function worktreeWriteFence(request: WorktreeWriteFence): WorktreeWriteFence {
+  return {
+    ...(request.requestId === undefined ? {} : { requestId: request.requestId }),
+    ...(request.expectedHead === undefined ? {} : { expectedHead: request.expectedHead }),
+    ...(request.expectedBranch === undefined ? {} : { expectedBranch: request.expectedBranch }),
+    ...(request.attributeSessionId === undefined ? {} : { attributeSessionId: request.attributeSessionId }),
+  };
+}
+
+/** `cmd_remote_open_in_browser`: the sign-in ticket itself never reaches the renderer. */
+export type RemoteOpenInBrowserResult = { expiresAtMs: number };
+/** `attribution::WhyReport`; the Rust DTO serializes its field names unchanged (snake_case). */
+export type AttributionWhy = {
+  sha: string;
+  committed_at_ms: number;
+  files: string[];
+  candidates: AttributionCandidate[];
+};
+export type AttributionCandidate = {
+  session_id: string | null;
+  token: string | null;
+  agent: string | null;
+  confidence: number;
+  source: "trailer" | "note" | "file_overlap";
+  evidence: {
+    matched_files: string[];
+    delta_ms: number | null;
+    session_alive: boolean | null;
+    public_model: string | null;
+  };
+};
+/** `tray::TrayStatus`: whether this platform shows a tray, why not, and the attention count. */
+export type TrayStatus = { supported: boolean; reason: string | null; count: number };
+/** `tray::hotkey::HotkeyRegistrationStatus`. */
+export type HotkeyRegistrationStatus =
+  | { status: "registered"; accelerator: string }
+  | { status: "unbound" }
+  | { status: "unavailable"; code: string; message: string }
+  | { status: "conflict"; accelerator: string };
+/** `ferryx_scope::history::index::IndexStatus`. */
+export type AgentHistoryIndexStatus = {
+  coverage: { indexedSources: number; evictedSources: number; excludedRoots: string[]; capReached: boolean };
+  scanComplete: boolean;
+  scanEpoch: number;
+};
+
+/**
  * Which checkout a Changes command targets: a managed worktree by identity, or (with no
  * identity) the main checkout or an unmanaged worktree by its path inside the project root.
  */
@@ -598,13 +660,124 @@ export async function unstageWorktreePaths(request: ChangesTarget & { paths: str
 }
 
 /** Commits the staged changes; resolves to the new sha. Rejects with `GIT_NOTHING_TO_COMMIT`. */
-export async function commitWorktree(request: ChangesTarget & { message: string }) {
-  return invokeCommand<string>("cmd_worktree_commit", { request: { ...changesTarget(request), message: request.message } });
+export async function commitWorktree(request: WorktreeCommitRequest) {
+  return invokeCommand<string>("cmd_worktree_commit", {
+    request: { ...changesTarget(request), message: request.message, ...worktreeWriteFence(request) },
+  });
 }
 
 /** Pushes without force; rejects with `GIT_PUSH_REJECTED` or `GIT_NO_REMOTE`. */
-export async function pushWorktree(request: ChangesTarget) {
-  return invokeCommand<GitPushResult>("cmd_worktree_push", { request: changesTarget(request) });
+export async function pushWorktree(request: WorktreePushRequest) {
+  return invokeCommand<GitPushResult>("cmd_worktree_push", {
+    request: { ...changesTarget(request), ...worktreeWriteFence(request) },
+  });
+}
+
+/**
+ * Opens this machine's remote web client in the system browser, signed in through a one-time
+ * ticket. Rejects when the remote gateway is not serving on loopback.
+ */
+export async function openRemoteInBrowser() {
+  return invokeCommand<RemoteOpenInBrowserResult>("cmd_remote_open_in_browser");
+}
+
+/**
+ * The turn snapshots of the sessions in a worktree (`cmd_worktree_turn_sources`): the structured
+ * chat's and each terminal agent's, for the Changes panel's Turn scope.
+ */
+export async function getWorktreeTurnSources(worktreePath: string, sessionId?: string | null): Promise<TurnDiffSource[]> {
+  return invokeCommand<TurnDiffSource[]>("cmd_worktree_turn_sources", { worktreePath, sessionId: sessionId ?? null });
+}
+
+/** Mirrors `DryRunEstimate` (`ferryx-hub` `sessions/summary.rs`): what a live pass would do and cost. */
+export type SummaryDryRunEstimate = {
+  eligible: boolean;
+  newMessages: number;
+  estimatedInputTokens: number;
+  estimatedOutputTokens: number;
+  modelId: string | null;
+  estimatedCostMicrousd: number | null;
+  dailyRemainingMicrousd: number;
+};
+
+/** Mirrors `SessionDryRunEstimate` (`src-tauri/src/ipc/summary.rs`): one session's estimate. */
+export type SummarySessionDryRunEstimate = {
+  sessionId: string;
+  estimate: SummaryDryRunEstimate;
+};
+
+/** Mirrors `SummaryDryRunResult` (`src-tauri/src/ipc/summary.rs`), what `cmd_summary_dry_run_estimate` returns. */
+export type SummaryDryRunResult = {
+  enabled: boolean;
+  dryRunCompleted: boolean;
+  /** Upper bound of one day's summary spend for the estimated sessions, never above the cap. */
+  estimatedDailyUsd: number;
+  dailyCapUsd: number;
+  sessionCount: number;
+  reason: "no_sessions" | "model_unavailable" | "unknown_pricing" | "disabled" | "ready";
+  sessions: SummarySessionDryRunEstimate[];
+};
+
+/** Mirrors `SummaryOptInState` (`src-tauri/src/ipc/summary.rs`), what `cmd_summary_set_enabled` returns. */
+export type SummaryOptInState = {
+  enabled: boolean;
+  dryRunCompleted: boolean;
+  /** Today's (UTC) summary spend so far. */
+  estimatedDailyUsd: number;
+  dailyCapUsd: number;
+  /** Sessions with a written summary. */
+  sessionCount: number;
+  reason: "hub_unavailable" | "disabled" | "dry_run_required" | "enabled";
+};
+
+/** The rolling summary's dry run: counts and cost without a model call. */
+export async function summaryDryRunEstimate(sessionId?: string | null): Promise<SummaryDryRunResult> {
+  return invokeCommand<SummaryDryRunResult>("cmd_summary_dry_run_estimate", { sessionId: sessionId ?? null });
+}
+
+/** Turns the rolling session summary on or off; it is off until the owner turns it on. */
+export async function summarySetEnabled(enabled: boolean): Promise<SummaryOptInState> {
+  return invokeCommand<SummaryOptInState>("cmd_summary_set_enabled", { enabled });
+}
+
+/**
+ * One agent-control team operation on this machine's daemon (`triage`, `inboxAnswer`,
+ * `clearUnknownDraft`), with the same camelCase body `POST /api/v1/agent-control/team/{op}`
+ * takes. A build without the command rejects, so the caller shows the failure.
+ */
+export async function agentControlTeam(op: string, body: unknown): Promise<unknown> {
+  if (!isTauri()) throw toIpcError(new Error("Agent control is reachable only in the desktop app"));
+  return invokeCommand<unknown>("cmd_agent_control_team", { op, body });
+}
+
+/** Why a commit in `repo` is attributed to the sessions it is attributed to. */
+export async function getAttributionWhy(request: { repo: string; sha: string }) {
+  return invokeCommand<AttributionWhy>("cmd_attribution_why", { repo: request.repo, sha: request.sha });
+}
+
+/**
+ * Shows the hidden main window once startup painted meaningful content. Resolves `false` when
+ * the window was already shown (deadline, tray) or this is a secondary window.
+ */
+export async function revealWindow() {
+  return invokeCommand<boolean>("cmd_window_reveal");
+}
+
+export async function getTrayStatus() {
+  return invokeCommand<TrayStatus>("cmd_tray_status");
+}
+
+/** Registers the global hotkey; `null` unregisters it. */
+export async function setGlobalHotkey(accelerator: string | null) {
+  return invokeCommand<HotkeyRegistrationStatus>("cmd_global_hotkey_set", { accelerator });
+}
+
+export async function getAgentHistoryIndexStatus() {
+  return invokeCommand<AgentHistoryIndexStatus>("cmd_agent_history_index_status");
+}
+
+export async function rebuildAgentHistoryIndex() {
+  return invokeCommand<AgentHistoryIndexStatus>("cmd_agent_history_index_rebuild");
 }
 
 export async function previewWorktreeDelete(request: WorktreeStatusRequest) {
@@ -856,6 +1029,7 @@ function sanitizeSpawnStartup(startup: SpawnTerminalRequest["startup"]): SpawnTe
       kind: "agentLaunch",
       command: String(startup.command ?? ""),
       args: Array.isArray(startup.args) ? startup.args.map(String) : [],
+      ...(typeof startup.accountId === "string" && startup.accountId ? { accountId: startup.accountId } : {}),
     };
   }
   if (startup.kind === "setupCommand") {

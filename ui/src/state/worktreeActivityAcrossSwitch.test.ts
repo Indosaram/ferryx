@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vitest";
 
 import { resolveActivityIndicator, summarizeActivities } from "../lib/activity";
+import { attentionBySessionIdOf } from "../lib/attentionGroup";
 import type { FleetSession } from "../lib/supervisorPanel/contract";
 import type { RegisteredProject, Worktree } from "../lib/types";
 import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
+import { worktreeRowSlot } from "../components/sidebar/sidebarSlots";
 import {
   selectTabActivitySummaries,
   selectWorktreeActivitySummaries,
   selectWorktreeActivitySummariesAcrossWorkspaces,
   selectScopedWorktreeActivitySummaries,
+  selectScopedWorktreeActivitySummariesAcrossWorkspaces,
   mergeUnmountedDaemonWorktreeActivities,
   workspaceReducer,
   type WorkspaceState,
@@ -210,6 +213,32 @@ function daemonSession(overrides: Partial<FleetSession> = {}): FleetSession {
   };
 }
 
+describe("tab-bound paired sessions", () => {
+  it.each(["mounted", "parked"] as const)("draws a stale %s paired tab as stale and live again on a fresh frame", (where) => {
+    const owner = "daemon:paired-project";
+    const state = { ...stateWithAgentInAlpha(), workspaceId: owner };
+    const working = { axes: { demand: "none", activity: "working", completion: "none", read: "read", ownership: "owner" } as const, group: "working" as const };
+    const slot = (stale: boolean) => {
+      const attention = attentionBySessionIdOf([daemonSession({
+        hostId: "host-a", sessionRef: "host-a:backend-alpha", stale, attention: working,
+      })]);
+      const summaries = where === "mounted"
+        ? selectScopedWorktreeActivitySummaries(state, attention, owner)
+        : selectScopedWorktreeActivitySummariesAcrossWorkspaces("other", attention);
+      // Other tests may leave parked snapshots behind: read only this workspace's rows.
+      const own = Object.entries(summaries).find(([key]) => key.startsWith(`${owner}\0`))?.[1];
+      return worktreeRowSlot({ activitySummary: own, unread: false, agentState: undefined });
+    };
+    if (where === "parked") setWorkspaceSnapshot(owner, state);
+    try {
+      expect(slot(true)).toBe("stale");
+      expect(slot(false)).toBe("working");
+    } finally {
+      if (where === "parked") clearWorkspaceSnapshot(owner);
+    }
+  });
+});
+
 describe("unmounted daemon worktree projection", () => {
   const local: RegisteredProject = { workspaceId: "unopened", repoRoot: "/repo", target: { kind: "local" } };
   const paired: RegisteredProject = {
@@ -245,6 +274,33 @@ describe("unmounted daemon worktree projection", () => {
     });
     expect(result.worktreeActivity[alpha.path].workingCount).toBe(2);
     expect(result.worktreeActivityByKey[key].workingCount).toBe(2);
+  });
+
+  it("draws an unreachable paired session as stale and live again on its next fresh frame", () => {
+    const key = worktreeActivityKey(paired.workspaceId, alpha.path);
+    const pairedSession = daemonSession({
+      hostId: "host-a", sessionRef: "host-a:backend-cli", workspaceId: "remote-project", leaseExpiresAtMs: 0,
+    });
+    const slot = (session: FleetSession) => worktreeRowSlot({
+      activitySummary: mergeUnmountedDaemonWorktreeActivities({ ...input, daemonSessions: [session] }).worktreeActivityByKey[key],
+      unread: false, agentState: undefined,
+    });
+
+    const stale = mergeUnmountedDaemonWorktreeActivities({ ...input, daemonSessions: [{ ...pairedSession, stale: true }] });
+    expect(stale.worktreeActivityByKey[key]).toMatchObject({ hasStale: true, workingCount: 0, hasUnread: false });
+    expect(slot({ ...pairedSession, stale: true })).toBe("stale");
+    // An expired lease on a paired host is not evidence: the flag alone decides.
+    expect(slot(pairedSession)).toBe("working");
+    // Fresh work elsewhere on the row outranks the stale claim.
+    const live = summarizeActivities([{ state: "working", title: "", isAgent: true }]);
+    const mixed = mergeUnmountedDaemonWorktreeActivities({ ...input, scopedSummaries: { [key]: live },
+      daemonSessions: [{ ...pairedSession, stale: true }] });
+    expect(worktreeRowSlot({ activitySummary: mixed.worktreeActivityByKey[key], unread: false, agentState: undefined })).toBe("working");
+    // Local sessions keep the lease rule and ignore the flag.
+    expect(mergeUnmountedDaemonWorktreeActivities({ ...input,
+      daemonSessions: [daemonSession({ leaseExpiresAtMs: 0, stale: true })] }).worktreeActivity).toEqual({});
+    expect(resolveActivityIndicator(mergeUnmountedDaemonWorktreeActivities({ ...input,
+      daemonSessions: [daemonSession({ stale: true })] }).worktreeActivity[alpha.path])).toBe("working");
   });
 
   it("does not project stale leases or match a differently cased POSIX worktree", () => {

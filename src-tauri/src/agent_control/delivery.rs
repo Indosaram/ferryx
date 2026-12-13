@@ -263,8 +263,8 @@ fn input_settle_horizon() -> Duration {
 /// raw keys) written just before may have started a turn the observer has not published. The
 /// pane counts as ready only when its idle reading was allocated after that input's mark and
 /// the input is older than the observer's settle horizon
-/// ([`AgentEventBus::input_observed`]).
-fn pane_ready(bus: &AgentEventBus, session_id: &str) -> bool {
+/// ([`AgentEventBus::input_observed`]). The send queue drains a pane on the edge into this state.
+pub(crate) fn pane_ready(bus: &AgentEventBus, session_id: &str) -> bool {
     bus.latest(session_id).is_some_and(|observation| {
         observation.state == AgentControlState::Idle
             && observation.prompt_id.is_none()
@@ -275,7 +275,7 @@ fn pane_ready(bus: &AgentEventBus, session_id: &str) -> bool {
 /// Waits up to `deadline` for `session_id` to be observed ready. It subscribes before it reads
 /// the latest reading, so a reading published in between is never missed, and it also wakes
 /// when the newest input of the pane passes the observer's settle horizon.
-async fn wait_until_ready(bus: &AgentEventBus, session_id: &str, deadline: Duration) -> bool {
+pub(crate) async fn wait_until_ready(bus: &AgentEventBus, session_id: &str, deadline: Duration) -> bool {
     let mut receiver = bus.subscribe();
     let until = tokio::time::Instant::now() + deadline;
     loop {

@@ -2,7 +2,16 @@
 // `applyPanelEvent` folds owner event frames into a PanelSnapshot and
 // `buildPanelView` derives the sections the panel renders. No I/O, no clocks:
 // callers pass `nowMs`.
-import { groupOf, type AttentionGroup } from "../attentionGroup";
+import { backendSessionIdOf, effectiveAttentionGroup, groupOf, type AttentionGroup } from "../attentionGroup";
+import {
+  failedDeliveryState,
+  isOutcomeUnknownCode,
+  OPERATION_OUTCOME_UNKNOWN,
+  parseCanonicalDeliveryState,
+  unknownDeliveryState,
+} from "../canonicalOutcome";
+import type { CanonicalDeliveryState, InboxAnswerPayload, TriageState } from "../scopedContracts";
+import type { HoldItem, RankBand } from "./holdOrder";
 import { elapsedLabel } from "./timeFormat";
 import type {
   ActionEntry,
@@ -13,10 +22,12 @@ import type {
   PanelEvent,
   PanelSnapshot,
   PendingPrompt,
+  PromptOrigin,
   RuleKind,
   SessionHealth,
   SessionRef,
   StandingRule,
+  UndoHandle,
 } from "./contract";
 
 const DEFAULT_STALL_THRESHOLD_SECS = 300;
@@ -48,6 +59,10 @@ export interface DecisionView {
   /** Recommended option first, the rest in their original order. */
   options: DecisionOptionView[];
   createdAtMs: number;
+  /** Where the prompt came from; absent for a plain screen prompt from an older hub. */
+  origin?: PromptOrigin;
+  /** The prompt stops the session until answered. */
+  blocking?: boolean;
 }
 
 /** An escalation dropped from `decisions` because it breaks the contract. */
@@ -89,6 +104,18 @@ export interface SessionRowView {
   injectable: boolean;
   /** ms epoch the session entered its current state (falls back to its last report). */
   changedAtMs: number;
+  /** A needs-you row whose prompt or inbox ask stops the session: pinned above other needs-you rows. */
+  blocking?: boolean;
+  /** The session's attention episode and triage revision, sent back with a triage mark. */
+  triage?: { episodeId: string | null; revision: number | null };
+  /** ms epoch an active session snooze ends; absent when the session is not snoozed. */
+  snoozeUntilMs?: number;
+  /** The owner marked the current episode done. */
+  settled?: boolean;
+  /** The session's last send, in the canonical delivery vocabulary. */
+  delivery?: DeliveryPillView;
+  /** A send held because the owner's draft is in the pane. */
+  heldDraft?: HeldDraftView;
 }
 
 /** Why a session cannot go on without the owner, worst first. */
@@ -434,7 +461,7 @@ function sessionRow(
   health: SessionHealth | undefined,
 ): SessionRowView {
   const failed = hasFailed(session, health);
-  const group = groupOf({ attention: session.attention, state: session.state, failed });
+  const group = triagedGroup(session, groupOf({ attention: session.attention, state: session.state, failed }), nowMs);
   const glyph = group === "needsYou" && failed ? "failed" : GROUP_GLYPH[group];
   // A prompt the hub holds but has not escalated: the supervisor is judging this lane.
   const judging = session.pendingPrompt !== null && !session.stale;
@@ -467,7 +494,44 @@ function sessionRow(
     judging,
     injectable: session.state === "blocked",
     changedAtMs: session.stateSinceMs ?? session.updatedAtMs,
+    ...triageFields(session, group, nowMs),
   };
+}
+
+/**
+ * A settled or snoozed episode is re-judged here with the daemon's own rule
+ * (`effectiveAttentionGroup`), so a snooze that expired since the last frame shows unread again
+ * without waiting for one. Only the unread/seen choice is local; every other group is the daemon's.
+ */
+function triagedGroup(session: FleetSession, group: AttentionGroup, nowMs: number): AttentionGroup {
+  const axes = session.attention?.axes;
+  if (!axes || (group !== "unread" && group !== "seen")) return group;
+  if (session.snoozeUntilMs === undefined && session.settledAtMs === undefined) return group;
+  const judged = effectiveAttentionGroup(axes, session.settledAtMs !== undefined, isSnoozed(session, nowMs));
+  return judged === "unread" || judged === "seen" ? judged : group;
+}
+
+function isSnoozed(session: Pick<FleetSession, "snoozeUntilMs">, nowMs: number): boolean {
+  return session.snoozeUntilMs !== undefined && session.snoozeUntilMs > nowMs;
+}
+
+function isBlockingPrompt(prompt: PendingPrompt | null): boolean {
+  return prompt !== null && (prompt.blocking === true || prompt.origin === "inboxAsk");
+}
+
+function triageFields(session: FleetSession, group: AttentionGroup, nowMs: number): Partial<SessionRowView> {
+  const fields: Partial<SessionRowView> = {};
+  if (group === "needsYou" && isBlockingPrompt(session.pendingPrompt)) fields.blocking = true;
+  if (session.episodeId != null || session.triageRevision !== undefined) {
+    fields.triage = { episodeId: session.episodeId ?? null, revision: session.triageRevision ?? null };
+  }
+  if (isSnoozed(session, nowMs)) fields.snoozeUntilMs = session.snoozeUntilMs;
+  if (session.settledAtMs !== undefined) fields.settled = true;
+  const delivery = sessionDeliveryOf(session);
+  if (delivery) fields.delivery = deliveryPill(delivery.state);
+  const held = heldDraftOf(session, delivery);
+  if (held) fields.heldDraft = held;
+  return fields;
 }
 
 const BLOCKER_RANK: Record<BlockerKind, number> = { failed: 0, decision: 1, waiting: 2, stalled: 3 };
@@ -568,6 +632,8 @@ export function buildPanelView(
       reason: plainReason(escalation.reason),
       options: orderedOptions(escalation.prompt, escalation.recommendedIndex),
       createdAtMs: escalation.createdAtMs,
+      ...(escalation.prompt.origin ? { origin: escalation.prompt.origin } : {}),
+      ...(isBlockingPrompt(escalation.prompt) ? { blocking: true } : {}),
     };
   });
 
@@ -600,6 +666,7 @@ export function buildPanelView(
     .sort(
       (a, b) =>
         GLYPH_RANK[a.glyph] - GLYPH_RANK[b.glyph] ||
+        Number(b.blocking === true) - Number(a.blocking === true) ||
         b.changedAtMs - a.changedAtMs ||
         a.title.localeCompare(b.title),
     );
@@ -637,6 +704,442 @@ export function buildPanelView(
     rulesLine: formatRulesLine(snapshot.rules),
     rejected,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Hold order bands
+
+const GLYPH_BAND: Record<SessionGlyph, RankBand> = {
+  needsYou: "blocking",
+  failed: "failed",
+  unread: "unread",
+  working: "working",
+  idle: "seen",
+};
+
+/** The hold-order band a row's glyph sits in. */
+export function bandOfGlyph(glyph: SessionGlyph): RankBand {
+  return GLYPH_BAND[glyph];
+}
+
+/** The rows as hold-order items, in the view's natural order (blocking first). */
+export function holdItemsOf(rows: readonly Pick<SessionRowView, "sessionRef" | "glyph">[]): HoldItem[] {
+  return rows.map((row) => ({ key: row.sessionRef, band: GLYPH_BAND[row.glyph] }));
+}
+
+// ---------------------------------------------------------------------------
+// Session triage: Done / Snooze / Undo, synced through the daemon
+
+export type SnoozePreset = "1h" | "until_0900";
+
+const HOUR_MS = 3_600_000;
+/** "Until 09:00" names today only while 09:00 is at least this far away. */
+const SNOOZE_MIN_LEAD_MS = 5 * 60_000;
+
+/**
+ * When a snooze ends, as UTC epoch ms. `"1h"` is an hour from now; `"until_0900"` is 09:00 local
+ * time today when that is at least five minutes away, else 09:00 local time tomorrow. Built from
+ * local calendar fields, so a DST change in between still lands on 09:00 on the wall clock.
+ */
+export function computeSnoozeUntilMs(preset: SnoozePreset, nowDate: Date): number {
+  const nowMs = nowDate.getTime();
+  if (preset === "1h") return nowMs + HOUR_MS;
+  const at = (dayOffset: number) =>
+    new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + dayOffset, 9, 0, 0, 0).getTime();
+  const today = at(0);
+  return today - nowMs >= SNOOZE_MIN_LEAD_MS ? today : at(1);
+}
+
+export type SessionTriageAction = "done" | "snooze1h" | "snoozeUntil0900";
+
+/** Session triage, worded apart from the worktree-lane snooze so the two are never confused. */
+export const SESSION_TRIAGE_LABELS: Record<SessionTriageAction, string> = {
+  done: "Mark session done",
+  snooze1h: "Snooze session 1 h",
+  snoozeUntil0900: "Snooze until 09:00",
+};
+
+export const AGENT_CONTROL_API = "/api/v1/agent-control";
+
+/** One agent-control mutation: the route, the team operation it is, and its camelCase body. */
+export interface AgentControlRequest<B> {
+  readonly method: "POST";
+  readonly path: string;
+  /** The team-machine operation name (`POST /api/v1/agent-control/team/{op}` takes the same body). */
+  readonly op: "triage" | "inboxAnswer" | "clearUnknownDraft";
+  readonly body: B;
+}
+
+export interface SessionTriageBody {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly state: TriageState;
+  readonly snoozeUntilMs?: number;
+  readonly expectedEpisode?: string;
+  readonly expectedRevision?: number;
+}
+
+/** The triage fields a mark changes on the session row. `null` clears the field. */
+export interface TriagePatch {
+  readonly settledAtMs: number | null;
+  readonly snoozeUntilMs: number | null;
+}
+
+function triageRequest(sessionRef: SessionRef, body: Omit<SessionTriageBody, "sessionId">): AgentControlRequest<SessionTriageBody> {
+  const sessionId = backendSessionIdOf(sessionRef);
+  return {
+    method: "POST",
+    path: `${AGENT_CONTROL_API}/sessions/${encodeURIComponent(sessionId)}/triage`,
+    op: "triage",
+    body: { ...body, sessionId },
+  };
+}
+
+/** The Done / Snooze mark for the episode the owner is looking at, fenced on its episode and revision. */
+export function sessionTriageRequest(
+  session: Pick<FleetSession, "sessionRef" | "episodeId" | "triageRevision">,
+  action: SessionTriageAction,
+  nowDate: Date,
+  requestId: string,
+): AgentControlRequest<SessionTriageBody> {
+  const patch = optimisticTriagePatch(action, nowDate);
+  return triageRequest(session.sessionRef, {
+    requestId,
+    state: action === "done" ? "done" : "snoozed",
+    ...(patch.snoozeUntilMs !== null ? { snoozeUntilMs: patch.snoozeUntilMs } : {}),
+    ...(session.episodeId != null ? { expectedEpisode: session.episodeId } : {}),
+    ...(session.triageRevision !== undefined ? { expectedRevision: session.triageRevision } : {}),
+  });
+}
+
+/** What the row shows right away for a mark, before the daemon confirms it. */
+export function optimisticTriagePatch(action: SessionTriageAction, nowDate: Date): TriagePatch {
+  switch (action) {
+    case "done":
+      return { settledAtMs: nowDate.getTime(), snoozeUntilMs: null };
+    case "snooze1h":
+      return { settledAtMs: null, snoozeUntilMs: computeSnoozeUntilMs("1h", nowDate) };
+    case "snoozeUntil0900":
+      return { settledAtMs: null, snoozeUntilMs: computeSnoozeUntilMs("until_0900", nowDate) };
+  }
+}
+
+/** The daemon's `UndoHandle::SessionTriage` for one mark. */
+export interface SessionTriageUndo {
+  readonly sessionRef: SessionRef;
+  readonly expectedEpisode: string;
+  readonly expectedRevision: number;
+  readonly previous: TriagePatch;
+}
+
+/** Reads a `sessionTriage` undo handle; any other or malformed handle is null. */
+export function parseSessionTriageUndo(handle: UndoHandle | null | undefined, sessionRef: SessionRef): SessionTriageUndo | null {
+  if (!handle || handle.kind !== "sessionTriage") return null;
+  const payload = handle.payload as Record<string, unknown> | null;
+  if (!payload || typeof payload !== "object") return null;
+  const { expectedEpisode, expectedRevision, previousSettledAtMs, previousSnoozeUntilMs } = payload;
+  if (typeof expectedEpisode !== "string" || typeof expectedRevision !== "number") return null;
+  const optionalMs = (value: unknown) => (typeof value === "number" ? value : null);
+  return {
+    sessionRef,
+    expectedEpisode,
+    expectedRevision,
+    previous: { settledAtMs: optionalMs(previousSettledAtMs), snoozeUntilMs: optionalMs(previousSnoozeUntilMs) },
+  };
+}
+
+/** Undo is `open` fenced on the revision the mark produced: a newer episode or mark is a conflict. */
+export function undoSessionTriageRequest(undo: SessionTriageUndo, requestId: string): AgentControlRequest<SessionTriageBody> {
+  return triageRequest(undo.sessionRef, {
+    requestId,
+    state: "open",
+    expectedEpisode: undo.expectedEpisode,
+    expectedRevision: undo.expectedRevision,
+  });
+}
+
+/** The owner's answer to one inbox ask. */
+export function inboxAnswerRequest(
+  askId: string,
+  answer: string,
+  requestId: string,
+  optionIndex?: number,
+): AgentControlRequest<InboxAnswerPayload> {
+  return {
+    method: "POST",
+    path: `${AGENT_CONTROL_API}/inbox/${encodeURIComponent(askId)}/answer`,
+    op: "inboxAnswer",
+    body: { requestId, askId, answer, ...(optionIndex !== undefined ? { optionIndex } : {}) },
+  };
+}
+
+export interface ClearUnknownDraftBody {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly draftRequestId: string;
+}
+
+/** Drops a draft held after an unknown-outcome send, so the session's queue can resume. Types nothing. */
+export function clearUnknownDraftRequest(
+  sessionRef: SessionRef,
+  draftRequestId: string,
+  requestId: string,
+): AgentControlRequest<ClearUnknownDraftBody> {
+  const sessionId = backendSessionIdOf(sessionRef);
+  return {
+    method: "POST",
+    path: `${AGENT_CONTROL_API}/sessions/${encodeURIComponent(sessionId)}/clear-unknown-draft`,
+    op: "clearUnknownDraft",
+    body: { requestId, sessionId, draftRequestId },
+  };
+}
+
+/** A triage mark shown before the daemon confirms it. */
+export interface TriageOverlayEntry {
+  readonly requestId: string;
+  readonly sessionRef: SessionRef;
+  /** The episode the mark was for: a session on another episode is never painted with it. */
+  readonly episodeId: string | null;
+  /** The triage revision the mark was made against; a newer daemon revision supersedes it. */
+  readonly baseRevision: number | null;
+  readonly patch: TriagePatch;
+}
+
+export type TriageOverlay = ReadonlyMap<SessionRef, TriageOverlayEntry>;
+
+function patchedSession(session: FleetSession, patch: TriagePatch): FleetSession {
+  const next: FleetSession = { ...session };
+  delete next.settledAtMs;
+  delete next.snoozeUntilMs;
+  if (patch.settledAtMs !== null) next.settledAtMs = patch.settledAtMs;
+  if (patch.snoozeUntilMs !== null) next.snoozeUntilMs = patch.snoozeUntilMs;
+  return next;
+}
+
+/**
+ * Whether the daemon's view of a session has moved past an optimistic mark: another episode, or a
+ * triage revision newer than the one the mark was made against. A mark made with no revision is
+ * superseded by any revision the daemon reports.
+ */
+function triageEntrySuperseded(session: FleetSession, entry: TriageOverlayEntry): boolean {
+  if ((session.episodeId ?? null) !== entry.episodeId) return true;
+  const revision = session.triageRevision;
+  if (revision === undefined) return false;
+  return entry.baseRevision === null || revision > entry.baseRevision;
+}
+
+/**
+ * The snapshot with pending marks painted on. An entry only applies while the session is still on
+ * the episode it was made for and the daemon has not moved the triage revision past it, so a newer
+ * episode (or the daemon's own confirmation) always wins over the optimistic row.
+ */
+export function withTriageOverlay(snapshot: PanelSnapshot, overlay: TriageOverlay): PanelSnapshot {
+  if (overlay.size === 0) return snapshot;
+  let changed = false;
+  const sessions = snapshot.sessions.map((session) => {
+    const entry = overlay.get(session.sessionRef);
+    if (!entry || triageEntrySuperseded(session, entry)) return session;
+    changed = true;
+    return patchedSession(session, entry.patch);
+  });
+  return changed ? { ...snapshot, sessions } : snapshot;
+}
+
+/** Removes the entry a request id made (rollback); the overlay is returned unchanged when none did. */
+export function dropTriageRequest(
+  overlay: TriageOverlay,
+  requestId: string,
+): { overlay: TriageOverlay; dropped: TriageOverlayEntry | null } {
+  for (const [ref, entry] of overlay) {
+    if (entry.requestId !== requestId) continue;
+    const next = new Map(overlay);
+    next.delete(ref);
+    return { overlay: next, dropped: entry };
+  }
+  return { overlay, dropped: null };
+}
+
+/**
+ * Drops settled entries (no request in flight) the daemon's sessions have superseded, so a
+ * confirmed mark never lingers; the overlay is returned unchanged when nothing was dropped.
+ */
+export function pruneSettledTriageOverlay(
+  overlay: TriageOverlay,
+  sessions: readonly FleetSession[],
+  inFlight: ReadonlySet<string>,
+): TriageOverlay {
+  if (overlay.size === 0) return overlay;
+  let next: Map<SessionRef, TriageOverlayEntry> | null = null;
+  for (const session of sessions) {
+    const entry = overlay.get(session.sessionRef);
+    if (!entry || inFlight.has(entry.requestId) || !triageEntrySuperseded(session, entry)) continue;
+    if (next === null) next = new Map(overlay);
+    next.delete(session.sessionRef);
+  }
+  return next ?? overlay;
+}
+
+/** The earliest active snooze end among `sessions`, so one timer can wake the panel exactly then. */
+export function nextSnoozeWakeMs(sessions: readonly Pick<FleetSession, "snoozeUntilMs">[], nowMs: number): number | null {
+  let next: number | null = null;
+  for (const session of sessions) {
+    const until = session.snoozeUntilMs;
+    if (until !== undefined && until > nowMs && (next === null || until < next)) next = until;
+  }
+  return next;
+}
+
+export const MUTATION_FAILED_EVENT = "mutation.failed";
+export const REQUEST_CONFLICT = "REQUEST_CONFLICT";
+
+/** Mirrors `MutationFailedEvent` in `src-tauri/src/remote/machine_protocol.rs`. */
+export interface MutationFailedEvent {
+  readonly type: typeof MUTATION_FAILED_EVENT;
+  readonly requestId: string;
+  /** The operation that failed (`triage`, `scheduledSend`, ...). */
+  readonly kind: string;
+  readonly code: string;
+  readonly message: string;
+  readonly rollbackRevision?: number;
+}
+
+function recordOf(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+/** A `mutation.failed` machine event (raw text, the event envelope, or its payload), else null. */
+export function parseMutationFailedEvent(frame: unknown): MutationFailedEvent | null {
+  let value = frame;
+  if (typeof frame === "string") {
+    try {
+      value = JSON.parse(frame);
+    } catch {
+      return null;
+    }
+  }
+  const top = recordOf(value);
+  if (!top || ![top.type, top.kind, top.event].includes(MUTATION_FAILED_EVENT)) return null;
+  const body = recordOf(top.payload) ?? recordOf(top.data) ?? top;
+  if (typeof body.requestId !== "string" || typeof body.code !== "string") return null;
+  return {
+    type: MUTATION_FAILED_EVENT,
+    requestId: body.requestId,
+    kind: typeof body.kind === "string" && body.kind !== MUTATION_FAILED_EVENT ? body.kind : "",
+    code: body.code,
+    message: typeof body.message === "string" ? body.message : "",
+    ...(typeof body.rollbackRevision === "number" ? { rollbackRevision: body.rollbackRevision } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Canonical delivery state pills
+
+/** Every `QueueReason` wire value (`src-tauri/src/agent_control/send_queue.rs`) and its words. */
+const QUEUE_REASON_LABELS: Readonly<Record<string, string>> = {
+  AGENT_BUSY: "agent busy",
+  HUMAN_DRAFT_PRESENT: "draft held",
+  HUMAN_DRAFT_UNKNOWN: "draft held",
+  SCHEDULED_TIME: "scheduled",
+  AWAITING_NEXT_WAKE: "next wake",
+  OFFLINE_OR_THROTTLED: "offline",
+};
+
+/** Refusal codes that mean "not yet", never "failed": they map to the queue reason they wait on. */
+const QUEUE_ALIASES: Readonly<Record<string, string>> = {
+  BUSY: "AGENT_BUSY",
+  CONTROL_CONFLICT: "HUMAN_DRAFT_PRESENT",
+  OFFLINE: "OFFLINE_OR_THROTTLED",
+  THROTTLED: "OFFLINE_OR_THROTTLED",
+  RATE_LIMITED: "OFFLINE_OR_THROTTLED",
+  MACHINE_OFFLINE: "OFFLINE_OR_THROTTLED",
+  HOST_OFFLINE: "OFFLINE_OR_THROTTLED",
+};
+
+/** `HumanDraftUnknown`, `humanDraftUnknown` and `HUMAN_DRAFT_UNKNOWN` all read as the wire value. */
+function wireCode(code: string): string {
+  return code.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toUpperCase();
+}
+
+/** The queue reason a code waits on, or null when the code is not a wait. */
+export function queueReasonOf(code: string): string | null {
+  const wire = wireCode(code);
+  if (QUEUE_REASON_LABELS[wire]) return wire;
+  return QUEUE_ALIASES[wire] ?? null;
+}
+
+/** A refused or failed send, read canonically: a wait is queued, an unknown outcome held, else failed. */
+export function deliveryStateOfRefusal(code: string, message: string): CanonicalDeliveryState {
+  const reason = queueReasonOf(code);
+  return reason ? { state: "queued", reason } : failedDeliveryState(code, message);
+}
+
+export type DeliveryTone = "sent" | "queued" | "failed" | "unknown";
+
+export interface DeliveryPillView {
+  readonly tone: DeliveryTone;
+  readonly label: string;
+  /** Resending is only offered for a send that definitely did not land. */
+  readonly resendAllowed: boolean;
+}
+
+export const UNKNOWN_DELIVERY_LABEL = "unknown(held) \u2014 do not resend";
+
+export function deliveryPill(state: CanonicalDeliveryState): DeliveryPillView {
+  switch (state.state) {
+    case "sent":
+      return { tone: "sent", label: "sent", resendAllowed: false };
+    case "queued": {
+      const reason = queueReasonOf(state.reason);
+      const words = reason ? QUEUE_REASON_LABELS[reason] : state.reason.toLowerCase();
+      return { tone: "queued", label: `queued(${words})`, resendAllowed: false };
+    }
+    case "failed":
+      return { tone: "failed", label: `failed(${plainReason(state.message.trim() || state.code)})`, resendAllowed: true };
+    case "unknown":
+      return { tone: "unknown", label: UNKNOWN_DELIVERY_LABEL, resendAllowed: false };
+  }
+}
+
+/**
+ * The session's last send from its `deliveryState` field: the canonical state as JSON (with an
+ * optional `draftRequestId`), or a bare queue reason / refusal code from an older host.
+ */
+export function sessionDeliveryOf(
+  session: Pick<FleetSession, "deliveryState">,
+): { state: CanonicalDeliveryState; draftRequestId: string | null } | null {
+  const raw = session.deliveryState?.trim();
+  if (!raw) return null;
+  if (raw.startsWith("{")) {
+    try {
+      const value: unknown = JSON.parse(raw);
+      const state = parseCanonicalDeliveryState(value);
+      const draftRequestId = recordOf(value)?.draftRequestId;
+      return state ? { state, draftRequestId: typeof draftRequestId === "string" ? draftRequestId : null } : null;
+    } catch {
+      return null;
+    }
+  }
+  if (isOutcomeUnknownCode(raw)) return { state: unknownDeliveryState(OPERATION_OUTCOME_UNKNOWN, ""), draftRequestId: null };
+  const reason = queueReasonOf(raw);
+  return reason ? { state: { state: "queued", reason }, draftRequestId: null } : null;
+}
+
+export interface HeldDraftView {
+  /** The draft's outcome is unknown (`HumanDraftUnknown`): only the owner can clear it. */
+  readonly unknown: boolean;
+  /** The request id of the held send, when the host named it (needed to clear it). */
+  readonly draftRequestId: string | null;
+}
+
+/** A send held behind the owner's draft, or null. */
+export function heldDraftOf(
+  session: Pick<FleetSession, "draftHeld">,
+  delivery: { state: CanonicalDeliveryState; draftRequestId: string | null } | null,
+): HeldDraftView | null {
+  const reason = delivery?.state.state === "queued" ? queueReasonOf(delivery.state.reason) : null;
+  const draftReason = reason === "HUMAN_DRAFT_PRESENT" || reason === "HUMAN_DRAFT_UNKNOWN";
+  if (session.draftHeld !== true && !draftReason) return null;
+  return { unknown: reason === "HUMAN_DRAFT_UNKNOWN", draftRequestId: delivery?.draftRequestId ?? null };
 }
 
 // ---------------------------------------------------------------------------

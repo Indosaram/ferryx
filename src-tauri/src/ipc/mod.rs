@@ -1,5 +1,6 @@
 #[cfg(feature = "desktop")]
 pub mod account;
+pub mod agent_accounts;
 pub mod agent_history;
 #[cfg(feature = "desktop")]
 pub mod agent_prompt;
@@ -55,6 +56,7 @@ pub mod github_issue;
 // must reuse this module's one read-only `gh pr view` argv rather than build a second one. Only the
 // Tauri command is `desktop`-gated (inside the module).
 pub mod github_pr;
+pub mod github_pr_write;
 #[cfg(feature = "desktop")]
 pub mod host;
 #[cfg(feature = "desktop")]
@@ -107,6 +109,7 @@ pub mod remote_desktop_surface;
 pub mod session;
 pub mod ssh;
 pub mod ssh_tunnel;
+pub mod summary;
 #[cfg(feature = "desktop")]
 pub mod supervisor;
 #[cfg(feature = "desktop")]
@@ -124,6 +127,7 @@ pub mod vault_mcp;
 #[cfg(feature = "desktop")]
 pub mod vault_owner;
 pub mod voice_call;
+pub mod web_login;
 #[cfg(feature = "desktop")]
 pub mod window;
 pub mod worktree;
@@ -131,6 +135,7 @@ pub mod worktree;
 pub mod worktree_disk;
 #[cfg(all(test, feature = "desktop"))]
 mod worktree_disk_tests;
+pub mod worktree_custody;
 
 pub(crate) async fn run_blocking<T, F>(operation: F) -> Result<T, error::IpcError>
 where

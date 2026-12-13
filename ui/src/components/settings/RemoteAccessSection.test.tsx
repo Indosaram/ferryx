@@ -34,6 +34,7 @@ const enableRemoteGateway = vi.fn();
 const disableRemoteGateway = vi.fn();
 const revokeRemoteDevice = vi.fn();
 const setRemoteDevicePermission = vi.fn();
+const openRemoteInBrowser = vi.fn();
 
 vi.mock("../../lib/tauri", () => ({
   getRemoteStatus: () => getRemoteStatus(),
@@ -47,6 +48,7 @@ vi.mock("../../lib/tauri", () => ({
   // The agent-control card is covered by RemoteAccessSection.agentControl.test.tsx; null hides it here.
   getAgentControlSettings: () => Promise.resolve(null),
   setAgentControlSettings: vi.fn(),
+  openRemoteInBrowser: () => openRemoteInBrowser(),
 }));
 
 const { RemoteAccessSection } = await import("./RemoteAccessSection");
@@ -567,5 +569,23 @@ describe("RemoteAccessSection", () => {
     expect(screen.getByRole("switch", { name: "Remote Access" })).toBeInTheDocument();
     expect(screen.getByLabelText("Relay / Signaling Server URL")).toBeInTheDocument();
     expect(screen.getByText("Authorized Devices")).toBeInTheDocument();
+  });
+
+  it("offers Open in browser while remote access is on and opens the signed-in client", async () => {
+    openRemoteInBrowser.mockResolvedValue({ expiresAtMs: 0 });
+    await act(async () => { render(<RemoteAccessSection />); });
+
+    const open = await screen.findByRole("button", { name: "Open in browser" });
+    await waitFor(() => expect(open).toBeEnabled());
+    await act(async () => { fireEvent.click(open); });
+
+    expect(openRemoteInBrowser).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides Open in browser while remote access is off", async () => {
+    getRemoteStatus.mockResolvedValue(disabledStatus);
+    await act(async () => { render(<RemoteAccessSection />); });
+
+    expect(screen.queryByRole("button", { name: "Open in browser" })).toBeNull();
   });
 });

@@ -125,5 +125,24 @@ describe("MobileOverflowSheet", () => {
     fireEvent.click(screen.getByText("Computers"));
     expect(onOpenMachines).toHaveBeenCalledTimes(1);
   });
+
+  it("offers the dev-server preview and the confirmed git writes only when wired", () => {
+    const onOpenPreview = vi.fn();
+    const onGitAction = vi.fn();
+    const onOpenChange = vi.fn();
+    const { rerender } = render(<MobileOverflowSheet open onOpenChange={onOpenChange} />);
+    expect(screen.queryByTestId("overflow-action-preview")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("overflow-action-git-land")).not.toBeInTheDocument();
+
+    rerender(<MobileOverflowSheet open onOpenChange={onOpenChange} onOpenPreview={onOpenPreview} onGitAction={onGitAction} />);
+    fireEvent.click(screen.getByTestId("overflow-action-preview"));
+    expect(onOpenPreview).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+
+    fireEvent.click(screen.getByTestId("overflow-action-git-prCreate"));
+    fireEvent.click(screen.getByTestId("overflow-action-git-prMergeSquash"));
+    fireEvent.click(screen.getByTestId("overflow-action-git-land"));
+    expect(onGitAction.mock.calls.map(([action]) => action)).toEqual(["prCreate", "prMergeSquash", "land"]);
+  });
 });
 

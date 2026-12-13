@@ -246,9 +246,10 @@ it("ignores pairing fragments, filters query hints and keeps transport on the re
   });
   expect(screen.getByTestId("terminal-transport").textContent).toBe(window.location.origin);
 
-  // The probe itself must never carry the device credential to an unverified endpoint.
+  // A browser page runs no direct-route probe at all (the authenticated route race is native
+  // mobile only), so nothing, credential-bearing or not, reaches the unverified LAN hint.
+  expect(fetcher.mock.calls.some(([url]) => String(url).includes("192.168.1.20"))).toBe(false);
   const healthCalls = fetcher.mock.calls.filter(([url]) => String(url).endsWith("/api/v1/health"));
-  expect(healthCalls.length).toBeGreaterThan(0);
   for (const [url, requestInit] of healthCalls as unknown as [string, RequestInit][]) {
     expect(new Headers(requestInit?.headers).get("Authorization")).toBeNull();
     expect(String(url)).not.toContain("paired");

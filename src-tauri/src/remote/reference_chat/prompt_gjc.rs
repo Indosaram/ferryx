@@ -76,6 +76,7 @@ pub fn parse_gjc_prompt(screen: &str) -> Option<ScreenPromptCard> {
         options.to_vec(),
         (0..options.len()).map(|row| Some(pick(row))).collect(),
         Some((pick(options.len()), vec![ReferenceKeyStep::keys(["enter"])])),
+        Some(cursor),
     ))
 }
 
@@ -102,6 +103,7 @@ mod tests {
         let labels: Vec<&str> = card.prompt.options.iter().map(|o| o.label.as_str()).collect();
         assert_eq!(labels, vec!["Red", "Blue"]);
         assert_eq!(card.prompt.custom_option_index, Some(2));
+        assert_eq!(card.selected_index, Some(0), "the `❯` row is the highlighted one");
         // Measured: Down then Enter selected Blue.
         assert_eq!(
             card.answer_steps(&pick(1)).unwrap(),

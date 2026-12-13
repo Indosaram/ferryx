@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { RemoteTerminal } from "./RemoteTerminal";
 
 class Socket {
@@ -653,7 +653,7 @@ describe("mobile terminal input lifecycle", () => {
 
   it("never puts cols/rows in socket URL and never sends resize or remoteResize when followHostSize is true", () => {
     render(<RemoteTerminal sessionId="a" token="token-a" followHostSize={true} />);
-    expect(Socket.latest.url).toMatch(/\/api\/v1\/terminal\/a\?token=token-a&render=grid$/);
+    expect(Socket.latest.url).toMatch(/\/api\/v1\/terminal\/a\?token=token-a&render=grid&inputAck=1$/);
     expect(Socket.latest.url).not.toContain("cols=");
     expect(Socket.latest.url).not.toContain("rows=");
 
@@ -674,5 +674,62 @@ describe("mobile terminal input lifecycle", () => {
     expect(grid().className).toContain("overflow-x-auto");
     expect(grid().className).toContain("overflow-y-hidden");
     expect(grid().style.touchAction).toBe("pan-x");
+  });
+
+  describe("enhanced key dock wiring", () => {
+    const sent = () => Socket.latest.send.mock.calls.map(([data]) => new TextDecoder().decode(data as Uint8Array));
+    const dockKey = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+
+    it("routes dock chords and paging keys through the terminal input path", () => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      dockKey("More keys");
+      for (const name of ["Ctrl+A", "Ctrl+E", "Ctrl+R", "Ctrl+L", "Ctrl+K", "Ctrl+W", "Shift+Tab", "Page up", "Page down"]) dockKey(name);
+      expect(sent()).toEqual(["\u0001", "\u0005", "\u0012", "\u000c", "\u000b", "\u0017", "\u001b[Z", "\u001b[5~", "\u001b[6~"]);
+    });
+
+    it("pastes clipboard text verbatim from the dock's Paste key", async () => {
+      const readText = vi.fn(async () => "up\nls");
+      Object.defineProperty(navigator, "clipboard", { value: { readText }, configurable: true });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "clipboard"); });
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      dockKey("More keys");
+      await act(async () => { dockKey("Paste"); });
+      expect(sent()).toEqual(["\u001b[200~up\nls\u001b[201~"]);
+    });
+
+    it("stops a held arrow at pointercancel with no key after it", () => {
+      vi.useFakeTimers();
+      onTestFinished(() => vi.useRealTimers());
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const up = screen.getByRole("button", { name: "Up" });
+      fireEvent.pointerDown(up);
+      act(() => vi.advanceTimersByTime(380 + 55));
+      expect(sent()).toEqual(["\u001b[A", "\u001b[A"]);
+      fireEvent.pointerCancel(up);
+      act(() => vi.advanceTimersByTime(2_000));
+      expect(sent()).toHaveLength(2);
+    });
+
+    it("sends Backspace as DEL from the dock", () => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      dockKey("Backspace");
+      expect(sent()).toEqual(["\u007f"]);
+    });
+  });
+
+  it("renders the desktop compatibility terminal without mobile globals or a key dock", () => {
+    vi.stubGlobal("matchMedia", undefined);
+    const local = new Socket();
+    render(
+      <RemoteTerminal sessionId="local-1" token="local" embedded showTitleBar={false} showKeyDock={false} createLocalSocket={() => local} />,
+    );
+    expect(screen.queryByTestId("mobile-key-dock")).toBeNull();
+    expect(screen.queryByTestId("mobile-key-dock-mini")).toBeNull();
+    expect(screen.getByTestId("remote-terminal-build-stamp")).toBeInTheDocument();
+    expect(grid()).toBeInTheDocument();
   });
 });

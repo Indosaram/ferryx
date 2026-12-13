@@ -111,6 +111,11 @@ pub(super) async fn exercise(daemon: &DaemonServer, workspace: &str, session: &s
                         &crate::remote::protocol::ClientControlMessage::RemoteWrite {
                             generation,
                             data: std::str::from_utf8(input).unwrap().to_owned(),
+                            client_instance_id: None,
+                            pty_incarnation: None,
+                            input_epoch: None,
+                            input_seq: None,
+                            payload_sha256: None,
                         },
                     )
                     .unwrap();

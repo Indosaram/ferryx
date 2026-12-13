@@ -219,6 +219,10 @@ async fn judged(judge: Arc<FakeJudge>, health: Arc<Health>) -> Fixture {
 
 fn question(id: &str, text: &str, command: Option<&str>) -> PendingPrompt {
     PendingPrompt {
+        origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
+        replace_key: None,
+        blocking: false,
+        secret_meta: None,
         prompt_id: id.to_owned(),
         kind: "question".to_owned(),
         question: text.to_owned(),
@@ -257,6 +261,18 @@ fn session(prompt: Option<PendingPrompt>) -> FleetSession {
         lease_expires_at_ms: None,
         outcome: None,
         workspace_id: None,
+        settled_at_ms: None,
+        snooze_until_ms: None,
+        triage_revision: None,
+        last_action: None,
+        summary_text: None,
+        summary_updated_at_ms: None,
+        summary_stale: None,
+        account_id: None,
+        account_label: None,
+        host_resource_ref: None,
+        delivery_state: None,
+        draft_held: None,
     }
 }
 
@@ -707,6 +723,10 @@ fn recovery_escalation(session_ref: &SessionRef) -> Escalation {
     Escalation {
         session_ref: session_ref.clone(),
         prompt: PendingPrompt {
+            origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
+            replace_key: None,
+            blocking: false,
+            secret_meta: None,
             prompt_id: "recovery:stall".to_owned(),
             kind: "recovery".to_owned(),
             question: "The session is still stalled after a restart. What now?".to_owned(),

@@ -2,13 +2,23 @@ import type { HostEndpoint } from "../state/remoteHostStore";
 import type { AttachKeyPair } from "./accountAttach";
 import type { OpenTunnelParams } from "./accountSession";
 import type { FetchLikeInit, TunnelResponse, TunnelTransport, TunnelWebSocket } from "./attachTunnel";
+import {
+  authorizeRequestInit,
+  cookieCredentialForHeaders,
+  noteCookieSessionResponse,
+  resolveCredential,
+  type RemoteAuthCredential,
+} from "./cookieAuth";
 import { fetchWithDeadline, remoteApiUrl, remoteSocketUrl, SocketTicketError } from "./remoteClient";
 
 /** Typed code for a relay host this client cannot encrypt to (no attach key, e.g. paired by PIN). */
 export const REPAIR_REQUIRED = "REPAIR_REQUIRED";
 /** The relay's refusal of a plaintext proxy request (HTTP 426). */
 export const E2E_REQUIRED = "E2E_REQUIRED";
-/** Client-side refusal when an E2E-only request has no registered encrypted relay tunnel. */
+/**
+ * Client-side refusal of a host route this client sends only inside a paired end-to-end channel,
+ * when no encrypted relay tunnel is registered for it.
+ */
 export const E2E_CHANNEL_REQUIRED = "E2E_CHANNEL_REQUIRED";
 
 export const RELAY_REPAIR_MESSAGE =
@@ -147,6 +157,8 @@ async function throwIfE2ERequired(response: Response): Promise<void> {
  * One host API request. A base registered with registerRelayE2E is reached only inside its
  * encrypted tunnel; any other base uses plain fetch, tagged with the client build on relay
  * `/host/` URLs. A relay refusing plaintext (426 E2E_REQUIRED) rejects with RelayRepairRequiredError.
+ * A request whose `Authorization` names the loopback cookie session is sent with the same-origin
+ * cookie and `X-Ferryx-Csrf` instead, and its `401` ends that session.
  */
 export async function remoteFetch(baseUrl: string, path: string, init: RequestInit = {}): Promise<Response> {
   const e2e = relayE2EFor(baseUrl);
@@ -162,14 +174,22 @@ export async function remoteFetch(baseUrl: string, path: string, init: RequestIn
     return tunnelResponse(raw);
   }
   const url = remoteApiUrl(baseUrl, path);
+  const cookie = cookieCredentialForHeaders(init.headers);
+  if (cookie) {
+    const response = await fetchWithDeadline(url, authorizeRequestInit(cookie, init));
+    noteCookieSessionResponse(cookie, response.status);
+    return response;
+  }
   const response = await fetchWithDeadline(url, isRelayHostUrl(url) ? { ...init, headers: withClientBuild(init.headers) } : init);
   await throwIfE2ERequired(response);
   return response;
 }
 
 /**
- * Like [`remoteFetch`], but refuses to fall back to plaintext HTTP when no Noise IK tunnel is
- * registered for `baseUrl` (used by E2E-only endpoints such as Mail).
+ * A host request that must never travel as plaintext relay HTTP (history search, device logs,
+ * git writes, Mail): like [`remoteFetch`], but sent only through the Noise IK transport
+ * registered for `baseUrl`, and refused with a typed `E2E_CHANNEL_REQUIRED` error when none is
+ * registered.
  */
 export async function remoteFetchE2E(baseUrl: string, path: string, init: RequestInit = {}): Promise<Response> {
   if (!relayE2EFor(baseUrl)) {
@@ -182,21 +202,28 @@ export async function remoteFetchE2E(baseUrl: string, path: string, init: Reques
  * Where one host WebSocket comes from: an open socket inside the registered tunnel (bearer in the
  * tunnel), or a single-use ticketed URL the caller dials itself. Returning the URL lets the caller
  * construct the native socket and attach its handlers in the same tick, so no early frame is lost.
+ * A cookie session asks for its ticket with the same-origin cookie and `X-Ferryx-Csrf`.
  */
 export async function remoteSocketTarget(
   baseUrl: string,
   target: string,
-  token: string,
+  auth: string | RemoteAuthCredential,
   signal?: AbortSignal,
 ): Promise<string | TunnelWebSocket> {
+  const credential = resolveCredential(auth);
   const e2e = relayE2EFor(baseUrl);
-  if (e2e) return await e2e.openWebSocket(target, { Authorization: `Bearer ${token}` });
+  if (e2e) {
+    return await e2e.openWebSocket(
+      target,
+      credential.mode === "bearer" ? { Authorization: `Bearer ${credential.token}` } : {},
+    );
+  }
   let url: string;
   // Tickets bind the path; a query (terminal geometry) rides on the socket URL itself.
   const queryAt = target.indexOf("?");
   const path = queryAt === -1 ? target : target.slice(0, queryAt);
   try {
-    url = await remoteSocketUrl(baseUrl, path, token, signal);
+    url = await remoteSocketUrl(baseUrl, path, credential, signal);
   } catch (error) {
     if (error instanceof SocketTicketError && error.status === 426) throw new RelayRepairRequiredError();
     throw error;
@@ -214,10 +241,10 @@ export async function remoteSocketTarget(
 export async function remoteOpenSocket(
   baseUrl: string,
   target: string,
-  token: string,
+  auth: string | RemoteAuthCredential,
   signal?: AbortSignal,
 ): Promise<WebSocket | TunnelWebSocket> {
-  const opened = await remoteSocketTarget(baseUrl, target, token, signal);
+  const opened = await remoteSocketTarget(baseUrl, target, auth, signal);
   return typeof opened === "string" ? new WebSocket(opened) : opened;
 }
 

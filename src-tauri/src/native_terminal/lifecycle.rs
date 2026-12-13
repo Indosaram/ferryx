@@ -5,15 +5,18 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64};
 
 use super::bell::{
-    terminal_bell_callback, terminal_color_scheme_callback, terminal_size_callback,
-    terminal_title_changed_callback, terminal_write_pty_callback, TerminalContext,
+    terminal_bell_callback, terminal_clipboard_write_deny_callback, terminal_color_scheme_callback,
+    terminal_size_callback, terminal_title_changed_callback, terminal_write_pty_callback,
+    TerminalContext,
 };
 use super::error::NativeTerminalError;
 use super::sys::constants::{
-    GHOSTTY_TERMINAL_OPT_BELL, GHOSTTY_TERMINAL_OPT_COLOR_SCHEME,
-    GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
-    GHOSTTY_TERMINAL_OPT_SIZE, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED,
-    GHOSTTY_TERMINAL_OPT_USERDATA, GHOSTTY_TERMINAL_OPT_WRITE_PTY,
+    GHOSTTY_TERMINAL_OPT_BELL, GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ,
+    GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES,
+    GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+    GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, GHOSTTY_TERMINAL_OPT_SIZE,
+    GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, GHOSTTY_TERMINAL_OPT_USERDATA,
+    GHOSTTY_TERMINAL_OPT_WRITE_PTY,
 };
 use super::sys::ffi::{ghostty_terminal_free, ghostty_terminal_new, ghostty_terminal_set};
 use super::sys::types::{GhosttyTerminal, GhosttyTerminalImpl};
@@ -71,6 +74,7 @@ pub fn create_native_terminal(
         program_status_muted: AtomicBool::new(false),
         program_status_reply_capture: AtomicBool::new(false),
         program_status_replies: parking_lot::Mutex::new(Vec::new()),
+        clipboard_write_denied_count: AtomicU64::new(0),
     });
     let userdata_ptr = (&*context) as *const TerminalContext as *const c_void;
 
@@ -151,6 +155,66 @@ pub fn create_native_terminal(
         return Err(e);
     }
 
+    // Terminal-originated clipboard access is denied unconditionally, whatever the protocol
+    // (OSC 52, OSC 1337 Copy, Kitty OSC 5522). An explicit user paste reads the OS clipboard
+    // from the application input handler and never authorizes a later terminal read.
+    //
+    // SAFETY: Category: Foreign Option Configuration.
+    // Invariant: non_null is a valid terminal handle; the callback matches
+    // GhosttyTerminalClipboardWriteFn and never calls `write->reply`, which denies the write.
+    let reg_clipboard_write = unsafe {
+        ghostty_terminal_set(
+            non_null.as_ptr(),
+            GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
+            terminal_clipboard_write_deny_callback as *const c_void,
+        )
+    };
+    if let Err(e) =
+        NativeTerminalError::from_c_result(reg_clipboard_write, "set(OPT_CLIPBOARD_WRITE)")
+    {
+        unsafe { ghostty_terminal_free(non_null.as_ptr()) };
+        return Err(e);
+    }
+
+    // A zero limit fails every Kitty OSC 5522 write transaction with EFBIG before it buffers
+    // anything. The option takes a size_t*: a NULL pointer would restore the 64 MiB default.
+    let clipboard_write_max_bytes: usize = 0;
+    // SAFETY: Category: Foreign Option Configuration.
+    // Invariant: non_null is a valid terminal handle; the size_t is copied synchronously.
+    let reg_clipboard_max = unsafe {
+        ghostty_terminal_set(
+            non_null.as_ptr(),
+            GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES,
+            &clipboard_write_max_bytes as *const usize as *const c_void,
+        )
+    };
+    if let Err(e) = NativeTerminalError::from_c_result(
+        reg_clipboard_max,
+        "set(OPT_CLIPBOARD_WRITE_MAX_BYTES)",
+    ) {
+        unsafe { ghostty_terminal_free(non_null.as_ptr()) };
+        return Err(e);
+    }
+
+    // NULL is the header default, set explicitly so a future libghostty-vt default handler can
+    // never answer reads: OSC 52 `?` is ignored, OSC 5522 reads are refused with EPERM, and
+    // Kitty mode 5522 paste events stay off because no clipboard_read callback exists.
+    // SAFETY: Category: Foreign Option Configuration.
+    // Invariant: non_null is a valid terminal handle; NULL clears the callback option.
+    let reg_clipboard_read = unsafe {
+        ghostty_terminal_set(
+            non_null.as_ptr(),
+            GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ,
+            std::ptr::null(),
+        )
+    };
+    if let Err(e) =
+        NativeTerminalError::from_c_result(reg_clipboard_read, "set(OPT_CLIPBOARD_READ)")
+    {
+        unsafe { ghostty_terminal_free(non_null.as_ptr()) };
+        return Err(e);
+    }
+
     // By default, libghostty-vt sets max_scrollback_bytes to 10,000 (~10 KiB),
     // which prematurely prunes scrollback after only ~300-500 lines.
     // This daemon therefore never leaves the byte option at that default and never
@@ -211,6 +275,11 @@ pub fn teardown_native_terminal(handle: NonNull<GhosttyTerminalImpl>) {
             null_ptr,
         );
         let _ = ghostty_terminal_set(handle.as_ptr(), GHOSTTY_TERMINAL_OPT_SIZE, null_ptr);
+        let _ = ghostty_terminal_set(
+            handle.as_ptr(),
+            GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
+            null_ptr,
+        );
         let _ = ghostty_terminal_set(handle.as_ptr(), GHOSTTY_TERMINAL_OPT_USERDATA, null_ptr);
         ghostty_terminal_free(handle.as_ptr());
     }

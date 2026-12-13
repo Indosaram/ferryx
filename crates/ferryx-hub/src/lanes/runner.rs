@@ -103,22 +103,35 @@ impl LaneRunner {
                 }
                 session_id = self.launcher.launch_pane(&cwd, &[]).await?;
             } else {
-                // This machine is full: hand the lane to the least busy paired host, in a new
+                // This machine is full: hand the lane to the best-scoring paired host, in a new
                 // worktree there. Signals that read local files or run commands keep it here.
-                let target = if super::placement::portable(&done_signals) {
+                let placement = if super::placement::portable(&done_signals) {
                     let hosts = self.launcher.remote_hosts().await?;
-                    super::placement::idle_host(self.control.as_ref(), &hosts, self.thresholds.lanes_max).await
+                    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+                    super::placement::idle_host(
+                        self.control.as_ref(),
+                        &hosts,
+                        &super::placement::seat_ledger(),
+                        now_ms,
+                        self.thresholds.disk_free_min_gb,
+                    )
+                    .await
+                    .reservation
                 } else {
                     None
                 };
-                let Some(target) = target else {
+                let Some(seat) = placement else {
                     return Err(HubError::message(format!(
                         "guard refused to launch lane {key}"
                     )));
                 };
+                let target = seat.host().to_owned();
+                // The seat stays promised until the pane is launched and recorded, and is given
+                // back as soon as this scope ends, launched or failed.
                 let remote = self.launcher.launch_remote_pane(&target, &cwd, key).await?;
                 set_host(&self.pool, key, &target).await?;
-                tracing::info!(lane = key, host = %target, "lane placed on a paired host");
+                tracing::info!(lane = key, host = %target, score = seat.score(), "lane placed on a paired host");
+                drop(seat);
                 session_id = remote.session_id;
                 host = Some(target);
             }
@@ -498,6 +511,15 @@ mod tests {
             .unwrap();
         let control = Arc::new(RecordingControl::default());
         *control.result.lock().unwrap() = json!({"sessions": []});
+        // A fresh, healthy sample whose load average would have refused it under the old gate.
+        *control.host_resources.lock().unwrap() = Some(json!({
+            "sampledAtMs": chrono::Utc::now().timestamp_millis(),
+            "cpuCount": 8,
+            "cpuIdleRatio": 0.9,
+            "loadAverage1m": 99.0,
+            "memoryPressure": "Nominal",
+            "diskFreeBytes": 200u64 * 1_073_741_824,
+        }));
         control.fail_hosts.lock().unwrap().insert("mac".into());
         let launcher = Arc::new(RemoteLauncher::default());
         let runner = full_runner(pool.clone(), control.clone(), launcher.clone());
@@ -514,6 +536,12 @@ mod tests {
             }
         }
         assert!(ops.iter().any(|(_, op)| matches!(op, AgentOp::Send { .. })));
+        assert!(!ops.iter().any(|(_, op)| matches!(op, AgentOp::Read { .. })), "the pane is never read for a claim");
+        assert!(
+            ops.iter().any(|(host, op)| host.as_deref() == Some("linux") && matches!(op, AgentOp::HostResources)),
+            "placement read the host's resources: {ops:?}"
+        );
+        assert_eq!(super::super::placement::seat_ledger().reserved("linux"), 0, "the seat is given back");
         assert_eq!(state::local_active_lanes(&pool).await.unwrap(), 0);
     }
 

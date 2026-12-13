@@ -124,6 +124,10 @@ fn fleet_session() -> FleetSession {
         state_since_ms: None,
         screen_changed_at_ms: None,
         pending_prompt: Some(PendingPrompt {
+            origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
+            replace_key: None,
+            blocking: false,
+            secret_meta: None,
             prompt_id: "p-s1".into(),
             kind: "approval".into(),
             question: "Run the unit tests?".into(),
@@ -144,6 +148,18 @@ fn fleet_session() -> FleetSession {
         lease_expires_at_ms: None,
         outcome: None,
         workspace_id: None,
+        settled_at_ms: None,
+        snooze_until_ms: None,
+        triage_revision: None,
+        last_action: None,
+        summary_text: None,
+        summary_updated_at_ms: None,
+        summary_stale: None,
+        account_id: None,
+        account_label: None,
+        host_resource_ref: None,
+        delivery_state: None,
+        draft_held: None,
     }
 }
 

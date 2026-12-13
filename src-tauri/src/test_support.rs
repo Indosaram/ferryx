@@ -79,6 +79,36 @@ pub(crate) fn stage_executable(source: &Path, destination: &Path) {
         .unwrap_or_else(|error| panic!("chmod {}: {error}", destination.display()));
 }
 
+/// A menu as an agent's TUI redraws it while arrow keys move its highlight: entry `k` is `screen`
+/// with its `marker` moved `k + 1` rows down `rows`, the drawn labels of its options in order.
+/// `screen` must draw the marker, one column wide, on `rows[0]`.
+pub(crate) fn highlight_moved_down(screen: &str, marker: char, rows: &[&str]) -> Vec<String> {
+    let blank = "  ";
+    let mut frame = screen.to_string();
+    rows.windows(2)
+        .map(|pair| {
+            let (from, to) = (pair[0], pair[1]);
+            let left = frame.replacen(&format!("{marker} {from}"), &format!("{blank}{from}"), 1);
+            assert_ne!(left, frame, "the highlight is drawn on {from:?}");
+            let landed = left.replacen(&format!("{blank}{to}"), &format!("{marker} {to}"), 1);
+            assert_ne!(landed, left, "the row {to:?} is drawn unhighlighted");
+            frame = landed;
+            frame.clone()
+        })
+        .collect()
+}
+
+/// The screen a pane shows once `writes` reached it: each Down moves the highlight one frame on,
+/// each Up one back, within the frames `moved` draws (see [highlight_moved_down]).
+pub(crate) fn screen_after_moves(screen: &[u8], moved: &[Vec<u8>], writes: &[Vec<u8>]) -> Vec<u8> {
+    let row = writes.iter().fold(0usize, |row, write| match write.as_slice() {
+        b"\x1b[B" => (row + 1).min(moved.len()),
+        b"\x1b[A" => row.saturating_sub(1),
+        _ => row,
+    });
+    row.checked_sub(1).map_or_else(|| screen.to_vec(), |index| moved[index].clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

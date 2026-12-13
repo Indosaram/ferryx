@@ -3,9 +3,23 @@
 // through `groupOf`, which also protects fresh local terminal evidence from an older Seen snapshot.
 // This is the only state-to-group mapping in ui/src.
 import type { TerminalActivity } from "./activity";
-import type { Attention, AttentionGroup, FleetSession } from "./supervisorPanel/contract";
+import type { Attention, AttentionAxes, AttentionGroup, FleetSession } from "./supervisorPanel/contract";
 
 export type { Attention, AttentionGroup } from "./supervisorPanel/contract";
+
+export function effectiveAttentionGroup(
+  axes: AttentionAxes,
+  settledForEpisode: boolean,
+  snoozedActive: boolean,
+): AttentionGroup {
+  if (axes.demand !== "none") return "needsYou";
+  if (axes.ownership === "supervisor") return axes.activity === "working" ? "working" : "seen";
+  if (axes.activity === "working") return "working";
+  if (axes.completion === "reported" && axes.read === "unread") {
+    return settledForEpisode || snoozedActive ? "seen" : "unread";
+  }
+  return "seen";
+}
 
 /** The daemon's judgment per backend session id; a session without one is absent. */
 export type SessionAttention = Pick<Attention, "group"> & {
@@ -20,6 +34,8 @@ export type SessionAttention = Pick<Attention, "group"> & {
   readonly kind?: TerminalActivity["kind"];
   /** Positive process-exit evidence, not inferred from an idle or Seen snapshot. */
   readonly exited?: boolean;
+  /** A paired session its host watcher can't reach: drawn as stale, never as live work. */
+  readonly stale?: boolean;
 };
 
 export type AttentionBySessionId = Readonly<Record<string, SessionAttention>>;
@@ -116,16 +132,33 @@ export function backendSessionIdOf(sessionRef: string): string {
   return sessionRef.slice(at + 1);
 }
 
+/**
+ * The lease a surface may judge a session by. A paired host's clock may skew from ours, so only a
+ * local session's lease counts; a paired session follows its host watcher's `stale` flag instead.
+ */
+export function sessionLeaseExpiresAtMs(session: Pick<FleetSession, "hostId" | "leaseExpiresAtMs">): number | null | undefined {
+  return isLocalHostId(session.hostId) ? session.leaseExpiresAtMs : undefined;
+}
+
+/** The host id this machine's own sessions carry. */
+export const LOCAL_HOST_ID = "local";
+
+export function isLocalHostId(hostId: string): boolean {
+  return hostId === LOCAL_HOST_ID;
+}
+
 /** The judged sessions of a panel snapshot, keyed by backend session id. */
 export function attentionBySessionIdOf(sessions: readonly FleetSession[]): AttentionBySessionId {
   const result: Record<string, SessionAttention> = {};
   for (const session of sessions) {
     if (session.attention) {
-      const { episodeId, completedAtMs, lastSeenAtMs, leaseExpiresAtMs, outcome } = session;
+      const { episodeId, completedAtMs, lastSeenAtMs, outcome } = session;
+      const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
       result[backendSessionIdOf(session.sessionRef)] = {
         group: session.attention.group,
         episodeId, completedAtMs, lastSeenAtMs, leaseExpiresAtMs, outcome,
         ...(session.health?.type === "failed" ? { failed: true } : {}),
+        ...(!isLocalHostId(session.hostId) && session.stale ? { stale: true } : {}),
         read: session.attention.axes?.read === "read",
         ...(session.pendingPrompt ? { kind: session.pendingPrompt.kind === "question" ? "question" : "permission" } as const : {}),
       };

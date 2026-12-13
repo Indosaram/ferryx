@@ -56,6 +56,9 @@ pub fn parse_opencode_prompt(screen: &str) -> Option<ScreenPromptCard> {
         BUTTONS.iter().map(|label| label.to_string()).collect(),
         option_keys,
         None,
+        // The highlighted button is drawn in color only, which the mirror's text does not carry:
+        // an answer that moves with `right` is refused rather than confirmed on a guessed button.
+        None,
     ))
 }
 
@@ -98,6 +101,7 @@ mod tests {
         }
         let card = parse_opencode_prompt(APPROVAL).unwrap();
         assert_eq!(card.prompt.body.as_deref(), Some("$ touch created.txt"));
+        assert_eq!(card.selected_index, None, "the highlighted button is color only");
     }
 
     #[test]

@@ -317,6 +317,10 @@ vi.mock("./lib/tauri", () => ({
   isStructuredIpcError: (_error: unknown) => false,
   getSupervisorPanel: vi.fn(async () => ({ decisions: [], handling: [], sessions: [], log: [], rules: [], paused: false, setupRequired: true })),
   onSupervisorPanelEvent: vi.fn(async () => () => undefined),
+  // Team-machine desktop APIs: the summon hotkey registers once on mount, and the panel's
+  // triage port sends through agent-control team ops.
+  setGlobalHotkey: vi.fn(async () => ({ status: "unbound" as const })),
+  agentControlTeam: vi.fn(async () => ({})),
 }));
 
 vi.mock("./lib/updater", async (importOriginal) => {

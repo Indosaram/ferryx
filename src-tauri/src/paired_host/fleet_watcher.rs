@@ -1,0 +1,1154 @@
+//! The paired hosts' agent sessions, watched over each host's own machine event socket.
+//!
+//! The daemon runs one watcher whenever it has at least one paired host with a machine grant,
+//! whatever the hub or the supervisor lease is doing. Per online host it opens
+//! `/api/v1/events`, seeds the host's rows with one agent-control `list` at the socket's first
+//! inventory boundary, and then follows the socket:
+//!
+//! - a slim `panel.session` frame (the normal case: peers are not owners on that socket) is
+//!   applied to the row in place; the session is read only when it is new to the watcher or its
+//!   prompt id changed, one read per session at a time;
+//! - an owner `panel.session` frame carries the whole session and replaces the row;
+//! - `sessionExited`, and a session that drops out between two complete inventory boundaries,
+//!   removes the row;
+//! - `panel.resync` reads the whole list again.
+//!
+//! Session refs on the host's socket name the host's own id (`local` unless it set
+//! `FERRYX_HOST_ID`); rows are rewritten to the inventory host id and label, and a frame naming
+//! any other host is dropped. A host that does not advertise
+//! [`PANEL_SESSION_EVENTS_CAPABILITY`](crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY) is polled with `list` every
+//! [`FALLBACK_POLL_INTERVAL`] instead.
+//!
+//! An unreachable or offline host keeps its last rows, marked `stale`. A socket the relay cuts
+//! after it delivered its boundary (the hourly session limit) reconnects after a short jitter and
+//! keeps its rows fresh for [`CUT_GRACE`]; a socket that closes before its boundary was refused
+//! capacity and backs off exponentially, and a rate-limited relay is not asked again before its
+//! own 429 gate opens. The last rows are written to the daemon data directory, at most once per
+//! [`PERSIST_MIN_GAP`], and come back stale after a restart.
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use ferryx_hub::fleet::{merge_sessions, InventoryEntry};
+use ferryx_hub::supervisor::panel_contract::{
+    attention_group, AttentionActivity, AttentionCompletion, AttentionDemand, AttentionRead,
+    FleetSession, SessionRef,
+};
+use futures_util::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite;
+
+use super::client::{MachineClient, Operation, OperationRequest, OperationResult};
+use super::service::PairedHostService;
+
+/// How often a host without [`PANEL_SESSION_EVENTS_CAPABILITY`](crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY) is listed.
+pub const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// How long a polled host is polled before the watcher tries its event socket again.
+pub const CAPABILITY_RECHECK: Duration = Duration::from_secs(300);
+/// How long rows stay fresh after the watcher lost contact with their host.
+pub const CUT_GRACE: Duration = Duration::from_secs(15);
+/// Upper bound of the random delay before reconnecting a socket the relay cut.
+pub const RECONNECT_JITTER_MAX: Duration = Duration::from_secs(5);
+/// First and last delay of the backoff after a refused or failed connection.
+pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
+pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Bound on one agent-control `list` or `read` on a paired host.
+pub const AGENT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on opening one event socket (capability round trip, relay allocation, upgrade).
+pub const ATTACH_TIMEOUT: Duration = Duration::from_secs(45);
+/// A socket silent for this long is dropped and reconnected. The relay cuts every session at
+/// 3600 s, so a healthy relayed socket never reaches it.
+pub const SOCKET_IDLE_LIMIT: Duration = Duration::from_secs(3660);
+/// How often an idle event socket is pinged.
+pub const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// An event socket nothing (frame or pong) was heard from for this long is dropped.
+pub const SILENCE_LIMIT: Duration = Duration::from_secs(45);
+/// How often the paired-host inventory (a local file) is re-read for hosts and their state.
+pub const HOST_REFRESH: Duration = Duration::from_secs(5);
+/// Least time between two writes of the persisted rows.
+pub const PERSIST_MIN_GAP: Duration = Duration::from_secs(5);
+/// Frames larger than this are ignored unread.
+pub const MAX_FRAME_BYTES: usize = super::client::MACHINE_EVENTS_MAX_FRAME_BYTES;
+/// File, in the daemon data directory, holding the last rows of every paired host.
+pub const SNAPSHOT_FILE_NAME: &str = "paired-fleet-snapshot.json";
+const CHANGE_CAPACITY: usize = 256;
+const SNAPSHOT_VERSION: u32 = 1;
+
+/// One paired host the watcher follows: machine grant, paired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchedHost {
+    pub host_id: String,
+    pub label: String,
+    pub online: bool,
+}
+
+/// Why a host's event socket did not open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachError {
+    /// The host does not advertise [`PANEL_SESSION_EVENTS_CAPABILITY`](crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY): poll it.
+    Unsupported,
+    /// The relay is rate limited for this long.
+    RateLimited { retry_after: Duration },
+    /// Any other failure, by its client error code.
+    Failed(String),
+}
+
+/// The text frames of one event socket; the stream ends when the socket closes.
+pub type FrameStream = Pin<Box<dyn Stream<Item = String> + Send>>;
+
+/// An open event socket.
+pub struct HostEvents {
+    /// The host's own reference host id, the only host besides `local` a frame may name.
+    pub own_host_id: Option<String>,
+    pub frames: FrameStream,
+}
+
+/// What the watcher needs from the paired hosts. The daemon's implementation goes through the
+/// paired-host service and [`MachineClient`]; tests supply a fake host.
+#[async_trait]
+pub trait FleetTransport: Send + Sync + 'static {
+    /// The paired hosts with a machine grant; `None` when the inventory could not be read.
+    async fn hosts(&self) -> Option<Vec<WatchedHost>>;
+    /// Agent-control `list` on the host: `{"sessions": [...]}`.
+    async fn list(&self, host_id: &str) -> Result<Value, String>;
+    /// Agent-control `read` of one session on the host: `{"session": {...}}`.
+    async fn read(&self, host_id: &str, session_id: &str) -> Result<Value, String>;
+    /// Opens the host's machine event socket.
+    async fn attach(&self, host_id: &str) -> Result<HostEvents, AttachError>;
+}
+
+/// One change of the watched rows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FleetChange {
+    Upserted(FleetSession),
+    Removed(SessionRef),
+}
+
+type Rows = BTreeMap<String, BTreeMap<String, FleetSession>>;
+
+/// The watched rows of every paired host and the change feed over them.
+pub struct PairedFleetWatcher {
+    rows: parking_lot::Mutex<Rows>,
+    changes: broadcast::Sender<FleetChange>,
+    dirty: tokio::sync::Notify,
+    writes: watch::Sender<u64>,
+    task: parking_lot::Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+/// Starts a watcher over `service` for one daemon, which keeps it. It runs until `alive` turns
+/// false (the daemon is gone or handed over).
+pub fn start(
+    service: PairedHostService,
+    alive: impl Fn() -> bool + Send + Sync + 'static,
+) -> Arc<PairedFleetWatcher> {
+    let watcher = PairedFleetWatcher::new();
+    let transport: Arc<dyn FleetTransport> = Arc::new(DaemonTransport {
+        service: service.clone(),
+        client: MachineClient::new(),
+    });
+    let running = Arc::clone(&watcher);
+    let task = tokio::spawn(async move {
+        let persist = service
+            .data_directory()
+            .await
+            .map(|directory| directory.join(SNAPSHOT_FILE_NAME));
+        running.run(transport, persist, Box::new(alive)).await;
+    });
+    *watcher.task.lock() = Some(task.abort_handle());
+    watcher
+}
+
+impl PairedFleetWatcher {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            rows: parking_lot::Mutex::new(BTreeMap::new()),
+            changes: broadcast::channel(CHANGE_CAPACITY).0,
+            dirty: tokio::sync::Notify::new(),
+            writes: watch::channel(0).0,
+            task: parking_lot::Mutex::new(None),
+        })
+    }
+
+    /// Runs a watcher over `transport`, persisting to `persist` when given.
+    #[cfg(test)]
+    pub(crate) fn spawn_with(
+        transport: Arc<dyn FleetTransport>,
+        persist: Option<PathBuf>,
+        alive: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let watcher = Self::new();
+        let task = tokio::spawn(Arc::clone(&watcher).run(transport, persist, Box::new(alive)));
+        *watcher.task.lock() = Some(task.abort_handle());
+        watcher
+    }
+
+    /// Every watched row, paired hosts only.
+    pub fn snapshot(&self) -> Vec<FleetSession> {
+        self.rows
+            .lock()
+            .values()
+            .flat_map(|sessions| sessions.values().cloned())
+            .collect()
+    }
+
+    /// Changes from now on. A lagged receiver should read [`Self::snapshot`] again.
+    pub fn subscribe(&self) -> broadcast::Receiver<FleetChange> {
+        self.changes.subscribe()
+    }
+
+    /// Stops watching; the rows stay readable.
+    pub fn stop(&self) {
+        if let Some(task) = self.task.lock().take() {
+            task.abort();
+        }
+    }
+
+    /// How many times the rows were written to disk.
+    #[cfg(test)]
+    pub(crate) fn persisted_writes(&self) -> watch::Receiver<u64> {
+        self.writes.subscribe()
+    }
+
+    fn emit(&self, changes: Vec<FleetChange>) {
+        if changes.is_empty() {
+            return;
+        }
+        for change in changes {
+            let _ = self.changes.send(change);
+        }
+        self.dirty.notify_one();
+    }
+
+    /// Stores `session`, announcing it unless only its read time moved.
+    fn put(&self, session: FleetSession) {
+        let id = session.session_ref.backend_session_id().to_owned();
+        let changed = {
+            let mut rows = self.rows.lock();
+            let host = rows.entry(session.host_id.clone()).or_default();
+            let changed = host.get(&id).is_none_or(|old| !same_row(old, &session));
+            if changed {
+                host.insert(id, session.clone());
+            }
+            changed
+        };
+        if changed {
+            self.emit(vec![FleetChange::Upserted(session)]);
+        }
+    }
+
+    fn has_row(&self, host_id: &str, id: &str) -> bool {
+        self.rows.lock().get(host_id).is_some_and(|sessions| sessions.contains_key(id))
+    }
+
+    /// Changes one row in place; answers the row as it was, `None` when there is none.
+    fn update(
+        &self,
+        host_id: &str,
+        id: &str,
+        change: impl FnOnce(&mut FleetSession),
+    ) -> Option<FleetSession> {
+        let (before, after) = {
+            let mut rows = self.rows.lock();
+            let row = rows.get_mut(host_id)?.get_mut(id)?;
+            let before = row.clone();
+            change(row);
+            (before, row.clone())
+        };
+        if !same_row(&before, &after) {
+            self.emit(vec![FleetChange::Upserted(after)]);
+        }
+        Some(before)
+    }
+
+    fn remove(&self, host_id: &str, id: &str) {
+        let removed = self
+            .rows
+            .lock()
+            .get_mut(host_id)
+            .and_then(|sessions| sessions.remove(id))
+            .is_some();
+        if removed {
+            self.emit(vec![FleetChange::Removed(SessionRef::new(host_id, id))]);
+        }
+    }
+
+    /// Makes `sessions` the host's whole row set.
+    fn replace_host(&self, host_id: &str, sessions: Vec<FleetSession>) {
+        let keep: HashSet<String> = sessions
+            .iter()
+            .map(|session| session.session_ref.backend_session_id().to_owned())
+            .collect();
+        let gone: Vec<String> = self
+            .rows
+            .lock()
+            .get(host_id)
+            .map(|rows| rows.keys().filter(|id| !keep.contains(*id)).cloned().collect())
+            .unwrap_or_default();
+        for id in gone {
+            self.remove(host_id, &id);
+        }
+        for session in sessions {
+            self.put(session);
+        }
+    }
+
+    fn set_stale(&self, host_id: &str) {
+        let changed: Vec<FleetChange> = {
+            let mut rows = self.rows.lock();
+            let Some(sessions) = rows.get_mut(host_id) else { return };
+            sessions
+                .values_mut()
+                .filter(|session| !session.stale)
+                .map(|session| {
+                    session.stale = true;
+                    FleetChange::Upserted(session.clone())
+                })
+                .collect()
+        };
+        self.emit(changed);
+    }
+
+    fn drop_host(&self, host_id: &str) {
+        let removed: Vec<FleetChange> = self
+            .rows
+            .lock()
+            .remove(host_id)
+            .map(|sessions| {
+                sessions
+                    .into_keys()
+                    .map(|id| FleetChange::Removed(SessionRef::new(host_id, &id)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.emit(removed);
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        transport: Arc<dyn FleetTransport>,
+        persist: Option<PathBuf>,
+        alive: Box<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        let mut tasks = JoinSet::new();
+        if let Some(path) = persist {
+            self.restore(path.clone()).await;
+            tasks.spawn(Arc::clone(&self).persist_loop(path));
+        }
+        let mut watched: HashMap<String, (watch::Sender<WatchedHost>, tokio::task::AbortHandle)> =
+            HashMap::new();
+        while alive() {
+            if let Ok(Some(hosts)) = tokio::time::timeout(HOST_REFRESH, transport.hosts()).await {
+                let current: HashSet<String> = hosts.iter().map(|host| host.host_id.clone()).collect();
+                watched.retain(|host_id, (_, task)| {
+                    let keep = current.contains(host_id);
+                    if !keep {
+                        task.abort();
+                    }
+                    keep
+                });
+                let known: Vec<String> = self.rows.lock().keys().cloned().collect();
+                for host_id in known.iter().filter(|host_id| !current.contains(*host_id)) {
+                    // A forgotten or revoked host is no longer part of the fleet.
+                    self.drop_host(host_id);
+                }
+                for host in hosts {
+                    if let Some((sender, _)) = watched.get(&host.host_id) {
+                        sender.send_if_modified(|old| {
+                            let modified = *old != host;
+                            *old = host;
+                            modified
+                        });
+                        continue;
+                    }
+                    let host_id = host.host_id.clone();
+                    let (sender, receiver) = watch::channel(host);
+                    let task = tasks.spawn(
+                        HostTask::new(Arc::clone(&self), Arc::clone(&transport), receiver).run(),
+                    );
+                    watched.insert(host_id, (sender, task));
+                }
+            }
+            while tasks.try_join_next().is_some() {}
+            tokio::time::sleep(HOST_REFRESH).await;
+        }
+    }
+
+    async fn restore(&self, path: PathBuf) {
+        let loaded = crate::ipc::run_blocking(move || match std::fs::read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice::<PersistedFleet>(&bytes).ok()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(crate::ipc::IpcError::internal(error.to_string())),
+        })
+        .await;
+        let persisted = match loaded {
+            Ok(Some(persisted)) if persisted.version == SNAPSHOT_VERSION => persisted,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(%error, "the persisted paired fleet was not read");
+                return;
+            }
+        };
+        for (host_id, sessions) in persisted.hosts {
+            for mut session in sessions {
+                // Only rows that belong to the host they were filed under come back, and never
+                // as fresh: nothing has been heard from the host in this run yet.
+                if session.host_id == host_id && session.session_ref.host_id() == host_id {
+                    session.stale = true;
+                    self.put(session);
+                }
+            }
+        }
+    }
+
+    async fn persist_loop(self: Arc<Self>, path: PathBuf) {
+        loop {
+            self.dirty.notified().await;
+            let persisted = PersistedFleet {
+                version: SNAPSHOT_VERSION,
+                hosts: self
+                    .rows
+                    .lock()
+                    .iter()
+                    .map(|(host_id, sessions)| (host_id.clone(), sessions.values().cloned().collect()))
+                    .collect(),
+            };
+            let target = path.clone();
+            if let Err(error) = crate::ipc::run_blocking(move || write_snapshot(&target, &persisted)).await {
+                tracing::warn!(%error, "the paired fleet was not persisted");
+            }
+            self.writes.send_modify(|count| *count += 1);
+            tokio::time::sleep(PERSIST_MIN_GAP).await;
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedFleet {
+    version: u32,
+    hosts: BTreeMap<String, Vec<FleetSession>>,
+}
+
+fn write_snapshot(path: &Path, persisted: &PersistedFleet) -> Result<(), crate::ipc::IpcError> {
+    let internal = |error: std::io::Error| crate::ipc::IpcError::internal(error.to_string());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(internal)?;
+    }
+    let bytes = serde_json::to_vec(persisted)
+        .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
+    let staged = path.with_extension("json.tmp");
+    std::fs::write(&staged, bytes).map_err(internal)?;
+    std::fs::rename(&staged, path).map_err(internal)
+}
+
+/// Equal apart from the time the row was read.
+fn same_row(old: &FleetSession, new: &FleetSession) -> bool {
+    old.updated_at_ms == new.updated_at_ms && old == new || {
+        let mut new = new.clone();
+        new.updated_at_ms = old.updated_at_ms;
+        *old == new
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
+}
+
+async fn sleep_until_some(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn jitter() -> Duration {
+    use rand::Rng;
+    let millis = u64::try_from(RECONNECT_JITTER_MAX.as_millis()).unwrap_or(u64::MAX);
+    Duration::from_millis(rand::thread_rng().gen_range(0..=millis))
+}
+
+/// Whether a session ref's host part names the watched host itself.
+fn names_this_host(host_id: &str, own_host_id: Option<&str>) -> bool {
+    host_id == crate::remote::reference_chat::files::REFERENCE_LOCAL_HOST_ID
+        || own_host_id == Some(host_id)
+}
+
+/// The session ids of a complete inventory boundary, `None` for a partial or unreadable one.
+fn boundary_sessions(frame: &Value) -> Option<HashSet<String>> {
+    let payload = frame.get("payload")?;
+    if payload.get("completeness").and_then(Value::as_str) != Some("complete") {
+        return None;
+    }
+    let sessions = payload.get("sessions")?;
+    if sessions.get("completeness").and_then(Value::as_str) != Some("complete") {
+        return None;
+    }
+    sessions
+        .get("sessions")?
+        .as_array()?
+        .iter()
+        .map(|session| {
+            session
+                .pointer("/target/sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Applies a slim `panel.session` frame to its row: state, timestamps, read flag, and a prompt
+/// that went away. A new prompt id is left to the read the caller issues.
+fn apply_slim(row: &mut FleetSession, frame: &Value, now_ms: i64) {
+    if let Some(state) = frame.get("state").and_then(Value::as_str) {
+        if matches!(state, "working" | "blocked" | "idle" | "unknown") {
+            state.clone_into(&mut row.state);
+        }
+    }
+    if let Some(source) = frame.get("stateSource").and_then(Value::as_str) {
+        if !source.is_empty() {
+            source.clone_into(&mut row.state_source);
+        }
+    }
+    // A key that is present sets the field, `null` included; an absent key leaves it.
+    let millis = |key: &str| frame.get(key).map(Value::as_i64);
+    if let Some(value) = millis("stateSince") {
+        row.state_since_ms = value;
+    }
+    if let Some(value) = millis("screenChangedAt") {
+        row.screen_changed_at_ms = value;
+    }
+    if let Some(value) = millis("completedAtMs") {
+        row.completed_at_ms = value;
+    }
+    if let Some(value) = millis("lastSeenAtMs") {
+        row.last_seen_at_ms = value;
+    }
+    if let Some(value) = millis("leaseExpiresAtMs") {
+        row.lease_expires_at_ms = value;
+    }
+    if frame.get("promptId").is_some_and(Value::is_null) {
+        row.pending_prompt = None;
+    }
+    let read = frame.get("read").and_then(Value::as_bool);
+    if let Some(attention) = row.attention.as_mut() {
+        let axes = &mut attention.axes;
+        axes.activity = match row.state.as_str() {
+            "working" => AttentionActivity::Working,
+            "blocked" | "idle" => AttentionActivity::Stopped,
+            _ => AttentionActivity::Unknown,
+        };
+        if let Some(read) = read {
+            axes.read = if read { AttentionRead::Read } else { AttentionRead::Unread };
+        }
+        if frame.get("completedAtMs").is_some() {
+            axes.completion = if row.completed_at_ms.is_some() {
+                AttentionCompletion::Reported
+            } else {
+                AttentionCompletion::None
+            };
+        }
+        if row.pending_prompt.is_none()
+            && matches!(axes.demand, AttentionDemand::Question | AttentionDemand::Approval)
+        {
+            axes.demand = AttentionDemand::None;
+        }
+        attention.group = attention_group(axes);
+    }
+    row.updated_at_ms = now_ms;
+    row.stale = false;
+}
+
+/// A session on the host's socket, rewritten to the inventory's host id and label.
+fn remap(mut session: FleetSession, host: &WatchedHost) -> FleetSession {
+    let id = session.session_ref.backend_session_id().to_owned();
+    session.session_ref = SessionRef::new(&host.host_id, &id);
+    session.host_id.clone_from(&host.host_id);
+    session.host_label.clone_from(&host.label);
+    session.stale = false;
+    session
+}
+
+/// Agent-control entries of `host` as rows, under the inventory host id and label.
+fn rows_of(host: &WatchedHost, sessions: Vec<Value>) -> Vec<FleetSession> {
+    let labels = HashMap::from([(host.host_id.clone(), host.label.clone())]);
+    merge_sessions(
+        &labels,
+        &[InventoryEntry {
+            host_id: host.host_id.clone(),
+            sessions,
+            error: None,
+            stale: false,
+        }],
+        now_ms(),
+    )
+}
+
+enum Next {
+    /// The host has no `panel.session` events: poll it.
+    Unsupported,
+    /// Try again after this long.
+    Wait(Duration),
+}
+
+/// One session read in flight: whether a frame for the session arrived while it ran (so its
+/// answer may be older than that frame) and whether the session went away meanwhile.
+struct InFlight {
+    again: bool,
+    cancelled: bool,
+}
+
+type ReadDone = (String, Result<Value, String>);
+
+struct HostTask {
+    watcher: Arc<PairedFleetWatcher>,
+    transport: Arc<dyn FleetTransport>,
+    host: watch::Receiver<WatchedHost>,
+    backoff: Duration,
+    /// When contact with the host was lost; rows go stale [`CUT_GRACE`] later.
+    lost_at: Option<Instant>,
+    stale: bool,
+    reads: JoinSet<ReadDone>,
+    inflight: HashMap<String, InFlight>,
+}
+
+impl HostTask {
+    fn new(
+        watcher: Arc<PairedFleetWatcher>,
+        transport: Arc<dyn FleetTransport>,
+        host: watch::Receiver<WatchedHost>,
+    ) -> Self {
+        Self {
+            watcher,
+            transport,
+            host,
+            backoff: BACKOFF_MIN,
+            lost_at: None,
+            stale: false,
+            reads: JoinSet::new(),
+            inflight: HashMap::new(),
+        }
+    }
+
+    fn host(&self) -> WatchedHost {
+        self.host.borrow().clone()
+    }
+
+    async fn run(mut self) {
+        // While polling: when the event socket is tried again.
+        let mut polling_until: Option<Instant> = None;
+        loop {
+            if !self.host.borrow().online {
+                self.offline();
+                if self.host.wait_for(|host| host.online).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            match polling_until {
+                Some(recheck) if Instant::now() < recheck => {
+                    if !self.seed().await {
+                        self.lost();
+                    }
+                    self.pause(FALLBACK_POLL_INTERVAL).await;
+                }
+                _ => match self.connect().await {
+                    Next::Unsupported => {
+                        polling_until = Some(Instant::now() + CAPABILITY_RECHECK);
+                    }
+                    Next::Wait(delay) => {
+                        polling_until = None;
+                        self.pause(delay).await;
+                    }
+                },
+            }
+        }
+    }
+
+    fn offline(&mut self) {
+        self.lost();
+        if !self.stale {
+            self.go_stale();
+        }
+    }
+
+    fn lost(&mut self) {
+        self.lost_at.get_or_insert_with(Instant::now);
+        self.reads = JoinSet::new();
+        self.inflight.clear();
+    }
+
+    fn go_stale(&mut self) {
+        self.watcher.set_stale(&self.host.borrow().host_id);
+        self.stale = true;
+    }
+
+    fn stale_deadline(&self) -> Option<Instant> {
+        if self.stale {
+            None
+        } else {
+            self.lost_at.map(|lost| lost + CUT_GRACE)
+        }
+    }
+
+    fn next_backoff(&mut self) -> Duration {
+        let delay = self.backoff;
+        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+        delay
+    }
+
+    /// Waits `delay`, marking the rows stale when the grace runs out meanwhile. Returns early
+    /// when the host goes offline or away.
+    async fn pause(&mut self, delay: Duration) {
+        let until = Instant::now() + delay;
+        loop {
+            let stale_at = self.stale_deadline();
+            tokio::select! {
+                () = tokio::time::sleep_until(until) => return,
+                () = sleep_until_some(stale_at) => self.go_stale(),
+                changed = self.host.changed() => {
+                    if changed.is_err() || !self.host.borrow().online {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Awaits `work`, marking the rows stale when the grace runs out meanwhile.
+    async fn guarded<T>(&mut self, work: impl Future<Output = T>) -> T {
+        tokio::pin!(work);
+        loop {
+            let stale_at = self.stale_deadline();
+            tokio::select! {
+                output = &mut work => return output,
+                () = sleep_until_some(stale_at) => self.go_stale(),
+            }
+        }
+    }
+
+    /// Reads the host's whole list and makes it the host's rows. False when it failed.
+    async fn seed(&mut self) -> bool {
+        let host = self.host();
+        let transport = Arc::clone(&self.transport);
+        let listed = self
+            .guarded(tokio::time::timeout(AGENT_CALL_TIMEOUT, transport.list(&host.host_id)))
+            .await;
+        let Ok(Ok(value)) = listed else { return false };
+        let Some(sessions) = value.get("sessions").and_then(Value::as_array) else {
+            return false;
+        };
+        self.watcher.replace_host(&host.host_id, rows_of(&host, sessions.clone()));
+        self.lost_at = None;
+        self.stale = false;
+        true
+    }
+
+    /// One event socket, from opening it to its close.
+    async fn connect(&mut self) -> Next {
+        let host_id = self.host().host_id;
+        let transport = Arc::clone(&self.transport);
+        let attached = self
+            .guarded(tokio::time::timeout(ATTACH_TIMEOUT, transport.attach(&host_id)))
+            .await;
+        let events = match attached {
+            Ok(Ok(events)) => events,
+            Ok(Err(AttachError::Unsupported)) => return Next::Unsupported,
+            Ok(Err(AttachError::RateLimited { retry_after })) => {
+                self.lost();
+                let backoff = self.next_backoff();
+                return Next::Wait(retry_after.max(backoff));
+            }
+            Ok(Err(AttachError::Failed(code))) => {
+                tracing::debug!(host_id = %host_id, %code, "paired host event socket did not open");
+                self.lost();
+                return Next::Wait(self.next_backoff());
+            }
+            Err(_) => {
+                tracing::debug!(host_id = %host_id, "paired host event socket open timed out");
+                self.lost();
+                return Next::Wait(self.next_backoff());
+            }
+        };
+        let HostEvents { own_host_id, mut frames } = events;
+        let own_host_id = own_host_id.as_deref();
+        // Seeded at the socket's first inventory boundary: from there on, every change reaches
+        // this socket, and a close counts as a cut rather than a refusal.
+        let mut established = false;
+        let mut boundary: Option<HashSet<String>> = None;
+        loop {
+            let stale_at = self.stale_deadline();
+            let reading = !self.reads.is_empty();
+            tokio::select! {
+                frame = tokio::time::timeout(SOCKET_IDLE_LIMIT, frames.next()) => match frame {
+                    Ok(Some(text)) => {
+                        if !self.apply(&text, own_host_id, &mut established, &mut boundary).await {
+                            self.lost();
+                            return Next::Wait(self.next_backoff());
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                },
+                Some(done) = self.reads.join_next(), if reading => self.finished_read(done),
+                () = sleep_until_some(stale_at) => self.go_stale(),
+                changed = self.host.changed() => {
+                    if changed.is_err() || !self.host.borrow().online {
+                        return Next::Wait(Duration::ZERO);
+                    }
+                }
+            }
+        }
+        self.lost();
+        if established {
+            self.backoff = BACKOFF_MIN;
+            Next::Wait(jitter())
+        } else {
+            // Closed before its boundary: the host or the relay had no room for it.
+            Next::Wait(self.next_backoff())
+        }
+    }
+
+    /// Applies one frame. False when the seed it triggered failed.
+    async fn apply(
+        &mut self,
+        text: &str,
+        own_host_id: Option<&str>,
+        established: &mut bool,
+        boundary: &mut Option<HashSet<String>>,
+    ) -> bool {
+        if text.len() > MAX_FRAME_BYTES {
+            return true;
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(text) else { return true };
+        match frame.get("type").and_then(Value::as_str) {
+            Some("inventoryInvalidated") if frame.get("reason").is_some() => {
+                if !*established {
+                    if !self.seed().await {
+                        return false;
+                    }
+                    *established = true;
+                    self.backoff = BACKOFF_MIN;
+                }
+                if let Some(current) = boundary_sessions(&frame) {
+                    if let Some(previous) = boundary.replace(current.clone()) {
+                        for id in previous.difference(&current) {
+                            self.forget(id);
+                        }
+                    }
+                }
+                true
+            }
+            Some("panel.resync") if *established => self.seed().await,
+            Some("sessionExited") => {
+                if let Some(id) = frame.get("sessionId").and_then(Value::as_str) {
+                    self.forget(id);
+                }
+                true
+            }
+            Some("panel.session") => {
+                // Bound outside the macro: its expansion imports tracing's own `Value`.
+                let session_ref = frame.get("sessionRef").and_then(Value::as_str).unwrap_or("");
+                let sequence = frame.get("sequence").and_then(Value::as_u64);
+                let state = frame.get("state").and_then(Value::as_str).unwrap_or("");
+                tracing::info!(
+                    target: "ferryx::panel_latency",
+                    stage = "watcher_recv",
+                    %session_ref,
+                    sequence,
+                    %state,
+                    unix_ms = now_ms(),
+                );
+                self.panel_session(&frame, own_host_id);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.watcher.remove(&self.host.borrow().host_id, id);
+        if let Some(flight) = self.inflight.get_mut(id) {
+            flight.cancelled = true;
+        }
+    }
+
+    fn panel_session(&mut self, frame: &Value, own_host_id: Option<&str>) {
+        let Some(reference) = frame
+            .get("sessionRef")
+            .and_then(Value::as_str)
+            .and_then(|raw| SessionRef::parse(raw).ok())
+        else {
+            return;
+        };
+        if !names_this_host(reference.host_id(), own_host_id) {
+            return;
+        }
+        let id = reference.backend_session_id().to_owned();
+        let host = self.host();
+        if let Some(session) = frame
+            .get("session")
+            .and_then(|session| serde_json::from_value::<FleetSession>(session.clone()).ok())
+            .filter(|session| {
+                session.session_ref.backend_session_id() == id
+                    && names_this_host(session.session_ref.host_id(), own_host_id)
+            })
+        {
+            self.watcher.put(remap(session, &host));
+            return;
+        }
+        let prompt = frame.get("promptId").and_then(Value::as_str).map(str::to_owned);
+        let now = now_ms();
+        match self.watcher.update(&host.host_id, &id, |row| apply_slim(row, frame, now)) {
+            Some(before) => {
+                let before = before.pending_prompt.map(|pending| pending.prompt_id);
+                // A read in flight answers with the state it saw; a frame after it needs another.
+                if self.inflight.contains_key(&id) || (prompt.is_some() && prompt != before) {
+                    self.request_read(&id);
+                }
+            }
+            None => self.request_read(&id),
+        }
+    }
+
+    fn request_read(&mut self, id: &str) {
+        match self.inflight.get_mut(id) {
+            Some(flight) => {
+                flight.cancelled = false;
+                flight.again = true;
+            }
+            None => self.start_read(id),
+        }
+    }
+
+    fn start_read(&mut self, id: &str) {
+        self.inflight.insert(
+            id.to_owned(),
+            InFlight {
+                again: false,
+                cancelled: false,
+            },
+        );
+        let transport = Arc::clone(&self.transport);
+        let host_id = self.host().host_id;
+        let id = id.to_owned();
+        self.reads.spawn(async move {
+            let read = tokio::time::timeout(AGENT_CALL_TIMEOUT, transport.read(&host_id, &id))
+                .await
+                .unwrap_or_else(|_| Err("TIMEOUT".to_owned()));
+            (id, read)
+        });
+    }
+
+    fn finished_read(&mut self, done: Result<ReadDone, tokio::task::JoinError>) {
+        let Ok((id, read)) = done else { return };
+        let Some(flight) = self.inflight.remove(&id) else { return };
+        if flight.cancelled {
+            return;
+        }
+        let host = self.host();
+        // A frame applied while the read ran is newer than its answer: the answer may only fill
+        // a row the watcher does not have yet, and a fresh read follows.
+        if flight.again && self.watcher.has_row(&host.host_id, &id) {
+            self.start_read(&id);
+            return;
+        }
+        if let Ok(value) = read {
+            let entry = value.get("session").cloned().unwrap_or(value);
+            if let Some(session) = rows_of(&host, vec![entry]).into_iter().next() {
+                if session.session_ref.backend_session_id() == id {
+                    self.watcher.put(session);
+                }
+            }
+        }
+        if flight.again {
+            self.start_read(&id);
+        }
+    }
+}
+
+/// The daemon's transport: the paired-host inventory and [`MachineClient`].
+struct DaemonTransport {
+    service: PairedHostService,
+    client: MachineClient,
+}
+
+impl DaemonTransport {
+    async fn host(&self, host_id: &str) -> Result<super::inventory::HostView, String> {
+        self.service
+            .list()
+            .await
+            .map_err(|error| error.code)?
+            .into_iter()
+            .find(|host| host.host_id == host_id && super::client::is_probe_target(host))
+            .ok_or_else(|| "HOST_UNAVAILABLE".to_owned())
+    }
+
+    async fn agent(
+        &self,
+        host_id: &str,
+        op: crate::agent_control::AgentControlOp,
+    ) -> Result<Value, String> {
+        let host = self.host(host_id).await?;
+        let response = self
+            .client
+            .execute(
+                &self.service,
+                OperationRequest {
+                    host_id: host.host_id,
+                    generation: host.generation,
+                    operation: Operation::AgentControl { op, fence: None },
+                },
+            )
+            .await
+            .map_err(|error| error.code)?;
+        match response.result {
+            OperationResult::AgentControl(value) => Ok(value),
+            _ => Err("PAIRED_HOST_INVALID_RESPONSE".to_owned()),
+        }
+    }
+}
+
+#[async_trait]
+impl FleetTransport for DaemonTransport {
+    async fn hosts(&self) -> Option<Vec<WatchedHost>> {
+        let hosts = self.service.list().await.ok()?;
+        Some(
+            hosts
+                .into_iter()
+                .filter(super::client::is_probe_target)
+                .map(|host| WatchedHost {
+                    online: host.online && host.unavailable_reason.is_none(),
+                    label: host.display_label,
+                    host_id: host.host_id,
+                })
+                .collect(),
+        )
+    }
+
+    async fn list(&self, host_id: &str) -> Result<Value, String> {
+        self.agent(host_id, crate::agent_control::AgentControlOp::List).await
+    }
+
+    async fn read(&self, host_id: &str, session_id: &str) -> Result<Value, String> {
+        self.agent(
+            host_id,
+            crate::agent_control::AgentControlOp::Read {
+                session_id: session_id.to_owned(),
+            },
+        )
+        .await
+    }
+
+    async fn attach(&self, host_id: &str) -> Result<HostEvents, AttachError> {
+        let host = self.host(host_id).await.map_err(AttachError::Failed)?;
+        match self
+            .client
+            .attach_machine_events(&self.service, host.host_id.clone(), host.generation)
+            .await
+        {
+            Ok(events) => Ok(HostEvents {
+                own_host_id: events.reference_host_id.clone(),
+                frames: text_frames(events),
+            }),
+            Err(error) => Err(attach_error(error.code, &host.relay_origin)),
+        }
+    }
+}
+
+/// What a failed event-socket open means for the watcher. A host without
+/// panel-session events is polled; a rate-limited relay is left alone for as long as its own 429
+/// gate stays closed, so nothing here parses `Retry-After`.
+fn attach_error(code: String, relay_origin: &str) -> AttachError {
+    match code.as_str() {
+        "PAIRED_HOST_CAPABILITY_UNAVAILABLE" => AttachError::Unsupported,
+        "RATE_LIMITED" => AttachError::RateLimited {
+            retry_after: super::secure_http::rate_limit_remaining(
+                &crate::remote::relay_client::live_relay_url(relay_origin),
+            )
+            .unwrap_or(BACKOFF_MIN),
+        },
+        _ => AttachError::Failed(code),
+    }
+}
+
+/// The text frames of a machine event socket. The lease rides along, so a forget or re-pair of
+/// the host ends the stream.
+fn text_frames(events: super::client::PairedMachineEvents) -> FrameStream {
+    let super::client::PairedMachineEvents { socket, lease, .. } = events;
+    let cancelled = lease.cancellation();
+    live_text_frames(socket, lease, cancelled)
+}
+
+/// Reads text frames off `socket`, pinging it every [`PING_INTERVAL`]. A socket nothing has
+/// been heard from for [`SILENCE_LIMIT`] (a half-open route) ends the stream, so the watcher
+/// reconnects and its rows go stale after [`CUT_GRACE`] if the host stays unreachable.
+fn live_text_frames<S, K>(
+    socket: S,
+    keep: K,
+    cancelled: watch::Receiver<bool>,
+) -> FrameStream
+where
+    S: Stream<Item = Result<tungstenite::Message, tungstenite::Error>>
+        + futures_util::Sink<tungstenite::Message>
+        + Unpin
+        + Send
+        + 'static,
+    K: Send + 'static,
+{
+    use futures_util::SinkExt;
+    use tungstenite::Message;
+    let heard = Instant::now();
+    Box::pin(futures_util::stream::unfold(
+        (socket, keep, cancelled, heard),
+        |(mut socket, keep, mut cancelled, mut heard)| async move {
+            loop {
+                let ping_at = heard + PING_INTERVAL;
+                let woke = tokio::select! { biased;
+                    _ = cancelled.wait_for(|cancelled| *cancelled) => None,
+                    message = socket.next() => Some(Some(message)),
+                    () = tokio::time::sleep_until(ping_at.max(Instant::now())) => Some(None),
+                };
+                let message = match woke {
+                    None => return None,
+                    Some(Some(message)) => message,
+                    Some(None) => {
+                        if heard.elapsed() >= SILENCE_LIMIT {
+                            return None;
+                        }
+                        let ping = socket.send(Message::Ping(Vec::new().into()));
+                        if !matches!(tokio::time::timeout(PING_INTERVAL, ping).await, Ok(Ok(()))) {
+                            return None;
+                        }
+                        // Next wake: the silence deadline, unless a frame arrives first.
+                        tokio::select! { biased;
+                            _ = cancelled.wait_for(|cancelled| *cancelled) => return None,
+                            message = socket.next() => message,
+                            () = tokio::time::sleep_until(heard + SILENCE_LIMIT) => return None,
+                        }
+                    }
+                };
+                heard = Instant::now();
+                match message {
+                    Some(Ok(Message::Text(text))) => {
+                        return Some((text.to_string(), (socket, keep, cancelled, heard)));
+                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => return None,
+                    Some(Ok(_)) => {}
+                }
+            }
+        },
+    ))
+}
+
+#[cfg(test)]
+#[path = "fleet_watcher_tests.rs"]
+mod fleet_watcher_tests;

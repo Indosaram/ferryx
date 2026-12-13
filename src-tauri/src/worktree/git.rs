@@ -1363,6 +1363,167 @@ pub fn git_branch_is_ancestor_of_head(
     git_merge_base_is_ancestor(repo_root, branch, "HEAD")
 }
 
+pub fn git_worktree_lock(repo: &Path, path: &Path, reason: &str) -> Result<(), WorktreeError> {
+    validate_git_value(reason, "Lock reason")?;
+    let path = validate_git_path_argument(path)?;
+    run_git(repo, &["worktree", "lock", "--reason", reason, "--", &path])?;
+    Ok(())
+}
+
+pub fn git_worktree_unlock(repo: &Path, path: &Path) -> Result<(), WorktreeError> {
+    let path = validate_git_path_argument(path)?;
+    run_git(repo, &["worktree", "unlock", "--", &path])?;
+    Ok(())
+}
+
+pub fn git_worktree_move(repo: &Path, from: &Path, to: &Path) -> Result<(), WorktreeError> {
+    let from_arg = validate_git_path_argument(from)?;
+    let to_arg = validate_git_path_argument(to)?;
+    match run_git(repo, &["worktree", "move", "--", &from_arg, &to_arg]) {
+        Ok(_) => Ok(()),
+        // Git refuses to move a checkout that contains submodules; relocate it by hand.
+        Err(WorktreeError::GitError { stderr, .. })
+            if stderr.to_ascii_lowercase().contains("submodule") =>
+        {
+            relocate_worktree_with_submodules(repo, from, to)
+        }
+        Err(error) => {
+            #[cfg(windows)]
+            if let WorktreeError::GitError { stderr, .. } = &error {
+                let message = stderr.to_ascii_lowercase();
+                if message.contains("permission denied") || message.contains("access is denied")
+                    || message.contains("sharing violation") {
+                    return Err(WorktreeError::RetirementHandleBusy { path: from.to_path_buf() });
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Moves a linked worktree Git will not move because it contains submodules: renames the
+/// directory, then points the admin `gitdir`, the checkout's `.git` file and every initialized
+/// submodule's `.git` file and `core.worktree` at the new location. A failure after the rename
+/// moves the directory back and restores every rewritten file.
+fn relocate_worktree_with_submodules(repo: &Path, from: &Path, to: &Path) -> Result<(), WorktreeError> {
+    let admin = PathBuf::from(run_git(from, &["rev-parse", "--absolute-git-dir"])?.trim());
+    if admin.parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new("worktrees")) {
+        return Err(WorktreeError::InvalidPath {
+            path: from.to_path_buf(),
+            reason: "Only linked worktrees can be relocated".into(),
+        });
+    }
+    if !to.parent().is_some_and(Path::is_dir) {
+        return Err(WorktreeError::InvalidPath {
+            path: to.to_path_buf(),
+            reason: "Relocation target parent does not exist".into(),
+        });
+    }
+    if to.try_exists()? {
+        return Err(WorktreeError::WorktreeAlreadyExists { path: to.to_path_buf() });
+    }
+    let mut submodules = Vec::new();
+    collect_submodules(from, Path::new(""), &mut submodules)?;
+    // Contents before the move, keyed by where each file lives once a rollback renames back.
+    let mut backups = vec![
+        (admin.join("gitdir"), std::fs::read(admin.join("gitdir"))?),
+        (from.join(".git"), std::fs::read(from.join(".git"))?),
+    ];
+    for (rel, gitdir) in &submodules {
+        backups.push((from.join(rel).join(".git"), std::fs::read(from.join(rel).join(".git"))?));
+        backups.push((gitdir.join("config"), std::fs::read(gitdir.join("config"))?));
+    }
+    std::fs::rename(from, to).map_err(|error| relocation_rename_error(error, from))?;
+    let rewrite = || -> Result<(), WorktreeError> {
+        std::fs::write(admin.join("gitdir"), format!("{}\n", git_path_text(&to.join(".git"))))?;
+        std::fs::write(to.join(".git"), format!("gitdir: {}\n", git_path_text(&admin)))?;
+        for (rel, gitdir) in &submodules {
+            let dir = to.join(rel);
+            std::fs::write(dir.join(".git"), format!("gitdir: {}\n", git_path_text(gitdir)))?;
+            let config = git_path_text(&gitdir.join("config"));
+            match run_git(repo, &["config", "--file", &config, "--get", "core.worktree"]) {
+                Ok(_) => {
+                    run_git(repo, &["config", "--file", &config, "core.worktree", &git_path_text(&dir)])?;
+                }
+                Err(WorktreeError::GitError { code: Some(1), .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    };
+    let Err(error) = rewrite() else { return Ok(()) };
+    let rollback = || -> std::io::Result<()> {
+        std::fs::rename(to, from)?;
+        for (path, bytes) in &backups {
+            std::fs::write(path, bytes)?;
+        }
+        Ok(())
+    };
+    Err(match rollback() {
+        Ok(()) => error,
+        Err(rollback) => WorktreeError::Io(std::io::Error::other(format!(
+            "{error}; rolling back the relocation of '{}' failed: {rollback}",
+            from.display()
+        ))),
+    })
+}
+
+fn relocation_rename_error(error: std::io::Error, from: &Path) -> WorktreeError {
+    // ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION: another process holds a handle inside.
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(5 | 32)) {
+        return WorktreeError::RetirementHandleBusy { path: from.to_path_buf() };
+    }
+    if error.kind() == std::io::ErrorKind::CrossesDevices {
+        return WorktreeError::InvalidPath {
+            path: from.to_path_buf(),
+            reason: "A worktree can only be relocated within one volume".into(),
+        };
+    }
+    WorktreeError::Io(error)
+}
+
+/// Every initialized submodule below `checkout` (recursively) as (path relative to the
+/// top-level checkout, absolute submodule git dir).
+fn collect_submodules(checkout: &Path, rel: &Path, out: &mut Vec<(PathBuf, PathBuf)>)
+    -> Result<(), WorktreeError> {
+    let listing = run_git(checkout, &["ls-files", "--stage", "-z"])?;
+    for entry in listing.split('\0') {
+        let Some((meta, path)) = entry.split_once('\t') else { continue };
+        if !meta.starts_with("160000 ") { continue; }
+        let dir = checkout.join(path);
+        let marker = dir.join(".git");
+        if !std::fs::symlink_metadata(&marker).is_ok_and(|info| info.is_file()) { continue; }
+        let pointer = std::fs::read_to_string(&marker)?;
+        let gitdir = pointer.trim().strip_prefix("gitdir:").ok_or_else(|| {
+            WorktreeError::ParseError(format!("Invalid gitdir pointer in '{}'", marker.display()))
+        })?;
+        let gitdir = lexical_normalize(&dir.join(gitdir.trim()));
+        if out.iter().any(|(_, known)| known == &gitdir) { continue; }
+        let child = rel.join(path);
+        out.push((child.clone(), gitdir));
+        collect_submodules(&dir, &child, out)?;
+    }
+    Ok(())
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => { normalized.pop(); }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn git_path_text(path: &Path) -> String {
+    let text = strip_verbatim_prefix(&path.to_string_lossy());
+    if cfg!(windows) { text.replace('\\', "/") } else { text }
+}
+
 pub fn git_worktree_remove(
     repo_root: &Path,
     worktree_path: &Path,

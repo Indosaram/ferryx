@@ -256,10 +256,11 @@ async fn a_new_escalation_with_no_focused_client_sends_one_push_with_a_deep_link
     assert_eq!(payload["url"], "/?panel=decision&session=mac%3As1");
     for key in payload.as_object().unwrap().keys() {
         assert!(
-            ["agent_id", "agent_name", "worktree", "state", "title", "body", "url"].contains(&key.as_str()),
+            ["agent_id", "agent_name", "worktree", "state", "title", "body", "url", "loudness"].contains(&key.as_str()),
             "unexpected payload field {key}"
         );
     }
+    assert_eq!(payload["loudness"], "timeSensitive", "a decision is time-sensitive by default");
 }
 
 #[tokio::test]
@@ -687,7 +688,11 @@ fn preferences_update_only_the_callers_subscriptions() {
     };
     store.subscribe("d1", sub("http://127.0.0.1:1/a")).unwrap();
     store.subscribe("d2", sub("http://127.0.0.1:1/b")).unwrap();
-    let prefs = PushPreferences { phone_needs_input: Some(false), phone_finished_mode: Some(FinishedMode::EveryTurn) };
+    let prefs = PushPreferences {
+        phone_needs_input: Some(false),
+        phone_finished_mode: Some(FinishedMode::EveryTurn),
+        ..Default::default()
+    };
     assert_eq!(store.set_preferences("d1", &prefs).unwrap(), 1);
     let d1 = &store.for_device("d1")[0];
     assert!(!d1.needs_input);
@@ -797,7 +802,7 @@ fn concurrent_web_push_and_apns_writes_do_not_deadlock() {
                         },
                     )
                     .unwrap();
-                store.set_preferences("web", &PushPreferences { phone_needs_input: Some(round % 2 == 0), phone_finished_mode: None }).unwrap();
+                store.set_preferences("web", &PushPreferences { phone_needs_input: Some(round % 2 == 0), ..Default::default() }).unwrap();
             }
             let _ = done.send("web");
         })
@@ -983,7 +988,7 @@ async fn preferences_reach_the_apns_row_and_persist() {
     let updated = state
         .push
         .store
-        .set_preferences(&device, &PushPreferences { phone_needs_input: Some(false), phone_finished_mode: None })
+        .set_preferences(&device, &PushPreferences { phone_needs_input: Some(false), ..Default::default() })
         .unwrap();
     assert_eq!(updated, 1, "the APNs row counts as one subscription");
     assert!(!state.push.store.list_apns()[0].needs_input);
@@ -1128,4 +1133,209 @@ async fn a_settled_phone_goal_sends_one_report_push_unless_the_panel_is_shown() 
     state.set_panel_visible("phone", true);
     assert_eq!(state.push_goal_report(&notice, Instant::now()).await, 0, "the panel is shown");
     assert!(mock.received().is_empty());
+}
+
+fn stored(needs_input: bool, finished_mode: FinishedMode, error_enabled: bool) -> StoredSubscription {
+    StoredSubscription {
+        device_id: "d".into(),
+        endpoint: "https://fcm.googleapis.com/x".into(),
+        keys: PushSubscriptionKeys { p256dh: "k".into(), auth: "a".into() },
+        needs_input,
+        finished_mode,
+        error_enabled,
+        loudness: LoudnessOverrides::default(),
+    }
+}
+
+#[test]
+fn finished_pushes_follow_the_finished_mode_and_errors_default_on() {
+    assert_eq!(FinishedMode::default(), FinishedMode::LongTurns, "the default never changes");
+    let long = Some(LONG_TURN.as_millis() as u64);
+    let short = Some(LONG_TURN.as_millis() as u64 - 1);
+    let off = stored(true, FinishedMode::Off, true);
+    for turn in [None, short, long] {
+        assert!(!PushKind::Finished.wanted_by(&off, turn), "Off emits no finished push");
+    }
+    let long_turns = stored(true, FinishedMode::LongTurns, true);
+    assert!(!PushKind::Finished.wanted_by(&long_turns, short), "a short turn is not long");
+    assert!(!PushKind::Finished.wanted_by(&long_turns, None), "an unmeasured turn is not long");
+    assert!(PushKind::Finished.wanted_by(&long_turns, long));
+    let every = stored(false, FinishedMode::EveryTurn, true);
+    assert!(PushKind::Finished.wanted_by(&every, short) && PushKind::Finished.wanted_by(&every, None));
+    assert!(!PushKind::Decision.wanted_by(&every, None), "needs-input still gates decisions");
+    assert!(PushKind::Error.wanted_by(&every, None));
+    assert!(!PushKind::Error.wanted_by(&stored(true, FinishedMode::EveryTurn, false), None));
+    // An older stored subscription has no error switch: errors are on.
+    let old: StoredSubscription = serde_json::from_value(serde_json::json!({
+        "deviceId": "d", "endpoint": "https://fcm.googleapis.com/x", "keys": {"p256dh": "k", "auth": "a"},
+        "needsInput": true, "finishedMode": "longTurns"
+    }))
+    .unwrap();
+    assert!(old.error_enabled);
+    assert_eq!(old.loudness, LoudnessOverrides::default());
+}
+
+#[test]
+fn loudness_preferences_change_loudness_only_and_survive_a_resubscribe() {
+    let store = PushStore::new();
+    store.allow_loopback_endpoints();
+    let request = PushSubscribeRequest {
+        endpoint: "http://127.0.0.1:1/a".into(),
+        keys: PushSubscriptionKeys { p256dh: "k".into(), auth: "a".into() },
+        phone_needs_input: true,
+        phone_finished_mode: FinishedMode::LongTurns,
+    };
+    store.subscribe("d1", request.clone()).unwrap();
+    let prefs = PushPreferences {
+        phone_error_enabled: Some(false),
+        phone_loudness: Some(LoudnessOverrides { finished: Some(AlertLoudness::Active), ..Default::default() }),
+        ..Default::default()
+    };
+    assert_eq!(store.set_preferences("d1", &prefs).unwrap(), 1);
+    store.subscribe("d1", request).unwrap();
+    let sub = &store.for_device("d1")[0];
+    assert!(!sub.error_enabled);
+    assert_eq!(sub.loudness.resolve(PushKind::Finished), AlertLoudness::Active);
+    assert_eq!(sub.loudness.resolve(PushKind::Decision), AlertLoudness::TimeSensitive);
+    // The alert keeps its severity: the state a client badges does not follow loudness.
+    let notification = attention_notification(PushKind::Finished, &["mac:s1".to_string()], "Claude", None);
+    assert_eq!(notification.state, "finished");
+    assert_eq!(notification.loudness(&sub.loudness), AlertLoudness::Active);
+}
+
+#[test]
+fn finished_and_error_alerts_open_the_session_row_by_its_canonical_link() {
+    let one = attention_notification(PushKind::Error, &["mac:s1".to_string()], "Claude Code", Some("feature-x"));
+    assert_eq!(one.state, "error");
+    assert_eq!(one.body, "Claude Code in feature-x");
+    assert_eq!(one.url.as_deref(), Some("/?panel=session&session=mac%3As1"));
+    let many = attention_notification(PushKind::Finished, &["mac:s1".to_string(), "win:s2".to_string()], "", None);
+    assert_eq!(many.url.as_deref(), Some("/?panel=session"));
+    assert_eq!(many.body, "2 sessions finished");
+    assert_eq!(many.agent_id, "");
+}
+
+#[test]
+fn the_payload_allowlist_strips_paths_secrets_pins_and_hidden_characters() {
+    let raw = AgentStateNotification {
+        agent_id: "mac:s1\u{202e}".into(),
+        agent_name: "Claude\u{0007} Code".into(),
+        worktree: Some("/Users/someone/private/repo".into()),
+        state: "error".into(),
+        title: "Failed with Bearer abc.def.ghi".into(),
+        body: "see https://user:pw@example.com/x?token=s3cret#frag code 123456\u{2028}next".into(),
+        url: Some("https://evil.example/".into()),
+    };
+    let public = raw.public();
+    assert_eq!(public.agent_id, "mac:s1");
+    assert_eq!(public.agent_name, "Claude Code");
+    assert!(!public.worktree.as_deref().unwrap_or("").contains("/Users/"), "{:?}", public.worktree);
+    assert!(!public.title.contains("abc.def.ghi"), "{}", public.title);
+    for secret in ["user", "pw@", "token=", "s3cret", "frag", "123456", "\u{2028}"] {
+        assert!(!public.body.contains(secret), "{secret} in {}", public.body);
+    }
+    assert!(public.body.contains("https://example.com/x"));
+    assert_eq!(public.url, None, "only our own panel links are tap targets");
+    let long = scrub_push_text(&"x".repeat(500));
+    assert!(long.chars().count() <= 123);
+    let ours = AgentStateNotification { url: Some("/?panel=session&session=mac%3As1".into()), ..raw };
+    assert_eq!(ours.public().url.as_deref(), Some("/?panel=session&session=mac%3As1"));
+}
+
+fn edge_frame(episode: &str, demand: &str, completion: &str, duration_ms: Option<u64>) -> serde_json::Value {
+    let group = if demand == "none" { "unread" } else { "needsYou" };
+    let mut session = serde_json::json!({
+        "sessionRef": REF,
+        "state": "idle",
+        "episodeId": episode,
+        "attention": {
+            "axes": {"demand": demand, "activity": "stopped", "completion": completion,
+                     "read": "unread", "ownership": "owner"},
+            "group": group,
+        },
+    });
+    if let Some(duration_ms) = duration_ms {
+        session["turnDurationMs"] = serde_json::json!(duration_ms);
+    }
+    serde_json::json!({"type": "panel.session", "sessionRef": REF, "session": session})
+}
+
+#[tokio::test]
+async fn an_error_edge_pushes_once_and_a_finished_edge_obeys_the_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = gateway(dir.path());
+    let mut mock = MockPush::start(StatusCode::CREATED).await;
+    let device = paired_device(&state);
+    state.push.store.subscribe(&device, mock.subscription("a", true, FinishedMode::LongTurns)).unwrap();
+
+    assert_eq!(state.handle_panel_frame(&edge_frame("err:1", "error", "none", None)).await, 1);
+    let received = mock.received();
+    assert_eq!(received.len(), 1);
+    let payload = mock.decrypt(&received[0]);
+    assert_eq!(payload["state"], "error");
+    assert_eq!(payload["loudness"], "active");
+    assert_eq!(payload["url"], "/?panel=session&session=mac%3As1");
+    // The same episode again is not a second surface.
+    assert_eq!(state.handle_panel_frame(&edge_frame("err:1", "error", "none", None)).await, 0);
+
+    // A short turn under LongTurns emits nothing; neither does an unmeasured one.
+    assert_eq!(state.handle_panel_frame(&edge_frame("done:1", "none", "reported", Some(5_000))).await, 0);
+    assert_eq!(state.handle_panel_frame(&edge_frame("done:2", "none", "reported", None)).await, 0);
+    assert!(mock.received().is_empty());
+}
+
+#[tokio::test]
+async fn finished_mode_off_emits_no_finished_push_even_for_a_long_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = gateway(dir.path());
+    let mut mock = MockPush::start(StatusCode::CREATED).await;
+    subscribed_phone(&state, &mock);
+    assert_eq!(state.handle_panel_frame(&edge_frame("done:1", "none", "reported", Some(600_000))).await, 0);
+    assert!(mock.received().is_empty());
+}
+
+#[tokio::test]
+async fn screen_capture_and_privacy_silence_suppress_every_surface() {
+    use crate::notification::capture_guard::CaptureGuard;
+    let dir = tempfile::tempdir().unwrap();
+    let state = gateway(dir.path());
+    let mut mock = MockPush::start(StatusCode::CREATED).await;
+    let device = paired_device(&state);
+    state.push.store.subscribe(&device, mock.subscription("a", true, FinishedMode::EveryTurn)).unwrap();
+    let endpoint = state.push.store.for_device(&device)[0].endpoint.clone();
+    let key = format!("web:{endpoint}");
+
+    // In the foreground (a chip would be due) and in the background (a push would be due).
+    for visible in [true, false] {
+        let episode = format!("cap:{visible}");
+        state.set_panel_presence(&device, visible, CaptureGuard::from_report(Some(true), None));
+        assert_eq!(state.handle_panel_frame(&edge_frame(&episode, "error", "none", None)).await, 0);
+        assert_eq!(state.decision_gate.alert_surface(&episode, &key), None, "no surface at all");
+        let episode = format!("priv:{visible}");
+        state.set_panel_presence(&device, visible, CaptureGuard::from_report(None, Some(true)));
+        assert_eq!(state.handle_panel_frame(&edge_frame(&episode, "none", "reported", None)).await, 0);
+        assert_eq!(state.decision_gate.alert_surface(&episode, &key), None, "no surface at all");
+    }
+    assert!(mock.received().is_empty());
+}
+
+#[tokio::test]
+async fn a_foreground_chip_claims_the_episode_so_backgrounding_never_also_pushes() {
+    use crate::notification::capture_guard::CaptureGuard;
+    let dir = tempfile::tempdir().unwrap();
+    let state = gateway(dir.path());
+    let mut mock = MockPush::start(StatusCode::CREATED).await;
+    let device = paired_device(&state);
+    state.push.store.subscribe(&device, mock.subscription("a", true, FinishedMode::EveryTurn)).unwrap();
+    let endpoint = state.push.store.for_device(&device)[0].endpoint.clone();
+    let key = format!("web:{endpoint}");
+
+    state.set_panel_presence(&device, true, CaptureGuard::default());
+    assert_eq!(state.handle_panel_frame(&edge_frame("ep", "error", "none", None)).await, 0, "a chip, not a push");
+    assert_eq!(state.decision_gate.alert_surface("ep", &key), Some(AlertSurface::ForegroundChip));
+
+    // The app went to the background and the same episode is dispatched again.
+    state.set_panel_presence(&device, false, CaptureGuard::default());
+    assert_eq!(state.handle_panel_frame(&edge_frame("ep", "error", "none", None)).await, 0);
+    assert!(mock.received().is_empty(), "never both a chip and a push for one episode");
 }

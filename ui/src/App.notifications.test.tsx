@@ -241,6 +241,10 @@ vi.mock("./lib/tauri", () => ({
   getSupervisorPanel: panel.load,
   getSupervisorPrs: vi.fn(async () => ({ prs: [], outage: null, refreshedAtMs: 0 })),
   onSupervisorPanelEvent: panel.subscribe,
+  // Team-machine desktop APIs: the summon hotkey registers once on mount, and the panel's
+  // triage port sends through agent-control team ops.
+  setGlobalHotkey: vi.fn(async () => ({ status: "unbound" as const })),
+  agentControlTeam: vi.fn(async () => ({})),
 }));
 
 const workspaceStoreModule = await import("./state/workspaceStore");

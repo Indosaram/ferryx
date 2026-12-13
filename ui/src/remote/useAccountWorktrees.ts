@@ -89,13 +89,97 @@ export interface ActiveMachineConnection {
   deviceToken: string;
 }
 
+/** Every reason a connection could not be acquired, in no particular order. */
+export type ConnectionFailureCode =
+  | "UNAUTHORIZED"
+  | "MACHINE_KEY_CHANGED"
+  | "RATE_LIMITED"
+  | "DIRECT_ROUTE_UNAVAILABLE"
+  | "PLAN_LIMIT"
+  | "MISSING_MACHINE"
+  | "TRANSPORT_ERROR"
+  | "MACHINE_OFFLINE";
+
 export type AcquireConnectionOutcome =
   | { readonly ok: true; readonly connection: ActiveMachineConnection }
   | {
       readonly ok: false;
-      readonly code: "UNAUTHORIZED" | "MACHINE_KEY_CHANGED" | "MACHINE_OFFLINE" | "PLAN_LIMIT" | "MISSING_MACHINE" | "TRANSPORT_ERROR";
+      readonly code: ConnectionFailureCode;
       readonly message: string;
+      /** Only on `RATE_LIMITED`: the server's `Retry-After`, when it named one. */
+      readonly retryAfterSeconds?: number;
     };
+
+/**
+ * Strict precedence, highest first: a stale or changed credential, then a rate limit, then an
+ * explicitly forced direct route that is unavailable, then account/plan facts, then a transport
+ * error, then an unreachable machine.
+ */
+const CONNECTION_FAILURE_PRECEDENCE: readonly ConnectionFailureCode[] = [
+  "UNAUTHORIZED",
+  "MACHINE_KEY_CHANGED",
+  "RATE_LIMITED",
+  "DIRECT_ROUTE_UNAVAILABLE",
+  "PLAN_LIMIT",
+  "MISSING_MACHINE",
+  "TRANSPORT_ERROR",
+  "MACHINE_OFFLINE",
+];
+
+/** The one failure the user is shown when several were observed; `null` for none. */
+export function rankConnectionFailure(codes: Iterable<ConnectionFailureCode>): ConnectionFailureCode | null {
+  let best: ConnectionFailureCode | null = null;
+  for (const code of codes) {
+    if (best === null || CONNECTION_FAILURE_PRECEDENCE.indexOf(code) < CONNECTION_FAILURE_PRECEDENCE.indexOf(best)) {
+      best = code;
+    }
+  }
+  return best;
+}
+
+/** How long a transient failure stays quiet before it is shown; a brief blip never flashes. */
+export const TRANSIENT_FAILURE_GRACE_MS = 2_500;
+
+/** Credential failures show at once; transient ones wait out the grace; the rest show at once. */
+export function connectionFailureGraceMs(code: ConnectionFailureCode): number {
+  switch (code) {
+    case "RATE_LIMITED":
+    case "TRANSPORT_ERROR":
+    case "MACHINE_OFFLINE":
+      return TRANSIENT_FAILURE_GRACE_MS;
+    case "UNAUTHORIZED":
+    case "MACHINE_KEY_CHANGED":
+    case "DIRECT_ROUTE_UNAVAILABLE":
+    case "PLAN_LIMIT":
+    case "MISSING_MACHINE":
+      return 0;
+    default: {
+      const unreachable: never = code;
+      return unreachable;
+    }
+  }
+}
+
+/** A rate limit is a 429 or the typed `RATE_LIMITED` code. */
+export function isRateLimitedError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const { code, status } = error as { code?: unknown; status?: unknown };
+  return code === "RATE_LIMITED" || status === 429;
+}
+
+/** A positive whole number of seconds from `retryAfterSeconds` / `retryAfter` on the error or its details. */
+export function retryAfterSecondsFrom(error: unknown): number | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const record = error as { retryAfterSeconds?: unknown; retryAfter?: unknown; details?: unknown };
+  const details = record.details && typeof record.details === "object"
+    ? record.details as { retryAfterSeconds?: unknown; retryAfter?: unknown }
+    : null;
+  for (const value of [record.retryAfterSeconds, record.retryAfter, details?.retryAfterSeconds, details?.retryAfter]) {
+    const seconds = typeof value === "string" ? Number(value) : value;
+    if (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds);
+  }
+  return undefined;
+}
 
 export interface MachineDiscoveryStatus {
   machine: AccountMachineView;
@@ -905,12 +989,22 @@ export function useAccountWorktrees(
         }
         const code = err instanceof AccountSessionError || err instanceof TunnelError ? err.code : userFacingCode(err);
         const message = userFacingError(err, { action: "connect to this computer" });
+        if (isRateLimitedError(err)) {
+          const retryAfterSeconds = retryAfterSecondsFrom(err);
+          return {
+            ok: false,
+            code: "RATE_LIMITED",
+            message: userFacingError({ code: "RATE_LIMITED" }),
+            ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }),
+          };
+        }
         switch (code) {
           case "UNAUTHORIZED":
           case "MACHINE_KEY_CHANGED":
           case "MACHINE_OFFLINE":
           case "PLAN_LIMIT":
           case "MISSING_MACHINE":
+          case "DIRECT_ROUTE_UNAVAILABLE":
             return { ok: false, code, message };
           case "MACHINE_NOT_FOUND":
             return { ok: false, code: "MISSING_MACHINE", message: userFacingError({ code: "NOT_FOUND" }) };

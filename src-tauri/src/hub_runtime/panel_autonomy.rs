@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ferryx_hub::supervisor::adapters::{HostDirectory, PairedHost, RemoteFleetSource, SupervisorAgentControl};
+use ferryx_hub::supervisor::adapters::SupervisorAgentControl;
 use ferryx_hub::supervisor::autonomy::{Autonomy, PanelPublisher};
 use ferryx_hub::supervisor::health::SessionHealthClassifier;
 use ferryx_hub::supervisor::session_control::AgentSessionControl;
@@ -24,7 +24,7 @@ use crate::agent_control::AgentControlOp;
 use crate::remote::state::RemoteGatewayState;
 
 /// The autonomy service of one opened hub and everything built over its stores: the recovery
-/// scheduler, the engine's session tools and the paired-host fleet. Held in the swappable
+/// scheduler and the engine's session tools. Held in the swappable
 /// [`super::PANEL_AUTONOMY`] slot, so a promotion that reopens the hub replaces it with one over
 /// the new hub's pool, and closing the old pool takes it down first.
 #[derive(Clone)]
@@ -33,8 +33,6 @@ pub(crate) struct Installed {
     autonomy: Arc<Autonomy>,
     recovery: Arc<RecoveryScheduler>,
     session_tools: Arc<ferryx_hub::meta::mhc_supervisor::SessionTools>,
-    remote_fleet: Option<Arc<RemoteFleetSource>>,
-    remote_sync_stop: Option<Arc<tokio::sync::watch::Sender<bool>>>,
 }
 
 fn current() -> Option<Installed> {
@@ -43,11 +41,6 @@ fn current() -> Option<Installed> {
 
 /// Takes the autonomy service down, before its hub's pool is closed.
 pub(super) fn uninstall() {
-    if let Some(previous) = current() {
-        if let Some(stop) = previous.remote_sync_stop {
-            let _ = stop.send(true);
-        }
-    }
     super::slot_set(&super::PANEL_AUTONOMY, None);
 }
 
@@ -307,32 +300,6 @@ impl PanelPublisher for OwnerChannel {
     }
 }
 
-/// The paired computers with a machine grant, from the daemon's own paired-host service.
-pub struct PairedDirectory {
-    client: crate::daemon::client::DaemonClient,
-}
-
-#[async_trait]
-impl HostDirectory for PairedDirectory {
-    async fn hosts(&self) -> Vec<PairedHost> {
-        use crate::paired_host::inventory::{AuthStatus, GrantScope};
-        let Ok(hosts) = self.client.paired_host_list().await else {
-            return Vec::new();
-        };
-        hosts
-            .into_iter()
-            .filter(|host| {
-                host.grant_scope == GrantScope::Machine && host.auth_status == AuthStatus::Paired
-            })
-            .map(|host| PairedHost {
-                online: host.online && host.unavailable_reason.is_none(),
-                label: host.display_label,
-                host_id: host.host_id,
-            })
-            .collect()
-    }
-}
-
 /// Whether `host_id` names this computer in a session ref.
 pub(super) fn is_local_host(host_id: &str) -> bool {
     local_host_ids().iter().any(|local| local == host_id)
@@ -346,147 +313,45 @@ fn local_host_ids() -> Vec<String> {
     ]
 }
 
-/// How often the daemon polls paired hosts for fleet session changes so desktop and mobile
-/// clients receive live `panel.session` updates for remote machines, not just the initial read.
-/// It polls only while a hub generation runs and an owner panel channel is subscribed.
-const REMOTE_FLEET_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RemoteSessionFingerprint {
-    lease_expires_at_ms: Option<i64>,
-    completed_at_ms: Option<i64>,
-    last_seen_at_ms: Option<i64>,
-    episode_id: Option<String>,
-    state: String,
-    stale: bool,
-    reason: Option<String>,
-    pending_prompt_id: Option<String>,
-    attention_group: Option<ferryx_hub::supervisor::panel_contract::AttentionGroup>,
-    health: Option<ferryx_hub::supervisor::panel_contract::HealthKind>,
-}
-
-fn remote_fingerprint(session: &FleetSession) -> RemoteSessionFingerprint {
-    RemoteSessionFingerprint {
-        lease_expires_at_ms: session.lease_expires_at_ms,
-        completed_at_ms: session.completed_at_ms,
-        last_seen_at_ms: session.last_seen_at_ms,
-        episode_id: session.episode_id.clone(),
-        state: session.state.clone(),
-        stale: session.stale,
-        reason: session.reason.clone(),
-        pending_prompt_id: session.pending_prompt.as_ref().map(|prompt| prompt.prompt_id.clone()),
-        attention_group: session.attention.as_ref().map(|attention| attention.group),
-        health: session.health.clone(),
-    }
-}
-
-/// Computes which paired-host sessions appeared or changed since `previous`, updating `previous`
-/// in place so unchanged ticks emit zero frames.
-fn diff_remote_fleet_sessions(
-    previous: &mut std::collections::HashMap<SessionRef, RemoteSessionFingerprint>,
-    next: &[FleetSession],
-    succeeded: &std::collections::HashSet<String>,
-) -> (Vec<FleetSession>, Vec<SessionRef>) {
-    let mut changed = Vec::new();
-    let next_refs: std::collections::HashSet<_> = next.iter().map(|session| session.session_ref.clone()).collect();
-    let removed: Vec<_> = previous.keys().filter(|reference| succeeded.contains(reference.host_id()) && !next_refs.contains(*reference)).cloned().collect();
-    for reference in &removed { previous.remove(reference); }
-    for session in next {
-        let fp = remote_fingerprint(session);
-        let moved = previous.get(&session.session_ref).is_none_or(|old| *old != fp);
-        if moved {
-            changed.push(session.clone());
-        }
-        previous.insert(session.session_ref.clone(), fp);
-    }
-    (changed, removed)
-}
-
-/// Reads one paired-host session overlaid with `sources`, for `refresh_panel_session`.
+/// Reads one paired-host session from the daemon's fleet watcher, overlaid with `sources`, for
+/// `refresh_panel_session`.
 pub(crate) async fn remote_fleet_session_over(
+    state: &RemoteGatewayState,
     session_ref: &SessionRef,
     sources: &ferryx_hub::fleet::PanelSources,
 ) -> Option<FleetSession> {
-    let source = current().and_then(|installed| installed.remote_fleet)?;
-    let remote = ferryx_hub::meta::mhc_supervisor::FleetSource::list(source.as_ref())
-        .await
-        .ok()?;
-    let found = remote.into_iter().find(|session| &session.session_ref == session_ref)?;
+    let found = state
+        .paired_fleet()?
+        .snapshot()
+        .into_iter()
+        .find(|session| &session.session_ref == session_ref)?;
     let since_ms = super::unix_ms() - super::PANEL_LOG_WINDOW_MS;
     Some(ferryx_hub::fleet::overlay_attention_from_sources(found, sources, since_ms).await)
 }
 
-fn start_remote_fleet_sync(
-    remote: Arc<RemoteFleetSource>,
-    mut stop: tokio::sync::watch::Receiver<bool>,
-) {
-    tokio::spawn(async move {
-        let mut seen: std::collections::HashMap<SessionRef, RemoteSessionFingerprint> =
-            std::collections::HashMap::new();
-        let mut interval = tokio::time::interval(REMOTE_FLEET_SYNC_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            // Armed before the check, so a subscriber or a generation from here on wakes it.
-            let wake = super::PANEL_CONSUMERS_CHANGED.notified();
-            tokio::pin!(wake);
-            wake.as_mut().enable();
-            if !(super::panel_watched() && super::generation_running().await) {
-                tokio::select! {
-                    changed = stop.changed() => {
-                        if changed.is_err() || *stop.borrow() {
-                            break;
-                        }
-                    }
-                    () = wake => {}
-                }
-                continue;
-            }
-            tokio::select! {
-                changed = stop.changed() => {
-                    if changed.is_err() || *stop.borrow() {
-                        break;
-                    }
-                }
-                _ = interval.tick() => {
-                    let Ok((raw_remote, succeeded)) = remote.list_with_successful_hosts().await
-                    else {
-                        continue;
-                    };
-                    let sources = panel_sources();
-                    let since_ms = super::unix_ms() - super::PANEL_LOG_WINDOW_MS;
-                    let overlaid = ferryx_hub::fleet::overlay_attention_all(
-                        raw_remote, &sources, since_ms,
-                    )
-                    .await;
-                    let (changed, removed) = diff_remote_fleet_sessions(&mut seen, &overlaid, &succeeded);
-                    for session in changed {
-                        super::publish_panel_session(&session);
-                    }
-                    for reference in removed {
-                        super::publish_panel_session_removed(&reference);
-                    }
-                }
-            }
-        }
-    });
-}
-
-/// This computer's sessions and every paired computer's, merged with the stale rule. The local
-/// list is read in-process; the paired hosts go through the hub's agent control. Non-owner
-/// redaction is unchanged: callers of this are owner-authorized (the panel and fleet routes,
-/// the owner socket); a non-owner never reaches it.
+/// This computer's sessions and every paired computer's. The local list is read in-process; the
+/// paired hosts' rows come from the daemon's fleet watcher, stale ones included, whether or not
+/// a hub runs or the autonomy service is installed. Non-owner redaction is unchanged: callers of
+/// this are owner-authorized (the panel and fleet routes, the owner socket); a non-owner never
+/// reaches it.
 pub async fn fleet_sessions(state: &Arc<RemoteGatewayState>) -> Vec<FleetSession> {
     let mut sessions = super::local_fleet_sessions(state).await;
-    if let Some(source) = current().and_then(|installed| installed.remote_fleet) {
-        match ferryx_hub::meta::mhc_supervisor::FleetSource::list(source.as_ref()).await {
-            Ok(remote) => sessions.extend(remote),
-            Err(error) => tracing::warn!(%error, "the paired-host fleet was not read"),
-        }
+    if let Some(watcher) = state.paired_fleet() {
+        sessions.extend(watcher.snapshot());
     }
     // The hub's handling entries and decisions decide who acts next on every session.
     let sources = panel_sources();
     let since_ms = super::unix_ms() - super::PANEL_LOG_WINDOW_MS;
-    ferryx_hub::fleet::overlay_attention_all(sessions, &sources, since_ms).await
+    let mut overlaid = ferryx_hub::fleet::overlay_attention_all(sessions, &sources, since_ms).await;
+    // Opt-in rolling summaries (T24): only written summary rows, only with the switch on. The
+    // switch is read fresh from the hub env file, so off the runtime.
+    if let Some(installed) = current() {
+        let enabled = tokio::task::spawn_blocking(ferryx_hub::sessions::summary::enabled_now)
+            .await
+            .unwrap_or(false);
+        ferryx_hub::fleet::apply_summaries(&installed.hub.pool, &mut overlaid, enabled).await;
+    }
+    overlaid
 }
 
 /// The engine's `FleetSource`: this computer plus the paired hosts.
@@ -534,13 +399,6 @@ pub(super) async fn install(launch: &HubLaunch) {
             return;
         }
     };
-    // Reading the paired hosts needs no owner identity (a fresh install has none yet), so the
-    // fleet reads the bridge directly; every write goes through the guarded control above.
-    let remote = Arc::new(RemoteFleetSource::new(
-        launch.bridge.clone(),
-        pool.clone(),
-        Arc::new(PairedDirectory { client: launch.bridge.client.clone() }),
-    ));
     super::set_panel_paused(ferryx_hub::control::is_paused(&pool).await.unwrap_or(false));
     let scheduler = build_recovery(
         &autonomy,
@@ -555,8 +413,6 @@ pub(super) async fn install(launch: &HubLaunch) {
         )
         .with_gate(autonomy.gate()),
     );
-    let (sync_stop_tx, sync_stop_rx) = tokio::sync::watch::channel(false);
-    start_remote_fleet_sync(Arc::clone(&remote), sync_stop_rx);
     super::slot_set(
         &super::PANEL_AUTONOMY,
         Some(Installed {
@@ -564,8 +420,6 @@ pub(super) async fn install(launch: &HubLaunch) {
             autonomy,
             recovery: scheduler,
             session_tools: tools,
-            remote_fleet: Some(remote),
-            remote_sync_stop: Some(Arc::new(sync_stop_tx)),
         }),
     );
 }
@@ -733,6 +587,10 @@ pub(crate) mod tests {
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {
+                origin: ferryx_hub::supervisor::panel_contract::PromptOrigin::Screen,
+                replace_key: None,
+                blocking: false,
+                secret_meta: None,
                 prompt_id: id.into(),
                 kind: "question".into(),
                 question: "Which package manager should I use?".into(),
@@ -753,6 +611,18 @@ pub(crate) mod tests {
             lease_expires_at_ms: None,
             outcome: None,
             workspace_id: None,
+            settled_at_ms: None,
+            snooze_until_ms: None,
+            triage_revision: None,
+            last_action: None,
+            summary_text: None,
+            summary_updated_at_ms: None,
+            summary_stale: None,
+            account_id: None,
+            account_label: None,
+            host_resource_ref: None,
+            delivery_state: None,
+            draft_held: None,
         }
     }
 
@@ -918,8 +788,6 @@ pub(crate) mod tests {
                     Arc::new(FixedFleet { sessions: Vec::new() }),
                 )),
                 autonomy: Arc::clone(&autonomy),
-                remote_fleet: None,
-                remote_sync_stop: None,
             }),
         );
         let mut prompt = blocked("p1");
@@ -1022,7 +890,7 @@ pub(crate) mod tests {
         ));
         super::super::slot_set(
             &super::super::PANEL_AUTONOMY,
-            Some(Installed { hub, autonomy, recovery: scheduler, session_tools, remote_fleet: None, remote_sync_stop: None }),
+            Some(Installed { hub, autonomy, recovery: scheduler, session_tools }),
         );
         cards[0].prompt.prompt_id.clone()
     }
@@ -1080,8 +948,6 @@ pub(crate) mod tests {
                 }),
             )),
             autonomy,
-            remote_fleet: None,
-            remote_sync_stop: None,
         };
         (pool, installed)
     }
@@ -1267,6 +1133,18 @@ pub(crate) mod tests {
             lease_expires_at_ms: None,
             outcome: None,
             workspace_id: None,
+            settled_at_ms: None,
+            snooze_until_ms: None,
+            triage_revision: None,
+            last_action: None,
+            summary_text: None,
+            summary_updated_at_ms: None,
+            summary_stale: None,
+            account_id: None,
+            account_label: None,
+            host_resource_ref: None,
+            delivery_state: None,
+            draft_held: None,
         }
     }
 
@@ -1318,74 +1196,213 @@ pub(crate) mod tests {
         assert!(rows[0].live, "{rows:?}");
     }
 
-    #[test]
-    fn diff_remote_fleet_sessions_publishes_only_new_or_changed_paired_sessions() {
-        use ferryx_hub::supervisor::panel_contract::{
-            Attention, AttentionActivity, AttentionAxes, AttentionCompletion,
-            AttentionDemand, AttentionOwnership, AttentionRead,
-        };
-        let make = |id: &str, state: &str, group_unread: bool| FleetSession {
-            session_ref: SessionRef::new("https://relay.ferryx.dev/host/peer-1", id),
-            host_id: "https://relay.ferryx.dev/host/peer-1".into(),
-            host_label: "peer-1".into(),
-            title: id.into(),
-            cwd: "/work".into(),
-            agent: "claude".into(),
-            state: state.into(),
-            state_source: "provider".into(),
-            screen_readable: true,
-            event_sequence: None,
-            event_is_snapshot: false,
-            state_since_ms: Some(1),
-            screen_changed_at_ms: Some(1),
-            pending_prompt: None,
-            last_assistant_line: None,
-            updated_at_ms: 1,
-            stale: false,
-            health: None,
-            attention: Some(Attention::of(AttentionAxes {
-                demand: AttentionDemand::None,
-                activity: if state == "working" {
-                    AttentionActivity::Working
-                } else {
-                    AttentionActivity::Stopped
-                },
-                completion: if group_unread {
-                    AttentionCompletion::Reported
-                } else {
-                    AttentionCompletion::None
-                },
-                read: AttentionRead::Unread,
-                ownership: AttentionOwnership::Owner,
-            })),
-            reason: None,
-            branch: None,
-            episode_id: None,
-            completed_at_ms: None,
-            last_seen_at_ms: None,
-            lease_expires_at_ms: None,
-            outcome: None,
-            workspace_id: None,
-        };
-        let mut seen = std::collections::HashMap::new();
-        let s1 = make("s1", "working", false);
-        let online = std::collections::HashSet::from([s1.host_id.clone()]);
-        assert_eq!(diff_remote_fleet_sessions(&mut seen, std::slice::from_ref(&s1), &online).0.len(), 1);
-        assert!(diff_remote_fleet_sessions(&mut seen, std::slice::from_ref(&s1), &online).0.is_empty());
+    /// The one pane of this computer the test gateway lists. It cannot be read, and the fleet
+    /// still reports it, as it reports a pane that vanished between the list and its read.
+    const LOCAL_PANE: &str = "panel-fleet-local-pane";
 
-        let s1_done = make("s1", "idle", true);
-        let moved = diff_remote_fleet_sessions(&mut seen, std::slice::from_ref(&s1_done), &online).0;
-        assert_eq!(moved.len(), 1);
-        assert_eq!(moved[0].state, "idle");
-        let mut heartbeat = s1.clone();
-        heartbeat.lease_expires_at_ms = Some(25_000);
-        assert_eq!(diff_remote_fleet_sessions(&mut seen, &[heartbeat.clone()], &online).0.len(), 1);
-        heartbeat.lease_expires_at_ms = Some(50_000);
-        assert_eq!(diff_remote_fleet_sessions(&mut seen, &[heartbeat], &online).0.len(), 1);
-        let failed = std::collections::HashSet::new();
-        assert!(diff_remote_fleet_sessions(&mut seen, &[], &failed).1.is_empty());
-        assert_eq!(seen.len(), 1, "a failed list retains its previous sessions");
-        assert_eq!(diff_remote_fleet_sessions(&mut seen, &[], &online).1, vec![s1.session_ref]);
-        assert!(seen.is_empty());
+    struct OnePane;
+
+    impl crate::remote::backend::RemoteSessionBackend for OnePane {
+        fn list_sessions(&self) -> futures_util::future::BoxFuture<'_, Vec<String>> {
+            Box::pin(async { vec![LOCAL_PANE.to_owned()] })
+        }
+        fn describe_session<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, Result<crate::remote::backend::RemoteSessionDetails, String>> {
+            Box::pin(async { Err("this pane cannot be read".to_owned()) })
+        }
+        fn attach_with_sequence<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<u64>,
+        ) -> futures_util::future::BoxFuture<'a, Result<crate::terminal::SessionAttachment, String>> {
+            Box::pin(async { Err("this pane cannot be read".to_owned()) })
+        }
+        fn write_input<'a>(&'a self, _: &'a str, _: &'a [u8]) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Err("this pane takes no input".to_owned()) })
+        }
+        fn resize<'a>(&'a self, _: &'a str, _: u16, _: u16) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Err("this pane never resizes".to_owned()) })
+        }
+        fn signal<'a>(
+            &'a self,
+            _: &'a str,
+            _: crate::terminal::TerminalSignal,
+        ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Err("this pane takes no signal".to_owned()) })
+        }
+    }
+
+    fn one_pane_gateway() -> Arc<RemoteGatewayState> {
+        Arc::new(RemoteGatewayState::new_with_backend(
+            Arc::new(OnePane),
+            crate::worktree::registry::WorkspaceRegistry::new(),
+        ))
+    }
+
+    fn local_pane_ref() -> SessionRef {
+        SessionRef::new(&crate::remote::reference_chat::files::reference_host_id(), LOCAL_PANE)
+    }
+
+    /// The paired hosts a fleet watcher follows: one working session `s1` on each, reported at
+    /// the event socket's first inventory boundary; the socket then stays open.
+    struct PairedPeers {
+        hosts: Vec<crate::paired_host::fleet_watcher::WatchedHost>,
+    }
+
+    impl PairedPeers {
+        /// One online host under a fresh id, so no other test's frames name it.
+        fn one() -> Self {
+            Self {
+                hosts: vec![crate::paired_host::fleet_watcher::WatchedHost {
+                    host_id: format!("panel-fleet-peer-{}", uuid::Uuid::new_v4()),
+                    label: "Peer".into(),
+                    online: true,
+                }],
+            }
+        }
+    }
+
+    #[async_trait]
+    impl crate::paired_host::fleet_watcher::FleetTransport for PairedPeers {
+        async fn hosts(&self) -> Option<Vec<crate::paired_host::fleet_watcher::WatchedHost>> {
+            Some(self.hosts.clone())
+        }
+        async fn list(&self, _: &str) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({"sessions": [{"sessionId": "s1", "state": "working",
+                "stateSource": "provider", "cwd": "/work/ferryx", "agent": "claude", "observedAt": 1_000}]}))
+        }
+        async fn read(&self, _: &str, _: &str) -> Result<serde_json::Value, String> {
+            Err("NOT_FOUND".to_owned())
+        }
+        async fn attach(
+            &self,
+            _: &str,
+        ) -> Result<crate::paired_host::fleet_watcher::HostEvents, crate::paired_host::fleet_watcher::AttachError> {
+            use futures_util::StreamExt;
+            let boundary = serde_json::json!({
+                "sequence": "1", "revision": "1", "type": "inventoryInvalidated", "reason": "subscribe",
+                "payload": {"completeness": "complete", "sessions": {
+                    "revision": "1", "completeness": "complete", "unavailableWorkspaceIds": [],
+                    "sessions": [{"target": {"machineId": "m-1", "daemonEpoch": "1", "sessionId": "s1"}}],
+                }},
+            })
+            .to_string();
+            Ok(crate::paired_host::fleet_watcher::HostEvents {
+                own_host_id: None,
+                frames: Box::pin(futures_util::stream::iter([boundary]).chain(futures_util::stream::pending())),
+            })
+        }
+    }
+
+    /// A watcher over `peers`, installed on `state` the way the daemon installs its own.
+    fn watch(
+        state: &RemoteGatewayState,
+        peers: PairedPeers,
+    ) -> Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher> {
+        let watcher = crate::paired_host::fleet_watcher::PairedFleetWatcher::spawn_with(Arc::new(peers), None, || true);
+        state.set_paired_fleet(&watcher);
+        watcher
+    }
+
+    /// Returns once the watcher holds a row. The change feed is subscribed before the rows are
+    /// read, so a row written in between still wakes it.
+    async fn seeded(watcher: &crate::paired_host::fleet_watcher::PairedFleetWatcher) {
+        let mut changes = watcher.subscribe();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while watcher.snapshot().is_empty() {
+                match changes.recv().await {
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("the watcher closed"),
+                }
+            }
+        })
+        .await
+        .expect("the watcher seeds the paired host's rows");
+    }
+
+    /// The hub never started on this daemon and no autonomy service is installed: the panel still
+    /// lists the paired host's session from the daemon's fleet watcher, next to this computer's.
+    #[tokio::test]
+    async fn the_panel_lists_paired_sessions_while_the_hub_is_parked() {
+        let state = one_pane_gateway();
+        let peers = PairedPeers::one();
+        let host_id = peers.hosts[0].host_id.clone();
+        let watcher = watch(&state, peers);
+        seeded(&watcher).await;
+        assert!(current().is_none(), "no autonomy service is installed");
+
+        let snapshot = super::super::supervisor_panel(&state).await;
+        assert!(snapshot.setup_required, "the hub is not running");
+        let refs: Vec<_> = snapshot.sessions.iter().map(|session| session.session_ref.clone()).collect();
+        assert!(refs.contains(&local_pane_ref()), "{refs:?}");
+        let paired = snapshot
+            .sessions
+            .iter()
+            .find(|session| session.session_ref == SessionRef::new(&host_id, "s1"))
+            .unwrap_or_else(|| panic!("the paired session is listed: {refs:?}"));
+        assert_eq!(paired.host_label, "Peer");
+        assert_eq!(paired.state, "working");
+        assert_eq!(refs.len(), 2, "{refs:?}");
+        watcher.stop();
+    }
+
+    /// With no paired host the watcher holds no rows, and the panel lists this computer's
+    /// sessions and nothing else.
+    #[tokio::test]
+    async fn with_no_paired_host_the_panel_lists_only_this_computer() {
+        let state = one_pane_gateway();
+        let watcher = watch(&state, PairedPeers { hosts: Vec::new() });
+
+        let snapshot = super::super::supervisor_panel(&state).await;
+        let refs: Vec<_> = snapshot.sessions.iter().map(|session| session.session_ref.clone()).collect();
+        assert_eq!(refs, vec![local_pane_ref()]);
+        watcher.stop();
+    }
+
+    /// A decision or action on a paired host's session refreshes its row on this computer's
+    /// desktop only; the owner panel channel would echo it to the paired hosts' own sockets.
+    #[tokio::test]
+    async fn a_paired_session_refresh_reaches_the_desktop_and_not_the_owner_channel() {
+        let state = one_pane_gateway();
+        let (desktop_tx, mut desktop) = tokio::sync::mpsc::unbounded_channel();
+        state.set_desktop_event_sink(Arc::new(move |event: &str, payload: serde_json::Value| {
+            let _ = desktop_tx.send((event.to_owned(), payload));
+        }));
+        let peers = PairedPeers::one();
+        let host_id = peers.hosts[0].host_id.clone();
+        let watcher = watch(&state, peers);
+        seeded(&watcher).await;
+        let mut owner_channel = super::super::subscribe_panel_events();
+        let reference = SessionRef::new(&host_id, "s1");
+
+        super::super::refresh_paired_session(&state, &reference, &Default::default()).await;
+        let (_, frame) = std::iter::from_fn(|| desktop.try_recv().ok())
+            .find(|(event, _)| event == crate::daemon::server::SUPERVISOR_PANEL_EVENT)
+            .expect("the refreshed row reached the desktop");
+        assert_eq!(frame["type"], "panel.session", "{frame}");
+        assert_eq!(frame["sessionRef"], reference.as_str(), "{frame}");
+        assert_eq!(frame["session"]["state"], "working", "{frame}");
+
+        // The refresh has returned, so anything it sent the owner channel is already queued: the
+        // marker published now must be the first frame there naming this host.
+        let marker = SessionRef::new(&host_id, "marker");
+        super::super::publish_panel_decision(&marker, None);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match owner_channel.recv().await {
+                    Ok(frame) if frame["sessionRef"].as_str().is_some_and(|raw| raw.starts_with(&host_id)) => {
+                        return frame
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("the owner channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("the marker on the owner channel");
+        assert_eq!(first["sessionRef"], marker.as_str(), "{first}");
+        watcher.stop();
     }
 }

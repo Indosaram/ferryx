@@ -482,3 +482,140 @@ describe("SystemResourcesDialog", () => {
     expect(screen.getByTestId("meter-cpu")).toBeInTheDocument();
   });
 });
+
+describe("SystemResourcesDialog placement metrics", () => {
+  const NOW = snapshot.sampledAtMs;
+  const placed: HostResourceSnapshot = {
+    ...snapshot,
+    cpuIdleRatio: 0.5,
+    memoryPressure: "Warning",
+    heldCores: 6,
+  };
+
+  it("shows idle CPU, memory pressure, disk vs floor, seats, score and the heavy window", async () => {
+    fetchSystemResources.mockResolvedValue(placed);
+    render(<SystemResourcesDialog onClose={() => undefined} now={() => NOW} />);
+
+    const strip = await screen.findByTestId("resource-placement");
+    expect(strip).toHaveTextContent("CPU idle50%");
+    expect(screen.getByTestId("memory-pressure")).toHaveTextContent("Warning");
+    expect(screen.getByTestId("disk-vs-floor")).toHaveTextContent("250 GB / floor 50.0 GB");
+    // seatCap = max(4, floor(1.5 * 12)) = 18; two sessions are working.
+    expect(screen.getByTestId("placement-seats")).toHaveTextContent("2 / 18");
+    // min(12 * 0.5, 12 - 6) + 2 * (18 - 2) = 38
+    expect(screen.getByTestId("placement-score")).toHaveTextContent("38.0");
+    expect(screen.getByTestId("heavy-window")).toHaveTextContent("Heavy window · 6 cores held");
+    expect(screen.queryByTestId("stale-sample")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("placement-reject")).not.toBeInTheDocument();
+  });
+
+  it("demotes the load average to a diagnostic-only tooltip", async () => {
+    fetchSystemResources.mockResolvedValue(placed);
+    render(<SystemResourcesDialog onClose={() => undefined} now={() => NOW} />);
+
+    const hint = await screen.findByTestId("meter-hint-cpu");
+    expect(hint).toHaveAttribute("title", expect.stringContaining("diagnostic only — not used for placement"));
+    expect(hint).toHaveAttribute("title", expect.stringContaining("3.50"));
+    expect(screen.queryByText(/^load /)).not.toBeInTheDocument();
+  });
+
+  it("flags a sample older than 90 s as stale and gives it no score", async () => {
+    fetchSystemResources.mockResolvedValue(placed);
+    const view = render(<SystemResourcesDialog onClose={() => undefined} now={() => NOW + 90_000} />);
+    await screen.findByTestId("resource-placement");
+    expect(screen.queryByTestId("stale-sample")).not.toBeInTheDocument();
+    view.unmount();
+
+    render(<SystemResourcesDialog onClose={() => undefined} now={() => NOW + 90_001} />);
+    expect(await screen.findByTestId("stale-sample")).toHaveTextContent("Stale · 90 s old");
+    expect(screen.getByTestId("placement-score")).toHaveTextContent("—");
+    expect(screen.getByTestId("placement-reject")).toHaveTextContent("Stale sample");
+  });
+
+  it("names unavailable memory pressure and a disk under the floor instead of guessing", async () => {
+    fetchSystemResources.mockResolvedValue({ ...snapshot, diskFreeBytes: 10 * 1024 ** 3 });
+    render(<SystemResourcesDialog onClose={() => undefined} now={() => NOW} diskFreeMinGb={20} />);
+
+    await screen.findByTestId("resource-placement");
+    expect(screen.getByTestId("memory-pressure")).toHaveTextContent("Unavailable");
+    expect(screen.getByTestId("disk-vs-floor")).toHaveTextContent("10.0 GB / floor 20.0 GB");
+    expect(screen.getByTestId("placement-reject")).toHaveTextContent("Disk below floor");
+    expect(screen.queryByTestId("heavy-window")).not.toBeInTheDocument();
+  });
+
+  it("keeps succeeded hosts toggled and reverts only the host that failed", async () => {
+    fetchSystemResources.mockResolvedValue(placed);
+    withHosts([pairedHost("h-omarchy", "omarchy"), pairedHost("h-win", "maho-win")]);
+    fetchPairedResources.mockImplementation(async () => ({ status: "sampled", snapshot: placed }));
+    let failWin: (reason: unknown) => void = () => undefined;
+    const toggleAccountOnHost = vi.fn((hostId: string) =>
+      hostId === "h-win"
+        ? new Promise<void>((_, reject) => {
+            failWin = reject;
+          })
+        : Promise.resolve(),
+    );
+    const account = {
+      id: "work", provider: "codex" as const, label: "Work", enabled: true, claudeUsageProbeOptIn: false,
+      homeDirName: "work", createdAtMs: 1, lastQuota: null, quotaBlockedUntilMs: null,
+    };
+    render(
+      <SystemResourcesDialog
+        onClose={() => undefined}
+        now={() => NOW}
+        accounts={[account]}
+        toggleAccountOnHost={toggleAccountOnHost}
+      />,
+    );
+
+    const local = await screen.findByRole("switch", { name: "Work on This machine" });
+    const omarchy = await screen.findByRole("switch", { name: "Work on omarchy" });
+    const win = await screen.findByRole("switch", { name: "Work on maho-win" });
+    [local, omarchy, win].forEach((control) => expect(control).toHaveAttribute("aria-checked", "true"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Disable Work on all" }));
+    [local, omarchy, win].forEach((control) => expect(control).toHaveAttribute("aria-checked", "false"));
+    expect(toggleAccountOnHost.mock.calls.map(([hostId]) => hostId).sort()).toEqual(["h-omarchy", "h-win", "local"]);
+    expect(toggleAccountOnHost).toHaveBeenCalledWith("h-win", "codex", "work", false);
+
+    await act(async () => {
+      failWin({ code: "INTERNAL_ERROR", message: "host offline", details: { code: "OFFLINE" } });
+    });
+
+    const summary = await screen.findByTestId("fleet-toggle-summary");
+    const failures = screen.getAllByTestId("fleet-toggle-failure");
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toHaveAttribute("data-host-id", "h-win");
+    expect(failures[0]).toHaveAttribute("data-code", "OFFLINE");
+    expect(failures[0]).toHaveTextContent("maho-win: OFFLINE");
+    expect(summary).toHaveTextContent("Updated: This machine, omarchy");
+    expect(summary).not.toHaveTextContent("host offline");
+    expect(win).toHaveAttribute("aria-checked", "true");
+    expect(local).toHaveAttribute("aria-checked", "false");
+    expect(omarchy).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("renders no account switches unless a host toggle is supplied", async () => {
+    fetchSystemResources.mockResolvedValue(placed);
+    render(<SystemResourcesDialog onClose={() => undefined} now={() => NOW} />);
+    await screen.findByTestId("resource-placement");
+    expect(screen.queryByTestId("host-account-switches")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("fleet-accounts")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("cloud-pool")).not.toBeInTheDocument();
+  });
+
+  it("shows the active cloud-host pool read-only with control characters stripped", async () => {
+    fetchSystemResources.mockResolvedValue(placed);
+    render(
+      <SystemResourcesDialog
+        onClose={() => undefined}
+        now={() => NOW}
+        cloudPool={[{ leaseId: "l-1", machine: "vultr-1\u202e\u001b", ownerPid: 42, taskId: "t-9", acquiredAt: 1 }]}
+      />,
+    );
+    const pool = await screen.findByTestId("cloud-pool");
+    expect(pool).toHaveTextContent("1 active lease · read-only");
+    expect(screen.getByTestId("cloud-pool-lease").textContent).toBe("vultr-1 · t-9");
+    expect(pool.querySelector("button")).toBeNull();
+  });
+});

@@ -168,6 +168,11 @@ pub trait RemoteSessionBackend: Send + Sync {
     fn live_cwd<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Option<PathBuf>> {
         Box::pin(async { None })
     }
+    /// The incarnation of the local PTY behind `session_id` (`PtySession::incarnation`), which
+    /// fences sequenced input (`inputAckV1`). `None` when no local PTY of this backend serves it.
+    fn pty_incarnation(&self, _session_id: &str) -> Option<String> {
+        None
+    }
 
     fn paired_recovery_outcome<'a>(
         &'a self,
@@ -278,6 +283,9 @@ impl RemoteSessionBackend for crate::daemon::session_service::DaemonSessionServi
                 .flatten()
                 .map(|cwd| crate::daemon::session_service::normalize_process_cwd(&cwd))
         })
+    }
+    fn pty_incarnation(&self, id: &str) -> Option<String> {
+        self.machine_pty(id)?.incarnation().map(str::to_owned)
     }
 
     fn paired_recovery_outcome<'a>(
@@ -408,6 +416,9 @@ impl RemoteSessionBackend for TerminalService {
     fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
         let sessions = TerminalService::list_sessions(self);
         Box::pin(async move { sessions })
+    }
+    fn pty_incarnation(&self, session_id: &str) -> Option<String> {
+        self.get_session(session_id)?.incarnation().map(str::to_owned)
     }
 
     fn describe_session<'a>(

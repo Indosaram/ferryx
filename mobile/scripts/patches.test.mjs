@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
-  AGP_VERSION, GRADLE_VERSION, NDK_VERSION, patchAgp, patchAppGradle, patchGradleWrapper, patchTheme,
+  AGP_VERSION, BIOMETRIC_BRIDGE_PROGUARD, BIOMETRIC_BRIDGE_TARGET, BIOMETRIC_BRIDGE_TEMPLATE, BIOMETRIC_DEPENDENCY, GRADLE_VERSION, MAIN_ACTIVITY,
+  NDK_VERSION, NETWORK_SECURITY_ATTRIBUTE, NETWORK_SECURITY_DEBUG_TARGET, NETWORK_SECURITY_TARGET, NETWORK_SECURITY_TEMPLATE,
+  NOTIFICATION_TAP_BRIDGE_PROGUARD, NOTIFICATION_TAP_BRIDGE_TARGET, NOTIFICATION_TAP_BRIDGE_TEMPLATE, installBiometricBridge,
+  installNetworkSecurityConfig, installNotificationTapBridge, patchAgp, patchAppGradle, patchGradleWrapper, patchManifestNetworkSecurity,
+  patchTheme,
 } from "./android-patches.mjs";
 import {
   patchCarPlayEntitlements,
@@ -11,6 +18,7 @@ import {
   patchEntitlements,
   patchInfoPlist,
   patchLaunchScreen,
+  patchLocalNetworkingInfoPlist,
   patchProjectYml,
 } from "./ios-patches.mjs";
 
@@ -55,6 +63,149 @@ describe("android patches", () => {
     expect(out).toContain(`<item name="android:windowBackground">@color/ferryx_shell</item>`);
     expect(out).toContain(`<item name="android:windowSplashScreenBackground" tools:targetApi="31">@color/ferryx_shell</item>`);
   });
+
+  test("app gradle adds the androidx.biometric dependency the secret bridge needs", () => {
+    const out = patchAppGradle(appGradle);
+    expect(out).toMatch(new RegExp(`\\ndependencies \\{\\n    implementation\\("${BIOMETRIC_DEPENDENCY.replaceAll(".", "\\.")}"\\)\\n`));
+    expect(out.split(BIOMETRIC_DEPENDENCY)).toHaveLength(2);
+  });
+
+  test("MainActivity registers the biometric secret bridge after the activity is created", () => {
+    const created = MAIN_ACTIVITY.indexOf("super.onCreate(savedInstanceState)");
+    const attached = MAIN_ACTIVITY.indexOf("BiometricSecretBridge.attach(this)");
+    expect(created).toBeGreaterThan(0);
+    expect(attached).toBeGreaterThan(created);
+    expect(MAIN_ACTIVITY).toMatch(/^package com\.ferryx\.mobile$/m);
+  });
+
+  test("the committed bridge is copied into the generated Kotlin package beside MainActivity", () => {
+    const mobileRoot = fileURLToPath(new URL("..", import.meta.url));
+    const genRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-gen-"));
+    try {
+      const target = installBiometricBridge(mobileRoot, genRoot);
+      expect(target).toBe(path.join(genRoot, BIOMETRIC_BRIDGE_TARGET));
+      expect(path.dirname(BIOMETRIC_BRIDGE_TARGET)).toBe("app/src/main/java/com/ferryx/mobile");
+      const template = readFileSync(path.join(mobileRoot, BIOMETRIC_BRIDGE_TEMPLATE), "utf8");
+      expect(readFileSync(target, "utf8")).toBe(template);
+      expect(template).toMatch(/^package com\.ferryx\.mobile$/m);
+      for (const method of ["attach", "listNames", "save", "delete", "readForSealing"]) {
+        expect(template).toMatch(new RegExp(`@JvmStatic\\n\\s+fun ${method}\\(`));
+      }
+      expect(template).toContain("setUserAuthenticationRequired(true)");
+      expect(template).toContain("setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)");
+      expect(template).toContain(".setAllowedAuthenticators(BIOMETRIC_STRONG)");
+      // R8 must keep the JNI-only statics in release (isMinifyEnabled = true).
+      expect(BIOMETRIC_BRIDGE_PROGUARD).toBe("app/proguard-biometric-bridge.pro");
+      const keep = readFileSync(path.join(genRoot, BIOMETRIC_BRIDGE_PROGUARD), "utf8");
+      expect(keep).toMatch(/-keep class com\.ferryx\.mobile\.BiometricSecretBridge \{\s*public static \*;\s*\}/);
+      installBiometricBridge(mobileRoot, genRoot);
+      expect(readFileSync(path.join(genRoot, BIOMETRIC_BRIDGE_PROGUARD), "utf8")).toBe(keep);
+    } finally {
+      rmSync(genRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("a bridge template that drifted out of the app package fails loudly", () => {
+    const mobileRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-template-"));
+    try {
+      const templateDir = path.join(mobileRoot, path.dirname(BIOMETRIC_BRIDGE_TEMPLATE));
+      mkdirSync(templateDir, { recursive: true });
+      writeFileSync(path.join(mobileRoot, BIOMETRIC_BRIDGE_TEMPLATE), "package com.other\nobject BiometricSecretBridge\n");
+      expect(() => installBiometricBridge(mobileRoot, mobileRoot)).toThrow(/BiometricSecretBridge template/);
+    } finally {
+      rmSync(mobileRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("MainActivity forwards cold-launch and warm-resume intents to the notification tap bridge", () => {
+    const created = MAIN_ACTIVITY.indexOf("super.onCreate(savedInstanceState)");
+    const coldLaunch = MAIN_ACTIVITY.indexOf("NotificationTapBridge.handleIntent(intent)");
+    expect(coldLaunch).toBeGreaterThan(created);
+    expect(MAIN_ACTIVITY.indexOf("BiometricSecretBridge.attach(this)")).toBeGreaterThan(created);
+    expect(MAIN_ACTIVITY).toContain("import android.content.Intent\n");
+    expect(MAIN_ACTIVITY).toMatch(
+      /override fun onNewIntent\(intent: Intent\) \{\n\s+super\.onNewIntent\(intent\)\n\s+setIntent\(intent\)\n(\s+\/\/.*\n)?\s+NotificationTapBridge\.handleIntent\(intent\)\n/,
+    );
+    expect(MAIN_ACTIVITY.split("NotificationTapBridge.handleIntent(intent)")).toHaveLength(3);
+  });
+
+  test("the notification tap bridge and its R8 keep rule are copied beside MainActivity", () => {
+    const mobileRoot = fileURLToPath(new URL("..", import.meta.url));
+    const genRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-gen-"));
+    try {
+      const target = installNotificationTapBridge(mobileRoot, genRoot);
+      expect(target).toBe(path.join(genRoot, NOTIFICATION_TAP_BRIDGE_TARGET));
+      expect(path.dirname(NOTIFICATION_TAP_BRIDGE_TARGET)).toBe("app/src/main/java/com/ferryx/mobile");
+      const template = readFileSync(path.join(mobileRoot, NOTIFICATION_TAP_BRIDGE_TEMPLATE), "utf8");
+      expect(readFileSync(target, "utf8")).toBe(template);
+      expect(template).toMatch(/^package com\.ferryx\.mobile$/m);
+      expect(template).toContain(`const val DEEP_LINK_EXTRA = "ferryx_deep_link"`);
+      expect(template).toMatch(/@JvmStatic\n\s+fun handleIntent\(intent: Intent\?\)/);
+      expect(template).toMatch(/@JvmStatic\n\s+external fun nativeOnTap\(url: String\)/);
+      expect(NOTIFICATION_TAP_BRIDGE_PROGUARD).toBe("app/proguard-notification-tap-bridge.pro");
+      const keep = readFileSync(path.join(genRoot, NOTIFICATION_TAP_BRIDGE_PROGUARD), "utf8");
+      expect(keep).toMatch(/-keep class com\.ferryx\.mobile\.NotificationTapBridge \{\s*public static \*;\s*\}/);
+      // The biometric bridge's rule is a separate file and survives next to this one.
+      installBiometricBridge(mobileRoot, genRoot);
+      installNotificationTapBridge(mobileRoot, genRoot);
+      expect(readFileSync(path.join(genRoot, NOTIFICATION_TAP_BRIDGE_PROGUARD), "utf8")).toBe(keep);
+      expect(readFileSync(path.join(genRoot, BIOMETRIC_BRIDGE_PROGUARD), "utf8")).toMatch(/BiometricSecretBridge/);
+    } finally {
+      rmSync(genRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("a notification tap bridge template without the JNI entry point fails loudly", () => {
+    const mobileRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-template-"));
+    try {
+      mkdirSync(path.join(mobileRoot, path.dirname(NOTIFICATION_TAP_BRIDGE_TEMPLATE)), { recursive: true });
+      writeFileSync(path.join(mobileRoot, NOTIFICATION_TAP_BRIDGE_TEMPLATE), "package com.ferryx.mobile\nobject NotificationTapBridge\n");
+      expect(() => installNotificationTapBridge(mobileRoot, mobileRoot)).toThrow(/NotificationTapBridge template/);
+    } finally {
+      rmSync(mobileRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("release builds allow cleartext only to 127.0.0.1 while debug keeps the dev server", () => {
+    const mobileRoot = fileURLToPath(new URL("..", import.meta.url));
+    const genRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-gen-"));
+    try {
+      const { release, debug } = installNetworkSecurityConfig(mobileRoot, genRoot);
+      expect(release).toBe(path.join(genRoot, NETWORK_SECURITY_TARGET));
+      expect(debug).toBe(path.join(genRoot, NETWORK_SECURITY_DEBUG_TARGET));
+      const template = readFileSync(path.join(mobileRoot, NETWORK_SECURITY_TEMPLATE), "utf8");
+      const shipped = readFileSync(release, "utf8");
+      expect(shipped).toBe(template);
+      expect(shipped).toMatch(/<base-config cleartextTrafficPermitted="false"\s*\/>/);
+      expect(shipped).toMatch(/<domain-config cleartextTrafficPermitted="true">\s*<domain includeSubdomains="false">127\.0\.0\.1<\/domain>\s*<\/domain-config>/);
+      expect([...shipped.matchAll(/<domain[\s>]/g)]).toHaveLength(1);
+      expect(readFileSync(debug, "utf8")).toMatch(/<base-config cleartextTrafficPermitted="true"\s*\/>/);
+    } finally {
+      rmSync(genRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("a network policy template that allows more than loopback fails loudly", () => {
+    const mobileRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-template-"));
+    try {
+      mkdirSync(path.join(mobileRoot, path.dirname(NETWORK_SECURITY_TEMPLATE)), { recursive: true });
+      writeFileSync(
+        path.join(mobileRoot, NETWORK_SECURITY_TEMPLATE),
+        `<network-security-config><base-config cleartextTrafficPermitted="false" /><domain-config cleartextTrafficPermitted="true"><domain>127.0.0.1</domain><domain>example.com</domain></domain-config></network-security-config>`,
+      );
+      expect(() => installNetworkSecurityConfig(mobileRoot, mobileRoot)).toThrow(/loopback-only/);
+    } finally {
+      rmSync(mobileRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("the manifest points the application at the network policy exactly once", () => {
+    const manifest = `<?xml version="1.0" encoding="utf-8"?>\n<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n    <application\n        android:icon="@mipmap/ic_launcher"\n        android:usesCleartextTraffic="\${usesCleartextTraffic}">\n    </application>\n</manifest>\n`;
+    const once = patchManifestNetworkSecurity(manifest);
+    expect(once).toContain(`<application\n        ${NETWORK_SECURITY_ATTRIBUTE}\n        android:icon=`);
+    expect(patchManifestNetworkSecurity(once)).toBe(once);
+    expect(() => patchManifestNetworkSecurity("<manifest></manifest>")).toThrow(/application element/);
+  });
 });
 
 describe("ios patches", () => {
@@ -72,6 +223,49 @@ describe("ios patches", () => {
   test("tauri.conf.json sets minimumSystemVersion >= 15.0 for Xcode 27 SDK compatibility", () => {
     const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
     expect(Number.parseFloat(conf.bundle.iOS.minimumSystemVersion)).toBeGreaterThanOrEqual(15);
+  });
+
+  test("the webview may frame only loopback http and still connects only over https/wss", () => {
+    const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+    const directives = Object.fromEntries(
+      conf.app.security.csp.split(";").map(part => part.trim().split(/\s+/)).map(([name, ...values]) => [name, values]),
+    );
+    expect(directives["frame-src"]).toEqual(["http://127.0.0.1:*"]);
+    expect(directives["connect-src"]).toEqual(["'self'", "https:", "wss:"]);
+  });
+
+  const localNetworkingTemplate = readFileSync(new URL("../ios-templates/Info-local-networking.plist", import.meta.url), "utf8");
+  const basePlist = `<?xml version="1.0"?>\n<plist version="1.0">\n<dict>\n\t<key>CFBundleName</key>\n\t<string>Ferryx</string>\n</dict>\n</plist>\n`;
+
+  test("the committed local-networking template grants loopback only", () => {
+    expect(localNetworkingTemplate).toMatch(/<key>NSAppTransportSecurity<\/key>\s*<dict>\s*<key>NSAllowsLocalNetworking<\/key>\s*<true\/>\s*<\/dict>/);
+    expect(localNetworkingTemplate).not.toContain("NSAllowsArbitraryLoads");
+  });
+
+  test("Info.plist gains NSAllowsLocalNetworking once, merged into any existing ATS dict", () => {
+    const once = patchLocalNetworkingInfoPlist(basePlist, localNetworkingTemplate);
+    expect(once).toMatch(/<key>NSAppTransportSecurity<\/key>\n\t<dict>\n\t\t<key>NSAllowsLocalNetworking<\/key>\n\t\t<true\/>\n\t<\/dict>\n<\/dict>/);
+    expect(once).toContain("<key>CFBundleName</key>");
+    expect(patchLocalNetworkingInfoPlist(once, localNetworkingTemplate)).toBe(once);
+
+    const existing = basePlist.replace("</dict>\n</plist>", "\t<key>NSAppTransportSecurity</key>\n\t<dict>\n\t\t<key>NSAllowsLocalNetworking</key>\n\t\t<false/>\n\t</dict>\n</dict>\n</plist>");
+    const flipped = patchLocalNetworkingInfoPlist(existing, localNetworkingTemplate);
+    expect(flipped).toMatch(/<key>NSAllowsLocalNetworking<\/key>\n\t\t<true\/>/);
+    expect(flipped.match(/NSAppTransportSecurity/g)).toHaveLength(1);
+
+    const other = basePlist.replace("</dict>\n</plist>", "\t<key>NSAppTransportSecurity</key>\n\t<dict>\n\t\t<key>NSAllowsArbitraryLoadsInWebContent</key>\n\t\t<false/>\n\t</dict>\n</dict>\n</plist>");
+    const merged = patchLocalNetworkingInfoPlist(other, localNetworkingTemplate);
+    expect(merged.match(/NSAppTransportSecurity/g)).toHaveLength(1);
+    expect(merged).toMatch(/<key>NSAllowsLocalNetworking<\/key>\n\t\t<true\/>\n\t\t<key>NSAllowsArbitraryLoadsInWebContent<\/key>/);
+
+    const selfClosing = basePlist.replace("</dict>\n</plist>", "\t<key>NSAppTransportSecurity</key>\n\t<dict/>\n</dict>\n</plist>");
+    expect(patchLocalNetworkingInfoPlist(selfClosing, localNetworkingTemplate)).not.toContain("<dict/>");
+  });
+
+  test("a local-networking template that widens ATS fails loudly", () => {
+    const widened = localNetworkingTemplate.replace("<key>NSAllowsLocalNetworking</key>", "<key>NSAllowsArbitraryLoads</key>");
+    expect(() => patchLocalNetworkingInfoPlist(basePlist, widened)).toThrow(/Info-local-networking\.plist template/);
+    expect(() => patchLocalNetworkingInfoPlist("not a plist", localNetworkingTemplate)).toThrow(/local networking/);
   });
 
   test("development team comes from the provided env value", () => {

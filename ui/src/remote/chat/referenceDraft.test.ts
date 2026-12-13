@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 import type { TargetRef } from "../../lib/scopedContracts";
-import { REFERENCE_DRAFT_STORAGE_PREFIX, ReferenceDraftStore } from "./referenceDraft";
+import { REFERENCE_DRAFT_STORAGE_PREFIX, ReferenceDraftStore, referenceDeliveryState } from "./referenceDraft";
 import { referenceDraftKey, type ReferenceTargetRef } from "./referenceTypes";
 
 const base: TargetRef = {
@@ -427,5 +427,32 @@ describe("reference draft overlapping sends", () => {
     expect(store.isUnknownHeld(paneA)).toBe(false);
     expect(store.read(paneA).sending).toBe(false);
     expect(store.begin(paneA, "retry after release")).toBe(true);
+  });
+
+  it("maps settled sends canonically and keeps an unknown outcome held with resend locked out", () => {
+    expect(referenceDeliveryState({ ok: true, requestId: "r-1" })).toEqual({ state: "sent", receipt: { requestId: "r-1" } });
+    expect(referenceDeliveryState({ ok: false, code: "OFFLINE_OR_THROTTLED", message: "" })).toEqual({ state: "queued", reason: "OFFLINE_OR_THROTTLED" });
+    expect(referenceDeliveryState({ ok: false, code: "AGENT_BUSY", message: "" }).state).toBe("queued");
+    expect(referenceDeliveryState({ ok: false, code: "INVALID_TARGET", message: "gone" }).state).toBe("failed");
+
+    const { store } = fixture();
+    expect(store.begin(paneA, "maybe sent")).toBe(true);
+    const unknown = referenceDeliveryState({ ok: false, code: "OPERATION_OUTCOME_UNKNOWN", message: "timeout" });
+    store.recordDelivery(paneA, unknown);
+    expect(store.deliveryState(paneA)).toEqual(unknown);
+    expect(store.canResend(paneA)).toBe(false);
+    expect(store.begin(paneA, "maybe sent")).toBe(false);
+    expect(store.canResend(paneB)).toBe(true);
+    store.end(paneA, "maybe sent");
+    expect(store.canResend(paneA)).toBe(true);
+    expect(store.deliveryState(paneA)).toBeNull();
+  });
+
+  it("reports a held draft as unknown(held) even when only holdUnknown recorded it", () => {
+    const { store } = fixture();
+    expect(store.deliveryState(paneA)).toBeNull();
+    store.begin(paneA, "x");
+    store.holdUnknown(paneA);
+    expect(store.deliveryState(paneA)).toMatchObject({ state: "unknown", held: true });
   });
 });

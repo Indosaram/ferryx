@@ -7,6 +7,10 @@ export type TerminalActivity = {
   state: TerminalActivityState;
   title: string;
   isAgent: boolean;
+  lastAction?: string;
+  summaryText?: string;
+  summaryUpdatedAtMs?: number;
+  draftHeld?: boolean;
   agentType?: string;
   source?: "screen" | "title";
   /** How the agent identity was established: screen detection vs title parsing. */
@@ -60,6 +64,8 @@ export type ActivitySummary = {
   agentType?: string;
   /** The outcome of the unseen completions (`error` wins over `done`); absent when none reported one. */
   outcome?: AgentOutcome;
+  /** Live paired sessions whose host can't be reached; counted nowhere else. Absent when none. */
+  hasStale?: boolean;
 };
 
 export type ActivityIndicatorState = TerminalActivityState | "failed" | "unread" | null;
@@ -84,11 +90,17 @@ export function summarizeActivities(
   let doneCount = 0;
   let bestRank = 0;
   let failedCount = 0;
+  let hasStale = false;
   let agentType: string | undefined = undefined;
   let outcome: AgentOutcome | undefined = undefined;
 
   for (const activity of activities) {
     const group = groupOf(activity);
+    // Live work on an unreachable paired host is drawn as stale, never counted as running or waiting.
+    if (activity.attention?.stale && (group === "working" || group === "needsYou")) {
+      hasStale = true;
+      continue;
+    }
     const failed = group !== "seen" && (activity.failed === true || activity.attention?.failed === true
       || (group === "needsYou" && (activity.outcome === "error" || activity.attention?.outcome === "error")));
     if (failed) {
@@ -124,6 +136,7 @@ export function summarizeActivities(
     hasFailed: failedCount > 0,
     agentType,
     ...(outcome ? { outcome } : {}),
+    ...(hasStale ? { hasStale } : {}),
   };
 }
 
@@ -144,6 +157,7 @@ export function combineActivitySummaries(
   let unread = hasUnread;
   let failedCount = 0;
   let hasFailed = false;
+  let hasStale = false;
   let bestRank = 0;
   let agentType: string | undefined = undefined;
   let outcome: AgentOutcome | undefined = undefined;
@@ -155,6 +169,7 @@ export function combineActivitySummaries(
     failedCount += summary.failedCount ?? 0;
     hasFailed ||= Boolean(summary.hasFailed) || (summary.failedCount ?? 0) > 0;
     unread ||= summary.hasUnread;
+    hasStale ||= Boolean(summary.hasStale);
     outcome = mergeOutcome(outcome, summary.outcome);
 
     if (summary.agentType !== undefined) {
@@ -179,6 +194,7 @@ export function combineActivitySummaries(
     hasFailed,
     agentType,
     ...(outcome ? { outcome } : {}),
+    ...(hasStale ? { hasStale } : {}),
   };
 }
 

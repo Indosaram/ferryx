@@ -63,8 +63,38 @@ export interface WorktreeOnBranch {
 const OUTAGE_LABEL: Record<string, string> = {
   gh_missing: "GitHub's command line tool is not installed here.",
   gh_unauthenticated: "GitHub is not signed in on this computer.",
+  graphql_error: "GitHub refused the pull request query.",
   gh_failed: "GitHub could not be read just now.",
 };
+
+/** One check on a PR's last commit, as the hub's `prChecks` lists it (`pr_lane.rs`). */
+export type PrCheckItemState = "passing" | "failing" | "pending" | "neutral" | "cancelled";
+
+export interface PrCheck {
+  readonly name: string;
+  readonly state: PrCheckItemState;
+  readonly detailsUrl: string | null;
+  /** GitHub listed only the first checks; more exist than are shown. */
+  readonly truncatedHint: boolean;
+}
+
+/**
+ * Why the lane holds what it holds. Only `ok` and `no_pull_request` describe GitHub; the others
+ * mean the lane could not be read, so an empty list must not read as "nothing waits".
+ */
+export type PrLaneStatus =
+  | { readonly kind: "ok" }
+  | { readonly kind: "no_pull_request" }
+  | { readonly kind: "tool_missing" }
+  | { readonly kind: "unauthenticated" }
+  | { readonly kind: "query_error"; readonly code: string };
+
+/** Each PR's individual checks keyed by PR number; a PR without any is left out. */
+export function prChecksByNumber(lane: { readonly prs: readonly PullRequest[] }): Record<number, readonly PrCheck[]> {
+  const byNumber: Record<number, readonly PrCheck[]> = {};
+  for (const pr of lane.prs) if (pr.prChecks && pr.prChecks.length > 0) byNumber[pr.number] = pr.prChecks;
+  return byNumber;
+}
 
 /** `refs/heads/x` and `x` name the same branch. */
 export function shortBranch(branch: string | null | undefined): string | null {
@@ -85,9 +115,43 @@ export function worktreeFor(
   return worktrees.find((worktree) => shortBranch(worktree.branch) === wanted) ?? null;
 }
 
+/** Control characters (C0, DEL, C1 incl. NEL), line separators and bidi overrides/isolates. */
+function isUnsafeTextChar(char: string): boolean {
+  const code = char.charCodeAt(0);
+  return (
+    code <= 0x1f ||
+    (code >= 0x7f && code <= 0x9f) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069)
+  );
+}
+
+/** A check name as one line: unsafe characters become spaces and whitespace runs collapse. */
+export function singleLineCheckName(name: string): string {
+  return Array.from(name, (char) => (isUnsafeTextChar(char) ? " " : char))
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Only an `https://` link with no whitespace or unsafe characters is interpolated. */
+export function safeDetailsUrl(url: string | null | undefined): string | null {
+  if (!url || !url.startsWith("https://")) return null;
+  return /\s/.test(url) || Array.from(url).some(isUnsafeTextChar) ? null : url;
+}
+
 /** The prompt a hand-off delivers; the plan fixes its wording. */
 export function handOffPrompt(pr: Pick<PullRequest, "number">): string {
   return `Address PR #${pr.number}: review comments and failing checks`;
+}
+
+/** The prompt that hands one failing check to an agent, with the check's log link when known. */
+export function handOffCheckPrompt(prNumber: number, check: Pick<PrCheck, "name" | "detailsUrl">): string {
+  const url = safeDetailsUrl(check.detailsUrl);
+  const details = url ? ` (details: ${url})` : "";
+  return `Fix the failing check "${singleLineCheckName(check.name)}" on PR #${prNumber}${details}`;
 }
 
 /** The agent a hand-off starts. PR work lands in the branch that already exists, so the default

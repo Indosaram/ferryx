@@ -1,0 +1,152 @@
+{
+  "schemaMajor": 1,
+  "capabilities": [
+    "agentGuardV1",
+    "inboxAskV1",
+    "sessionTriageV1",
+    "scheduledSendV1",
+    "inputAckV1",
+    "replaySafeV1",
+    "schemaGateV1",
+    "deviceLogsV1",
+    "historySearchV1",
+    "commitAttributionV1",
+    "accountProfilesV1",
+    "resourcePressureV1",
+    "worktreeCustodyV1",
+    "worktreeLandV1",
+    "webLoginCookieV1",
+    "previewLoopbackV1"
+  ],
+  "agentStateReport": {
+    "legacy": {
+      "sessionId": "pty-1",
+      "state": "working",
+      "agent": "claude",
+      "providerSession": null,
+      "detail": null
+    },
+    "full": {
+      "sessionId": "pty-1",
+      "state": "working",
+      "agent": "claude",
+      "providerSession": null,
+      "detail": null,
+      "files": ["src/main.rs", "ui/src/App.tsx"],
+      "lastAction": "Edited src/main.rs",
+      "degradedPolicyReason": "guard rules unavailable"
+    }
+  },
+  "remoteWrite": {
+    "legacy": {
+      "type": "remoteWrite",
+      "generation": "7",
+      "data": "ls\r"
+    },
+    "sequenced": {
+      "type": "remoteWrite",
+      "generation": "7",
+      "data": "a",
+      "clientInstanceId": "c-1",
+      "ptyIncarnation": "inc-1",
+      "inputEpoch": 2,
+      "inputSeq": 9,
+      "payloadSha256": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+    }
+  },
+  "inputAck": {
+    "type": "inputAck",
+    "clientInstanceId": "c-1",
+    "ptyIncarnation": "inc-1",
+    "inputEpoch": 2,
+    "acceptedSeq": 9,
+    "committedSeq": 8
+  },
+  "inputReset": {
+    "type": "inputReset",
+    "ptyIncarnation": "inc-2",
+    "nextEpoch": 3,
+    "reason": "handover"
+  },
+  "terminalInputAckSnapshot": {
+    "sessionId": "pty-1",
+    "ptyIncarnation": "inc-1",
+    "inputEpoch": 2,
+    "acceptedSeq": 9,
+    "committedSeq": 8
+  },
+  "agentGuardEvent": {
+    "eventId": "ev-1",
+    "sessionId": "pty-1",
+    "action": "ask",
+    "ruleId": "rule-1",
+    "summary": "rm -rf build",
+    "decidedAtMs": 1765400000000
+  },
+  "mutationFailedEvent": {
+    "minimal": {
+      "requestId": "r-1",
+      "kind": "worktreeCommit",
+      "code": "GIT_HEAD_MOVED",
+      "message": "the branch moved"
+    },
+    "full": {
+      "requestId": "r-2",
+      "kind": "layoutPut",
+      "code": "STORE_WRITE_FAILED",
+      "message": "disk full",
+      "rollbackRevision": 41
+    }
+  },
+  "gitWriteReceipt": {
+    "requestId": "r-3",
+    "op": "push",
+    "repoId": "repo-1",
+    "branch": "ferryx/ws-1/feat",
+    "expectedHead": "1111111111111111111111111111111111111111",
+    "resultingHead": "2222222222222222222222222222222222222222",
+    "remoteRef": "refs/heads/ferryx/ws-1/feat",
+    "status": "applied",
+    "recordedAtMs": 1765400000000
+  },
+  "canonicalDeliveryStates": [
+    { "state": "sent", "receipt": { "requestId": "r-4", "sessionId": "pty-1", "runId": "run-1" } },
+    { "state": "queued", "reason": "PAIRED_HOST_CAPABILITY_UNAVAILABLE" },
+    { "state": "failed", "code": "NOT_FOUND", "message": "no such session" },
+    { "state": "unknown", "code": "OPERATION_OUTCOME_UNKNOWN", "message": "writer deadline", "held": true }
+  ],
+  "schemaCompatibility": [
+    {
+      "local": { "schemaMajor": 1, "schemaFingerprint": "sha256:aa" },
+      "peer": { "schemaMajor": 1, "schemaFingerprint": "sha256:aa" },
+      "expected": "exact"
+    },
+    {
+      "local": { "schemaMajor": 1, "schemaFingerprint": "sha256:aa" },
+      "peer": { "schemaMajor": 1, "schemaFingerprint": "sha256:bb" },
+      "expected": "compatibleSkew"
+    },
+    {
+      "local": { "schemaMajor": 1, "schemaFingerprint": "sha256:aa" },
+      "peer": {},
+      "expected": "compatibleSkew"
+    },
+    {
+      "local": { "schemaMajor": 1, "schemaFingerprint": "sha256:aa" },
+      "peer": { "schemaMajor": 2, "schemaFingerprint": "sha256:aa" },
+      "expected": "incompatible"
+    }
+  ],
+  "deepLinks": [
+    {
+      "panel": "decision",
+      "sessionRef": "local:pty-1",
+      "link": "/?panel=decision&session=local%3Apty-1"
+    },
+    {
+      "panel": "session",
+      "sessionRef": "https://relay.example:443/host/m1:pty-2",
+      "link": "/?panel=session&session=https%3A%2F%2Frelay.example%3A443%2Fhost%2Fm1%3Apty-2"
+    }
+  ]
+}

@@ -417,7 +417,7 @@ impl RetainedHistory {
     }
 }
 
-/// Removes device queries from replayed bytes, in place.
+/// Removes device queries and clipboard sequences from replayed bytes, in place.
 pub fn strip_replay_queries(bytes: &mut Vec<u8>) {
     let spans = query_spans(bytes);
     if spans.is_empty() {
@@ -438,7 +438,8 @@ pub fn strip_replay_queries(bytes: &mut Vec<u8>) {
     *bytes = out;
 }
 
-/// Half-open `(start, end)` byte spans of the device queries in `bytes`, ascending.
+/// Half-open `(start, end)` byte spans of the device queries and clipboard sequences in
+/// `bytes`, ascending.
 ///
 /// Replay-only interrogation is suppressed, but cursor-position requests (`CSI 6 n` and
 /// `CSI ? 6 n`) must reach the terminal emulator: ConPTY can be waiting for that answer before
@@ -482,6 +483,9 @@ pub fn query_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
                     b'p' => region.contains(&b'$'),
                     // XTVERSION: `ESC [ > 0 q`; DECLL `ESC [ 0 q` is not a query.
                     b'q' => region.first() == Some(&b'>'),
+                    // Kitty clipboard paste events (`ESC [ ? 5522 h`) hand the clipboard to the
+                    // program on paste; a replay must never re-arm them.
+                    b'h' => region == b"?5522".as_slice(),
                     _ => false,
                 };
                 if query {
@@ -509,7 +513,7 @@ pub fn query_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
                 let Some(end) = end else { break };
                 let payload = &bytes[start..cursor];
                 let query = match introducer {
-                    b']' => is_osc_query(payload),
+                    b']' => is_osc_query(payload) || is_clipboard_osc(payload),
                     // DECRQSS and XTGETTCAP are queries; every other DCS passes through.
                     b'P' => payload.starts_with(b"$q") || payload.starts_with(b"+q"),
                     // APC, PM and SOS carry image payloads, never a query.
@@ -574,11 +578,19 @@ pub(crate) fn clean_replay_bytes(
 
 /// OSC payloads that ask the terminal a question and expect it to write an answer back.
 fn is_osc_query(payload: &[u8]) -> bool {
-    // Dynamic colours (10/11/12), palette (4), clipboard (52) and the OSC 7501 support query
-    // all put `?` in their parameters.
-    const PREFIXES: [&[u8]; 5] = [b"10;?", b"11;?", b"12;?", b"52;?", b"7501;?"];
+    // Dynamic colours (10/11/12), palette (4) and the OSC 7501 support query all put `?` in
+    // their parameters. Clipboard queries are covered by `is_clipboard_osc`.
+    const PREFIXES: [&[u8]; 4] = [b"10;?", b"11;?", b"12;?", b"7501;?"];
     PREFIXES.iter().any(|prefix| payload.starts_with(prefix))
         || (payload.starts_with(b"4;") && payload.ends_with(b";?"))
+}
+
+/// OSC payloads that read or write the clipboard: OSC 52 (set, clear and `?` query), iTerm2
+/// OSC 1337 `Copy=` / `CopyToClipboard` / `EndCopy`, and the Kitty clipboard protocol OSC 5522.
+/// Terminal-originated clipboard access is always denied, so a replay never carries one.
+fn is_clipboard_osc(payload: &[u8]) -> bool {
+    const PREFIXES: [&[u8]; 4] = [b"52;", b"1337;Copy", b"1337;EndCopy", b"5522;"];
+    PREFIXES.iter().any(|prefix| payload.starts_with(prefix))
 }
 
 /// Bytes to skip so a reconstruction does not start inside a multi-byte code point.
@@ -1066,6 +1078,82 @@ mod tests {
         assert_eq!(full, ReplayCleanup::Full { head_evicted: true });
         assert_eq!(clean_replay_bytes(bytes, full).0, b"\x1b[6n\x1b[?6n");
         assert_eq!(clean_replay_bytes(b"\xe2", ReplayCleanup::for_request(None, Some(1))).0, b"\xe2");
+    }
+
+    #[test]
+    fn replay_strips_clipboard_sets_and_queries_but_keeps_other_osc() {
+        // Given: history interleaving every clipboard protocol, BEL- and ST-terminated, with
+        // the title, cwd and prompt-mark OSCs a replay has to keep.
+        let keep_title = b"\x1b]0;title\x07".as_slice();
+        let keep_window = b"\x1b]2;window\x1b\\".as_slice();
+        let keep_cwd = b"\x1b]7;file://host/tmp\x07".as_slice();
+        let keep_prompt = b"\x1b]133;A\x07".as_slice();
+        let clipboard: [&[u8]; 9] = [
+            b"\x1b]52;c;?\x07",
+            b"\x1b]52;c;?\x1b\\",
+            b"\x1b]52;c;SGVsbG8=\x07",
+            b"\x1b]52;c;\x1b\\",
+            b"\x1b]1337;Copy=:SGVsbG8=\x07",
+            b"\x1b]1337;CopyToClipboard=\x07",
+            b"\x1b]5522;type=read;dGV4dC9wbGFpbg==\x1b\\",
+            b"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;SGVsbG8=\x07",
+            b"\x1b[?5522h",
+        ];
+        let mut retained = RetainedHistory::new(RetentionBudget::default());
+        let mut sequence = 1;
+        for (index, sequence_bytes) in clipboard.iter().enumerate() {
+            let mut unit = [keep_title, keep_window, keep_cwd, keep_prompt][index % 4].to_vec();
+            unit.extend_from_slice(sequence_bytes);
+            unit.extend_from_slice(format!("line-{index}\r\n").as_bytes());
+            retained.push(sequence, &unit);
+            sequence += 1;
+        }
+
+        // Then: no clipboard byte survives and every unrelated OSC and line does.
+        let replayed = retained.replay();
+        let has = |needle: &[u8]| replayed.windows(needle.len()).any(|w| w == needle);
+        for forbidden in [
+            b"\x1b]52;".as_slice(),
+            b"\x1b]1337;Copy".as_slice(),
+            b"\x1b]5522;".as_slice(),
+            b"\x1b[?5522h".as_slice(),
+            b"SGVsbG8".as_slice(),
+        ] {
+            assert!(!has(forbidden), "{:?} replayed: {:?}", forbidden, replayed);
+        }
+        for kept in [keep_title, keep_window, keep_cwd, keep_prompt] {
+            assert!(has(kept), "{:?} was stripped: {:?}", kept, replayed);
+        }
+        for index in 0..clipboard.len() {
+            assert!(has(format!("line-{index}\r\n").as_bytes()));
+        }
+    }
+
+    #[test]
+    fn replay_strips_a_clipboard_write_split_across_records() {
+        // A sequence delivered in pieces is whole again once the replay body is joined.
+        let mut retained = RetainedHistory::new(RetentionBudget::default());
+        retained.push(1, b"before\x1b]5");
+        retained.push(2, b"2;c;SGVs");
+        retained.push(3, b"bG8=\x1b");
+        retained.push(4, b"\\after\x1b[?55");
+        retained.push(5, b"22h\x1b]1337;Copy=:SGVsbG8=\x07end");
+
+        let replayed = retained.replay();
+        assert!(
+            replayed.ends_with(b"beforeafterend"),
+            "split clipboard sequences survived: {:?}",
+            replayed
+        );
+        assert!(!replayed.windows(7).any(|w| w == b"SGVsbG8"));
+    }
+
+    #[test]
+    fn full_replay_cleanup_reports_removed_clipboard_spans() {
+        let bytes = b"a\x1b]52;c;SGVsbG8=\x07b\x1b[?5522hc";
+        let (cleaned, removed) = clean_replay_bytes(bytes, ReplayCleanup::Full { head_evicted: false });
+        assert_eq!(cleaned, b"abc");
+        assert_eq!(removed, vec![(1, 16), (18, 8)]);
     }
 
     #[test]

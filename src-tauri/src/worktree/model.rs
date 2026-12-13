@@ -156,6 +156,10 @@ pub struct BranchDeletionPreview {
 
 #[derive(Debug, Error)]
 pub enum WorktreeError {
+    #[error("Worktree is locked by active sessions: {session_ids:?}")]
+    LockedByActiveSessions { session_ids: Vec<String> },
+    #[error("Worktree '{path}' has open file handles; close them before retrying retirement")]
+    RetirementHandleBusy { path: PathBuf },
     #[error("Worktree '{path}' has live sessions")]
     WorktreeBusy {
         path: PathBuf,
@@ -252,4 +256,44 @@ pub enum WorktreeError {
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RetirementTier {
+    Archive,
+    Trash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RetirementState {
+    ArchivePending,
+    Archived,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetirementReceipt {
+    pub id: String,
+    pub repo_root: PathBuf,
+    pub original_path: PathBuf,
+    pub retired_path: PathBuf,
+    pub branch: Option<String>,
+    pub head_sha: String,
+    pub tier: RetirementTier,
+    pub dirty: bool,
+    pub unpushed: bool,
+    pub size_bytes: u64,
+    pub retired_at_ms: u64,
+    pub auto_purge_at_ms: Option<u64>,
+    pub state: RetirementState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetirementPurgePreview {
+    pub size_bytes: u64,
+    pub age_ms: u64,
+    pub branch: Option<String>,
+    pub dirty: bool,
+    pub unpushed: bool,
 }

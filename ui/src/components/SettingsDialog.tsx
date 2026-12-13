@@ -20,7 +20,9 @@ import { useAdvancedFeatures } from "../lib/advancedFeatures";
 import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
 import { DEFAULT_TERMINAL_SETTINGS, useTerminalSettings } from "../lib/terminalSettings";
 import { getConfiguredAccountOrigin, getStoredAccountSessionToken } from "../remote/accountSession";
+import { AgentAccountsSection } from "./settings/AgentAccountsSection";
 import { AgentsSection } from "./settings/AgentsSection";
+import { SessionSummarySettings } from "./settings/SessionSummarySettings";
 import { AppearanceSection } from "./settings/AppearanceSection";
 import { BrowserSection } from "./settings/BrowserSection";
 import { ChatSection } from "./settings/ChatSection";
@@ -44,6 +46,8 @@ export type SettingsDialogProps = {
   onOpenSshProject?: (hostId: string) => void;
   onOpenRemoteDesktop?: (hostId: string, label: string) => void;
   accountOrigin?: string;
+  /** Registration outcome of the global summon hotkey, shown under its row in Keyboard Shortcuts. */
+  globalHotkeyStatus?: string;
 };
 
 export function SettingsDialog({
@@ -96,7 +100,7 @@ function resolvePlanAuth(accountOrigin?: string): PlanAuth {
   return { origin, token: getStoredAccountSessionToken(origin) };
 }
 
-function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenMachineProject, onOpenRemoteDesktop, remoteContext, accountOrigin }: SettingsDialogBodyProps) {
+function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenMachineProject, onOpenRemoteDesktop, remoteContext, accountOrigin, globalHotkeyStatus }: SettingsDialogBodyProps) {
   const { settings, localSettings, nativePreferences, updateSettings, refreshNativePreferences } = useTerminalSettings();
   const [planAuth, setPlanAuth] = useState<PlanAuth>(() => resolvePlanAuth(accountOrigin));
   const [planUnavailable, setPlanUnavailable] = useState(false);
@@ -260,9 +264,16 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
               onChangePreset={setShortcutPreset}
               onChangeOverride={setShortcutOverride}
               onResetAll={resetShortcutOverrides}
+              globalHotkeyStatus={globalHotkeyStatus}
             />
           ) : null}
-          {section === "agents" ? <AgentsSection /> : null}
+          {section === "agents" ? (
+            <>
+              <AgentsSection />
+              <AgentAccountsSection />
+              <SessionSummarySettings />
+            </>
+          ) : null}
           {section === "browser" ? <BrowserSection /> : null}
           {section === "notifications" ? <NotificationsSection /> : null}
           {section === "permissions" ? <PermissionsSection /> : null}

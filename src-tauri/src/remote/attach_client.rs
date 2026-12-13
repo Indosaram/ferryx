@@ -3,9 +3,8 @@
 
 use std::path::Path;
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+pub use ferryx_attach_core::client::attach_opaque_session;
 
-use super::attach_crypto::{AttachError, AttachInitiator, SecureStream, WebSocketByteStream};
 use super::attach_identity::AttachIdentity;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -17,42 +16,14 @@ pub struct AttachSession {
     pub relay_origin: String,
 }
 
-pub fn load_or_generate_client_attach_identity(base_dir: &Path) -> Result<AttachIdentity, String> {    super::attach_identity::load_or_generate_attach_identity(base_dir)
-}
-
-/// Completes the attach handshake on an already-open tunnel socket and returns the only stream
-/// that carries this session's bytes in the clear.
-pub async fn attach_opaque_session<S>(
-    stream: tokio_tungstenite::WebSocketStream<S>,
-    identity: &AttachIdentity,
-    machine_attach_public_key: &str,
-    machine_id: &str,
-    session_id: &str,
-    enrollment_epoch: &str,
-) -> Result<SecureStream<WebSocketByteStream<S>>, AttachError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let private = STANDARD
-        .decode(&identity.private_key)
-        .map_err(|error| AttachError::HandshakeFailed(error.to_string()))?;
-    let private: [u8; 32] = private
-        .try_into()
-        .map_err(|_| AttachError::HandshakeFailed("client attach key length".into()))?;
-    let initiator = AttachInitiator::new(
-        &private,
-        machine_attach_public_key,
-        machine_id,
-        session_id,
-        enrollment_epoch,
-    )?;
-    let (secure, _) = initiator.connect(WebSocketByteStream::new(stream)).await?;
-    Ok(secure)
+pub fn load_or_generate_client_attach_identity(base_dir: &Path) -> Result<AttachIdentity, String> {
+    super::attach_identity::load_or_generate_attach_identity(base_dir)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
 
     #[test]
     fn a_client_attach_identity_round_trips_through_its_directory() {

@@ -18,6 +18,8 @@ import {
   type ReferenceTargetRef,
   type ReferenceTurn,
 } from "../remote/chat/referenceTypes";
+import type { CanonicalDeliveryState, SendMode } from "./scopedContracts";
+import { deliveryStateOfRefusal } from "./supervisorPanel/model";
 import type { TerminalSession } from "./types";
 
 export interface DesktopChatPromptRead {
@@ -207,6 +209,37 @@ export function desktopChatRestoreDraft(current: string, text: string): string {
   if (current.length === 0) return text;
   if (current.startsWith(text)) return current;
   return `${text}\n${current}`;
+}
+
+/**
+ * A settled send in the canonical delivery vocabulary: offline, throttled, busy and draft-held
+ * read `queued(reason)`, never failed, and `OPERATION_OUTCOME_UNKNOWN` (a throw included, see
+ * `desktopChatMutate`) is held with resend blocked.
+ */
+export function desktopChatDeliveryState(result: DesktopChatResult<unknown>, requestId: string): CanonicalDeliveryState {
+  return result.ok ? { state: "sent", receipt: { requestId } } : deliveryStateOfRefusal(result.code, result.message);
+}
+
+export type DesktopChatSendChoice = "interrupt" | "afterTurn" | "nextWake" | "inMinutes";
+
+/** The send button's long-press / chevron menu, in order. */
+export const DESKTOP_CHAT_SEND_CHOICES: readonly { readonly id: DesktopChatSendChoice; readonly label: string }[] = [
+  { id: "interrupt", label: "Interrupt now" },
+  { id: "afterTurn", label: "After this turn" },
+  { id: "nextWake", label: "Next wake" },
+  { id: "inMinutes", label: "In N min" },
+];
+
+/** The scheduled-send `mode` for a menu choice; "In N min" is a wall-clock time from `nowMs`. */
+export function desktopChatSendMode(choice: DesktopChatSendChoice, nowMs: number, minutes: number): SendMode {
+  switch (choice) {
+    case "interrupt":
+    case "afterTurn":
+    case "nextWake":
+      return choice;
+    case "inMinutes":
+      return { atMs: nowMs + Math.max(1, Math.round(minutes)) * 60_000 };
+  }
 }
 
 export async function desktopChatMutate(run: () => Promise<DesktopChatResult<unknown>>): Promise<DesktopChatResult<unknown>> {

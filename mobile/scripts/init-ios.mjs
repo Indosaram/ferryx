@@ -10,6 +10,7 @@ import {
   patchEntitlements,
   patchInfoPlist,
   patchLaunchScreen,
+  patchLocalNetworkingInfoPlist,
   patchProjectYml,
 } from "./ios-patches.mjs";
 
@@ -79,5 +80,8 @@ if (carplay && existsSync(entitlements)) patch("ferryx-mobile_iOS/ferryx-mobile_
 const plistDir = readdirSync(apple).find(n => n.endsWith("_iOS") && existsSync(path.join(apple, n, "Info.plist")));
 if (!plistDir) throw new Error("generated *_iOS/Info.plist not found");
 patch(path.join(plistDir, "Info.plist"), patchInfoPlist);
+// ATS stays HTTPS-only except for the companion's own loopback preview listener.
+const localNetworking = readFileSync(path.join(mobile, "ios-templates/Info-local-networking.plist"), "utf8");
+patch(path.join(plistDir, "Info.plist"), s => patchLocalNetworkingInfoPlist(s, localNetworking));
 if (carplay) patch(path.join(plistDir, "Info.plist"), patchCarPlayInfoPlist);
-console.log(`ios project patched: universal (iPhone+iPad), privacy manifest, export compliance, dark launch screen, team ${team ?? "<unset>"}${carplay ? ", CarPlay voice surface" : ""}.`);
+console.log(`ios project patched: universal (iPhone+iPad), privacy manifest, export compliance, loopback-only local networking, dark launch screen, team ${team ?? "<unset>"}${carplay ? ", CarPlay voice surface" : ""}.`);

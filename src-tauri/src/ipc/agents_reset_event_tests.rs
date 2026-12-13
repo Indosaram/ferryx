@@ -71,6 +71,7 @@ async fn reset_scenario(succeeds: bool) {
         state_source: None,
         outcome: None,
         kind: None,
+        last_action: None,
     };
     messages_tx
         .send(report("working", false))

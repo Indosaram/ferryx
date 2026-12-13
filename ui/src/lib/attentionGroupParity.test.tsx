@@ -19,11 +19,11 @@ import { remoteSidebarSignals, sidebarAttentionByMachine } from "../remote/remot
 import type { RemoteSessionInventory } from "../remote/remoteSessionInventory";
 import { sessionStatus, statusLine } from "../remote/supervisorPanel/panelModel";
 import { selectSessionActivity, selectTabActivitySummaries, selectWorktreeActivitySummaries, type WorkspaceState } from "../state/workspaceStore";
-import { attentionBySessionIdOf, groupOf, withAttention, type AttentionGroup } from "./attentionGroup";
+import { attentionBySessionIdOf, effectiveAttentionGroup, groupOf, withAttention, type AttentionGroup } from "./attentionGroup";
 import { selectUnifiedInboxItems } from "./attentionProjection";
 import { resolveActivityIndicator, summarizeActivities, type TerminalActivity } from "./activity";
 import { effectiveSessionAttentionGroup } from "./sessionStatusStore";
-import type { FleetSession, PanelSnapshot } from "./supervisorPanel/contract";
+import type { AttentionAxes, FleetSession, PanelSnapshot, PendingPrompt, UndoHandle } from "./supervisorPanel/contract";
 import { emptyPanelSnapshot } from "./supervisorPanel/emptySnapshot";
 import { buildPanelView } from "./supervisorPanel/model";
 import type { LayoutState, WorkspaceTab } from "./types";
@@ -38,6 +38,96 @@ vi.mock("../components/TerminalPane", () => ({
 afterEach(cleanup);
 
 const NOW = Date.UTC(2026, 10, 12, 9, 0, 0);
+
+describe("effective attention contract parity", () => {
+  it("matches the Rust expectation across all 576 triage combinations", () => {
+    let count = 0;
+    for (const demand of ["none", "question", "approval", "error"] as const) {
+      for (const activity of ["working", "stopped", "unknown"] as const) {
+        for (const completion of ["reported", "none"] as const) {
+          for (const read of ["read", "unread"] as const) {
+            for (const ownership of ["owner", "delegated", "supervisor"] as const) {
+              const axes: AttentionAxes = { demand, activity, completion, read, ownership };
+              for (const settled of [false, true]) {
+                for (const snoozed of [false, true]) {
+                  const expected: AttentionGroup = demand !== "none" ? "needsYou"
+                    : ownership === "supervisor" && activity !== "working" ? "seen"
+                    : activity === "working" ? "working"
+                    : completion === "reported" && read === "unread" && !settled && !snoozed ? "unread"
+                    : "seen";
+                  expect(effectiveAttentionGroup(axes, settled, snoozed)).toBe(expected);
+                  count += 1;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(count).toBe(576);
+  });
+
+  it("wakes snoozed and settled sessions immediately on question, approval or error", () => {
+    for (const demand of ["question", "approval", "error"] as const) {
+      expect(effectiveAttentionGroup({
+        demand, activity: "stopped", completion: "reported", read: "read", ownership: "supervisor",
+      }, true, true)).toBe("needsYou");
+    }
+  });
+
+  it("keeps non-blocking inbox asks unread and blocking asks in needsYou", () => {
+    const prompt: PendingPrompt = {
+      promptId: "inbox-1", kind: "question", question: "Continue?", command: null,
+      options: [], screenRevision: null, origin: "inboxAsk", blocking: false,
+    };
+    for (const blocking of [false, true]) {
+      const ask = { ...prompt, blocking };
+      expect(effectiveAttentionGroup({
+        demand: ask.blocking ? "question" : "none", activity: "stopped", completion: "reported",
+        read: "unread", ownership: "owner",
+      }, false, false)).toBe(blocking ? "needsYou" : "unread");
+    }
+  });
+
+  it("reads legacy JSON without the additive optional fields", () => {
+    const legacy: FleetSession = {
+      sessionRef: "mac:s1", hostId: "mac", hostLabel: "Mac", title: "task", cwd: "/work",
+      agent: "claude", state: "idle", stateSource: "provider", stateSinceMs: null,
+      screenChangedAtMs: null, lastAssistantLine: null, updatedAtMs: 1, stale: false,
+      pendingPrompt: {
+        promptId: "p1", kind: "question", question: "Continue?", command: null,
+        options: [], screenRevision: null,
+      },
+    };
+    expect(JSON.parse(JSON.stringify(legacy))).toEqual(legacy);
+    expect(legacy.pendingPrompt?.origin).toBeUndefined();
+    expect(legacy.pendingPrompt?.blocking).toBeUndefined();
+    expect(legacy.settledAtMs).toBeUndefined();
+    expect(legacy.summaryText).toBeUndefined();
+    expect(legacy.draftHeld).toBeUndefined();
+  });
+
+  it("mirrors the Rust session, secret metadata and undo camelCase fields", () => {
+    const prompt: PendingPrompt = {
+      promptId: "p1", kind: "question", question: "Token?", command: null, options: [], screenRevision: null,
+      origin: "inboxSecret", blocking: true, replaceKey: "token-1",
+      secretMeta: { name: "token", ephemeralPubkeyB64: "public-a", machineAttachPubkeyB64: "public-b" },
+    };
+    const extensions = {
+      settledAtMs: 10, snoozeUntilMs: 20, triageRevision: 3, lastAction: "answered", summaryText: "Ready",
+      summaryUpdatedAtMs: 30, summaryStale: false, accountId: "a1", accountLabel: "Work",
+      hostResourceRef: "resource-1", deliveryState: "delivered", draftHeld: true,
+    } satisfies Partial<FleetSession>;
+    const handle: UndoHandle = {
+      kind: "sessionTriage", payload: {
+        sessionId: "mac:s1", expectedEpisode: "episode-1", expectedRevision: 2,
+        previousSettledAtMs: null, previousSnoozeUntilMs: 30,
+      },
+    };
+    expect(JSON.parse(JSON.stringify({ prompt, extensions, handle }))).toEqual({ prompt, extensions, handle });
+    expect(Object.keys(prompt.secretMeta ?? {}).sort()).toEqual(["ephemeralPubkeyB64", "machineAttachPubkeyB64", "name"]);
+  });
+});
 
 type Fixture = { id: string; group: AttentionGroup; state: FleetSession["state"]; local: "working" | "waiting" | "done" };
 

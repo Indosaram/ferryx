@@ -262,6 +262,38 @@ describe("RemoteApp phone home", () => {
     expect(screen.getByTestId("phone-home-nav")).toBeInTheDocument();
   });
 
+  it("opens the Fleet tab and reads every account computer over its own tunnel", async () => {
+    render(<RemoteApp />);
+    const fleetTab = await screen.findByTestId("phone-home-nav-fleet");
+    act(() => fireEvent.click(fleetTab));
+    const home = await screen.findByTestId("mobile-home");
+    expect(home).toHaveAttribute("data-destination", "fleet");
+    expect(home).toHaveAttribute("data-home", "fleet");
+    const host = await screen.findByRole("region", { name: "Studio" });
+    // The tunnel serves no resources route here: the computer is never shown as idle.
+    await waitFor(() => expect(["update-required", "offline"]).toContain(host.getAttribute("data-host-state")), { timeout: 3000 });
+    act(() => fireEvent.click(screen.getByTestId("phone-home-nav-supervisor")));
+    expect(await screen.findByTestId("phone-supervisor-home")).toBeInTheDocument();
+  });
+
+  it("opens the dev-server preview from the session's actions, showing the companion card on the web", async () => {
+    render(<RemoteApp />);
+    const wtTab = await screen.findByTestId("phone-panel-start-session");
+    act(() => fireEvent.click(wtTab));
+    const inline = await screen.findByTestId("remote-worktrees-inline");
+    const mainRow = await waitFor(() => requireSidebarRow("ws-1", "main", inline), { timeout: 3000 });
+    await act(async () => {
+      fireEvent.click(mainRow);
+    });
+    await screen.findByTestId("phone-session-screen");
+    act(() => fireEvent.click(screen.getByRole("button", { name: "More actions" })));
+    const previewAction = await screen.findByTestId("overflow-action-preview");
+    act(() => fireEvent.click(previewAction));
+    const sheet = await screen.findByTestId("mobile-dev-preview-sheet");
+    expect(within(sheet).getByTestId("preview-requires-native")).toHaveAttribute("data-code", "PREVIEW_REQUIRES_NATIVE_COMPANION");
+    expect(await within(sheet).findByTestId("preview-cli-command")).toHaveTextContent("ferryx-cli tunnel --host mach-1");
+  });
+
   it("switches to the Worktrees tab and back to Supervisor via the bottom tab bar", async () => {
     render(<RemoteApp />);
     const wtTab = await screen.findByTestId("phone-panel-start-session");

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 pub mod agent_hook;
 pub mod api_catalog;
+pub mod ask;
 pub mod crash_report;
 pub mod exec;
 pub mod file_cp;
@@ -15,11 +16,13 @@ use host_ref::HostRefusal;
 pub mod billing;
 pub mod direct_trust;
 pub mod join_link;
+pub mod run_window;
 pub mod supervisor_engine;
 pub mod supervisor_goal;
 pub mod supervisor_dispatch;
 pub mod supervisor_request;
 pub mod theme;
+pub mod why;
 
 pub use billing::AccountCliError;
 pub use direct_trust::{

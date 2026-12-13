@@ -4,6 +4,8 @@ import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 import type { PanelActions } from '../../lib/supervisorPanel/actions';
 import type { PanelEvent, PanelSnapshot, SessionRef } from '../../lib/supervisorPanel/contract';
 import { desktopPanelActions } from '../../lib/supervisorPanel/desktopActions';
+import { desktopSessionTriagePort } from '../../lib/supervisorPanel/desktopTriagePort';
+import { useSessionTriage, type SessionTriagePort } from '../../lib/supervisorPanel/usePanelAttention';
 import { emptyPanelSnapshot } from '../../lib/supervisorPanel/emptySnapshot';
 import { applyPanelEvent } from '../../lib/supervisorPanel/model';
 import { legacyGoalsBySession } from '../../lib/supervisorPanel/legacyGoals';
@@ -32,6 +34,8 @@ export type SupervisorPanelHostProps = {
   subscribe?: (handler: (event: PanelEvent) => void) => Promise<() => void>;
   /** Replaces the Tauri-backed writes (tests). `onChanged` is the host's reload. */
   actionsFor?: (input: { openSession: (sessionRef: SessionRef) => void; onChanged: () => void }) => PanelActions;
+  /** Session triage and inbox answers (tests); the default is this daemon's agent control. */
+  triagePortFor?: (input: { onChanged: () => void }) => SessionTriagePort | null;
   now?: () => number;
   loadTranscript?: TranscriptPageLoader;
   /** The supervisor lease writes; the defaults are the daemon's move and adopt commands. */
@@ -76,6 +80,7 @@ export function SupervisorPanelHost({
   load = getSupervisorPanel,
   subscribe = onSupervisorPanelEvent,
   actionsFor = desktopPanelActions,
+  triagePortFor = desktopSessionTriagePort,
   now = Date.now,
   loadTranscript = loadDesktopTranscriptPage,
   moveHere = moveSupervisorHere,
@@ -244,6 +249,10 @@ export function SupervisorPanelHost({
     () => actionsFor({ openSession: onFocusSession, onChanged: reload }),
     [actionsFor, onFocusSession, reload],
   );
+  const triagePort = useMemo(() => triagePortFor({ onChanged: reload }), [triagePortFor, reload]);
+  const triage = useSessionTriage(triagePort, snapshot?.sessions);
+  const { apply: applyTriage } = triage;
+  const shownSnapshot = useMemo(() => (snapshot ? applyTriage(snapshot) : null), [snapshot, applyTriage]);
   const [voicePort] = useState(() => desktopVoicePort());
   const voiceConversation = useVoiceConversation({
     port: voicePort,
@@ -295,8 +304,10 @@ export function SupervisorPanelHost({
     ) : undefined;
     return (
       <DesktopSupervisorWorkspace
-        snapshot={snapshot}
+        snapshot={shownSnapshot}
         actions={actions}
+        triage={triage}
+        secretPort={triagePort}
         nowMs={tick}
         computerLabel="this computer"
         standby={standby}
@@ -335,7 +346,7 @@ export function SupervisorPanelHost({
           moveHere={moveHere}
           adoptArchived={(goalIds) => adoptResult(adoptArchived(goalIds))}
         />
-      ) : snapshot ? (
+      ) : shownSnapshot ? (
         <div className="flex flex-col gap-3">
           {readError ? (
             <p role="alert" data-testid="supervisor-read-error" className="flex items-center gap-2 text-status-warning">
@@ -360,7 +371,7 @@ export function SupervisorPanelHost({
               />
             </div>
           ) : null}
-          <PanelSurface snapshot={snapshot} actions={actions} nowMs={tick} goals={goals} computerLabel="this computer" transcript={transcript} voiceConversation={voiceConversation} prLane={prLane} worktrees={worktrees} />
+          <PanelSurface snapshot={shownSnapshot} actions={actions} nowMs={tick} goals={goals} computerLabel="this computer" transcript={transcript} voiceConversation={voiceConversation} prLane={prLane} worktrees={worktrees} triage={triage} secretPort={triagePort} />
           <ProjectMemorySwitches actions={projectMemory} />
         </div>
       ) : (

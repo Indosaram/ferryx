@@ -50,6 +50,13 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("ShortcutsSection recorder", () => {
+  it("shows global hotkey registration status beside its initially unbound action", () => {
+    render(<ShortcutsSection isMac overrides={{}} onChangeOverride={() => undefined}
+      onResetAll={() => undefined} globalHotkeyStatus="Registration unavailable" />);
+    expect(within(row("global.summonFerryx")).getByRole("status")).toHaveTextContent("Registration unavailable");
+    expect(within(row("global.summonFerryx")).getByText("Unbound")).toBeInTheDocument();
+  });
+
   it("records a new chord and saves it", () => {
     render(<Harness isMac />);
     const recorder = openRecorder("Close active tab");

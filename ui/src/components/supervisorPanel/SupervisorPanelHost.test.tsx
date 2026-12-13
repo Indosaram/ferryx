@@ -210,8 +210,10 @@ describe("SupervisorPanelHost", () => {
     const base = panelSnapshotFixture.sessions[0];
     const session = { ...base, sessionRef: "mac:killed", title: "Killed agent", state: "idle" as const, stale: false, updatedAtMs: NOW - 5000 };
     const { handlers } = renderHost({ ...emptyPanelSnapshot(), setupRequired: false, sessions: [session] });
-    const row = await screen.findByRole("button", { name: /Killed agent/ });
-    expect(row.getAttribute("data-state")).toBe("idle");
+    // The row itself, not its "Actions for Killed agent" menu button.
+    const row = (await screen.findAllByTestId("session-row")).find((r) => r.textContent?.includes("Killed agent"));
+    expect(row).toBeDefined();
+    expect(row?.getAttribute("data-state")).toBe("idle");
     await waitFor(() => expect(handlers).toHaveLength(1));
     act(() =>
       handlers[0]({

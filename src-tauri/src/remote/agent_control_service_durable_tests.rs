@@ -162,7 +162,13 @@ async fn a_dropped_generic_answer_caller_still_finishes_its_keys_and_keeps_the_r
         .await
         .expect("daemon journal")
     };
-    let (backend, mut written) = pane_backend(session_id, CLAUDE_APPROVAL);
+    // The approval redraws its highlight as each Down lands, as Claude does.
+    let moved = crate::test_support::highlight_moved_down(
+        CLAUDE_APPROVAL,
+        '\u{276f}',
+        &["1. Yes", "2. Yes, and always", "3. Yes, and switch", "4. No"],
+    );
+    let (backend, mut written) = moving_pane_backend(session_id, CLAUDE_APPROVAL, moved);
     let state = gateway_over(&backend, Some(services));
     *state.agent_history_home.write() = Some(home.path().to_path_buf());
     let (prompt_id, revision) = pending_prompt(&state, session_id).await;

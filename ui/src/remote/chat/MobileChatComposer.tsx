@@ -10,6 +10,7 @@ import React, {
 import {
   AlertCircle,
   ArrowUp,
+  BookA,
   Check,
   ChevronDown,
   CornerDownRight,
@@ -22,9 +23,12 @@ import {
   Quote,
   Square,
   Trash2,
+  Users,
   X,
 } from "lucide-react";
 import { cn } from "../../lib/cn";
+import { DESKTOP_CHAT_SEND_CHOICES, desktopChatSendMode, type DesktopChatSendChoice } from "../../lib/desktopChat";
+import type { SendMode } from "../../lib/scopedContracts";
 import type { ChatAttachment } from "./MobileChatComponents";
 import type { HeldMessage } from "./referenceQueue";
 import type { FollowUpMessage } from "./referenceFollowUp";
@@ -34,7 +38,10 @@ import type {
   ReferenceComposerOptionApply,
   ReferenceFileReceipt,
 } from "./referenceTypes";
-import { insertAtCaret, probeDictation, type DictationSession } from "./referenceDictation";
+import { insertAtCaret } from "./referenceDictation";
+import { useMultiDictation, type DictationSubmit, type HostSttOption } from "./useMultiDictation";
+import { DictionaryHintsPanel, MultiTargetVoiceSheet, type VoiceTargetSession } from "./MultiTargetVoiceSheet";
+import { MobileSheet } from "./MobileSheet";
 import { REFERENCE_CONTROL_EFFORT_ID, REFERENCE_CONTROL_MODEL_ID } from "./referenceControl";
 import { isImeConfirmingKey } from "./imeKeys";
 import type {
@@ -87,6 +94,14 @@ export interface MobileChatComposerHandle {
 
 /** Where a queued follow-up goes when the send button is pressed mid-turn. */
 export type FollowUpDefault = "queue" | "steer";
+
+/** Dictate once and send to several sessions; absent hides the multi-target button. */
+export interface ComposerMultiTargetVoice {
+  readonly sessions: readonly VoiceTargetSession[];
+  /** The session this composer belongs to, pre-selected in the picker. */
+  readonly currentSessionId?: string | null;
+  readonly submit: DictationSubmit;
+}
 
 export interface ComposerControlChange {
   readonly controlId: string;
@@ -213,7 +228,22 @@ export interface MobileChatComposerProps {
   readonly onInterruptQueued?: (id: string) => void;
   /** Stop the running turn from the composer when the draft is empty. */
   readonly onInterrupt?: () => void;
+  /**
+   * Scheduled send (Interrupt now, After this turn, Next wake, In N min). Present, the send button
+   * gains an options menu, also opened by a long press. `false` keeps the text in the box.
+   */
+  readonly onScheduledSend?: (text: string, mode: SendMode, choice: DesktopChatSendChoice) => boolean | void;
+  /** The N of "In N min"; defaults to 10. */
+  readonly scheduledSendMinutes?: number;
+  /** Host-side transcription on the paired computer; used when the person turned it on. */
+  readonly hostStt?: HostSttOption | null;
+  readonly multiTargetVoice?: ComposerMultiTargetVoice;
+  /** Shows the dictionary hints button next to the microphone. */
+  readonly showDictionaryHints?: boolean;
 }
+
+/** How long the send button must be held before the scheduled-send menu opens. */
+const SEND_LONG_PRESS_MS = 500;
 
 /** How long a first tap on Stop stays armed on a touch screen before it needs arming again. */
 const STOP_ARM_MS = 3000;
@@ -340,6 +370,11 @@ export const MobileChatComposer = React.forwardRef<
   onSendQueuedNow,
   onInterruptQueued,
   onInterrupt,
+  onScheduledSend,
+  scheduledSendMinutes = 10,
+  hostStt = null,
+  multiTargetVoice,
+  showDictionaryHints = false,
 }, ref) => {
   const isControlled = value !== undefined;
   const [internalText, setInternalText] = useState("");
@@ -376,39 +411,13 @@ export const MobileChatComposer = React.forwardRef<
   const primaryFollowUpRef = useRef<"queue" | "steer" | null>(null);
   const fenceRef = useRef(dictationFence);
   fenceRef.current = dictationFence;
-  const dictationProbe = useMemo(
-    () => probeDictation(typeof window === "undefined" ? undefined : window),
-    [],
-  );
-  const dictationRef = useRef<DictationSession | null>(null);
   const partialSpanRef = useRef<{ start: number; end: number } | null>(null);
   const pendingCaretRef = useRef<number | null>(null);
-  const [dictating, setDictating] = useState(false);
   /** Whether the keydown right before a paste held the keep-it-editable chord. */
   const pasteChordRef = useRef(false);
   const [caretPos, setCaretPos] = useState(0);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
-
-const discardDictation = useCallback(() => {
-    dictationRef.current?.discard();
-    dictationRef.current = null;
-    partialSpanRef.current = null;
-    setDictating(false);
-  }, []);
-
-  useEffect(() => {
-    discardDictation();
-  }, [dictationFence, discardDictation]);
-
-  useEffect(() => {
-    if (dictationSuspended) discardDictation();
-  }, [dictationSuspended, discardDictation]);
-
-  useEffect(() => () => {
-    dictationRef.current?.discard();
-    dictationRef.current = null;
-  }, []);
 
   useLayoutEffect(() => {
     const next = pendingCaretRef.current;
@@ -713,6 +722,35 @@ const discardDictation = useCallback(() => {
     }
   }, [commitQueuedEdit, disabled, attaching, text, onSend, setText]);
 
+  const [sendMenuOpen, setSendMenuOpen] = useState(false);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressFiredRef = useRef(false);
+  const cancelLongPress = useCallback(() => {
+    if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+    longPressTimerRef.current = null;
+  }, []);
+  useEffect(() => cancelLongPress, [cancelLongPress]);
+  const beginLongPress = useCallback(() => {
+    longPressFiredRef.current = false;
+    cancelLongPress();
+    longPressTimerRef.current = setTimeout(() => {
+      longPressTimerRef.current = null;
+      longPressFiredRef.current = true;
+      setSendMenuOpen(true);
+    }, SEND_LONG_PRESS_MS);
+  }, [cancelLongPress]);
+
+  const handleScheduledSend = useCallback((choice: DesktopChatSendChoice) => {
+    setSendMenuOpen(false);
+    if (!onScheduledSend || disabled || attaching || isPromptTooLong(textRef.current)) return;
+    const trimmed = textRef.current.trim();
+    if (!trimmed) return;
+    const consumed = onScheduledSend(trimmed, desktopChatSendMode(choice, Date.now(), scheduledSendMinutes), choice);
+    if (consumed === false) return;
+    recallRef.current = INITIAL_RECALL;
+    clearSentField();
+  }, [attaching, clearSentField, disabled, onScheduledSend, scheduledSendMinutes]);
+
   const slashSpan = composerCapabilities && composerCapabilities.slashCommands.length > 0
     ? slashTokenAt(text, activeCaret)
     : null;
@@ -768,37 +806,28 @@ const discardDictation = useCallback(() => {
     writeAt(start, end, transcript);
   }, [writeAt]);
 
-  const toggleDictation = useCallback(() => {
-    if (!dictationProbe.available || dictationSuspended) return;
-    if (dictationRef.current) {
-      dictationRef.current.stop();
-      dictationRef.current = null;
+  const dictation = useMultiDictation({
+    fence: dictationFence,
+    suspended: dictationSuspended,
+    hostStt,
+    onPartial: applyDictation,
+    onFinal: (transcript, fence) => {
+      applyDictation(transcript, fence);
       partialSpanRef.current = null;
-      setDictating(false);
-      return;
-    }
-    const fence = fenceRef.current;
-    const session = dictationProbe.create({
-      onPartial: (transcript) => applyDictation(transcript, fence),
-      onFinal: (transcript) => {
-        applyDictation(transcript, fence);
-        partialSpanRef.current = null;
-      },
-      onError: (error) => {
-        if (fenceRef.current !== fence) return;
-        if (error.code === "permission-denied" || error.code === "not-allowed") {
-          discardDictation();
-          return;
-        }
-        dictationRef.current?.stop();
-        dictationRef.current = null;
-        setDictating(false);
-      },
-    });
-    dictationRef.current = session;
-    setDictating(true);
-    session.start(fence);
-  }, [applyDictation, dictationProbe, dictationSuspended, discardDictation]);
+    },
+    onSettled: () => {
+      partialSpanRef.current = null;
+    },
+  });
+  const dictating = dictation.dictating;
+  const dictationToggle = dictation.toggle;
+  const dictationAvailable = dictation.available;
+  const toggleDictation = useCallback(() => {
+    if (!dictationAvailable || dictationSuspended) return;
+    dictationToggle();
+  }, [dictationAvailable, dictationSuspended, dictationToggle]);
+  const [voiceSheetOpen, setVoiceSheetOpen] = useState(false);
+  const [hintsSheetOpen, setHintsSheetOpen] = useState(false);
 
   const chipKey = useCallback((event: SurfaceKeyEvent): boolean => {
     const menu = chipMenu;
@@ -1077,6 +1106,41 @@ const discardDictation = useCallback(() => {
     queuedMessages.length > 0;
   const fileCountLabel = `${attachments.length} ${attachments.length === 1 ? "file" : "files"}`;
   const heldCountLabel = `${heldMessages.length} held`;
+  // Without a scheduled-send menu, Send sits directly in the justify-between row, at the edge
+  // opposite Stop.
+  const sendButton = (
+    <button
+      type="button"
+      data-testid="send-button"
+      aria-label="Send message"
+      title="Send message"
+      disabled={!canSubmit}
+      onClick={() => {
+        if (longPressFiredRef.current) {
+          longPressFiredRef.current = false;
+          return;
+        }
+        handleSend();
+      }}
+      {...(onScheduledSend
+        ? {
+            onPointerDown: beginLongPress,
+            onPointerUp: cancelLongPress,
+            onPointerLeave: cancelLongPress,
+            onPointerCancel: cancelLongPress,
+            onContextMenu: (event: React.MouseEvent) => event.preventDefault(),
+          }
+        : {})}
+      className={cn(
+        "flex size-11 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+        canSubmit
+          ? "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90"
+          : "bg-chat-surface-raised text-chat-foreground-secondary cursor-not-allowed"
+      )}
+    >
+      <ArrowUp aria-hidden="true" className="size-5 stroke-[2.5]" />
+    </button>
+  );
 
   return (
     <div
@@ -1931,7 +1995,7 @@ const discardDictation = useCallback(() => {
               >
                 <Plus aria-hidden="true" className="size-5" />
               </button> : null}
-              {dictationProbe.available && (
+              {dictation.available && (
                 <button
                   type="button"
                   data-testid="dictation-mic-button"
@@ -1945,6 +2009,34 @@ const discardDictation = useCallback(() => {
                   <Mic aria-hidden="true" className="size-5" />
                 </button>
               )}
+              {showDictionaryHints && dictation.available ? (
+                <button
+                  type="button"
+                  data-testid="dictionary-hints-button"
+                  aria-label="Dictionary hints"
+                  title="Dictionary hints"
+                  onClick={() => setHintsSheetOpen(true)}
+                  className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary hover:text-chat-foreground active:bg-chat-surface-raised transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <BookA aria-hidden="true" className="size-5" />
+                </button>
+              ) : null}
+              {multiTargetVoice && multiTargetVoice.sessions.length > 0 ? (
+                <button
+                  type="button"
+                  data-testid="multi-target-voice-button"
+                  aria-label="Dictate to several sessions"
+                  title="Dictate to several sessions"
+                  disabled={disabled || dictationSuspended}
+                  onClick={() => {
+                    dictation.stop();
+                    setVoiceSheetOpen(true);
+                  }}
+                  className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary hover:text-chat-foreground active:bg-chat-surface-raised transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <Users aria-hidden="true" className="size-5" />
+                </button>
+              ) : null}
               {voiceConversation ? <VoiceConversationButton {...voiceConversation} /> : null}
 
               {isRunning && (
@@ -1988,24 +2080,49 @@ const discardDictation = useCallback(() => {
               )}
             </div>
 
-            {showsSend && (
-              <button
-                type="button"
-                data-testid="send-button"
-                aria-label="Send message"
-                title="Send message"
-                disabled={!canSubmit}
-                onClick={handleSend}
-                className={cn(
-                  "flex size-11 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                  canSubmit
-                    ? "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90"
-                    : "bg-chat-surface-raised text-chat-foreground-secondary cursor-not-allowed"
-                )}
-              >
-                <ArrowUp aria-hidden="true" className="size-5 stroke-[2.5]" />
-              </button>
-            )}
+            {showsSend && !onScheduledSend ? sendButton : null}
+            {showsSend && onScheduledSend ? (
+              <div className="relative flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  data-testid="send-mode-menu"
+                  aria-label="Send options"
+                  aria-haspopup="menu"
+                  aria-expanded={sendMenuOpen}
+                  title="Send options"
+                  disabled={!canSubmit}
+                  onClick={() => setSendMenuOpen((open) => !open)}
+                  className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary hover:text-chat-foreground active:bg-chat-surface-raised transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <ChevronDown aria-hidden="true" className="size-4" />
+                </button>
+                {sendMenuOpen && canSubmit ? (
+                  <div
+                    role="menu"
+                    aria-label="Send options"
+                    data-testid="send-mode-options"
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") setSendMenuOpen(false);
+                    }}
+                    className="absolute bottom-full right-0 z-20 mb-2 flex min-w-44 flex-col rounded-xl border border-chat-border bg-chat-surface-raised p-1 shadow-lg"
+                  >
+                    {DESKTOP_CHAT_SEND_CHOICES.map((choice) => (
+                      <button
+                        key={choice.id}
+                        type="button"
+                        role="menuitem"
+                        data-testid={`send-mode-${choice.id}`}
+                        onClick={() => handleScheduledSend(choice.id)}
+                        className="flex min-h-11 items-center rounded-lg px-3 text-left text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        {choice.id === "inMinutes" ? `In ${scheduledSendMinutes} min` : choice.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+                {sendButton}
+              </div>
+            ) : null}
             {primaryFollowUp === "queue" && (
               <button
                 type="button"
@@ -2035,8 +2152,35 @@ const discardDictation = useCallback(() => {
               </button>
             )}
           </div>
+          {dictation.error && dictation.error.code !== "unsupported" ? (
+            <p role="status" data-testid="dictation-error" className="px-2 pb-1 text-xs text-chat-foreground-secondary">
+              {dictation.error.message}
+            </p>
+          ) : null}
         </div>
       </div>
+      {multiTargetVoice && voiceSheetOpen ? (
+        <MultiTargetVoiceSheet
+          open={voiceSheetOpen}
+          onOpenChange={setVoiceSheetOpen}
+          sessions={multiTargetVoice.sessions}
+          initialSessionIds={multiTargetVoice.currentSessionId ? [multiTargetVoice.currentSessionId] : []}
+          submit={multiTargetVoice.submit}
+          hostStt={hostStt}
+          scheduledSendMinutes={scheduledSendMinutes}
+        />
+      ) : null}
+      {showDictionaryHints ? (
+        <MobileSheet
+          open={hintsSheetOpen}
+          onOpenChange={setHintsSheetOpen}
+          title="Dictionary hints"
+          ariaLabel="Dictionary hints"
+          testId="dictionary-hints-sheet"
+        >
+          {hintsSheetOpen ? <DictionaryHintsPanel hints={dictation.hints} onSave={dictation.setHints} /> : null}
+        </MobileSheet>
+      ) : null}
     </div>
   );
 });

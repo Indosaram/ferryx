@@ -11,6 +11,7 @@ pub mod direct_wire;
 pub mod file_read;
 pub mod file_write;
 pub mod file_tree;
+pub mod fleet_watcher;
 pub mod path_select;
 pub mod account_reconcile;
 pub mod inventory;

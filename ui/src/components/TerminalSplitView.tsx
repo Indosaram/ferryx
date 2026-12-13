@@ -18,7 +18,7 @@ import {
 } from "@dnd-kit/core";
 import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import { getEventCoordinates } from "@dnd-kit/utilities";
-import { Columns2, Copy, Globe, Mail, Maximize2, MessageSquare, Minimize2, Monitor, RotateCcw, Rows2, SquareTerminal, X } from "lucide-react";
+import { Columns2, Copy, Globe, Mail, Maximize2, MessageSquare, Minimize2, Monitor, Radio, RotateCcw, Rows2, SquareTerminal, X } from "lucide-react";
 import { continuationOutcomeUnknown, continuationUnknownHeld } from "../lib/agentResume";
 import { getContinuationAffordance } from "../lib/agentResumeAffordance";
 import type { AgentContinueMode, SpawnTerminalRequest } from "../lib/tauri";
@@ -40,6 +40,7 @@ import type {
 } from "../lib/types";
 import { isTerminalTab } from "../lib/types";
 import { defaultContentForTab, focusedPaneSessionId, getTabPaneLayout, normalizeLayout, toPaneContent } from "../state/layout";
+import { paneBroadcastStore, usePaneBroadcastSelection } from "../state/paneBroadcast";
 import { computeTerminalTabDisplay, type TerminalTabDisplay } from "../state/tabDisplay";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
@@ -59,7 +60,7 @@ import {
 } from "../state/paneTree";
 import { BrowserPane } from "./BrowserPane";
 import { FilePreviewPane } from "./FilePreviewPane";
-import { ChangesPanel } from "./ChangesPanel";
+import { ChangesPanel, useWorktreeTurnSources } from "./ChangesPanel";
 import { RemoteDesktopPane } from "./RemoteDesktopPane";
 import { MailPane } from "./MailPane";
 import { DagGraphView } from "./dag/DagGraphView";
@@ -256,7 +257,7 @@ type TerminalSplitViewProps = {
   onAddMobileEmulator?: () => void;
   onOpenSettings?: () => void;
   agents?: Array<{ name: string; command: string; args: string }>;
-  onLaunchAgent?: (agent: { name: string; command: string; args: string }) => void;
+  onLaunchAgent?: (agent: { name: string; command: string; args: string }, accountId?: string | null) => void;
   onNewChat?: (agent: ChatAgent) => void;
   onSplitChat?: (tabId: string, direction: PaneDirection, agent: ChatAgent) => void;
   defaultAgentId?: string | null;
@@ -850,7 +851,7 @@ type TabGroupViewProps = {
   onAddMobileEmulator?: () => void;
   onOpenSettings?: () => void;
   agents?: Array<{ name: string; command: string; args: string }>;
-  onLaunchAgent?: (agent: { name: string; command: string; args: string }) => void;
+  onLaunchAgent?: (agent: { name: string; command: string; args: string }, accountId?: string | null) => void;
   onNewChat?: (agent: ChatAgent) => void;
   onSplitChat?: (tabId: string, direction: PaneDirection, agent: ChatAgent) => void;
   defaultAgentId?: string | null;
@@ -1139,9 +1140,9 @@ function TabGroupView({
         defaultAgentId={defaultAgentId}
         onLaunchAgent={
           onLaunchAgent
-            ? (agent) => {
+            ? (...launch) => {
                 focusGroup();
-                onLaunchAgent(agent);
+                onLaunchAgent(...launch);
               }
             : undefined
         }
@@ -1696,6 +1697,8 @@ const PaneLeafView = React.memo(function PaneLeafView({
   renderChatPane,
 }: PaneLeafViewProps) {
   const [isHoveredTop, setIsHoveredTop] = React.useState(false);
+  const broadcastSelection = usePaneBroadcastSelection();
+  const broadcastSelected = broadcastSelection.has(leafId);
   const [browserMenu, setBrowserMenu] = React.useState<BrowserPaneMenuState>(null);
   const [isFocusedWithin, setIsFocusedWithin] = React.useState(false);
   // A pointer press focuses the drag handle (browser panes have no terminal focus sink to take
@@ -2011,6 +2014,22 @@ const PaneLeafView = React.memo(function PaneLeafView({
               }}
             >
               {chatShown ? <SquareTerminal className="size-3" /> : <MessageSquare className="size-3" />}
+            </IconButton>
+          ) : null}
+          {content.kind === "terminal" && session ? (
+            <IconButton
+              label={broadcastSelected ? "Stop broadcasting to this pane" : "Broadcast input to this pane"}
+              data-testid="pane-broadcast-toggle"
+              aria-pressed={broadcastSelected}
+              size="sm"
+              className={`size-5 rounded p-0 hover:bg-accent/60 hover:text-foreground ${broadcastSelected ? "text-primary" : "text-muted-foreground/70"}`}
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                paneBroadcastStore.toggle(leafId);
+              }}
+            >
+              <Radio className="size-3" />
             </IconButton>
           ) : null}
           {content.kind === "terminal" && onRestartPane && session ? (
@@ -2355,7 +2374,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
               );
             case "changes":
               return (
-                <ChangesPanel
+                <ChangesPaneContent
                   workspaceId={content.workspaceId}
                   worktree={content.worktree}
                   worktreePath={content.worktreePath}
@@ -2383,6 +2402,30 @@ const PaneLeafView = React.memo(function PaneLeafView({
     </NativeTerminalVisibilityProvider>
   );
 }, arePaneLeafPropsEqual);
+
+/** A Changes pane with the turn snapshots of every session in its worktree. */
+export function ChangesPaneContent({
+  workspaceId,
+  worktree,
+  worktreePath,
+  active,
+  loadTurnSources,
+}: Pick<React.ComponentProps<typeof ChangesPanel>, "workspaceId" | "worktree" | "worktreePath"> & {
+  active: boolean;
+  loadTurnSources?: Parameters<typeof useWorktreeTurnSources>[3];
+}) {
+  // The pane belongs to the worktree, not to one session, so every session there is a source.
+  const turnSources = useWorktreeTurnSources(worktreePath, null, active, loadTurnSources);
+  return (
+    <ChangesPanel
+      workspaceId={workspaceId}
+      worktree={worktree}
+      worktreePath={worktreePath}
+      active={active}
+      turnSources={turnSources}
+    />
+  );
+}
 
 type PaneResizeDividerProps = {
   direction: PaneDirection;

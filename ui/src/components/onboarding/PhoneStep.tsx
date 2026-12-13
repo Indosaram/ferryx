@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
 
 import {
@@ -7,7 +7,12 @@ import {
   listRemoteDevices,
   type RemoteGatewayStatus,
 } from "../../lib/tauri";
-import { PairDeviceCard } from "../settings/RemoteAccessSection";
+import {
+  buildPairingQrPayload,
+  type PairingQrResult,
+  type PairingRouteHint,
+} from "../../lib/pairingQrPayload";
+import { PairDeviceCard, PairingInviteQr, type PairingInviteOptions } from "../settings/RemoteAccessSection";
 import { Button } from "../ui/button";
 import { WizardStatus } from "./WizardPrimitives";
 
@@ -17,7 +22,28 @@ export const PHONE_DEVICE_POLL_MS = 2000;
 export type PhoneStepProps = {
   paired: boolean;
   onPaired: () => void;
+  /** This machine's attach public key; with it, pairing codes are also offered as an invite QR. */
+  attachPublicKey?: string;
+  /** A live pairing token to show as an invite QR right away. */
+  pairingToken?: string;
+  /** Optional direct route hints (tailnet, mDNS, LAN) for the invite. */
+  routeHints?: readonly PairingRouteHint[];
 };
+
+/**
+ * Invite inputs for this gateway, or null when no invite can be built: the invite needs the
+ * relay (its mandatory route) and the machine attach public key the phone pins.
+ */
+export function phonePairingInvite(
+  status: RemoteGatewayStatus | null,
+  attachPublicKey: string | undefined,
+  routeHints?: readonly PairingRouteHint[],
+): PairingInviteOptions | null {
+  if (!attachPublicKey || !status || status.mode !== "relay" || !status.relayUrl) return null;
+  const pageUrl = remoteAccessUrl(status);
+  return pageUrl ? { pageUrl, relayUrl: status.relayUrl, attachPublicKey, hints: routeHints } : null;
+}
+
 
 function errorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error) return error.message;
@@ -72,7 +98,7 @@ function RemoteUrlQr({ url }: { url: string }) {
  * Optional setup step: pair a phone with the same code flow as Settings > Remote access.
  * Never turns the gateway on by itself; the user has to press the button.
  */
-export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
+export function PhoneStep({ paired, onPaired, attachPublicKey, pairingToken, routeHints }: PhoneStepProps): JSX.Element {
   const [status, setStatus] = useState<RemoteGatewayStatus | null>(null);
   const [statusError, setStatusError] = useState(false);
   const [enabling, setEnabling] = useState(false);
@@ -127,6 +153,15 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
     }
   };
 
+  const invite = useMemo(
+    () => phonePairingInvite(status, attachPublicKey, routeHints),
+    [status, attachPublicKey, routeHints],
+  );
+  const inviteQr = useMemo<PairingQrResult | null>(
+    () => (invite && pairingToken ? buildPairingQrPayload({ ...invite, pairingToken }) : null),
+    [invite, pairingToken],
+  );
+
   if (paired) {
     return (
       <div data-testid="onboarding-phone-connected" className="space-y-2">
@@ -162,8 +197,10 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
           {enableError ? <p role="alert" className="text-[12px] text-destructive">{enableError}</p> : null}
         </div>
       ) : null}
-      {url ? <RemoteUrlQr url={url} /> : null}
-      {status?.enabled ? <PairDeviceCard disabled={false} className="space-y-3" /> : null}
+      {inviteQr ? (
+        <PairingInviteQr result={inviteQr} testId="onboarding-phone-qr" />
+      ) : url ? <RemoteUrlQr url={url} /> : null}
+      {status?.enabled ? <PairDeviceCard disabled={false} className="space-y-3" invite={invite ?? undefined} /> : null}
       <p data-testid="onboarding-phone-waiting" className="text-[11px] text-muted-foreground">
         This step finishes when the phone appears in your device list.
       </p>

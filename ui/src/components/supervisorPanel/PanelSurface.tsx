@@ -3,7 +3,9 @@ import { useMemo, useState } from 'react';
 import { cn } from '../../lib/cn';
 import type { PanelActionResult, PanelActions } from '../../lib/supervisorPanel/actions';
 import type { PanelSnapshot, SessionHealth, SessionRef } from '../../lib/supervisorPanel/contract';
-import { buildPrLaneView, type WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
+import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
+import type { SessionTriageApi, SessionTriagePort } from '../../lib/supervisorPanel/usePanelAttention';
+import { useDesktopSecretRequest } from './DesktopSecretRequest';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import type { LegacyGoal } from '../../lib/supervisorPanel/legacyGoals';
 import {
@@ -17,7 +19,7 @@ import { Composer } from './Composer';
 import type { VoiceConversationProps } from '../supervisor/VoiceConversationButton';
 import { LiveDecision } from './LiveDecision';
 import { RulesLine } from './RulesLine';
-import { HandlingRow, SessionRow } from './Rows';
+import { HandlingRow, SessionRow, triageControlsFor } from './Rows';
 import { PrSection } from './PrSection';
 import { SetupCard } from './SetupCard';
 import { StatusLine } from './StatusLine';
@@ -59,6 +61,10 @@ export type PanelSurfaceProps = {
    * no worktree holds shows its refusal instead of spawning into a checkout that lacks it.
    */
   worktrees?: readonly WorktreeOnBranch[];
+  /** Done / Snooze / Undo on each session row; omitted, rows offer no triage. */
+  triage?: SessionTriageApi | null;
+  /** Answers an `inboxSecret` decision with a sealed secret; omitted, it draws as an option card. */
+  secretPort?: SessionTriagePort | null;
 };
 
 const SESSION_GLYPH: Record<SessionGlyph, GlyphState> = {
@@ -121,12 +127,14 @@ function SetupSection({ actions, touch, computerLabel }: Pick<PanelSurfaceProps,
  * and the phone renders it with `touch`. All content comes from `buildPanelView`; all writes go
  * through `actions`, and a refused write shows its message where the user acted.
  */
-export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, computerLabel, hideComposer, onComposerText, voiceConversation, transcript, prLane, worktrees }: PanelSurfaceProps) {
+export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, computerLabel, hideComposer, onComposerText, voiceConversation, transcript, prLane, worktrees, triage, secretPort }: PanelSurfaceProps) {
   const view = useMemo(() => buildPanelView(snapshot, { nowMs, health }), [snapshot, nowMs, health]);
   const prView = useMemo(
     () => (prLane ? buildPrLaneView(prLane, worktrees ?? []) : null),
     [prLane, worktrees],
   );
+  const prChecks = useMemo(() => (prLane ? prChecksByNumber(prLane) : undefined), [prLane]);
+  const secretRequestFor = useDesktopSecretRequest(snapshot, secretPort);
   const controls = useSupervisorControls(actions, view.paused);
   const { feedback } = controls;
   const [pausingLanes, setPausingLanes] = useState<ReadonlySet<string>>(() => new Set());
@@ -163,6 +171,7 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
   const silentBlockers = view.blockers.filter((line) => line.kind === 'stalled');
   const sessionRow = (row: (typeof view.sessions)[number]) => {
     const goal = goals?.get(row.sessionRef);
+    const session = titleOf.get(row.sessionRef);
     return (
       <SessionRow
         key={row.sessionRef}
@@ -173,6 +182,7 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
         computer={row.hostLabel}
         state={SESSION_GLYPH[row.glyph]}
         onOpen={() => actions.openSession(row.sessionRef)}
+        triage={triage && session ? triageControlsFor(triage, session) : undefined}
         goal={
           goal
             ? {
@@ -206,7 +216,13 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
         <section aria-label="Needs you" className="flex flex-col gap-3">
           <SectionHeading title={SUPERVISOR_COPY.needsYou} count={needsYouCount} touch={touch} />
           {view.decisions.map((decision) => (
-            <LiveDecision key={decision.sessionRef} decision={decision} actions={actions} touch={touch} />
+            <LiveDecision
+              key={decision.sessionRef}
+              decision={decision}
+              actions={actions}
+              touch={touch}
+              renderSecretRequest={secretRequestFor(decision)}
+            />
           ))}
           {waitingRows.length > 0 ? <div className="flex flex-col gap-1">{waitingRows.map(sessionRow)}</div> : null}
         </section>
@@ -240,7 +256,7 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
           {otherRows.map(sessionRow)}
         </section>
       ) : null}
-      {prView ? <PrSection view={prView} actions={actions} touch={touch} /> : null}
+      {prView ? <PrSection view={prView} actions={actions} touch={touch} checks={prChecks} status={prLane?.status} /> : null}
       {view.log.total > 0 ? (
         <ActionLog
           touch={touch}

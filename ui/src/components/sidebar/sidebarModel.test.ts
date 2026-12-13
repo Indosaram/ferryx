@@ -7,6 +7,7 @@ import type { Worktree } from "../../lib/types";
 import type { RemoteHostState } from "../../state/remoteHostStore";
 import { buildSidebarModel, filterSidebarModel, sidebarLiveState, worktreeActivityKey, type SidebarModelInput } from "./sidebarModel";
 import { initialCollapsedProjects } from "./sidebarRows";
+import { sidebarSessionSignals } from "./sidebarSessionSignals";
 import { supervisorTypingIn } from "./sidebarSupervisor";
 import { EMPTY_SNAPSHOT, type SupervisorSnapshot } from "../../lib/supervisorModel";
 import { worktreeLifecycleIdentity } from "../../lib/sidebarPersistence";
@@ -375,5 +376,19 @@ describe("sidebarLiveState", () => {
 
     expect(pairedRow && live.rows[pairedRow.key]).toMatchObject({ active: false, slot: "working" });
     expect(live.footer).toBe("1 running");
+  });
+
+  it("carries a stale paired row through the published signals as a stale slot, not running", () => {
+    const model = buildSidebarModel(fixture());
+    const pairedRow = model.projects.find((p) => p.groupId === "daemon:site")!.worktrees[0]!;
+    const key = worktreeActivityKey("daemon:site", "/work/site");
+    const stale: ActivitySummary = { ...activity("working"), workingCount: 0, runningCount: 0, hasWorking: false, hasStale: true };
+    const signals = sidebarSessionSignals(model, { activityByWorktreeKey: { [key]: stale } });
+    const live = sidebarLiveState(model, JSON.parse(JSON.stringify(signals)), "");
+
+    expect(live.rows[pairedRow.key]).toMatchObject({ slot: "stale" });
+    expect(live.footer).toBe("");
+    const fresh = sidebarLiveState(model, sidebarSessionSignals(model, { activityByWorktreeKey: { [key]: activity("working") } }), "");
+    expect(fresh.rows[pairedRow.key]).toMatchObject({ slot: "working" });
   });
 });

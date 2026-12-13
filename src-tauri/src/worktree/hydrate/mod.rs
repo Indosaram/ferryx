@@ -1,0 +1,1110 @@
+//! `.worktreeinclude` hydration of a freshly created worktree.
+//!
+//! The primary checkout's `.worktreeinclude` lists gitignore-style relative globs (blank lines and
+//! `#` comments are skipped) naming untracked local state a new worktree needs, typically
+//! `node_modules` or `.env`. Matching entries are cloned into the new worktree with the platform's
+//! copy-on-write primitive (`macos.rs`: `clonefile(2)`, `linux.rs`: `ioctl(FICLONE)`) and fall back
+//! to a streaming copy wherever CoW is unsupported (`windows.rs`, cross-device, non-CoW file
+//! systems). The report records which method was used.
+//!
+//! Safety rules: absolute paths, drive/UNC paths, `..` segments, `.git` and negations are rejected
+//! at parse time; symlinks are never followed, a symlink is recreated only when its target stays
+//! inside the primary checkout, and every destination parent must be a real directory inside the
+//! new worktree. Files already present in the worktree (for example tracked files from the
+//! checkout) are never overwritten, and the primary checkout is only ever read.
+
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use super::model::WorktreeError;
+use super::naming;
+
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod platform;
+
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod platform;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[path = "windows.rs"]
+mod platform;
+
+pub const WORKTREE_INCLUDE_FILE: &str = ".worktreeinclude";
+/// Default cap on directory entries visited plus entries copied in one hydration.
+pub const DEFAULT_MAX_ENTRIES: usize = 200_000;
+const MAX_INCLUDE_FILE_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HydrationMethod {
+    Clonefile,
+    Reflink,
+    CopyFallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HydrationIssue {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HydrationReport {
+    /// Files and symlinks created in the new worktree.
+    pub copied_entries: usize,
+    /// `CopyFallback` when any file had to be copied, the CoW method when every file was cloned,
+    /// `None` when nothing was copied.
+    pub method: Option<HydrationMethod>,
+    /// Matched top-level entries that were hydrated, as `/`-separated relative paths.
+    pub hydrated: Vec<String>,
+    /// Patterns that matched nothing in the primary checkout.
+    pub skipped_missing: Vec<String>,
+    /// Files or symlinks left alone because the worktree already had them.
+    pub skipped_existing: usize,
+    /// Patterns and entries refused by the safety rules; nothing was copied for them.
+    pub rejected: Vec<HydrationIssue>,
+    /// Entries whose hydration failed; their partial output was removed.
+    pub failed: Vec<HydrationIssue>,
+    /// The entry cap was reached before every match was hydrated.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HydrateOptions<'a> {
+    pub max_entries: usize,
+    pub cancel: Option<&'a AtomicBool>,
+    /// `false` forces the streaming copy path even where CoW is available.
+    pub allow_cow: bool,
+}
+
+impl Default for HydrateOptions<'_> {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_MAX_ENTRIES,
+            cancel: None,
+            allow_cow: true,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum HydrationError {
+    #[error("worktree hydration failed for {} entries", .report.failed.len())]
+    Failed { report: Box<HydrationReport> },
+    #[error("worktree hydration was cancelled")]
+    Cancelled { report: Box<HydrationReport> },
+    #[error("invalid hydration root '{}': {reason}", .path.display())]
+    InvalidRoot { path: PathBuf, reason: String },
+}
+
+impl From<HydrationError> for WorktreeError {
+    fn from(error: HydrationError) -> Self {
+        match error {
+            HydrationError::InvalidRoot { path, reason } => WorktreeError::InvalidPath {
+                path,
+                reason: format!("worktree hydration refused: {reason}"),
+            },
+            other => WorktreeError::Io(io::Error::other(other.to_string())),
+        }
+    }
+}
+
+/// Hydrates `worktree_root` from `primary_root/.worktreeinclude`. A missing include file is a
+/// no-op that touches nothing.
+pub fn hydrate_worktree(
+    primary_root: &Path,
+    worktree_root: &Path,
+) -> Result<HydrationReport, HydrationError> {
+    hydrate_worktree_with(primary_root, worktree_root, &HydrateOptions::default())
+}
+
+pub fn hydrate_worktree_with(
+    primary_root: &Path,
+    worktree_root: &Path,
+    options: &HydrateOptions<'_>,
+) -> Result<HydrationReport, HydrationError> {
+    let mut report = HydrationReport::default();
+    let include_path = primary_root.join(WORKTREE_INCLUDE_FILE);
+    let include_meta = match fs::symlink_metadata(&include_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(report),
+        Err(error) => {
+            return Err(HydrationError::InvalidRoot {
+                path: include_path,
+                reason: error.to_string(),
+            })
+        }
+    };
+    if !include_meta.is_file() || include_meta.len() > MAX_INCLUDE_FILE_BYTES {
+        report.rejected.push(HydrationIssue {
+            path: WORKTREE_INCLUDE_FILE.into(),
+            reason: format!(
+                "must be a regular file of at most {MAX_INCLUDE_FILE_BYTES} bytes, not a symlink"
+            ),
+        });
+        return Ok(report);
+    }
+
+    let primary = canonical_root(primary_root)?;
+    let dest = canonical_root(worktree_root)?;
+    if dest == primary || primary.starts_with(&dest) {
+        return Err(HydrationError::InvalidRoot {
+            path: worktree_root.to_path_buf(),
+            reason: "the worktree cannot be the primary checkout or one of its parents".into(),
+        });
+    }
+
+    let bytes = fs::read(&include_path).map_err(|error| HydrationError::InvalidRoot {
+        path: include_path.clone(),
+        reason: error.to_string(),
+    })?;
+    let (patterns, rejected) = parse_include(&String::from_utf8_lossy(&bytes));
+    report.rejected.extend(rejected);
+    if patterns.is_empty() {
+        return Ok(report);
+    }
+
+    let walk = walk_matches(&primary, &dest, &patterns, options.max_entries);
+    report.truncated = walk.truncated;
+    report.rejected.extend(walk.rejected);
+    report.skipped_missing = patterns
+        .iter()
+        .zip(&walk.hits)
+        .filter(|(_, hits)| **hits == 0)
+        .map(|(pattern, _)| pattern.raw.clone())
+        .collect();
+
+    let mut copier = Copier {
+        primary: &primary,
+        options,
+        report,
+        cow_files: 0,
+        fallback_files: 0,
+        budget: options.max_entries.saturating_sub(walk.visited),
+    };
+    for rel in &walk.matches {
+        if copier.report.truncated {
+            break;
+        }
+        if copier.hydrate_entry(&dest, rel).is_err() {
+            return Err(HydrationError::Cancelled {
+                report: Box::new(copier.finish()),
+            });
+        }
+    }
+    let report = copier.finish();
+    if report.failed.is_empty() {
+        Ok(report)
+    } else {
+        Err(HydrationError::Failed {
+            report: Box::new(report),
+        })
+    }
+}
+
+fn canonical_root(path: &Path) -> Result<PathBuf, HydrationError> {
+    let canonical = fs::canonicalize(path).map_err(|error| HydrationError::InvalidRoot {
+        path: path.to_path_buf(),
+        reason: error.to_string(),
+    })?;
+    if !canonical.is_dir() {
+        return Err(HydrationError::InvalidRoot {
+            path: path.to_path_buf(),
+            reason: "not a directory".into(),
+        });
+    }
+    Ok(canonical)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IncludePattern {
+    raw: String,
+    segments: Vec<String>,
+    anchored: bool,
+    dir_only: bool,
+}
+
+impl IncludePattern {
+    fn matches(&self, rel: &[String], is_dir: bool) -> bool {
+        if self.dir_only && !is_dir {
+            return false;
+        }
+        if self.anchored {
+            path_matches(&self.segments, rel)
+        } else {
+            rel.last()
+                .is_some_and(|name| segment_matches(&self.segments[0], name))
+        }
+    }
+
+    fn may_match_below(&self, rel_dir: &[String]) -> bool {
+        !self.anchored || prefix_may_match(&self.segments, rel_dir)
+    }
+}
+
+fn parse_include(text: &str) -> (Vec<IncludePattern>, Vec<HydrationIssue>) {
+    let mut patterns = Vec::new();
+    let mut rejected = Vec::new();
+    for line in text.lines() {
+        match parse_line(line) {
+            Ok(Some(pattern)) => patterns.push(pattern),
+            Ok(None) => {}
+            Err(reason) => rejected.push(HydrationIssue {
+                path: display_line(line),
+                reason: reason.into(),
+            }),
+        }
+    }
+    (patterns, rejected)
+}
+
+fn display_line(line: &str) -> String {
+    line.trim()
+        .chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .take(200)
+        .collect()
+}
+
+fn parse_line(line: &str) -> Result<Option<IncludePattern>, &'static str> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return Ok(None);
+    }
+    if line.chars().any(char::is_control) {
+        return Err("control characters are not allowed");
+    }
+    if line.starts_with('!') {
+        return Err("negated patterns are not supported");
+    }
+    if line.contains('\\') {
+        return Err("backslashes are not allowed (Windows and UNC paths are rejected)");
+    }
+    if line.starts_with('/') {
+        return Err("absolute paths are not allowed");
+    }
+    if line.contains(':') {
+        return Err("drive letters, URLs and ':' are not allowed");
+    }
+    if line.starts_with('~') {
+        return Err("home-relative paths are not allowed");
+    }
+    let (body, dir_only) = match line.strip_suffix('/') {
+        Some(body) => (body, true),
+        None => (line, false),
+    };
+    let mut segments = Vec::new();
+    for segment in body.split('/') {
+        if segment.is_empty() {
+            return Err("empty path segments are not allowed");
+        }
+        if segment == "." || segment == ".." {
+            return Err("'.' and '..' segments are not allowed");
+        }
+        if segment.eq_ignore_ascii_case(".git") {
+            return Err(".git is never hydrated");
+        }
+        segments.push(segment.to_string());
+    }
+    Ok(Some(IncludePattern {
+        raw: line.to_string(),
+        anchored: segments.len() > 1,
+        segments,
+        dir_only,
+    }))
+}
+
+/// `*` matches any run of characters and `?` exactly one, within one path segment.
+fn segment_matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    let (mut pi, mut ni) = (0, 0);
+    let mut backtrack: Option<(usize, usize)> = None;
+    while ni < name.len() {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == name[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            backtrack = Some((pi, ni));
+            pi += 1;
+        } else if let Some((star, mark)) = backtrack {
+            pi = star + 1;
+            ni = mark + 1;
+            backtrack = Some((star, mark + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[pi..].iter().all(|ch| *ch == '*')
+}
+
+fn path_matches(pattern: &[String], rel: &[String]) -> bool {
+    match pattern.split_first() {
+        None => rel.is_empty(),
+        Some((first, rest)) if first == "**" => {
+            path_matches(rest, rel) || (!rel.is_empty() && path_matches(pattern, &rel[1..]))
+        }
+        Some((first, rest)) => rel
+            .split_first()
+            .is_some_and(|(name, tail)| segment_matches(first, name) && path_matches(rest, tail)),
+    }
+}
+
+fn prefix_may_match(pattern: &[String], rel_dir: &[String]) -> bool {
+    match (pattern.split_first(), rel_dir.split_first()) {
+        (_, None) => !pattern.is_empty(),
+        (None, Some(_)) => false,
+        (Some((first, _)), Some(_)) if first == "**" => true,
+        (Some((first, rest)), Some((name, tail))) => {
+            segment_matches(first, name) && prefix_may_match(rest, tail)
+        }
+    }
+}
+
+struct WalkResult {
+    matches: Vec<Vec<String>>,
+    hits: Vec<usize>,
+    rejected: Vec<HydrationIssue>,
+    visited: usize,
+    truncated: bool,
+}
+
+/// Finds the top-level entries to hydrate without following symlinks. `.git`, the managed
+/// worktree directories, other checkouts (any directory holding a `.git`) and the destination
+/// itself are never matched or descended into.
+fn walk_matches(
+    primary: &Path,
+    dest: &Path,
+    patterns: &[IncludePattern],
+    max_entries: usize,
+) -> WalkResult {
+    let mut result = WalkResult {
+        matches: Vec::new(),
+        hits: vec![0; patterns.len()],
+        rejected: Vec::new(),
+        visited: 0,
+        truncated: false,
+    };
+    let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(primary.to_path_buf(), Vec::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                result.rejected.push(HydrationIssue {
+                    path: rel.join("/"),
+                    reason: format!("unreadable directory: {error}"),
+                });
+                continue;
+            }
+        };
+        let mut entries: Vec<fs::DirEntry> = entries.filter_map(Result::ok).collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            result.visited += 1;
+            if result.visited > max_entries {
+                result.truncated = true;
+                return result;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                result.rejected.push(HydrationIssue {
+                    path: rel.join("/"),
+                    reason: "an entry name is not valid UTF-8".into(),
+                });
+                continue;
+            };
+            if name.eq_ignore_ascii_case(".git") || (rel.is_empty() && naming::is_worktree_dir(&name))
+            {
+                continue;
+            }
+            let path = entry.path();
+            if path == dest {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let is_dir = file_type.is_dir();
+            if is_dir && fs::symlink_metadata(path.join(".git")).is_ok() {
+                continue;
+            }
+            let mut child_rel = rel.clone();
+            child_rel.push(name);
+            if !dest.starts_with(&path) {
+                let mut matched = false;
+                for (index, pattern) in patterns.iter().enumerate() {
+                    if pattern.matches(&child_rel, is_dir) {
+                        result.hits[index] += 1;
+                        matched = true;
+                    }
+                }
+                if matched {
+                    result.matches.push(child_rel);
+                    continue;
+                }
+            }
+            if is_dir && patterns.iter().any(|pattern| pattern.may_match_below(&child_rel)) {
+                stack.push((path, child_rel));
+            }
+        }
+    }
+    result.matches.sort();
+    result
+}
+
+/// Every parent of `rel` inside `primary` must be a real directory or a symlink whose canonical
+/// target stays inside the primary checkout.
+fn ensure_source_contained(primary: &Path, rel: &[String]) -> Result<(), String> {
+    let mut current = primary.to_path_buf();
+    for segment in rel {
+        current.push(segment);
+        let meta = fs::symlink_metadata(&current).map_err(|error| error.to_string())?;
+        if meta.file_type().is_symlink() {
+            let canonical = fs::canonicalize(&current).map_err(|error| error.to_string())?;
+            if !canonical.starts_with(primary) {
+                return Err("a symlink escapes the primary checkout".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A symlink at `link_rel` (relative to the primary root) pointing at `target` resolves inside
+/// the checkout, lexically, without passing through `.git`.
+fn symlink_target_contained(link_rel: &Path, target: &Path) -> bool {
+    let mut depth: Vec<&std::ffi::OsStr> = link_rel
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    for component in target.components() {
+        match component {
+            Component::Normal(name) => {
+                if name.eq_ignore_ascii_case(".git") {
+                    return false;
+                }
+                depth.push(name);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth.pop().is_none() {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+struct Cancelled;
+
+enum NodeError {
+    Io(io::Error),
+    Cancelled,
+}
+
+impl From<io::Error> for NodeError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+struct Copier<'a> {
+    primary: &'a Path,
+    options: &'a HydrateOptions<'a>,
+    report: HydrationReport,
+    cow_files: usize,
+    fallback_files: usize,
+    budget: usize,
+}
+
+impl Copier<'_> {
+    fn finish(self) -> HydrationReport {
+        let mut report = self.report;
+        report.method = if self.fallback_files > 0 {
+            Some(HydrationMethod::CopyFallback)
+        } else if self.cow_files > 0 {
+            platform::COW_METHOD
+        } else {
+            None
+        };
+        report
+    }
+
+    /// Hydrates one matched entry. On failure only what this call created is removed and the
+    /// failure is recorded; cancellation is the only error returned.
+    fn hydrate_entry(&mut self, dest: &Path, rel: &[String]) -> Result<(), Cancelled> {
+        let display = rel.join("/");
+        if let Err(reason) = ensure_source_contained(self.primary, rel) {
+            self.report.rejected.push(HydrationIssue {
+                path: display,
+                reason,
+            });
+            return Ok(());
+        }
+        let counts = (
+            self.report.copied_entries,
+            self.report.skipped_existing,
+            self.cow_files,
+            self.fallback_files,
+            self.budget,
+        );
+        let mut created = Vec::new();
+        let source: PathBuf = self.primary.join(rel.iter().collect::<PathBuf>());
+        let result = prepare_dest_parents(dest, &rel[..rel.len() - 1], &mut created)
+            .map_err(NodeError::from)
+            .and_then(|parent| {
+                let target = parent.join(&rel[rel.len() - 1]);
+                self.copy_node(&source, &target, &mut created)
+            });
+        match result {
+            Ok(()) => {
+                self.report.hydrated.push(display);
+                Ok(())
+            }
+            Err(error) => {
+                remove_created(&created);
+                (
+                    self.report.copied_entries,
+                    self.report.skipped_existing,
+                    self.cow_files,
+                    self.fallback_files,
+                    self.budget,
+                ) = counts;
+                match error {
+                    NodeError::Cancelled => Err(Cancelled),
+                    NodeError::Io(error) => {
+                        self.report.failed.push(HydrationIssue {
+                            path: display,
+                            reason: error.to_string(),
+                        });
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    fn copy_node(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        created: &mut Vec<PathBuf>,
+    ) -> Result<(), NodeError> {
+        if self
+            .options
+            .cancel
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+        {
+            return Err(NodeError::Cancelled);
+        }
+        if self.report.truncated {
+            return Ok(());
+        }
+        let meta = fs::symlink_metadata(source)?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            return self.copy_symlink(source, target, created);
+        }
+        if file_type.is_dir() {
+            match fs::symlink_metadata(target) {
+                Ok(existing) if existing.is_dir() => {}
+                Ok(_) => return Err(not_a_directory(target).into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(target)?;
+                    created.push(target.to_path_buf());
+                }
+                Err(error) => return Err(error.into()),
+            }
+            let mut children: Vec<fs::DirEntry> =
+                fs::read_dir(source)?.collect::<Result<_, _>>()?;
+            children.sort_by_key(fs::DirEntry::file_name);
+            for child in children {
+                let name = child.file_name();
+                if name.eq_ignore_ascii_case(".git") {
+                    continue;
+                }
+                self.copy_node(&source.join(&name), &target.join(&name), created)?;
+            }
+            return Ok(());
+        }
+        if !file_type.is_file() {
+            self.report.rejected.push(HydrationIssue {
+                path: self.display(source),
+                reason: "only regular files, directories and symlinks are hydrated".into(),
+            });
+            return Ok(());
+        }
+        if fs::symlink_metadata(target).is_ok() {
+            self.report.skipped_existing += 1;
+            return Ok(());
+        }
+        if !self.take_budget() {
+            return Ok(());
+        }
+        let method = copy_file(source, target, self.options.allow_cow)?;
+        created.push(target.to_path_buf());
+        self.report.copied_entries += 1;
+        if method == HydrationMethod::CopyFallback {
+            self.fallback_files += 1;
+        } else {
+            self.cow_files += 1;
+        }
+        Ok(())
+    }
+
+    fn copy_symlink(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        created: &mut Vec<PathBuf>,
+    ) -> Result<(), NodeError> {
+        let link_target = fs::read_link(source)?;
+        let link_rel = source.strip_prefix(self.primary).unwrap_or(source);
+        let canonical = fs::canonicalize(source).ok();
+        let escapes = !symlink_target_contained(link_rel, &link_target)
+            || canonical
+                .as_ref()
+                .is_some_and(|resolved| !resolved.starts_with(self.primary));
+        if escapes {
+            self.report.rejected.push(HydrationIssue {
+                path: self.display(source),
+                reason: "symlink target escapes the primary checkout".into(),
+            });
+            return Ok(());
+        }
+        if fs::symlink_metadata(target).is_ok() {
+            self.report.skipped_existing += 1;
+            return Ok(());
+        }
+        if !self.take_budget() {
+            return Ok(());
+        }
+        let points_to_dir = canonical.as_ref().is_some_and(|resolved| resolved.is_dir());
+        create_symlink(&link_target, target, points_to_dir)?;
+        created.push(target.to_path_buf());
+        self.report.copied_entries += 1;
+        Ok(())
+    }
+
+    fn take_budget(&mut self) -> bool {
+        if self.budget == 0 {
+            self.report.truncated = true;
+            return false;
+        }
+        self.budget -= 1;
+        true
+    }
+
+    fn display(&self, source: &Path) -> String {
+        source
+            .strip_prefix(self.primary)
+            .unwrap_or(source)
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+}
+
+fn not_a_directory(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "'{}' exists in the worktree and is not a real directory",
+            path.display()
+        ),
+    )
+}
+
+/// Creates the missing parents of an entry inside `dest`. An existing parent must be a real
+/// directory: a symlink or file there could redirect writes outside the worktree.
+fn prepare_dest_parents(
+    dest: &Path,
+    rel_parent: &[String],
+    created: &mut Vec<PathBuf>,
+) -> io::Result<PathBuf> {
+    let mut current = dest.to_path_buf();
+    for segment in rel_parent {
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(not_a_directory(&current)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&current)?;
+                created.push(current.clone());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(current)
+}
+
+fn remove_created(created: &[PathBuf]) {
+    for path in created.iter().rev() {
+        let is_dir = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+        let _ = if is_dir {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        };
+    }
+}
+
+fn copy_file(source: &Path, target: &Path, allow_cow: bool) -> io::Result<HydrationMethod> {
+    if allow_cow {
+        if let Some(method) = platform::COW_METHOD {
+            match platform::clone_file(source, target) {
+                Ok(()) => return Ok(method),
+                Err(error) if platform::is_cow_unsupported(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    stream_copy(source, target)?;
+    Ok(HydrationMethod::CopyFallback)
+}
+
+/// Copies into a file that must not exist yet (`create_new` never follows a destination symlink),
+/// removing it again when the copy fails.
+fn stream_copy(source: &Path, target: &Path) -> io::Result<()> {
+    let mut input = File::open(source)?;
+    let permissions = input.metadata()?.permissions();
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    let copied = io::copy(&mut input, &mut output).map(|_| ());
+    drop(output);
+    let result = copied.and_then(|()| fs::set_permissions(target, permissions));
+    if result.is_err() {
+        let _ = fs::remove_file(target);
+    }
+    result
+}
+
+#[cfg(unix)]
+fn create_symlink(link_target: &Path, path: &Path, _points_to_dir: bool) -> io::Result<()> {
+    std::os::unix::fs::symlink(link_target, path)
+}
+
+#[cfg(windows)]
+fn create_symlink(link_target: &Path, path: &Path, points_to_dir: bool) -> io::Result<()> {
+    if points_to_dir {
+        std::os::windows::fs::symlink_dir(link_target, path)
+    } else {
+        std::os::windows::fs::symlink_file(link_target, path)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_symlink(_link_target: &Path, _path: &Path, _points_to_dir: bool) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "symlinks are not supported on this platform",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worktree::tests::setup_test_repo;
+    use crate::worktree::{git, CreateWorktreeOptions};
+    use tempfile::TempDir;
+
+    struct Fixture {
+        _temp: TempDir,
+        base: PathBuf,
+        primary: PathBuf,
+        dest: PathBuf,
+    }
+
+    fn fixture(include: &str) -> Fixture {
+        let temp = TempDir::new().unwrap();
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let primary = base.join("primary");
+        let dest = base.join("dest");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(primary.join(WORKTREE_INCLUDE_FILE), include).unwrap();
+        Fixture {
+            _temp: temp,
+            base,
+            primary,
+            dest,
+        }
+    }
+
+    fn write(path: &Path, contents: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn entry_count(dir: &Path) -> usize {
+        fs::read_dir(dir).unwrap().count()
+    }
+
+    fn rejected_paths(report: &HydrationReport) -> Vec<String> {
+        report.rejected.iter().map(|issue| issue.path.clone()).collect()
+    }
+
+    #[test]
+    fn missing_worktreeinclude_is_a_fast_noop() {
+        let temp = TempDir::new().unwrap();
+        let primary = temp.path().join("primary");
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        write(&primary.join(".env"), "SECRET=1\n");
+        let report = hydrate_worktree(&primary, &dest).unwrap();
+        assert_eq!(report, HydrationReport::default());
+        assert_eq!(entry_count(&dest), 0);
+    }
+
+    #[test]
+    fn hydrates_node_modules_nested_matches_and_globs_without_overwriting() {
+        let fx = fixture(
+            "# local state\n\nnode_modules\nconfig/*.local.json\n.env\nmissing-file\n",
+        );
+        write(&fx.primary.join("node_modules/pkg/index.js"), "module.exports = 1;\n");
+        write(&fx.primary.join("packages/app/node_modules/dep/x.js"), "x\n");
+        write(&fx.primary.join("config/app.local.json"), "{\"local\":true}\n");
+        write(&fx.primary.join("config/app.json"), "{}\n");
+        write(&fx.primary.join(".env"), "FROM_PRIMARY=1\n");
+        write(&fx.dest.join(".env"), "FROM_WORKTREE=1\n");
+
+        let report = hydrate_worktree(&fx.primary, &fx.dest).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(fx.dest.join("node_modules/pkg/index.js")).unwrap(),
+            "module.exports = 1;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.dest.join("packages/app/node_modules/dep/x.js")).unwrap(),
+            "x\n"
+        );
+        assert!(fx.dest.join("config/app.local.json").is_file());
+        assert!(!fx.dest.join("config/app.json").exists());
+        assert_eq!(fs::read_to_string(fx.dest.join(".env")).unwrap(), "FROM_WORKTREE=1\n");
+        assert_eq!(report.copied_entries, 3);
+        assert_eq!(report.skipped_existing, 1);
+        assert_eq!(report.skipped_missing, vec!["missing-file".to_string()]);
+        assert_eq!(
+            report.hydrated,
+            vec![
+                ".env".to_string(),
+                "config/app.local.json".to_string(),
+                "node_modules".to_string(),
+                "packages/app/node_modules".to_string(),
+            ]
+        );
+        assert!(report.rejected.is_empty() && report.failed.is_empty());
+        assert!(matches!(
+            report.method,
+            Some(method) if Some(method) == platform::COW_METHOD
+                || method == HydrationMethod::CopyFallback
+        ));
+        // The primary checkout is only read.
+        assert_eq!(fs::read_to_string(fx.primary.join(".env")).unwrap(), "FROM_PRIMARY=1\n");
+    }
+
+    #[test]
+    fn copy_fallback_reports_its_method_when_cow_is_unavailable() {
+        let fx = fixture(".env\n");
+        write(&fx.primary.join(".env"), "A=1\n");
+        let options = HydrateOptions {
+            allow_cow: false,
+            ..HydrateOptions::default()
+        };
+        let report = hydrate_worktree_with(&fx.primary, &fx.dest, &options).unwrap();
+        assert_eq!(report.method, Some(HydrationMethod::CopyFallback));
+        assert_eq!(report.copied_entries, 1);
+        assert_eq!(fs::read_to_string(fx.dest.join(".env")).unwrap(), "A=1\n");
+    }
+
+    #[test]
+    fn traversal_absolute_git_and_windows_entries_are_rejected() {
+        let fx = fixture(
+            "../outside/secret\n/etc/passwd\n.git/config\n.git\nsub/.GIT/hooks\nsub/../../outside/secret\nC:\\Windows\\win.ini\n\\\\server\\share\\x\nC:/x\n!negated\n",
+        );
+        write(&fx.base.join("outside/secret"), "do not copy\n");
+        write(&fx.primary.join(".git/config"), "[core]\n");
+        write(&fx.primary.join("sub/x"), "x\n");
+
+        let report = hydrate_worktree(&fx.primary, &fx.dest).unwrap();
+
+        assert_eq!(report.rejected.len(), 10, "{:?}", report.rejected);
+        assert_eq!(report.copied_entries, 0);
+        assert_eq!(entry_count(&fx.dest), 0);
+        assert_eq!(entry_count(&fx.base), 3, "nothing may be written beside the checkout");
+        assert!(rejected_paths(&report).contains(&"../outside/secret".to_string()));
+        assert!(rejected_paths(&report).contains(&"/etc/passwd".to_string()));
+        assert!(rejected_paths(&report).contains(&".git/config".to_string()));
+    }
+
+    #[test]
+    fn glob_and_anchoring_rules() {
+        assert!(segment_matches("*.local.json", "app.local.json"));
+        assert!(!segment_matches("*.local.json", "app.json"));
+        assert!(segment_matches("a?c", "abc"));
+        assert!(segment_matches("*", ".env"));
+        let seg = |s: &str| s.split('/').map(str::to_string).collect::<Vec<_>>();
+        assert!(path_matches(&seg("**/cache"), &seg("a/b/cache")));
+        assert!(path_matches(&seg("**/cache"), &seg("cache")));
+        assert!(!path_matches(&seg("config/*.json"), &seg("other/config/a.json")));
+        assert!(prefix_may_match(&seg("config/*.json"), &seg("config")));
+        assert!(!prefix_may_match(&seg("config/*.json"), &seg("src")));
+        let dir_only = parse_line("build/").unwrap().unwrap();
+        assert!(dir_only.dir_only && !dir_only.anchored);
+        assert!(!dir_only.matches(&seg("build"), false));
+        assert!(dir_only.matches(&seg("build"), true));
+        assert!(parse_line("   ").unwrap().is_none());
+        assert!(parse_line("# comment").unwrap().is_none());
+        assert!(parse_line("a//b").is_err());
+        assert!(parse_line("./a").is_err());
+    }
+
+    #[test]
+    fn a_failed_entry_removes_only_its_own_partial_output() {
+        let fx = fixture("deep\n.env\n");
+        write(&fx.primary.join("deep/aa.txt"), "aa\n");
+        write(&fx.primary.join("deep/x/inner.txt"), "inner\n");
+        write(&fx.primary.join(".env"), "E=1\n");
+        // The worktree already has `deep/x` as a file, so the `deep/x` directory cannot land.
+        write(&fx.dest.join("deep/x"), "kept\n");
+
+        let error = hydrate_worktree(&fx.primary, &fx.dest).unwrap_err();
+        let HydrationError::Failed { report } = error else {
+            panic!("expected a typed hydration failure");
+        };
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].path, "deep");
+        assert!(!fx.dest.join("deep/aa.txt").exists(), "partial output is removed");
+        assert_eq!(fs::read_to_string(fx.dest.join("deep/x")).unwrap(), "kept\n");
+        assert_eq!(report.hydrated, vec![".env".to_string()]);
+        assert_eq!(report.copied_entries, 1);
+        assert_eq!(fs::read_to_string(fx.primary.join("deep/aa.txt")).unwrap(), "aa\n");
+        assert!(matches!(
+            WorktreeError::from(HydrationError::Failed { report }),
+            WorktreeError::Io(_)
+        ));
+    }
+
+    #[test]
+    fn cancellation_and_entry_cap_are_respected() {
+        let fx = fixture("a.txt\nb.txt\n");
+        write(&fx.primary.join("a.txt"), "a\n");
+        write(&fx.primary.join("b.txt"), "b\n");
+        let cancel = AtomicBool::new(true);
+        let cancelled = hydrate_worktree_with(
+            &fx.primary,
+            &fx.dest,
+            &HydrateOptions {
+                cancel: Some(&cancel),
+                ..HydrateOptions::default()
+            },
+        );
+        assert!(matches!(cancelled, Err(HydrationError::Cancelled { .. })));
+        assert_eq!(entry_count(&fx.dest), 0);
+
+        // Three directory entries are visited (the include file, a.txt, b.txt); one more is
+        // left for copying.
+        let capped = hydrate_worktree_with(
+            &fx.primary,
+            &fx.dest,
+            &HydrateOptions {
+                max_entries: 4,
+                ..HydrateOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.copied_entries, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_escaping_the_primary_checkout_are_never_followed_or_recreated() {
+        use std::os::unix::fs::symlink;
+        let fx = fixture("escape\nnode_modules\nvia-parent/file\n");
+        write(&fx.base.join("outside/secret"), "secret\n");
+        symlink(fx.base.join("outside"), fx.primary.join("escape")).unwrap();
+        write(&fx.primary.join("node_modules/pkg/index.js"), "ok\n");
+        symlink("../../outside/secret", fx.primary.join("node_modules/evil")).unwrap();
+        symlink("pkg/index.js", fx.primary.join("node_modules/inside")).unwrap();
+        symlink(fx.base.join("outside"), fx.primary.join("via-parent")).unwrap();
+
+        let report = hydrate_worktree(&fx.primary, &fx.dest).unwrap();
+
+        assert!(fs::symlink_metadata(fx.dest.join("escape")).is_err());
+        assert!(fs::symlink_metadata(fx.dest.join("node_modules/evil")).is_err());
+        assert!(fs::symlink_metadata(fx.dest.join("via-parent")).is_err());
+        assert_eq!(
+            fs::read_link(fx.dest.join("node_modules/inside")).unwrap(),
+            PathBuf::from("pkg/index.js")
+        );
+        assert_eq!(
+            fs::read_to_string(fx.dest.join("node_modules/inside")).unwrap(),
+            "ok\n"
+        );
+        let rejected = rejected_paths(&report);
+        assert!(rejected.contains(&"escape".to_string()), "{rejected:?}");
+        assert!(rejected.contains(&"node_modules/evil".to_string()), "{rejected:?}");
+        assert_eq!(report.skipped_missing, vec!["via-parent/file".to_string()]);
+        assert_eq!(entry_count(&fx.base.join("outside")), 1);
+        assert!(ensure_source_contained(&fx.primary, &["via-parent".into(), "x".into()]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_destination_symlink_cannot_redirect_writes_outside_the_worktree() {
+        use std::os::unix::fs::symlink;
+        let fx = fixture("node_modules/pkg\n");
+        write(&fx.primary.join("node_modules/pkg/a.js"), "a\n");
+        fs::create_dir_all(fx.base.join("sink")).unwrap();
+        symlink(fx.base.join("sink"), fx.dest.join("node_modules")).unwrap();
+
+        let error = hydrate_worktree(&fx.primary, &fx.dest).unwrap_err();
+        assert!(matches!(error, HydrationError::Failed { .. }));
+        assert_eq!(entry_count(&fx.base.join("sink")), 0);
+    }
+
+    #[test]
+    fn creating_a_worktree_hydrates_ignored_state_but_keeps_checked_out_files() {
+        let (_temp, manager) = setup_test_repo();
+        let root = manager.repo_root().to_path_buf();
+        fs::write(root.join(".gitignore"), ".env\n").unwrap();
+        git::run_git(&root, &["add", ".gitignore"]).unwrap();
+        git::run_git(&root, &["commit", "-m", "ignore env"]).unwrap();
+        fs::write(root.join(WORKTREE_INCLUDE_FILE), ".env\nREADME.md\n").unwrap();
+        fs::write(root.join(".env"), "TOKEN=local\n").unwrap();
+        fs::write(root.join("README.md"), "# primary edit\n").unwrap();
+
+        let path = manager.worktree_path_for("ws-hy", "task").unwrap();
+        let created = manager
+            .create_worktree(CreateWorktreeOptions::new("ws-hy", "task", &path))
+            .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(created.path.join(".env")).unwrap(),
+            "TOKEN=local\n"
+        );
+        assert_eq!(
+            fs::read_to_string(created.path.join("README.md")).unwrap(),
+            "# Test Repo\n"
+        );
+        assert_eq!(fs::read_to_string(root.join("README.md")).unwrap(), "# primary edit\n");
+    }
+}

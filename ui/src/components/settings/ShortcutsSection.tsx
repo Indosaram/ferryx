@@ -96,7 +96,8 @@ export function ShortcutsSection({
   onChangePreset,
   onChangeOverride,
   onResetAll,
-}: ShortcutsSectionProps) {
+  globalHotkeyStatus,
+}: ShortcutsSectionProps & { readonly globalHotkeyStatus?: string }) {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedGroup, setSelectedGroup] = useState<string>("all");
   const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
@@ -258,6 +259,9 @@ export function ShortcutsSection({
                   <div className="min-w-0 py-2">
                     <div className="truncate text-[13px] font-medium text-foreground">{shortcut.title}</div>
                     <div className="text-[11px] text-muted-foreground">{shortcut.group}</div>
+                    {shortcut.id === "global.summonFerryx" && globalHotkeyStatus ? (
+                      <div role="status" className="text-[11px] text-muted-foreground">{globalHotkeyStatus}</div>
+                    ) : null}
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
                     {recording ? (

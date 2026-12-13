@@ -228,12 +228,24 @@ impl CredentialLease {
     }
 }
 
+/// What re-reading the file changed since the store last looked, for its owner to announce.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExternalChange {
+    /// Hosts another process forgot, re-paired or revoked, with the generation they had here.
+    pub(crate) superseded: Vec<(String, Epoch)>,
+    /// The rows or the fence changed, so listeners should read the list again.
+    pub(crate) refreshed: bool,
+}
+
 pub struct Inventory {
     path: PathBuf,
     disk: Disk,
     online: BTreeMap<String, bool>,
     cancellations: BTreeMap<String, watch::Sender<bool>>,
-    fenced: bool,
+    /// Why memory is not trusted, while the file is invalid or a write left it ambiguous.
+    /// [`Self::sync_with_disk`] lifts it as soon as the file reads back valid.
+    fenced: Option<&'static str>,
+    external: ExternalChange,
     loopback_http: bool,
     /// Saved loopback http rows kept on disk but not usable without the opt-in.
     insecure: BTreeMap<String, String>,
@@ -429,6 +441,18 @@ fn load(path: &Path, loopback_http: bool) -> Result<Disk> {
     Ok(disk)
 }
 
+/// Whether `new` keeps the authority `old` granted. Routing hints (published origins, the SSH
+/// link) and a same-generation token rotation leave live leases running, as they do in-process.
+fn same_authority(old: &Record, new: &Record) -> bool {
+    let authority = |row: &Record| Record {
+        device_token: None,
+        ssh_host_id: None,
+        published_origins: Vec::new(),
+        ..row.clone()
+    };
+    authority(old) == authority(new)
+}
+
 impl Inventory {
     pub fn open(private_data_dir: &Path) -> Result<Self> {
         Self::open_policy(
@@ -450,7 +474,8 @@ impl Inventory {
             disk,
             online: BTreeMap::new(),
             cancellations: BTreeMap::new(),
-            fenced: false,
+            fenced: None,
+            external: ExternalChange::default(),
             loopback_http,
             insecure,
         })
@@ -461,7 +486,7 @@ impl Inventory {
             .iter()
             .map(|(id, row)| {
                 let unavailable_reason = self.insecure.get(id).cloned();
-                let blocked = self.fenced || unavailable_reason.is_some();
+                let blocked = self.fenced.is_some() || unavailable_reason.is_some();
                 HostView {
                     host_id: id.clone(),
                     relay_origin: row.relay_origin.clone(),
@@ -506,11 +531,10 @@ impl Inventory {
     }
     /// Durable exact-generation verification before desktop removes its legacy copy.
     pub fn read_verified(&mut self, id: &str, generation: Epoch) -> Result<HostView> {
+        // Another process may have re-paired, forgotten or revoked this host since memory was
+        // last read; the generation is checked against what the file says now.
+        self.sync_with_disk()?;
         self.validate_generation(id, generation)?;
-        if load(&self.path, self.loopback_http).ok().as_ref() != Some(&self.disk) {
-            self.fence();
-            return Err(InventoryError::Unavailable);
-        }
         self.list()
             .into_iter()
             .find(|row| row.host_id == id)
@@ -518,13 +542,13 @@ impl Inventory {
     }
     /// Capture live and forgotten identities before an issuer resolves a PIN.
     pub fn generation_snapshot(&self) -> Result<BTreeMap<String, Epoch>> {
-        if self.fenced {
+        if self.fenced.is_some() {
             return Err(InventoryError::Unavailable);
         }
         Ok(self.disk.generations.clone())
     }
     pub fn validate_generation(&self, id: &str, generation: Epoch) -> Result<()> {
-        if self.fenced {
+        if self.fenced.is_some() {
             return Err(InventoryError::Unavailable);
         }
         if self
@@ -592,11 +616,70 @@ impl Inventory {
         }
         self.online.remove(id);
     }
-    fn fence(&mut self) {
-        self.fenced = true;
+    /// Stops trusting memory: every lease is cancelled and every operation refused until
+    /// [`Self::sync_with_disk`] finds a valid file again.
+    fn fence(&mut self, reason: &'static str) {
+        if self.fenced.is_none() {
+            tracing::warn!(
+                reason,
+                "paired host inventory fenced until its file reads back valid"
+            );
+            self.external.refreshed = true;
+        }
+        self.fenced = Some(reason);
         for (_, sender) in std::mem::take(&mut self.cancellations) {
             sender.send_replace(true);
         }
+    }
+    /// Re-reads the file and makes memory match it; returns whether memory changed.
+    ///
+    /// The file, not this copy, is the authority: another Ferryx process (`ferryx-cli cloud`, a
+    /// handover peer) legitimately rewrites it. Content that passes [`load`] is adopted, and
+    /// leases of every host whose authority it changed are cancelled. Invalid content fences the
+    /// store, and the next call re-reads it, so a later valid write lifts the fence.
+    pub(crate) fn sync_with_disk(&mut self) -> Result<bool> {
+        let Ok(disk) = load(&self.path, self.loopback_http) else {
+            self.fence("the inventory file is unreadable or fails validation");
+            return Err(InventoryError::Unavailable);
+        };
+        let lifted = self.fenced.take();
+        if disk == self.disk {
+            if let Some(reason) = lifted {
+                tracing::info!(reason, "paired host inventory fence lifted; the file matches memory");
+                self.external.refreshed = true;
+            }
+            return Ok(false);
+        }
+        let superseded: Vec<(String, Epoch)> = self
+            .disk
+            .hosts
+            .iter()
+            .filter(|(id, old)| disk.hosts.get(*id).is_none_or(|new| !same_authority(old, new)))
+            .map(|(id, old)| (id.clone(), old.generation))
+            .collect();
+        for (id, _) in &superseded {
+            self.invalidate(id);
+        }
+        tracing::info!(
+            hosts = disk.hosts.len(),
+            superseded = superseded.len(),
+            fence_lifted = lifted.is_some(),
+            "paired host inventory adopted a change another process wrote"
+        );
+        self.insecure = insecure_entries(&disk, self.loopback_http);
+        self.disk = disk;
+        self.external.superseded.extend(superseded);
+        self.external.refreshed = true;
+        Ok(true)
+    }
+    /// Drains what [`Self::sync_with_disk`] and [`Self::fence`] changed since the last call.
+    pub(crate) fn take_external_change(&mut self) -> ExternalChange {
+        std::mem::take(&mut self.external)
+    }
+    /// The reason the store is fenced (the one its warning logs), or `None` when it is not.
+    #[cfg(test)]
+    pub(crate) fn fence_reason(&self) -> Option<&'static str> {
+        self.fenced
     }
     fn commit(&mut self, candidate: Disk, id: &str) -> Result<()> {
         self.write_disk(candidate)?;
@@ -606,21 +689,25 @@ impl Inventory {
     /// Persists `candidate` with the same external-change and read-back checks as [`Self::commit`]
     /// but leaves live leases running: for changes that do not alter a host's authority.
     fn write_disk(&mut self, candidate: Disk) -> Result<()> {
-        if self.fenced {
+        if self.fenced.is_some() {
             return Err(InventoryError::Unavailable);
         }
-        // Detect external replacement/corruption before allowing any overwrite.
-        if load(&self.path, self.loopback_http).ok().as_ref() != Some(&self.disk) {
-            self.fence();
+        // Held from the compare to the read-back, so another Ferryx process cannot rename its
+        // own change in between and have it overwritten by this one.
+        let lock = crate::remote::auth::lock_private_json(&self.path)
+            .map_err(|_| InventoryError::Unavailable)?;
+        // Never overwrite a file this store did not write: the candidate was built from memory,
+        // so a file that moved on is adopted (or fences, when invalid) and the write refused.
+        if self.sync_with_disk()? {
             return Err(InventoryError::AuthorityChanged);
         }
-        if crate::remote::auth::write_private_json(&self.path, &candidate).is_err() {
+        if crate::remote::auth::write_private_json_locked(&self.path, &candidate, &lock).is_err() {
             // The shared writer may have reached rename: ambiguity must fail closed.
-            self.fence();
+            self.fence("a write of the inventory file failed and may have reached the disk");
             return Err(InventoryError::Unavailable);
         }
         if load(&self.path, self.loopback_http).ok().as_ref() != Some(&candidate) {
-            self.fence();
+            self.fence("the inventory file did not read back as written");
             return Err(InventoryError::Unavailable);
         }
         self.disk = candidate;
@@ -792,7 +879,7 @@ impl Inventory {
     pub fn migrate_copy(&mut self, legacy: &LegacyCredential) -> Result<MigrationReceipt> {
         let (id, mut record) = pairing_record(&legacy.pairing, Epoch(1), self.loopback_http)
             .map_err(|_| InventoryError::MigrationPending)?;
-        if legacy.host_id != id || self.fenced {
+        if legacy.host_id != id || self.fenced.is_some() {
             return Err(InventoryError::MigrationPending);
         }
         if let Some(existing) = self.disk.hosts.get(&id) {
@@ -816,7 +903,7 @@ impl Inventory {
         let verified =
             load(&self.path, self.loopback_http).map_err(|_| InventoryError::MigrationPending)?;
         if verified != self.disk {
-            self.fence();
+            self.fence("the inventory file changed during a legacy migration");
             return Err(InventoryError::MigrationPending);
         }
         Ok(MigrationReceipt {

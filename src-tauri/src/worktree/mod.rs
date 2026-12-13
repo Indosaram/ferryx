@@ -1,11 +1,16 @@
 pub mod changes;
+pub mod checkpoint;
+pub mod custody;
 pub mod disk;
 pub mod git;
+pub mod hydrate;
+pub mod land;
 pub mod manager;
 pub mod model;
 pub mod naming;
 pub mod registry;
 pub mod rescan;
+pub mod turn_snapshots;
 
 #[cfg(test)]
 mod disk_tests;

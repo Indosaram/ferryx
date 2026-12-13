@@ -2,6 +2,8 @@
 // replaced the Inbox. Desktops no longer send rows; the remote still validates them on snapshots
 // from older desktops. Plus the one relative-time format the phone shell uses.
 
+import { sessionPreview, type SessionPreviewSource } from "../../../lib/sessionPreview";
+
 export type AttentionState = "needs-you" | "done";
 
 export type AttentionRow = {
@@ -23,6 +25,27 @@ export type AttentionRow = {
 };
 
 export type AttentionBlockedKind = "permission" | "question" | "auth";
+
+/**
+ * The row with `text` replaced by its safe one-line preview: the session's `lastAction` (else the
+ * row's own text, else an opted-in summary). `text` is dropped when the preview would only repeat
+ * `who`, so a row never echoes its title.
+ */
+export function withSessionPreview(
+  row: AttentionRow,
+  activity?: SessionPreviewSource | null,
+  summariesEnabled = false,
+): AttentionRow {
+  const preview = sessionPreview({
+    title: row.who,
+    activity: { ...activity, lastAction: activity?.lastAction ?? row.text },
+    summariesEnabled,
+  });
+  if (preview) return { ...row, text: preview.text };
+  const withoutText = { ...row };
+  delete withoutText.text;
+  return withoutText;
+}
 
 export function formatAttentionTime(at: number, now: number): string {
   const seconds = Math.max(0, Math.floor((now - at) / 1000));

@@ -193,7 +193,7 @@ it("retains the machine prefix, ticket and grid geometry in the real terminal so
   expect(socket).toBeDefined();
   const url = new URL(socket!.url);
   expect(url.pathname).toBe("/host/audit-a/api/v1/terminal/audit-terminal");
-  expect(Object.fromEntries(url.searchParams)).toEqual({ ticket: "audit-ticket", render: "grid", cols: "80", rows: "20" });
+  expect(Object.fromEntries(url.searchParams)).toEqual({ ticket: "audit-ticket", render: "grid", cols: "80", rows: "20", inputAck: "1" });
   expect(fetch).toHaveBeenCalledWith(`${window.location.origin}/host/audit-a/api/v1/socket-ticket`, expect.objectContaining({
     headers: { Authorization: "Bearer audit-device-a", "Content-Type": "application/json" },
     body: JSON.stringify({ target: "/api/v1/terminal/audit-terminal" }),
@@ -205,15 +205,10 @@ it("never discloses credentials to an unverified direct candidate and stays on r
   paired([{ type: "lan", url: direct, priority: 30 }]);
   const fetch = fetcher();
   await mount(fetch);
-  const probe = fetch.mock.calls.find(([url]) => url === `${direct}/api/v1/health`);
-  expect(probe).toBeDefined();
-  const [probeUrl, probeInit] = probe!;
-  expect(new URL(probeUrl).search).toBe("");
-  expect(new Headers(probeInit?.headers).has("Authorization")).toBe(false);
-  expect(probeInit).toMatchObject({
-    credentials: "omit", redirect: "error", cache: "no-store", mode: "cors",
-  });
-  expect(fetch.mock.calls.filter(([url]) => url.startsWith(direct) && url !== probeUrl)).toHaveLength(0);
+  // The web/PWA runtime is relay-only: only the native shell races direct routes, and only through
+  // an authenticated Noise IK handshake. A browser page sends nothing at all to a direct candidate.
+  expect(fetch.mock.calls.length).toBeGreaterThan(0);
+  expect(fetch.mock.calls.filter(([url]) => url.includes("192.168.1.99"))).toHaveLength(0);
   expect(Socket.instances.every(({ url }) => !url.includes("192.168.1.99"))).toBe(true);
 });
 

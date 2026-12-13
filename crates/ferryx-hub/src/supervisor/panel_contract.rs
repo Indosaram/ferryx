@@ -96,7 +96,28 @@ pub struct SessionHealth {
     pub observed_at_ms: i64,
 }
 
-/// A prompt a session is blocked on. `kind` is `question` | `permission` | `approval`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PromptOrigin {
+    #[default]
+    Screen,
+    Hook,
+    Osc,
+    WorkerBlocked,
+    InboxAsk,
+    InboxSecret,
+}
+
+/// Public encryption metadata only; secret values never enter the panel contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SecretPromptMeta {
+    pub name: String,
+    pub ephemeral_pubkey_b64: String,
+    pub machine_attach_pubkey_b64: String,
+}
+
+/// A session prompt. `kind` is `question` | `permission` | `approval`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingPrompt {
@@ -106,6 +127,14 @@ pub struct PendingPrompt {
     pub command: Option<String>,
     pub options: Vec<String>,
     pub screen_revision: Option<String>,
+    #[serde(default)]
+    pub origin: PromptOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_key: Option<String>,
+    #[serde(default)]
+    pub blocking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_meta: Option<SecretPromptMeta>,
 }
 
 /// One session of the fleet as clients see it.
@@ -169,6 +198,30 @@ pub struct FleetSession {
     pub outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze_until_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_updated_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_stale: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_resource_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_held: Option<bool>,
 }
 
 /// What the session waits on the owner for.
@@ -281,6 +334,23 @@ pub fn attention_group(axes: &AttentionAxes) -> AttentionGroup {
     AttentionGroup::Seen
 }
 
+/// Applies triage only to unread completions of the current episode. Demands wake immediately.
+pub fn effective_attention_group(
+    axes: &AttentionAxes,
+    settled_for_episode: bool,
+    snoozed_active: bool,
+) -> AttentionGroup {
+    if axes.demand != AttentionDemand::None {
+        return AttentionGroup::NeedsYou;
+    }
+    let group = attention_group(axes);
+    if group == AttentionGroup::Unread && (settled_for_episode || snoozed_active) {
+        AttentionGroup::Seen
+    } else {
+        group
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ActionKind {
@@ -308,6 +378,40 @@ pub struct EvidenceRef {
 pub struct UndoHandle {
     pub kind: String,
     pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTriageUndo {
+    pub session_id: String,
+    pub expected_episode: String,
+    pub expected_revision: u64,
+    pub previous_settled_at_ms: Option<u64>,
+    pub previous_snooze_until_ms: Option<u64>,
+}
+
+pub const SESSION_TRIAGE_UNDO_KIND: &str = "sessionTriage";
+
+impl UndoHandle {
+    pub fn session_triage(data: &SessionTriageUndo) -> Self {
+        Self {
+            kind: SESSION_TRIAGE_UNDO_KIND.to_owned(),
+            payload: serde_json::json!({
+                "sessionId": data.session_id,
+                "expectedEpisode": data.expected_episode,
+                "expectedRevision": data.expected_revision,
+                "previousSettledAtMs": data.previous_settled_at_ms,
+                "previousSnoozeUntilMs": data.previous_snooze_until_ms,
+            }),
+        }
+    }
+
+    pub fn as_session_triage(&self) -> Option<SessionTriageUndo> {
+        if self.kind != SESSION_TRIAGE_UNDO_KIND {
+            return None;
+        }
+        serde_json::from_value(self.payload.clone()).ok()
+    }
 }
 
 /// One action-log line. One row per incident, updated in place (`incident_key`).
@@ -386,7 +490,7 @@ pub struct StandingRule {
 /// Params shapes (seconds):
 /// - `upstreamRetry`: `{"backoffSecs":[60,120,300,600],"thenEverySecs":600}`
 /// - `stallRestart`: `{"thresholdSecs":300,"maxRestarts":1}`
-/// - `quotaResume`: `{"fallbackSecs":600}`
+/// - `quotaResume`: `{"fallbackSecs":600,"nextAccount":false}` (`nextAccount` is optional)
 /// - `askBeforeIrreversible`: `{"enabled":true}`
 pub fn default_rules() -> Vec<StandingRule> {
     let rule = |id, kind, params| StandingRule {
@@ -411,7 +515,7 @@ pub fn default_rules() -> Vec<StandingRule> {
         rule(
             3,
             RuleKind::QuotaResume,
-            serde_json::json!({ "fallbackSecs": 600 }),
+            serde_json::json!({ "fallbackSecs": 600, "nextAccount": false }),
         ),
         rule(
             4,
@@ -437,6 +541,11 @@ pub struct PanelSnapshot {
     /// cancelled in the panel's window. Absent from an older hub's snapshot.
     #[serde(default)]
     pub work: Vec<WorkItem>,
+    /// The pull-request lane with its typed status ([`crate::supervisor::pr_lane::PrLane::feed`]),
+    /// each PR with its individual checks. Absent before the first refresh and from an older
+    /// hub's snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_lane: Option<crate::supervisor::pr_lane::PrLaneFeed>,
 }
 
 /// Who a supervisor goal is for: the owner asked for it, or the hub opened it to fix a cron job
@@ -597,6 +706,10 @@ mod tests {
                 command: None,
                 options: vec!["Allow".into(), "Deny".into()],
                 screen_revision: Some("r7".into()),
+                origin: PromptOrigin::Screen,
+                replace_key: None,
+                blocking: false,
+                secret_meta: None,
             }),
             last_assistant_line: None,
             updated_at_ms: 2_000,
@@ -611,6 +724,18 @@ mod tests {
             lease_expires_at_ms: None,
             outcome: None,
             workspace_id: None,
+            settled_at_ms: None,
+            snooze_until_ms: None,
+            triage_revision: None,
+            last_action: None,
+            summary_text: None,
+            summary_updated_at_ms: None,
+            summary_stale: None,
+            account_id: None,
+            account_label: None,
+            host_resource_ref: None,
+            delivery_state: None,
+            draft_held: None,
         }
     }
 
@@ -637,7 +762,9 @@ mod tests {
                     "question": "Run the migration?",
                     "command": null,
                     "options": ["Allow", "Deny"],
-                    "screenRevision": "r7"
+                    "screenRevision": "r7",
+                    "origin": "screen",
+                    "blocking": false
                 },
                 "lastAssistantLine": null,
                 "updatedAtMs": 2000,
@@ -661,6 +788,12 @@ mod tests {
         assert_eq!(session.lease_expires_at_ms, None);
         assert_eq!(session.outcome, None);
         assert_eq!(session.workspace_id, None);
+        let value = serde_json::to_value(&session).unwrap();
+        for key in ["settledAtMs", "snoozeUntilMs", "triageRevision", "lastAction",
+            "summaryText", "summaryUpdatedAtMs", "summaryStale", "accountId",
+            "accountLabel", "hostResourceRef", "deliveryState", "draftHeld"] {
+            assert!(value.get(key).is_none(), "{key}");
+        }
     }
 
     #[test]
@@ -763,7 +896,7 @@ mod tests {
         );
         assert_eq!(
             find(RuleKind::QuotaResume).params,
-            json!({ "fallbackSecs": 600 })
+            json!({ "fallbackSecs": 600, "nextAccount": false })
         );
         assert_eq!(
             find(RuleKind::AskBeforeIrreversible).params,
@@ -835,6 +968,123 @@ mod tests {
             })
         );
         assert_eq!(serde_json::from_value::<Attention>(value).unwrap(), attention);
+    }
+
+    #[test]
+    fn effective_attention_group_matches_all_576_triage_combinations() {
+        let mut count = 0;
+        for demand in [AttentionDemand::None, AttentionDemand::Question, AttentionDemand::Approval, AttentionDemand::Error] {
+            for activity in [AttentionActivity::Working, AttentionActivity::Stopped, AttentionActivity::Unknown] {
+                for completion in [AttentionCompletion::Reported, AttentionCompletion::None] {
+                    for read in [AttentionRead::Read, AttentionRead::Unread] {
+                        for ownership in [AttentionOwnership::Owner, AttentionOwnership::Delegated, AttentionOwnership::Supervisor] {
+                            let axes = AttentionAxes { demand, activity, completion, read, ownership };
+                            for settled in [false, true] {
+                                for snoozed in [false, true] {
+                                    let expected = match (demand, ownership, activity, completion, read, settled || snoozed) {
+                                        (AttentionDemand::Question | AttentionDemand::Approval | AttentionDemand::Error, _, _, _, _, _) => AttentionGroup::NeedsYou,
+                                        (_, AttentionOwnership::Supervisor, AttentionActivity::Stopped | AttentionActivity::Unknown, _, _, _) => AttentionGroup::Seen,
+                                        (_, _, AttentionActivity::Working, _, _, _) => AttentionGroup::Working,
+                                        (_, _, _, AttentionCompletion::Reported, AttentionRead::Unread, false) => AttentionGroup::Unread,
+                                        _ => AttentionGroup::Seen,
+                                    };
+                                    assert_eq!(effective_attention_group(&axes, settled, snoozed), expected, "{axes:?}, {settled}, {snoozed}");
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(count, 576);
+    }
+
+    #[test]
+    fn inbox_asks_only_need_attention_when_blocking() {
+        let mut prompt = fleet_session().pending_prompt.unwrap();
+        prompt.origin = PromptOrigin::InboxAsk;
+        for blocking in [false, true] {
+            prompt.blocking = blocking;
+            let axes = AttentionAxes {
+                demand: if prompt.blocking { AttentionDemand::Question } else { AttentionDemand::None },
+                activity: AttentionActivity::Stopped,
+                completion: AttentionCompletion::Reported,
+                read: AttentionRead::Unread,
+                ownership: AttentionOwnership::Owner,
+            };
+            assert_eq!(effective_attention_group(&axes, false, false), if blocking { AttentionGroup::NeedsYou } else { AttentionGroup::Unread });
+        }
+    }
+
+    #[test]
+    fn legacy_prompt_defaults_and_secret_metadata_rejects_plaintext() {
+        let prompt: PendingPrompt = serde_json::from_value(json!({
+            "promptId": "p1", "kind": "question", "question": "Continue?", "options": []
+        })).unwrap();
+        assert_eq!(prompt.origin, PromptOrigin::Screen);
+        assert!(!prompt.blocking);
+        assert_eq!(prompt.replace_key, None);
+        assert_eq!(prompt.secret_meta, None);
+        for (origin, wire) in [(PromptOrigin::Screen, "screen"), (PromptOrigin::Hook, "hook"),
+            (PromptOrigin::Osc, "osc"), (PromptOrigin::WorkerBlocked, "workerBlocked"),
+            (PromptOrigin::InboxAsk, "inboxAsk"), (PromptOrigin::InboxSecret, "inboxSecret")] {
+            assert_eq!(serde_json::to_value(origin).unwrap(), json!(wire));
+        }
+        let metadata = json!({ "name": "token", "ephemeralPubkeyB64": "public-a", "machineAttachPubkeyB64": "public-b" });
+        let parsed: SecretPromptMeta = serde_json::from_value(metadata.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), metadata);
+        for field in ["value", "plaintext", "secret"] {
+            let mut invalid = metadata.clone();
+            invalid[field] = json!("forbidden");
+            assert!(serde_json::from_value::<SecretPromptMeta>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn fleet_session_extensions_round_trip_in_camel_case() {
+        let mut value = serde_json::to_value(fleet_session()).unwrap();
+        let extensions = json!({
+            "settledAtMs": 10, "snoozeUntilMs": 20, "triageRevision": 3,
+            "lastAction": "answered", "summaryText": "Ready", "summaryUpdatedAtMs": 30,
+            "summaryStale": false, "accountId": "a1", "accountLabel": "Work",
+            "hostResourceRef": "resource-1", "deliveryState": "delivered", "draftHeld": true
+        });
+        for (key, field) in extensions.as_object().unwrap() {
+            value[key] = field.clone();
+        }
+        value["pendingPrompt"]["origin"] = json!("inboxSecret");
+        value["pendingPrompt"]["replaceKey"] = json!("token-1");
+        value["pendingPrompt"]["blocking"] = json!(true);
+        value["pendingPrompt"]["secretMeta"] = json!({
+            "name": "token", "ephemeralPubkeyB64": "public-a", "machineAttachPubkeyB64": "public-b"
+        });
+        let parsed: FleetSession = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+    }
+
+    #[test]
+    fn session_triage_undo_round_trips_in_camel_case() {
+        let data = SessionTriageUndo {
+            session_id: "mac:s1".into(), expected_episode: "episode-1".into(), expected_revision: 2,
+            previous_settled_at_ms: None, previous_snooze_until_ms: Some(30),
+        };
+        let handle = UndoHandle::session_triage(&data);
+        let value = serde_json::to_value(&handle).unwrap();
+        assert_eq!(value, json!({ "kind": "sessionTriage", "payload": {
+            "sessionId": "mac:s1", "expectedEpisode": "episode-1", "expectedRevision": 2,
+            "previousSettledAtMs": null, "previousSnoozeUntilMs": 30
+        }}));
+        assert_eq!(serde_json::from_value::<UndoHandle>(value).unwrap(), handle);
+        assert_eq!(handle.as_session_triage(), Some(data));
+        assert_eq!(UndoHandle {
+            kind: "restoreRule".into(),
+            payload: handle.payload.clone(),
+        }.as_session_triage(), None);
+        assert_eq!(UndoHandle {
+            kind: SESSION_TRIAGE_UNDO_KIND.into(),
+            payload: json!({}),
+        }.as_session_triage(), None);
     }
 
     #[test]
