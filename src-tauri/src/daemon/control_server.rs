@@ -439,7 +439,7 @@ impl DaemonServer {
             executable,
             crate::daemon::owner_admission::unix_now_ms(),
         );
-        let snapshot = self.handover_session_snapshot(&request).await;
+        let snapshot = self.handover_session_snapshot(&request);
         let runtime_dir = get_runtime_dir();
         let outcome = {
             let (runtime_dir, request) = (runtime_dir.clone(), request.clone());
@@ -448,8 +448,12 @@ impl DaemonServer {
             crate::ipc::run_blocking(move || {
                 let start = || -> Result<CandidateStart, String> {
                     // The before-list lands first, so a handover that dies anywhere after this
-                    // point still leaves the predecessor's session ids on disk.
-                    request_file::write_session_snapshot(&runtime_dir, &snapshot)?;
+                    // point still leaves the predecessor's session ids on disk. It is evidence,
+                    // not authority: a failed write costs only the record's session kinds (the
+                    // successor then records snapshotFound=false), never the upgrade.
+                    if let Err(error) = request_file::write_session_snapshot(&runtime_dir, &snapshot) {
+                        tracing::warn!(%error, "Could not write the pre-handover session snapshot; continuing the upgrade");
+                    }
                     request_file::write_request(&runtime_dir, &request)?;
                     #[cfg(test)]
                     if let Some(starter) = test_starter {
@@ -483,6 +487,14 @@ impl DaemonServer {
             refused => {
                 tracing::warn!(?refused, "RequestUpgrade refused: successor job not started; predecessor keeps serving");
                 drop(legacy_listener);
+                // The request may never have been written, so its snapshot is removed by key here;
+                // abandon_prepared_handover removes it again from the request when there is one.
+                let (dir, key) = (runtime_dir.clone(), request.generation_key.clone());
+                let _ = crate::ipc::run_blocking(move || {
+                    request_file::remove_session_snapshot(&dir, &key);
+                    Ok(())
+                })
+                .await;
                 self.abandon_prepared_handover(runtime_dir).await;
                 failed(control::CODE_UPGRADE_REFUSED)
             }
@@ -491,15 +503,19 @@ impl DaemonServer {
 
     /// The predecessor's backend session ids for `request`'s generation, each tagged with the
     /// component that holds it. Taken after prepare (no new spawn is admitted) and before the
-    /// successor's job starts.
+    /// successor's job starts, from in-memory state only: older predecessors' sessions come from
+    /// the router's cached peer lists, not a live ListSessions round trip.
     #[cfg(unix)]
-    async fn handover_session_snapshot(
+    fn handover_session_snapshot(
         &self,
         request: &crate::daemon::handover_request::HandoverRequest,
     ) -> crate::daemon::handover_request::HandoverSessionSnapshot {
         use crate::daemon::handover_request::{HandoverSessionSnapshot, SnapshotSessionKind};
-        let listed = self.session_router.list_sessions().await;
         let terminals = &self.terminal_service;
+        let mut listed = terminals.list_sessions();
+        for peer in self.session_router.legacy_peers() {
+            listed.extend(peer.session_ids());
+        }
         let components = [
             (SnapshotSessionKind::Local, terminals.pty_manager().list_sessions()),
             (
@@ -519,6 +535,42 @@ impl DaemonServer {
         )
     }
 
+    /// A committed successor's accounting inputs, observed after its routes were adopted and its
+    /// durable remote sessions restored. The keeper's part is added once the keeper pass ran.
+    #[cfg(unix)]
+    pub(crate) fn pending_handover_accounting(
+        &self,
+        legacy_path: &Path,
+        offered: Vec<String>,
+        offered_complete: bool,
+        adopted: Vec<String>,
+        durable_remote: std::collections::HashSet<String>,
+        restore: crate::daemon::handover_request::PostCommitRestore,
+    ) -> crate::daemon::handover_request::PendingAccounting {
+        use crate::daemon::handover_request::{PendingAccounting, SuccessorObservation};
+        let mut observed = SuccessorObservation {
+            remote_restored: self.terminal_service.remote().list().into_iter().collect(),
+            durable_remote,
+            restore,
+            ..SuccessorObservation::default()
+        };
+        for peer in self.session_router.legacy_peers() {
+            let routed = if peer.socket_path() == legacy_path {
+                &mut observed.routed_here
+            } else {
+                &mut observed.routed_older
+            };
+            routed.extend(peer.session_ids());
+        }
+        PendingAccounting {
+            legacy_socket_path: legacy_path.to_path_buf(),
+            offered,
+            offered_complete,
+            adopted,
+            observed,
+        }
+    }
+
     /// Pre-commit rollback for a request no candidate acted on: removes the request, records the
     /// abort decision, returns to Active and hands every exported session back to this daemon.
     /// Only valid while still Prepared.
@@ -526,6 +578,13 @@ impl DaemonServer {
     pub(crate) async fn abandon_prepared_handover(&self, runtime_dir: PathBuf) {
         let manager = Arc::clone(&self.handover_manager);
         let result = crate::ipc::run_blocking(move || {
+            // The snapshot of a handover that will not happen is removed with its request.
+            if let Ok(Some(request)) = crate::daemon::owner_admission::read_record::<
+                crate::daemon::handover_request::HandoverRequest,
+            >(&crate::daemon::handover_request::request_path(&runtime_dir))
+            {
+                crate::daemon::handover_request::remove_session_snapshot(&runtime_dir, &request.generation_key);
+            }
             crate::daemon::handover_request::remove_request(&runtime_dir);
             manager.abort_handover().map_err(crate::ipc::IpcError::internal)
         })

@@ -6960,6 +6960,10 @@ impl DaemonServer {
         // this process exits 0 holding no lock; no request means an ordinary start.
         #[cfg(unix)]
         let mut handover_expires_at: Option<u64> = None;
+        // A committed handover's session accounting, finished and written once the keeper pass
+        // below has run, so keeper ownership is checked against what this successor reattached.
+        #[cfg(unix)]
+        let mut pending_accounting: Option<crate::daemon::handover_request::PendingAccounting> = None;
         #[cfg(unix)]
         if handover_from.is_none() {
             let dir = runtime_dir.clone();
@@ -7062,6 +7066,8 @@ impl DaemonServer {
 
             #[cfg(unix)]
             if crate::daemon::handover::is_v5_ownership_transfer_enabled() {
+                // False when the listing failed: the accounting then cannot treat a missing id as ended.
+                let mut listed_complete = true;
                 let listed = match legacy_peer.list_sessions().await {
                     Ok(sessions) => sessions,
                     Err(error) => {
@@ -7069,6 +7075,7 @@ impl DaemonServer {
                             %error,
                             "Failed to list predecessor sessions before handover transfer"
                         );
+                        listed_complete = false;
                         Vec::new()
                     }
                 };
@@ -7507,13 +7514,6 @@ impl DaemonServer {
                             commit_latency_ms,
                             "Handover committed after adopting the transferred sessions"
                         );
-                        crate::daemon::handover_request::record_session_accounting(
-                            legacy_path,
-                            listed.clone(),
-                            adopted_sessions.clone(),
-                            std::mem::take(&mut durable_remote),
-                        )
-                        .await;
                         // QA fault (adoption todo 15): Q03b's failure case kills every adopted
                         // child right after commit. Read only under local-split-qa + QA marker env.
                         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
@@ -7551,8 +7551,17 @@ impl DaemonServer {
                                 .await;
                             }
                         }
-                        self.adopt_and_restore_post_commit_remote_sessions(&legacy_path, cross_rename)
+                        let restore = self
+                            .adopt_and_restore_post_commit_remote_sessions(&legacy_path, cross_rename)
                             .await;
+                        pending_accounting = Some(self.pending_handover_accounting(
+                            legacy_path,
+                            listed.clone(),
+                            listed_complete,
+                            adopted_sessions.clone(),
+                            std::mem::take(&mut durable_remote),
+                            restore,
+                        ));
                     }
                     Err(reason) => {
                         if commit_started {
@@ -7585,11 +7594,20 @@ impl DaemonServer {
                                     );
                                 }
                                 self.register_committed_login_generation().await;
-                                self.adopt_and_restore_post_commit_remote_sessions(
-                                    &legacy_path,
-                                    cross_rename,
-                                )
-                                .await;
+                                let restore = self
+                                    .adopt_and_restore_post_commit_remote_sessions(
+                                        &legacy_path,
+                                        cross_rename,
+                                    )
+                                    .await;
+                                pending_accounting = Some(self.pending_handover_accounting(
+                                    legacy_path,
+                                    listed.clone(),
+                                    listed_complete,
+                                    adopted_sessions.clone(),
+                                    std::mem::take(&mut durable_remote),
+                                    restore,
+                                ));
                             } else {
                                 // Not Retired: the predecessor never closed its authority. Closing
                                 // these copies releases nothing it holds.
@@ -7837,6 +7855,10 @@ impl DaemonServer {
         let mut vanished_keeper_sessions: Vec<String> = Vec::new();
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut vanished_keeper_principals: Vec<String> = Vec::new();
+        // Sessions the keeper pass attached; None until it completes. A committed handover's
+        // accounting credits a keeper session only when this pass really attached it.
+        #[cfg(target_os = "macos")]
+        let mut keeper_attached: Option<std::collections::HashSet<String>> = None;
 
         // The vault broker starts before the keeper pass, not merely before readiness.
         // `getCapabilities` advertises `vaultBrokerV1` only while this generation holds the writer
@@ -7913,6 +7935,7 @@ impl DaemonServer {
                     recovered_keeper_sessions = report.sessions.clone();
                     vanished_keeper_sessions = report.vanished.clone();
                     vanished_keeper_principals = report.vanished_principals.clone();
+                    keeper_attached = Some(report.attached.iter().cloned().collect());
                     tracing::info!(
                         generation = ?report.generation,
                         installed = report.installed,
@@ -7924,6 +7947,20 @@ impl DaemonServer {
                 }
                 Err(error) => tracing::warn!(%error, "keeper startup pass did not complete"),
             }
+        }
+        // The handover's session accounting: written off the startup path, after the keeper pass,
+        // so a keeper session counts as reattached only when this successor attached it. Without
+        // a keeper (every platform but macOS) no session is keeper-owned.
+        #[cfg(unix)]
+        if let Some(pending) = pending_accounting.take() {
+            #[cfg(target_os = "macos")]
+            let keeper_attached = keeper_attached.take();
+            #[cfg(not(target_os = "macos"))]
+            let keeper_attached = Some(std::collections::HashSet::new());
+            tokio::spawn(crate::daemon::handover_request::record_session_accounting(
+                pending,
+                keeper_attached,
+            ));
         }
 
         // Sessions this boot inherited are already running, so charging them must not consult the
@@ -11986,12 +12023,14 @@ impl DaemonServer {
         &self,
         legacy_path: &Path,
         cross_rename: bool,
-    ) {
+    ) -> crate::daemon::handover_request::PostCommitRestore {
+        let mut route_errors: Vec<String> = Vec::new();
         // The predecessor wrote a direct route for every SSH/paired session it kept (todo 8).
         // Adopting it first makes the restore below skip them, so this daemon creates no
         // controller for a session the predecessor still serves.
         if let Err(error) = self.session_router.adopt_routes_from_manifest().await {
             tracing::error!(%error, "Could not adopt the retained-session routes after commit");
+            route_errors.push(error);
         }
         if let Some(legacy_manifest) =
             cross_rename.then(|| legacy_path.with_file_name("handover_routes.json"))
@@ -12002,13 +12041,19 @@ impl DaemonServer {
                 .await
             {
                 tracing::error!(%error, "Could not adopt the pre-rename retained-session routes after commit");
+                route_errors.push(error);
             }
         }
-        if let Err(error) = self
+        let restore_error = self
             .restore_remote_sessions_at(self.remote_sessions_path.clone())
             .await
-        {
+            .err();
+        if let Some(error) = &restore_error {
             tracing::error!(%error, "Handover committed, but restoring the predecessor's SSH/remote sessions failed; they will reattach on the next daemon start");
+        }
+        crate::daemon::handover_request::PostCommitRestore {
+            route_error: (!route_errors.is_empty()).then(|| route_errors.join("; ")),
+            restore_error,
         }
     }
 
