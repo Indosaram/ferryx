@@ -148,6 +148,8 @@ describe("remote supervisor client", () => {
     const result = await fetchSupervisorSnapshot(() => Promise.resolve(json(200, snapshotBody({ hub }))));
     expect(result.kind === "ok" ? result.snapshot.hub : null).toEqual({
       available: true, running: false, error: null, role: "standby", holderMachineId: "studio", holderLabel: "Studio", holderPaired: false,
+      // The standby's pairing and its host id on the holder read null when the daemon sends none.
+      holderPairing: null, holderPairingReason: null, selfHostIdOnHolder: null,
       unmappedHosts: ["host-9"], adoptable: [{ goalId: "old-1", title: "Fix it", supervisorId: "s-old", fromMachine: "Laptop" }],
     });
     const older = await fetchSupervisorSnapshot(() => Promise.resolve(json(200, snapshotBody({ hub: { available: true, running: true, role: "boss" } }))));
@@ -161,7 +163,12 @@ describe("remote supervisor client", () => {
       promotionBlockReason: "the hub is stopped on this machine, so it does not take over", unreachableHosts: ["Laptop"],
     };
     const result = await fetchSupervisorSnapshot(() => Promise.resolve(json(200, snapshotBody({ hub }))));
-    expect(result.kind === "ok" ? result.snapshot.hub : null).toEqual(hub);
+    expect(result.kind === "ok" ? result.snapshot.hub : null).toEqual({
+      ...hub,
+      holderPairing: null,
+      holderPairingReason: null,
+      selfHostIdOnHolder: null,
+    });
   });
 
   it("leaves the optional lease fields out when the daemon does not send them", async () => {
