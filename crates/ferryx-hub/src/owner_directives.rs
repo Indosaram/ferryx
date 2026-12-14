@@ -715,6 +715,345 @@ async fn refresh(pool: &SqlitePool, root: &Path) -> Result<Option<Projection>> {
     Ok(Some(built))
 }
 
+/// The report sources an owner directive can mute as a whole, with the words that name them.
+const SOURCE_WORDS: &[(&str, &[&str])] = &[
+    (
+        "mail",
+        &[
+            "메일",
+            "이메일",
+            "mail",
+            "mails",
+            "email",
+            "emails",
+            "gmail",
+        ],
+    ),
+    (
+        "kakao",
+        &["카톡", "카카오톡", "카카오", "kakao", "kakaotalk"],
+    ),
+    ("imessage", &["아이메시지", "imessage"]),
+    ("github", &["깃허브", "github"]),
+];
+/// Words for the reports themselves. A Korean one may carry an ending (`보고하지`, `알림을`).
+const REPORT_WORDS: &[&str] = &[
+    "알림",
+    "보고",
+    "리포트",
+    "통보",
+    "알려",
+    "notification",
+    "notifications",
+    "notify",
+    "alert",
+    "alerts",
+    "report",
+    "reports",
+    "reporting",
+    "updates",
+];
+/// Korean stems that stop reports, with any ending (`그만해라`, `끄세요`, `중지해`).
+const KOREAN_STOP_STEMS: &[&str] = &["그만", "끄", "중지", "중단", "멈춰", "멈추"];
+/// Whole words that stop reports. `꺼` is listed by form so that `꺼내` (take out) is not one.
+const STOP_WORDS: &[&str] = &[
+    "꺼",
+    "꺼줘",
+    "꺼라",
+    "꺼요",
+    "꺼둬",
+    "꺼주세요",
+    "stop",
+    "stopsend",
+    "mute",
+    "disable",
+    "silence",
+    "off",
+];
+/// Stop phrases read with the spaces removed (`필요 없어`, `no more`).
+const STOP_PHRASES: &[&str] = &["필요없", "nomore"];
+/// Negation and prohibition, read with the spaces removed (`끄지 마`, `멈추지 말아`, `보내지 말고`,
+/// `필요 없지 않아`). Any of them, or a negating word ([`NEGATION_WORDS`]), leaves the whole text to
+/// the judge: a negated stop must never mute, and no clause is parsed apart.
+const NEGATION_PHRASES: &[&str] = &["지마", "지말", "말고", "말아", "말라", "않", "지못"];
+/// Whole words that negate (`안 꺼`, `꺼 마`, `don't`, `do not`, `never`).
+const NEGATION_WORDS: &[&str] = &[
+    "마",
+    "마라",
+    "마세요",
+    "말",
+    "don",
+    "dont",
+    "not",
+    "never",
+    "doesn",
+    "didn",
+    "shouldn",
+    "won",
+    "wont",
+    "cannot",
+    "nt",
+];
+/// A prohibition of sending is itself a stop (`보내지 마`, `보내지 말아줘`, `안 보내도 돼`, `그만
+/// 보내`, `don't send`, `do not send`, `never send`, `I don't want ... alerts`, `stop sending`). Each
+/// match becomes the stop word `stopsend` before the text is read, so its `지 마` / `don't` is not
+/// taken for a negated stop. A prohibition of a stop verb (`끄지 마`, `don't stop`) is not matched
+/// and stays negated.
+const STOP_SEND: &str = r"보내지\s*(?:마|말|않)\S*|안\s*보내\S*|그만\s*보내\S*|\b(?:don'?t|don’t|do\s+not|never)\s+(?:send|want|need)\b|\bstop\s+send(?:ing)?\b";
+/// Words that ask to keep, restore or turn on reports (`보내고`, `보내줘`, `켜`, `계속`, `다시`,
+/// `send me`, `turn on`), read with the spaces removed. Any of them, or a [`KEEP_WORDS`] word,
+/// leaves the whole text to the judge: one sentence may keep one source and stop another.
+const KEEP_PHRASES: &[&str] = &[
+    "보내고",
+    "보내줘",
+    "보내주",
+    "받을게",
+    "받을래",
+    "받고",
+    "켜",
+    "계속",
+    "다시",
+    "재개",
+    "sendme",
+];
+/// Whole words that keep or restore reports.
+const KEEP_WORDS: &[&str] = &[
+    "on", "keep", "resume", "again", "enable", "unmute", "continue",
+];
+/// Words that name every source of a list (`메일이랑 카톡 알림 다 꺼`). Naming more than one source
+/// without one of them leaves the text to the judge.
+const ALL_WORDS: &[&str] = &[
+    "모든", "모두", "전부", "전체", "다", "싹", "all", "every", "both",
+];
+
+fn stop_send() -> &'static regex::Regex {
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| regex::Regex::new(STOP_SEND).expect("STOP_SEND is a valid pattern"))
+}
+/// Whole words that only fill out a source-wide stop directive. Every word of the directive must
+/// be one of the listed kinds: a word the parser does not know (a sender, a time, `쓸데없는`,
+/// `이거`, `다시`) leaves the text to the per-alert feedback path.
+const FILLER_WORDS: &[&str] = &[
+    "모든",
+    "모두",
+    "전부",
+    "전체",
+    "다",
+    "싹",
+    "앞으로",
+    "이제",
+    "이제부터",
+    "지금부터",
+    "좀",
+    "더",
+    "더는",
+    "이상",
+    "해",
+    "해라",
+    "해줘",
+    "해요",
+    "해주세요",
+    "하세요",
+    "줘",
+    "주세요",
+    "필요",
+    "필요없어",
+    "필요없다",
+    "필요없음",
+    "없어",
+    "없다",
+    "없음",
+    "돼",
+    "돼요",
+    "both",
+    "all",
+    "every",
+    "any",
+    "my",
+    "the",
+    "me",
+    "please",
+    "now",
+    "from",
+    "no",
+    "more",
+    "anymore",
+    "of",
+    "to",
+    "turn",
+    "do",
+    "i",
+    "you",
+    "want",
+    "need",
+    "get",
+    "getting",
+    "receive",
+    "receiving",
+    "for",
+    "good",
+    "completely",
+    "entirely",
+    "via",
+    "by",
+];
+
+/// A Korean noun with at most one particle (`메일은`, `알림을`), or a Latin word exactly.
+fn is_word_with_particle(token: &str, word: &str) -> bool {
+    if word.is_ascii() {
+        return token == word;
+    }
+    token.strip_prefix(word).is_some_and(|rest| {
+        rest.is_empty()
+            || matches!(rest, "들" | "들은" | "들을" | "들도" | "이랑" | "랑")
+            || KOREAN_PARTICLES.contains(&rest)
+    })
+}
+
+fn is_report_word(token: &str) -> bool {
+    REPORT_WORDS.iter().any(|word| {
+        if word.is_ascii() {
+            token == *word
+        } else {
+            token.starts_with(word)
+        }
+    })
+}
+
+fn is_stop_word(token: &str) -> bool {
+    STOP_WORDS.contains(&token) || KOREAN_STOP_STEMS.iter().any(|stem| token.starts_with(stem))
+}
+
+/// The sources a whole-source stop directive names (`모든 메일 알림 stop`, `메일 보고 그만`,
+/// `stop all mail notifications`), in [`SOURCE_WORDS`] order; empty when the text is anything
+/// else. Deterministic, no model call: the text must name a source, the reports and a stop, and
+/// hold no other word, so a narrower objection (a sender, a kind, a time, `이거`) or a send-again
+/// request is never widened to a whole source. A question is not a directive.
+pub fn source_mutes(text: &str) -> Vec<&'static str> {
+    let lower = stop_send()
+        .replace_all(&text.to_lowercase(), " stopsend ")
+        .into_owned();
+    if lower.contains('?') {
+        return Vec::new();
+    }
+    let tokens: Vec<&str> = lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    let compact: String = lower.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let negated = NEGATION_PHRASES
+        .iter()
+        .any(|phrase| compact.contains(phrase))
+        || tokens.iter().any(|token| {
+            NEGATION_WORDS.contains(token) || token.starts_with('안') || token.starts_with('못')
+        });
+    let keep = KEEP_PHRASES.iter().any(|phrase| compact.contains(phrase))
+        || tokens.iter().any(|token| KEEP_WORDS.contains(token));
+    if negated || keep {
+        return Vec::new();
+    }
+    let mut sources = Vec::new();
+    let (mut report, mut stop) = (
+        false,
+        STOP_PHRASES.iter().any(|phrase| compact.contains(phrase)),
+    );
+    for token in &tokens {
+        // A Korean source may be written together with its reports (`메일알림`).
+        let compound = |word: &&str| {
+            !word.is_ascii()
+                && token
+                    .strip_prefix(*word)
+                    .is_some_and(|rest| !rest.is_empty() && is_report_word(rest))
+        };
+        let source = SOURCE_WORDS.iter().find(|(_, words)| {
+            words
+                .iter()
+                .any(|word| is_word_with_particle(token, word) || compound(word))
+        });
+        if let Some((source, words)) = source {
+            if !sources.contains(source) {
+                sources.push(*source);
+            }
+            if words.iter().any(compound) {
+                report = true;
+            }
+        } else if is_report_word(token) {
+            report = true;
+        } else if is_stop_word(token) {
+            stop = true;
+        } else if !FILLER_WORDS.contains(token) {
+            return Vec::new();
+        }
+    }
+    let listed = sources.len() == 1 || tokens.iter().any(|token| ALL_WORDS.contains(token));
+    if report && stop && listed {
+        sources
+    } else {
+        Vec::new()
+    }
+}
+
+/// The reply to a stored whole-source mute in the owner's language: the rule it created (source,
+/// scope, id), the narrower rules it replaced, and how to undo it.
+pub fn source_mute_reply(rule: &crate::report_rules::Rule, replaced: usize) -> String {
+    let description = crate::report_rules::describe_ko(rule);
+    let (source, id) = (&rule.scope.source, &rule.id);
+    if !crate::locale::current().is_korean() {
+        let mut text = format!(
+            "Rule created: I won't send {description} any more, whatever the sender or subject \
+             (source {source}, scope: the whole source, rule {id})."
+        );
+        if replaced > 0 {
+            text.push_str(&format!(
+                "\nIt replaces {replaced} earlier rule(s) for this source."
+            ));
+        }
+        text.push_str("\nTo undo it, find this rule's number with `/omo-rules` and send `/omo-rules close <number>`.");
+        return text;
+    }
+    let mut text = format!(
+        "규칙을 만들었습니다: 앞으로 {description}은 보낸 사람·제목과 관계없이 모두 보내지 않습니다 \
+         (출처 {source}, 범위: 출처 전체, 규칙 {id})."
+    );
+    if replaced > 0 {
+        text.push_str(&format!(
+            "\n이 출처의 기존 규칙 {replaced}개는 이 규칙으로 대체됐습니다."
+        ));
+    }
+    text.push_str("\n되돌리려면 `/omo-rules`에서 이 규칙의 번호를 확인한 뒤 `/omo-rules close <번호>`를 입력해 주세요.");
+    text
+}
+
+/// Applies a whole-source stop directive ([`source_mutes`]): one `mute` rule per named source,
+/// with no sender, topic or pattern, which closes that source's narrower rules. Returns the reply
+/// quoting every rule created, or `None` (nothing stored) when the text is no such directive.
+pub async fn apply_source_mutes(pool: &SqlitePool, owner_words: &str) -> Result<Option<String>> {
+    let sources = source_mutes(owner_words);
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    let mut replies = Vec::new();
+    for source in sources {
+        let scope = crate::report_rules::Scope {
+            source: source.to_owned(),
+            sender_key: None,
+            topic_key: None,
+            pattern: None,
+        };
+        let rule = crate::report_rules::record(
+            pool,
+            &scope,
+            crate::report_rules::Effect::Mute,
+            owner_words,
+            None,
+        )
+        .await?;
+        let replaced = crate::report_rules::superseded(pool, &rule.id).await?.len();
+        replies.push(source_mute_reply(&rule, replaced));
+    }
+    Ok(Some(replies.join("\n\n")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1059,5 +1398,307 @@ INSTRUCTION: Never handle credit card details directly.\n";
         );
         assert!(active.contains(&other));
         assert!(superseded.is_empty());
+    }
+
+    #[test]
+    fn only_a_whole_source_stop_directive_names_sources() {
+        for (text, sources) in [
+            ("모든 메일 알림 stop", vec!["mail"]),
+            ("메일 보고 그만", vec!["mail"]),
+            ("stop all mail notifications", vec!["mail"]),
+            ("turn off email alerts", vec!["mail"]),
+            ("메일알림 꺼줘", vec!["mail"]),
+            ("이제 카톡 알림은 그만 보내", vec!["kakao"]),
+            // A prohibition of sending is a stop.
+            ("이제 카톡 알림은 보내지 마", vec!["kakao"]),
+            ("메일 알림 보내지 마", vec!["mail"]),
+            ("메일 알림 보내지 마세요", vec!["mail"]),
+            ("메일 알림은 보내지 말아줘", vec!["mail"]),
+            ("메일 알림 안 보내도 돼", vec!["mail"]),
+            ("don't send mail alerts", vec!["mail"]),
+            ("do not send email notifications", vec!["mail"]),
+            ("never send mail alerts", vec!["mail"]),
+            ("I don't want mail notifications anymore", vec!["mail"]),
+            // Several sources only with a word that names them all.
+            ("메일이랑 카톡 알림 다 꺼", vec!["mail", "kakao"]),
+            ("메일과 카톡 알림 전부 그만해", vec!["mail", "kakao"]),
+        ] {
+            assert_eq!(source_mutes(text), sources, "{text}");
+        }
+        for text in [
+            // Narrower objections, send-again requests and questions.
+            "쓸데없는 메일 알림 하지마",
+            "stop sending useless mail alerts",
+            "이거 그만 보내",
+            "이 메일 알림 그만",
+            "깃랩 메일 알림 그만",
+            "주말에는 메일 알림 꺼",
+            "메일 알림 다시 보내",
+            "메일 알림 그만 보낼까?",
+            "메일 꺼내서 보고해",
+            "메일 알림 보내",
+            "turn on mail notifications",
+            "그만 보내",
+            "이번만: 메일 알림 그만",
+            // A prohibited stop verb is negated, never a stop.
+            "메일 알림 끄지 마",
+            "메일 알림 끄지 마세요",
+            "메일 알림 끄지마",
+            "메일 알림 중단하지 마",
+            "메일 알림 멈추지 말아줘",
+            "메일 알림 그만하지 마",
+            "메일 알림 안 꺼",
+            "메일 알림 안꺼",
+            "don't stop mail notifications",
+            "don't turn off mail notifications",
+            "do not mute mail alerts",
+            "never stop mail notifications",
+            "please don't disable email alerts",
+            "메일 알림 필요 없지 않아",
+            // Keeping one source while stopping another goes to the judge.
+            "카톡 알림 끄지 말고 메일 알림 꺼",
+            "메일 알림은 보내고 카톡 알림은 그만",
+            "메일 알림 보내고 카톡 알림 꺼",
+            "turn on mail alerts, turn off kakao alerts",
+            "send me mail alerts, stop kakao alerts",
+            "메일 알림 on 카톡 알림 off",
+            "keep mail alerts, stop kakao alerts",
+            "메일 알림 계속 보내 줘",
+            // Two sources without a word naming them all.
+            "메일 알림 꺼 카톡 알림 꺼",
+        ] {
+            assert!(source_mutes(text).is_empty(), "{text}");
+        }
+    }
+
+    /// A prohibition of sending, through the bot's owner-message path, stores one whole-source
+    /// mail rule with no sender, and no judge call.
+    #[tokio::test]
+    async fn a_send_prohibition_mutes_the_whole_source() {
+        let pool = crate::storage::memory().await.unwrap();
+        let judge = crate::judge::Judge::scripted(|_, _, _| panic!("no judge call"));
+        let reply = crate::report_feedback::handle_owner_message(
+            &pool,
+            &judge,
+            "slack",
+            "D1",
+            None,
+            "메일 알림 보내지 마",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        println!("메일 알림 보내지 마: reply {reply}");
+        let rules = source_rules(&pool, "mail").await;
+        println!("mail rules {rules:?}");
+        assert_eq!(rules, vec![(None, None, None, "mute".to_owned(), false)]);
+        assert_eq!(
+            crate::report_rules::active_rules(&pool)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// The rule rows of a source as (sender_key, topic_key, pattern, effect, closed).
+    async fn source_rules(
+        pool: &SqlitePool,
+        source: &str,
+    ) -> Vec<(Option<String>, Option<String>, Option<String>, String, bool)> {
+        sqlx::query_as(
+            "SELECT sender_key, topic_key, pattern, effect, closed_at IS NOT NULL FROM owner_report_rules
+             WHERE source = ? ORDER BY rowid",
+        )
+        .bind(source)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    fn mail_report(id: &str, sender: &str, subject: &str) -> crate::report_gate::Report {
+        crate::report_gate::Report::new(
+            id,
+            "mail",
+            format!("inbox:{id}"),
+            crate::report_gate::Salience::Action,
+            "확인이 필요한 메일입니다.",
+        )
+        .with_sender(sender)
+        .with_quote(subject)
+    }
+
+    /// QA happy: the owner's "모든 메일 알림 stop", sent as a reply to one GitLab alert, mutes every
+    /// mail report, not only that sender's, with no judge call, and the reply quotes the rule.
+    #[tokio::test]
+    async fn qa_happy_source_wide_directive_mutes_every_mail_report() {
+        use crate::report_gate::{queue, Decision};
+        let pool = crate::storage::memory().await.unwrap();
+        let gitlab = "GitLab <gitlab@mg.gitlab.com>";
+        // The 11-16 state: one sender's sign-in mail was already muted on its own.
+        let narrow = crate::report_rules::scope_from_alert(
+            "mail",
+            Some(gitlab),
+            Some("gitlab.com sign-in"),
+            None,
+        );
+        crate::report_rules::record(
+            &pool,
+            &narrow,
+            crate::report_rules::Effect::Mute,
+            "이거 그만 보내",
+            None,
+        )
+        .await
+        .unwrap();
+        let google = mail_report(
+            "before",
+            "Google <no-reply@accounts.google.com>",
+            "Security alert",
+        );
+        assert_eq!(
+            queue(&pool, "owner", &google, false).await.unwrap().0,
+            Decision::Sent
+        );
+        println!("before: mail rules {:?}", source_rules(&pool, "mail").await);
+
+        let judge = crate::judge::Judge::scripted(|_, _, _| {
+            panic!("a source-wide directive needs no judge")
+        });
+        let reply = crate::report_feedback::handle_owner_message(
+            &pool,
+            &judge,
+            "slack",
+            "D1",
+            Some("100.1"),
+            "모든 메일 알림 stop",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        println!("reply: {reply}");
+        let rules = source_rules(&pool, "mail").await;
+        println!("after: mail rules {rules:?}");
+        assert_eq!(rules.len(), 2);
+        assert!(rules[0].4, "the narrower sender rule is closed");
+        assert_eq!(rules[1], (None, None, None, "mute".to_owned(), false));
+        let active = crate::report_rules::active_rules(&pool).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert!(
+            reply.contains(&format!(
+                "출처 mail, 범위: 출처 전체, 규칙 {}",
+                active[0].id
+            )),
+            "{reply}"
+        );
+        assert!(
+            reply.starts_with("규칙을 만들었습니다: 앞으로 메일 알림은"),
+            "{reply}"
+        );
+        assert!(reply.contains("기존 규칙 1개"), "{reply}");
+        assert!(reply.contains("`/omo-rules close <번호>`"), "{reply}");
+
+        for (id, sender, subject) in [
+            (
+                "after-google",
+                "Google <no-reply@accounts.google.com>",
+                "Security alert again",
+            ),
+            (
+                "after-gitlab",
+                gitlab,
+                "Your personal access tokens will expire",
+            ),
+            (
+                "after-namecheap",
+                "Namecheap <renewals@namecheap.com>",
+                "add funds before renewal",
+            ),
+        ] {
+            let decision = queue(&pool, "owner", &mail_report(id, sender, subject), false)
+                .await
+                .unwrap()
+                .0;
+            println!("mail report {id} from {sender}: {decision:?}");
+            assert_eq!(decision, Decision::Muted, "{id}");
+        }
+        crate::locale::scope(crate::locale::OwnerLocale::english_utc(), async {
+            let reply = apply_source_mutes(&pool, "stop all mail notifications").await.unwrap().unwrap();
+            assert!(reply.starts_with("Rule created: I won't send mail alerts any more, whatever the sender or subject (source mail, scope: the whole source, rule orr_"), "{reply}");
+            assert!(reply.contains("`/omo-rules close <number>`"), "{reply}");
+            assert!(!reply.chars().any(crate::locale::is_hangul), "{reply}");
+        })
+        .await;
+    }
+
+    /// A negated stop reaches no rule through the bot's owner-message path.
+    #[tokio::test]
+    async fn a_negated_stop_creates_no_rule() {
+        let pool = crate::storage::memory().await.unwrap();
+        let judge = crate::judge::Judge::forced("not_feedback");
+        for text in ["메일 알림 끄지 마", "카톡 알림 끄지 말고 메일 알림 꺼"] {
+            let reply = crate::report_feedback::handle_owner_message(
+                &pool, &judge, "slack", "D1", None, text,
+            )
+            .await
+            .unwrap();
+            println!("{text}: reply {reply:?}");
+            assert!(reply.is_none(), "{text}");
+        }
+        let rules: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM owner_report_rules")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        println!("owner_report_rules rows: {rules}");
+        assert_eq!(rules, 0);
+    }
+
+    /// QA failure: a mail mute leaves every other source alone, and text that is no whole-source
+    /// directive stores no rule.
+    #[tokio::test]
+    async fn qa_failure_mail_mute_leaves_kakao_reports_sent() {
+        use crate::report_gate::{queue, Decision, Report, Salience};
+        let pool = crate::storage::memory().await.unwrap();
+        assert!(apply_source_mutes(&pool, "쓸데없는 메일 알림 하지마")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(crate::report_rules::active_rules(&pool)
+            .await
+            .unwrap()
+            .is_empty());
+        let reply = apply_source_mutes(&pool, "메일 보고 그만")
+            .await
+            .unwrap()
+            .unwrap();
+        println!("reply: {reply}");
+        println!(
+            "rules: mail {:?} kakao {:?}",
+            source_rules(&pool, "mail").await,
+            source_rules(&pool, "kakao").await
+        );
+        assert!(source_rules(&pool, "kakao").await.is_empty());
+        let kakao = Report::new(
+            "k1",
+            "kakao",
+            "inbox:k1",
+            Salience::Action,
+            "답장이 필요한 카톡입니다.",
+        )
+        .with_sender("room-42");
+        let decision = queue(&pool, "owner", &kakao, false).await.unwrap().0;
+        println!("kakao report k1: {decision:?}");
+        assert_eq!(decision, Decision::Sent);
+        let mail = queue(
+            &pool,
+            "owner",
+            &mail_report("m1", "a@b.test", "hello"),
+            false,
+        )
+        .await
+        .unwrap()
+        .0;
+        println!("mail report m1: {mail:?}");
+        assert_eq!(mail, Decision::Muted);
     }
 }
