@@ -5664,16 +5664,13 @@ mod tests {
             Box::pin(async move {
                 let (sender, receiver) = tokio::sync::broadcast::channel(1);
                 std::mem::forget(sender);
-                let screen = crate::test_support::screen_after_moves(
-                    &self.screen,
-                    &self.moved,
-                    &self.writes.lock().expect("writes"),
-                );
+                let writes = self.writes.lock().expect("writes");
+                let screen = crate::test_support::screen_after_moves(&self.screen, &self.moved, &writes);
                 Ok(crate::terminal::SessionAttachment {
                     snapshot: crate::terminal::AttachmentSnapshot {
                         session_id: self.session_id.clone(),
                         history_start_sequence: Some(1),
-                        history_end_sequence: Some(1),
+                        history_end_sequence: Some(crate::test_support::pane_end_sequence(&writes)),
                         history: screen.clone(),
                         history_segments: vec![crate::terminal::HistorySegment {
                             cols: Some(100),

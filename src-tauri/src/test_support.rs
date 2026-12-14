@@ -130,6 +130,13 @@ pub(crate) fn screen_after_moves(screen: &[u8], moved: &[Vec<u8>], writes: &[Vec
     row.checked_sub(1).map_or_else(|| screen.to_vec(), |index| moved[index].clone())
 }
 
+/// The hub sequence a fake pane's history ends at once `writes` reached it. A live pane's output
+/// advances its sequence every time it redraws for a key, and the reference screen cache trusts an
+/// unchanged sequence to mean an unchanged screen, so a fake that redraws must advance it too.
+pub(crate) fn pane_end_sequence(writes: &[Vec<u8>]) -> u64 {
+    1 + writes.len() as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
