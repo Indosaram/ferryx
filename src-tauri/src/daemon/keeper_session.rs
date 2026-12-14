@@ -2530,7 +2530,7 @@ fn checkpoint_to_fetch(
 }
 
 /// Drops the runtime entries of a session whose pump ended on the keeper's `UNKNOWN_SESSION`, the
-/// same entries a confirmed `close` drops. Without this an exited shell stayed in `statuses`, so
+/// same entries a confirmed `close` drops, or whose pump thread never started. Without this an exited shell stayed in `statuses`, so
 /// `owns` kept routing to it, `list_sessions` kept listing it and `describe_live_sessions` kept
 /// reporting a live local terminal, which held a predecessor generation alive until the tab was
 /// closed by hand. Entries a newer pump installed for the same id (a reattach at a later epoch)
@@ -3037,7 +3037,7 @@ impl KeeperRuntime {
         pid: u32,
         process_start_time: Option<u64>,
         sink: PumpSink,
-    ) -> Result<(RecoveredSession, KeeperSessionStatus), KeeperSessionError> {
+    ) -> Result<RecoveredSession, KeeperSessionError> {
         let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (closed_tx, closed_rx) = std::os::unix::net::UnixStream::pair()
             .map_err(|error| KeeperSessionError::Incompatible(format!("no close channel for {session_id}: {error}")))?;
@@ -3122,7 +3122,7 @@ impl KeeperRuntime {
         let handoff = Arc::clone(&self.handoff);
         let pump_epochs = Arc::clone(&self.pump_epochs);
         let wakes = Arc::clone(&self.wakes);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name(format!("ferryx-keeper-replay-{session_id}"))
             .spawn(move || {
                 let mut pump = pump;
@@ -3134,8 +3134,12 @@ impl KeeperRuntime {
                 // cadence state can no longer advance: dropping it keeps a later attach from
                 // inheriting a stale backoff or a committed offset belonging to a dead pump.
                 pump.ownership.forget(&pump.session_id);
-            })
-            .map_err(|error| KeeperSessionError::Incompatible(error.to_string()))?;
+            });
+        if let Err(error) = spawned {
+            // No pump will ever serve the entries installed above for this epoch.
+            forget_ended_session(&self.pump_epochs, &self.wakes, &self.statuses, session_id, epoch);
+            return Err(KeeperSessionError::Incompatible(error.to_string()));
+        }
         Ok(RecoveredSession {
             replayed: Vec::new(),
             ..recovered
@@ -3712,6 +3716,37 @@ mod tests {
         // still holds; refusing locally would be a guess.
         runtime.pump_epochs.lock().remove("s-1");
         assert!(matches!(runtime.current_epoch("s-1"), Ok(7)));
+    }
+
+    /// An ended pump forgets only the entries of its own epoch: a reattach that installed a newer
+    /// pump for the same id keeps serving it.
+    #[test]
+    fn an_ended_pump_never_erases_the_entries_of_a_newer_pump() {
+        let (_dir, runtime) = runtime_without_a_keeper();
+        let wake = || {
+            let (nudge, _) = std::sync::mpsc::sync_channel::<()>(1);
+            let (closed, _) = std::os::unix::net::UnixStream::pair().expect("pair");
+            PumpWake { nudge, _closed: closed }
+        };
+        runtime.statuses.lock().insert("s-1".into(), server_status("s-1", 9));
+        runtime.pump_epochs.lock().insert("s-1".into(), 9);
+        runtime.wakes.lock().insert("s-1".into(), wake());
+
+        forget_ended_session(&runtime.pump_epochs, &runtime.wakes, &runtime.statuses, "s-1", 7);
+        assert!(runtime.owns("s-1"), "a stale pump erased a newer pump's status");
+        assert_eq!(runtime.pump_epochs.lock().get("s-1"), Some(&9));
+        assert!(runtime.wakes.lock().contains_key("s-1"));
+
+        // With no pump epoch left, the status still names its own epoch and is kept for a stale one.
+        runtime.pump_epochs.lock().remove("s-1");
+        forget_ended_session(&runtime.pump_epochs, &runtime.wakes, &runtime.statuses, "s-1", 7);
+        assert!(runtime.owns("s-1"));
+
+        runtime.pump_epochs.lock().insert("s-1".into(), 9);
+        forget_ended_session(&runtime.pump_epochs, &runtime.wakes, &runtime.statuses, "s-1", 9);
+        assert!(!runtime.owns("s-1"));
+        assert!(runtime.pump_epochs.lock().is_empty());
+        assert!(runtime.wakes.lock().is_empty());
     }
 
     #[test]

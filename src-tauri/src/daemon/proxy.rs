@@ -1023,14 +1023,16 @@ impl SessionRouter {
     /// (`ListSessions`, `ListSessionSummaries`, the remote agent list), several per second, so a
     /// predecessor that cannot answer must cost nothing per call: a dead one is never dialled again,
     /// and an unreachable live one is asked again only after a growing pause, with its warning
-    /// rate limited.
+    /// rate limited. Whenever the predecessor is not asked or does not answer, the ids it is known
+    /// to route are listed from the route: those listings feed GUI restore reconciliation and
+    /// orphan discard, so leaving a live predecessor's sessions out would close its panes.
     async fn list_peer_sessions(&self, peer: &Arc<LegacyPeer>) -> Vec<String> {
         if peer.is_dead() {
             return self.dead_peer_sessions(peer).await;
         }
         let now = std::time::Instant::now();
         if !peer.listing_due(now) {
-            return Vec::new();
+            return peer.session_ids();
         }
         let error = match peer.list_sessions().await {
             Ok(sessions) => {
@@ -1055,10 +1057,10 @@ impl SessionRouter {
                 %error,
                 suppressed,
                 legacy_socket = %peer.socket_path().display(),
-                "A legacy daemon did not list its sessions; they are missing from this listing"
+                "A legacy daemon did not list its sessions; its last known sessions are listed instead"
             );
         }
-        Vec::new()
+        peer.session_ids()
     }
 
     /// A dead predecessor's local terminals ended with it; its retained SSH and paired sessions
@@ -1519,19 +1521,25 @@ mod dead_peer_listing_tests {
     }
 
     #[tokio::test]
-    async fn an_unreachable_live_predecessor_keeps_its_routes_and_is_not_dialled_until_its_backoff_passes() {
+    async fn an_unreachable_live_predecessor_keeps_its_routes_listed_and_is_not_dialled_until_its_backoff_passes() {
         let dir = socket_dir();
         let router = router();
         // This test process is alive, so its missing socket does not prove the predecessor gone.
-        let peer = Arc::new(LegacyPeer::new(
-            dir.path().join(format!("legacy-{}-3.sock", std::process::id())),
-            vec!["kept".into()],
-        ));
+        let path = dir.path().join(format!("legacy-{}-3.sock", std::process::id()));
+        let peer = Arc::new(LegacyPeer::new(path.clone(), vec!["kept".into()]));
         router.add_legacy_peer(Arc::clone(&peer));
 
-        assert!(router.list_sessions().await.is_empty());
+        assert_eq!(router.list_sessions().await, vec!["kept".to_string()], "a failed listing hid a live predecessor's session");
         assert!(!peer.is_dead());
         assert!(!peer.listing_due(std::time::Instant::now()), "the next listing would dial it again at once");
+
+        // During the backoff the route answers, and nothing dials the predecessor.
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(router.list_sessions().await, vec!["kept".to_string()], "a backoff listing hid a live predecessor's session");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err(),
+            "a predecessor in backoff was dialled"
+        );
         assert_eq!(router.legacy_peers().len(), 1);
         assert!(peer.contains_session("kept"));
     }

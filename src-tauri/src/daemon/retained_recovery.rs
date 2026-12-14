@@ -48,15 +48,28 @@ impl DaemonSessionService {
             Ok(RetainedSource::Paired(descriptor))
         } else {
             let path = self.remote_sessions_path.clone();
-            let records: Vec<DurableRemoteSession> = crate::ipc::run_blocking(move || {
-                let value = crate::session::load_session_from_path(&path)?
-                    .and_then(|mut session| session.extra.remove("remoteSessions"))
+            // Only a table that was read and parsed can prove a session has no record. A missing
+            // file or session directory, or a corrupt file the loader quarantined, reads as no
+            // session at all and proves nothing about this one, so the route is kept.
+            let records: Option<Vec<DurableRemoteSession>> = crate::ipc::run_blocking(move || {
+                let Some(mut session) = crate::session::load_session_reporting_corruption(&path)?.0 else {
+                    return Ok(None);
+                };
+                let value = session
+                    .extra
+                    .remove("remoteSessions")
                     .unwrap_or_else(|| serde_json::json!([]));
                 serde_json::from_value(value)
+                    .map(Some)
                     .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
             })
             .await
             .map_err(|error| RetainedSourceError::Unavailable(error.to_string()))?;
+            let records = records.ok_or_else(|| {
+                RetainedSourceError::Unavailable(
+                    "The retained SSH session table is missing or unreadable".to_owned(),
+                )
+            })?;
             let record = records
                 .into_iter()
                 .find(|record| record.descriptor.backend_session_id == id)
@@ -165,6 +178,10 @@ impl DaemonSessionService {
                 // SESSION_NOT_FOUND, and a dead generation left routing nothing is dropped.
                 if let Err(error) = self.session_router.forget_dead_route(&peer, id).await {
                     tracing::warn!(session_id = id, %error, "Dropped an ended session's route to an exited daemon but could not persist it");
+                }
+                // A chain of generations can route the same id: the next one now answers for it.
+                if self.session_router.find_legacy_peer_for_session(id).is_some() {
+                    return Ok(());
                 }
                 return Err(reason);
             }
