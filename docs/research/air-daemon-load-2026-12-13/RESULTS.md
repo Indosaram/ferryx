@@ -343,3 +343,14 @@ Sources: `task-15-after.txt`, `task-15-raw/`.
      - `a03c`: the cloud box could not create its worktree and exited 2.
      - `a03d` attempt 1: the cloud box skipped the gate as unfit and exited 0.
    - Read the script before fixing anything.
+9. **Daemon memory (the 1.7 GB question) is still open.** This plan did not investigate daemon memory, so the
+   numbers below only show the change; they do not explain it.
+   - Before the fixes (section 3, `ps` RSS at the end of the 2026.1213.90 window): 21987 (2026.1212.1) = 1996992 KB,
+     43288 (2026.1213.1) = 1584896 KB.
+   - After the fixes: 20190 (2026.1213.91) has a physical footprint of 291.9M, peak 374.4M
+     (`task-14-air-raw3/sample-20190.txt`).
+   - `task-15-before.txt` (09:06:55Z): 20190 = 314176 KB and 1094 (2026.1213.90) = 34304 KB. That file has no
+     column header; the column is read as RSS because it matches the 34976 KB that `handover.txt` reports for 1094.
+   - The comparison is not like for like. 20190 had been running about 24 minutes, the old daemons for one to two days,
+     and the session counts differ. Whether RSS grows back with uptime, and what makes up the 1.5-2.0 GB on the old
+     generations, remain open questions.
