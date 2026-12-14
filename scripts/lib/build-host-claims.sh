@@ -67,6 +67,26 @@ fx_roster_fields() {
 fx_roster_better() {
   [ "$1" -gt "$3" ] || { [ "$1" -eq "$3" ] && [ "$2" -lt "$4" ]; }
 }
+
+# fx_roster_os <transport> [<tail field>...] prints the OS a roster line builds on:
+# linux, darwin, win32, or nothing when it is not known. An `os=<os>` field in the
+# tail is authoritative; otherwise the transport decides, and a relay line names no
+# OS of its own. fx_roster_fields ignores the field, so it never shifts the floors.
+fx_roster_os() {
+  local transport=$1 tok os=""
+  shift
+  for tok in "$@"; do
+    case "$tok" in os=linux|os=darwin|os=win32) os=${tok#os=} ;; esac
+  done
+  if [ -z "$os" ]; then
+    case "$transport" in
+      ssh-unix|instabox|salad|cloud|sbx) os=linux ;;
+      ssh-darwin) os=darwin ;;
+      ssh-win32) os=win32 ;;
+    esac
+  fi
+  printf '%s\n' "$os"
+}
 fx_valid_host() {
   local h=${1:-}
   [ -n "$h" ] || return 1
