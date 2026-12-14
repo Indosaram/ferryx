@@ -470,3 +470,12 @@ opt-level = 3
 [profile.dev.package.ferryx-rd-app]
 opt-level = 3
 
+# A COFF archive addresses its members with 32-bit offsets, so MSVC link.exe cannot read a
+# library past 4 GiB: it ignores it (LNK4003) and every `ferryx_lib` symbol the `ferryx` bin
+# and the integration tests use is unresolved (LNK1120). With full debug info the Windows
+# `libferryx_lib` rlib measured 4,305,028,448 bytes on 2026-12-14. Line tables keep file:line
+# in backtraces and the debugger's stepping, and drop the type and local-variable info that
+# makes up most of that size. `test` inherits this from `dev`.
+[profile.dev.package.ferryx]
+debug = "line-tables-only"
+
