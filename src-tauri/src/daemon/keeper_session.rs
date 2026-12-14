@@ -816,7 +816,11 @@ impl KeeperSessionError {
             }
             // A missing generation, an unowned session or a truncated write is not fixed by
             // trying again: the bytes are gone either way, and the caller must hear about it.
-            Self::Incompatible(_) | Self::NotKeeperOwned { .. } | Self::ShortWrite { .. } => false,
+            // A revoked authority is a decision, not a fault: retrying would only be refused again.
+            Self::Incompatible(_)
+            | Self::NotKeeperOwned { .. }
+            | Self::ShortWrite { .. }
+            | Self::Unauthorized(_) => false,
         }
     }
 }
