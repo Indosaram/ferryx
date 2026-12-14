@@ -244,7 +244,11 @@ pub struct SpeechKeyState {
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub fn cmd_voice_call_key_state() -> SpeechKeyState {
+pub async fn cmd_voice_call_key_state() -> Result<SpeechKeyState, IpcError> {
+    super::run_blocking(|| Ok(speech_key_state())).await
+}
+
+fn speech_key_state() -> SpeechKeyState {
     let file = ferryx_hub::hub_env::read_file_env();
     if file.get(SPEECH_KEY_VAR).is_some_and(|value| !value.trim().is_empty()) {
         return SpeechKeyState { saved: true, source: Some("file") };
@@ -257,13 +261,15 @@ pub fn cmd_voice_call_key_state() -> SpeechKeyState {
 
 /// Saves the owner's speech key for the next call. An empty key removes it.
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub fn cmd_voice_call_set_key(api_key: String) -> Result<SpeechKeyState, IpcError> {
-    let trimmed = api_key.trim();
-    let mut entries = std::collections::BTreeMap::new();
-    entries.insert(SPEECH_KEY_VAR.to_owned(), trimmed.to_owned());
-    ferryx_hub::hub_env::set_file_entries(&entries)
-        .map_err(|error| IpcError::internal(error.to_string()))?;
-    Ok(cmd_voice_call_key_state())
+pub async fn cmd_voice_call_set_key(api_key: String) -> Result<SpeechKeyState, IpcError> {
+    super::run_blocking(move || {
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(SPEECH_KEY_VAR.to_owned(), api_key.trim().to_owned());
+        ferryx_hub::hub_env::set_file_entries(&entries)
+            .map_err(|error| IpcError::internal(error.to_string()))?;
+        Ok(speech_key_state())
+    })
+    .await
 }
 
 /// One utterance as text. The caller records at `VoiceCallStatus::sample_rate`.

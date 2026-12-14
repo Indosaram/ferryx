@@ -266,13 +266,13 @@ export const mailSettingsStore: MahoSettingsStore = {
     return (await callMail("SetAppSetting", [key, value])).ok;
   },
   async readSettings() {
-    const rows: SettingValue[] = [];
-    for (const key of SETTING_KEYS) {
-      const read = await callMail("GetAppSetting", [key]);
-      const value = read.ok ? decodeAppSetting(read.resultJson) : null;
-      // Mail is on in Ferryx unless the owner turned it off.
-      rows.push({ key, value: value ?? (key === "mail.enabled" ? "true" : "false") });
-    }
-    return rows;
+    return Promise.all(
+      SETTING_KEYS.map(async (key): Promise<SettingValue> => {
+        const read = await callMail("GetAppSetting", [key]);
+        const value = read.ok ? decodeAppSetting(read.resultJson) : null;
+        // Mail is on in Ferryx unless the owner turned it off.
+        return { key, value: value ?? (key === "mail.enabled" ? "true" : "false") };
+      }),
+    );
   },
 };

@@ -14338,6 +14338,11 @@ async fn bind_and_serve(
         *state.bound_address.write() = Some(local_addr.to_string());
     }
 
+    // Nagle off: terminal echoes and other small frames must not wait on delayed ACKs.
+    let listener = axum::serve::ListenerExt::tap_io(listener, |tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
+
     let state_clone = Arc::clone(&state);
     tokio::spawn(async move {
         // The peer address keys the per-source pairing failure budget.

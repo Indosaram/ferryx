@@ -5,7 +5,10 @@ use crate::remote::{
     workspace_catalog::{self, Catalog, CatalogRow},
 };
 use crate::worktree::{WorkspaceRegistry, WorktreeManager};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Internal invalidation only; A12 owns any future authenticated stream projection.
 #[derive(Clone, Debug)]
@@ -317,12 +320,36 @@ impl DaemonWorkspaceService {
         Ok(manager)
     }
 
+    /// Whether `workspace_id` is already registered at `canonical` exactly as `register`
+    /// would leave it, decided without the gates or a `git` subprocess. The root still has to
+    /// be its own repository top level: either it carries the `.git` marker itself or no
+    /// ancestor does, so a repository that appeared above it falls through to the full check.
+    /// The catalog guard is held across the registry read because `register` and
+    /// `unregister` publish both under it, so the answer is one consistent state.
+    fn registered_unchanged(&self, workspace_id: &str, canonical: &Path) -> bool {
+        let top_level = canonical.join(".git").exists()
+            || !canonical.ancestors().skip(1).any(|dir| dir.join(".git").exists());
+        if !top_level {
+            return false;
+        }
+        let state = self.catalog.lock();
+        let Ok(catalog) = state.as_ref() else {
+            return false;
+        };
+        catalog
+            .workspaces
+            .get(workspace_id)
+            .is_some_and(|row| row.repo_root == canonical && row.mirror_exposed)
+            && self
+                .registry
+                .manager(workspace_id)
+                .is_ok_and(|manager| manager.repo_root() == canonical)
+    }
+
     pub fn register(&self, workspace_id: &str, repo_root: &str) -> Result<(), String> {
         #[cfg(test)]
         if let Some(probe) = self.transaction_probe.read().clone() { probe("registerWorkspace"); }
-        let workspace_gate = self.worktree_gate(workspace_id);
-        let _workspace_gate = workspace_gate.lock();
-        let _gate = self.mutation_gate.lock();
+        let gate_key = workspace_id;
         let workspace_id =
             WorkspaceRegistry::validate_workspace_id(workspace_id).map_err(|e| e.to_string())?;
         let path = PathBuf::from(repo_root);
@@ -337,6 +364,14 @@ impl DaemonWorkspaceService {
                 canonical.display()
             ));
         }
+        // The GUI registers before every spawn: an unchanged registration is answered without
+        // queueing behind the global mutation gate or running `git rev-parse`.
+        if self.registered_unchanged(workspace_id, &canonical) {
+            return Ok(());
+        }
+        let workspace_gate = self.worktree_gate(gate_key);
+        let _workspace_gate = workspace_gate.lock();
+        let _gate = self.mutation_gate.lock();
         let manager = WorktreeManager::try_new(&canonical).map_err(|e| e.to_string())?;
         if manager.repo_root() != canonical {
             return Err(format!(
@@ -952,6 +987,59 @@ mod catalog_tests {
         })
         .await
         .unwrap();
+    }
+    /// Re-registering an unchanged workspace is answered without the workspace or mutation
+    /// gate and changes nothing: same catalog revision, no event, still published.
+    #[test]
+    fn reregistering_an_unchanged_workspace_is_a_gate_free_no_op() {
+        let root = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(root.path()).unwrap();
+        let repo = home.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let path = home.join("data/machine-workspaces.v1.json");
+        let registry = WorkspaceRegistry::new();
+        let service =
+            std::sync::Arc::new(DaemonWorkspaceService::new(registry.clone(), path.clone()));
+        service.register("ws", repo.to_str().unwrap()).unwrap();
+        let revision = service.catalog().unwrap().revision;
+        let registry_revision = registry.revision();
+        let mut events = service.machine_events.subscribe();
+
+        let workspace_gate = service.worktree_gate("ws");
+        let held_workspace = workspace_gate.lock();
+        let held_mutation = service.mutation_gate.lock();
+        let (completed, result) = std::sync::mpsc::sync_channel(1);
+        let worker_service = service.clone();
+        let worker_repo = repo.clone();
+        let worker = std::thread::spawn(move || {
+            completed
+                .send(worker_service.register("ws", worker_repo.to_str().unwrap()))
+                .unwrap();
+        });
+        let result = result.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held_mutation);
+        drop(held_workspace);
+        worker.join().unwrap();
+        result
+            .expect("an unchanged registration must not wait on the gates")
+            .unwrap();
+
+        assert_eq!(service.catalog().unwrap().revision, revision);
+        assert_eq!(workspace_catalog::load(&path).unwrap().revision, revision);
+        assert_eq!(registry.revision(), registry_revision);
+        assert_eq!(registry.manager("ws").unwrap().repo_root(), repo);
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        drop(service);
+        root.close().unwrap();
     }
     #[test]
     fn post_rename_sync_failure_fences_publication() {

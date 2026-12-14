@@ -1,6 +1,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getDaemonAttention, resetDaemonAttentionForTest, startDaemonAttentionFeed } from "./attentionFeed";
+import { attentionBySessionIdOf, isPairedSessionStale } from "./attentionGroup";
 import { selectUnifiedInboxItems } from "./attentionProjection";
 import { emptyPanelSnapshot } from "./supervisorPanel/emptySnapshot";
 import { panelSnapshotFixture } from "./supervisorPanel/fixtures";
@@ -9,7 +10,7 @@ import { usePanelAttention } from "./supervisorPanel/usePanelAttention";
 import { usePanelDecisionCount } from "./supervisorPanel/usePanelDecisionCount";
 import {
   applySessionStatusEvent, configureSessionStatusStoreSourceForTests,
-  effectiveSessionAttentionGroup, getSessionStatusSnapshot, isEpisodeOptimisticallyAcked, isPairedSessionStale,
+  effectiveSessionAttentionGroup, getSessionStatusSnapshot, isEpisodeOptimisticallyAcked,
   recordOptimisticAck, resetSessionStatusStoreForTests, startSessionStatusStore,
 } from "./sessionStatusStore";
 
@@ -158,6 +159,10 @@ describe("sessionStatusStore", () => {
     expect(effectiveSessionAttentionGroup(pairedExpired, 10_000)).toBe("working");
     expect(effectiveSessionAttentionGroup(localExpired, 10_000)).toBe("seen");
     expect(isPairedSessionStale({ ...localExpired, stale: true })).toBe(false);
+    // The pane overlay reads the same judgment.
+    expect(attentionBySessionIdOf([pairedStale]).s1.stale).toBe(true);
+    expect(attentionBySessionIdOf([pairedFresh]).s1.stale).toBeUndefined();
+    expect(attentionBySessionIdOf([{ ...localExpired, stale: true }]).s1.stale).toBeUndefined();
   });
 
   it("returns a stale paired session to live on its next fresh frame and ignores a late stale one", async () => {

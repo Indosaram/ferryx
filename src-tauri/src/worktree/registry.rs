@@ -78,6 +78,17 @@ impl WorkspaceRegistry {
     ) -> Result<String, WorktreeError> {
         let workspace_id = Self::validate_workspace_id(workspace_id.as_ref())?.to_string();
         let manager = WorktreeManager::try_new(repo_root.as_ref().to_path_buf())?;
+        self.register_unique_manager(workspace_id, manager)
+    }
+
+    /// [`Self::register_unique_root`] for a caller that already built the root's manager,
+    /// so the repository is not probed (`git rev-parse`) a second time.
+    pub fn register_unique_manager(
+        &self,
+        workspace_id: impl AsRef<str>,
+        manager: WorktreeManager,
+    ) -> Result<String, WorktreeError> {
+        let workspace_id = Self::validate_workspace_id(workspace_id.as_ref())?.to_string();
         let mut workspaces = self.workspaces.write();
         if let Some((owner, _)) = workspaces
             .iter()

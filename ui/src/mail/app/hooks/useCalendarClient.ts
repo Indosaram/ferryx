@@ -160,12 +160,15 @@ export function useCalendarClient({
     try {
       let total = 0;
       let needsReauth = false;
-      for (const id of targets) {
-        try {
-          const result = await api.syncAccountCalendar(id);
+      // Accounts sync independently, so they run together; each still reports its own error.
+      const results = await Promise.allSettled(targets.map((id) => api.syncAccountCalendar(id)));
+      for (const settled of results) {
+        if (settled.status === "fulfilled") {
+          const result = settled.value;
           if (result.reauthorize_required) needsReauth = true;
           else total += result.events_upserted + result.events_deleted;
-        } catch (err) {
+        } else {
+          const err: unknown = settled.reason;
           toast("error", t("calendar.refreshError", { error: err instanceof Error ? err.message : String(err) }));
         }
       }

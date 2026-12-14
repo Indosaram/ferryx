@@ -230,9 +230,9 @@ export function MailCalendarPane({pane, store}: {pane: PaneDefinition; store: Ma
     setError('');
     setStatusMessage('');
     try {
-      for (const acc of accounts) {
-        await api.syncAccountCalendar(acc.id);
-      }
+      const results = await Promise.allSettled(accounts.map((acc) => api.syncAccountCalendar(acc.id)));
+      const failure = results.find((result) => result.status === 'rejected');
+      if (failure) throw failure.reason;
       setStatusMessage(t('mailSettings.calendar.syncSuccess'));
       await loadCalendarData();
     } catch {

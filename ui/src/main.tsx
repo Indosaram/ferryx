@@ -76,33 +76,54 @@ async function boot() {
   if (isTauriApp) {
     void bootTrace("app.import.start");
     // Resolve the new-vs-existing install default before App can persist any workspace state.
+    // App's module graph only starts evaluating after this, so the default is in place first.
     const { loadAdvancedFeatures } = await import("./lib/advancedFeatures");
     loadAdvancedFeatures();
+    const appModule = import("./App");
+    // If a module below fails first, boot rejects with that error; this only keeps the App import
+    // from also surfacing as an unhandled rejection. The await further down still sees its error.
+    appModule.catch(() => undefined);
+    const [
+      { removeRetiredStorageKeys },
+      { installNativeShortcutTablePush },
+      { bootstrapPairedHostInventory },
+      { bootstrapPairedHostReachability },
+      { bootstrapPairedHostPlatforms },
+      { bootstrapPairedHostRoute },
+      tailscaleDiscovery,
+      { installDesktopLaneLifecycleTransport },
+      { startPerfCounters },
+      { getStartupSettledSnapshot, subscribeStartupSettled },
+    ] = await Promise.all([
+      import("./lib/storageKeys"),
+      import("./lib/nativeShortcutTable"),
+      import("./lib/pairedHostInventory"),
+      import("./lib/pairedHostReachability"),
+      import("./lib/pairedHostPlatform"),
+      import("./lib/pairedHostRoute"),
+      // Tailscale discovery publishes the app-global SSH host inventory; only the primary window
+      // loads and runs it so a secondary window ("ws-<id>") does not race it.
+      import("./lib/windowIdentity").then(({ isPrimaryWindow }) =>
+        isPrimaryWindow() ? import("./lib/tailscaleDiscovery") : null,
+      ),
+      import("./lib/desktopLaneLifecycle"),
+      import("./lib/perfCounters"),
+      import("./state/startupSettled"),
+    ]);
     // The per-desktop Inbox history is gone (the Supervisor panel replaced it); drop its keys.
-    const { removeRetiredStorageKeys } = await import("./lib/storageKeys");
     removeRetiredStorageKeys();
-    const { installNativeShortcutTablePush } = await import("./lib/nativeShortcutTable");
     const stopNativeShortcutTablePush = installNativeShortcutTablePush();
     import.meta.hot?.dispose(stopNativeShortcutTablePush);
-    const { bootstrapPairedHostInventory } = await import("./lib/pairedHostInventory");
-    const { bootstrapPairedHostReachability } = await import("./lib/pairedHostReachability");
-    const { bootstrapPairedHostPlatforms } = await import("./lib/pairedHostPlatform");
-    const { bootstrapPairedHostRoute } = await import("./lib/pairedHostRoute");
-    const { isPrimaryWindow } = await import("./lib/windowIdentity");
-    const { startTailscaleDiscovery } = await import("./lib/tailscaleDiscovery");
     // Paired-host probes and Tailscale discovery are secondary: they wait until the window has
     // painted its first meaningful content (or settled on an empty project or a boot error), so
     // they never compete with the session restore that decides when the window is revealed.
-    const { getStartupSettledSnapshot, subscribeStartupSettled } = await import("./state/startupSettled");
     let stopDiscovery: (() => void) | null = null;
     const runSecondaryBootstraps = () => {
       void bootstrapPairedHostInventory();
       void bootstrapPairedHostReachability();
       void bootstrapPairedHostPlatforms();
       void bootstrapPairedHostRoute();
-      // Tailscale discovery publishes the app-global SSH host inventory; only the primary window
-      // runs it so a secondary window ("ws-<id>") does not race it.
-      if (isPrimaryWindow()) stopDiscovery = startTailscaleDiscovery();
+      if (tailscaleDiscovery) stopDiscovery = tailscaleDiscovery.startTailscaleDiscovery();
     };
     let unsubscribeSettled: (() => void) | null = null;
     if (getStartupSettledSnapshot().settled) {
@@ -119,11 +140,9 @@ async function boot() {
       unsubscribeSettled?.();
       stopDiscovery?.();
     });
-    const { installDesktopLaneLifecycleTransport } = await import("./lib/desktopLaneLifecycle");
     installDesktopLaneLifecycleTransport();
-    const { startPerfCounters } = await import("./lib/perfCounters");
     import.meta.hot?.dispose(startPerfCounters());
-    const { default: App } = await import("./App");
+    const { default: App } = await appModule;
     void bootTrace("app.imported");
     ReactDOM.createRoot(el).render(
       <React.StrictMode>

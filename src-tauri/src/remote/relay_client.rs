@@ -916,7 +916,9 @@ impl RelayClient {
                 request.headers_mut().insert("x-ferryx-machine-id", val);
             }
         }
-        let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
+        // Nagle off: control frames are small and latency-sensitive on the WAN leg.
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async_with_config(request, None, true).await?;
         let mut capabilities = Vec::new();
         if let Some(identity) = &self.identity {
             capabilities = tokio::time::timeout(REGISTER_ACK_TIMEOUT, async {
@@ -1330,10 +1332,13 @@ impl RelayClient {
     /// until either side disconnects.
     async fn handle_session(&self, session_id: &str, opaque: bool) -> anyhow::Result<()> {
         let url = self.data_url(session_id)?;
-        let (ws, _response) =
-            tokio::time::timeout(DATA_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(url))
-                .await
-                .map_err(|_| anyhow::anyhow!("relay data channel connect timed out"))??;
+        // Nagle off on the WAN leg too: terminal echoes must not wait on delayed ACKs.
+        let (ws, _response) = tokio::time::timeout(
+            DATA_CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(url, None, true),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("relay data channel connect timed out"))??;
         if !opaque {
             return proxy_ws_to_tcp(ws, self.connect_gateway().await?).await;
         }
@@ -1407,8 +1412,8 @@ impl RelayClient {
         }
     }
 
-    /// Opens the loopback gateway connection a data channel is proxied to. Nagle is off:
-    /// terminal echoes and other small frames must not wait on delayed ACKs.
+    /// Opens the loopback gateway connection a data channel is proxied to. Nagle is off here as
+    /// on the relay socket: terminal echoes and other small frames must not wait on delayed ACKs.
     async fn connect_gateway(&self) -> anyhow::Result<TcpStream> {
         let gateway = TcpStream::connect(&self.gateway_addr).await?;
         gateway.set_nodelay(true)?;

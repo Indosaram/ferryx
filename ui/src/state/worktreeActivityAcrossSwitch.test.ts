@@ -289,6 +289,15 @@ describe("unmounted daemon worktree projection", () => {
     const stale = mergeUnmountedDaemonWorktreeActivities({ ...input, daemonSessions: [{ ...pairedSession, stale: true }] });
     expect(stale.worktreeActivityByKey[key]).toMatchObject({ hasStale: true, workingCount: 0, hasUnread: false });
     expect(slot({ ...pairedSession, stale: true })).toBe("stale");
+    // A question on an unreachable host is drawn stale too, never as needing input.
+    const asking: FleetSession = {
+      ...pairedSession, stale: true, state: "blocked",
+      attention: { axes: { demand: "question", activity: "stopped", completion: "none", read: "unread", ownership: "owner" }, group: "needsYou" },
+      pendingPrompt: { promptId: "p1", kind: "question", question: "Proceed?", command: null, options: [], screenRevision: null },
+    };
+    expect(mergeUnmountedDaemonWorktreeActivities({ ...input, daemonSessions: [asking] }).worktreeActivityByKey[key])
+      .toMatchObject({ hasStale: true, waitingCount: 0, workingCount: 0, hasUnread: false });
+    expect(slot(asking)).toBe("stale");
     // An expired lease on a paired host is not evidence: the flag alone decides.
     expect(slot(pairedSession)).toBe("working");
     // Fresh work elsewhere on the row outranks the stale claim.

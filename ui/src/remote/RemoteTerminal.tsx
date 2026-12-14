@@ -166,9 +166,10 @@ export const PATH_FAILURE_SKIP_MS = 300_000;
 const MAX_BACKOFF_DELAY_MS = 30_000;
 const BASE_BACKOFF_DELAY_MS = 1000;
 const MAX_AUTO_RECONNECT_ATTEMPTS = 6;
-// Past the fast budget a pane keeps one redial in flight at a slow steady cadence. A fence race
-// is not a decision, so it must never leave the pane dead until someone finds the Retry button.
-const SLOW_REDIAL_DELAY_MS = 30000;
+// Past the fast budget a pane keeps one redial in flight at a steady 10s cadence, so a terminal is
+// back within seconds of its host. A fence race is not a decision, so it must never leave the pane
+// dead until someone finds the Retry button.
+const SLOW_REDIAL_DELAY_MS = 10_000;
 const MAX_HELD_DROPPED_CHARS = 1024;
 /** The daemon's in-flight input bounds (`MAX_INFLIGHT_INPUT_BYTES` / `_FRAMES` in `input_ack.rs`). */
 const MAX_UNACKED_INPUT_BYTES = 256 * 1024;

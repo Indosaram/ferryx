@@ -150,6 +150,8 @@ async fn forward_quic_to_tcp(
     peer: Option<(Arc<LoopbackPeerRegistry>, DirectDatagramPeer)>,
 ) -> Result<(), BridgeError> {
     let tcp_stream = TcpStream::connect(local_gateway_addr).await?;
+    // Nagle off like every other gateway leg: keystrokes must not wait on delayed ACKs.
+    tcp_stream.set_nodelay(true)?;
     // Registered before any byte is pumped, so the gateway can resolve the peer on its first read.
     let _peer_guard = match peer {
         Some((registry, peer)) => Some(registry.register(tcp_stream.local_addr()?, peer)),

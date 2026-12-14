@@ -767,7 +767,8 @@ describe("App project workspace flow", () => {
     expect(branches).toHaveLength(2);
     for (const branch of branches) {
       const upToBootstrap = branch.slice(0, branch.indexOf("setBootstrap(prepared)"));
-      expect(upToBootstrap).toContain("await withTimeout(");
+      // The heal runs beside the snapshot preload, and both are awaited before the bootstrap.
+      expect(upToBootstrap).toMatch(/await Promise\.all\(\[[\s\S]*withTimeout\(/);
       expect(upToBootstrap).toContain("ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId === prepared.activeProjectId))");
       const afterBootstrap = branch.slice(branch.indexOf("setBootstrap(prepared)"));
       expect(afterBootstrap).toContain("ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId))");

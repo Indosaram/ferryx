@@ -1,6 +1,6 @@
 import type { TerminalActivity } from "./activity";
-import { backendSessionIdOf, groupOf, sessionLeaseExpiresAtMs, withAttention, type SessionAttention } from "./attentionGroup";
-import { effectiveSessionAttentionGroup, isEpisodeOptimisticallyAcked, isPairedSessionStale, isSessionLeaseStale } from "./sessionStatusStore";
+import { backendSessionIdOf, groupOf, isPairedSessionStale, sessionLeaseExpiresAtMs, withAttention, type SessionAttention } from "./attentionGroup";
+import { effectiveSessionAttentionGroup, isEpisodeOptimisticallyAcked, isSessionLeaseStale } from "./sessionStatusStore";
 import type { PanelSnapshot } from "./supervisorPanel/contract";
 import { buildPanelView, type DecisionView } from "./supervisorPanel/model";
 

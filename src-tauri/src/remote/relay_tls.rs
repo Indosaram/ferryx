@@ -267,6 +267,8 @@ async fn accept_loop(
                 continue;
             }
         };
+        // Small interactive frames (terminal echoes) must not wait on Nagle's delayed ACKs.
+        let _ = stream.set_nodelay(true);
         let tx = tx.clone();
         let mode = mode.clone();
         tokio::spawn(async move {

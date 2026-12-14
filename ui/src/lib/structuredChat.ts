@@ -559,25 +559,27 @@ export function useStructuredChat({
   }, [patch]);
 
   const read = useCallback(
-    async (mode: "history" | "events"): Promise<void> => {
+    // Resolves true when the read moved the cursor forward, i.e. it delivered new parts.
+    async (mode: "history" | "events"): Promise<boolean> => {
       const id = sessionRef.current;
-      if (id === null) return;
+      if (id === null) return false;
       const signal = abortRef.current.signal;
       const after = mode === "history" ? 0 : cursorRef.current;
       const result = await transportRef.current({ op: mode, sessionId: id, body: { after } }, signal);
-      if (signal.aborted || sessionRef.current !== id) return;
+      if (signal.aborted || sessionRef.current !== id) return false;
       if (!result.ok) {
         patch((previous) => ({ ...previous, warnings: withWarning(previous.warnings, STRUCTURED_CHAT_REFRESH_FAILED) }));
         // A read that fails is how a gateway restart shows up here. The summary says whether the
         // session is still owned by a live provider, and a `turn` resumes an ended one.
         void refreshSummary();
-        return;
+        return false;
       }
       patch((previous) => ({
         ...previous,
         warnings: previous.warnings.filter((warning) => warning !== STRUCTURED_CHAT_REFRESH_FAILED),
       }));
       mergePage(result.data.parts, mode === "history");
+      const advanced = cursorRef.current > after;
       // A `history` read is the transcript's own window, so it also says whether older pages
       // exist below it. An `events` poll never carries the paging cursor and must not clear it.
       if (mode === "history") {
@@ -589,6 +591,7 @@ export function useStructuredChat({
           olderCursor,
         }));
       }
+      return advanced;
     },
     [mergePage, patch, refreshSummary],
   );
@@ -633,8 +636,11 @@ export function useStructuredChat({
 
   // Seed once, then long-poll the tail while the pane is mounted-visible *and* the window is on
   // screen. A `setTimeout` scheduled after each settle, not an `interval`, means a slow host is
-  // never asked twice for the same window; hiding the window or the pane stops the asks entirely
-  // and `visibilitychange` resumes them, so a backgrounded app does no journal work at all.
+  // never asked twice for the same window. An `events` read that delivered parts is followed by
+  // the next one at once: the server holds that request until a part exists, so waiting `pollMs`
+  // there would only batch a streaming reply. Failures and empty answers still wait `pollMs`.
+  // Hiding the window or the pane stops the asks entirely and `visibilitychange` resumes them, so
+  // a backgrounded app does no journal work at all.
   useEffect(() => {
     if (sessionId === null) return;
     const onScreen = () => visible && (typeof document === "undefined" || !document.hidden);
@@ -657,16 +663,24 @@ export function useStructuredChat({
     const tick = async (): Promise<void> => {
       if (cancelled || inFlight || !onScreen()) return;
       inFlight = true;
+      let advanced = false;
       try {
         if (!seeded) {
           seeded = true;
           await read("history");
         } else {
-          await read("events");
+          advanced = await read("events");
         }
       } finally {
         inFlight = false;
-        if (!cancelled && onScreen()) schedule();
+        if (!cancelled && onScreen()) {
+          if (advanced && pollMs > 0) {
+            stopTimer();
+            void tick();
+          } else {
+            schedule();
+          }
+        }
       }
     };
     const onVisibilityChange = () => {

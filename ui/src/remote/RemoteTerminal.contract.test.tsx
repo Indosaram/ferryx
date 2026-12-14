@@ -926,7 +926,7 @@ describe("remote terminal grid contract", () => {
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(screen.queryByTestId("remote-terminal-takeover")).toBeNull();
     expect(vi.getTimerCount()).toBe(1);
-    await act(async () => { await vi.advanceTimersByTimeAsync(30000 - 1); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000 - 1); });
     expect(dial.dialed).toBe(7);
     await act(async () => { await vi.advanceTimersByTimeAsync(1); });
     expect(dial.dialed).toBe(8);
@@ -1321,7 +1321,7 @@ describe("remote terminal grid contract", () => {
     expect(MockWebSocket.instances).toHaveLength(2);
   });
 
-  it("caps fast backoff at 30s, then keeps retrying once every 30s", async () => {
+  it("caps fast backoff at 30s, then keeps retrying once every 10s", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("WebSocket", MockWebSocket);
 
@@ -1341,12 +1341,12 @@ describe("remote terminal grid contract", () => {
     }
 
     // A prolonged outage never strands a foreground phone: after the fast episode
-    // each failed dial schedules exactly one successor on the 30-second cadence.
+    // each failed dial schedules exactly one successor on the 10-second cadence.
     for (const expected of [8, 9]) {
       const created = MockWebSocket.nextCreation();
       act(() => socket().onclose?.());
       expect(screen.queryByTestId("remote-terminal-outcome")).toBeNull();
-      act(() => vi.advanceTimersByTime(29_999));
+      act(() => vi.advanceTimersByTime(9_999));
       expect(MockWebSocket.instances).toHaveLength(expected - 1);
       act(() => vi.advanceTimersByTime(1));
       await (await created).waitForHandlers();
@@ -3395,7 +3395,7 @@ describe("remote terminal grid contract", () => {
       await finalWs.waitForHandlers();
       act(() => finalWs.onerror?.(new Event("error")));
       expect(screen.queryByTestId("remote-terminal-outcome")).toBeNull();
-      act(() => vi.advanceTimersByTime(29_999));
+      act(() => vi.advanceTimersByTime(9_999));
       expect(sockets).toHaveLength(7);
 
       // One connectivity transition reopens exactly one bounded episode, not an unbounded loop.

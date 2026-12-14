@@ -16,6 +16,7 @@ import {
   type WorkspaceTab,
 } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
+import { mapLimit } from "../lib/mapLimit";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import { normalizeLayout } from "./layout";
 import { clampRatio, collectLeafIds, type PaneDirection } from "./paneTree";
@@ -889,33 +890,40 @@ export async function publishPersistedLayouts(
   transportFor: (workspaceId: string) => LayoutSyncTransport,
   skipWorkspaceId: string | null,
 ): Promise<string[]> {
-  const published: string[] = [];
-  for (const workspace of workspaces) {
-    if (workspace.workspaceId === skipWorkspaceId) continue;
-    if (workspace.target?.kind === "pairedDaemon") continue;
-    const transport = transportFor(workspace.workspaceId);
-    const current = await transport.get(null);
-    if (!current || current.revision !== 0) continue;
-    const sessions: Record<string, LayoutSyncSession> = {};
-    for (const [id, session] of Object.entries(workspace.terminalSessions)) {
-      sessions[id] = {
-        id,
-        backendSessionId: session?.backendSessionId ?? null,
-        lastBackendSessionId: session?.lastBackendSessionId ?? null,
-        agentType: session?.agentType ?? null,
-        providerSession: session?.providerSession ?? null,
-      };
-    }
-    const tabs = toSharedLayout(
-      { tabs: workspace.layout.tabs, layoutsByTabId: workspace.layout.layoutsByTabId ?? {}, activeTabId: null } as unknown as LayoutState,
-      sessions,
-    );
-    if (tabs.length === 0) continue;
-    const result = await transport.put(0, tabs);
-    if (!result.conflict) published.push(workspace.workspaceId);
-  }
-  return published;
+  // Each workspace is its own document, so the reads and seeds run side by side, a few at a time:
+  // each read opens its own daemon connection, so the fan-out stays bounded.
+  const outcomes = await mapLimit(
+    Array.from(workspaces),
+    PUBLISH_LAYOUT_CONCURRENCY,
+    async (workspace): Promise<string | null> => {
+      if (workspace.workspaceId === skipWorkspaceId) return null;
+      if (workspace.target?.kind === "pairedDaemon") return null;
+      const transport = transportFor(workspace.workspaceId);
+      const current = await transport.get(null);
+      if (!current || current.revision !== 0) return null;
+      const sessions: Record<string, LayoutSyncSession> = {};
+      for (const [id, session] of Object.entries(workspace.terminalSessions)) {
+        sessions[id] = {
+          id,
+          backendSessionId: session?.backendSessionId ?? null,
+          lastBackendSessionId: session?.lastBackendSessionId ?? null,
+          agentType: session?.agentType ?? null,
+          providerSession: session?.providerSession ?? null,
+        };
+      }
+      const tabs = toSharedLayout(
+        { tabs: workspace.layout.tabs, layoutsByTabId: workspace.layout.layoutsByTabId ?? {}, activeTabId: null } as unknown as LayoutState,
+        sessions,
+      );
+      if (tabs.length === 0) return null;
+      const result = await transport.put(0, tabs);
+      return result.conflict ? null : workspace.workspaceId;
+    },
+  );
+  return outcomes.filter((id): id is string => id !== null);
 }
+
+const PUBLISH_LAYOUT_CONCURRENCY = 4;
 
 export type LayoutSyncLoopOptions = {
   transport: LayoutSyncTransport;

@@ -481,9 +481,33 @@ export function ChangesPanel({
 
   useEffect(() => {
     if (!active) return;
-    const onFocus = () => void refresh();
+    // Each refresh costs two git processes. Focus events that arrive while a focus refresh is
+    // running collapse into one trailing refresh; explicit refreshes are never deferred.
+    let running = false;
+    let pending = false;
+    let disposed = false;
+    const run = () => {
+      running = true;
+      void refresh().finally(() => {
+        running = false;
+        if (pending && !disposed) {
+          pending = false;
+          run();
+        }
+      });
+    };
+    const onFocus = () => {
+      if (running) {
+        pending = true;
+        return;
+      }
+      run();
+    };
     window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
+    return () => {
+      disposed = true;
+      window.removeEventListener("focus", onFocus);
+    };
   }, [active, refresh]);
 
   // Reload the diff whenever the selection or the file list changes while active.

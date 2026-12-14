@@ -11,8 +11,8 @@ import {
   type TerminalActivityState,
 } from "../lib/activity";
 import { resolveAgentLogo } from "../lib/agentIcon";
-import { attentionBySessionIdOf, backendSessionIdOf, LOCAL_HOST_ID, withAttention, type AttentionBySessionId } from "../lib/attentionGroup";
-import { effectiveSessionAttentionGroup, getSessionStatusSnapshot, isPairedSessionStale, startSessionStatusStore, subscribeSessionStatusStore, type SessionStatusSnapshot } from "../lib/sessionStatusStore";
+import { attentionBySessionIdOf, backendSessionIdOf, isPairedSessionStale, LOCAL_HOST_ID, withAttention, type AttentionBySessionId } from "../lib/attentionGroup";
+import { effectiveSessionAttentionGroup, getSessionStatusSnapshot, startSessionStatusStore, subscribeSessionStatusStore, type SessionStatusSnapshot } from "../lib/sessionStatusStore";
 import { agentDisplayNameForType, classifyTerminalTitleActivity, formatTabLabelFromTitle, isBareAgentTitle, normalizeTerminalTitle, parseAgentTitle } from "../lib/agentTitle";
 import { workspaceName } from "../lib/branchFilter";
 import { browserTabIdForBrowserId, closeBrowser, createBrowser, createPopupBrowser, navigateBrowser, onBrowserStateChanged, reloadBrowser, type BrowserReloadOptions, type BrowserSessionCreatedPayload } from "../lib/browserTauri";
@@ -4403,18 +4403,18 @@ export function mergeUnmountedDaemonWorktreeActivities({
     });
     if (!project) continue;
     const path = inactiveProjectWorktrees[project.workspaceId]?.find((worktree) => canonicalWorktreeKey(worktree.path) === canonicalWorktreeKey(session.cwd))?.path ?? project.repoRoot;
+    const stale = isPairedSessionStale(session);
     const activity: TerminalActivity = {
       state: activityStateForGroup(group, "done"), title: session.title, isAgent: true,
       agentType: session.agent, seen: false,
       ...(session.outcome ? { outcome: session.outcome } : {}),
       ...(session.health?.type === "failed" ? { failed: true } : {}),
       ...(session.pendingPrompt ? { kind: session.pendingPrompt.kind === "question" ? "question" : "permission" } as const : {}),
+      ...(stale ? { attention: { group, stale } } : {}),
     };
-    // A live claim from a host the watcher can't reach is drawn as stale, never as running or
-    // needs input; an unseen completion stays a completion.
-    const summary = isPairedSessionStale(session) && (group === "working" || group === "needsYou")
-      ? { ...summarizeActivities([]), hasStale: true }
-      : summarizeActivities([activity], group === "needsYou" || group === "unread");
+    // summarizeActivities draws a live claim from a host the watcher can't reach as stale, never
+    // as running or needs input; an unseen completion stays a completion.
+    const summary = summarizeActivities([activity], group === "unread" || (group === "needsYou" && !stale));
     const key = worktreeActivityKey(project.workspaceId, path);
     worktreeActivity[path] = combineActivitySummaries([...(worktreeActivity[path] ? [worktreeActivity[path]] : []), summary]);
     worktreeActivityByKey[key] = combineActivitySummaries([...(worktreeActivityByKey[key] ? [worktreeActivityByKey[key]] : []), summary]);

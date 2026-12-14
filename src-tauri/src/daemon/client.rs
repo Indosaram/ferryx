@@ -1111,6 +1111,9 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::Ping
             | DaemonRequest::MachineSessionDetail { .. }
             | DaemonRequest::Spawn { .. }
+            // Idempotent: an unchanged registration is a no-op and a root mismatch is the same
+            // deterministic error, so a stale pooled connection may be retried.
+            | DaemonRequest::RegisterWorkspace { .. }
             | DaemonRequest::Hibernate { .. }
             | DaemonRequest::Suspend { .. }
             | DaemonRequest::Resume { .. }
@@ -4995,8 +4998,10 @@ impl DaemonClient {
         workspace_id: &str,
         repo_root: &str,
     ) -> Result<(), IpcError> {
+        // Registration precedes every spawn, so it rides the spawn pool: concurrent batch
+        // spawns must not serialize on the shared general connection here.
         let resp = self
-            .send_request(DaemonRequest::RegisterWorkspace {
+            .send_on_spawn_pool(DaemonRequest::RegisterWorkspace {
                 workspace_id: workspace_id.to_string(),
                 repo_root: repo_root.to_string(),
             })
