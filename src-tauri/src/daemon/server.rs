@@ -7002,6 +7002,7 @@ impl DaemonServer {
                     expires_at_unix_ms,
                 } => {
                     tracing::info!(
+                        target: super::logging::HANDOVER_TARGET,
                         legacy_socket = %legacy_socket_path.display(),
                         "Starting as HandoverCandidate from the predecessor's handover request"
                     );
@@ -7009,7 +7010,7 @@ impl DaemonServer {
                     handover_expires_at = Some(expires_at_unix_ms);
                 }
                 crate::daemon::handover_request::StartupRole::Exit { reason } => {
-                    tracing::warn!(%reason, "Handover request rejected; exiting 0 without taking any lock");
+                    tracing::warn!(target: super::logging::HANDOVER_TARGET, %reason, "Handover request rejected; exiting 0 without taking any lock");
                     // A Type=notify unit that exits before READY=1 counts as failed; report
                     // ready so this clean exit is not restarted.
                     crate::daemon::supervisor_linux::notify_ready();
@@ -7045,7 +7046,9 @@ impl DaemonServer {
         });
 
         if let Some(ref legacy_path) = handover_from {
+            super::logging::mark_handover_successor();
             tracing::info!(
+                target: super::logging::HANDOVER_TARGET,
                 "Starting daemon with handover from {}",
                 legacy_path.display()
             );
@@ -7066,6 +7069,7 @@ impl DaemonServer {
                     Ok(sessions) => sessions,
                     Err(error) => {
                         tracing::warn!(
+                            target: super::logging::HANDOVER_TARGET,
                             %error,
                             "Failed to list predecessor sessions before handover transfer"
                         );
@@ -7282,6 +7286,7 @@ impl DaemonServer {
                     // actually held; `offered` already excludes sessions it failed to export, so
                     // checking `accepted` against `offered` alone cannot see those casualties.
                     tracing::info!(
+                        target: super::logging::HANDOVER_TARGET,
                         owned,
                         listed_unique,
                         offered,
@@ -7296,7 +7301,7 @@ impl DaemonServer {
                     handover_delivery_verdict_owned(effective_owned, offered, accepted)?;
 
                     for (export, owner) in exports {
-                        tracing::info!(session_id = %export.session_id, "Adopting transferred session from predecessor");
+                        tracing::info!(target: super::logging::HANDOVER_TARGET, session_id = %export.session_id, "Adopting transferred session from predecessor");
                         let (master, snapshot) = export.into_parts();
                         let session_id = snapshot.session_id.clone();
                         let expected = expected_owners.get(&session_id).ok_or_else(||
@@ -7419,6 +7424,7 @@ impl DaemonServer {
                             // timing that is EOF on the reply or EPIPE/ECONNRESET on the request.
                             Err(error) if predecessor_closed_without_authority(&error) => {
                                 tracing::info!(
+                                    target: super::logging::HANDOVER_TARGET,
                                     %error,
                                     "Predecessor sent no authority (pre-plan daemon); taking the locks after commit"
                                 );
@@ -7497,6 +7503,7 @@ impl DaemonServer {
                             .await;
                         }
                         tracing::info!(
+                            target: super::logging::HANDOVER_TARGET,
                             accepted,
                             offered,
                             restorable,
@@ -7549,7 +7556,7 @@ impl DaemonServer {
                             if super::handover::resolve_commit(false, decision)
                                 == super::handover::CommitResolution::Owner
                             {
-                                tracing::info!("Recovered committed handover from recorded transaction decision");
+                                tracing::info!(target: super::logging::HANDOVER_TARGET, "Recovered committed handover from recorded transaction decision");
                                 if let Some(authority) = received_authority.take() {
                                     self.install_committed_authority(
                                         authority,
@@ -7615,7 +7622,7 @@ impl DaemonServer {
                                 if let Some(expires_at) = handover_expires_at {
                                     // The decision is not Retired: the predecessor kept its
                                     // authority and resumed; this candidate exits 0.
-                                    tracing::warn!(%reason, ?decision, "Unconfirmed commit aborted; exiting 0");
+                                    tracing::warn!(target: super::logging::HANDOVER_TARGET, %reason, ?decision, "Unconfirmed commit aborted; exiting 0");
                                     crate::daemon::handover_request::record_candidate_outcome(
                                         legacy_path,
                                         if commit_refused_busy {
@@ -7653,6 +7660,7 @@ impl DaemonServer {
                         match rollback {
                             Ok(()) => {
                                 tracing::warn!(
+                                    target: super::logging::HANDOVER_TARGET,
                                     %reason,
                                     "Handover transfer aborted; predecessor confirmed AbortHandover and resumed serving sessions"
                                 );
@@ -7678,6 +7686,7 @@ impl DaemonServer {
                             }
                             other => {
                                 tracing::error!(
+                                    target: super::logging::HANDOVER_TARGET,
                                     %reason,
                                     abort_result = ?other,
                                     "Handover transfer failed ({reason}) and predecessor AbortHandover returned {other:?}; exported sessions stay paused on the predecessor"
@@ -7688,7 +7697,7 @@ impl DaemonServer {
                             handover_expires_at.is_some(),
                             rolled_back,
                         ) {
-                            tracing::warn!(%reason, expired_before_commit, "HandoverCandidate aborted before commit; predecessor resumed, exiting 0");
+                            tracing::warn!(target: super::logging::HANDOVER_TARGET, %reason, expired_before_commit, "HandoverCandidate aborted before commit; predecessor resumed, exiting 0");
                             if let Some(expires_at) = handover_expires_at {
                                 crate::daemon::handover_request::record_candidate_outcome(
                                     legacy_path,
@@ -8059,6 +8068,13 @@ impl DaemonServer {
         self.note_published_endpoint(&get_transport_token_path());
 
         tracing::info!("Ferryx daemon listening on {}", socket_path.display());
+        if handover_from.is_some() {
+            tracing::info!(
+                target: super::logging::HANDOVER_TARGET,
+                socket = %socket_path.display(),
+                "Handover successor is serving"
+            );
+        }
         self.spawn_workspace_boot_scan();
 
         // One release of compatibility: GUIs from before the rename dial /tmp/rorca-{uid}.
@@ -8079,7 +8095,7 @@ impl DaemonServer {
             if handover_from.is_none() {
                 return Err(error);
             }
-            tracing::error!(%error, "Could not adopt the handover routes after a committed handover");
+            tracing::error!(target: super::logging::HANDOVER_TARGET, %error, "Could not adopt the handover routes after a committed handover");
         }
         // Routes a daemon from before the rename wrote live in its own runtime dir.
         if let Some(legacy_manifest) = get_legacy_runtime_dir().map(|dir| dir.join("handover_routes.json")) {
@@ -12164,19 +12180,18 @@ impl DaemonServer {
         listener: UnixListener,
         exe: PathBuf,
     ) {
-        // The successor's stdout is `/dev/null` and its stderr is the pipe this process inherited,
-        // so nothing it prints reaches a terminal: the durable log file is the only record of what
-        // it was asked to take over.
+        // Nothing the successor prints reaches a terminal: its stderr is the pipe this process
+        // inherited, and it writes no line to stdout. Its handover records go to `daemon.log` and
+        // to `handover-successor.log`, which it writes itself; this line is the predecessor's half.
         tracing::info!(
             successor = %exe.display(),
             legacy_socket = %legacy_path.display(),
             "Spawning successor daemon for handover"
         );
         tokio::spawn(async move {
-            // Capture the successor's output to a durable log. With `Stdio::null()` a failed
-            // handover left no record at all, which is exactly the state a lost-session
-            // investigation needs and cannot get after the fact.
-            let successor_log = Some(get_runtime_dir().join("handover-successor.log"));
+            // The successor's stdout goes to its handover log as well, so anything printed there is
+            // kept next to its handover records rather than lost in `Stdio::null()`.
+            let successor_log = Some(get_runtime_dir().join(super::logging::HANDOVER_LOG_FILE));
             let successor_stdout = successor_log
                 .as_ref()
                 .and_then(|path| {
