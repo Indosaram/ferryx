@@ -456,7 +456,14 @@ cd "\$HOME"
     export CARGO_PROFILE_DEV_DEBUG=\${CARGO_PROFILE_DEV_DEBUG:-0} CARGO_PROFILE_TEST_DEBUG=\${CARGO_PROFILE_TEST_DEBUG:-0} CARGO_INCREMENTAL=\${CARGO_INCREMENTAL:-0}
     cd "\$HOME"; bash "\$HOME/fxjob/cmd.sh"; }
 } >"\$HOME/fxjob/log" 2>&1
-echo \$? >"\$HOME/fxjob/rc.tmp" && mv "\$HOME/fxjob/rc.tmp" "\$HOME/fxjob/rc"
+rc=\$?
+# A command that filled the disk would leave no room for the rc file, and the poll below would
+# wait forever; the box is thrown away, so drop the cargo target and write it again.
+if ! { echo \$rc >"\$HOME/fxjob/rc.tmp"; } 2>/dev/null; then
+  rm -rf "\$HOME/code/ferryx/src-tauri/target" "\$HOME/fxjob/rc.tmp"
+  echo \$rc >"\$HOME/fxjob/rc.tmp"
+fi
+mv "\$HOME/fxjob/rc.tmp" "\$HOME/fxjob/rc"
 JOB
       # Uploaded in 60 KB pieces: one exec is one shell argument, and Linux caps a single
       # argument at 128 KB, which a command carrying an inline patch can exceed.
