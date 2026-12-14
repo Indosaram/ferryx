@@ -93,9 +93,14 @@ read -r transport target extra < <(awk -v h="$host" '$1==h && $2 !~ /^#/ {$1="";
 for tok in ${extra:-}; do
   case "$tok" in
     cli=?*) [ -n "${FERRYX_CLI:-}" ] || fx_cli=${tok#cli=} ;;
-    # The image a cloud box boots from; the e2b adapter reads `E2B_TEMPLATE` at acquire
-    # time. A line without it keeps the account default (`base`, 2 vCPU / 512 MB).
-    template=?*) [ "$target" != e2b ] || export E2B_TEMPLATE=${tok#template=} ;;
+    # The image a cloud box boots from, read by the provider adapter at acquire time
+    # (`E2B_TEMPLATE`, `DAYTONA_SNAPSHOT`); a line without it keeps the account default, which
+    # is too small to build (e2b `base`: 2 vCPU / 512 MB; Daytona: 1 vCPU / 1 GB / 3 GB).
+    template=?*)
+      case "$target" in
+        e2b) export E2B_TEMPLATE=${tok#template=} ;;
+        daytona) export DAYTONA_SNAPSHOT=${tok#template=} ;;
+      esac ;;
   esac
 done
 [ -n "${transport:-}" ] || { echo "build-remote: host $host is not in the roster" >&2; exit 1; }

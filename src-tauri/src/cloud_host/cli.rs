@@ -2479,7 +2479,7 @@ async fn hold(registry: &ProviderRegistry, name: &str) -> i32 {
                         return EXIT_FAILURE;
                     }
                 };
-                hold_open((forward, bridge_task)).await;
+                hold_open((forward, bridge_task), name).await;
             }
         }
         Transport::Relay => {
@@ -2490,19 +2490,38 @@ async fn hold(registry: &ProviderRegistry, name: &str) -> i32 {
                     return EXIT_FAILURE;
                 }
             };
-            hold_open(forward).await;
+            hold_open(forward, name).await;
         }
     }
     EXIT_OK
 }
 
-/// Blocks until the process is killed, keeping `guard` alive. The guard's own `Drop` is what tears
-/// the forward down, so it must not be dropped here: holding it in a binding that the loop below
-/// never leaves is the whole mechanism.
-async fn hold_open<T>(guard: T) {
+/// How often a holder re-reads the catalog to learn that its box was deleted.
+const HOLD_CATALOG_POLL: Duration = Duration::from_secs(60);
+
+/// Keeps `guard` alive until `name`'s box leaves the catalog (deleted, tombstoned or forgotten).
+/// The guard's own `Drop` is what tears the forward down, so it must outlive the loop. A holder is
+/// detached from the command that spawned it (`spawn_holder`), so nothing else ever ends it: before
+/// this check every pooled box left one behind for good, still holding its relay session.
+async fn hold_open<T>(guard: T, name: &str) {
     let _guard = guard;
     loop {
-        tokio::time::sleep(Duration::from_secs(3_600)).await;
+        tokio::time::sleep(HOLD_CATALOG_POLL).await;
+        if !box_still_catalogued(name).await {
+            return;
+        }
+    }
+}
+
+/// False only when the catalog was read and has no live row for `name`: an unreadable catalog keeps
+/// the forward up rather than dropping a box that may still be in use.
+async fn box_still_catalogued(name: &str) -> bool {
+    let Ok(store) = catalog_store() else {
+        return true;
+    };
+    match store.load().await {
+        Ok(catalog) => catalog.row(name).is_some_and(|row| !row.is_tombstone()),
+        Err(_) => true,
     }
 }
 
