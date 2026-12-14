@@ -1199,8 +1199,9 @@ async fn slack_call(method: &str, body: Value) -> Result<Option<Value>> {
 #[cfg(feature = "hub-slack")]
 async fn slack_call_checked(
     method: &str,
-    body: Value,
+    mut body: Value,
 ) -> std::result::Result<Option<Value>, CallFailure> {
+    crate::outbound_redact::redact_slack_body(method, &mut body);
     // Every bot post (replies, cron, lane deliveries, outbox chunks, cards, uploads) leaves
     // only the holder; a standby reports nothing sent, so the row stays queued.
     if !crate::holder::is_holder_now() {

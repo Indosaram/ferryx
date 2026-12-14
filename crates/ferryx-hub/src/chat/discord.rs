@@ -403,7 +403,7 @@ fn interaction(data: &Value) -> Result<Option<ApprovalClick>> {
 
 /// REST body for a channel message. The caller posts it with the bot token.
 pub fn channel_message_body(text: &str) -> Value {
-    serde_json::json!({ "content": text })
+    serde_json::json!({ "content": crate::outbound_redact::redact(text) })
 }
 
 /// An inbound message is fenced and sent. An approval click becomes one Answer.
@@ -483,7 +483,7 @@ pub async fn apply_dispatch(
                     "INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, 'discord', ?, ?)",
                 )
                 .bind(meta_session_id)
-                .bind(&text)
+                .bind(crate::outbound_redact::redact(&text))
                 .bind(crate::storage::now_rfc3339())
                 .execute(pool)
                 .await?;
@@ -771,7 +771,8 @@ async fn post_message(
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
-    let (content, images) = crate::table_image::transform_markdown_tables(text);
+    let (content, images) =
+        crate::table_image::transform_markdown_tables(&crate::outbound_redact::redact(text));
     let mut body = serde_json::json!({ "content": content });
     if let Some(id) = reply_to {
         body["message_reference"] = serde_json::json!({

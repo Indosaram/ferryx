@@ -37,7 +37,7 @@ pub async fn chat_reply(
     )
     .bind(session.storage_key())
     .bind(&session.platform)
-    .bind(text)
+    .bind(crate::outbound_redact::redact(text))
     .bind(now_rfc3339())
     .execute(pool)
     .await?;
@@ -66,7 +66,7 @@ pub async fn queue_and_post(
     )
     .bind(&key)
     .bind(&session.platform)
-    .bind(text)
+    .bind(crate::outbound_redact::redact(text))
     .bind(now_rfc3339())
     .execute(pool)
     .await?
@@ -109,7 +109,7 @@ pub async fn chat_reply_card(
     )
     .bind(session.storage_key())
     .bind(&session.platform)
-    .bind(text)
+    .bind(crate::outbound_redact::redact(text))
     .bind(now_rfc3339())
     .execute(pool)
     .await?;

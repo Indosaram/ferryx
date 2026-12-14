@@ -41,12 +41,14 @@ pub async fn post_json(method: &str, body: &Value) -> Result<Value> {
             crate::holder::SUPERVISOR_STANDBY
         )));
     }
+    let mut body = body.clone();
+    crate::outbound_redact::redact_slack_body(method, &mut body);
     let token = token()?;
     let base = super::slack::api_base();
     let value: Value = client(&base)?
         .post(format!("{base}/{method}"))
         .bearer_auth(token)
-        .json(body)
+        .json(&body)
         .send()
         .await
         .map_err(|error| HubError::message(error.to_string()))?

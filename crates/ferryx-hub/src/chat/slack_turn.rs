@@ -776,7 +776,7 @@ async fn notify_ack_failure_for(
             None
         } else {
             Some(sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, 'slack', ?, ?)")
-                .bind(&reply_key).bind(&notice).bind(&now)
+                .bind(&reply_key).bind(crate::outbound_redact::redact(&notice)).bind(&now)
                 .execute(&mut *tx).await?
                 .last_insert_rowid())
         };

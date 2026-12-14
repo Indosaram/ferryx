@@ -910,7 +910,7 @@ pub(crate) async fn recent_identical_in(
            AND cancelled_at IS NULL AND julianday(created_at) >= julianday(?))",
     )
     .bind(session_key)
-    .bind(text)
+    .bind(crate::outbound_redact::redact(text))
     .bind(since)
     .fetch_one(&mut *conn)
     .await?)
@@ -976,7 +976,7 @@ async fn queue_content_in(
         )
         .bind(session)
         .bind(&platform)
-        .bind(text)
+        .bind(crate::outbound_redact::redact(text))
         .bind(&now)
         .execute(&mut *conn)
         .await?;
@@ -1510,7 +1510,7 @@ pub async fn queue_digest(pool: &SqlitePool, session: &str, at: DateTime<Utc>) -
     let platform = crate::chat::session::SessionKey::from_storage_key(session)
         .map_or_else(|_| "slack".to_owned(), |key| key.platform);
     let id = sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, ?, ?, ?)")
-        .bind(session).bind(&platform).bind(&body).bind(&now).execute(&mut *tx).await?.last_insert_rowid();
+        .bind(session).bind(&platform).bind(crate::outbound_redact::redact(&body)).bind(&now).execute(&mut *tx).await?.last_insert_rowid();
     sqlx::query("INSERT INTO report_digest_deliveries(day, outbox_id) VALUES(?, ?)")
         .bind(&day).bind(id).execute(&mut *tx).await?;
     for report in reports {

@@ -752,7 +752,7 @@ pub async fn repair_orphaned_obligations(
             &format!("Cancelled {terminated} owner alerts after their retry window expired."),
         ).to_owned();
         sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, ?, ?, ?)")
-            .bind(owner_session).bind(platform).bind(text).bind(&stamp)
+            .bind(owner_session).bind(platform).bind(crate::outbound_redact::redact(&text)).bind(&stamp)
             .execute(&mut *tx).await?;
     }
     tx.commit().await?;
