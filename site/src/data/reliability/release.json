@@ -1,10 +1,10 @@
 {
   "schema": "ferryx-reliability-site/v1",
   "release": {
-    "version": "2026.1214.1",
-    "tag": "v2026.1214.1",
-    "commit": "e4ab5029c8c72e9e1f0a9e04f05c3a502d7fb186",
-    "date": "2026-12-13T21:04:31.889Z"
+    "version": "2026.1214.2",
+    "tag": "v2026.1214.2",
+    "commit": "15344660fc4330b16bae5ae4063d581bd24db0ab",
+    "date": "2026-12-14T08:29:10.576Z"
   },
   "survival": null,
   "footprint": null,
