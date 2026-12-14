@@ -1705,7 +1705,14 @@ impl<'a> PtyHandoffs<'a> {
             // registry, so there is nothing to take back. Its id is forgotten either way: the
             // daemon's connection lives as long as the daemon, and every pane closed on it would
             // otherwise leave an id here for the connection's `Drop` to release in vain.
-            if matches!(&released, Ok(_) | Err(KeeperError { code: KeeperErrorCode::UnknownSession, .. })) {
+            if matches!(
+                &released,
+                Ok(_)
+                    | Err(KeeperError {
+                        code: KeeperErrorCode::UnknownSession,
+                        ..
+                    })
+            ) {
                 self.sessions.retain(|held| *held != session_id);
             }
             let gap_written = released?;
@@ -3566,7 +3573,9 @@ mod tests {
         assert_eq!(acquired.kind, Kind::AcquirePtyAck, "{:?}", acquired.payload);
         assert_eq!(handoffs.sessions, vec!["closed-pane".to_owned()]);
 
-        keeper.kill("closed-pane").expect("KILL retires a session whose PTY a daemon holds");
+        keeper
+            .kill("closed-pane")
+            .expect("KILL retires a session whose PTY a daemon holds");
         let released = handoffs.serve(&frame(
             Kind::ReleasePty,
             2,
@@ -3574,6 +3583,10 @@ mod tests {
         ));
         assert_eq!(released.kind, Kind::Error);
         assert_eq!(released.payload["code"], "UNKNOWN_SESSION");
-        assert!(handoffs.sessions.is_empty(), "the retired id is forgotten: {:?}", handoffs.sessions);
+        assert!(
+            handoffs.sessions.is_empty(),
+            "the retired id is forgotten: {:?}",
+            handoffs.sessions
+        );
     }
 }

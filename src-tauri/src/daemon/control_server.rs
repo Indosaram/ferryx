@@ -517,10 +517,16 @@ impl DaemonServer {
             listed.extend(peer.session_ids());
         }
         let components = [
-            (SnapshotSessionKind::Local, terminals.pty_manager().list_sessions()),
+            (
+                SnapshotSessionKind::Local,
+                terminals.pty_manager().list_sessions(),
+            ),
             (
                 SnapshotSessionKind::Keeper,
-                terminals.keeper().map(|keeper| keeper.owned_sessions()).unwrap_or_default(),
+                terminals
+                    .keeper()
+                    .map(|keeper| keeper.owned_sessions())
+                    .unwrap_or_default(),
             ),
             (SnapshotSessionKind::Remote, terminals.remote().list()),
             (SnapshotSessionKind::Paired, terminals.paired().list()),
@@ -579,14 +585,20 @@ impl DaemonServer {
         let manager = Arc::clone(&self.handover_manager);
         let result = crate::ipc::run_blocking(move || {
             // The snapshot of a handover that will not happen is removed with its request.
-            if let Ok(Some(request)) = crate::daemon::owner_admission::read_record::<
-                crate::daemon::handover_request::HandoverRequest,
-            >(&crate::daemon::handover_request::request_path(&runtime_dir))
+            if let Ok(Some(request)) =
+                crate::daemon::owner_admission::read_record::<
+                    crate::daemon::handover_request::HandoverRequest,
+                >(&crate::daemon::handover_request::request_path(&runtime_dir))
             {
-                crate::daemon::handover_request::remove_session_snapshot(&runtime_dir, &request.generation_key);
+                crate::daemon::handover_request::remove_session_snapshot(
+                    &runtime_dir,
+                    &request.generation_key,
+                );
             }
             crate::daemon::handover_request::remove_request(&runtime_dir);
-            manager.abort_handover().map_err(crate::ipc::IpcError::internal)
+            manager
+                .abort_handover()
+                .map_err(crate::ipc::IpcError::internal)
         })
         .await;
         if let Err(error) = result {

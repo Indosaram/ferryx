@@ -2556,13 +2556,19 @@ fn forget_ended_session(
     epoch: u64,
 ) {
     let mut epochs = pump_epochs.lock();
-    if epochs.get(session_id).is_some_and(|current| *current != epoch) {
+    if epochs
+        .get(session_id)
+        .is_some_and(|current| *current != epoch)
+    {
         return;
     }
     epochs.remove(session_id);
     wakes.lock().remove(session_id);
     let mut statuses = statuses.lock();
-    if statuses.get(session_id).is_some_and(|status| status.epoch == epoch) {
+    if statuses
+        .get(session_id)
+        .is_some_and(|status| status.epoch == epoch)
+    {
         statuses.remove(session_id);
     }
 }
@@ -3150,7 +3156,13 @@ impl KeeperRuntime {
                 let mut pump = pump;
                 pump.run(&wake_rx, &closed_rx, &handoff);
                 if pump.session_gone {
-                    forget_ended_session(&pump_epochs, &wakes, &pump.statuses, &pump.session_id, pump.epoch);
+                    forget_ended_session(
+                        &pump_epochs,
+                        &wakes,
+                        &pump.statuses,
+                        &pump.session_id,
+                        pump.epoch,
+                    );
                 }
                 // This pump is the only publisher for the session, so its end is the seam where the
                 // cadence state can no longer advance: dropping it keeps a later attach from
@@ -3159,7 +3171,13 @@ impl KeeperRuntime {
             });
         if let Err(error) = spawned {
             // No pump will ever serve the entries installed above for this epoch.
-            forget_ended_session(&self.pump_epochs, &self.wakes, &self.statuses, session_id, epoch);
+            forget_ended_session(
+                &self.pump_epochs,
+                &self.wakes,
+                &self.statuses,
+                session_id,
+                epoch,
+            );
             return Err(KeeperSessionError::Incompatible(error.to_string()));
         }
         Ok(RecoveredSession {
@@ -3748,24 +3766,51 @@ mod tests {
         let wake = || {
             let (nudge, _) = std::sync::mpsc::sync_channel::<()>(1);
             let (closed, _) = std::os::unix::net::UnixStream::pair().expect("pair");
-            PumpWake { nudge, _closed: closed }
+            PumpWake {
+                nudge,
+                _closed: closed,
+            }
         };
-        runtime.statuses.lock().insert("s-1".into(), server_status("s-1", 9));
+        runtime
+            .statuses
+            .lock()
+            .insert("s-1".into(), server_status("s-1", 9));
         runtime.pump_epochs.lock().insert("s-1".into(), 9);
         runtime.wakes.lock().insert("s-1".into(), wake());
 
-        forget_ended_session(&runtime.pump_epochs, &runtime.wakes, &runtime.statuses, "s-1", 7);
-        assert!(runtime.owns("s-1"), "a stale pump erased a newer pump's status");
+        forget_ended_session(
+            &runtime.pump_epochs,
+            &runtime.wakes,
+            &runtime.statuses,
+            "s-1",
+            7,
+        );
+        assert!(
+            runtime.owns("s-1"),
+            "a stale pump erased a newer pump's status"
+        );
         assert_eq!(runtime.pump_epochs.lock().get("s-1"), Some(&9));
         assert!(runtime.wakes.lock().contains_key("s-1"));
 
         // With no pump epoch left, the status still names its own epoch and is kept for a stale one.
         runtime.pump_epochs.lock().remove("s-1");
-        forget_ended_session(&runtime.pump_epochs, &runtime.wakes, &runtime.statuses, "s-1", 7);
+        forget_ended_session(
+            &runtime.pump_epochs,
+            &runtime.wakes,
+            &runtime.statuses,
+            "s-1",
+            7,
+        );
         assert!(runtime.owns("s-1"));
 
         runtime.pump_epochs.lock().insert("s-1".into(), 9);
-        forget_ended_session(&runtime.pump_epochs, &runtime.wakes, &runtime.statuses, "s-1", 9);
+        forget_ended_session(
+            &runtime.pump_epochs,
+            &runtime.wakes,
+            &runtime.statuses,
+            "s-1",
+            9,
+        );
         assert!(!runtime.owns("s-1"));
         assert!(runtime.pump_epochs.lock().is_empty());
         assert!(runtime.wakes.lock().is_empty());
@@ -4581,7 +4626,11 @@ mod direct_read_tests {
         let runtime = KeeperRuntime::new(KeeperSessionHost::new(dir.path()), ownership);
         let spec = KeeperSpawnSpec {
             session_id: "exits-1".into(),
-            argv: vec!["/bin/sh".into(), "-c".into(), "printf READY; read line".into()],
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf READY; read line".into(),
+            ],
             env: Vec::new(),
             cwd: None,
             cols: 80,
@@ -4606,9 +4655,18 @@ mod direct_read_tests {
             .recv_timeout(WAIT)
             .expect("the pump of an exited child never ended");
 
-        assert!(!runtime.owns("exits-1"), "an exited child is still served as a live session");
-        assert!(runtime.statuses().is_empty(), "an exited child is still reported live");
-        assert!(runtime.owned_sessions().is_empty(), "an exited child is still listed");
+        assert!(
+            !runtime.owns("exits-1"),
+            "an exited child is still served as a live session"
+        );
+        assert!(
+            runtime.statuses().is_empty(),
+            "an exited child is still reported live"
+        );
+        assert!(
+            runtime.owned_sessions().is_empty(),
+            "an exited child is still listed"
+        );
         assert!(matches!(
             runtime.current_epoch("exits-1"),
             Err(KeeperSessionError::NotKeeperOwned { .. })
@@ -4651,17 +4709,33 @@ mod direct_read_tests {
     /// `held` keeps the keeper's ends alive for as long as the stand-in serves.
     fn grant_acquire(
         request: ferryx_ptykeeper::protocol::Frame,
-        held: &mut Vec<(ferryx_ptykeeper::bytelog::ByteLog, std::os::unix::net::UnixStream)>,
+        held: &mut Vec<(
+            ferryx_ptykeeper::bytelog::ByteLog,
+            std::os::unix::net::UnixStream,
+        )>,
     ) -> ferryx_ptykeeper::protocol::Frame {
         use ferryx_ptykeeper::protocol::{Frame, Kind};
         use std::os::fd::OwnedFd;
-        let mut log = ferryx_ptykeeper::bytelog::ByteLog::create(ferryx_ptykeeper::rawlog::MIN_CAPACITY)
-            .expect("log");
-        log.raw_mut().release_writer().expect("the daemon claims the writer role");
-        let shared = log.raw().shm_fd().expect("shared log").try_clone_to_owned().expect("dup log");
+        let mut log =
+            ferryx_ptykeeper::bytelog::ByteLog::create(ferryx_ptykeeper::rawlog::MIN_CAPACITY)
+                .expect("log");
+        log.raw_mut()
+            .release_writer()
+            .expect("the daemon claims the writer role");
+        let shared = log
+            .raw()
+            .shm_fd()
+            .expect("shared log")
+            .try_clone_to_owned()
+            .expect("dup log");
         let (master, peer) = std::os::unix::net::UnixStream::pair().expect("master stand-in");
-        let reply = Frame::new(Kind::AcquirePtyAck, request.request_id, request.frame_sequence, serde_json::json!({}))
-            .with_fds(vec![OwnedFd::from(master), shared]);
+        let reply = Frame::new(
+            Kind::AcquirePtyAck,
+            request.request_id,
+            request.frame_sequence,
+            serde_json::json!({}),
+        )
+        .with_fds(vec![OwnedFd::from(master), shared]);
         held.push((log, peer));
         reply
     }
@@ -4673,15 +4747,23 @@ mod direct_read_tests {
     fn retiring_keeper(dir: &Path) -> std::sync::mpsc::Receiver<std::os::unix::net::UnixStream> {
         use ferryx_ptykeeper::protocol::{self, Frame, Kind};
         use std::os::fd::AsRawFd;
-        let listener = std::os::unix::net::UnixListener::bind(KeeperClient::socket_path(dir)).expect("bind");
+        let listener =
+            std::os::unix::net::UnixListener::bind(KeeperClient::socket_path(dir)).expect("bind");
         let (conn_tx, conn_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
-            conn_tx.send(stream.try_clone().expect("dup")).expect("hand the connection over");
+            conn_tx
+                .send(stream.try_clone().expect("dup"))
+                .expect("hand the connection over");
             let fd = stream.as_raw_fd();
             let hello = protocol::recv_frame(fd).expect("hello");
-            let capabilities = serde_json::json!({ "capabilities": [ferryx_ptykeeper::CAPABILITY_FD_HANDOFF] });
-            protocol::send_frame(fd, &Frame::new(Kind::HelloAck, hello.request_id, 0, capabilities)).expect("hello ack");
+            let capabilities =
+                serde_json::json!({ "capabilities": [ferryx_ptykeeper::CAPABILITY_FD_HANDOFF] });
+            protocol::send_frame(
+                fd,
+                &Frame::new(Kind::HelloAck, hello.request_id, 0, capabilities),
+            )
+            .expect("hello ack");
             let mut held = Vec::new();
             while let Ok(request) = protocol::recv_frame(fd) {
                 let reply = if request.kind == Kind::AcquirePty {
@@ -4777,13 +4859,21 @@ mod direct_read_tests {
         let keeper = keeper.recv_timeout(WAIT).expect("the handoff connected");
         let live = handoff.acquire("live-pane", 1).expect("second acquire");
         handoff.release(closed, false);
-        assert!(!stop_requested(&handoff), "the live pane's reader is not told to give its PTY back");
-        assert!(!keeper_saw_eof(&keeper, None), "the connection closed under a live direct reader");
+        assert!(
+            !stop_requested(&handoff),
+            "the live pane's reader is not told to give its PTY back"
+        );
+        assert!(
+            !keeper_saw_eof(&keeper, None),
+            "the connection closed under a live direct reader"
+        );
         assert!(
             matches!(*handoff.client.lock(), HandoffConnection::Open(_)),
             "the connection is still in step and stays open"
         );
-        let next = handoff.acquire("next-pane", 1).expect("later acquires still use the connection");
+        let next = handoff
+            .acquire("next-pane", 1)
+            .expect("later acquires still use the connection");
         handoff.release(next, false);
         handoff.release(live, false);
         assert!(!stop_requested(&handoff));

@@ -1897,8 +1897,11 @@ const UPGRADE_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 /// a request it forwards to an older generation may legitimately run 15 s (proxy.rs handshake
 /// 5 s + reply 10 s). The commit is only retried later, so the GUI's own startup burst and any
 /// slow forwarded request have time to finish, and the predecessor is never held in Prepared.
-pub(crate) const HANDOVER_BUSY_RETRY_DELAYS: [Duration; 3] =
-    [Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(60)];
+pub(crate) const HANDOVER_BUSY_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
 
 /// How long an accepted RequestUpgrade is watched for its result: the request's 30 s expiry, plus
 /// the candidate's abort and the decision record.
@@ -1962,7 +1965,9 @@ async fn control_reports_generation(runtime_dir: &Path, generation_key: &str) ->
     use crate::daemon::control::{self, ControlConnection, ControlReply, ControlRequest};
     let hello = tokio::time::timeout(Duration::from_secs(2), async {
         match control::connect(runtime_dir).await {
-            Ok(ControlConnection::Connected(mut client)) => client.call(&ControlRequest::Hello).await.ok(),
+            Ok(ControlConnection::Connected(mut client)) => {
+                client.call(&ControlRequest::Hello).await.ok()
+            }
             _ => None,
         }
     })
@@ -1986,7 +1991,11 @@ pub(crate) async fn await_handover_result(
         let dir = runtime_dir.to_path_buf();
         let key = generation_key.to_string();
         let recorded = crate::ipc::run_blocking(move || {
-            Ok(crate::daemon::handover_request::take_outcome(&dir, &key, requested_at_unix_ms))
+            Ok(crate::daemon::handover_request::take_outcome(
+                &dir,
+                &key,
+                requested_at_unix_ms,
+            ))
         })
         .await;
         match recorded {
@@ -3825,9 +3834,15 @@ impl DaemonClient {
         policy: UpgradeRetryPolicy,
     ) where
         F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<crate::daemon::runtime_stage::StagedRuntime, String>>,
+        Fut: std::future::Future<
+            Output = Result<crate::daemon::runtime_stage::StagedRuntime, String>,
+        >,
     {
-        let StaleDaemon { version: daemon_version, mtime_ms: daemon_mtime_ms, own_mtime } = stale;
+        let StaleDaemon {
+            version: daemon_version,
+            mtime_ms: daemon_mtime_ms,
+            own_mtime,
+        } = stale;
         let own_version = env!("CARGO_PKG_VERSION");
         // Handing a busy daemon of a lossy version over to this binary would kill the
         // terminals it serves, so that daemon keeps running until it is idle. The flag stays
@@ -3848,7 +3863,11 @@ impl DaemonClient {
             };
             match temp_client.list_sessions().await {
                 Ok(sessions)
-                    if handover_would_lose_sessions(daemon_version.as_deref(), sessions.len(), keeper_live) =>
+                    if handover_would_lose_sessions(
+                        daemon_version.as_deref(),
+                        sessions.len(),
+                        keeper_live,
+                    ) =>
                 {
                     tracing::warn!(
                         daemon_version = ?daemon_version,
@@ -3875,7 +3894,10 @@ impl DaemonClient {
             // stays alive until it exits on its own; a control daemon gets RequestUpgrade only
             // when its Hello lists RequestUpgrade and handover-v1.
             match request_upgrade_via_control(&control_dir, &stage).await {
-                Ok(ControlUpgradeOutcome::Accepted { generation_key, requested_at_unix_ms }) => {
+                Ok(ControlUpgradeOutcome::Accepted {
+                    generation_key,
+                    requested_at_unix_ms,
+                }) => {
                     tracing::info!(
                         "Daemon upgrade accepted: successor generation started as handover candidate. Invalidating cached connection."
                     );
@@ -3892,7 +3914,9 @@ impl DaemonClient {
                         policy.result_window,
                     )
                     .await;
-                    if let Some(delay) = handover_retry_delay(&result, busy_retries, policy.busy_retry_delays) {
+                    if let Some(delay) =
+                        handover_retry_delay(&result, busy_retries, policy.busy_retry_delays)
+                    {
                         busy_retries += 1;
                         tracing::warn!(
                             ?result,
@@ -3904,7 +3928,10 @@ impl DaemonClient {
                         // A late commit or another GUI may have completed this handover during
                         // the delay; asking again would only hand over to the same generation.
                         if control_reports_generation(&control_dir, &generation_key).await {
-                            tracing::info!(busy_retries, "Requested daemon generation took over; no retry needed");
+                            tracing::info!(
+                                busy_retries,
+                                "Requested daemon generation took over; no retry needed"
+                            );
                             return;
                         }
                         continue;
@@ -5729,7 +5756,11 @@ impl DaemonClient {
     ) -> Result<DaemonResponse, IpcError> {
         self.negotiated_optional_request(
             crate::daemon::protocol::PREDECESSOR_RETIRE_CAPABILITY,
-            DaemonRequest::RetirePredecessor { pid, start, confirm_sessions },
+            DaemonRequest::RetirePredecessor {
+                pid,
+                start,
+                confirm_sessions,
+            },
         )
         .await?
         .ok_or_else(predecessor_retire_unsupported)
@@ -7465,19 +7496,26 @@ mod tests {
     async fn predecessor_list_and_retire_are_refused_over_a_paired_connection() {
         let directory = tempdir().unwrap();
         let server = Arc::new(DaemonServer::new_with_paths(
-            Some(directory.path().join("config")), Some(directory.path().join("auth")),
+            Some(directory.path().join("config")),
+            Some(directory.path().join("auth")),
         ));
         let mut requests = tunnel_handshake_requests();
         requests.extend([
             DaemonRequest::ListPredecessors,
-            DaemonRequest::RetirePredecessor { pid: 4242, start: 1, confirm_sessions: vec!["s1".into()] },
+            DaemonRequest::RetirePredecessor {
+                pid: 4242,
+                start: 1,
+                confirm_sessions: vec!["s1".into()],
+            },
         ]);
         let responses = tunnel_capability_exchange(server, true, requests).await;
         assert_eq!(responses.len(), 4);
         let DaemonResponse::CapabilitiesOk { capabilities } = &responses[1] else {
             panic!("Unexpected capability reply: {:?}", responses[1]);
         };
-        assert!(!capabilities.iter().any(|c| c == crate::daemon::protocol::PREDECESSOR_RETIRE_CAPABILITY));
+        assert!(!capabilities
+            .iter()
+            .any(|c| c == crate::daemon::protocol::PREDECESSOR_RETIRE_CAPABILITY));
         for response in &responses[2..] {
             match response {
                 DaemonResponse::Error { code, .. } => {
@@ -9462,7 +9500,11 @@ mod tests {
             HandoverResult::Unknown,
             HandoverResult::Aborted(crate::daemon::handover_request::OUTCOME_ABORTED.to_string()),
         ] {
-            assert_eq!(handover_retry_delay(&settled, 0, &HANDOVER_BUSY_RETRY_DELAYS), None, "{settled:?}");
+            assert_eq!(
+                handover_retry_delay(&settled, 0, &HANDOVER_BUSY_RETRY_DELAYS),
+                None,
+                "{settled:?}"
+            );
         }
     }
 

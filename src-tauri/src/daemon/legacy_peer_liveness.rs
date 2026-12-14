@@ -63,7 +63,9 @@ impl ListingHealth {
 impl LegacyPeer {
     /// The predecessor's pid, from its socket name `legacy-<pid>-<n>.sock`.
     pub(crate) fn pid(&self) -> Option<u32> {
-        self.socket_path().file_name().and_then(|name| name.to_str())
+        self.socket_path()
+            .file_name()
+            .and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix("legacy-"))
             .and_then(|name| name.split('-').next())
             .and_then(|pid| pid.parse::<u32>().ok())
@@ -340,22 +342,39 @@ mod tests {
         let base = Instant::now();
         assert!(health.due(base));
         assert_eq!(health.failed(base), Some(0), "the first failure is logged");
-        assert!(!health.due(base), "a failed predecessor is not dialled again at once");
+        assert!(
+            !health.due(base),
+            "a failed predecessor is not dialled again at once"
+        );
 
         let second = base + LISTING_RETRY_FIRST;
         assert!(health.due(second));
-        assert_eq!(health.failed(second), None, "a repeat inside the interval is counted, not logged");
-        assert!(!health.due(second + LISTING_RETRY_FIRST), "the pause doubles");
+        assert_eq!(
+            health.failed(second),
+            None,
+            "a repeat inside the interval is counted, not logged"
+        );
+        assert!(
+            !health.due(second + LISTING_RETRY_FIRST),
+            "the pause doubles"
+        );
         assert!(health.due(second + LISTING_RETRY_FIRST * 2));
 
         for _ in 0..20 {
             assert_eq!(health.failed(second), None);
         }
         assert!(!health.due(second + LISTING_RETRY_MAX - Duration::from_millis(1)));
-        assert!(health.due(second + LISTING_RETRY_MAX), "the pause is capped");
+        assert!(
+            health.due(second + LISTING_RETRY_MAX),
+            "the pause is capped"
+        );
 
         let later = base + LISTING_WARN_INTERVAL;
-        assert_eq!(health.failed(later), Some(21), "the next warning reports what was suppressed");
+        assert_eq!(
+            health.failed(later),
+            Some(21),
+            "the next warning reports what was suppressed"
+        );
         assert!(health.succeeded(), "a recovery after failures is reported");
         assert!(health.due(later));
         assert!(!health.succeeded());
@@ -367,13 +386,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Above every platform's pid limit: `kill(pid, 0)` answers ESRCH.
         let gone = LegacyPeer::new(dir.path().join("legacy-99999999-1.sock"), Vec::new());
-        assert!(gone.confirmed_dead().await, "a vanished socket of an absent process was not proof");
+        assert!(
+            gone.confirmed_dead().await,
+            "a vanished socket of an absent process was not proof"
+        );
         assert!(gone.is_dead());
         let alive = LegacyPeer::new(
-            dir.path().join(format!("legacy-{}-1.sock", std::process::id())),
+            dir.path()
+                .join(format!("legacy-{}-1.sock", std::process::id())),
             Vec::new(),
         );
-        assert!(!alive.confirmed_dead().await, "a live process is never confirmed dead");
+        assert!(
+            !alive.confirmed_dead().await,
+            "a live process is never confirmed dead"
+        );
         assert!(!alive.is_dead());
     }
 

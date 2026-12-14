@@ -128,10 +128,26 @@ mod tests {
         let base = details();
         let cases: [(&str, fn(&mut RemoteSessionDetails), bool); 9] = [
             ("identical", |_: &mut RemoteSessionDetails| {}, true),
-            ("cursor only", |d: &mut RemoteSessionDetails| d.descriptor.remote_cursor = RemoteCursor(4096), true),
-            ("attempts only", |d: &mut RemoteSessionDetails| d.attempts = 7, true),
-            ("state", |d: &mut RemoteSessionDetails| d.state = RemoteConnectionState::Reconnecting, false),
-            ("generation", |d: &mut RemoteSessionDetails| d.generation = 2, false),
+            (
+                "cursor only",
+                |d: &mut RemoteSessionDetails| d.descriptor.remote_cursor = RemoteCursor(4096),
+                true,
+            ),
+            (
+                "attempts only",
+                |d: &mut RemoteSessionDetails| d.attempts = 7,
+                true,
+            ),
+            (
+                "state",
+                |d: &mut RemoteSessionDetails| d.state = RemoteConnectionState::Reconnecting,
+                false,
+            ),
+            (
+                "generation",
+                |d: &mut RemoteSessionDetails| d.generation = 2,
+                false,
+            ),
             (
                 "failure",
                 |d: &mut RemoteSessionDetails| {
@@ -152,17 +168,33 @@ mod tests {
                 },
                 false,
             ),
-            ("descriptor size", |d: &mut RemoteSessionDetails| d.descriptor.cols = 120, false),
-            ("descriptor request", |d: &mut RemoteSessionDetails| d.descriptor.client_request_id = "other".into(), false),
+            (
+                "descriptor size",
+                |d: &mut RemoteSessionDetails| d.descriptor.cols = 120,
+                false,
+            ),
+            (
+                "descriptor request",
+                |d: &mut RemoteSessionDetails| d.descriptor.client_request_id = "other".into(),
+                false,
+            ),
         ];
         for (name, change, expected_unchanged) in cases {
             let mut next = base.clone();
             change(&mut next);
-            assert_eq!(typed_unchanged(&base, &next), expected_unchanged, "typed: {name}");
+            assert_eq!(
+                typed_unchanged(&base, &next),
+                expected_unchanged,
+                "typed: {name}"
+            );
             assert_eq!(key(&base) == key(&next), expected_unchanged, "key: {name}");
             let mut dedup = RemoteStatusDedup::default();
             assert!(dedup.should_emit("ssh-1", key(&base)), "first: {name}");
-            assert_eq!(dedup.should_emit("ssh-1", key(&next)), !expected_unchanged, "dedup: {name}");
+            assert_eq!(
+                dedup.should_emit("ssh-1", key(&next)),
+                !expected_unchanged,
+                "dedup: {name}"
+            );
         }
     }
 
@@ -203,7 +235,10 @@ mod tests {
         let mut dedup = RemoteStatusDedup::default();
         assert!(dedup.should_emit("ssh-1", status.clone()));
         assert!(!dedup.should_emit("ssh-1", status.clone()));
-        assert!(dedup.should_emit("ssh-2", status.clone()), "sessions are independent");
+        assert!(
+            dedup.should_emit("ssh-2", status.clone()),
+            "sessions are independent"
+        );
         assert!(!dedup.should_emit("ssh-2", status.clone()));
         assert!(RemoteStatusDedup::default().should_emit("ssh-1", status));
     }

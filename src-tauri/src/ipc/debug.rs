@@ -654,7 +654,11 @@ fn traffic_summary(
     fn top(map: &HashMap<String, Traffic>, with_bytes: bool) -> (Vec<(u64, Value)>, u64) {
         let mut rows: Vec<(&String, &Traffic)> = map.iter().collect();
         rows.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(b.0)));
-        let other = rows.iter().skip(TRAFFIC_SUMMARY_TOP).map(|(_, traffic)| traffic.count).sum();
+        let other = rows
+            .iter()
+            .skip(TRAFFIC_SUMMARY_TOP)
+            .map(|(_, traffic)| traffic.count)
+            .sum();
         let listed = rows
             .into_iter()
             .take(TRAFFIC_SUMMARY_TOP)
@@ -676,7 +680,12 @@ fn traffic_summary(
     let emit_bytes = emits.values().map(|t| t.bytes).sum::<u64>();
     let invoke_count = invokes.values().map(|t| t.count).sum::<u64>();
     loop {
-        let rows = |listed: &[(u64, Value)]| listed.iter().map(|(_, row)| row.clone()).collect::<Vec<_>>();
+        let rows = |listed: &[(u64, Value)]| {
+            listed
+                .iter()
+                .map(|(_, row)| row.clone())
+                .collect::<Vec<_>>()
+        };
         let details = serde_json::json!({
             "intervalMs": interval_ms,
             "emitCount": emit_count,
@@ -1130,14 +1139,32 @@ mod tests {
     fn traffic_summary_survives_sanitization_and_persists_in_release() {
         let mut emits = HashMap::new();
         for index in 0..40 {
-            emits.insert(format!("event_with_a_fairly_long_name_{index:02}"), Traffic { count: index, bytes: 1 << 20 });
+            emits.insert(
+                format!("event_with_a_fairly_long_name_{index:02}"),
+                Traffic {
+                    count: index,
+                    bytes: 1 << 20,
+                },
+            );
         }
         let summary = traffic_summary(30_000, &emits, &HashMap::new()).expect("a summary");
         let details = sanitize_switch_debug_details(WEBVIEW_TRAFFIC_EVENT, &summary["details"]);
-        assert_eq!(details, summary["details"], "every summary key is allowlisted");
-        assert_eq!(details["emits"].as_array().map(Vec::len), Some(TRAFFIC_SUMMARY_TOP));
-        assert_eq!(details["emits"][0]["name"], "event_with_a_fairly_long_name_39");
-        assert_eq!(details["otherEmitCount"], (0..40 - TRAFFIC_SUMMARY_TOP as u64).sum::<u64>());
+        assert_eq!(
+            details, summary["details"],
+            "every summary key is allowlisted"
+        );
+        assert_eq!(
+            details["emits"].as_array().map(Vec::len),
+            Some(TRAFFIC_SUMMARY_TOP)
+        );
+        assert_eq!(
+            details["emits"][0]["name"],
+            "event_with_a_fairly_long_name_39"
+        );
+        assert_eq!(
+            details["otherEmitCount"],
+            (0..40 - TRAFFIC_SUMMARY_TOP as u64).sum::<u64>()
+        );
         assert_eq!(details["otherInvokeCount"], 0);
         assert_eq!(details["truncated"], true);
         assert!(serde_json::to_string(&summary).unwrap().len() < MAX_ENTRY_BYTES);
@@ -1151,16 +1178,39 @@ mod tests {
         let mut emits = HashMap::new();
         let mut invokes = HashMap::new();
         for index in 0..TRAFFIC_SUMMARY_TOP as u64 {
-            emits.insert(long("emit", index), Traffic { count: index + 1, bytes: u64::MAX / 64 });
-            invokes.insert(long("invoke", index), Traffic { count: index + 1, bytes: 0 });
+            emits.insert(
+                long("emit", index),
+                Traffic {
+                    count: index + 1,
+                    bytes: u64::MAX / 64,
+                },
+            );
+            invokes.insert(
+                long("invoke", index),
+                Traffic {
+                    count: index + 1,
+                    bytes: 0,
+                },
+            );
         }
         let summary = traffic_summary(u64::MAX, &emits, &invokes).expect("a summary");
         let details = sanitize_switch_debug_details(WEBVIEW_TRAFFIC_EVENT, &summary["details"]);
-        assert_eq!(details, summary["details"], "every summary key is allowlisted");
-        assert_eq!(details["truncated"], true, "rows were folded to fit the budget");
+        assert_eq!(
+            details, summary["details"],
+            "every summary key is allowlisted"
+        );
+        assert_eq!(
+            details["truncated"], true,
+            "rows were folded to fit the budget"
+        );
         let listed = |key: &str| -> (usize, u64) {
             let rows = details[key].as_array().expect("rows");
-            (rows.len(), rows.iter().map(|row| row["count"].as_u64().expect("count")).sum())
+            (
+                rows.len(),
+                rows.iter()
+                    .map(|row| row["count"].as_u64().expect("count"))
+                    .sum(),
+            )
         };
         let (emit_rows, listed_emits) = listed("emits");
         let (invoke_rows, listed_invokes) = listed("invokes");
@@ -1168,7 +1218,11 @@ mod tests {
         let total: u64 = (1..=TRAFFIC_SUMMARY_TOP as u64).sum();
         assert_eq!(details["emitCount"], total);
         assert_eq!(details["invokeCount"], total);
-        assert_eq!(listed_emits + details["otherEmitCount"].as_u64().unwrap(), total, "emit counts conserved");
+        assert_eq!(
+            listed_emits + details["otherEmitCount"].as_u64().unwrap(),
+            total,
+            "emit counts conserved"
+        );
         assert_eq!(
             listed_invokes + details["otherInvokeCount"].as_u64().unwrap(),
             total,
@@ -1177,7 +1231,9 @@ mod tests {
         assert!(details.to_string().len() <= TRAFFIC_DETAILS_BUDGET_BYTES);
 
         // The widest envelope the native sink can wrap it in must still be written.
-        let _slots = SINK_METRICS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _slots = SINK_METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let drops_before = debug_sink_drop_count();
         let root = tempfile::tempdir().expect("owned sink root");
         let entry = SwitchDebugEntry {
@@ -1188,14 +1244,26 @@ mod tests {
             details: details.clone(),
         };
         let file_name = switch_debug_file_for_event(WEBVIEW_TRAFFIC_EVENT);
-        append_switch_debug_entry(root.path(), file_name, &entry).expect("the summary is persisted");
-        assert_eq!(debug_sink_drop_count(), drops_before, "the size cap dropped nothing");
-        let text = std::fs::read_to_string(switch_debug_path(root.path(), file_name)).expect("read sink");
-        let written: Vec<SwitchDebugEntry> =
-            text.lines().map(|line| serde_json::from_str(line).expect("JSONL record")).collect();
+        append_switch_debug_entry(root.path(), file_name, &entry)
+            .expect("the summary is persisted");
+        assert_eq!(
+            debug_sink_drop_count(),
+            drops_before,
+            "the size cap dropped nothing"
+        );
+        let text =
+            std::fs::read_to_string(switch_debug_path(root.path(), file_name)).expect("read sink");
+        let written: Vec<SwitchDebugEntry> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSONL record"))
+            .collect();
         assert_eq!(written.len(), 1, "exactly the one summary line");
         assert_eq!(
-            (written[0].event.as_str(), written[0].sequence, &written[0].details),
+            (
+                written[0].event.as_str(),
+                written[0].sequence,
+                &written[0].details
+            ),
             (WEBVIEW_TRAFFIC_EVENT, u64::MAX, &details)
         );
         close_cached_switch_debug_files();
@@ -1215,9 +1283,13 @@ mod tests {
                 "codes": [{ "code": "TIMEOUT", "count": 2 }],
             }],
         });
-        assert_eq!(sanitize_switch_debug_details("app.perf.recovery", &details), details);
+        assert_eq!(
+            sanitize_switch_debug_details("app.perf.recovery", &details),
+            details
+        );
         assert!(should_persist_to_disk_entry(false, "app.perf.recovery"));
-        let error_object = serde_json::json!({ "error": { "code": "timeout", "message": "secret" } });
+        let error_object =
+            serde_json::json!({ "error": { "code": "timeout", "message": "secret" } });
         assert_eq!(
             sanitize_switch_debug_details("x", &error_object),
             serde_json::json!({ "errorCode": "TIMEOUT" }),
@@ -1488,7 +1560,9 @@ mod pane_liveness_diagnostics_tests {
 
     #[test]
     fn pane_liveness_diagnostics_sink_concurrency_and_drop_accounting() {
-        let _slots = SINK_METRICS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _slots = SINK_METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         reset_debug_sink_metrics_for_test();
         let mut guards = Vec::new();
         for _ in 0..MAX_CONCURRENT_SINK_TASKS {
@@ -1516,7 +1590,9 @@ mod pane_liveness_diagnostics_tests {
 
     #[test]
     fn pane_liveness_diagnostics_entry_size_bound() {
-        let _slots = SINK_METRICS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _slots = SINK_METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         reset_debug_sink_metrics_for_test();
         let root = tempfile::tempdir().expect("owned sink root");
         let valid_entry = SwitchDebugEntry {
@@ -1546,14 +1622,18 @@ mod pane_liveness_diagnostics_tests {
     #[cfg(feature = "desktop")]
     #[test]
     fn switch_debug_log_batch_rejects_oversize_and_keeps_order() {
-        let _slots = SINK_METRICS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _slots = SINK_METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let root = tempfile::tempdir().expect("owned sink root");
         let operation_id = format!("switch-debug-batch-{}", uuid::Uuid::new_v4());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let _hook = {
             let seen = Arc::clone(&seen);
             set_scoped_sink_for_operation(&operation_id, move |entry| {
-                seen.lock().unwrap_or_else(|p| p.into_inner()).push(entry.sequence);
+                seen.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(entry.sequence);
             })
         };
         let event = "terminal.surface.presented";
@@ -1583,7 +1663,10 @@ mod pane_liveness_diagnostics_tests {
                 "entries": oversize,
             }))
         );
-        assert!(seen.lock().unwrap().is_empty(), "a refused batch persists nothing");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "a refused batch persists nothing"
+        );
 
         let count = MAX_SWITCH_DEBUG_BATCH_ENTRIES as u64;
         tauri::async_runtime::block_on(log_switch_debug_entries(
@@ -1592,7 +1675,11 @@ mod pane_liveness_diagnostics_tests {
         ))
         .expect("batch at the limit persists");
         let expected: Vec<u64> = (1..=count).collect();
-        assert_eq!(*seen.lock().unwrap(), expected, "scoped sink sees batch order");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            expected,
+            "scoped sink sees batch order"
+        );
         let text = std::fs::read_to_string(switch_debug_path(
             root.path(),
             switch_debug_file_for_event(event),

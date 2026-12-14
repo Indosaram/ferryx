@@ -660,7 +660,10 @@ mod tests {
 
         retained.seal();
         let sealed = retained.text.back().unwrap();
-        assert!(sealed.bytes.capacity() < capacity_before, "sealing shrinks the open record");
+        assert!(
+            sealed.bytes.capacity() < capacity_before,
+            "sealing shrinks the open record"
+        );
         assert!(sealed.bytes.capacity() < 2 * sealed.bytes.len());
         assert_eq!(retained.replay(), chunk.repeat(4));
     }

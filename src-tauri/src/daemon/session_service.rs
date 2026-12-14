@@ -3129,7 +3129,8 @@ impl DaemonSessionService {
         let mut released_locally = false;
         let mut last_checkpointed: Option<DurableRemoteSession> =
             initial_checkpointed.map(|durable| durable.checkpoint_key());
-        let mut last_sent_status: Option<crate::terminal::remote_status_key::RemoteStatusKey> = None;
+        let mut last_sent_status: Option<crate::terminal::remote_status_key::RemoteStatusKey> =
+            None;
         tokio::spawn(async move {
             loop {
                 let details = rx.borrow_and_update().clone();
@@ -3265,21 +3266,30 @@ impl DaemonSessionService {
                 // `rx` wakes on every output read; the event carries no cursor, so it is sent only
                 // when its own fields changed.
                 let status_key = crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
-                    &details.state, details.generation, &details.failure, &details.replay_gap,
+                    &details.state,
+                    details.generation,
+                    &details.failure,
+                    &details.replay_gap,
                     &serde_json::Value::Null,
                 );
                 if last_sent_status.as_ref() == Some(&status_key) {
-                    crate::daemon::perf_counters::increment(crate::daemon::perf_counters::Counter::RemoteEventStatusSuppressed);
+                    crate::daemon::perf_counters::increment(
+                        crate::daemon::perf_counters::Counter::RemoteEventStatusSuppressed,
+                    );
                 } else {
                     let _ = tx.send(DaemonRemoteEvent { event: "terminal_remote_status".into(), payload: serde_json::json!({"sessionId":details.descriptor.backend_session_id,"state":details.state,"generation":details.generation,"failure":details.failure,"replayGap":details.replay_gap}) });
                     last_sent_status = Some(status_key);
                 }
                 if details.state == crate::terminal::remote::RemoteConnectionState::Disconnected {
-                    if let (Some(manager), Some(terminals)) = (handover.upgrade(), terminals.upgrade()) {
+                    if let (Some(manager), Some(terminals)) =
+                        (handover.upgrade(), terminals.upgrade())
+                    {
                         manager.check_retirement_if_empty(&terminals);
                     }
                     #[cfg(test)]
-                    if let Some(barrier) = &barrier { barrier.checkpoint("disconnected_checked").await; }
+                    if let Some(barrier) = &barrier {
+                        barrier.checkpoint("disconnected_checked").await;
+                    }
                 }
                 if rx.changed().await.is_err() {
                     // The entry's sender dropped: either the session was cooperatively

@@ -598,7 +598,8 @@ impl LegacyPeer {
         session_id: &str,
         after_sequence: Option<u64>,
     ) -> Result<SessionAttachment, String> {
-        let (snapshot, mut reader, write_half) = self.request_attach(session_id, after_sequence).await?;
+        let (snapshot, mut reader, write_half) =
+            self.request_attach(session_id, after_sequence).await?;
         let (tx, rx) = broadcast::channel(2048);
 
         tokio::spawn(async move {
@@ -680,7 +681,14 @@ impl LegacyPeer {
         &self,
         session_id: &str,
         after_sequence: Option<u64>,
-    ) -> Result<(AttachmentSnapshot, BufReader<LegacyReadHalf>, LegacyWriteHalf), String> {
+    ) -> Result<
+        (
+            AttachmentSnapshot,
+            BufReader<LegacyReadHalf>,
+            LegacyWriteHalf,
+        ),
+        String,
+    > {
         let (mut reader, mut write_half) = self.connect_and_handshake().await?;
 
         let mut line = String::new();
@@ -720,7 +728,11 @@ impl LegacyPeer {
             } => {
                 crate::daemon::perf_counters::note_legacy_attach_snapshot(
                     session_id,
-                    history.len() + history_segments.iter().map(|segment| segment.bytes.len()).sum::<usize>(),
+                    history.len()
+                        + history_segments
+                            .iter()
+                            .map(|segment| segment.bytes.len())
+                            .sum::<usize>(),
                 );
                 let segments = history_segments
                     .into_iter()
@@ -805,14 +817,15 @@ impl LegacyPeer {
                         }) => {
                             let status = RemoteRecoveryStatus { state, generation };
                             if last.as_ref() == Some(&status) {
-                                crate::daemon::perf_counters::increment(crate::daemon::perf_counters::Counter::LegacyStatusSuppressed);
+                                crate::daemon::perf_counters::increment(
+                                    crate::daemon::perf_counters::Counter::LegacyStatusSuppressed,
+                                );
                                 continue;
                             }
-                            crate::daemon::perf_counters::increment(crate::daemon::perf_counters::Counter::LegacyStatusForwarded);
-                            return Some((
-                                status.clone(),
-                                (reader, write, Some(status)),
-                            ));
+                            crate::daemon::perf_counters::increment(
+                                crate::daemon::perf_counters::Counter::LegacyStatusForwarded,
+                            );
+                            return Some((status.clone(), (reader, write, Some(status))));
                         }
                         Ok(DaemonStreamMessage::Exit { .. }) | Err(_) => return None,
                         _ => {}
@@ -884,7 +897,9 @@ impl SessionRouter {
     /// Stops routing to a predecessor that no longer holds any session: a retired generation, or
     /// one proven dead whose last route was dropped.
     pub(crate) fn remove_legacy_peer(&self, peer: &Arc<LegacyPeer>) {
-        self.legacy_peers.write().retain(|known| !Arc::ptr_eq(known, peer));
+        self.legacy_peers
+            .write()
+            .retain(|known| !Arc::ptr_eq(known, peer));
     }
 
     /// Drops `session_id` from the route of `peer`, a predecessor proven dead, persists the route,
@@ -1475,7 +1490,10 @@ mod dead_peer_listing_tests {
     const EXITED_PID: u32 = 99_999_999;
 
     fn socket_dir() -> tempfile::TempDir {
-        let dir = tempfile::Builder::new().prefix("fx").tempdir_in("/tmp").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("fx")
+            .tempdir_in("/tmp")
+            .unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }
@@ -1496,7 +1514,10 @@ mod dead_peer_listing_tests {
 
         assert!(router.list_sessions().await.is_empty());
         assert!(peer.is_dead());
-        assert!(router.legacy_peers().is_empty(), "an exited predecessor routing nothing stays routed");
+        assert!(
+            router.legacy_peers().is_empty(),
+            "an exited predecessor routing nothing stays routed"
+        );
     }
 
     #[tokio::test]
@@ -1513,7 +1534,9 @@ mod dead_peer_listing_tests {
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         assert_eq!(router.list_sessions().await, vec!["orphan".to_string()]);
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err(),
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
             "a dead predecessor was dialled again"
         );
         // Retained recovery restores or drops the id; until then the route stays.
@@ -1521,23 +1544,39 @@ mod dead_peer_listing_tests {
     }
 
     #[tokio::test]
-    async fn an_unreachable_live_predecessor_keeps_its_routes_listed_and_is_not_dialled_until_its_backoff_passes() {
+    async fn an_unreachable_live_predecessor_keeps_its_routes_listed_and_is_not_dialled_until_its_backoff_passes(
+    ) {
         let dir = socket_dir();
         let router = router();
         // This test process is alive, so its missing socket does not prove the predecessor gone.
-        let path = dir.path().join(format!("legacy-{}-3.sock", std::process::id()));
+        let path = dir
+            .path()
+            .join(format!("legacy-{}-3.sock", std::process::id()));
         let peer = Arc::new(LegacyPeer::new(path.clone(), vec!["kept".into()]));
         router.add_legacy_peer(Arc::clone(&peer));
 
-        assert_eq!(router.list_sessions().await, vec!["kept".to_string()], "a failed listing hid a live predecessor's session");
+        assert_eq!(
+            router.list_sessions().await,
+            vec!["kept".to_string()],
+            "a failed listing hid a live predecessor's session"
+        );
         assert!(!peer.is_dead());
-        assert!(!peer.listing_due(std::time::Instant::now()), "the next listing would dial it again at once");
+        assert!(
+            !peer.listing_due(std::time::Instant::now()),
+            "the next listing would dial it again at once"
+        );
 
         // During the backoff the route answers, and nothing dials the predecessor.
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        assert_eq!(router.list_sessions().await, vec!["kept".to_string()], "a backoff listing hid a live predecessor's session");
+        assert_eq!(
+            router.list_sessions().await,
+            vec!["kept".to_string()],
+            "a backoff listing hid a live predecessor's session"
+        );
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err(),
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
             "a predecessor in backoff was dialled"
         );
         assert_eq!(router.legacy_peers().len(), 1);
@@ -1555,31 +1594,61 @@ mod attach_snapshot_tests {
 
     #[tokio::test]
     async fn legacy_attach_stream_is_not_counted_when_the_predecessor_cannot_be_reached() {
-        let socket_dir = tempfile::Builder::new().prefix("fx").tempdir_in("/tmp").unwrap();
-        std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let peer = LegacyPeer::new(socket_dir.path().join("missing.sock"), vec!["stream-unreachable".into()]);
+        let socket_dir = tempfile::Builder::new()
+            .prefix("fx")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let peer = LegacyPeer::new(
+            socket_dir.path().join("missing.sock"),
+            vec!["stream-unreachable".into()],
+        );
         let hub = Arc::new(AgentStateHub::default());
         let states = hub.subscribe("stream-unreachable");
         let (_client, mut writer) = tokio::io::duplex(64);
         let (_input, mut reader) = tokio::io::duplex(64);
         let result = peer
-            .attach_and_stream("stream-unreachable", None, &mut writer, &mut reader, states, hub)
+            .attach_and_stream(
+                "stream-unreachable",
+                None,
+                &mut writer,
+                &mut reader,
+                states,
+                hub,
+            )
             .await;
-        assert!(result.is_err(), "a missing predecessor socket must fail the attach");
-        assert_eq!(crate::daemon::perf_counters::attaches_for_test("stream-unreachable"), 0);
+        assert!(
+            result.is_err(),
+            "a missing predecessor socket must fail the attach"
+        );
+        assert_eq!(
+            crate::daemon::perf_counters::attaches_for_test("stream-unreachable"),
+            0
+        );
     }
 
     #[tokio::test]
-    async fn daemon_session_service_snapshot_uses_attach_snapshot_and_closes_the_legacy_connection() {
-        let socket_dir = tempfile::Builder::new().prefix("fx").tempdir_in("/tmp").unwrap();
-        std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    async fn daemon_session_service_snapshot_uses_attach_snapshot_and_closes_the_legacy_connection()
+    {
+        let socket_dir = tempfile::Builder::new()
+            .prefix("fx")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
         let socket_path = socket_dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket_path).unwrap();
         let predecessor = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (read, mut write) = stream.into_split();
             let mut lines = BufReader::new(read).lines();
-            assert!(lines.next_line().await.unwrap().unwrap().contains("handshake"));
+            assert!(lines
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("handshake"));
             write
                 .write_all(b"{\"type\":\"handshakeOk\",\"version\":6,\"pid\":1,\"epoch\":1}\n")
                 .await
@@ -1607,7 +1676,10 @@ mod attach_snapshot_tests {
         );
         daemon
             .session_router
-            .add_legacy_peer(Arc::new(LegacyPeer::new(socket_path, vec!["legacy-screen".into()])));
+            .add_legacy_peer(Arc::new(LegacyPeer::new(
+                socket_path,
+                vec!["legacy-screen".into()],
+            )));
 
         let snapshot = RemoteSessionBackend::snapshot_with_sequence(
             daemon.session_service.as_ref(),
@@ -1627,7 +1699,9 @@ mod attach_snapshot_tests {
         assert_eq!(after_ack, None, "the caller sent more after AttachOk");
         // One connection only: no second attach was opened for a stream.
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err(),
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
             "a second legacy connection was opened"
         );
     }
@@ -1744,7 +1818,10 @@ mod legacy_recovery_tests {
 
     /// Fake predecessor: answers handshakes, `RemoteSessionDetails` with a live session, and an
     /// `Attach` with `attachOk` followed by `frames`.
-    fn fake_predecessor(listener: UnixListener, frames: Vec<String>) -> tokio::task::JoinHandle<()> {
+    fn fake_predecessor(
+        listener: UnixListener,
+        frames: Vec<String>,
+    ) -> tokio::task::JoinHandle<()> {
         let details: crate::terminal::remote::RemoteSessionDetails = serde_json::from_value(serde_json::json!({
             "descriptor": {
                 "backendSessionId": "s",
@@ -1762,7 +1839,9 @@ mod legacy_recovery_tests {
         .unwrap();
         tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else { return };
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
                 let frames = frames.clone();
                 let details_line = details_line.clone();
                 tokio::spawn(async move {
@@ -1771,7 +1850,8 @@ mod legacy_recovery_tests {
                     while let Ok(Some(line)) = lines.next_line().await {
                         let mut reply = match serde_json::from_str::<DaemonRequest>(&line) {
                             Ok(DaemonRequest::Handshake { .. }) => {
-                                "{\"type\":\"handshakeOk\",\"version\":3,\"pid\":1,\"epoch\":1}".to_string()
+                                "{\"type\":\"handshakeOk\",\"version\":3,\"pid\":1,\"epoch\":1}"
+                                    .to_string()
                             }
                             Ok(DaemonRequest::RemoteSessionDetails { .. }) => details_line.clone(),
                             Ok(DaemonRequest::Attach { .. }) => {
@@ -1799,7 +1879,8 @@ mod legacy_recovery_tests {
         let null = serde_json::Value::Null;
         let failure = serde_json::json!({"kind":"transport","message":"reset"});
         let output = |sequence: u64| {
-            serde_json::json!({"type":"output","sessionId":"s","sequence":sequence,"data":"eA=="}).to_string()
+            serde_json::json!({"type":"output","sessionId":"s","sequence":sequence,"data":"eA=="})
+                .to_string()
         };
         let mut frames = Vec::new();
         for cursor in 0..500u64 {
@@ -1815,12 +1896,19 @@ mod legacy_recovery_tests {
             // Never read: exit ends the stream.
             status("expired", 3, 504, null),
         ]);
-        let dir = tempfile::Builder::new().prefix("fx").tempdir_in("/tmp").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("fx")
+            .tempdir_in("/tmp")
+            .unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.path().join("daemon.sock");
         let predecessor = fake_predecessor(UnixListener::bind(&path).unwrap(), frames);
         let peer = LegacyPeer::new(path, vec!["s".into()]);
-        let stream = peer.recovery("s").await.unwrap().expect("a live predecessor session has a recovery stream");
+        let stream = peer
+            .recovery("s")
+            .await
+            .unwrap()
+            .expect("a live predecessor session has a recovery stream");
         let statuses: Vec<RemoteRecoveryStatus> =
             tokio::time::timeout(Duration::from_secs(10), stream.collect())
                 .await
@@ -1828,9 +1916,18 @@ mod legacy_recovery_tests {
         assert_eq!(
             statuses,
             vec![
-                RemoteRecoveryStatus { state: S::Connected, generation: 1 },
-                RemoteRecoveryStatus { state: S::Reconnecting, generation: 1 },
-                RemoteRecoveryStatus { state: S::Reconnecting, generation: 2 },
+                RemoteRecoveryStatus {
+                    state: S::Connected,
+                    generation: 1
+                },
+                RemoteRecoveryStatus {
+                    state: S::Reconnecting,
+                    generation: 1
+                },
+                RemoteRecoveryStatus {
+                    state: S::Reconnecting,
+                    generation: 2
+                },
             ]
         );
         predecessor.abort();

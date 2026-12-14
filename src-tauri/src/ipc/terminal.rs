@@ -505,12 +505,20 @@ pub fn start_managed_pump_token<R: Runtime>(
                                 descriptor,
                                 ..
                             }) => {
-                                let key = crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
-                                    &state, generation, &failure, &replay_gap, &descriptor,
-                                );
+                                let key =
+                                    crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
+                                        &state,
+                                        generation,
+                                        &failure,
+                                        &replay_gap,
+                                        &descriptor,
+                                    );
                                 if remote_status.should_emit(&session_id_clone, key) {
                                     let payload = serde_json::json!({"sessionId":session_id_clone,"state":state,"generation":generation,"failure":failure,"replayGap":replay_gap,"descriptor":descriptor});
-                                    crate::ipc::debug::record_webview_emit("terminal_remote_status", &payload);
+                                    crate::ipc::debug::record_webview_emit(
+                                        "terminal_remote_status",
+                                        &payload,
+                                    );
                                     let _ = app.emit("terminal_remote_status", payload);
                                 }
                             }
@@ -597,7 +605,11 @@ pub fn start_managed_pump_token<R: Runtime>(
                     ..
                 }) => {
                     let key = crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
-                        &state, generation, &failure, &replay_gap, &descriptor,
+                        &state,
+                        generation,
+                        &failure,
+                        &replay_gap,
+                        &descriptor,
                     );
                     if remote_status.should_emit(&session_id_clone, key) {
                         let payload = serde_json::json!({"sessionId":session_id_clone,"state":state,"generation":generation,"failure":failure,"replayGap":replay_gap,"descriptor":descriptor});

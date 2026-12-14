@@ -423,7 +423,11 @@ mod tests {
             );
             protocol::send_frame(keeper.as_raw_fd(), &error).unwrap();
         });
-        let mut client = HandoffClient { stream: ours, next_sequence: 0, capabilities: Vec::new() };
+        let mut client = HandoffClient {
+            stream: ours,
+            next_sequence: 0,
+            capabilities: Vec::new(),
+        };
         let error = client.call(Kind::Hello, json!({})).unwrap_err();
         peer.join().unwrap();
         error
@@ -438,10 +442,19 @@ mod tests {
     #[test]
     fn an_error_frame_for_another_request_is_a_protocol_error() {
         for (label, error) in [
-            ("another request", refused_with(|_| uuid::Uuid::new_v4().to_string())),
-            ("no request", refused_with(|_| protocol::NO_REQUEST_ID.to_owned())),
+            (
+                "another request",
+                refused_with(|_| uuid::Uuid::new_v4().to_string()),
+            ),
+            (
+                "no request",
+                refused_with(|_| protocol::NO_REQUEST_ID.to_owned()),
+            ),
         ] {
-            assert!(matches!(error, HandoffError::Protocol(_)), "{label}: {error}");
+            assert!(
+                matches!(error, HandoffError::Protocol(_)),
+                "{label}: {error}"
+            );
         }
     }
 }

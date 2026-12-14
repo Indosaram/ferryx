@@ -1671,7 +1671,10 @@ mod tests {
             (Duration::from_secs(20), false)
         );
         clear_machine_offline(origin, machine);
-        assert_eq!(offline_gate_update(None), (MACHINE_OFFLINE_INITIAL_PAUSE, true));
+        assert_eq!(
+            offline_gate_update(None),
+            (MACHINE_OFFLINE_INITIAL_PAUSE, true)
+        );
     }
 
     /// Two outages separated by an idle gap with no allocation at all are two streaks: once the

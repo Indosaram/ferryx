@@ -5858,16 +5858,25 @@ impl NativeTerminalSurfaceHostState {
                         descriptor,
                         ..
                     } => {
-                        with_session_owned_by(&sessions, &session_id_owned, (pump_generation, &slot), |sess| {
-                            sess.is_remote = true;
-                            sess.remote_generation = Some(generation);
-                            sess.terminal.set_remote_generation(Some(generation));
-                        });
+                        with_session_owned_by(
+                            &sessions,
+                            &session_id_owned,
+                            (pump_generation, &slot),
+                            |sess| {
+                                sess.is_remote = true;
+                                sess.remote_generation = Some(generation);
+                                sess.terminal.set_remote_generation(Some(generation));
+                            },
+                        );
                         remote_gen_notify_pump.notify_waiters();
                         let changed = remote_status_pump.lock().should_emit(
                             &session_id_owned,
                             crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
-                                &state, generation, &failure, &replay_gap, &descriptor,
+                                &state,
+                                generation,
+                                &failure,
+                                &replay_gap,
+                                &descriptor,
                             ),
                         );
                         if let Some(app) = app_handle.as_ref().filter(|_| changed) {
@@ -6022,14 +6031,21 @@ impl NativeTerminalSurfaceHostState {
                                                 &serde_json::Value::Null, &serde_json::Value::Null,
                                             ),
                                         );
-                                        if let Some(app) = app_handle_for_writer.as_ref().filter(|_| changed) {
-                                            let _ = emit_to_session_owner(app, &id, "terminal_remote_status", serde_json::json!({
-                                                "sessionId": id,
-                                                "state": "disconnected",
-                                                "generation": target_gen,
-                                                "replayGap": null,
-                                                "failure": failure,
-                                            }));
+                                        if let Some(app) =
+                                            app_handle_for_writer.as_ref().filter(|_| changed)
+                                        {
+                                            let _ = emit_to_session_owner(
+                                                app,
+                                                &id,
+                                                "terminal_remote_status",
+                                                serde_json::json!({
+                                                    "sessionId": id,
+                                                    "state": "disconnected",
+                                                    "generation": target_gen,
+                                                    "replayGap": null,
+                                                    "failure": failure,
+                                                }),
+                                            );
                                         }
                                         break;
                                     }
@@ -9315,7 +9331,12 @@ mod tests {
             replay_gap: None,
             descriptor: Some(serde_json::json!({ "hostId": "h", "remoteCursor": cursor })),
         };
-        for frame in [status(4, "1"), status(4, "1"), status(4, "2"), status(5, "2")] {
+        for frame in [
+            status(4, "1"),
+            status(4, "1"),
+            status(4, "2"),
+            status(5, "2"),
+        ] {
             harness._output.send(frame).await.unwrap();
         }
         for expected in [4, 5] {
@@ -9324,7 +9345,10 @@ mod tests {
                 .expect("native pump must forward each changed status")
                 .unwrap();
             let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
-            assert_eq!(payload["generation"], expected, "repeats of generation 4 must not be emitted");
+            assert_eq!(
+                payload["generation"], expected,
+                "repeats of generation 4 must not be emitted"
+            );
         }
         harness._app.unlisten(listener);
     }

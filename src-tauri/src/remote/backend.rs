@@ -519,7 +519,10 @@ mod recovery_stream_tests {
         let mut stream = recovery_stream(rx);
         assert_eq!(
             stream.next().now_or_never(),
-            Some(Some(RemoteRecoveryStatus { state: RemoteConnectionState::Connected, generation: 1 })),
+            Some(Some(RemoteRecoveryStatus {
+                state: RemoteConnectionState::Connected,
+                generation: 1
+            })),
             "the first status is always yielded"
         );
         // What `notify_output` does to the `updates` watch on every output read.
@@ -535,10 +538,17 @@ mod recovery_stream_tests {
         updates.send_modify(|details| details.generation = 2);
         assert_eq!(
             stream.next().now_or_never(),
-            Some(Some(RemoteRecoveryStatus { state: RemoteConnectionState::Connected, generation: 2 })),
+            Some(Some(RemoteRecoveryStatus {
+                state: RemoteConnectionState::Connected,
+                generation: 2
+            })),
         );
         assert!(stream.next().now_or_never().is_none());
         drop(updates);
-        assert_eq!(stream.next().now_or_never(), Some(None), "the stream ends with its session");
+        assert_eq!(
+            stream.next().now_or_never(),
+            Some(None),
+            "the stream ends with its session"
+        );
     }
 }

@@ -109,13 +109,27 @@ async fn retained_recovery_keeps_route_when_predecessor_process_is_alive() {
 async fn retained_recovery_drops_an_unrestorable_route_to_a_dead_predecessor_without_spawning() {
     let (dir, daemon) = fixture();
     persist_ssh(&daemon, "unrelated-ssh");
-    daemon.session_router.add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(dead_socket(dir.path()), vec!["missing".into()])));
+    daemon
+        .session_router
+        .add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
+            dead_socket(dir.path()),
+            vec!["missing".into()],
+        )));
 
-    let result = request(&daemon, DaemonRequest::RetryRemoteSession { session_id: "missing".into() }).await;
+    let result = request(
+        &daemon,
+        DaemonRequest::RetryRemoteSession {
+            session_id: "missing".into(),
+        },
+    )
+    .await;
 
     assert!(matches!(result, DaemonResponse::Error { .. }));
     assert!(daemon.terminal_service.list_sessions().is_empty());
-    assert!(daemon.session_router.find_legacy_peer_for_session("missing").is_none());
+    assert!(daemon
+        .session_router
+        .find_legacy_peer_for_session("missing")
+        .is_none());
     assert!(daemon.session_router.legacy_peers().is_empty());
 }
 
@@ -127,13 +141,27 @@ async fn retained_recovery_keeps_the_route_when_the_record_table_is_corrupt() {
     let table = daemon.remote_sessions_path.clone();
     std::fs::create_dir_all(table.parent().unwrap()).unwrap();
     std::fs::write(&table, b"{ not a session table").unwrap();
-    daemon.session_router.add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(dead_socket(dir.path()), vec!["retained-ssh".into()])));
+    daemon
+        .session_router
+        .add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
+            dead_socket(dir.path()),
+            vec!["retained-ssh".into()],
+        )));
 
-    let result = request(&daemon, DaemonRequest::RetryRemoteSession { session_id: "retained-ssh".into() }).await;
+    let result = request(
+        &daemon,
+        DaemonRequest::RetryRemoteSession {
+            session_id: "retained-ssh".into(),
+        },
+    )
+    .await;
 
     assert!(matches!(result, DaemonResponse::Error { .. }));
     assert!(daemon.terminal_service.list_sessions().is_empty());
-    assert!(daemon.session_router.find_legacy_peer_for_session("retained-ssh").is_some());
+    assert!(daemon
+        .session_router
+        .find_legacy_peer_for_session("retained-ssh")
+        .is_some());
     assert_eq!(daemon.session_router.legacy_peers().len(), 1);
 }
 
@@ -145,13 +173,27 @@ async fn retained_recovery_drops_the_route_when_the_record_table_was_never_writt
     let table = daemon.remote_sessions_path.clone();
     std::fs::create_dir_all(table.parent().unwrap()).unwrap();
     assert!(!table.exists());
-    daemon.session_router.add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(dead_socket(dir.path()), vec!["retained-ssh".into()])));
+    daemon
+        .session_router
+        .add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
+            dead_socket(dir.path()),
+            vec!["retained-ssh".into()],
+        )));
 
-    let result = request(&daemon, DaemonRequest::RetryRemoteSession { session_id: "retained-ssh".into() }).await;
+    let result = request(
+        &daemon,
+        DaemonRequest::RetryRemoteSession {
+            session_id: "retained-ssh".into(),
+        },
+    )
+    .await;
 
     assert!(matches!(result, DaemonResponse::Error { .. }));
     assert!(daemon.terminal_service.list_sessions().is_empty());
-    assert!(daemon.session_router.find_legacy_peer_for_session("retained-ssh").is_none());
+    assert!(daemon
+        .session_router
+        .find_legacy_peer_for_session("retained-ssh")
+        .is_none());
     assert!(daemon.session_router.legacy_peers().is_empty());
 }
 
@@ -161,18 +203,33 @@ async fn retained_recovery_drops_the_route_when_the_record_table_was_never_writt
 async fn retained_recovery_hands_an_unrestorable_id_to_the_next_generation_in_a_chain() {
     let (dir, daemon) = fixture();
     persist_ssh(&daemon, "unrelated-ssh");
-    let first = Arc::new(crate::daemon::proxy::LegacyPeer::new(dead_socket(dir.path()), vec!["chained".into()]));
-    let second = Arc::new(crate::daemon::proxy::LegacyPeer::new(dead_socket(dir.path()), vec!["chained".into()]));
+    let first = Arc::new(crate::daemon::proxy::LegacyPeer::new(
+        dead_socket(dir.path()),
+        vec!["chained".into()],
+    ));
+    let second = Arc::new(crate::daemon::proxy::LegacyPeer::new(
+        dead_socket(dir.path()),
+        vec!["chained".into()],
+    ));
     daemon.session_router.add_legacy_peer(Arc::clone(&first));
     daemon.session_router.add_legacy_peer(Arc::clone(&second));
 
-    daemon.session_service.recover_retained_session("chained", &daemon.paired_hosts).await
+    daemon
+        .session_service
+        .recover_retained_session("chained", &daemon.paired_hosts)
+        .await
         .expect("the next generation still routes the id");
-    let routed = daemon.session_router.find_legacy_peer_for_session("chained").expect("still routed");
+    let routed = daemon
+        .session_router
+        .find_legacy_peer_for_session("chained")
+        .expect("still routed");
     assert!(Arc::ptr_eq(&routed, &second));
     assert_eq!(daemon.session_router.legacy_peers().len(), 1);
 
-    let last = daemon.session_service.recover_retained_session("chained", &daemon.paired_hosts).await;
+    let last = daemon
+        .session_service
+        .recover_retained_session("chained", &daemon.paired_hosts)
+        .await;
     assert!(last.is_err(), "no generation is left to answer for the id");
     assert!(daemon.session_router.legacy_peers().is_empty());
     assert!(daemon.terminal_service.list_sessions().is_empty());

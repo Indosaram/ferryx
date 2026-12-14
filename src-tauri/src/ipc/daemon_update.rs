@@ -66,7 +66,11 @@ pub async fn cmd_daemon_restart_previous_terminals(
 /// Keeps the daemon's refusal code and details, so the desktop tells refusals apart by code alone.
 fn predecessor_failure(response: DaemonResponse, operation: &str) -> IpcError {
     match response {
-        DaemonResponse::Error { message, code, details } => {
+        DaemonResponse::Error {
+            message,
+            code,
+            details,
+        } => {
             let code = code
                 .as_deref()
                 .map(IpcErrorCode::from_code_str)

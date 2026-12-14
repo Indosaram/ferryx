@@ -1557,7 +1557,9 @@ mod tests {
         let mut mirror = RemoteTerminalMirror::for_screen_reads(40, 5).expect("mirror");
         assert_eq!(
             mirror.scrollback_limit_bytes().expect("limit"),
-            Some(crate::terminal::output_hub::TerminalOutputHub::SCREEN_MIRROR_MAX_SCROLLBACK_BYTES)
+            Some(
+                crate::terminal::output_hub::TerminalOutputHub::SCREEN_MIRROR_MAX_SCROLLBACK_BYTES
+            )
         );
         let mut input = String::new();
         for i in 0..(lines * 3) {

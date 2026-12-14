@@ -140,10 +140,14 @@ pub(crate) async fn record_candidate_outcome(
     code: &str,
     request_expires_at_unix_ms: u64,
 ) {
-    let (Some(runtime_dir), Some(generation_key)) =
-        (legacy_socket_path.parent().map(Path::to_path_buf), own_generation_key())
-    else {
-        tracing::warn!(code, "No runtime dir or generation key to record the handover outcome under");
+    let (Some(runtime_dir), Some(generation_key)) = (
+        legacy_socket_path.parent().map(Path::to_path_buf),
+        own_generation_key(),
+    ) else {
+        tracing::warn!(
+            code,
+            "No runtime dir or generation key to record the handover outcome under"
+        );
         return;
     };
     let outcome = CandidateOutcome {
@@ -181,8 +185,9 @@ pub(crate) fn take_outcome(
     };
     let _ = std::fs::remove_file(&path);
     (outcome.generation_key == generation_key
-        && outcome.request_expires_at_unix_ms >= requested_at_unix_ms.saturating_add(REQUEST_TTL_MS))
-        .then_some(outcome)
+        && outcome.request_expires_at_unix_ms
+            >= requested_at_unix_ms.saturating_add(REQUEST_TTL_MS))
+    .then_some(outcome)
 }
 
 /// Where a backend session lived on the predecessor when its pre-handover snapshot was taken.
@@ -244,10 +249,19 @@ impl HandoverSessionSnapshot {
             .into_iter()
             .map(|id| SnapshotSession {
                 backend_session_id: id.clone(),
-                kind: kind_of.get(id.as_str()).copied().unwrap_or(SnapshotSessionKind::Routed),
+                kind: kind_of
+                    .get(id.as_str())
+                    .copied()
+                    .unwrap_or(SnapshotSessionKind::Routed),
             })
             .collect();
-        Self { generation_key, predecessor_pid, predecessor_epoch, taken_at_unix_ms, sessions }
+        Self {
+            generation_key,
+            predecessor_pid,
+            predecessor_epoch,
+            taken_at_unix_ms,
+            sessions,
+        }
     }
 }
 
@@ -260,7 +274,10 @@ pub(crate) fn write_session_snapshot(
     runtime_dir: &Path,
     snapshot: &HandoverSessionSnapshot,
 ) -> Result<(), String> {
-    write_record_atomic(&session_snapshot_path(runtime_dir, &snapshot.generation_key), snapshot)
+    write_record_atomic(
+        &session_snapshot_path(runtime_dir, &snapshot.generation_key),
+        snapshot,
+    )
 }
 
 /// Why a session the successor did not adopt over the handover socket is still served.
@@ -376,24 +393,27 @@ fn proven_outcome(
     if observed.remote_restored.contains(id) {
         return Some(Ok(RetainReason::DurableRemoteRestore));
     }
-    if observed.keeper_attached.as_ref().is_some_and(|attached| attached.contains(id)) {
+    if observed
+        .keeper_attached
+        .as_ref()
+        .is_some_and(|attached| attached.contains(id))
+    {
         return Some(Ok(RetainReason::KeeperOwned));
     }
     if observed.expected_routed.contains(id)
-        || matches!(kind, Some(SnapshotSessionKind::Remote | SnapshotSessionKind::Paired))
+        || matches!(
+            kind,
+            Some(SnapshotSessionKind::Remote | SnapshotSessionKind::Paired)
+        )
     {
-        return Some(Err(observed
-            .restore
-            .route_error
-            .clone()
-            .unwrap_or_else(|| "no route to the predecessor serves it after commit".to_string())));
+        return Some(Err(observed.restore.route_error.clone().unwrap_or_else(
+            || "no route to the predecessor serves it after commit".to_string(),
+        )));
     }
     if observed.durable_remote.contains(id) {
-        return Some(Err(observed
-            .restore
-            .restore_error
-            .clone()
-            .unwrap_or_else(|| "its durable remote record did not restore".to_string())));
+        return Some(Err(observed.restore.restore_error.clone().unwrap_or_else(
+            || "its durable remote record did not restore".to_string(),
+        )));
     }
     None
 }
@@ -434,12 +454,14 @@ pub(crate) fn account_sessions(inputs: &AccountingInputs<'_>) -> SessionAccounti
     {
         let kind = kinds.get(id).copied();
         match proven_outcome(inputs.observed, id, kind) {
-            Some(Ok(reason)) => accounting
-                .retained
-                .push(RetainedSession { backend_session_id: id.to_string(), reason }),
-            Some(Err(error)) => accounting
-                .restore_failed
-                .push(RestoreFailure { backend_session_id: id.to_string(), error }),
+            Some(Ok(reason)) => accounting.retained.push(RetainedSession {
+                backend_session_id: id.to_string(),
+                reason,
+            }),
+            Some(Err(error)) => accounting.restore_failed.push(RestoreFailure {
+                backend_session_id: id.to_string(),
+                error,
+            }),
             None => {
                 let ownership_unknown =
                     keeper_unknown && matches!(kind, None | Some(SnapshotSessionKind::Keeper));
@@ -458,8 +480,12 @@ pub(crate) fn account_sessions(inputs: &AccountingInputs<'_>) -> SessionAccounti
             }
         }
     }
-    accounting.retained.sort_by(|a, b| a.backend_session_id.cmp(&b.backend_session_id));
-    accounting.restore_failed.sort_by(|a, b| a.backend_session_id.cmp(&b.backend_session_id));
+    accounting
+        .retained
+        .sort_by(|a, b| a.backend_session_id.cmp(&b.backend_session_id));
+    accounting
+        .restore_failed
+        .sort_by(|a, b| a.backend_session_id.cmp(&b.backend_session_id));
     accounting.unconfirmed.sort();
     accounting
 }
@@ -548,11 +574,13 @@ pub(crate) fn write_session_accounting(
     let snapshot = read_session_snapshot(legacy, generation_key);
     let mut observed = pending.observed.clone();
     observed.expected_routed.extend(
-        crate::daemon::manifest::HandoverManifest::load_from_path(&legacy.with_file_name("handover_routes.json"))
-            .routes
-            .into_iter()
-            .filter(|route| route.legacy_socket_path == legacy)
-            .flat_map(|route| route.sessions),
+        crate::daemon::manifest::HandoverManifest::load_from_path(
+            &legacy.with_file_name("handover_routes.json"),
+        )
+        .routes
+        .into_iter()
+        .filter(|route| route.legacy_socket_path == legacy)
+        .flat_map(|route| route.sessions),
     );
     let sessions = account_sessions(&AccountingInputs {
         offered: &pending.offered,
@@ -585,9 +613,13 @@ pub(crate) async fn record_session_accounting(
         let Some(generation_key) = own_generation_key() else {
             return Ok(None);
         };
-        write_session_accounting(&pending, &generation_key, crate::daemon::owner_admission::unix_now_ms())
-            .map(Some)
-            .map_err(crate::ipc::IpcError::internal)
+        write_session_accounting(
+            &pending,
+            &generation_key,
+            crate::daemon::owner_admission::unix_now_ms(),
+        )
+        .map(Some)
+        .map_err(crate::ipc::IpcError::internal)
     })
     .await;
     let record = match written {
@@ -610,7 +642,10 @@ pub(crate) async fn record_session_accounting(
             lost = ?sessions.lost,
             "Recorded handover session accounting: sessions lost"
         );
-    } else if !sessions.unconfirmed.is_empty() || !sessions.restore_failed.is_empty() || !sessions.offered_complete {
+    } else if !sessions.unconfirmed.is_empty()
+        || !sessions.restore_failed.is_empty()
+        || !sessions.offered_complete
+    {
         tracing::warn!(
             offered = sessions.offered.len(),
             offered_complete = sessions.offered_complete,
@@ -905,9 +940,22 @@ mod tests {
             41,
             7,
             1_000,
-            &ids(&["local-1", "local-2", "local-gone", "exited-early", "remote-1", "paired-1", "keeper-1", "routed-1", "mystery"]),
+            &ids(&[
+                "local-1",
+                "local-2",
+                "local-gone",
+                "exited-early",
+                "remote-1",
+                "paired-1",
+                "keeper-1",
+                "routed-1",
+                "mystery",
+            ]),
             &[
-                (SnapshotSessionKind::Local, ids(&["local-1", "local-2", "local-gone", "exited-early"])),
+                (
+                    SnapshotSessionKind::Local,
+                    ids(&["local-1", "local-2", "local-gone", "exited-early"]),
+                ),
                 (SnapshotSessionKind::Keeper, ids(&["keeper-1"])),
                 (SnapshotSessionKind::Remote, ids(&["remote-1"])),
                 (SnapshotSessionKind::Paired, ids(&["paired-1"])),
@@ -917,7 +965,18 @@ mod tests {
 
     fn accounting_offered() -> Vec<String> {
         // `exited-early` ended between the snapshot and the transfer.
-        ids(&["local-2", "local-1", "local-gone", "remote-1", "paired-1", "keeper-1", "routed-1", "durable-1", "mystery", "local-1"])
+        ids(&[
+            "local-2",
+            "local-1",
+            "local-gone",
+            "remote-1",
+            "paired-1",
+            "keeper-1",
+            "routed-1",
+            "durable-1",
+            "mystery",
+            "local-1",
+        ])
     }
 
     /// Everything the successor really serves after commit, with its keeper pass done.
@@ -959,11 +1018,26 @@ mod tests {
     #[test]
     fn session_accounting_splits_offered_into_adopted_retained_and_lost() {
         let snapshot = accounting_snapshot();
-        let accounting = account(&accounting_offered(), true, &served_observation(), Some(&snapshot));
+        let accounting = account(
+            &accounting_offered(),
+            true,
+            &served_observation(),
+            Some(&snapshot),
+        );
         assert!(accounting.offered_complete);
         assert_eq!(
             accounting.offered,
-            ["durable-1", "keeper-1", "local-1", "local-2", "local-gone", "mystery", "paired-1", "remote-1", "routed-1"]
+            [
+                "durable-1",
+                "keeper-1",
+                "local-1",
+                "local-2",
+                "local-gone",
+                "mystery",
+                "paired-1",
+                "remote-1",
+                "routed-1"
+            ]
         );
         assert_eq!(accounting.adopted, ["local-1", "local-2"]);
         assert_eq!(
@@ -977,7 +1051,11 @@ mod tests {
                 ("routed-1", RetainReason::OlderPredecessorRoute),
             ]
         );
-        assert_eq!(accounting.lost, ["local-gone"], "a local PTY neither adopted nor served is lost");
+        assert_eq!(
+            accounting.lost,
+            ["local-gone"],
+            "a local PTY neither adopted nor served is lost"
+        );
         assert!(accounting.restore_failed.is_empty());
         assert!(accounting.unconfirmed.is_empty());
         assert_eq!(
@@ -994,27 +1072,49 @@ mod tests {
 
         observed.keeper_attached = Some(HashSet::new());
         let accounting = account(&accounting_offered(), true, &observed, Some(&snapshot));
-        assert_eq!(accounting.lost, ["keeper-1", "local-gone"], "a keeper session the pass did not attach is lost");
+        assert_eq!(
+            accounting.lost,
+            ["keeper-1", "local-gone"],
+            "a keeper session the pass did not attach is lost"
+        );
         assert!(!retained_reasons(&accounting).contains(&("keeper-1", RetainReason::KeeperOwned)));
 
         observed.keeper_attached = None;
         let accounting = account(&accounting_offered(), true, &observed, Some(&snapshot));
-        assert_eq!(accounting.unconfirmed, ["keeper-1"], "an unchecked keeper session is unconfirmed, not safe");
-        assert_eq!(accounting.lost, ["local-gone"], "a local PTY does not depend on the keeper check");
+        assert_eq!(
+            accounting.unconfirmed,
+            ["keeper-1"],
+            "an unchecked keeper session is unconfirmed, not safe"
+        );
+        assert_eq!(
+            accounting.lost,
+            ["local-gone"],
+            "a local PTY does not depend on the keeper check"
+        );
     }
 
     #[test]
     fn session_accounting_without_a_snapshot_classifies_keeper_ids_by_successor_ownership() {
         let observed = served_observation();
         let accounting = account(&accounting_offered(), true, &observed, None);
-        assert_eq!(accounting.lost, ["local-gone"], "the attached keeper session is not reported lost");
+        assert_eq!(
+            accounting.lost,
+            ["local-gone"],
+            "the attached keeper session is not reported lost"
+        );
         assert!(retained_reasons(&accounting).contains(&("keeper-1", RetainReason::KeeperOwned)));
         assert!(retained_reasons(&accounting).contains(&("remote-1", RetainReason::RetainedRoute)));
         assert!(accounting.snapshot_only.is_empty());
 
-        let unchecked = SuccessorObservation { keeper_attached: None, ..observed };
+        let unchecked = SuccessorObservation {
+            keeper_attached: None,
+            ..observed
+        };
         let accounting = account(&accounting_offered(), true, &unchecked, None);
-        assert!(accounting.lost.is_empty(), "without a snapshot or a keeper check nothing is proven lost");
+        assert!(
+            accounting.lost.is_empty(),
+            "without a snapshot or a keeper check nothing is proven lost"
+        );
         assert_eq!(accounting.unconfirmed, ["keeper-1", "local-gone"]);
     }
 
@@ -1023,18 +1123,34 @@ mod tests {
         let snapshot = accounting_snapshot();
         let mut observed = served_observation();
         observed.routed_older.clear();
-        let accounting = account(&ids(&["local-1", "local-2"]), false, &observed, Some(&snapshot));
+        let accounting = account(
+            &ids(&["local-1", "local-2"]),
+            false,
+            &observed,
+            Some(&snapshot),
+        );
         assert!(!accounting.offered_complete);
         assert!(accounting.lost.is_empty());
-        assert!(accounting.snapshot_only.is_empty(), "nothing is proven ended by a failed listing");
-        assert_eq!(accounting.unconfirmed, ["exited-early", "local-gone", "routed-1"]);
+        assert!(
+            accounting.snapshot_only.is_empty(),
+            "nothing is proven ended by a failed listing"
+        );
+        assert_eq!(
+            accounting.unconfirmed,
+            ["exited-early", "local-gone", "routed-1"]
+        );
         // Sessions the successor provably serves are still credited.
         assert!(retained_reasons(&accounting).contains(&("keeper-1", RetainReason::KeeperOwned)));
         assert!(retained_reasons(&accounting).contains(&("remote-1", RetainReason::RemoteSession)));
 
         // A complete listing proves a missing local id ended, never a routed one: the
         // predecessor's router drops an unreachable older peer's ids without an error.
-        let accounting = account(&ids(&["local-1", "local-2", "local-gone"]), true, &observed, Some(&snapshot));
+        let accounting = account(
+            &ids(&["local-1", "local-2", "local-gone"]),
+            true,
+            &observed,
+            Some(&snapshot),
+        );
         assert_eq!(accounting.snapshot_only, ["exited-early"]);
         assert_eq!(accounting.unconfirmed, ["routed-1"]);
         assert_eq!(accounting.lost, ["local-gone"]);
@@ -1064,12 +1180,19 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(accounting.lost, ["local-gone"], "a failed restore is reported as such, not as lost");
+        assert_eq!(
+            accounting.lost,
+            ["local-gone"],
+            "a failed restore is reported as such, not as lost"
+        );
 
         // Without an error from either step, the failure still names what did not happen.
         observed.restore = PostCommitRestore::default();
         let accounting = account(&accounting_offered(), true, &observed, Some(&snapshot));
-        assert!(accounting.restore_failed.iter().all(|failure| !failure.error.is_empty()));
+        assert!(accounting
+            .restore_failed
+            .iter()
+            .all(|failure| !failure.error.is_empty()));
         assert_eq!(accounting.restore_failed.len(), 2);
     }
 
@@ -1103,28 +1226,35 @@ mod tests {
         assert_eq!(record.sessions.lost, ["local-gone"]);
 
         let path = accounting_path(dir.path(), KEY);
-        assert_eq!(path.file_name().unwrap(), format!("handover-accounting-{KEY}.json").as_str());
-        let on_disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            path.file_name().unwrap(),
+            format!("handover-accounting-{KEY}.json").as_str()
+        );
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(on_disk["generationKey"], KEY);
         assert_eq!(on_disk["predecessorPid"], 41);
         assert_eq!(on_disk["recordedAtUnixMs"], 5_000);
         assert_eq!(on_disk["snapshotFound"], true);
         assert_eq!(on_disk["offeredComplete"], true);
-        assert_eq!(on_disk["adopted"], serde_json::json!(["local-1", "local-2"]));
+        assert_eq!(
+            on_disk["adopted"],
+            serde_json::json!(["local-1", "local-2"])
+        );
         assert_eq!(on_disk["lost"], serde_json::json!(["local-gone"]));
         assert_eq!(on_disk["unconfirmed"], serde_json::json!([]));
         assert_eq!(on_disk["restoreFailed"], serde_json::json!([]));
         assert_eq!(on_disk["snapshotOnly"], serde_json::json!(["exited-early"]));
         assert_eq!(on_disk["offered"].as_array().unwrap().len(), 9);
-        assert!(on_disk["retained"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!({"backendSessionId": "keeper-1", "reason": "keeperOwned"})));
+        assert!(on_disk["retained"].as_array().unwrap().contains(
+            &serde_json::json!({"backendSessionId": "keeper-1", "reason": "keeperOwned"})
+        ));
         let read: Option<HandoverAccountingRecord> = read_record(&path).unwrap();
         assert_eq!(read, Some(record));
 
         let snapshot_json: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(session_snapshot_path(dir.path(), KEY)).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(session_snapshot_path(dir.path(), KEY)).unwrap())
+                .unwrap();
         assert_eq!(snapshot_json["predecessorPid"], 41);
         assert_eq!(
             snapshot_json["sessions"][0],
@@ -1135,12 +1265,20 @@ mod tests {
     #[test]
     fn session_snapshot_is_used_only_for_its_generation_and_predecessor_and_removable() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(legacy_socket_pid(&dir.path().join("legacy-41-1765000000-2.sock")), Some(41));
+        assert_eq!(
+            legacy_socket_pid(&dir.path().join("legacy-41-1765000000-2.sock")),
+            Some(41)
+        );
         assert_eq!(legacy_socket_pid(&dir.path().join("daemon.sock")), None);
         write_session_snapshot(dir.path(), &accounting_snapshot()).unwrap();
         assert!(read_session_snapshot(&dir.path().join("legacy-41-1.sock"), KEY).is_some());
-        assert!(read_session_snapshot(&dir.path().join("legacy-42-1.sock"), KEY).is_none(), "another predecessor's pid");
-        assert!(read_session_snapshot(&dir.path().join("legacy-41-1.sock"), "other-00000000").is_none());
+        assert!(
+            read_session_snapshot(&dir.path().join("legacy-42-1.sock"), KEY).is_none(),
+            "another predecessor's pid"
+        );
+        assert!(
+            read_session_snapshot(&dir.path().join("legacy-41-1.sock"), "other-00000000").is_none()
+        );
 
         // A record written against a foreign snapshot says it found none.
         let pending = PendingAccounting {
@@ -1148,7 +1286,10 @@ mod tests {
             offered: ids(&["local-1"]),
             offered_complete: true,
             adopted: ids(&["local-1"]),
-            observed: SuccessorObservation { keeper_attached: Some(HashSet::new()), ..SuccessorObservation::default() },
+            observed: SuccessorObservation {
+                keeper_attached: Some(HashSet::new()),
+                ..SuccessorObservation::default()
+            },
         };
         let record = write_session_accounting(&pending, KEY, 1).unwrap();
         assert!(!record.snapshot_found);
@@ -1169,21 +1310,39 @@ mod tests {
             request_expires_at_unix_ms: expires,
         };
         write_outcome(dir.path(), &outcome(1_000)).unwrap();
-        assert_eq!(take_outcome(dir.path(), KEY, 2_000), None, "a record from before the request");
-        assert!(!outcome_path(dir.path(), KEY).exists(), "the stale record is removed");
+        assert_eq!(
+            take_outcome(dir.path(), KEY, 2_000),
+            None,
+            "a record from before the request"
+        );
+        assert!(
+            !outcome_path(dir.path(), KEY).exists(),
+            "the stale record is removed"
+        );
 
         // Written for a request received after 2_000 - REQUEST_TTL_MS but before 2_000: its expiry
         // falls inside (requested_at, requested_at + TTL), so it is an earlier request's record.
         for expires in [2_001, 2_000 + REQUEST_TTL_MS - 1] {
             write_outcome(dir.path(), &outcome(expires)).unwrap();
-            assert_eq!(take_outcome(dir.path(), KEY, 2_000), None, "expires {expires} predates the request");
-            assert!(!outcome_path(dir.path(), KEY).exists(), "the stale record is removed");
+            assert_eq!(
+                take_outcome(dir.path(), KEY, 2_000),
+                None,
+                "expires {expires} predates the request"
+            );
+            assert!(
+                !outcome_path(dir.path(), KEY).exists(),
+                "the stale record is removed"
+            );
         }
 
         write_outcome(dir.path(), &outcome(32_000)).unwrap();
         assert_eq!(take_outcome(dir.path(), "other-key", 2_000), None);
         assert_eq!(take_outcome(dir.path(), KEY, 2_000), Some(outcome(32_000)));
-        assert_eq!(take_outcome(dir.path(), KEY, 2_000), None, "a record is consumed once");
+        assert_eq!(
+            take_outcome(dir.path(), KEY, 2_000),
+            None,
+            "a record is consumed once"
+        );
     }
 
     #[test]

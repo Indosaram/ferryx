@@ -8943,11 +8943,19 @@ async fn reference_chat_poll_screen(
 ) -> Result<reference_types::ReferenceScreenSnapshot, ScopeError> {
     let backend = state.session_backend.as_ref();
     let session_id = target.target.backend_session_id.as_str();
-    reference_chat_screen_result(state.reference_screens.read_passive(backend, session_id).await)
+    reference_chat_screen_result(
+        state
+            .reference_screens
+            .read_passive(backend, session_id)
+            .await,
+    )
 }
 
 fn reference_chat_screen_result(
-    read: Result<reference_types::ReferenceScreenSnapshot, reference_screen_cache::ReferenceScreenReadError>,
+    read: Result<
+        reference_types::ReferenceScreenSnapshot,
+        reference_screen_cache::ReferenceScreenReadError,
+    >,
 ) -> Result<reference_types::ReferenceScreenSnapshot, ScopeError> {
     use reference_screen_cache::ReferenceScreenReadError;
     read.map_err(|error| match error {

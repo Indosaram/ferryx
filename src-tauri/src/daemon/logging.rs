@@ -543,16 +543,29 @@ mod tests {
         std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mut file = open_successor_stdout(&log).unwrap();
         file.write_all(b"later\n").unwrap();
-        assert_eq!(std::fs::read(&log).unwrap(), b"earlier\nlater\n", "appends, never truncates");
-        assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read(&log).unwrap(),
+            b"earlier\nlater\n",
+            "appends, never truncates"
+        );
+        assert_eq!(
+            std::fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let fresh = dir.path().join("fresh.log");
         open_successor_stdout(&fresh).unwrap();
-        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let link = dir.path().join("link.log");
         std::os::unix::fs::symlink(&log, &link).unwrap();
-        assert!(open_successor_stdout(&link).is_err(), "a symlinked log is refused");
+        assert!(
+            open_successor_stdout(&link).is_err(),
+            "a symlinked log is refused"
+        );
     }
 
     #[test]

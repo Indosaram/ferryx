@@ -6985,8 +6985,10 @@ mod tests {
         let handover =
             std::fs::read_to_string(&handover_path).expect("the handover log must exist");
         assert!(
-            handover.lines().any(|line| line.contains(crate::daemon::logging::HANDOVER_TARGET)
-                && line.contains("marker=\"handover-successor-probe\"")),
+            handover.lines().any(
+                |line| line.contains(crate::daemon::logging::HANDOVER_TARGET)
+                    && line.contains("marker=\"handover-successor-probe\"")
+            ),
             "handover record missing from the handover log: {handover}"
         );
         assert!(
@@ -6997,7 +6999,11 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                std::fs::metadata(&handover_path).unwrap().permissions().mode() & 0o777,
+                std::fs::metadata(&handover_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o600
             );
         }

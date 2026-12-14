@@ -6963,7 +6963,9 @@ impl DaemonServer {
         // A committed handover's session accounting, finished and written once the keeper pass
         // below has run, so keeper ownership is checked against what this successor reattached.
         #[cfg(unix)]
-        let mut pending_accounting: Option<crate::daemon::handover_request::PendingAccounting> = None;
+        let mut pending_accounting: Option<
+            crate::daemon::handover_request::PendingAccounting,
+        > = None;
         #[cfg(unix)]
         if handover_from.is_none() {
             let dir = runtime_dir.clone();
@@ -7110,12 +7112,19 @@ impl DaemonServer {
                 let mut commit_refused_busy = false;
                 // Backend ids in the durable remote-session snapshot, read during the transfer;
                 // the post-commit session accounting credits them as restored, not lost.
-                let mut durable_remote: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut durable_remote: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 // The predecessor's authority descriptors, validated but not yet used. Dropping
                 // them only closes this process's copies: the predecessor keeps serving.
-                let mut received_authority: Option<crate::daemon::handover_socket::TransferredAuthority> = None;
+                let mut received_authority: Option<
+                    crate::daemon::handover_socket::TransferredAuthority,
+                > = None;
                 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-                crate::daemon::qa_producers::note_authority_stage("candidate-admitted", &self.handover_manager).await;
+                crate::daemon::qa_producers::note_authority_stage(
+                    "candidate-admitted",
+                    &self.handover_manager,
+                )
+                .await;
                 let handover_socket_path =
                     crate::daemon::handover_socket::get_handover_socket_path(&transfer_id);
                 let listener = crate::daemon::handover_socket::HandoverSocketListener::bind(
@@ -7559,7 +7568,10 @@ impl DaemonServer {
                             }
                         }
                         let restore = self
-                            .adopt_and_restore_post_commit_remote_sessions(&legacy_path, cross_rename)
+                            .adopt_and_restore_post_commit_remote_sessions(
+                                &legacy_path,
+                                cross_rename,
+                            )
                             .await;
                         pending_accounting = Some(self.pending_handover_accounting(
                             legacy_path,
@@ -7683,24 +7695,33 @@ impl DaemonServer {
                             crate::ipc::run_blocking(move || HandoverManager::recorded_decision(&path)
                                 .map_err(crate::ipc::IpcError::internal)).await.map_err(|error| error.to_string())
                         }).await;
-                        let rolled_back = rollback.is_ok();
-                        #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-                        crate::daemon::qa_producers::note_authority_stage("candidate-aborted", &self.handover_manager).await;
-                        match rollback {
-                            Ok(()) => {
-                                tracing::warn!(
-                                    target: super::logging::HANDOVER_TARGET,
-                                    %reason,
-                                    "Handover transfer aborted; predecessor confirmed AbortHandover and resumed serving sessions"
-                                );
-                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-                                {
-                                    if let Some(channel) = crate::daemon::qa_producers::channel().await {
-                                        crate::daemon::qa_producers::observe_reader_state(
-                                            &self.terminal_service,
-                                            &mut adopted_records,
-                                        );
-                                        crate::daemon::qa_producers::emit_rollback_relinquishment_off_runtime(
+                            let rolled_back = rollback.is_ok();
+                            #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
+                            crate::daemon::qa_producers::note_authority_stage(
+                                "candidate-aborted",
+                                &self.handover_manager,
+                            )
+                            .await;
+                            match rollback {
+                                Ok(()) => {
+                                    tracing::warn!(
+                                        target: super::logging::HANDOVER_TARGET,
+                                        %reason,
+                                        "Handover transfer aborted; predecessor confirmed AbortHandover and resumed serving sessions"
+                                    );
+                                    #[cfg(all(
+                                        feature = "local-split-qa",
+                                        feature = "native-terminal"
+                                    ))]
+                                    {
+                                        if let Some(channel) =
+                                            crate::daemon::qa_producers::channel().await
+                                        {
+                                            crate::daemon::qa_producers::observe_reader_state(
+                                                &self.terminal_service,
+                                                &mut adopted_records,
+                                            );
+                                            crate::daemon::qa_producers::emit_rollback_relinquishment_off_runtime(
                                             &channel,
                                             &transfer_id,
                                             &legacy_path,
@@ -7710,35 +7731,35 @@ impl DaemonServer {
                                             &reason,
                                         )
                                         .await;
+                                        }
                                     }
                                 }
+                                other => {
+                                    tracing::error!(
+                                        target: super::logging::HANDOVER_TARGET,
+                                        %reason,
+                                        abort_result = ?other,
+                                        "Handover transfer failed ({reason}) and predecessor AbortHandover returned {other:?}; exported sessions stay paused on the predecessor"
+                                    );
+                                }
                             }
-                            other => {
-                                tracing::error!(
-                                    target: super::logging::HANDOVER_TARGET,
-                                    %reason,
-                                    abort_result = ?other,
-                                    "Handover transfer failed ({reason}) and predecessor AbortHandover returned {other:?}; exported sessions stay paused on the predecessor"
-                                );
+                            if crate::daemon::handover_request::candidate_exits_cleanly(
+                                handover_expires_at.is_some(),
+                                rolled_back,
+                            ) {
+                                tracing::warn!(target: super::logging::HANDOVER_TARGET, %reason, expired_before_commit, "HandoverCandidate aborted before commit; predecessor resumed, exiting 0");
+                                if let Some(expires_at) = handover_expires_at {
+                                    crate::daemon::handover_request::record_candidate_outcome(
+                                        legacy_path,
+                                        crate::daemon::handover_request::OUTCOME_ABORTED,
+                                        expires_at,
+                                    )
+                                    .await;
+                                }
+                                crate::daemon::supervisor_linux::notify_ready();
+                                return Ok(());
                             }
-                        }
-                        if crate::daemon::handover_request::candidate_exits_cleanly(
-                            handover_expires_at.is_some(),
-                            rolled_back,
-                        ) {
-                            tracing::warn!(target: super::logging::HANDOVER_TARGET, %reason, expired_before_commit, "HandoverCandidate aborted before commit; predecessor resumed, exiting 0");
-                            if let Some(expires_at) = handover_expires_at {
-                                crate::daemon::handover_request::record_candidate_outcome(
-                                    legacy_path,
-                                    crate::daemon::handover_request::OUTCOME_ABORTED,
-                                    expires_at,
-                                )
-                                .await;
-                            }
-                            crate::daemon::supervisor_linux::notify_ready();
-                            return Ok(());
-                        }
-                        return Err(reason);
+                            return Err(reason);
                         }
                     }
                 }

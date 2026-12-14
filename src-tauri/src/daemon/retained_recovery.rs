@@ -189,7 +189,11 @@ impl DaemonSessionService {
                     tracing::warn!(session_id = id, %error, "Dropped an ended session's route to an exited daemon but could not persist it");
                 }
                 // A chain of generations can route the same id: the next one now answers for it.
-                if self.session_router.find_legacy_peer_for_session(id).is_some() {
+                if self
+                    .session_router
+                    .find_legacy_peer_for_session(id)
+                    .is_some()
+                {
                     return Ok(());
                 }
                 return Err(reason);
