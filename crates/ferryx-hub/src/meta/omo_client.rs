@@ -510,6 +510,23 @@ pub fn owner_resume_text(error: &str, minutes: i64) -> String {
     }
 }
 
+/// True when a turn failed on the model usage limit (quota, rate limit, no account left).
+pub fn is_usage_limit(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "quota",
+        "429",
+        "rate limit",
+        "rate-limit",
+        "retry delay",
+        "model_unavailable",
+        "daily-exhausted",
+        "no available accounts",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn owner_failure_reason(error: &str) -> &'static str {
     let locale = crate::locale::current();
     let lower = error.to_ascii_lowercase();
@@ -530,20 +547,11 @@ fn owner_failure_reason(error: &str) -> &'static str {
         locale.pick("모델이 응답하지 않았어요", "the model did not respond")
     } else if lower.contains("timed out waiting for the turn to finish") {
         locale.pick("작업이 턴 시간 제한을 넘겨 중단됐어요", "the work hit the turn time limit")
-    } else if [
-        "quota",
-        "429",
-        "rate limit",
-        "rate-limit",
-        "retry delay",
-        "model_unavailable",
-        "daily-exhausted",
-        "no available accounts",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-    {
-        locale.pick("모델 사용량 한도에 걸렸어요", "the model usage limit was reached")
+    } else if is_usage_limit(error) {
+        locale.pick(
+            "모델 사용량 한도에 걸렸어요",
+            "the model usage limit was reached",
+        )
     } else {
         locale.pick("처리 중 오류가 났어요", "an error occurred while processing")
     }
