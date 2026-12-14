@@ -34,8 +34,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    clear_cloexec, own_executable, pipe_cloexec, set_cloexec, supervisor_mode_available,
-    SUPERVISOR_ENTRY_TEST,
+    clear_cloexec, libtest_supervision, pipe_cloexec, set_cloexec, supervisor_mode_available,
+    supervisor_program, SUPERVISOR_ENTRY_TEST,
 };
 
 /// Hidden argv marker that puts a process into multiplexed transport-supervisor mode.
@@ -133,9 +133,14 @@ fn requested_mux_control_fd() -> Option<RawFd> {
 }
 
 /// Returns the process-wide multiplexed SSH transport supervisor pool.
+///
+/// The pool honors the same libtest marker as [`super::Owner::prepare`]: a test binary that set
+/// `FERRYX_SSH_SUPERVISOR_LIBTEST` re-enters its ignored supervisor entry test instead of
+/// passing [`MUX_SUPERVISOR_FLAG`] to a libtest harness that never dispatches it. Outside
+/// `cfg(test)` the marker is ignored and only a dispatched entry point may supervise.
 pub fn default_mux_pool() -> Arc<MuxSupervisorPool> {
     DEFAULT_MUX_POOL
-        .get_or_init(|| Arc::new(MuxSupervisorPool::new(false, None, None)))
+        .get_or_init(|| Arc::new(MuxSupervisorPool::new(libtest_supervision(None), None, None)))
         .clone()
 }
 
@@ -408,10 +413,7 @@ impl MuxSupervisorPool {
         }
 
         let (parent_sock, child_sock) = unix_socketpair_cloexec()?;
-        let program = match &self.program_override {
-            Some(path) => path.clone(),
-            None => own_executable()?,
-        };
+        let program = supervisor_program(self.program_override.as_deref())?;
         let child_fd = child_sock.as_raw_fd();
 
         let mut command = StdCommand::new(&program);
