@@ -208,6 +208,26 @@ struct RestartTarget {
     /// Handler the broker was started with, so a restart re-advertises `browserFill` instead of
     /// silently coming back without it.
     browser_fill_handler: Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>>,
+    /// Identity store a test injected in place of keyferryx's platform selection. Test builds
+    /// only: production always opens the store keyferryx picks for `home`.
+    #[cfg(test)]
+    identity: Option<Arc<dyn keyferryx_core::identity::IdentityStore + Send + Sync>>,
+}
+
+impl RestartTarget {
+    /// The identity store this broker generation runs on.
+    fn identity_store(
+        &self,
+    ) -> Result<
+        Arc<dyn keyferryx_core::identity::IdentityStore + Send + Sync>,
+        keyferryx_core::identity::IdentityError,
+    > {
+        #[cfg(test)]
+        if let Some(identity) = &self.identity {
+            return Ok(Arc::clone(identity));
+        }
+        identity_store(&self.home)
+    }
 }
 
 /// One daemon generation's ownership of the broker. Dropping it does not release the writer
@@ -270,31 +290,57 @@ impl VaultBrokerHost {
         browser_fill_handler: Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>>,
     ) -> Self {
         let target = RestartTarget {
-            home: home.clone(),
-            runtime: runtime.clone(),
-            presence: Arc::clone(&presence),
-            browser_fill_handler: browser_fill_handler.clone(),
+            home,
+            runtime,
+            presence,
+            browser_fill_handler,
+            #[cfg(test)]
+            identity: None,
         };
+        Self::start_target(target, wait).await
+    }
+
+    /// Like [`Self::start_in`], but the broker keeps its identity in `identity` instead of the
+    /// store keyferryx selects for the platform (on macOS the login keychain, which is locked in
+    /// an SSH or launchd background session). Test builds only.
+    #[cfg(test)]
+    pub(crate) async fn start_in_with_identity(
+        home: PathBuf,
+        runtime: PathBuf,
+        presence: Arc<dyn Presence>,
+        wait: Duration,
+        identity: Arc<dyn keyferryx_core::identity::IdentityStore + Send + Sync>,
+    ) -> Self {
+        let target = RestartTarget {
+            home,
+            runtime,
+            presence,
+            browser_fill_handler: None,
+            identity: Some(identity),
+        };
+        Self::start_target(target, wait).await
+    }
+
+    async fn start_target(target: RestartTarget, wait: Duration) -> Self {
         let deadline = Instant::now() + wait;
         loop {
             let attempt = {
-                let home = home.clone();
-                let presence = Arc::clone(&presence);
-                let browser_fill_handler = browser_fill_handler.clone();
+                let target = target.clone();
                 blocking(move || {
                     // A first start has no vault home yet. `device_id` writes `<home>/device.id` and the
                     // file identity writes `<home>/identity.age`; neither creates the directory, so
                     // without this a fresh install reported KEYCHAIN_UNAVAILABLE forever.
-                    create_private_home(&home).map_err(|_| VaultBrokerError::Unavailable)?;
-                    let store =
-                        identity_store(&home).map_err(|_| VaultBrokerError::KeychainUnavailable)?;
-                    let device =
-                        device_id(&home).map_err(|_| VaultBrokerError::KeychainUnavailable)?;
-                    let mut config = BrokerConfig::new(home, device, store);
-                    if let Some(handler) = browser_fill_handler {
+                    create_private_home(&target.home).map_err(|_| VaultBrokerError::Unavailable)?;
+                    let store = target
+                        .identity_store()
+                        .map_err(|_| VaultBrokerError::KeychainUnavailable)?;
+                    let device = device_id(&target.home)
+                        .map_err(|_| VaultBrokerError::KeychainUnavailable)?;
+                    let mut config = BrokerConfig::new(target.home, device, store);
+                    if let Some(handler) = target.browser_fill_handler {
                         config = config.with_browser_fill_handler(handler);
                     }
-                    Broker::start(config, presence).map_err(|error| map_start_error(&error))
+                    Broker::start(config, target.presence).map_err(|error| map_start_error(&error))
                 })
                 .await
             };
@@ -313,13 +359,16 @@ impl VaultBrokerHost {
     async fn from_broker(broker: Arc<Broker>, target: RestartTarget) -> Self {
         // Startup-safe join recovery: resolve durable bind-intent records without network.
         // PushingLocalBatches remains parked for explicit confirm retry (needs transport/bearer).
-        let home = target.home.clone();
+        let reconcile_target = target.clone();
         let reconcile = blocking(move || {
-            let store = identity_store(&home).map_err(|_| VaultBrokerError::KeychainUnavailable)?;
-            let device = device_id(&home).map_err(|_| VaultBrokerError::KeychainUnavailable)?;
+            let home = &reconcile_target.home;
+            let store = reconcile_target
+                .identity_store()
+                .map_err(|_| VaultBrokerError::KeychainUnavailable)?;
+            let device = device_id(home).map_err(|_| VaultBrokerError::KeychainUnavailable)?;
             let identity = keyferryx_core::identity::load_for_broker(store.as_ref(), device)
                 .map_err(|_| VaultBrokerError::Unavailable)?;
-            match super::joiner::reconcile_pending_join_recovery_startup(&home, &identity) {
+            match super::joiner::reconcile_pending_join_recovery_startup(home, &identity) {
                 Ok(_) => Ok(()),
                 Err(_) => Err(VaultBrokerError::Unavailable),
             }
@@ -1349,16 +1398,9 @@ impl VaultBrokerSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let host = match target {
-            Some(target) => {
-                let handler = target.browser_fill_handler.clone().or(slot_handler);
-                VaultBrokerHost::start_in_with_browser_fill(
-                    target.home,
-                    target.runtime,
-                    target.presence,
-                    BROKER_ACQUIRE_TIMEOUT,
-                    handler,
-                )
-                .await
+            Some(mut target) => {
+                target.browser_fill_handler = target.browser_fill_handler.take().or(slot_handler);
+                VaultBrokerHost::start_target(target, BROKER_ACQUIRE_TIMEOUT).await
             }
             None => {
                 VaultBrokerHost::start_with_browser_fill_handler(vault_home(), slot_handler).await

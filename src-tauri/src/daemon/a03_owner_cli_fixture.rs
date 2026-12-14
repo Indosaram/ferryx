@@ -672,20 +672,22 @@ async fn a03_vault_capability_tracks_broker_readiness() -> anyhow::Result<()> {
         );
         handshake(&socket, &disabled_caps).await?;
 
-        // Ready: vaultBrokerV1 must be explicitly expected and advertised. The broker runs on
-        // keyferryx's file identity in the private vault home on every OS: this test is about the
-        // capability tracking readiness, and the login keychain is locked in a non-GUI (SSH or
-        // launchd background) session, where the broker reports KeychainUnavailable instead.
+        // Ready: vaultBrokerV1 must be explicitly expected and advertised.
+        #[cfg(target_os = "linux")]
         unsafe {
             std::env::set_var("KEYFERRYX_ALLOW_FILE_IDENTITY", "1");
         }
         let presence: Arc<dyn keyferryx_core::presence::Presence> =
             Arc::new(keyferryx_core::presence::ScriptedPresence::new(Vec::new()));
-        let host = crate::vault::VaultBrokerHost::start_in(
+        // The broker keeps its identity in memory: this test is about the capability tracking
+        // readiness, and keyferryx's platform store on macOS is the login keychain, which is
+        // locked in an SSH or launchd background session (KeychainUnavailable).
+        let host = crate::vault::VaultBrokerHost::start_in_with_identity(
             vault_home,
             runtime,
             presence,
             Duration::ZERO,
+            Arc::new(keyferryx_core::identity::MemoryStore::default()),
         )
         .await;
         server.vault.publish(host).await;
