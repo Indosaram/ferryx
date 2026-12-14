@@ -44,37 +44,16 @@ claim=$(fx_claim_find_owned "$host" "$owner") || {
   exit 5
 }
 
-# From here on this process owns a claim, so every exit below has to settle it -
+# From here on this process owns a claim, so every exit below has to release it -
 # including the ones that only mean the roster is unusable. The traps go up before
-# the first of them, not after the transport is known.
-claim_ttl() {
-  local ttl=${FERRYX_BUILD_CLAIM_TTL:-7200}
-  case "$ttl" in ''|*[!0-9]*) ttl=7200 ;; esac
-  printf '%s\n' "$ttl"
-}
-
-# Hand the host to nobody: replace this run's pid claim with a wall-clock lease so
-# the next picker cannot take a machine whose remote command may still be working.
-# Used when a signal stops this run and when the remote side sends no exit marker,
-# because in both cases "the command is over" is an assumption, not a fact. A lease
-# that cannot be converted is left exactly as it is: releasing it here is the one
-# thing that must not happen, and the claim may no longer be ours to touch.
+# the first of them, not after the transport is known. The claim never outlives this
+# process: a remote command that keeps running after it (a killed client, a dropped
+# link) keeps its slot busy through its own heartbeat on the host, which every picker
+# reads (fx_remote_run_script), so nothing here has to guess how long that takes.
 settled=0
-hold_claim() {
-  settled=1
-  local ttl rc=0
-  ttl=$(claim_ttl)
-  fx_claim_renew "$claim" "$owner" "until $(( $(date +%s) + ttl ))" || rc=$?
-  if [ "$rc" = 0 ]; then
-    echo "build-remote: $claim held for ${ttl}s; its remote command may still be running" >&2
-  else
-    echo "build-remote: could not convert the claim on $claim to a time lease (exit $rc); claim left in place" >&2
-  fi
-  return 0
-}
 
-# Normal path. The exit status of the release is reported, never discarded: a
-# refusal means another run holds the host now and this one has to say so.
+# The exit status of the release is reported, never discarded: a refusal means another
+# run holds the host now and this one has to say so.
 release_rc=0
 release_claim() {
   [ "$settled" = 0 ] || return 0
@@ -102,11 +81,8 @@ cloud_cleanup() {
   fi
 }
 on_signal() {
-  if [ -n "$cloud_box" ]; then
-    cloud_cleanup
-    exit 1
-  fi
-  hold_claim
+  cloud_cleanup
+  release_claim
   exit 1
 }
 trap 'cloud_cleanup; release_claim' EXIT
@@ -132,6 +108,8 @@ fx_claim_owned_by "$claim" "$owner" || {
 
 quoted=$(fx_quote_argv "$@")
 echo "build-remote: $host ($transport) <- $quoted" >&2
+# What every shell transport runs on the host: the command under this claim's heartbeat.
+run=$(fx_remote_run_script "$claim" "$quoted")
 
 # Sets `status` from a marker value; never exits, so the single tail at the end of
 # this file decides the process status for every transport.
@@ -141,10 +119,10 @@ report_status() {
     *) status=$1; return 0 ;;
   esac
   # Tailscale SSH never sends exit-status and the marker is the only evidence the
-  # remote side finished. Absence of it is a failure, and a failure that may be a
-  # still-running command: releasing here would free a host still working on it.
+  # remote side finished. Absence of it is a failure. The command may still be running,
+  # but its heartbeat keeps the slot busy for as long as it does, so the claim is
+  # released as usual.
   echo "build-remote: remote command sent no exit marker; treating as failed" >&2
-  hold_claim
   status=1
 }
 
@@ -153,10 +131,11 @@ case "$transport" in
   ssh-unix|ssh-darwin)
     # Tailscale SSH never sends the channel exit-status request, so ssh itself
     # exits 0 on remote failure; the remote side reports its status on a marker
-    # line. The command travels quoted and stdin-fed, so no hop re-splits a word.
+    # line. The run script travels as one quoted bash -c word on stdin to the login shell
+    # (which sets up PATH), so no hop re-splits a word.
     out=$(mktemp) || exit 1
     {
-      printf '(\n%s\n)\n' "$quoted"
+      printf 'bash -c %s\n' "$(fx_shquote "$run")"
       printf 's=$?\n'
       printf 'echo "__FERRYX_EXIT__$s"\n'
     } | ssh -o BatchMode=yes -o ClearAllForwardings=yes -T "$target" >"$out" 2>&1
@@ -170,7 +149,7 @@ case "$transport" in
     # absent marker must not read as success. CRLF would hide it, hence tr -d '\r'.
     out=$(mktemp) || exit 1
     {
-      printf '(\n%s\n)\n' "$quoted"
+      printf 'bash -c %s\n' "$(fx_shquote "$run")"
       printf 's=$?\n'
       printf 'echo "__FERRYX_EXIT__$s"\n'
     } | ssh -o BatchMode=yes -o ClearAllForwardings=yes -T "$target" '"C:/Program Files/Git/bin/bash.exe" -s' 2>&1 | tr -d '\r' >"$out"
@@ -195,17 +174,16 @@ f = s.makefile("rw", encoding="utf-8")
 def rpc(req): f.write(json.dumps(req)+"\n"); f.flush(); return json.loads(f.readline())
 assert rpc({"type":"handshake","version":6,"token":None}).get("type") == "handshakeOk"
 ' 2>/dev/null; then
-      if ferryx-cli exec --host "$host" -n -- /bin/sh -c "[ -f /etc/profile.d/ferryx-toolchain.sh ] && . /etc/profile.d/ferryx-toolchain.sh; $quoted"; then
+      if ferryx-cli exec --host "$host" -n -- /bin/sh -c "[ -f /etc/profile.d/ferryx-toolchain.sh ] && . /etc/profile.d/ferryx-toolchain.sh; $run"; then
         status=0
       else
         status=$?
-        # Fallback only if local daemon itself predates pairedExecAttach (code=UNSUPPORTED/Malformed)
       fi
-      # note: if execV1 was advertised on remote, status is authoritative
+      # execV1 reports the remote status itself, so it is authoritative.
       report_status "$status"
-    fi
+    else
     out=$(mktemp) || exit 1
-    python3 - "$target" "$quoted" >"$out" 2>&1 <<'PY'
+    python3 - "$target" "$run" >"$out" 2>&1 <<'PY'
 import base64, json, os, signal, socket, sys, time, uuid
 
 def _handle_term(signum, _frame):
@@ -437,6 +415,7 @@ PY
     LC_ALL=C sed '/^__FERRYX_EXIT__[0-9][0-9]*$/d' "$out"
     rm -f "$out"
     report_status "$marker"
+    fi
     ;;
   cloud)
     # The target is a `"$fx_cli" cloud` provider (daytona, e2b, blaxel, ... or auto). Each

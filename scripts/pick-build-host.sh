@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Pick one idle build host and claim it until released.
-#   host=$(scripts/pick-build-host.sh)            # lease for FERRYX_BUILD_CLAIM_TTL seconds (default 7200)
+# Pick one idle build host and claim it for a live owner process.
+#   scripts/build-remote.sh <slug> -- <command...>   # the normal way: picks, runs, releases
 #   FERRYX_BUILD_OWNER_PID=<pid> scripts/pick-build-host.sh   # claim held while <pid> is alive
-#   scripts/pick-build-host.sh --release <host> --lease <epoch>   # end a lease; the picker
-#                                                 # prints <epoch> on stderr when it claims
-#   FERRYX_BUILD_OWNER_PID=<pid> scripts/pick-build-host.sh --release <host>   # end a pid claim
-# A claim is ignored once its lease expired or its owner pid exited.
+#   FERRYX_BUILD_OWNER_PID=<pid> scripts/pick-build-host.sh --release <host>   # end it early
+# A claim always names its owner pid and ends when that process exits, so a host is never
+# held by a claim nobody can account for. A host whose remote command outlived its driver
+# is seen through that command's heartbeat on the host (fx_remote_run_script), not
+# through a lease. Leases (`until <epoch>`) are only read, for claims an older picker
+# wrote; `--release <host> --lease <epoch>` still ends one of those.
 # A roster line with `slots=<n>` takes up to n claims at once; stdout is still the host
 # name alone, stderr names the slot, and --release finds the caller's own slot.
 set -u
@@ -37,16 +39,22 @@ fi
 OWNER=${FERRYX_BUILD_OWNER_PID:-}
 case "$OWNER" in ''|*[!0-9]*) OWNER="" ;; esac
 [ "${OWNER:-0}" -gt 0 ] 2>/dev/null || OWNER=""
-CLAIM_TTL=${FERRYX_BUILD_CLAIM_TTL:-7200}
-case "$CLAIM_TTL" in ''|*[!0-9]*) CLAIM_TTL=7200 ;; esac
+fx_pid_alive "$OWNER" || {
+  echo "picker: a claim needs a live owner process; run the build with scripts/build-remote.sh <slug> -- <command...>, or set FERRYX_BUILD_OWNER_PID to the live pid that drives it and holds the host until it exits" >&2
+  exit 2
+}
 
 PROBE_UNIX='c=$(nproc 2>/dev/null || sysctl -n hw.ncpu); l=$(uptime | sed "s/.*load average[s]*: *//; s/[ ,].*//"); 
 if [ "$(uname)" = Darwin ]; then m=$(vm_stat | awk "/page size/{p=\$8} /Pages free|Pages inactive/{s+=\$NF} END{printf \"%d\", s*p/1073741824}"); else m=$(awk "/MemAvailable/{printf \"%d\", \$2/1048576}" /proc/meminfo); fi;
-d=$(df -k ~ | awk "NR==2{printf \"%d\", \$4/1048576}"); b=$(pgrep -x -c "cargo|rustc|zig" 2>/dev/null || pgrep -x "cargo|rustc|zig" | wc -l); echo "$c $l $m $d $b"'
+d=$(df -k ~ | awk "NR==2{printf \"%d\", \$4/1048576}"); b=$(pgrep -x -c "cargo|rustc|zig" 2>/dev/null) || b=$(pgrep -x "cargo|rustc|zig" | wc -l | tr -d " ");
+n=$(date +%s); r=; for f in $(ls '"$FX_RUN_DIR"' 2>/dev/null); do t=$(cat '"$FX_RUN_DIR"'/$f 2>/dev/null); case "$t" in ""|*[!0-9]*) continue ;; esac; if [ $((n - t)) -lt '"$FX_RUN_FRESH"' ]; then r="$r$f,"; else rm -f '"$FX_RUN_DIR"'/$f; fi; done;
+echo "$c $l $m $d $b ${r:--}"'
 
 probe() {
-  # <transport> <target>. The roster lives in HOSTS_FILE, outside the repo:
+  # <transport> <target> <host> <slots>. The roster lives in HOSTS_FILE, outside the repo:
   # it is one person's infrastructure, not part of the product.
+  # Prints: <cores> <load> <freeRAM> <freeDisk> <builds> <runs> [headroom], where <runs> is
+  # the comma-terminated list of claim names with a fresh heartbeat on the host, or `-`.
   case "$1" in
     ssh-unix)   tmo 12 ssh -n -o ConnectTimeout=5 -o BatchMode=yes -o ClearAllForwardings=yes "$2" "$PROBE_UNIX" 2>/dev/null ;;
     ssh-darwin) tmo 12 ssh -n -o ConnectTimeout=5 -o BatchMode=yes -o ClearAllForwardings=yes "$2" "zsh -lc '$PROBE_UNIX'" 2>/dev/null ;;
@@ -63,7 +71,21 @@ $l=[math]::Round($c*[double]$cpu/100,2)
 $m=[int]((Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory).AvailableMBytes/1024)
 $d=[int]((Get-PSDrive C).Free/1GB)
 $b=@(Get-Process -Name cargo,rustc,zig -ErrorAction SilentlyContinue).Count
-Write-Output "$c $l $m $d $b"
+# Git Bash's /tmp is %TEMP%, so this is the directory fx_remote_run_script writes; 90 is
+# FX_RUN_FRESH (this heredoc is quoted, so it cannot expand it).
+$rd=Join-Path $env:TEMP 'ferryx-build-runs'
+$now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$r=''
+if (Test-Path $rd) {
+  Get-ChildItem -File $rd | Where-Object { -not $_.Name.StartsWith('.') } | ForEach-Object {
+    $t="$(Get-Content -Raw $_.FullName -ErrorAction SilentlyContinue)".Trim()
+    if ($t -match '^\d+$') {
+      if ($now - [int64]$t -lt 90) { $r += $_.Name + ',' } else { Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue }
+    }
+  }
+}
+if (-not $r) { $r='-' }
+Write-Output "$c $l $m $d $b $r"
 PWSH
       ;;
     instabox)   tmo 40 instabox exec "$2" -- 'echo "$(nproc) $(cut -d" " -f1 /proc/loadavg) $(awk "/MemAvailable/{printf \"%d\",\$2/1048576}" /proc/meminfo) $(df -k /data | awk "NR==2{printf \"%d\",\$4/1048576}") $(pgrep -x -c "cargo|rustc|zig")"' 2>/dev/null | tail -1 ;;
@@ -74,13 +96,13 @@ PWSH
       q=$(printf '%s' "$r" | sed -n 's/.*"container_replicas_quota":\([0-9]*\).*/\1/p')
       u=$(printf '%s' "$r" | sed -n 's/.*"container_replicas_used":\([0-9]*\).*/\1/p')
       [ -n "$q" ] && [ -n "$u" ] || return 1
-      echo "0 0 0 $((q - u)) 1 headroom"
+      echo "0 0 0 $((q - u)) 1 - headroom"
       ;;
     relay|ferryx-relay)
-      tmo 15 python3 - "$2" <<'PY' 2>/dev/null
-import json, os, socket, sys
+      tmo 15 python3 - "$2" "$3" "$4" "$FX_RUN_DIR" "$FX_RUN_FRESH" <<'PY' 2>/dev/null
+import base64, json, os, socket, sys, time, uuid
 
-target = sys.argv[1]
+target, claim, slots, run_dir, fresh = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
 rdir = os.environ.get("FERRYX_RUNTIME_DIR") or f"/tmp/ferryx-{os.getuid()}"
 sock_path = os.path.join(rdir, "daemon.sock")
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -118,14 +140,32 @@ mem_total = int(d.get("memoryTotalBytes") or 0)
 mem_used = int(d.get("memoryUsedBytes") or 0)
 free_ram = max(0, (mem_total - mem_used) // 1073741824)
 free_disk = max(0, int(d.get("diskFreeBytes") or 0) // 1073741824)
-print(f"{cores} {load:.2f} {free_ram} {free_disk} 0")
+# Heartbeats of commands build-remote.sh started here (fx_remote_run_script). A read that
+# fails is a run that does not exist; the host clock wrote them, so a skew of a few
+# seconds against this one is well inside the freshness window.
+runs = ""
+for k in range(1, slots + 1):
+    name = claim if k == 1 else f"{claim}@{k}"
+    rd = rpc({
+        "type": "pairedHostOperation",
+        "request": {"hostId": host["hostId"], "generation": host["generation"], "operation": {
+            "kind": "fileRead",
+            "request": {"requestId": str(uuid.uuid4()), "path": f"{run_dir}/{name}", "offset": 0, "length": 32, "copy": True},
+        }},
+    })
+    if rd.get("type") != "pairedHostOperationOk":
+        continue
+    beat = base64.b64decode(rd["response"]["result"]["data"].get("data", "")).decode("ascii", "replace").strip()
+    if beat.isdigit() and time.time() - int(beat) < fresh:
+        runs += name + ","
+print(f"{cores} {load:.2f} {free_ram} {free_disk} 0 {runs or '-'}")
 PY
       ;;
     *) return 1 ;;
   esac
 }
 
-best=""; best_score=999999; best_prio=-1; best_slots=1
+best=""; best_score=999999; best_prio=-1; best_slots=1; best_runs=""
 cloud_hosts=()
 if [ ! -f "$HOSTS_FILE" ]; then
   echo "no build-host config at $HOSTS_FILE" >&2
@@ -178,11 +218,30 @@ while read -r h transport target f4 f5 _rest; do
     cloud_hosts+=("$h $target $nslots ${FERRYX_CLI:-$ccli}")
     continue
   fi
-  read -r cores load ram disk busy extra < <(probe "$transport" "$target") || true
+  read -r cores load ram disk busy runs extra < <(probe "$transport" "$target" "$h" "$nslots") || true
   if [ -z "${cores:-}" ]; then echo "$h: unreachable" >&2; continue; fi
   if [ "${extra:-}" = headroom ]; then
     echo "$h: not a shell target (SaladCloud org; $disk of quota free) - listed for reference, never auto-picked" >&2
-    unset cores load ram disk busy extra
+    unset cores load ram disk busy runs extra
+    continue
+  fi
+  # A slot whose remote command is still beating on the host is in use whatever the local
+  # claims say: its driver died or ran on another machine, and the run itself is the truth.
+  free=0; held=0; k=1
+  while [ "$k" -le "$nslots" ]; do
+    name=$(fx_claim_slot_name "$h" "$k")
+    st=$(fx_claim_state "$LOCKDIR/$name")
+    case ",${runs:-}," in *",$name,"*) st=live ;; esac
+    case "$st" in
+      live) held=$((held+1)); shared=1 ;;
+      malformed) held=$((held+1)) ;;
+      *) [ "$free" = 0 ] && free=$k ;;
+    esac
+    k=$((k+1))
+  done
+  if [ "$free" = 0 ]; then
+    echo "$h: busy (remote run still alive: ${runs%,})" >&2
+    unset cores load ram disk busy runs extra
     continue
   fi
   # With a sibling slot live, the running cargo/rustc/zig are its build, and that one
@@ -198,10 +257,10 @@ while read -r h transport target f4 f5 _rest; do
 
     [ "$transport" = instabox ] && s=$((s+10000))
     if fx_roster_better "$prio" "$s" "$best_prio" "$best_score"; then
-      best=$h; best_score=$s; best_prio=$prio; best_slots=$nslots
+      best=$h; best_score=$s; best_prio=$prio; best_slots=$nslots; best_runs=${runs:-}
     fi
   fi
-  unset cores load ram disk busy extra
+  unset cores load ram disk busy runs extra
 done < "$HOSTS_FILE"
 
 # No idle machine: take the first cloud line (roster order) whose provider `ferryx-cli cloud`
@@ -218,7 +277,7 @@ if [ -z "$best" ] && [ "${#cloud_hosts[@]}" -gt 0 ]; then
     providers=$(tmo 60 "$ccli" cloud providers --json 2>/dev/null || true)
     if [ "$cprov" = auto ] || printf '%s' "$providers" | grep -q "\"id\":\"$cprov\"[^}]*\"configured\":true"; then
       echo "$ch: no idle host; using a cloud sandbox on $cprov" >&2
-      best=$ch; best_slots=$cslots
+      best=$ch; best_slots=$cslots; best_runs=""
       break
     fi
     echo "$ch: cloud provider $cprov is not configured in ferryx-cli" >&2
@@ -242,11 +301,13 @@ MSG
   exit 3
 fi
 # Slots are tried lowest first, so slot 1 - the name an older picker reads - is filled
-# before any other; each attempt is the same hard-link acquire as a single-slot host.
-lease_base=$(( $(date +%s) + CLAIM_TTL )); lease_until=""; slot=0; k=1
+# before any other; each attempt is the same hard-link acquire as a single-slot host. A
+# slot whose remote run is still beating is skipped: that run is using it.
+slot=0; k=1
 while [ "$k" -le "$best_slots" ]; do
-  if [ -n "$OWNER" ]; then payload="pid $OWNER"; else lease_until=$(fx_slot_lease_epoch "$lease_base" "$k" "$best_slots"); payload="until $lease_until"; fi
-  arc=0; fx_claim_acquire "$(fx_claim_slot_name "$best" "$k")" "$payload" || arc=$?
+  name=$(fx_claim_slot_name "$best" "$k")
+  case ",$best_runs," in *",$name,"*) k=$((k+1)); continue ;; esac
+  arc=0; fx_claim_acquire "$name" "pid $OWNER" || arc=$?
   case "$arc" in
     0) slot=$k; break ;;
     2) ;;
@@ -256,7 +317,4 @@ while [ "$k" -le "$best_slots" ]; do
 done
 [ "$slot" != 0 ] || { echo "$best: claim taken by another session; retry" >&2; exit 3; }
 [ "$best_slots" -gt 1 ] && echo "$best: claimed slot $slot of $best_slots ($LOCKDIR/$(fx_claim_slot_name "$best" "$slot"))" >&2
-# A lease names no process, so its epoch is the only proof of who took it: print the exact
-# release command, or the caller can only wait the lease out.
-[ -n "$lease_until" ] && echo "$best: leased until $lease_until; release with: $0 --release $best --lease $lease_until" >&2
 echo "$best"

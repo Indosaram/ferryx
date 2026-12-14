@@ -1846,9 +1846,10 @@ function runRemote({ id, outDir, slug, worktree, binaryPaths = {}, command, time
     // claim, and this gate must not claim to have released something it never took.
     host: claimed?.[1] ?? null,
     transport: claimed?.[2] ?? (onHost ? 'in-place' : null),
-    // `build-remote.sh` releases its own claim on success and converts it to a wall-clock lease on
-    // INT/TERM/HUP. Exit 5 is its "the claim is not ours any more" refusal. Recording the outcome
-    // here is what lets the report show whether the host was handed back or is still leased.
+    // `build-remote.sh` releases its own claim on every exit path, signals included; a remote
+    // command that outlives it is tracked by its heartbeat on the host, not by a claim. Exit 5 is
+    // its "the claim is not ours any more" refusal. Recording the outcome here is what lets the
+    // report show whether the host was handed back.
     refused: onHost ? false : run.exitCode === 5,
     wrapperExit: run.exitCode,
     released: onHost ? null : run.exitCode === 0 || run.exitCode === 1,
@@ -1906,7 +1907,6 @@ const PRESERVED_ENV = Object.freeze([
   'FERRYX_BUILD_HOSTS_FILE',
   'FERRYX_BUILD_LOCKDIR',
   'FERRYX_BUILD_OWNER_PID',
-  'FERRYX_BUILD_CLAIM_TTL',
   'FERRYX_BUILD_CLAIM_GRACE',
 ]);
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawn } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -220,16 +220,6 @@ test("release refuses host names that would escape the lock directory", async t 
     assert.equal(r.code, 1, `${host} must be refused`);
   }
   assert.equal(existsSync(sentinel), true);
-});
-
-test("renew trades an own pid lease for a lease that survives interruption", async t => {
-  const { dir } = sandbox(t);
-  const r = await run(dir, 'fx_claim_acquire r "pid $$" && fx_claim_renew r $$ "until 9999999999"');
-  assert.equal(r.code, 0);
-  assert.equal(readFileSync(join(dir, "r"), "utf8"), "until 9999999999\n");
-  const other = await run(dir, 'fx_claim_renew r $$ "until 1"');
-  assert.equal(other.code, 1, "renew must not touch a claim owned by another pid");
-  assert.equal(readFileSync(join(dir, "r"), "utf8"), "until 9999999999\n");
 });
 
 test("the pre-flight ownership check rejects a claim a legacy picker replaced", async t => {
@@ -592,16 +582,14 @@ test("build-remote reports the remote status from the marker", async t => {
   assert.equal(existsSync(join(dir, "stubhost")), false, "a failed build still releases");
 });
 
-// The repaired defect: no marker means "the command may still be running", so the
-// host is kept on a wall-clock lease instead of being handed to the next session.
-test("a missing marker fails the run and leaves a lease instead of releasing", async t => {
+// No marker means the command may still be running on the host, but that run keeps its
+// own heartbeat there, so the claim is released like any other ending: it never outlives
+// the process that took it.
+test("a missing marker fails the run and still releases the claim", async t => {
   const { dir, invoke } = remoteSandbox(t, "nomarker");
   const r = await invoke();
   assert.equal(r.code, 1, "an absent marker is a failure, not a success");
-  const claim = readFileSync(join(dir, "stubhost"), "utf8").trim();
-  assert.match(claim, /^until \d+$/, "the host stays held on a time lease");
-  assert.ok(Number(claim.split(" ")[1]) > Math.floor(Date.now() / 1000),
-    "the lease is in the future, so the host is not reusable now");
+  assert.equal(existsSync(join(dir, "stubhost")), false, "no lease is left behind");
 });
 
 // The other repaired defect: a release that refuses must not be swallowed. Here the
@@ -613,6 +601,118 @@ test("build-remote surfaces a refused release instead of exiting clean", async t
   assert.match(r.err, /not ours/, "the refusal is reported, not discarded");
   const claim = readFileSync(join(dir, "stubhost"), "utf8").trim();
   assert.match(claim, /^until \d+$/, "the claim that replaced ours is untouched");
+});
+
+// --- remote run heartbeats, end to end ---
+
+// Resolves once cond() holds, re-checked on every change in dirPath; the watch is set up
+// before the first check, so a change that lands in between is not missed.
+function whenDir(dirPath, what, cond, ms = 15000) {
+  return new Promise((resolve, reject) => {
+    const w = watch(dirPath, () => { if (cond()) done(); });
+    const timer = setTimeout(() => { w.close(); reject(new Error(`timed out waiting for ${what}`)); }, ms);
+    function done() { clearTimeout(timer); w.close(); resolve(); }
+    if (cond()) done();
+  });
+}
+
+// build-remote.sh over a stub ssh that runs the remote side on this machine in a session
+// of its own, so killing the local driver leaves it running the way a real host would.
+// The real picker probes through the same stub (`-n`, command last), which runs the real
+// probe here; only its heartbeat verdict is asserted, since it comes before any idle
+// check of this machine. build-remote's own pick is the stub picker, as above.
+function liveRemote(t) {
+  const { root, dir } = sandbox(t);
+  const scripts = join(root, "scripts"), bin = join(root, "bin");
+  const runs = join(root, "runs"), mark = join(root, "mark"), real = join(root, "real");
+  for (const d of [join(scripts, "lib"), join(real, "lib"), bin, runs, mark, dir]) mkdirSync(d, { recursive: true });
+  for (const d of [scripts, real]) copyFileSync(LIB, join(d, "lib", "build-host-claims.sh"));
+  copyFileSync(join(SCRIPTS, "build-remote.sh"), join(scripts, "build-remote.sh"));
+  copyFileSync(join(SCRIPTS, "pick-build-host.sh"), join(real, "pick-build-host.sh"));
+  writeFileSync(join(scripts, "pick-build-host.sh"), [
+    "#!/usr/bin/env bash",
+    `HERE=$(cd "$(dirname "$0")" && pwd)`,
+    '. "$HERE/lib/build-host-claims.sh"',
+    'fx_claim_acquire stubhost "pid $FERRYX_BUILD_OWNER_PID" || exit 3',
+    "echo stubhost",
+  ].join("\n"));
+  for (const f of [join(scripts, "build-remote.sh"), join(scripts, "pick-build-host.sh"), join(real, "pick-build-host.sh")]) chmodSync(f, 0o755);
+  writeFileSync(join(root, "roster"), "stubhost ssh-unix stub-target\n");
+  writeFileSync(join(bin, "ssh"), [
+    "#!/usr/bin/env bash",
+    'for a in "$@"; do last=$a; done',
+    'case " $* " in *" -n "*) exec bash -c "$last" ;; esac',
+    "exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' bash -s",
+  ].join("\n"));
+  chmodSync(join(bin, "ssh"), 0o755);
+  const env = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    FERRYX_BUILD_LOCKDIR: dir,
+    FERRYX_BUILD_HOSTS_FILE: join(root, "roster"),
+    FERRYX_BUILD_RUN_DIR: runs,
+    FERRYX_BUILD_CLAIM_GRACE: "0",
+    MARK: mark,
+    LC_ALL: "C",
+  };
+  const collect = child => new Promise(resolve => {
+    let out = "", err = "";
+    child.stdout.on("data", d => (out += d));
+    child.stderr.on("data", d => (err += d));
+    child.on("close", (code, signal) => resolve({ code, signal, out, err }));
+  });
+  const build = (cmd, opts = {}) => {
+    const child = spawn("bash", [join(scripts, "build-remote.sh"), "s", "--", "sh", "-c", cmd], { env, ...opts });
+    return { child, done: collect(child) };
+  };
+  const pick = () => collect(spawn("bash", [join(real, "pick-build-host.sh")],
+    { env: { ...env, FERRYX_BUILD_OWNER_PID: String(process.pid) } }));
+  return { dir, runs, mark, build, pick };
+}
+
+test("a remote command runs under a heartbeat that ends with it", async t => {
+  const { dir, runs, build } = liveRemote(t);
+  const r = await build('cat "$FERRYX_BUILD_RUN_DIR/stubhost"; exit 7').done;
+  assert.equal(r.code, 7, r.err);
+  assert.match(r.out, /^\d{10}\n$/, "the heartbeat held the current epoch while the command ran");
+  assert.deepEqual(readdirSync(runs), [], "the heartbeat is gone once the command ended");
+  assert.equal(existsSync(join(dir, "stubhost")), false, "and so is the claim");
+});
+
+// The case wall-clock leases used to guess at: the driver is killed outright while its
+// remote command keeps running. The claim dies with the driver, and every picker still
+// sees the host as busy until the command itself ends - with nobody to ask.
+test("a run that outlives its killed driver keeps the host busy until it ends", async t => {
+  const { dir, runs, mark, build, pick } = liveRemote(t);
+  const beat = join(runs, "stubhost"), pidFile = join(mark, "pid");
+  t.after(() => { try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL"); } catch {} });
+  const started = whenDir(runs, "the heartbeat", () => existsSync(beat));
+  const { child, done } = build('echo $$ > "$MARK/pid"; exec sleep 300', { detached: true });
+  await started;
+  await whenDir(mark, "the command pid", () => existsSync(pidFile) && readFileSync(pidFile, "utf8").endsWith("\n"));
+  process.kill(-child.pid, "SIGKILL");
+  const killed = await done;
+  assert.equal(killed.signal, "SIGKILL");
+  assert.match(claimText(dir, "stubhost"), /^pid \d+$/, "the dead driver's claim is all that is left locally");
+
+  const busy = await pick();
+  assert.equal(busy.code, 3, busy.err);
+  assert.match(busy.err, /stubhost: busy \(remote run still alive: stubhost\)/);
+  assert.equal(busy.out, "");
+
+  const ended = whenDir(runs, "the heartbeat to go", () => !existsSync(beat));
+  process.kill(Number(readFileSync(pidFile, "utf8")), "SIGTERM");
+  await ended;
+  const after = await pick();
+  assert.doesNotMatch(after.err, /busy \(remote run/, after.err);
+});
+
+test("the probe deletes a heartbeat too old to belong to a live run", async t => {
+  const { runs, pick } = liveRemote(t);
+  writeFileSync(join(runs, "stubhost"), "1000\n");
+  const r = await pick();
+  assert.doesNotMatch(r.err, /busy \(remote run/, r.err);
+  assert.deepEqual(readdirSync(runs), []);
 });
 
 // --- roster fields (floor overrides and priority) ---
@@ -738,7 +838,7 @@ function pickerSandbox(t, rosterText, probes) {
         PROBEDIR: probeDir,
         FERRYX_BUILD_LOCKDIR: dir,
         FERRYX_BUILD_HOSTS_FILE: join(root, "roster"),
-        FERRYX_BUILD_OWNER_PID: "",
+        FERRYX_BUILD_OWNER_PID: String(process.pid),
         LC_ALL: "C",
         ...extraEnv,
       },
@@ -750,8 +850,35 @@ function pickerSandbox(t, rosterText, probes) {
   });
   return { dir, pick, setProbe };
 }
-const leaseOf = err => Number((err.match(/--lease (\d+)/) || [])[1]);
 const claimText = (dir, name) => readFileSync(join(dir, name), "utf8").trim();
+const ownClaim = `pid ${process.pid}`;
+
+test("the picker refuses to claim without a live owner process", async t => {
+  const { dir, pick } = pickerSandbox(t, "one ssh-unix one\n", { one: IDLE });
+  for (const owner of ["", "abc", String(DEAD_PID)]) {
+    const r = await pick([], { FERRYX_BUILD_OWNER_PID: owner });
+    assert.equal(r.code, 2, `owner ${JSON.stringify(owner)}: ${r.err}`);
+    assert.equal(r.out, "", "no host is handed out");
+    assert.match(r.err, /build-remote\.sh/, "the refusal names the way to run a build");
+  }
+  assert.deepEqual(readdirSync(dir).filter(n => !n.startsWith(".")), [], "no claim is written");
+});
+
+test("a slot whose remote run still beats on the host is never handed out", async t => {
+  const { dir, pick, setProbe } = pickerSandbox(t, "one ssh-unix one\nbig ssh-unix big slots=2\n",
+    { one: `${IDLE} one,`, big: `${IDLE} big,` });
+  const r = await pick();
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /one: busy \(remote run still alive: one\)/);
+  assert.equal(r.out, "big\n", "the free slot of a shared host is still usable");
+  assert.equal(existsSync(join(dir, "big")), false, "slot 1 is the remote run's");
+  assert.equal(claimText(dir, "big@2"), ownClaim);
+  assert.equal(existsSync(join(dir, "one")), false);
+  setProbe("one", `${IDLE} -`);
+  const freed = await pick();
+  assert.equal(freed.code, 0, freed.err);
+  assert.equal(freed.out, "one\n", "once the run is gone the host is free again");
+});
 
 test("two concurrent picks on a slots=2 host win different slots and a third gets exit 3", async t => {
   const { dir, pick } = pickerSandbox(t, "big ssh-unix big slots=2\n", { big: IDLE });
@@ -761,15 +888,8 @@ test("two concurrent picks on a slots=2 host win different slots and a third get
   assert.equal(results.filter(r => r.code === 3).length, 1);
   winners.forEach(r => assert.equal(r.out, "big\n", "stdout is the host name alone"));
   winners.forEach(r => assert.match(r.err, /big: claimed slot [12] of 2 /));
-  const one = claimText(dir, "big"), two = claimText(dir, "big@2");
-  assert.match(one, /^until \d+$/);
-  assert.match(two, /^until \d+$/);
-  const e1 = Number(one.split(" ")[1]), e2 = Number(two.split(" ")[1]);
-  assert.notEqual(e1, e2, "two live leases on one host never share an epoch");
-  assert.equal(e1 % 2, 0);
-  assert.equal(e2 % 2, 1);
-  assert.deepEqual(winners.map(r => leaseOf(r.err)).sort(), [e1, e2].sort(),
-    "each winner is handed the epoch of the slot it holds");
+  assert.equal(claimText(dir, "big"), ownClaim);
+  assert.equal(claimText(dir, "big@2"), ownClaim);
   const fourth = await pick();
   assert.equal(fourth.code, 3);
   assert.match(fourth.err, /big: claimed \(all 2 slots\)/);
@@ -780,13 +900,13 @@ test("slots=1 keeps the single claim file, messages and exit codes", async t => 
   const first = await pick();
   assert.equal(first.code, 0, first.err);
   assert.equal(first.out, "one\n");
-  const epoch = leaseOf(first.err);
-  assert.ok(first.err.includes(`one: leased until ${epoch}; release with: `), first.err);
-  assert.doesNotMatch(first.err, /slot/);
+  assert.equal(first.err, "one: cores=32 load=0.10 freeRAM=64G/min=8G freeDisk=200G/min=15G builds=0 prio=0 idle=1\n",
+    "a pid claim prints no lease and no slot");
   assert.deepEqual(readdirSync(dir).filter(n => !n.startsWith(".")), ["one"]);
+  assert.equal(claimText(dir, "one"), ownClaim);
   const second = await pick();
   assert.equal(second.code, 3);
-  assert.ok(second.err.includes(`one: claimed (until ${epoch})`), second.err);
+  assert.ok(second.err.includes(`one: claimed (${ownClaim})`), second.err);
 });
 
 test("a live sibling slot drops the load and build checks but keeps the floors", async t => {
@@ -806,7 +926,7 @@ test("a live sibling slot drops the load and build checks but keeps the floors",
   const shared = await pick();
   assert.equal(shared.code, 0, "a fully loaded host with a live sibling is still eligible: " + shared.err);
   assert.equal(shared.out, "big\n");
-  assert.match(claimText(dir, "big@2"), /^until \d+$/);
+  assert.equal(claimText(dir, "big@2"), ownClaim);
   assert.equal(readFileSync(join(dir, "big"), "utf8"), legacyPayload("pid", process.pid), "slot 1 is untouched");
 });
 
@@ -816,7 +936,7 @@ test("slot 1 is filled first and an older picker reads it as held", async t => {
   const r = await pick();
   assert.equal(r.code, 0, r.err);
   assert.match(r.err, /big: claimed slot 1 of 2 /);
-  assert.match(claimText(dir, "big"), /^until \d+$/);
+  assert.equal(claimText(dir, "big"), ownClaim);
   assert.equal(await legacyHeld(join(dir, "big")), true, "the bare host name stays a held claim");
 });
 
@@ -837,14 +957,11 @@ test("picker --release removes only the caller's own pid slot", async t => {
   assert.equal(existsSync(join(dir, "big@3")), true);
 });
 
-test("a lease is released by its epoch without touching a sibling lease", async t => {
-  const { dir, pick } = pickerSandbox(t, "big ssh-unix big slots=2\n", { big: IDLE });
-  const a = await pick(), b = await pick();
-  assert.equal(a.code, 0, a.err);
-  assert.equal(b.code, 0, b.err);
-  const e1 = leaseOf(a.err), e2 = leaseOf(b.err);
-  assert.equal(claimText(dir, "big"), `until ${e1}`);
-  assert.equal(claimText(dir, "big@2"), `until ${e2}`);
+test("an older picker's lease is released by its epoch without touching a sibling lease", async t => {
+  const { dir, pick } = pickerSandbox(t, "", {});
+  const e1 = Math.floor(Date.now() / 1000) + 3600, e2 = e1 + 1;
+  writeFileSync(join(dir, "big"), legacyPayload("until", e1));
+  writeFileSync(join(dir, "big@2"), legacyPayload("until", e2));
   const wrong = await pick(["--release", "big", "--lease", String(e1 + e2)]);
   assert.equal(wrong.code, 5);
   assert.equal(existsSync(join(dir, "big")) && existsSync(join(dir, "big@2")), true);
@@ -859,7 +976,7 @@ test("a lease is released by its epoch without touching a sibling lease", async 
   assert.equal(gone.code, 0, "releasing a lease that is already gone is not an error");
 });
 
-test("build-remote holds, releases and converts the slot it was given", async t => {
+test("build-remote holds and releases the slot it was given", async t => {
   const ok = remoteSandbox(t, "ok");
   mkdirSync(ok.dir, { recursive: true });
   writeFileSync(join(ok.dir, "stubhost"), legacyPayload("pid", process.pid));
@@ -873,7 +990,7 @@ test("build-remote holds, releases and converts the slot it was given", async t 
   writeFileSync(join(nm.dir, "stubhost"), legacyPayload("pid", process.pid));
   const held = await nm.invoke({ STUBCLAIM: "stubhost@2" });
   assert.equal(held.code, 1);
-  assert.match(claimText(nm.dir, "stubhost@2"), /^until \d+$/, "its slot becomes a time lease");
+  assert.equal(existsSync(join(nm.dir, "stubhost@2")), false, "a run without a marker releases its slot too");
   assert.equal(readFileSync(join(nm.dir, "stubhost"), "utf8"), legacyPayload("pid", process.pid));
 });
 
@@ -910,8 +1027,8 @@ test("with no idle host the first configured cloud line is claimed instead of ex
   assert.match(first.err, /sbx: no idle host; using a cloud sandbox on daytona/);
   const second = await pick();
   assert.equal(second.code, 0, second.err);
-  assert.match(claimText(dir, "sbx"), /^until \d+$/);
-  assert.match(claimText(dir, "sbx@2"), /^until \d+$/);
+  assert.equal(claimText(dir, "sbx"), ownClaim);
+  assert.equal(claimText(dir, "sbx@2"), ownClaim);
   const third = await pick();
   assert.equal(third.code, 3, "every cloud slot is taken");
   assert.match(third.err, /sbx: claimed \(all 2 slots\)/);
