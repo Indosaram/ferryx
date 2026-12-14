@@ -716,7 +716,11 @@ async fn notify_pause(
     paused_at: &str,
 ) -> Result<()> {
     let cause = crate::judge::scrub_for_external(&crate::cron_remediate::strip_ansi(cause));
-    let cause = cause.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+    let cause = cause
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
     let excerpt: String = cause.chars().take(160).collect();
     let (why, resume) = if reason == PAUSE_UNCERTAIN_PUBLISH {
         (
@@ -796,7 +800,12 @@ async fn clear_pause(pool: &SqlitePool, job_id: &str, reenable: bool, now: DateT
     let Some(obj) = payload.as_object_mut() else {
         return Ok(());
     };
-    for key in [PAUSED_REASON_KEY, PAUSED_AT_KEY, PAUSED_SIGNATURE_KEY, PAUSE_PENDING_AT_KEY] {
+    for key in [
+        PAUSED_REASON_KEY,
+        PAUSED_AT_KEY,
+        PAUSED_SIGNATURE_KEY,
+        PAUSE_PENDING_AT_KEY,
+    ] {
         obj.remove(key);
     }
     let text = serde_json::to_string(&payload).unwrap_or(payload_json);
@@ -1991,7 +2000,10 @@ pub async fn finish_run(
             None => {
                 pause = None;
                 if let Some(obj) = payload.as_object_mut() {
-                    obj.insert(PAUSE_PENDING_AT_KEY.to_owned(), Value::String(paused_at.clone()));
+                    obj.insert(
+                        PAUSE_PENDING_AT_KEY.to_owned(),
+                        Value::String(paused_at.clone()),
+                    );
                 }
                 tracing::warn!(%job_id, %signature, "breaker tripped; pause waits for its alert");
             }
@@ -2074,7 +2086,14 @@ pub async fn finish_run(
             .bind(&paused_at)
             .execute(pool)
             .await?;
-        notify_pause(pool, job_id, reason, error.unwrap_or(&signature), &paused_at).await?;
+        notify_pause(
+            pool,
+            job_id,
+            reason,
+            error.unwrap_or(&signature),
+            &paused_at,
+        )
+        .await?;
     }
     if retired {
         tracing::info!(%job_id, "cron job kept skipping outside its window; retired");
@@ -4942,7 +4961,13 @@ mod tests {
         assert!(paused_reason(&job_payload_of(&pool, "job").await).is_none());
         assert_eq!(paused_incidents(&pool, "job", "open").await, 0);
 
+        eprintln!("QA happy before run-3: (enabled, next_run_at) = {:?}", job_row(&pool, "job").await);
         fail_run(&pool, "job", "run-3", &same_failure(3)).await;
+        eprintln!(
+            "QA happy after run-3: (enabled, next_run_at) = {:?} paused_reason = {:?}",
+            job_row(&pool, "job").await,
+            paused_reason(&job_payload_of(&pool, "job").await).map(str::to_owned)
+        );
         assert_eq!(job_row(&pool, "job").await, (0, None));
         let payload = job_payload_of(&pool, "job").await;
         assert_eq!(payload[PAUSED_REASON_KEY], PAUSE_REPEATED_FAILURE);
@@ -4953,13 +4978,24 @@ mod tests {
         );
         assert!(payload.get("retry_at").is_none());
         assert_eq!(paused_incidents(&pool, "job", "open").await, 1);
-        assert_eq!(open_pause_items(&pool, "job").await, 1, "the owner is told once");
+        assert_eq!(
+            open_pause_items(&pool, "job").await,
+            1,
+            "the owner is told once"
+        );
         // The pause replaces the per-failure item: the alert sweep has exactly one line to post,
         // and it carries the failure's own first line, not its normalized signature.
         let alerts = job_alerts(&pool, "job").await;
+        eprintln!("QA happy owner alerts: {alerts:?}");
         assert_eq!(alerts.len(), 1, "{alerts:?}");
-        assert!(alerts[0].item_id.starts_with("cron:paused:job:"), "{alerts:?}");
-        assert!(alerts[0].snippet.contains("failed after 3.5s"), "{alerts:?}");
+        assert!(
+            alerts[0].item_id.starts_with("cron:paused:job:"),
+            "{alerts:?}"
+        );
+        assert!(
+            alerts[0].snippet.contains("failed after 3.5s"),
+            "{alerts:?}"
+        );
         // A paused job opens no new remediation: only the first failure's problem was queued.
         let events: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind = 'cron_problem'")
@@ -5086,9 +5122,21 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         insert_job(&pool, "job", 1, Some(Utc::now())).await;
         for n in 1..=3 * CRON_BREAKER_THRESHOLD {
-            let cause = if n % 2 == 0 { "LOGIN_FAILED kmong" } else { "disk full" };
+            let cause = if n % 2 == 0 {
+                "LOGIN_FAILED kmong"
+            } else {
+                "disk full"
+            };
             fail_run(&pool, "job", &format!("run-{n}"), cause).await;
-            assert_eq!(job_row(&pool, "job").await.0, 1, "run {n} keeps the job scheduled");
+            eprintln!(
+                "QA failure run-{n} ({cause}): (enabled, next_run_at) = {:?}",
+                job_row(&pool, "job").await
+            );
+            assert_eq!(
+                job_row(&pool, "job").await.0,
+                1,
+                "run {n} keeps the job scheduled"
+            );
         }
         assert!(paused_reason(&job_payload_of(&pool, "job").await).is_none());
         assert_eq!(paused_incidents(&pool, "job", "open").await, 0);
@@ -5107,7 +5155,11 @@ mod tests {
             fail_run(&pool, "pub", &format!("run-{n}"), &same_failure(n)).await;
         }
         // The breaker tripped: the owner is alerted, the job keeps its schedule.
-        assert_eq!(job_row(&pool, "pub").await.0, 1, "not paused before the alert is out");
+        assert_eq!(
+            job_row(&pool, "pub").await.0,
+            1,
+            "not paused before the alert is out"
+        );
         let payload = job_payload_of(&pool, "pub").await;
         assert!(paused_reason(&payload).is_none());
         let pending = payload[PAUSE_PENDING_AT_KEY].as_str().unwrap().to_owned();
@@ -5140,7 +5192,9 @@ mod tests {
 
     async fn finish_with_output(pool: &SqlitePool, job: &str, run: &str, output: &str) {
         insert_running(pool, run, job, 1, Utc::now() + LEASE).await;
-        assert!(finish_run(pool, job, run, true, None, output, None).await.unwrap());
+        assert!(finish_run(pool, job, run, true, None, output, None)
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -5152,7 +5206,11 @@ mod tests {
         finish_with_output(&pool, "gtm", "run-2", "posted 3 items").await;
         finish_with_output(&pool, "gtm", "run-3", skip).await;
         finish_with_output(&pool, "gtm", "run-4", skip).await;
-        assert_eq!(job_row(&pool, "gtm").await.0, 1, "a real run breaks the streak");
+        assert_eq!(
+            job_row(&pool, "gtm").await.0,
+            1,
+            "a real run breaks the streak"
+        );
         finish_with_output(&pool, "gtm", "run-5", skip).await;
         assert_eq!(job_row(&pool, "gtm").await, (0, None));
         let payload = job_payload_of(&pool, "gtm").await;
