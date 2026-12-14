@@ -14,7 +14,9 @@ static LOCKS: OnceLock<Mutex<AccountLocks>> = OnceLock::new();
 
 pub(crate) async fn lock(ctx: &AppCtx, account: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
     let lock = {
-        let mut locks = LOCKS.get_or_init(Mutex::default).lock()
+        let mut locks = LOCKS
+            .get_or_init(Mutex::default)
+            .lock()
             .map_err(|_| MailFfiError::Internal("calendar replay lock poisoned".into()))?;
         locks.retain(|_, lock| lock.strong_count() > 0);
         let key = (ctx.db_path.clone(), account.to_owned());
@@ -32,27 +34,35 @@ pub(crate) async fn lock(ctx: &AppCtx, account: &str) -> Result<tokio::sync::Own
 
 fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingMutation> {
     Ok(PendingMutation {
-        id: row.get(0)?, account_id: row.get(1)?, email_uid: row.get(2)?,
-        folder_path: row.get(3)?, mutation_type: row.get(4)?, target_folder: row.get(5)?,
-        created_at: row.get(6)?, calendar_event_id: row.get(7)?, payload_json: row.get(8)?,
+        id: row.get(0)?,
+        account_id: row.get(1)?,
+        email_uid: row.get(2)?,
+        folder_path: row.get(3)?,
+        mutation_type: row.get(4)?,
+        target_folder: row.get(5)?,
+        created_at: row.get(6)?,
+        calendar_event_id: row.get(7)?,
+        payload_json: row.get(8)?,
     })
 }
 const COLUMNS: &str = "id, account_id, email_uid, folder_path, mutation_type, target_folder, created_at, calendar_event_id, payload_json";
 
 fn check_state(payload: &serde_json::Value) -> Result<()> {
-    match payload.get("delivery_state").and_then(serde_json::Value::as_str) {
+    match payload
+        .get("delivery_state")
+        .and_then(serde_json::Value::as_str)
+    {
         None | Some("pending") => Ok(()),
         _ => Err(AppError::DeliveryUncertain(
             "RSVP delivery requires reconciliation; automatic replay is disabled".into(),
-        ).into()),
+        )
+        .into()),
     }
 }
 
 /// Called under the account lock, before queue_calendar_mutation can replace an
 /// existing event intent. An uncertain delivery cannot be made retryable by RSVP.
-pub(super) fn check_existing(
-    db: &rusqlite::Connection, account: &str, event: &str,
-) -> Result<()> {
+pub(super) fn check_existing(db: &rusqlite::Connection, account: &str, event: &str) -> Result<()> {
     let mut stmt = db.prepare("SELECT payload_json FROM pending_mutations WHERE account_id=?1 AND calendar_event_id=?2 AND mutation_type='calendar_rsvp_reply'")?;
     for payload in stmt.query_map(params![account, event], |r| r.get::<_, Option<String>>(0))? {
         let payload: serde_json::Value = serde_json::from_str(payload?.as_deref().unwrap_or(""))?;
@@ -65,7 +75,10 @@ pub(super) fn check_existing(
 /// The intent stays queued for the next flush. In particular a spawn_blocking join failure is
 /// not proof of no send.
 pub(super) fn is_retryable(error: &MailFfiError) -> bool {
-    matches!(error, MailFfiError::Core(AppError::Validation(_) | AppError::Network(_) | AppError::Auth(_)))
+    matches!(
+        error,
+        MailFfiError::Core(AppError::Validation(_) | AppError::Network(_) | AppError::Auth(_))
+    )
 }
 
 /// Whether the queued RSVP intent `id` still allows automatic replay. Unreadable state counts
@@ -81,10 +94,10 @@ async fn replayable_async(pool: SqlitePool, id: String) -> bool {
             )
             .optional();
         match payload {
-            Ok(Some(payload)) => serde_json::from_str::<serde_json::Value>(
-                payload.as_deref().unwrap_or(""),
-            )
-            .is_ok_and(|payload| check_state(&payload).is_ok()),
+            Ok(Some(payload)) => {
+                serde_json::from_str::<serde_json::Value>(payload.as_deref().unwrap_or(""))
+                    .is_ok_and(|payload| check_state(&payload).is_ok())
+            }
             _ => false,
         }
     })
@@ -183,7 +196,8 @@ pub(crate) async fn flush(ctx: &AppCtx, account: &str) -> Result<usize> {
     }
     if !errors.is_empty() {
         return Err(MailFfiError::Internal(format!(
-            "Pending mutation delivery failed: {}", errors.join("; ")
+            "Pending mutation delivery failed: {}",
+            errors.join("; ")
         )));
     }
     Ok(delivered)
@@ -227,7 +241,9 @@ pub(super) async fn replay_locked(ctx: &AppCtx, snapshot: &PendingMutation) -> R
             let db = pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
             Ok(db
                 .query_row(
-                    &format!("SELECT {COLUMNS} FROM pending_mutations WHERE id=?1 AND account_id=?2"),
+                    &format!(
+                        "SELECT {COLUMNS} FROM pending_mutations WHERE id=?1 AND account_id=?2"
+                    ),
                     params![id, account_id],
                     map_row,
                 )
@@ -236,9 +252,12 @@ pub(super) async fn replay_locked(ctx: &AppCtx, snapshot: &PendingMutation) -> R
         .await
         .map_err(|e| MailFfiError::Internal(format!("calendar replay load task: {e}")))??
     };
-    let Some(mutation) = mutation else { return Ok(false); };
+    let Some(mutation) = mutation else {
+        return Ok(false);
+    };
     if mutation.mutation_type == "calendar_rsvp_reply" {
-        let payload: serde_json::Value = serde_json::from_str(mutation.payload_json.as_deref().unwrap_or(""))?;
+        let payload: serde_json::Value =
+            serde_json::from_str(mutation.payload_json.as_deref().unwrap_or(""))?;
         check_state(&payload)?;
     }
     let result = super::deliver_calendar_mutation(ctx, &mutation).await;

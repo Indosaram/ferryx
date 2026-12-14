@@ -15,7 +15,10 @@ pub fn isolated_root(env: Option<&OsStr>) -> Option<PathBuf> {
 }
 
 /// The browser data root: the isolation override, else the app data dir.
-pub fn data_root(env: Option<&OsStr>, app_data_dir: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+pub fn data_root(
+    env: Option<&OsStr>,
+    app_data_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
     isolated_root(env).or_else(app_data_dir)
 }
 
@@ -66,7 +69,10 @@ pub fn app_data_root<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<Pat
     use tauri::Manager;
     let mut failure = None;
     data_root(std::env::var_os("FERRYX_DATA_DIR").as_deref(), || {
-        app.path().app_data_dir().map_err(|error| failure = Some(error.to_string())).ok()
+        app.path()
+            .app_data_dir()
+            .map_err(|error| failure = Some(error.to_string()))
+            .ok()
     })
     .ok_or_else(|| failure.unwrap_or_else(|| "no app data dir".into()))
 }
@@ -84,22 +90,46 @@ mod tests {
     fn the_override_roots_every_browser_dir() {
         let root = std::env::temp_dir().join("ferryx-isolated");
         let value = env(root.to_str().expect("utf-8 temp dir"));
-        let resolved = data_root(value.as_deref(), || panic!("the app data dir must not be consulted"))
-            .expect("root");
+        let resolved = data_root(value.as_deref(), || {
+            panic!("the app data dir must not be consulted")
+        })
+        .expect("root");
         assert_eq!(resolved, root);
-        assert_eq!(named_profile_dir(&resolved, "work"), root.join("browser-profiles").join("work"));
-        assert_eq!(cef_profile_dir(&resolved, "default"), root.join("browser-cef").join("default"));
-        assert_eq!(private_webview_dir(&resolved), root.join("browser-private-webview"));
-        assert_ne!(Some(private_webview_dir(&resolved)), shared_webview_dir(value.as_deref()));
-        assert_eq!(shared_webview_dir(value.as_deref()), Some(root.join("webview")));
-        assert_eq!(window_state_file(value.as_deref()), Some(root.join(".window-state.json")));
+        assert_eq!(
+            named_profile_dir(&resolved, "work"),
+            root.join("browser-profiles").join("work")
+        );
+        assert_eq!(
+            cef_profile_dir(&resolved, "default"),
+            root.join("browser-cef").join("default")
+        );
+        assert_eq!(
+            private_webview_dir(&resolved),
+            root.join("browser-private-webview")
+        );
+        assert_ne!(
+            Some(private_webview_dir(&resolved)),
+            shared_webview_dir(value.as_deref())
+        );
+        assert_eq!(
+            shared_webview_dir(value.as_deref()),
+            Some(root.join("webview"))
+        );
+        assert_eq!(
+            window_state_file(value.as_deref()),
+            Some(root.join(".window-state.json"))
+        );
         for dir in [
             named_profile_dir(&resolved, "work"),
             cef_profile_dir(&resolved, "default"),
             shared_webview_dir(value.as_deref()).expect("webview dir"),
             private_webview_dir(&resolved),
         ] {
-            assert!(dir.starts_with(&root), "{} escapes the isolated root", dir.display());
+            assert!(
+                dir.starts_with(&root),
+                "{} escapes the isolated root",
+                dir.display()
+            );
         }
     }
 
@@ -107,13 +137,22 @@ mod tests {
     fn without_the_override_existing_locations_are_kept() {
         let app_data = PathBuf::from("app-data");
         for unset in [None, env("")] {
-            assert_eq!(data_root(unset.as_deref(), || Some(app_data.clone())), Some(app_data.clone()));
+            assert_eq!(
+                data_root(unset.as_deref(), || Some(app_data.clone())),
+                Some(app_data.clone())
+            );
             assert_eq!(shared_webview_dir(unset.as_deref()), None);
             assert_eq!(window_state_file(unset.as_deref()), None);
             assert_eq!(isolated_root(unset.as_deref()), None);
         }
-        assert_eq!(named_profile_dir(&app_data, "work"), app_data.join("browser-profiles").join("work"));
-        assert_eq!(cef_profile_dir(&app_data, "work"), app_data.join("browser-cef").join("work"));
+        assert_eq!(
+            named_profile_dir(&app_data, "work"),
+            app_data.join("browser-profiles").join("work")
+        );
+        assert_eq!(
+            cef_profile_dir(&app_data, "work"),
+            app_data.join("browser-cef").join("work")
+        );
     }
 
     #[test]

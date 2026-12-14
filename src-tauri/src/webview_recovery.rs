@@ -213,8 +213,14 @@ mod tests {
         assert_eq!(guard.decide("main", at(base, 0)), ReloadDecision::Reload);
         assert_eq!(guard.decide("main", at(base, 20)), ReloadDecision::Reload);
         assert_eq!(guard.decide("main", at(base, 20)), ReloadDecision::Suppress);
-        assert_eq!(guard.decide("ws-secondary", at(base, 20)), ReloadDecision::Reload);
-        assert_eq!(guard.decide("browser-123", at(base, 20)), ReloadDecision::Reload);
+        assert_eq!(
+            guard.decide("ws-secondary", at(base, 20)),
+            ReloadDecision::Reload
+        );
+        assert_eq!(
+            guard.decide("browser-123", at(base, 20)),
+            ReloadDecision::Reload
+        );
     }
 
     #[test]
@@ -324,7 +330,8 @@ mod tests {
         #[test]
         fn an_app_window_reload_detaches_viewers_for_its_own_label() {
             let target = Recorder::new("ws-abc");
-            let decision = recover_webview(&target, &WebviewCrashLoopGuard::default(), Instant::now());
+            let decision =
+                recover_webview(&target, &WebviewCrashLoopGuard::default(), Instant::now());
 
             assert_eq!(decision, ReloadDecision::Reload);
             assert_eq!(*target.detached.lock().unwrap(), vec!["ws-abc".to_string()]);

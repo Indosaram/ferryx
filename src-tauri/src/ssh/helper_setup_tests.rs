@@ -415,14 +415,22 @@ fn ssh_helper_setup_probe_reads_stdout_sentinels_when_exit_status_is_lost() {
         .expect_err("stdout missing sentinel must fail ensure_started");
     assert_eq!(missing_err.code, IpcErrorCode::CliExecutableNotFound);
     assert_eq!(
-        missing_err.details.as_ref().and_then(|d| d.get("stage")).and_then(|v| v.as_str()),
+        missing_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("stage"))
+            .and_then(|v| v.as_str()),
         Some("helper_missing")
     );
     let perm_err = parse_ensure_started_output(b"FERRYX_ERR_HELPER_NOT_EXECUTABLE\n", &location)
         .expect_err("stdout not-executable sentinel must fail ensure_started");
     assert_eq!(perm_err.code, IpcErrorCode::Unsupported);
     assert_eq!(
-        perm_err.details.as_ref().and_then(|d| d.get("stage")).and_then(|v| v.as_str()),
+        perm_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("stage"))
+            .and_then(|v| v.as_str()),
         Some("helper_permissions")
     );
 }
@@ -448,7 +456,10 @@ fn ssh_helper_setup_posix_scripts_print_missing_sentinel_on_stdout() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(127));
-    assert_eq!(stdout_sentinel(&output.stdout), Some("FERRYX_ERR_HELPER_MISSING"));
+    assert_eq!(
+        stdout_sentinel(&output.stdout),
+        Some("FERRYX_ERR_HELPER_MISSING")
+    );
     assert_eq!(
         classify_probe_result(Ok(&output.stdout)),
         HelperProbeState::Missing
@@ -1013,12 +1024,15 @@ fn ssh_helper_setup_qualified_location_coexists_with_default_and_predecessor() {
     let host = sample_host("qa-host-1");
     let env_posix = sample_posix_env("/home/testuser");
     let default_loc = default_location(&host, &env_posix).expect("default_location");
-    let qualified_loc = qualified_location(&host, &env_posix, "2026.930.1").expect("qualified_location");
+    let qualified_loc =
+        qualified_location(&host, &env_posix, "2026.930.1").expect("qualified_location");
 
     // Must be completely isolated paths so new runtime never touches predecessor's binary or runtime root
     assert_ne!(default_loc.executable, qualified_loc.executable);
     assert_ne!(default_loc.root, qualified_loc.root);
-    assert!(qualified_loc.executable.contains("/.ferryx/versions/2026.930.1/bin/"));
+    assert!(qualified_loc
+        .executable
+        .contains("/.ferryx/versions/2026.930.1/bin/"));
     assert!(qualified_loc.root.contains("/.ferryx/r/2026.930.1/"));
 
     let env_win = sample_windows_env("C:\\Users\\testuser");
@@ -1027,7 +1041,9 @@ fn ssh_helper_setup_qualified_location_coexists_with_default_and_predecessor() {
 
     assert_ne!(default_win.executable, qualified_win.executable);
     assert_ne!(default_win.root, qualified_win.root);
-    assert!(qualified_win.executable.contains("\\.ferryx\\versions\\2026.930.1\\bin\\"));
+    assert!(qualified_win
+        .executable
+        .contains("\\.ferryx\\versions\\2026.930.1\\bin\\"));
     assert!(qualified_win.root.contains("\\.ferryx\\r\\2026.930.1\\"));
 
     // Verify upload script preserves live predecessor when installing to qualified location
@@ -1046,7 +1062,10 @@ fn ssh_helper_setup_qualified_location_keeps_stable_executable_on_macos() {
 
     let v1 = qualified_location(&host, &env_mac, "2026.1207.1").expect("v1 location");
     let v2 = qualified_location(&host, &env_mac, "2026.1209.1").expect("v2 location");
-    assert_eq!(v1.executable, "/Users/testuser/.ferryx/bin/ferryx-remote-helper");
+    assert_eq!(
+        v1.executable,
+        "/Users/testuser/.ferryx/bin/ferryx-remote-helper"
+    );
     assert_eq!(v2.executable, v1.executable);
     assert_ne!(v1.root, v2.root);
     assert!(v1.root.contains("/.ferryx/r/2026.1207.1/"));
@@ -1115,10 +1134,8 @@ fn windows_upload_script_avoids_here_strings_on_stdin() {
         !script.contains("'@"),
         "windows upload must not close a here-string: {script}"
     );
-    let literal_start = script
-        .find("$b64 = '")
-        .expect("payload assignment present")
-        + "$b64 = '".len();
+    let literal_start =
+        script.find("$b64 = '").expect("payload assignment present") + "$b64 = '".len();
     let literal_end = literal_start
         + script[literal_start..]
             .find('\'')
@@ -1143,8 +1160,7 @@ fn windows_install_uploads_through_raw_stdin_command_not_encodedcommand() {
     for executor in [RemoteExecutor::Powershell, RemoteExecutor::Pwsh] {
         let mut env = sample_windows_env("C:\\Users\\sook");
         env.executor = executor;
-        let location =
-            qualified_location(&host, &env, "2026.930.1").expect("qualified_location");
+        let location = qualified_location(&host, &env, "2026.930.1").expect("qualified_location");
         let (cmd, input) = install_invocation(&env, &location, b"BINARY".to_vec());
 
         assert_eq!(
@@ -1160,7 +1176,10 @@ fn windows_install_uploads_through_raw_stdin_command_not_encodedcommand() {
             !cmd.contains("-EncodedCommand"),
             "upload transport must not wrap the stdin marker as a script, got: {cmd}"
         );
-        assert!(!input.is_empty(), "upload payload must stay attached to stdin");
+        assert!(
+            !input.is_empty(),
+            "upload payload must stay attached to stdin"
+        );
     }
 
     // Document why the raw path exists: `command` is script-encoding by design,
@@ -1179,7 +1198,11 @@ fn ssh_helper_setup_probe_locations_checks_qualified_before_default() {
     let host = sample_host("qa-host-probe");
     let env_posix = sample_posix_env("/home/testuser");
     let locs = probe_locations(&host, &env_posix).expect("probe_locations posix");
-    assert_eq!(locs.len(), 2, "must include both qualified and default locations");
+    assert_eq!(
+        locs.len(),
+        2,
+        "must include both qualified and default locations"
+    );
 
     let expected_qualified = qualified_location(
         &host,
@@ -1189,14 +1212,24 @@ fn ssh_helper_setup_probe_locations_checks_qualified_before_default() {
     .expect("qualified_location posix");
     let expected_default = default_location(&host, &env_posix).expect("default_location posix");
 
-    assert_eq!(locs[0], expected_qualified, "first candidate must be version-qualified location");
-    assert_eq!(locs[1], expected_default, "second candidate must be unversioned default location");
+    assert_eq!(
+        locs[0], expected_qualified,
+        "first candidate must be version-qualified location"
+    );
+    assert_eq!(
+        locs[1], expected_default,
+        "second candidate must be unversioned default location"
+    );
     assert!(locs[0].executable.contains("/.ferryx/versions/"));
     assert!(!locs[1].executable.contains("/.ferryx/versions/"));
 
     let env_win = sample_windows_env("C:\\Users\\testuser");
     let locs_win = probe_locations(&host, &env_win).expect("probe_locations windows");
-    assert_eq!(locs_win.len(), 2, "must include qualified and default for windows");
+    assert_eq!(
+        locs_win.len(),
+        2,
+        "must include qualified and default for windows"
+    );
     let expected_win_qualified = qualified_location(
         &host,
         &env_win,
@@ -1230,11 +1263,14 @@ async fn ssh_helper_setup_probe_and_version_routing_qualified_present_default_ab
             std::future::ready(Ok(b"FERRYX_HELPER_READY\n".to_vec()))
         } else if script.contains(&quoted_default_posix) {
             posix_probed.push("default");
-            std::future::ready(Err(IpcError::new(IpcErrorCode::CliExecutableNotFound, "missing")
-                .with_details(serde_json::json!({
-                    "exitCode": 127,
-                    "stderr": "FERRYX_ERR_HELPER_MISSING\n",
-                }))))
+            std::future::ready(Err(IpcError::new(
+                IpcErrorCode::CliExecutableNotFound,
+                "missing",
+            )
+            .with_details(serde_json::json!({
+                "exitCode": 127,
+                "stderr": "FERRYX_ERR_HELPER_MISSING\n",
+            }))))
         } else {
             panic!("unexpected script: {script}");
         }
@@ -1259,8 +1295,11 @@ async fn ssh_helper_setup_probe_and_version_routing_qualified_present_default_ab
             .into_bytes()))
         } else if script.contains(&quoted_default_posix) {
             posix_version_probed.push("default");
-            std::future::ready(Err(IpcError::new(IpcErrorCode::CliExecutableNotFound, "missing")
-                .with_details(serde_json::json!({ "exitCode": 127 }))))
+            std::future::ready(Err(IpcError::new(
+                IpcErrorCode::CliExecutableNotFound,
+                "missing",
+            )
+            .with_details(serde_json::json!({ "exitCode": 127 }))))
         } else {
             panic!("unexpected script: {script}");
         }
@@ -1292,11 +1331,14 @@ async fn ssh_helper_setup_probe_and_version_routing_qualified_present_default_ab
             std::future::ready(Ok(b"FERRYX_HELPER_READY\n".to_vec()))
         } else if script.contains(&quoted_default_win) {
             win_probed.push("default");
-            std::future::ready(Err(IpcError::new(IpcErrorCode::CliExecutableNotFound, "missing")
-                .with_details(serde_json::json!({
-                    "exitCode": 127,
-                    "stderr": "FERRYX_ERR_HELPER_MISSING\n",
-                }))))
+            std::future::ready(Err(IpcError::new(
+                IpcErrorCode::CliExecutableNotFound,
+                "missing",
+            )
+            .with_details(serde_json::json!({
+                "exitCode": 127,
+                "stderr": "FERRYX_ERR_HELPER_MISSING\n",
+            }))))
         } else {
             panic!("unexpected script: {script}");
         }
@@ -1317,8 +1359,11 @@ async fn ssh_helper_setup_probe_and_version_routing_qualified_present_default_ab
             .into_bytes()))
         } else if script.contains(&quoted_default_win) {
             win_version_probed.push("default");
-            std::future::ready(Err(IpcError::new(IpcErrorCode::CliExecutableNotFound, "missing")
-                .with_details(serde_json::json!({ "exitCode": 127 }))))
+            std::future::ready(Err(IpcError::new(
+                IpcErrorCode::CliExecutableNotFound,
+                "missing",
+            )
+            .with_details(serde_json::json!({ "exitCode": 127 }))))
         } else {
             panic!("unexpected script: {script}");
         }
@@ -1350,11 +1395,14 @@ async fn ssh_helper_setup_probe_and_version_routing_qualified_missing_default_pr
         assert_eq!(executor, RemoteExecutor::Sh);
         if script.contains(&quoted_qualified_posix) {
             posix_probed.push("qualified");
-            std::future::ready(Err(IpcError::new(IpcErrorCode::CliExecutableNotFound, "missing")
-                .with_details(serde_json::json!({
-                    "exitCode": 127,
-                    "stderr": "FERRYX_ERR_HELPER_MISSING\n",
-                }))))
+            std::future::ready(Err(IpcError::new(
+                IpcErrorCode::CliExecutableNotFound,
+                "missing",
+            )
+            .with_details(serde_json::json!({
+                "exitCode": 127,
+                "stderr": "FERRYX_ERR_HELPER_MISSING\n",
+            }))))
         } else if script.contains(&quoted_default_posix) {
             posix_probed.push("default");
             std::future::ready(Ok(b"FERRYX_HELPER_READY\n".to_vec()))
@@ -1375,8 +1423,11 @@ async fn ssh_helper_setup_probe_and_version_routing_qualified_missing_default_pr
         assert_eq!(executor, RemoteExecutor::Sh);
         if script.contains(&quoted_qualified_posix) {
             posix_version_probed.push("qualified");
-            std::future::ready(Err(IpcError::new(IpcErrorCode::CliExecutableNotFound, "missing")
-                .with_details(serde_json::json!({ "exitCode": 127 }))))
+            std::future::ready(Err(IpcError::new(
+                IpcErrorCode::CliExecutableNotFound,
+                "missing",
+            )
+            .with_details(serde_json::json!({ "exitCode": 127 }))))
         } else if script.contains(&quoted_default_posix) {
             posix_version_probed.push("default");
             std::future::ready(Ok(b"ferryx-remote-helper 2026.908.1\n".to_vec()))
@@ -1409,11 +1460,14 @@ async fn ssh_helper_setup_probe_and_version_routing_qualified_missing_default_pr
         assert_eq!(executor, RemoteExecutor::Powershell);
         if script.contains(&quoted_qualified_win) {
             win_probed.push("qualified");
-            std::future::ready(Err(IpcError::new(IpcErrorCode::CliExecutableNotFound, "missing")
-                .with_details(serde_json::json!({
-                    "exitCode": 127,
-                    "stderr": "FERRYX_ERR_HELPER_MISSING\n",
-                }))))
+            std::future::ready(Err(IpcError::new(
+                IpcErrorCode::CliExecutableNotFound,
+                "missing",
+            )
+            .with_details(serde_json::json!({
+                "exitCode": 127,
+                "stderr": "FERRYX_ERR_HELPER_MISSING\n",
+            }))))
         } else if script.contains(&quoted_default_win) {
             win_probed.push("default");
             std::future::ready(Ok(b"FERRYX_HELPER_READY\n".to_vec()))
@@ -1430,8 +1484,11 @@ async fn ssh_helper_setup_probe_and_version_routing_qualified_missing_default_pr
         assert_eq!(executor, RemoteExecutor::Powershell);
         if script.contains(&quoted_qualified_win) {
             win_version_probed.push("qualified");
-            std::future::ready(Err(IpcError::new(IpcErrorCode::CliExecutableNotFound, "missing")
-                .with_details(serde_json::json!({ "exitCode": 127 }))))
+            std::future::ready(Err(IpcError::new(
+                IpcErrorCode::CliExecutableNotFound,
+                "missing",
+            )
+            .with_details(serde_json::json!({ "exitCode": 127 }))))
         } else if script.contains(&quoted_default_win) {
             win_version_probed.push("default");
             std::future::ready(Ok(b"ferryx-remote-helper 2026.908.1\n".to_vec()))
@@ -1544,7 +1601,11 @@ fn ssh_helper_setup_start_asks_the_helper_to_replace_older_generations() {
         root: root.to_string_lossy().into_owned(),
     };
 
-    let script = start_script(&sample_host("host-a"), &sample_posix_env("/home/u"), &location);
+    let script = start_script(
+        &sample_host("host-a"),
+        &sample_posix_env("/home/u"),
+        &location,
+    );
     let output = Command::new("sh").arg("-c").arg(&script).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let argv: Vec<String> = String::from_utf8(output.stdout)
@@ -1567,9 +1628,17 @@ fn ssh_helper_setup_start_asks_the_helper_to_replace_older_generations() {
 
 #[test]
 fn ssh_helper_setup_windows_start_asks_the_helper_to_replace_older_generations() {
-    let location = qualified_location(&sample_host("host-w"), &sample_windows_env("C:\\Users\\u"), "2026.1.2")
-        .unwrap();
-    let script = start_script(&sample_host("host-w"), &sample_windows_env("C:\\Users\\u"), &location);
+    let location = qualified_location(
+        &sample_host("host-w"),
+        &sample_windows_env("C:\\Users\\u"),
+        "2026.1.2",
+    )
+    .unwrap();
+    let script = start_script(
+        &sample_host("host-w"),
+        &sample_windows_env("C:\\Users\\u"),
+        &location,
+    );
     assert!(
         script.contains("& $exe start --root $root --host-id $hostId --upgrade-older"),
         "{script}"

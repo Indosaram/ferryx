@@ -61,9 +61,15 @@ fn request_attach_grant(
     url: &str,
     now: Instant,
 ) -> Result<Option<(String, ApprovalId)>, AuthorityError> {
-    let Ok(origin) = Origin::parse(url) else { return Ok(None) };
-    let approval =
-        state.request_origin_grant(controller, origin.as_str(), &[GrantScope::Read, GrantScope::Interact], now)?;
+    let Ok(origin) = Origin::parse(url) else {
+        return Ok(None);
+    };
+    let approval = state.request_origin_grant(
+        controller,
+        origin.as_str(),
+        &[GrantScope::Read, GrantScope::Interact],
+        now,
+    )?;
     Ok(Some((origin.as_str().to_string(), approval)))
 }
 
@@ -122,7 +128,11 @@ pub fn bound_page_context(
     let redacted = redact::redact_text(text);
     let (kept, cut_here) = cut(&redacted, PAGE_CONTEXT_MAX_BYTES - TRUNCATION_MARK.len());
     let truncated = cut_here || observed_truncated;
-    let text = if truncated { format!("{kept}{TRUNCATION_MARK}") } else { kept.to_string() };
+    let text = if truncated {
+        format!("{kept}{TRUNCATION_MARK}")
+    } else {
+        kept.to_string()
+    };
     PageContext {
         browser_id,
         url: redact::redact_url(url),
@@ -142,10 +152,12 @@ fn parse_selection(raw: &str) -> Option<String> {
     // A webview answers the script's JSON string once more encoded.
     for _ in 0..2 {
         match value {
-            serde_json::Value::String(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(inner @ serde_json::Value::String(_)) => value = inner,
-                _ => return Some(text),
-            },
+            serde_json::Value::String(text) => {
+                match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(inner @ serde_json::Value::String(_)) => value = inner,
+                    _ => return Some(text),
+                }
+            }
             _ => return None,
         }
     }
@@ -175,19 +187,35 @@ pub async fn cmd_browser_agent_attach<R: tauri::Runtime>(
     let controller = ControllerId::generate();
     let secret = client::new_controller_secret();
     let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
-    let label = if label.trim().is_empty() { "Attached agent".to_string() } else { label.trim().to_string() };
+    let label = if label.trim().is_empty() {
+        "Attached agent".to_string()
+    } else {
+        label.trim().to_string()
+    };
     {
         let (id, label, secret) = (controller.to_string(), label.clone(), secret.clone());
         crate::ipc::run_blocking(move || {
-            let dir = client::store_dir()
-                .ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "cannot locate the Ferryx data directory"))?;
+            let dir = client::store_dir().ok_or_else(|| {
+                IpcError::new(
+                    IpcErrorCode::IoError,
+                    "cannot locate the Ferryx data directory",
+                )
+            })?;
             client::store_attached_credential(&dir, &id, &label, &secret)
                 .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))
         })
         .await?;
     }
     let grant = service::with_state(|state| {
-        attach_in_state(state, controller, &label, &secret, &browser_id, &url, Instant::now())
+        attach_in_state(
+            state,
+            controller,
+            &label,
+            &secret,
+            &browser_id,
+            &url,
+            Instant::now(),
+        )
     })?;
     service::persist().await?;
     service::notify_approvals(&app);
@@ -222,14 +250,29 @@ pub async fn cmd_browser_page_context<R: tauri::Runtime>(
         Some(PAGE_CONTEXT_MAX_BYTES as u32),
     )
     .await?;
-    let BrowserCliResponse::SnapshotText { url, title, text, truncated, .. } = observed else {
+    let BrowserCliResponse::SnapshotText {
+        url,
+        title,
+        text,
+        truncated,
+        ..
+    } = observed
+    else {
         return Err(IpcError::internal("unexpected text snapshot answer"));
     };
-    let selection = super::page::eval_agent(&app, &manager, &browser_id, SELECTION_SCRIPT.to_string())
-        .await
-        .ok()
-        .and_then(|raw| parse_selection(&raw));
-    Ok(bound_page_context(browser_id, &url, &title, selection.as_deref(), &text, truncated))
+    let selection =
+        super::page::eval_agent(&app, &manager, &browser_id, SELECTION_SCRIPT.to_string())
+            .await
+            .ok()
+            .and_then(|raw| parse_selection(&raw));
+    Ok(bound_page_context(
+        browser_id,
+        &url,
+        &title,
+        selection.as_deref(),
+        &text,
+        truncated,
+    ))
 }
 
 #[cfg(test)]
@@ -243,15 +286,29 @@ mod tests {
         let now = Instant::now();
         let mut state = AuthorityState::default();
         let id = ControllerId::generate();
-        let grant = attach_in_state(&mut state, id, "Claude Code", SECRET, "b1", "https://example.com/a?b", now)
-            .unwrap()
-            .expect("an http page asks for a grant");
+        let grant = attach_in_state(
+            &mut state,
+            id,
+            "Claude Code",
+            SECRET,
+            "b1",
+            "https://example.com/a?b",
+            now,
+        )
+        .unwrap()
+        .expect("an http page asks for a grant");
         assert_eq!(grant.0, "https://example.com:443");
-        assert_eq!(state.lease_holder("b1", now).map(|(holder, _)| holder), Some(id));
+        assert_eq!(
+            state.lease_holder("b1", now).map(|(holder, _)| holder),
+            Some(id)
+        );
         let pending = state.pending_approvals(now);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id, grant.1);
-        assert!(!state.has_grant(&id, "https://example.com/", GrantScope::Read), "the card grants, not the click");
+        assert!(
+            !state.has_grant(&id, "https://example.com/", GrantScope::Read),
+            "the card grants, not the click"
+        );
     }
 
     #[test]
@@ -259,38 +316,82 @@ mod tests {
         let now = Instant::now();
         let mut state = AuthorityState::default();
         let id = ControllerId::generate();
-        assert_eq!(attach_in_state(&mut state, id, "Codex", SECRET, "b1", "about:blank", now).unwrap(), None);
+        assert_eq!(
+            attach_in_state(&mut state, id, "Codex", SECRET, "b1", "about:blank", now).unwrap(),
+            None
+        );
         assert!(state.pending_approvals(now).is_empty());
         let other = ControllerId::generate();
-        assert!(attach_in_state(&mut state, other, "Codex", "short", "b2", "https://a.test", now).is_err());
+        assert!(attach_in_state(
+            &mut state,
+            other,
+            "Codex",
+            "short",
+            "b2",
+            "https://a.test",
+            now
+        )
+        .is_err());
         assert!(state.authenticate(&other.to_string(), "short").is_err());
     }
 
     #[test]
     fn page_context_is_bounded_marked_and_redacted() {
         let long = "word ".repeat(10_000);
-        let context = bound_page_context("b1".into(), "https://a.test/?token=abc", "T", None, &long, false);
+        let context = bound_page_context(
+            "b1".into(),
+            "https://a.test/?token=abc",
+            "T",
+            None,
+            &long,
+            false,
+        );
         assert!(context.truncated);
         assert!(context.text.len() <= PAGE_CONTEXT_MAX_BYTES);
         assert!(context.text.ends_with(TRUNCATION_MARK));
         assert_eq!(context.selection, None);
 
-        let short = bound_page_context("b1".into(), "https://a.test/", "T", Some("  "), "hello", false);
+        let short = bound_page_context(
+            "b1".into(),
+            "https://a.test/",
+            "T",
+            Some("  "),
+            "hello",
+            false,
+        );
         assert!(!short.truncated);
         assert_eq!(short.text, "hello");
         assert_eq!(short.selection, None);
 
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
-        let redacted = bound_page_context("b1".into(), "https://a.test/", "T", Some(secret), secret, false);
+        let redacted = bound_page_context(
+            "b1".into(),
+            "https://a.test/",
+            "T",
+            Some(secret),
+            secret,
+            false,
+        );
         assert!(!redacted.text.contains(secret));
         assert!(!redacted.selection.unwrap().contains(secret));
 
         let multibyte = "가".repeat(PAGE_CONTEXT_MAX_BYTES);
-        let cut_context = bound_page_context("b1".into(), "https://a.test/", "T", Some(&multibyte), &multibyte, false);
+        let cut_context = bound_page_context(
+            "b1".into(),
+            "https://a.test/",
+            "T",
+            Some(&multibyte),
+            &multibyte,
+            false,
+        );
         assert!(cut_context.text.len() <= PAGE_CONTEXT_MAX_BYTES);
         assert!(cut_context.selection.unwrap().len() <= SELECTION_MAX_BYTES);
         // An observe the page already cut is marked too.
-        assert!(bound_page_context("b1".into(), "https://a.test/", "T", None, "x", true).text.ends_with(TRUNCATION_MARK));
+        assert!(
+            bound_page_context("b1".into(), "https://a.test/", "T", None, "x", true)
+                .text
+                .ends_with(TRUNCATION_MARK)
+        );
     }
 
     #[test]

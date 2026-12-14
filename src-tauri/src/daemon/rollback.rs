@@ -195,7 +195,10 @@ impl std::error::Error for RollbackRefusal {}
 fn looks_like_version(text: &str) -> bool {
     let core = text.split(['-', '+']).next().unwrap_or("");
     let parts: Vec<&str> = core.split('.').collect();
-    parts.len() == 3 && parts.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Numeric comparison of `<major>.<minor>.<patch>`, with a lexical tiebreak on the suffix, matching
@@ -291,7 +294,10 @@ pub fn decide_rollback(
     #[cfg(target_os = "macos")]
     {
         use crate::daemon::keeper_launchd::{self, RollbackTarget, SessionOwnership};
-        let target = RollbackTarget { version: target_version, supports_keeper };
+        let target = RollbackTarget {
+            version: target_version,
+            supports_keeper,
+        };
         let ownership = SessionOwnership {
             keeper_owned: live.keeper_owned,
             direct_owned: live.direct_owned,
@@ -299,7 +305,10 @@ pub fn decide_rollback(
         };
         match keeper_launchd::rollback_gate(target, ownership, oldest_safe_rollback) {
             Ok(()) => {}
-            Err(keeper_launchd::KeeperRollbackRefusal::KeeperSessionsExist { keeper_owned, .. }) => {
+            Err(keeper_launchd::KeeperRollbackRefusal::KeeperSessionsExist {
+                keeper_owned,
+                ..
+            }) => {
                 return Err(RollbackRefusal::KeeperSessionsExist {
                     target_version: target_version.to_string(),
                     keeper_owned,
@@ -326,7 +335,9 @@ pub fn decide_rollback(
             }) => {
                 return Err(RollbackRefusal::FloorUnverified {
                     target_version: target_version.to_string(),
-                    detail: format!("oldestSafeRollbackVersion {oldest_safe_rollback:?} is not a version"),
+                    detail: format!(
+                        "oldestSafeRollbackVersion {oldest_safe_rollback:?} is not a version"
+                    ),
                 })
             }
         }
@@ -380,7 +391,10 @@ pub fn floor_from_manifest(manifest: &Path) -> FloorAnswer {
         // no floor and only the ownership rule applies.
         return FloorAnswer::NoFloorRecorded;
     };
-    match keeper.get("oldestSafeRollbackVersion").and_then(serde_json::Value::as_str) {
+    match keeper
+        .get("oldestSafeRollbackVersion")
+        .and_then(serde_json::Value::as_str)
+    {
         Some(floor) => FloorAnswer::Recorded(floor.to_string()),
         None => FloorAnswer::Unverified(format!(
             "{} has a keeper block without an oldestSafeRollbackVersion string",
@@ -395,13 +409,18 @@ pub fn floor_from_manifest(manifest: &Path) -> FloorAnswer {
 /// [`MANIFEST_PATH_ENV`]. `None` means this executable has no adjacent manifest, which the caller
 /// reports as [`FloorAnswer::Unverified`] rather than inventing a floor.
 pub fn shipped_manifest_path(executable: &Path) -> Option<PathBuf> {
-    if let Some(override_path) = std::env::var_os(MANIFEST_PATH_ENV).filter(|value| !value.is_empty()) {
+    if let Some(override_path) =
+        std::env::var_os(MANIFEST_PATH_ENV).filter(|value| !value.is_empty())
+    {
         return Some(PathBuf::from(override_path));
     }
     let resources = executable.parent()?.parent()?.join("Resources");
-    [resources.join("latest.json"), resources.join("keeper").join("latest.json")]
-        .into_iter()
-        .find(|candidate| candidate.is_file())
+    [
+        resources.join("latest.json"),
+        resources.join("keeper").join("latest.json"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
 }
 
 /// The durable ownership table, read into the answer the decision needs.
@@ -480,8 +499,8 @@ fn staged_executable(generation_dir: &Path) -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let legacy = generation_dir
-            .join(crate::daemon::runtime_stage::LEGACY_WINDOWS_DAEMON_FILE_NAME);
+        let legacy =
+            generation_dir.join(crate::daemon::runtime_stage::LEGACY_WINDOWS_DAEMON_FILE_NAME);
         if legacy.is_file() {
             return Some(legacy);
         }
@@ -494,7 +513,10 @@ fn staged_executable(generation_dir: &Path) -> Option<PathBuf> {
 /// A generation key is `<version>-<8 hex>` (`daemon::runtime_stage::generation_key`), so a target is
 /// present exactly when a directory with that prefix holds a runnable daemon. Nothing is staged here:
 /// a version this machine never installed is a typed refusal, not a download.
-pub fn plan_rollback(version: &str, paths: &RollbackPaths) -> Result<RollbackPlan, RollbackRefusal> {
+pub fn plan_rollback(
+    version: &str,
+    paths: &RollbackPaths,
+) -> Result<RollbackPlan, RollbackRefusal> {
     let entries = std::fs::read_dir(&paths.runtime_root).map_err(|error| {
         RollbackRefusal::TargetUnavailable {
             target_version: version.to_string(),
@@ -534,7 +556,9 @@ pub fn plan_rollback(version: &str, paths: &RollbackPaths) -> Result<RollbackPla
     let mut superseded = Vec::new();
     // `generation_plists` returns plist labels, not generation keys: the label already carries the
     // base prefix, so the target is excluded by label and every other generation becomes superseded.
-    if let Ok(plists) = crate::daemon::launchd::generation::generation_plists(&paths.agents_dir, &base) {
+    if let Ok(plists) =
+        crate::daemon::launchd::generation::generation_plists(&paths.agents_dir, &base)
+    {
         for (other_label, plist_path) in plists {
             if other_label == label || plist_path == target_plist {
                 continue;
@@ -595,9 +619,13 @@ pub fn apply_rollback(plan: &RollbackPlan, paths: &RollbackPaths) -> Result<bool
 /// for the supervisor itself, because it also moves the job to a QA label and the caller's paths to a
 /// QA directory - so a harness can drive the real decision without reaching the user's install.
 pub fn rollback_runtime_supported() -> bool {
-    let isolated = ["FERRYX_DATA_DIR", "FERRYX_RUNTIME_DIR", "FERRYX_SESSION_DIR"]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+    let isolated = [
+        "FERRYX_DATA_DIR",
+        "FERRYX_RUNTIME_DIR",
+        "FERRYX_SESSION_DIR",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
     let qa_override = std::env::var_os(crate::daemon::supervisor::SUPERVISOR_NAME_ENV)
         .is_some_and(|value| !value.is_empty());
     qa_override
@@ -619,8 +647,9 @@ pub fn run_rollback(
 ) -> Result<(RollbackDecision, bool), RollbackRefusal> {
     if !rollback_runtime_supported() {
         return Err(RollbackRefusal::UnsupportedRuntime {
-            detail: "this is a dev or isolated runtime, so the user's launchd jobs are not managed here"
-                .to_string(),
+            detail:
+                "this is a dev or isolated runtime, so the user's launchd jobs are not managed here"
+                    .to_string(),
         });
     }
     let ownership = durable_ownership(runtime_dir);
@@ -655,11 +684,16 @@ fn real_paths() -> Result<RollbackPaths, RollbackRefusal> {
             detail: "cannot determine the agent log directory".to_string(),
         }
     })?;
-    let runtime_root =
-        crate::daemon::server::daemon_runtime_root().ok_or_else(|| RollbackRefusal::UnsupportedRuntime {
+    let runtime_root = crate::daemon::server::daemon_runtime_root().ok_or_else(|| {
+        RollbackRefusal::UnsupportedRuntime {
             detail: "cannot determine the daemon runtime directory".to_string(),
-        })?;
-    Ok(RollbackPaths { agents_dir, log_dir, runtime_root })
+        }
+    })?;
+    Ok(RollbackPaths {
+        agents_dir,
+        log_dir,
+        runtime_root,
+    })
 }
 
 #[cfg(test)]
@@ -668,7 +702,11 @@ mod tests {
     use crate::daemon::crash_supervisor::SUPERVISOR_ARG;
 
     fn keeper_sessions(count: usize) -> OwnershipAnswer {
-        OwnershipAnswer::Known(LiveOwnership { keeper_owned: count, direct_owned: 0, unknown: 0 })
+        OwnershipAnswer::Known(LiveOwnership {
+            keeper_owned: count,
+            direct_owned: 0,
+            unknown: 0,
+        })
     }
 
     fn mixed() -> OwnershipAnswer {
@@ -683,14 +721,22 @@ mod tests {
     /// message, and the same rollback passes once that session is gone.
     #[test]
     fn a_keeper_session_refuses_and_its_absence_allows() {
-        let refusal = decide_rollback("2026.1013.2", &keeper_sessions(1), &FloorAnswer::NoFloorRecorded)
-            .expect_err("one keeper session must refuse");
+        let refusal = decide_rollback(
+            "2026.1013.2",
+            &keeper_sessions(1),
+            &FloorAnswer::NoFloorRecorded,
+        )
+        .expect_err("one keeper session must refuse");
         assert_eq!(refusal.code(), ROLLBACK_REFUSED_KEEPER_SESSIONS);
         assert_eq!(refusal.keeper_session_count(), Some(1));
         assert!(refusal.to_string().contains('1'), "{refusal}");
 
-        let decision = decide_rollback("2026.1013.2", &keeper_sessions(0), &FloorAnswer::NoFloorRecorded)
-            .expect("no keeper session means the rollback is allowed");
+        let decision = decide_rollback(
+            "2026.1013.2",
+            &keeper_sessions(0),
+            &FloorAnswer::NoFloorRecorded,
+        )
+        .expect("no keeper session means the rollback is allowed");
         assert!(!decision.supports_keeper);
         assert_eq!(decision.keeper_owned, 0);
     }
@@ -704,8 +750,8 @@ mod tests {
             direct_owned: 5,
             unknown: 0,
         });
-        let decision =
-            decide_rollback("2026.1013.2", &only_direct, &FloorAnswer::NoFloorRecorded).expect("allowed");
+        let decision = decide_rollback("2026.1013.2", &only_direct, &FloorAnswer::NoFloorRecorded)
+            .expect("allowed");
         assert_eq!(decision.direct_owned, 5);
     }
 
@@ -722,7 +768,11 @@ mod tests {
     /// keeper owns that session.
     #[test]
     fn an_unrecognized_owner_fails_closed() {
-        let unknown = OwnershipAnswer::Known(LiveOwnership { keeper_owned: 0, direct_owned: 0, unknown: 1 });
+        let unknown = OwnershipAnswer::Known(LiveOwnership {
+            keeper_owned: 0,
+            direct_owned: 0,
+            unknown: 1,
+        });
         let refusal = decide_rollback("2026.1013.2", &unknown, &FloorAnswer::NoFloorRecorded)
             .expect_err("unknown ownership must refuse");
         assert_eq!(refusal.code(), ROLLBACK_OWNERSHIP_UNKNOWN);
@@ -766,7 +816,8 @@ mod tests {
             .expect("a keeper-capable target may be installed with keeper sessions live");
         assert!(at.supports_keeper);
 
-        let above = decide_rollback("2026.1117.0", &keeper_sessions(3), &floor).expect("above the floor");
+        let above =
+            decide_rollback("2026.1117.0", &keeper_sessions(3), &floor).expect("above the floor");
         assert!(above.supports_keeper);
     }
 
@@ -809,10 +860,16 @@ mod tests {
         assert_eq!(floor_from_manifest(&manifest), FloorAnswer::NoFloorRecorded);
 
         std::fs::write(&manifest, r#"{"keeper":{}}"#).unwrap();
-        assert!(matches!(floor_from_manifest(&manifest), FloorAnswer::Unverified(_)));
+        assert!(matches!(
+            floor_from_manifest(&manifest),
+            FloorAnswer::Unverified(_)
+        ));
 
         std::fs::write(&manifest, "not json").unwrap();
-        assert!(matches!(floor_from_manifest(&manifest), FloorAnswer::Unverified(_)));
+        assert!(matches!(
+            floor_from_manifest(&manifest),
+            FloorAnswer::Unverified(_)
+        ));
 
         assert!(matches!(
             floor_from_manifest(&dir.path().join("absent.json")),
@@ -850,7 +907,11 @@ mod tests {
         let plan = plan_rollback("2026.1013.2", &paths).expect("a staged generation exists");
         assert_eq!(plan.target_executable, newer);
         assert_ne!(plan.target_executable, older);
-        assert!(plan.label.ends_with("2026.1013.2-bbbbbbbb"), "{}", plan.label);
+        assert!(
+            plan.label.ends_with("2026.1013.2-bbbbbbbb"),
+            "{}",
+            plan.label
+        );
         assert!(plan.superseded.is_empty());
         assert!(
             std::fs::read_dir(&agents).unwrap().next().is_none(),
@@ -877,8 +938,10 @@ mod tests {
         };
 
         // The installed (old) generation currently owns the login launch.
-        let old_label =
-            crate::daemon::launchd::generation::generation_label(&label_base(), "2026.1013.2-aaaaaaaa");
+        let old_label = crate::daemon::launchd::generation::generation_label(
+            &label_base(),
+            "2026.1013.2-aaaaaaaa",
+        );
         let old_plist = agents.join(format!("{old_label}.plist"));
         let old_content = crate::daemon::launchd::generate_launchd_plist(
             &old_label,
@@ -895,7 +958,10 @@ mod tests {
         assert!(apply_rollback(&plan, &paths).expect("plists are writable"));
         let installed = std::fs::read_to_string(&plan.target_plist).unwrap();
         assert!(installed.contains(&new_executable.to_string_lossy().into_owned()));
-        assert!(installed.contains("<key>RunAtLoad</key>\n    <true/>"), "{installed}");
+        assert!(
+            installed.contains("<key>RunAtLoad</key>\n    <true/>"),
+            "{installed}"
+        );
         let superseded = std::fs::read_to_string(&old_plist).unwrap();
         assert!(
             !superseded.contains("<key>RunAtLoad</key>\n    <true/>"),
@@ -934,8 +1000,10 @@ mod tests {
             log_dir: logs.clone(),
             runtime_root: root.clone(),
         };
-        let old_label =
-            crate::daemon::launchd::generation::generation_label(&label_base(), "2026.1013.2-aaaaaaaa");
+        let old_label = crate::daemon::launchd::generation::generation_label(
+            &label_base(),
+            "2026.1013.2-aaaaaaaa",
+        );
         let old_plist = agents.join(format!("{old_label}.plist"));
         std::fs::write(
             &old_plist,
@@ -1029,7 +1097,8 @@ mod tests {
 
         let legacy_dir = root.join("2026.1013.2-aaaaaaaa");
         std::fs::create_dir_all(&legacy_dir).unwrap();
-        let legacy_exe = legacy_dir.join(crate::daemon::runtime_stage::LEGACY_WINDOWS_DAEMON_FILE_NAME);
+        let legacy_exe =
+            legacy_dir.join(crate::daemon::runtime_stage::LEGACY_WINDOWS_DAEMON_FILE_NAME);
         std::fs::write(&legacy_exe, b"legacy").unwrap();
         let current_exe = stage_generation(&root, "2026.1201.1-bbbbbbbb");
 

@@ -341,7 +341,9 @@ pub async fn enrich(
 ) -> Option<Value> {
     let thread_ts = super::slack_turn::reply_thread_ts(input.event);
     let root = match (thread_ts, input.root_known) {
-        (Some(thread_ts), false) => add_reply_context(input.channel, thread_ts, content, files).await,
+        (Some(thread_ts), false) => {
+            add_reply_context(input.channel, thread_ts, content, files).await
+        }
         _ => None,
     };
     if input.dm {

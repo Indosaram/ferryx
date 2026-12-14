@@ -32,7 +32,16 @@ async fn fixture() -> (tempfile::TempDir, DaemonServer, String, String) {
         crate::worktree::run_git(&repo, &["init", "--quiet"]).unwrap();
         crate::worktree::run_git(
             &repo,
-            &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-m", "init"],
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
         )
         .unwrap();
         let owner = DaemonServer::new_with_paths(
@@ -169,7 +178,13 @@ async fn read_filter_hides_session_owned_after_publication() {
         ..Default::default()
     });
     assert_eq!(
-        state.active_selection.read().as_ref().unwrap().session_attention.len(),
+        state
+            .active_selection
+            .read()
+            .as_ref()
+            .unwrap()
+            .session_attention
+            .len(),
         2,
         "published before ownership, so only the read-time filter can hide it"
     );
@@ -177,7 +192,10 @@ async fn read_filter_hides_session_owned_after_publication() {
     let body = workspace_state(state.clone(), &token).await;
     assert_eq!(ids(&body), ["desk-1"], "{body}");
     assert!(!body.to_string().contains("machine-1"), "{body}");
-    assert!(body["activeContext"].get("sessionAttention").is_none(), "{body}");
+    assert!(
+        body["activeContext"].get("sessionAttention").is_none(),
+        "{body}"
+    );
     teardown(root, owner).await;
 }
 

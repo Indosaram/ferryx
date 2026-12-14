@@ -80,7 +80,8 @@ fn mark_retire_sent(runtime_dir: &Path) {
 }
 
 /// The info line logged when the old owner accepts RetireWhenIdle (QA Q09 counts it).
-const RETIRE_SENT_LOG: &str = "Sent RetireWhenIdle; the running daemon exits once its terminals close";
+const RETIRE_SENT_LOG: &str =
+    "Sent RetireWhenIdle; the running daemon exits once its terminals close";
 
 /// Enters the pending state for the owner whose control endpoint lives in runtime_dir: reads
 /// its version (Hello, only when the data handshake did not carry one) and live count
@@ -163,7 +164,10 @@ pub enum RestartOutcome {
 
 /// Sends Shutdown { confirm_live_sessions } once. The daemon decides under its own lock whether
 /// the count still matches; this side never retries and never escalates.
-pub async fn restart_terminals(runtime_dir: &Path, confirm_live_sessions: u32) -> Result<RestartOutcome, String> {
+pub async fn restart_terminals(
+    runtime_dir: &Path,
+    confirm_live_sessions: u32,
+) -> Result<RestartOutcome, String> {
     let mut client = match control::connect(runtime_dir).await {
         Ok(ControlConnection::Connected(client)) => client,
         Ok(ControlConnection::Missing) => return Ok(RestartOutcome::Unavailable),
@@ -255,8 +259,13 @@ where
                 }
                 return MismatchResolution::UpgradeAccepted;
             }
-            Ok(outcome) => tracing::info!(?outcome, "No control-channel upgrade; entering the pending update state"),
-            Err(error) => tracing::warn!(%error, "Control-channel upgrade failed; entering the pending update state"),
+            Ok(outcome) => tracing::info!(
+                ?outcome,
+                "No control-channel upgrade; entering the pending update state"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "Control-channel upgrade failed; entering the pending update state")
+            }
         }
     }
     let pending = enter(runtime_dir, running_version).await;
@@ -269,4 +278,3 @@ where
 #[cfg(test)]
 #[path = "update_pending_tests.rs"]
 mod tests;
-

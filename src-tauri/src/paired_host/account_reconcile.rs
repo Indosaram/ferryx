@@ -90,8 +90,13 @@ fn classify(code: &str) -> Class {
     match code {
         // A machine that is not usable yet is retried on the next observed event: it becomes
         // reachable, its epoch moves, or the account finishes provisioning it.
-        "RATE_LIMITED" | "SERVICE_UNAVAILABLE" | "TIMEOUT" | "HOST_UNAVAILABLE" | "UNAUTHORIZED"
-        | "ENROLLMENT_EPOCH_STALE" | "MACHINE_NOT_FOUND" => Class::Retryable,
+        "RATE_LIMITED"
+        | "SERVICE_UNAVAILABLE"
+        | "TIMEOUT"
+        | "HOST_UNAVAILABLE"
+        | "UNAUTHORIZED"
+        | "ENROLLMENT_EPOCH_STALE"
+        | "MACHINE_NOT_FOUND" => Class::Retryable,
         _ => Class::Terminal,
     }
 }
@@ -192,14 +197,22 @@ impl PairedHostService {
     }
 
     pub(crate) async fn seed_account_platform(&self, machine: &AccountMachine) {
-        let Some(platform) = machine.parsed_platform() else { return; };
+        let Some(platform) = machine.parsed_platform() else {
+            return;
+        };
         match self.list().await {
             Ok(hosts) => {
-                if let Some(host) = hosts.into_iter().find(|host| host.machine_id == machine.machine_id) {
-                    self.seed_platform_if_absent(host.host_id, host.generation, platform).await;
+                if let Some(host) = hosts
+                    .into_iter()
+                    .find(|host| host.machine_id == machine.machine_id)
+                {
+                    self.seed_platform_if_absent(host.host_id, host.generation, platform)
+                        .await;
                 }
             }
-            Err(error) => tracing::debug!(code = %error.code, "account platform seed inventory unavailable"),
+            Err(error) => {
+                tracing::debug!(code = %error.code, "account platform seed inventory unavailable")
+            }
         }
     }
 
@@ -337,12 +350,11 @@ impl PairedHostService {
             }
             _ => {
                 let cleared = crate::ipc::run_blocking(|| {
-                    crate::account::enroll_client::clear_account_session()
-                        .map_err(|error| {
-                            crate::ipc::error::IpcError::internal(format!(
-                                "account session was not cleared: {error}"
-                            ))
-                        })
+                    crate::account::enroll_client::clear_account_session().map_err(|error| {
+                        crate::ipc::error::IpcError::internal(format!(
+                            "account session was not cleared: {error}"
+                        ))
+                    })
                 })
                 .await;
                 if let Err(error) = cleared {
@@ -373,7 +385,10 @@ impl PairedHostService {
         let enrolled = crate::ipc::run_blocking(move || {
             let handle = tokio::runtime::Handle::current();
             Ok(handle
-                .block_on(crate::account::enroll_client::enroll_machine(&origin_owned, &code))
+                .block_on(crate::account::enroll_client::enroll_machine(
+                    &origin_owned,
+                    &code,
+                ))
                 .map(|_| ())
                 .map_err(|error| error.code))
         })
@@ -409,7 +424,10 @@ impl PairedHostService {
             .ok_or_else(|| "BAD_RESPONSE".to_owned())
     }
 
-    async fn account_machines(&self, credential: &Credential) -> Result<Vec<AccountMachine>, String> {
+    async fn account_machines(
+        &self,
+        credential: &Credential,
+    ) -> Result<Vec<AccountMachine>, String> {
         let response = self
             .http
             .get(format!("{}/api/account/v1/machines", credential.origin))
@@ -435,7 +453,11 @@ impl PairedHostService {
         machine: &AccountMachine,
     ) -> Result<String, String> {
         use crate::remote::account_protocol::AccountGrantScope;
-        let Some(record_id) = machine.machine_record_id.as_deref().filter(|id| !id.is_empty()) else {
+        let Some(record_id) = machine
+            .machine_record_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+        else {
             return Err("MACHINE_RECORD_MISSING".into());
         };
         let Some(epoch) = machine.epoch() else {
@@ -506,8 +528,6 @@ impl PairedHostService {
         Ok(host.host_id)
     }
 }
-
-
 
 #[cfg(test)]
 mod tests {
@@ -586,7 +606,11 @@ mod tests {
             serde_json::to_value(ReconcileReport::default()).unwrap(),
             serde_json::json!({ "paired": [], "alreadyUsable": [], "skipped": [], "blocked": null })
         );
-        assert_eq!(serde_json::from_value::<ReconcileReport>(serde_json::to_value(&report).unwrap()).unwrap(), report);
+        assert_eq!(
+            serde_json::from_value::<ReconcileReport>(serde_json::to_value(&report).unwrap())
+                .unwrap(),
+            report
+        );
     }
 
     #[test]
@@ -649,7 +673,10 @@ mod tests {
         ] {
             assert!(matches!(classify(code), Class::Retryable), "{code}");
         }
-        assert!(matches!(classify("MACHINE_RECORD_MISSING"), Class::Terminal));
+        assert!(matches!(
+            classify("MACHINE_RECORD_MISSING"),
+            Class::Terminal
+        ));
         assert!(matches!(classify("ACCOUNT_REFUSED"), Class::Terminal));
     }
 
@@ -679,4 +706,3 @@ mod tests {
         panic!("claim was never released");
     }
 }
-

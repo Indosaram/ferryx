@@ -311,7 +311,10 @@ const SAS_CONTROL: u32 = 128;
 pub struct SecureAttentionBroker;
 
 impl crate::guests::SecureAttentionHandler for SecureAttentionBroker {
-    fn request(&self, _guest: &crate::guests::GuestSession) -> ferryx_rd_proto::SecureAttentionResult {
+    fn request(
+        &self,
+        _guest: &crate::guests::GuestSession,
+    ) -> ferryx_rd_proto::SecureAttentionResult {
         let name = wide(OsStr::new(SERVICE_NAME));
         // SAFETY: SCM handles are owned by RAII, and the status output and name
         // buffer remain live throughout the synchronous calls.
@@ -1075,8 +1078,7 @@ pub fn read_session_worker_control() -> Option<crate::worker_control::WorkerCont
         std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
     let path = crate::windows_session::worker_control_path(&program_data, session_id);
     let raw = std::fs::read_to_string(&path).ok()?;
-    let endpoint: crate::worker_control::WorkerControlEndpoint =
-        serde_json::from_str(&raw).ok()?;
+    let endpoint: crate::worker_control::WorkerControlEndpoint = serde_json::from_str(&raw).ok()?;
     if endpoint.session_id != session_id
         || endpoint.control_port == 0
         || endpoint.tcp_port == 0

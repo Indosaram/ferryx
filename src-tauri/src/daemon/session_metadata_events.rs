@@ -1,7 +1,5 @@
 //! Owner-lifetime metadata consumption; never depends on a desktop attachment.
-use crate::daemon::{
-    session_service::SessionMetaTable, workspace_service::DaemonWorkspaceService,
-};
+use crate::daemon::{session_service::SessionMetaTable, workspace_service::DaemonWorkspaceService};
 use crate::{remote::machine_protocol::RemoteTerminalTarget, terminal::TerminalService};
 use parking_lot::RwLock;
 use std::sync::Arc;
@@ -24,9 +22,8 @@ impl MetadataOwner {
     ) -> Result<tokio::task::JoinHandle<()>, String> {
         let hub = self.terminals.output_hub();
         // Subscribe before reading the title, so no title command falls between the two.
-        let (_history, mut receiver) = hub
-            .subscribe(&target.session_id)
-            .ok_or("SESSION_EXPIRED")?;
+        let (_history, mut receiver) =
+            hub.subscribe(&target.session_id).ok_or("SESSION_EXPIRED")?;
         let (mut seen, initial) = hub
             .screen_title(&target.session_id)
             .ok_or("METADATA_PARSER_UNAVAILABLE")?;
@@ -109,10 +106,8 @@ impl MetadataOwner {
         if updated == previous {
             return Ok(());
         }
-        let Some((committed, revision)) = self
-            .workspaces
-            .journal
-            .update_session_metadata(&updated)?
+        let Some((committed, revision)) =
+            self.workspaces.journal.update_session_metadata(&updated)?
         else {
             return Ok(());
         };

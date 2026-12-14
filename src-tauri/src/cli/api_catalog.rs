@@ -72,40 +72,64 @@ pub struct Command {
 
 macro_rules! arg {
     ($name:expr, $kind:expr) => {
-        Arg { name: $name, kind: $kind, required: true }
+        Arg {
+            name: $name,
+            kind: $kind,
+            required: true,
+        }
     };
 }
 
 macro_rules! opt_arg {
     ($name:expr, $kind:expr) => {
-        Arg { name: $name, kind: $kind, required: false }
+        Arg {
+            name: $name,
+            kind: $kind,
+            required: false,
+        }
     };
 }
 
 /// An optional flag that takes a value.
 macro_rules! value {
     ($name:expr) => {
-        Flag { name: $name, takes_value: true, required: false }
+        Flag {
+            name: $name,
+            takes_value: true,
+            required: false,
+        }
     };
 }
 
 /// A required flag that takes a value.
 macro_rules! required {
     ($name:expr) => {
-        Flag { name: $name, takes_value: true, required: true }
+        Flag {
+            name: $name,
+            takes_value: true,
+            required: true,
+        }
     };
 }
 
 /// A boolean switch.
 macro_rules! switch {
     ($name:expr) => {
-        Flag { name: $name, takes_value: false, required: false }
+        Flag {
+            name: $name,
+            takes_value: false,
+            required: false,
+        }
     };
 }
 
 macro_rules! sub {
     ($name:expr, $args:expr, $flags:expr $(,)?) => {
-        Subcommand { name: $name, args: $args, flags: $flags }
+        Subcommand {
+            name: $name,
+            args: $args,
+            flags: $flags,
+        }
     };
 }
 
@@ -123,8 +147,14 @@ const ACCESS: Flag = value!("--access");
 
 const DAEMON_JSON_EXIT_CODES: &[(&str, &str)] = &[
     ("0", "ok"),
-    ("2", "invalid request (usage error, never contacts the daemon)"),
-    ("3", "not found (no daemon, unknown session or target expired)"),
+    (
+        "2",
+        "invalid request (usage error, never contacts the daemon)",
+    ),
+    (
+        "3",
+        "not found (no daemon, unknown session or target expired)",
+    ),
     ("4", "refused (unauthorized, conflict or unsupported)"),
     ("5", "other failure (timeout, outcome unknown, internal)"),
 ];
@@ -848,13 +878,22 @@ mod tests {
             let entry = describe_json(group).unwrap_or_else(|error| panic!("{group}: {error}"));
             assert_eq!(entry["name"], *group);
             assert!(
-                entry["subcommands"].as_array().is_some_and(|subs| !subs.is_empty()),
+                entry["subcommands"]
+                    .as_array()
+                    .is_some_and(|subs| !subs.is_empty()),
                 "{group} has no subcommands"
             );
-            assert!(entry["exitCodes"]["0"].is_string(), "{group} documents no success exit code");
+            assert!(
+                entry["exitCodes"]["0"].is_string(),
+                "{group} documents no success exit code"
+            );
         }
         for command in CATALOG {
-            assert!(CLI_GROUPS.contains(&command.name), "{} is catalogued but not a CLI group", command.name);
+            assert!(
+                CLI_GROUPS.contains(&command.name),
+                "{} is catalogued but not a CLI group",
+                command.name
+            );
         }
     }
 
@@ -865,7 +904,9 @@ mod tests {
         assert_eq!(commands.len(), CLI_GROUPS.len());
         for (command, group) in commands.iter().zip(CLI_GROUPS) {
             assert_eq!(command["name"], *group);
-            assert!(command["summary"].as_str().is_some_and(|summary| !summary.is_empty()));
+            assert!(command["summary"]
+                .as_str()
+                .is_some_and(|summary| !summary.is_empty()));
         }
     }
 
@@ -882,7 +923,10 @@ mod tests {
                 .clone()
         };
         let wait = subcommand("wait");
-        assert_eq!(wait["args"][0], json!({ "name": "session", "type": "session-id", "required": true }));
+        assert_eq!(
+            wait["args"][0],
+            json!({ "name": "session", "type": "session-id", "required": true })
+        );
         assert!(wait["flags"]
             .as_array()
             .unwrap()
@@ -903,11 +947,21 @@ mod tests {
     #[test]
     fn run_documents_every_exit_code_the_runner_returns() {
         use crate::cli::run_window::{
-            EXIT_NOT_EXECUTABLE, EXIT_NOT_FOUND, EXIT_USAGE, EXIT_WINDOW_BUSY, EXIT_WINDOW_UNAVAILABLE,
+            EXIT_NOT_EXECUTABLE, EXIT_NOT_FOUND, EXIT_USAGE, EXIT_WINDOW_BUSY,
+            EXIT_WINDOW_UNAVAILABLE,
         };
         let entry = describe_json("run").unwrap();
-        for code in [EXIT_USAGE, EXIT_WINDOW_UNAVAILABLE, EXIT_WINDOW_BUSY, EXIT_NOT_EXECUTABLE, EXIT_NOT_FOUND] {
-            assert!(entry["exitCodes"][code.to_string()].is_string(), "run exit code {code}");
+        for code in [
+            EXIT_USAGE,
+            EXIT_WINDOW_UNAVAILABLE,
+            EXIT_WINDOW_BUSY,
+            EXIT_NOT_EXECUTABLE,
+            EXIT_NOT_FOUND,
+        ] {
+            assert!(
+                entry["exitCodes"][code.to_string()].is_string(),
+                "run exit code {code}"
+            );
         }
         let ask = describe_json("ask").unwrap();
         for code in [
@@ -916,7 +970,10 @@ mod tests {
             crate::agent_control::EXIT_REFUSED,
             crate::agent_control::EXIT_OTHER,
         ] {
-            assert!(ask["exitCodes"][code.to_string()].is_string(), "ask exit code {code}");
+            assert!(
+                ask["exitCodes"][code.to_string()].is_string(),
+                "ask exit code {code}"
+            );
         }
     }
 
@@ -929,14 +986,28 @@ mod tests {
             .iter()
             .map(|sub| sub["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["list", "search", "read", "send", "queue", "cancel", "import-maho"]);
+        assert_eq!(
+            names,
+            [
+                "list",
+                "search",
+                "read",
+                "send",
+                "queue",
+                "cancel",
+                "import-maho"
+            ]
+        );
         assert_eq!(entry["exitCodes"].as_object().unwrap().len(), 5);
     }
 
     #[test]
     fn describe_unknown_is_an_error_with_exit_2() {
         assert!(describe_json("nope").is_err());
-        assert_eq!(run_api_cli(&argv(&["ferryx-cli", "api", "describe", "nope"])), 2);
+        assert_eq!(
+            run_api_cli(&argv(&["ferryx-cli", "api", "describe", "nope"])),
+            2
+        );
         assert_eq!(run_api_cli(&argv(&["ferryx-cli", "api"])), 2);
         assert_eq!(run_api_cli(&argv(&["ferryx-cli", "api", "list"])), 0);
     }

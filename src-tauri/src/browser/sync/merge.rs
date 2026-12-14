@@ -38,7 +38,10 @@ fn unfill(device_id: String, local_device: &str) -> String {
 
 /// The tree as sync records (tombstones included), with this device's empty ids filled in.
 #[must_use]
-pub fn bookmark_records(tree: &BookmarkTree, local_device: &str) -> BTreeMap<String, BookmarkRecord> {
+pub fn bookmark_records(
+    tree: &BookmarkTree,
+    local_device: &str,
+) -> BTreeMap<String, BookmarkRecord> {
     let mut out = BTreeMap::new();
     for tombstone in &tree.tombstones {
         out.insert(
@@ -102,7 +105,11 @@ fn insert_newer(out: &mut BTreeMap<String, BookmarkRecord>, record: BookmarkReco
 
 /// Whether a remote bookmark record is well-formed enough to apply.
 fn acceptable(record: &BookmarkRecord) -> bool {
-    if record.id.is_empty() || record.id == BAR_ROOT || record.id == OTHER_ROOT || record.id.len() > 128 {
+    if record.id.is_empty()
+        || record.id == BAR_ROOT
+        || record.id == OTHER_ROOT
+        || record.id.len() > 128
+    {
         return false;
     }
     if record.deleted {
@@ -137,11 +144,18 @@ pub fn merge_bookmarks(
         }
     }
     repair(&mut records, local_device, now);
-    let mut tree = BookmarkTree { version: local.version, ..BookmarkTree::default() };
+    let mut tree = BookmarkTree {
+        version: local.version,
+        ..BookmarkTree::default()
+    };
     for record in records.into_values() {
         let device_id = unfill(record.device_id, local_device);
         if record.deleted {
-            tree.tombstones.push(BookmarkTombstone { id: record.id, deleted_at: record.updated_at, device_id });
+            tree.tombstones.push(BookmarkTombstone {
+                id: record.id,
+                deleted_at: record.updated_at,
+                device_id,
+            });
             continue;
         }
         match record.kind {
@@ -167,8 +181,10 @@ pub fn merge_bookmarks(
         }
     }
     // Keep the file order stable: the store's own order is creation order.
-    tree.folders.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-    tree.bookmarks.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    tree.folders
+        .sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    tree.bookmarks
+        .sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
     tree
 }
 
@@ -217,11 +233,15 @@ fn repair(records: &mut BTreeMap<String, BookmarkRecord>, local_device: &str, no
             .filter(|record| !record.deleted && record.kind == BookmarkKind::Folder)
             .map(|record| (record.id.clone(), record.parent_id.clone()))
             .collect();
-        let Some(cycle) = find_cycle(&parents) else { break };
+        let Some(cycle) = find_cycle(&parents) else {
+            break;
+        };
         let victim = cycle
             .iter()
             .filter_map(|id| records.get(id))
-            .min_by(|a, b| (a.updated_at, &a.device_id, &a.id).cmp(&(b.updated_at, &b.device_id, &b.id)))
+            .min_by(|a, b| {
+                (a.updated_at, &a.device_id, &a.id).cmp(&(b.updated_at, &b.device_id, &b.id))
+            })
             .map(|record| record.id.clone());
         let Some(victim) = victim else { break };
         if let Some(record) = records.get_mut(&victim) {
@@ -256,16 +276,25 @@ pub fn merge_history_url(
     ranges: &[ClearedRange],
     local_device: &str,
 ) -> HistoryUrlState {
-    let remote = HistoryUrlState { device_id: fill(&remote.device_id, local_device), ..remote.clone() };
+    let remote = HistoryUrlState {
+        device_id: fill(&remote.device_id, local_device),
+        ..remote.clone()
+    };
     let Some(local) = local else {
         return clean_history(remote, ranges);
     };
-    let local = HistoryUrlState { device_id: fill(&local.device_id, local_device), ..local.clone() };
+    let local = HistoryUrlState {
+        device_id: fill(&local.device_id, local_device),
+        ..local.clone()
+    };
     let deleted_at = match (local.deleted_at, remote.deleted_at) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
     };
-    let (winner, loser) = if newer((remote.updated_at, &remote.device_id), (local.updated_at, &local.device_id)) {
+    let (winner, loser) = if newer(
+        (remote.updated_at, &remote.device_id),
+        (local.updated_at, &local.device_id),
+    ) {
         (&remote, &local)
     } else {
         (&local, &remote)
@@ -294,10 +323,20 @@ pub fn clean_history(mut state: HistoryUrlState, ranges: &[ClearedRange]) -> His
     if let Some(deleted_at) = state.deleted_at {
         state.visits.retain(|visit| *visit > deleted_at);
     }
-    state.visits.retain(|visit| !ranges.iter().any(|range| *visit >= range.from && *visit < range.to));
-    state.visits.truncate(usize::try_from(VISITS_PER_URL).unwrap_or(50));
+    state.visits.retain(|visit| {
+        !ranges
+            .iter()
+            .any(|range| *visit >= range.from && *visit < range.to)
+    });
+    state
+        .visits
+        .truncate(usize::try_from(VISITS_PER_URL).unwrap_or(50));
     let floor = u32::try_from(state.visits.len()).unwrap_or(u32::MAX);
-    state.visit_count = if state.visits.is_empty() { 0 } else { state.visit_count.max(floor) };
+    state.visit_count = if state.visits.is_empty() {
+        0
+    } else {
+        state.visit_count.max(floor)
+    };
     state
 }
 
@@ -305,7 +344,12 @@ pub fn clean_history(mut state: HistoryUrlState, ranges: &[ClearedRange]) -> His
 #[must_use]
 pub fn merge_setting(local: Option<&SettingRecord>, remote: &SettingRecord) -> SettingRecord {
     match local {
-        Some(local) if !newer((remote.updated_at, &remote.device_id), (local.updated_at, &local.device_id)) => {
+        Some(local)
+            if !newer(
+                (remote.updated_at, &remote.device_id),
+                (local.updated_at, &local.device_id),
+            ) =>
+        {
             local.clone()
         }
         _ => remote.clone(),

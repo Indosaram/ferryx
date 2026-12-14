@@ -36,16 +36,24 @@ impl HolderNames {
             .map(|machines| {
                 machines
                     .iter()
-                    .filter_map(|(host, machine)| Some((host.clone(), machine.as_str()?.to_owned())))
+                    .filter_map(|(host, machine)| {
+                        Some((host.clone(), machine.as_str()?.to_owned()))
+                    })
                     .collect()
             })
             .unwrap_or_default();
         Self {
             holder_host: holder_host.to_owned(),
-            self_on_holder: snapshot.get("selfHostIdOnHolder").and_then(Value::as_str).map(str::to_owned),
+            self_on_holder: snapshot
+                .get("selfHostIdOnHolder")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             holder_hosts,
             holder_inventory: snapshot.get("hostMachines").is_some_and(Value::is_object),
-            own_hosts: own.iter().map(|host| (host.host_id.clone(), host.machine_id.clone())).collect(),
+            own_hosts: own
+                .iter()
+                .map(|host| (host.host_id.clone(), host.machine_id.clone()))
+                .collect(),
         }
     }
 
@@ -74,7 +82,9 @@ impl HolderNames {
             return match (&self.self_on_holder, self.holder_inventory) {
                 (Some(own), _) => Ok(own.clone()),
                 (None, false) => Err(INVENTORY_INCOMPLETE),
-                (None, true) => Err(crate::remote::server::supervisor_api::peer::REMOTE_HOST_UNMAPPED_CODE),
+                (None, true) => {
+                    Err(crate::remote::server::supervisor_api::peer::REMOTE_HOST_UNMAPPED_CODE)
+                }
             };
         }
         if host == self.holder_host {
@@ -84,19 +94,29 @@ impl HolderNames {
             .own_hosts
             .get(host)
             .and_then(|machine| {
-                self.holder_hosts.iter().find(|(_, known)| *known == machine).map(|(id, _)| id.clone())
+                self.holder_hosts
+                    .iter()
+                    .find(|(_, known)| *known == machine)
+                    .map(|(id, _)| id.clone())
             })
             .unwrap_or_else(|| host.to_owned()))
     }
 
     fn own_host_of(&self, machine: &str) -> Option<String> {
-        self.own_hosts.iter().find(|(_, known)| *known == machine).map(|(id, _)| id.clone())
+        self.own_hosts
+            .iter()
+            .find(|(_, known)| *known == machine)
+            .map(|(id, _)| id.clone())
     }
 
     /// A holder session ref in this machine's names; a string that is no ref stays as it is.
     pub(crate) fn to_local_ref(&self, raw: &str) -> String {
         match SessionRef::parse(raw) {
-            Ok(parsed) => SessionRef::new(&self.to_local_host(parsed.host_id()), parsed.backend_session_id()).to_string(),
+            Ok(parsed) => SessionRef::new(
+                &self.to_local_host(parsed.host_id()),
+                parsed.backend_session_id(),
+            )
+            .to_string(),
             Err(_) => raw.to_owned(),
         }
     }
@@ -104,7 +124,11 @@ impl HolderNames {
     /// One of this machine's session refs in the holder's names.
     pub(crate) fn to_holder_ref(&self, raw: &str) -> Result<String, &'static str> {
         match SessionRef::parse(raw) {
-            Ok(parsed) => Ok(SessionRef::new(&self.to_holder_host(parsed.host_id())?, parsed.backend_session_id()).to_string()),
+            Ok(parsed) => Ok(SessionRef::new(
+                &self.to_holder_host(parsed.host_id())?,
+                parsed.backend_session_id(),
+            )
+            .to_string()),
             Err(_) => Ok(raw.to_owned()),
         }
     }
@@ -172,9 +196,21 @@ mod tests {
     #[test]
     fn holder_refs_are_rewritten_into_this_machines_names() {
         let names = names();
-        assert_eq!(names.to_local_ref("local:pane-1"), format!("{PRO}:pane-1"), "the holder's own pane");
-        assert_eq!(names.to_local_ref(&format!("{AIR_ON_PRO}:s:2")), "local:s:2", "this machine's pane");
-        assert_eq!(names.to_local_ref(&format!("{WIN_ON_PRO}:w1")), format!("{WIN_ON_AIR}:w1"), "a machine both paired");
+        assert_eq!(
+            names.to_local_ref("local:pane-1"),
+            format!("{PRO}:pane-1"),
+            "the holder's own pane"
+        );
+        assert_eq!(
+            names.to_local_ref(&format!("{AIR_ON_PRO}:s:2")),
+            "local:s:2",
+            "this machine's pane"
+        );
+        assert_eq!(
+            names.to_local_ref(&format!("{WIN_ON_PRO}:w1")),
+            format!("{WIN_ON_AIR}:w1"),
+            "a machine both paired"
+        );
         assert_eq!(names.to_local_ref("not a ref"), "not a ref");
     }
 
@@ -198,16 +234,30 @@ mod tests {
         assert_eq!(names.to_holder_host("local"), Ok(AIR_ON_PRO.to_owned()));
         assert_eq!(names.to_holder_host(PRO), Ok("local".to_owned()));
         assert_eq!(names.to_holder_host(WIN_ON_AIR), Ok(WIN_ON_PRO.to_owned()));
-        assert_eq!(names.to_holder_ref(&format!("{PRO}:p1")), Ok("local:p1".to_owned()));
+        assert_eq!(
+            names.to_holder_ref(&format!("{PRO}:p1")),
+            Ok("local:p1".to_owned())
+        );
     }
 
     /// A holder that has not paired this machine cannot run its panes; one that could not read
     /// its inventory says so instead of claiming the machine is unknown.
     #[test]
     fn a_local_pane_without_a_holder_name_is_refused_with_the_reason() {
-        let unpaired = HolderNames::of(PRO, &[], &json!({ "selfHostIdOnHolder": null, "hostMachines": {} }));
-        assert_eq!(unpaired.to_holder_host("local"), Err("REMOTE_HOST_UNMAPPED"));
-        let unread = HolderNames::of(PRO, &[], &json!({ "selfHostIdOnHolder": null, "hostMachines": null }));
+        let unpaired = HolderNames::of(
+            PRO,
+            &[],
+            &json!({ "selfHostIdOnHolder": null, "hostMachines": {} }),
+        );
+        assert_eq!(
+            unpaired.to_holder_host("local"),
+            Err("REMOTE_HOST_UNMAPPED")
+        );
+        let unread = HolderNames::of(
+            PRO,
+            &[],
+            &json!({ "selfHostIdOnHolder": null, "hostMachines": null }),
+        );
         assert_eq!(unread.to_holder_host("local"), Err(INVENTORY_INCOMPLETE));
     }
 
@@ -220,8 +270,14 @@ mod tests {
         names().localize(&mut answer);
         assert_eq!(answer["sessions"][0]["sessionRef"], format!("{PRO}:a"));
         assert_eq!(answer["sessions"][0]["hostId"], PRO);
-        assert_eq!(answer["sessions"][0]["title"], "local:a", "only ref fields are rewritten");
+        assert_eq!(
+            answer["sessions"][0]["title"], "local:a",
+            "only ref fields are rewritten"
+        );
         assert_eq!(answer["decisions"]["items"][0]["sessionRef"], "local:b");
-        assert_eq!(answer["decisions"]["items"][0]["mentions"][0], format!("{PRO}:c"));
+        assert_eq!(
+            answer["decisions"]["items"][0]["mentions"][0],
+            format!("{PRO}:c")
+        );
     }
 }

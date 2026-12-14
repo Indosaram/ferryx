@@ -97,7 +97,13 @@ mod imp {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     pub(super) fn host_boot_time_ms() -> Option<u64> {
-        let now_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()?;
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_millis(),
+        )
+        .ok()?;
         // SAFETY: GetTickCount64 takes no arguments and has no preconditions.
         let uptime_ms = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
         Some(now_ms.saturating_sub(uptime_ms))
@@ -129,7 +135,10 @@ softirq 1277516 0 362035 0 104 46281 0 2 340871 0 528223
 
     #[test]
     fn parses_btime_from_realistic_proc_stat() {
-        assert_eq!(parse_proc_stat_btime(PROC_STAT_SAMPLE), Some(1_769_212_345_000));
+        assert_eq!(
+            parse_proc_stat_btime(PROC_STAT_SAMPLE),
+            Some(1_769_212_345_000)
+        );
     }
 
     #[test]
@@ -150,16 +159,32 @@ softirq 1277516 0 362035 0 104 46281 0 2 340871 0 528223
     fn qa_boot_override_is_ignored_without_the_qa_marker() {
         assert_eq!(qa_host_boot_override(None, Some("1769212345000")), None);
         assert_eq!(qa_host_boot_override(Some(""), Some("1769212345000")), None);
-        assert_eq!(qa_host_boot_override(Some("   "), Some("1769212345000")), None);
+        assert_eq!(
+            qa_host_boot_override(Some("   "), Some("1769212345000")),
+            None
+        );
     }
 
     #[test]
     fn qa_boot_override_applies_with_the_marker_only_in_qa_builds() {
-        let expected = if cfg!(feature = "local-split-qa") { Some(1_769_212_345_000) } else { None };
-        assert_eq!(qa_host_boot_override(Some("20261024t120000z"), Some(" 1769212345000 ")), expected);
+        let expected = if cfg!(feature = "local-split-qa") {
+            Some(1_769_212_345_000)
+        } else {
+            None
+        };
+        assert_eq!(
+            qa_host_boot_override(Some("20261024t120000z"), Some(" 1769212345000 ")),
+            expected
+        );
         assert_eq!(qa_host_boot_override(Some("20261024t120000z"), None), None);
-        assert_eq!(qa_host_boot_override(Some("20261024t120000z"), Some("soon")), None);
-        assert_eq!(qa_host_boot_override(Some("20261024t120000z"), Some("-5")), None);
+        assert_eq!(
+            qa_host_boot_override(Some("20261024t120000z"), Some("soon")),
+            None
+        );
+        assert_eq!(
+            qa_host_boot_override(Some("20261024t120000z"), Some("-5")),
+            None
+        );
     }
 
     /// Cross-checks the sysctl read against the independent `sysctl -n kern.boottime` text.
@@ -171,9 +196,14 @@ softirq 1277516 0 362035 0 104 46281 0 2 340871 0 528223
             .output()
             .expect("run sysctl");
         let text = String::from_utf8_lossy(&output.stdout);
-        let secs = crate::daemon::resource_usage::parse_boottime_secs(&text).expect("parse kern.boottime");
+        let secs =
+            crate::daemon::resource_usage::parse_boottime_secs(&text).expect("parse kern.boottime");
         let boot = host_boot_time_ms().expect("boot time");
-        assert_eq!(boot / 1000, secs, "sysctl read {boot} ms vs kern.boottime {secs} s");
+        assert_eq!(
+            boot / 1000,
+            secs,
+            "sysctl read {boot} ms vs kern.boottime {secs} s"
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]

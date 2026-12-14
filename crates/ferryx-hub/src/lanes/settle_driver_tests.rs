@@ -9,12 +9,22 @@ use crate::lanes::state::{insert_lane, status_of, transition, LaneStatus};
 
 fn git(root: &Path, args: &[&str]) {
     let output = crate::child_env::std_command("git")
-        .args(["-c", "user.name=qa", "-c", "user.email=qa@example.invalid", "-C"])
+        .args([
+            "-c",
+            "user.name=qa",
+            "-c",
+            "user.email=qa@example.invalid",
+            "-C",
+        ])
         .arg(root)
         .args(args)
         .output()
         .unwrap();
-    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// A clean repository whose HEAD is also `refs/remotes/origin/main`.
@@ -30,10 +40,19 @@ fn repo() -> PathBuf {
 }
 
 async fn working_lane(pool: &SqlitePool, key: &str, cwd: &Path) {
-    insert_lane(pool, key, "due", "lead", &cwd.to_string_lossy(), "file marker")
+    insert_lane(
+        pool,
+        key,
+        "due",
+        "lead",
+        &cwd.to_string_lossy(),
+        "file marker",
+    )
+    .await
+    .unwrap();
+    transition(pool, key, LaneStatus::Working, None)
         .await
         .unwrap();
-    transition(pool, key, LaneStatus::Working, None).await.unwrap();
 }
 
 #[tokio::test]
@@ -50,9 +69,13 @@ async fn a_claim_without_a_supervisor_goal_settles_when_its_window_elapses() {
     });
     let cwd = root.to_string_lossy().into_owned();
     claim_done(
-        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         ClaimRequest {
-            target: crate::lanes::settle::SettleTarget { key: "lane-a", cwd: &cwd },
+            target: crate::lanes::settle::SettleTarget {
+                key: "lane-a",
+                cwd: &cwd,
+            },
             evidence: "marker exists",
             advisory: None,
         },
@@ -60,13 +83,20 @@ async fn a_claim_without_a_supervisor_goal_settles_when_its_window_elapses() {
     )
     .await
     .unwrap();
-    let mut driver = DueDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), None);
+    let mut driver = DueDriver::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        None,
+    );
     driver.clock = clock;
     let (armed, settled) = (driver.armed.clone(), driver.settled.clone());
     let wake = Arc::new(Notify::new());
     let task = tokio::spawn(driver.run(wake));
     armed.notified().await;
-    assert_eq!(status_of(&pool, "lane-a").await.unwrap(), Some(LaneStatus::DoneClaimed));
+    assert_eq!(
+        status_of(&pool, "lane-a").await.unwrap(),
+        Some(LaneStatus::DoneClaimed)
+    );
 
     // When the objection window elapses. The clock is frozen only for the advance: sqlx waits
     // on its worker thread, and a frozen clock would auto-advance past its acquire timeout.
@@ -79,7 +109,10 @@ async fn a_claim_without_a_supervisor_goal_settles_when_its_window_elapses() {
     settled_once.await;
 
     // Then the driver settled it without anyone calling settle_claim
-    assert_eq!(status_of(&pool, "lane-a").await.unwrap(), Some(LaneStatus::VerifiedDone));
+    assert_eq!(
+        status_of(&pool, "lane-a").await.unwrap(),
+        Some(LaneStatus::VerifiedDone)
+    );
     task.abort();
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -96,7 +129,11 @@ async fn a_claim_recorded_through_another_runtime_is_found_by_the_rescan() {
     let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = Arc::new(move || {
         base + chrono::Duration::from_std(tokio::time::Instant::now() - start).unwrap()
     });
-    let mut driver = DueDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::new(), None);
+    let mut driver = DueDriver::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::new(),
+        None,
+    );
     driver.clock = clock.clone();
     let (armed, idle) = (driver.armed.clone(), driver.idle.clone());
     let task = tokio::spawn(driver.run(Arc::new(Notify::new())));
@@ -108,7 +145,10 @@ async fn a_claim_recorded_through_another_runtime_is_found_by_the_rescan() {
         &pool,
         &elsewhere,
         ClaimRequest {
-            target: crate::lanes::settle::SettleTarget { key: "lane-a", cwd: &cwd },
+            target: crate::lanes::settle::SettleTarget {
+                key: "lane-a",
+                cwd: &cwd,
+            },
             evidence: "marker exists",
             advisory: None,
         },
@@ -133,7 +173,9 @@ async fn a_crash_after_a_goal_commit_resumes_a_working_lane_to_verified_done() {
     let pool = crate::storage::memory().await.unwrap();
     let root = repo();
     working_lane(&pool, "lane-a", &root).await;
-    record_close_intent(&pool, "lane-a", "goal converged", Utc::now()).await.unwrap();
+    record_close_intent(&pool, "lane-a", "goal converged", Utc::now())
+        .await
+        .unwrap();
     // and a check that would fail now: resume must not re-run it
     std::fs::remove_file(root.join("marker")).unwrap();
 
@@ -142,7 +184,10 @@ async fn a_crash_after_a_goal_commit_resumes_a_working_lane_to_verified_done() {
 
     // Then the lane is finished from the intent
     assert_eq!(resumed, 1);
-    assert_eq!(status_of(&pool, "lane-a").await.unwrap(), Some(LaneStatus::VerifiedDone));
+    assert_eq!(
+        status_of(&pool, "lane-a").await.unwrap(),
+        Some(LaneStatus::VerifiedDone)
+    );
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -171,9 +216,21 @@ async fn closing_stops_the_session_after_the_intent_and_before_the_worktree_goes
     let pool = crate::storage::memory().await.unwrap();
     let root = repo();
     working_lane(&pool, "lane-a", &root).await;
-    crate::lanes::state::set_pane(&pool, "lane-a", "pane-9").await.unwrap();
+    crate::lanes::state::set_pane(&pool, "lane-a", "pane-9")
+        .await
+        .unwrap();
     let tree = std::env::temp_dir().join(format!("ferryx-due6-wt-{}", uuid::Uuid::new_v4()));
-    git(&root, &["worktree", "add", "-q", "-b", "lane/lane-a", &tree.to_string_lossy()]);
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "lane/lane-a",
+            &tree.to_string_lossy(),
+        ],
+    );
     let tree = std::fs::canonicalize(&tree).unwrap();
     sqlx::query(
         "INSERT INTO lane_owned_worktrees(lane_key, path, state, repo, branch, start_commit)
@@ -184,14 +241,25 @@ async fn closing_stops_the_session_after_the_intent_and_before_the_worktree_goes
     .execute(&pool)
     .await
     .unwrap();
-    record_close_intent(&pool, "lane-a", "goal converged", Utc::now()).await.unwrap();
-    let recorder = Recorder { pool: pool.clone(), tree: tree.clone(), seen: Mutex::new(Vec::new()) };
+    record_close_intent(&pool, "lane-a", "goal converged", Utc::now())
+        .await
+        .unwrap();
+    let recorder = Recorder {
+        pool: pool.clone(),
+        tree: tree.clone(),
+        seen: Mutex::new(Vec::new()),
+    };
 
     // When the close is finished
-    resume_recorded_close_intents(&pool, Some(&recorder)).await.unwrap();
+    resume_recorded_close_intents(&pool, Some(&recorder))
+        .await
+        .unwrap();
 
     // Then stop ran once, with the intent persisted and the tree still present, and the tree is gone after
-    assert_eq!(*recorder.seen.lock().unwrap(), vec![("pane-9".to_owned(), true, true)]);
+    assert_eq!(
+        *recorder.seen.lock().unwrap(),
+        vec![("pane-9".to_owned(), true, true)]
+    );
     assert!(!tree.exists());
     std::fs::remove_dir_all(&root).unwrap();
 }

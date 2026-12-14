@@ -120,9 +120,7 @@ pub fn validate_host(host: &SshHost) -> Result<(), IpcError> {
         return Err(invalid("Invalid SSH hostname, username, port or jump host"));
     }
     if host.identity_file.as_deref().is_some_and(|p| {
-        (!std::path::Path::new(p).is_absolute()
-            && !p.starts_with("~/")
-            && !p.starts_with(r"~\"))
+        (!std::path::Path::new(p).is_absolute() && !p.starts_with("~/") && !p.starts_with(r"~\"))
             || p.len() > 4096
             || p.chars().any(char::is_control)
     }) || (host.auth_method == SshAuthMethod::Key && host.identity_file.is_none())
@@ -153,7 +151,9 @@ pub(crate) const QA_SSH_KNOWN_HOSTS_ENV: &str = "FERRYX_QA_SSH_KNOWN_HOSTS";
 /// The pinned file named by [`QA_SSH_KNOWN_HOSTS_ENV`]: `None` when unset, an error when it is not
 /// an absolute path free of whitespace, quotes and control characters (ssh splits option values).
 #[cfg(feature = "local-split-qa")]
-pub(crate) fn qa_known_hosts(value: Option<std::ffi::OsString>) -> Result<Option<String>, IpcError> {
+pub(crate) fn qa_known_hosts(
+    value: Option<std::ffi::OsString>,
+) -> Result<Option<String>, IpcError> {
     let Some(value) = value.filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
@@ -176,7 +176,11 @@ pub(crate) fn qa_known_hosts(value: Option<std::ffi::OsString>) -> Result<Option
 /// changed key still fails. Windows paths are passed with `/` so no `\` reaches ssh's option parser.
 #[cfg(feature = "local-split-qa")]
 pub(crate) fn pin_known_hosts(args: &mut Vec<String>, file: &str) {
-    let file = if cfg!(windows) { file.replace('\\', "/") } else { file.to_string() };
+    let file = if cfg!(windows) {
+        file.replace('\\', "/")
+    } else {
+        file.to_string()
+    };
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     args.splice(
         0..0,
@@ -251,16 +255,16 @@ pub fn ssh_plan(
         }
     }
     args.push(command);
-    Ok(ShellCommandPlan {
-        program,
-        args,
-    })
+    Ok(ShellCommandPlan { program, args })
 }
 
 /// Makes `plan` ride the daemon's existing master. The reuse options go first because OpenSSH
 /// honours the earliest `-o` for a given keyword, and `ssh_plan` already sets `ControlPath=none`.
 pub fn use_master(plan: &mut ShellCommandPlan, socket: &std::path::Path) {
-    for (index, arg) in super::master::client_reuse_args(socket).into_iter().enumerate() {
+    for (index, arg) in super::master::client_reuse_args(socket)
+        .into_iter()
+        .enumerate()
+    {
         plan.args.insert(index, arg);
     }
 }
@@ -512,7 +516,10 @@ fn windows_bridge_command_with_mode(
     super::runtime::RemotePlatform::Windows.validate_path(&location.root)?;
     // Start the binary without PowerShell's native-command pipeline: bridge frames
     // must inherit the SSH channel's raw stdio, not be decoded as shell text.
-    let arguments = format!("bridge {mode} --root {}", quote_windows_cmd_arg(&location.root));
+    let arguments = format!(
+        "bridge {mode} --root {}",
+        quote_windows_cmd_arg(&location.root)
+    );
     let script = format!(
         "$psi = New-Object System.Diagnostics.ProcessStartInfo; \
          $psi.FileName = {}; $psi.Arguments = {}; $psi.UseShellExecute = $false; \
@@ -626,11 +633,16 @@ pub(crate) async fn bounded_output_with_stdin(
     input: Vec<u8>,
 ) -> Result<Vec<u8>, IpcError> {
     #[cfg(windows)]
-    { bounded_output_with_stdin_limit(plan, deadline, input, PROBE_OUTPUT_LIMIT).await }
+    {
+        bounded_output_with_stdin_limit(plan, deadline, input, PROBE_OUTPUT_LIMIT).await
+    }
     #[cfg(not(windows))]
     {
         let mut child = spawn_child(plan, Stdio::piped())?;
-        let mut stdin = child.stdin.take().ok_or_else(|| IpcError::internal("Missing SSH stdin"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| IpcError::internal("Missing SSH stdin"))?;
         let write = async move {
             use tokio::io::AsyncWriteExt;
             stdin.write_all(&input).await?;
@@ -638,13 +650,22 @@ pub(crate) async fn bounded_output_with_stdin(
         };
         let result = tokio::time::timeout(deadline, async {
             let output = collect_pipe_output(child, deadline, PROBE_OUTPUT_LIMIT);
-            let write = async { write.await.map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string())) };
+            let write = async {
+                write
+                    .await
+                    .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))
+            };
             tokio::try_join!(write, output).map(|(_, bytes)| bytes)
-        }).await;
+        })
+        .await;
         match result {
             Ok(Ok(bytes)) => Ok(bytes),
             Ok(Err(error)) => Err(error),
-            Err(_) => Err(super::runtime::error(IpcErrorCode::IoError,"transport","SSH operation timed out")),
+            Err(_) => Err(super::runtime::error(
+                IpcErrorCode::IoError,
+                "transport",
+                "SSH operation timed out",
+            )),
         }
     }
 }
@@ -657,10 +678,14 @@ async fn bounded_output_with_stdin_limit(
     max_bytes: usize,
 ) -> Result<Vec<u8>, IpcError> {
     let (stdout_file, child_stdout) = crate::ipc::run_blocking(|| {
-        let file = tempfile::tempfile().map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
-        let child_file = file.try_clone().map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
+        let file = tempfile::tempfile()
+            .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
+        let child_file = file
+            .try_clone()
+            .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
         Ok((std::sync::Arc::new(file), child_file))
-    }).await?;
+    })
+    .await?;
     let mut child = spawn_child_with_stdout(plan, Stdio::piped(), Stdio::from(child_stdout))?;
     let mut stdin = child
         .stdin
@@ -671,7 +696,14 @@ async fn bounded_output_with_stdin_limit(
         stdin.write_all(&input).await?;
         stdin.shutdown().await
     };
-    collect_windows_output(child, stdout_file, deadline, max_bytes, Some(Box::pin(write))).await
+    collect_windows_output(
+        child,
+        stdout_file,
+        deadline,
+        max_bytes,
+        Some(Box::pin(write)),
+    )
+    .await
 }
 
 /// Ceiling for probe-style commands (listings, reports, probes). Not a universal limit: see
@@ -687,10 +719,14 @@ async fn collect_finite_output(
     #[cfg(windows)]
     {
         let (stdout_file, child_stdout) = crate::ipc::run_blocking(|| {
-            let file = tempfile::tempfile().map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
-            let child_stdout = file.try_clone().map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
+            let file = tempfile::tempfile()
+                .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
+            let child_stdout = file
+                .try_clone()
+                .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
             Ok((std::sync::Arc::new(file), child_stdout))
-        }).await?;
+        })
+        .await?;
         let child = spawn_child_with_stdout(plan, stdin, Stdio::from(child_stdout))?;
         collect_windows_output(child, stdout_file, deadline, max_bytes, None).await
     }
@@ -726,7 +762,10 @@ async fn collect_pipe_output(
         .ok_or_else(|| IpcError::internal("Missing SSH stderr"))?;
     let read = async |stream: Box<dyn tokio::io::AsyncRead + Unpin + Send>| {
         let mut bytes = Vec::new();
-        stream.take(max_bytes as u64 + 1).read_to_end(&mut bytes).await?;
+        stream
+            .take(max_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
         if bytes.len() > max_bytes {
             return Err(std::io::Error::other(format!(
                 "SSH output exceeds {max_bytes} bytes"
@@ -836,7 +875,9 @@ async fn collect_windows_output(
             );
         }
         if bytes.len() > max_bytes {
-            return Err(std::io::Error::other(format!("SSH stderr exceeds {max_bytes} bytes")));
+            return Err(std::io::Error::other(format!(
+                "SSH stderr exceeds {max_bytes} bytes"
+            )));
         }
         Ok::<_, std::io::Error>(bytes)
     };
@@ -890,17 +931,32 @@ async fn collect_windows_output(
     }).await;
     match result {
         Ok(Ok((status, stderr, stdout))) => {
-            if status.success() { return Ok(stdout); }
+            if status.success() {
+                return Ok(stdout);
+            }
             Err(ssh_status_error(status, &stderr))
         }
         Err(_) => {
-            child.kill().await.map_err(|error| IpcError::new(IpcErrorCode::IoError, format!("Failed to terminate SSH probe: {error}")))?;
+            child.kill().await.map_err(|error| {
+                IpcError::new(
+                    IpcErrorCode::IoError,
+                    format!("Failed to terminate SSH probe: {error}"),
+                )
+            })?;
             let stderr = stderr_prefix.lock().unwrap().clone();
             Err(timeout_error_with_stderr(&stderr))
         }
         Ok(Err(error)) => {
-            child.kill().await.map_err(|kill_error| IpcError::new(IpcErrorCode::IoError, format!("Failed to terminate SSH probe: {kill_error}")))?;
-            Err(IpcError::new(IpcErrorCode::IoError, format!("SSH probe output failed: {error}")))
+            child.kill().await.map_err(|kill_error| {
+                IpcError::new(
+                    IpcErrorCode::IoError,
+                    format!("Failed to terminate SSH probe: {kill_error}"),
+                )
+            })?;
+            Err(IpcError::new(
+                IpcErrorCode::IoError,
+                format!("SSH probe output failed: {error}"),
+            ))
         }
     }
 }
@@ -909,13 +965,17 @@ async fn collect_windows_output(
 fn timeout_error_with_stderr(stderr: &[u8]) -> IpcError {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let text = std::str::from_utf8(stderr).ok();
-    super::runtime::error(IpcErrorCode::IoError, "transport", "SSH operation timed out")
-        .with_details(serde_json::json!({
-            "stage": "transport",
-            "stderr": text,
-            "stderrBase64": STANDARD.encode(stderr),
-            "encoding": if text.is_some() { "utf-8" } else { "unknown" },
-        }))
+    super::runtime::error(
+        IpcErrorCode::IoError,
+        "transport",
+        "SSH operation timed out",
+    )
+    .with_details(serde_json::json!({
+        "stage": "transport",
+        "stderr": text,
+        "stderrBase64": STANDARD.encode(stderr),
+        "encoding": if text.is_some() { "utf-8" } else { "unknown" },
+    }))
 }
 
 #[cfg(windows)]
@@ -927,14 +987,23 @@ fn ssh_status_error(status: std::process::ExitStatus, stderr: &[u8]) -> IpcError
     } else {
         match text.map(str::trim) {
             Some(s) if !s.is_empty() => strip_ansi_colors(s),
-            Some(_) => "Remote stderr was whitespace only; raw bytes are available in details".to_string(),
-            None => "Remote stderr contained non-UTF-8 data; raw bytes are available in details".to_string(),
+            Some(_) => {
+                "Remote stderr was whitespace only; raw bytes are available in details".to_string()
+            }
+            None => "Remote stderr contained non-UTF-8 data; raw bytes are available in details"
+                .to_string(),
         }
     };
     IpcError::new(
         IpcErrorCode::IoError,
-        format!("SSH command failed (exit {}): {diagnostic}", status.code().map_or_else(|| "signal".into(), |code| code.to_string())),
-    ).with_details(serde_json::json!({
+        format!(
+            "SSH command failed (exit {}): {diagnostic}",
+            status
+                .code()
+                .map_or_else(|| "signal".into(), |code| code.to_string())
+        ),
+    )
+    .with_details(serde_json::json!({
         "stage":"execution", "exitCode":status.code(), "stderr":text,
         "stderrBase64":STANDARD.encode(stderr), "encoding":if text.is_some(){"utf-8"}else{"unknown"}
     }))

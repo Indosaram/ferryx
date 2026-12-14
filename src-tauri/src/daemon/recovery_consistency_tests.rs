@@ -1,10 +1,10 @@
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use std::sync::Arc;
     use crate::daemon::protocol::{
         DaemonResponse, DaemonSessionDetails, RecoveryAuthorityEvidence,
     };
+    #[cfg(unix)]
+    use std::sync::Arc;
 
     #[cfg(unix)]
     #[tokio::test]
@@ -16,20 +16,47 @@ mod tests {
             "config":{"host":{"id":"host","label":"host","hostname":"127.0.0.1","port":1,"source":"manual","authMethod":"agent"},"environment":{"platform":"posix","executor":"sh","version":"test","home":"/tmp","temp":"/tmp","git":true},"helper":{"executable":"/helper","root":"/root"},"projectId":"ssh:dead","projectPath":"/project","worktree":null,"agentIdentity":null},
             "clientRequestId":"dead-request","remoteCursor":"0","cols":80,"rows":24
         })).unwrap();
-        terminals.remote().live_import(crate::terminal::remote::RemoteExportState {
-            descriptor, generation: 1, pending_size: None, pid: None, bridge_transfer: None,
-        }, None).unwrap();
-        terminals.remote().entry_for_test("dead-at-commit").unwrap().state.lock().details.state = crate::terminal::remote::RemoteConnectionState::Expired;
-        let manager = Arc::new(crate::daemon::handover::HandoverManager::new(dir.path().join("daemon.sock")));
+        terminals
+            .remote()
+            .live_import(
+                crate::terminal::remote::RemoteExportState {
+                    descriptor,
+                    generation: 1,
+                    pending_size: None,
+                    pid: None,
+                    bridge_transfer: None,
+                },
+                None,
+            )
+            .unwrap();
+        terminals
+            .remote()
+            .entry_for_test("dead-at-commit")
+            .unwrap()
+            .state
+            .lock()
+            .details
+            .state = crate::terminal::remote::RemoteConnectionState::Expired;
+        let manager = Arc::new(crate::daemon::handover::HandoverManager::new(
+            dir.path().join("daemon.sock"),
+        ));
         let legacy = dir.path().join("legacy.sock");
         let _listener = tokio::net::UnixListener::bind(&legacy).unwrap();
         manager.force_prepared_for_test(legacy);
         let (done, retired) = tokio::sync::watch::channel(false);
-        manager.set_retirement_action(move || { done.send_replace(true); });
+        manager.set_retirement_action(move || {
+            done.send_replace(true);
+        });
         let committing = manager.clone();
-        tokio::task::spawn_blocking(move || committing.commit_handover_v5(&terminals)).await.unwrap().unwrap();
+        tokio::task::spawn_blocking(move || committing.commit_handover_v5(&terminals))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!*retired.borrow());
-        assert_eq!(manager.status(), crate::daemon::handover::HandoverStatus::Draining);
+        assert_eq!(
+            manager.status(),
+            crate::daemon::handover::HandoverStatus::Draining
+        );
     }
 
     #[test]
@@ -237,26 +264,47 @@ mod tests {
         let server = crate::daemon::server::DaemonServer::new();
         let server = std::sync::Arc::new(server);
         let server_clone = Arc::clone(&server);
-        let (_repo, home_dir) = crate::ipc::run_blocking(move || -> Result<_, crate::ipc::error::IpcError> {
-            let repo = init_test_git_repo();
-            server_clone.handle_register_workspace("test-local-ws", repo.path().to_str().unwrap()).unwrap();
-            Ok((repo, tempfile::tempdir().unwrap()))
-        })
-        .await
-        .unwrap();
+        let (_repo, home_dir) =
+            crate::ipc::run_blocking(move || -> Result<_, crate::ipc::error::IpcError> {
+                let repo = init_test_git_repo();
+                server_clone
+                    .handle_register_workspace("test-local-ws", repo.path().to_str().unwrap())
+                    .unwrap();
+                Ok((repo, tempfile::tempdir().unwrap()))
+            })
+            .await
+            .unwrap();
         let helper_home = home_dir.path().to_str().unwrap().to_string();
         let session_id = server
-            .handle_spawn("local-proj-session", "test-local-ws", crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: Some("/bin/sh".to_string()) }, None, Some(helper_home))
+            .handle_spawn(
+                "local-proj-session",
+                "test-local-ws",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: Some("/bin/sh".to_string()),
+                },
+                None,
+                Some(helper_home),
+            )
             .await
             .unwrap();
         let resp = server.describe_session_identity(&session_id).await;
-        let DaemonResponse::DescribeSessionOk { session, daemon_epoch } = resp else {
+        let DaemonResponse::DescribeSessionOk {
+            session,
+            daemon_epoch,
+        } = resp
+        else {
             panic!("Expected DescribeSessionOk, got {resp:?}");
         };
         assert!(daemon_epoch.is_some());
         assert!(session.running);
         assert_eq!(session.is_paired_proxy, Some(false));
-        let auth = session.recovery_authority.expect("recovery_authority must be projected");
+        let auth = session
+            .recovery_authority
+            .expect("recovery_authority must be projected");
         assert_eq!(auth.status, "running");
         assert_eq!(auth.daemon_epoch, daemon_epoch);
         assert_eq!(auth.incarnation, session.incarnation);
@@ -268,37 +316,49 @@ mod tests {
     #[tokio::test]
     async fn recovery_consistency_real_paired_absent_actor_projection() {
         let server = crate::daemon::server::DaemonServer::new();
-        let (store_file, _tmp_dir) = crate::ipc::run_blocking(|| -> Result<_, crate::ipc::error::IpcError> {
-            let tmp_dir = tempfile::tempdir().unwrap();
-            let store_file = tmp_dir.path().join("paired_descriptors.json");
-            let descriptor = crate::terminal::paired_daemon::Descriptor {
-                host_id: "host-test-1".into(),
-                generation: crate::scoped_contracts::Epoch(1),
-                target: crate::remote::machine_protocol::RemoteTerminalTarget {
-                    machine_id: "machine-1".into(),
-                    daemon_epoch: crate::scoped_contracts::Epoch(42),
-                    session_id: "remote-target-1".into(),
-                },
-                after_sequence: None,
-            };
-            let mut descriptors = std::collections::HashMap::new();
-            descriptors.insert("daemon-session:absent-proxy-1".to_string(), descriptor);
-            let json = serde_json::to_string(&descriptors).unwrap();
-            std::fs::write(&store_file, json).unwrap();
-            Ok((store_file, tmp_dir))
-        })
-        .await
-        .unwrap();
-        server.terminal_service().paired().set_store_path(store_file.clone());
+        let (store_file, _tmp_dir) =
+            crate::ipc::run_blocking(|| -> Result<_, crate::ipc::error::IpcError> {
+                let tmp_dir = tempfile::tempdir().unwrap();
+                let store_file = tmp_dir.path().join("paired_descriptors.json");
+                let descriptor = crate::terminal::paired_daemon::Descriptor {
+                    host_id: "host-test-1".into(),
+                    generation: crate::scoped_contracts::Epoch(1),
+                    target: crate::remote::machine_protocol::RemoteTerminalTarget {
+                        machine_id: "machine-1".into(),
+                        daemon_epoch: crate::scoped_contracts::Epoch(42),
+                        session_id: "remote-target-1".into(),
+                    },
+                    after_sequence: None,
+                };
+                let mut descriptors = std::collections::HashMap::new();
+                descriptors.insert("daemon-session:absent-proxy-1".to_string(), descriptor);
+                let json = serde_json::to_string(&descriptors).unwrap();
+                std::fs::write(&store_file, json).unwrap();
+                Ok((store_file, tmp_dir))
+            })
+            .await
+            .unwrap();
+        server
+            .terminal_service()
+            .paired()
+            .set_store_path(store_file.clone());
 
-        let resp = server.describe_session_identity("daemon-session:absent-proxy-1").await;
-        let DaemonResponse::DescribeSessionOk { session, daemon_epoch } = resp else {
+        let resp = server
+            .describe_session_identity("daemon-session:absent-proxy-1")
+            .await;
+        let DaemonResponse::DescribeSessionOk {
+            session,
+            daemon_epoch,
+        } = resp
+        else {
             panic!("Expected DescribeSessionOk, got {resp:?}");
         };
         assert_eq!(daemon_epoch, Some(server.epoch.to_string()));
         assert!(!session.running);
         assert_eq!(session.is_paired_proxy, Some(true));
-        let auth = session.recovery_authority.expect("recovery_authority must be present for absent proxy");
+        let auth = session
+            .recovery_authority
+            .expect("recovery_authority must be present for absent proxy");
         assert_eq!(auth.status, "owner_unavailable");
         assert_eq!(auth.daemon_epoch, Some(server.epoch.to_string()));
         assert_eq!(auth.is_paired_proxy, Some(true));
@@ -310,21 +370,28 @@ mod tests {
         let server = crate::daemon::server::DaemonServer::new();
         let server = std::sync::Arc::new(server);
         let server_clone = Arc::clone(&server);
-        let (_repo, home_dir) = crate::ipc::run_blocking(move || -> Result<_, crate::ipc::error::IpcError> {
-            let repo = init_test_git_repo();
-            server_clone
-                .handle_register_workspace("test-exit-ws", repo.path().to_str().unwrap())
-                .unwrap();
-            Ok((repo, tempfile::tempdir().unwrap()))
-        })
-        .await
-        .unwrap();
+        let (_repo, home_dir) =
+            crate::ipc::run_blocking(move || -> Result<_, crate::ipc::error::IpcError> {
+                let repo = init_test_git_repo();
+                server_clone
+                    .handle_register_workspace("test-exit-ws", repo.path().to_str().unwrap())
+                    .unwrap();
+                Ok((repo, tempfile::tempdir().unwrap()))
+            })
+            .await
+            .unwrap();
         let helper_home = home_dir.path().to_str().unwrap().to_string();
         let session_id = server
             .handle_spawn(
                 "local-exit-session",
                 "test-exit-ws",
-                crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: Some("/bin/sh".to_string()) },
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: Some("/bin/sh".to_string()),
+                },
                 None,
                 Some(helper_home),
             )
@@ -348,14 +415,26 @@ mod tests {
             .expect("write_input must succeed");
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            if server.terminal_service().pty_manager().has_session(&session_id) {
+            if server
+                .terminal_service()
+                .pty_manager()
+                .has_session(&session_id)
+            {
                 notified.await;
             }
-            while server.terminal_service().pty_manager().has_session(&session_id) {
+            while server
+                .terminal_service()
+                .pty_manager()
+                .has_session(&session_id)
+            {
                 let next_notified = removal.notified();
                 tokio::pin!(next_notified);
                 next_notified.as_mut().enable();
-                if !server.terminal_service().pty_manager().has_session(&session_id) {
+                if !server
+                    .terminal_service()
+                    .pty_manager()
+                    .has_session(&session_id)
+                {
                     break;
                 }
                 next_notified.await;
@@ -405,7 +484,8 @@ mod tests {
             after_sequence: Some(crate::scoped_contracts::Epoch(50)),
         };
         let desc_json = serde_json::to_string(&descriptor).unwrap();
-        let desc_decoded: crate::terminal::paired_daemon::Descriptor = serde_json::from_str(&desc_json).unwrap();
+        let desc_decoded: crate::terminal::paired_daemon::Descriptor =
+            serde_json::from_str(&desc_json).unwrap();
         assert_eq!(descriptor.host_id, desc_decoded.host_id);
         assert_eq!(descriptor.generation, desc_decoded.generation);
 
@@ -414,8 +494,7 @@ mod tests {
             let auth_file = tmp_dir.path().join("durable_authority.json");
             std::fs::write(&auth_file, &json).unwrap();
             let read_back = std::fs::read_to_string(&auth_file).unwrap();
-            let disk_decoded: RecoveryAuthorityEvidence =
-                serde_json::from_str(&read_back).unwrap();
+            let disk_decoded: RecoveryAuthorityEvidence = serde_json::from_str(&read_back).unwrap();
             assert_eq!(auth, disk_decoded);
             Ok(())
         })

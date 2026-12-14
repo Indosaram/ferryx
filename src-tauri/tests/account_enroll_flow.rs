@@ -22,7 +22,9 @@ impl Drop for Server {
 }
 
 async fn spawn(state: AccountState) -> Server {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let handle = tokio::spawn(async move {
         let _ = ferryx_lib::account::service::serve(listener, Arc::new(state)).await;
@@ -41,12 +43,12 @@ async fn stub_relay_ack() -> axum::Json<Value> {
 }
 
 async fn spawn_stub_relay() -> Server {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind relay");
     let addr = listener.local_addr().expect("addr relay");
-    let app = axum::Router::new().route(
-        "/api/v1/attach/grant",
-        axum::routing::post(stub_relay_ack),
-    );
+    let app =
+        axum::Router::new().route("/api/v1/attach/grant", axum::routing::post(stub_relay_ack));
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -225,12 +227,18 @@ async fn account_enroll_flow() {
     let code = issue_enrollment_code(&server, &token).await;
     let (status, body) = enroll(&server, &identity, &code, ORIGIN).await;
     assert_eq!(status, 200, "{body}");
-    let machine_record_id = body["machineRecordId"].as_str().expect("record").to_string();
+    let machine_record_id = body["machineRecordId"]
+        .as_str()
+        .expect("record")
+        .to_string();
     assert_eq!(body["enrollmentEpoch"], "1");
     assert_eq!(body["relayOrigin"], relay.base);
 
     let (status, body) = enroll(&server, &identity, &code, ORIGIN).await;
-    assert_eq!(status, 401, "a spent enrollment code cannot be reused: {body}");
+    assert_eq!(
+        status, 401,
+        "a spent enrollment code cannot be reused: {body}"
+    );
     assert_eq!(body["code"], "ENROLL_CODE_INVALID");
 
     let code = issue_enrollment_code(&server, &token).await;
@@ -276,7 +284,10 @@ async fn account_grant_is_pairing_capability() {
     let code = issue_enrollment_code(&server, &token).await;
     let (status, body) = enroll(&server, &identity, &code, ORIGIN).await;
     assert_eq!(status, 200, "{body}");
-    let machine_record_id = body["machineRecordId"].as_str().expect("record").to_string();
+    let machine_record_id = body["machineRecordId"]
+        .as_str()
+        .expect("record")
+        .to_string();
     let epoch = body["enrollmentEpoch"].as_str().expect("epoch").to_string();
 
     let grants_path = format!("/api/account/v1/machines/{machine_record_id}/grants");
@@ -292,8 +303,17 @@ async fn account_grant_is_pairing_capability() {
     let (status, body) = post(&server.base, &grants_path, request.clone(), None).await;
     assert_eq!(status, 401, "{body}");
 
-    let (status, body) = post(&server.base, &grants_path, request.clone(), Some(&other_token)).await;
-    assert_eq!(status, 404, "another account cannot see this machine: {body}");
+    let (status, body) = post(
+        &server.base,
+        &grants_path,
+        request.clone(),
+        Some(&other_token),
+    )
+    .await;
+    assert_eq!(
+        status, 404,
+        "another account cannot see this machine: {body}"
+    );
 
     let (status, body) = post(&server.base, &grants_path, request.clone(), Some(&token)).await;
     assert_eq!(status, 200, "{body}");
@@ -360,10 +380,22 @@ async fn account_enroll_replay_and_bad_signature_are_rejected() {
         "signature": signature,
     });
 
-    let (status, response) = post(&server.base, "/api/account/v1/machines/enroll", body.clone(), None).await;
+    let (status, response) = post(
+        &server.base,
+        "/api/account/v1/machines/enroll",
+        body.clone(),
+        None,
+    )
+    .await;
     assert_eq!(status, 200, "{response}");
 
-    let (status, _) = post(&server.base, "/api/account/v1/machines/enroll", body.clone(), None).await;
+    let (status, _) = post(
+        &server.base,
+        "/api/account/v1/machines/enroll",
+        body.clone(),
+        None,
+    )
+    .await;
     assert_eq!(status, 401, "the same nonce cannot be spent twice");
 
     let other = machine_identity("machine-four");
@@ -436,9 +468,13 @@ async fn account_grant_seals_an_offer_the_daemon_can_open() {
 
     let identity = machine_identity("machine-sealed");
     let code = issue_enrollment_code(&server, &token).await;
-    let (status, body) = enroll_with_attach(&server, &identity, &code, ORIGIN, &attach_public).await;
+    let (status, body) =
+        enroll_with_attach(&server, &identity, &code, ORIGIN, &attach_public).await;
     assert_eq!(status, 200, "{body}");
-    let machine_record_id = body["machineRecordId"].as_str().expect("record").to_string();
+    let machine_record_id = body["machineRecordId"]
+        .as_str()
+        .expect("record")
+        .to_string();
     let epoch = body["enrollmentEpoch"].as_str().expect("epoch").to_string();
 
     let grants_path = format!("/api/account/v1/machines/{machine_record_id}/grants");
@@ -471,8 +507,16 @@ async fn account_grant_seals_an_offer_the_daemon_can_open() {
 
     let auth = AuthManager::with_persistence(Some(manager_dir.path().join("remote-auth.json")));
     // No requester machine is named here, so whether the account signature verified is moot.
-    let ack = apply_grant_offer(&auth, &attach, &identity.machine_id, &epoch, &envelope, false, now)
-        .expect("the machine registers the capability");
+    let ack = apply_grant_offer(
+        &auth,
+        &attach,
+        &identity.machine_id,
+        &epoch,
+        &envelope,
+        false,
+        now,
+    )
+    .expect("the machine registers the capability");
     assert_eq!(ack.status, "ready");
 
     let (_bearer, device) = auth
@@ -505,7 +549,10 @@ async fn account_grant_delivery_failure_rolls_back_grant() {
     let code = issue_enrollment_code(&server, &token).await;
     let (status, body) = enroll(&server, &identity, &code, ORIGIN).await;
     assert_eq!(status, 200, "{body}");
-    let machine_record_id = body["machineRecordId"].as_str().expect("record").to_string();
+    let machine_record_id = body["machineRecordId"]
+        .as_str()
+        .expect("record")
+        .to_string();
     let epoch = body["enrollmentEpoch"].as_str().expect("epoch").to_string();
 
     let grants_path = format!("/api/account/v1/machines/{machine_record_id}/grants");

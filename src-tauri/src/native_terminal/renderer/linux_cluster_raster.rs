@@ -271,10 +271,16 @@ mod tests {
             let RasterizedGlyph::Color(pixels) = render(text) else {
                 panic!("{text:?} must produce color emoji pixels");
             };
-            assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0 && p[0] != p[1]));
+            assert!(pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] > 0 && p[0] != p[1]));
             assert!(
                 pixels
-                    .as_chunks::<4>().0.iter()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .all(|p| p[..3].iter().all(|&c| c <= p[3])),
                 "RGBA must remain premultiplied for the atlas shader"
             );
@@ -292,10 +298,14 @@ mod tests {
             panic!("black/white emoji must not become a foreground-tinted alpha mask");
         };
         assert!(pixels
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|p| p[3] > 128 && p[0] < p[3] / 2));
         assert!(pixels
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|p| p[3] > 128 && p[0] > (u16::from(p[3]) * 3 / 4) as u8));
     }
 

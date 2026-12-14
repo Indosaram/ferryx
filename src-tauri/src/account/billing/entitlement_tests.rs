@@ -5,8 +5,8 @@ use super::*;
 /// limit change cannot land in one place only.
 #[test]
 fn test_entitlement_constants_match_published_pricing() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../site/src/data/pricing.json");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../site/src/data/pricing.json");
     let raw = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     let pricing: serde_json::Value =
@@ -109,7 +109,10 @@ fn test_free_at_limit_ok_one_more_over_limit() {
 
 #[test]
 fn a_free_account_can_enroll_three_machines_and_is_refused_on_the_fourth() {
-    assert_eq!(FREE_HOSTS, 3, "owner decision 2026-10-24: Free covers 3 machines");
+    assert_eq!(
+        FREE_HOSTS, 3,
+        "owner decision 2026-10-24: Free covers 3 machines"
+    );
     let now = 1_000_000;
     let free_with = |machines_used: u32| BillingSnapshot {
         plan: PlanKey::Free,
@@ -133,7 +136,11 @@ fn a_free_account_can_enroll_three_machines_and_is_refused_on_the_fourth() {
 
     let fourth = evaluate(&free_with(3), now);
     assert_eq!(fourth.machine_limit, 3);
-    assert_eq!(fourth.status, EntitlementStatus::Ok, "3 machines is within the Free plan");
+    assert_eq!(
+        fourth.status,
+        EntitlementStatus::Ok,
+        "3 machines is within the Free plan"
+    );
     assert!(fourth.remote_allowed);
     assert!(!fourth.may_enroll_new, "the fourth machine must be refused");
 }

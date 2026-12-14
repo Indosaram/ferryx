@@ -52,7 +52,8 @@ pub async fn fetch_peer_record(
     now_secs: u64,
 ) -> Result<String, AutoTrustError> {
     let origin = attestor.account_origin.trim_end_matches('/');
-    let mut url = reqwest::Url::parse(origin).map_err(|e| AutoTrustError::Transport(e.to_string()))?;
+    let mut url =
+        reqwest::Url::parse(origin).map_err(|e| AutoTrustError::Transport(e.to_string()))?;
     url.path_segments_mut()
         .map_err(|_| AutoTrustError::Transport("account origin cannot be a base".into()))?
         .extend(["api", "account", "v1", "machines", target, "peer-record"]);
@@ -70,11 +71,15 @@ pub async fn fetch_peer_record(
     if !response.status().is_success() {
         return Err(AutoTrustError::Status(response.status().as_u16()));
     }
-    let bytes = response.bytes().await.map_err(|e| AutoTrustError::Transport(e.to_string()))?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| AutoTrustError::Transport(e.to_string()))?;
     if bytes.len() > MAX_RECORD_BYTES {
         return Err(AutoTrustError::Invalid);
     }
-    let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| AutoTrustError::Invalid)?;
+    let body: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| AutoTrustError::Invalid)?;
     body.get("record")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)

@@ -272,9 +272,16 @@ pub fn migrate_env_file(
 
     let mut wanted: BTreeMap<&'static str, Vec<(&'static str, &str)>> = BTreeMap::new();
     for key in ALLOWED_KEYS {
-        let Some(value) = parsed.get(*key) else { continue };
-        let Some(provider) = provider_for_key(key) else { continue };
-        wanted.entry(provider).or_default().push((key, value.as_str()));
+        let Some(value) = parsed.get(*key) else {
+            continue;
+        };
+        let Some(provider) = provider_for_key(key) else {
+            continue;
+        };
+        wanted
+            .entry(provider)
+            .or_default()
+            .push((key, value.as_str()));
     }
 
     let existing = broker
@@ -321,7 +328,11 @@ pub fn migrate_env_file(
                         .iter()
                         .map(|(key, value)| (key.as_str(), value.clone()))
                         .collect();
-                    merged.extend(missing.iter().map(|(key, value)| (*key, (*value).to_owned())));
+                    merged.extend(
+                        missing
+                            .iter()
+                            .map(|(key, value)| (*key, (*value).to_owned())),
+                    );
                     let payload = merged
                         .iter()
                         .map(|(key, value)| format!("{key}={value}"))
@@ -461,7 +472,8 @@ pub fn reveal_as_internal_principal(
     let home = crate::vault::vault_home();
     let identity_store =
         identity_store(&home).map_err(|error| CloudSecretsError::Identity(error.to_string()))?;
-    let device = device_id(&home).map_err(|error| CloudSecretsError::Identity(error.to_string()))?;
+    let device =
+        device_id(&home).map_err(|error| CloudSecretsError::Identity(error.to_string()))?;
     let identity = keyferryx_core::identity::load_for_broker(identity_store.as_ref(), device)
         .map_err(|error| CloudSecretsError::Identity(error.to_string()))?;
     let policy = internal_authorized_policy(broker)?;
@@ -591,13 +603,18 @@ pub fn set_provider_key(
 pub fn provider_statuses_from_sources() -> Vec<crate::cloud_host::secrets::ProviderStatus> {
     let file = secrets_file_path();
     crate::cloud_host::secrets::provider_statuses_with(|key| {
-        cached(key).or_else(|| file.as_deref().and_then(|path| crate::cloud_host::secrets::load_var_from(path, key)))
+        cached(key).or_else(|| {
+            file.as_deref()
+                .and_then(|path| crate::cloud_host::secrets::load_var_from(path, key))
+        })
     })
 }
 
 /// Adds one provider's payload to the cache without dropping providers already revealed.
 pub fn merge_into_cache(payload: &BTreeMap<String, String>) {
-    let mut guard = cache().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = cache()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let values = guard.get_or_insert_with(BTreeMap::new);
     for (key, value) in payload {
         values.insert(key.clone(), value.clone());
@@ -606,12 +623,16 @@ pub fn merge_into_cache(payload: &BTreeMap<String, String>) {
 
 /// Publishes revealed values to the synchronous `load_var` path.
 pub fn cache_install(values: BTreeMap<String, String>) {
-    *cache().write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(values);
+    *cache()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(values);
 }
 
 /// Drops the cached values, so a later read falls back to the env file.
 pub fn cache_clear() {
-    *cache().write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *cache()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// One cached value, without touching the store or prompting.

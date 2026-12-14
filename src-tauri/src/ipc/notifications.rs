@@ -14,15 +14,14 @@ use crate::notification::{
     NativeNotificationBackend, NotificationActivations, NotificationAudioPlayer,
     NotificationContent, NotificationOrderFence, NotificationPermissionRequestDto,
     NotificationPermissionStatusDto, NotificationPlatform, NotificationProbeResult,
-    NotificationService, NotificationSound, NotificationTarget,
-    OpenSystemSettingsResult, PickedAudioFile, PlaySoundResult, SetBadgeCountResult,
-    SUPPORTED_AUDIO_EXTENSIONS,
+    NotificationService, NotificationSound, NotificationTarget, OpenSystemSettingsResult,
+    PickedAudioFile, PlaySoundResult, SetBadgeCountResult, SUPPORTED_AUDIO_EXTENSIONS,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use tauri::{AppHandle, Runtime, State};
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use tauri::Manager;
+use tauri::{AppHandle, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
 #[cfg(not(target_os = "macos"))]
 use tauri_plugin_notification::NotificationExt;
@@ -117,7 +116,8 @@ impl<R: Runtime> TauriNotificationBackend<R> {
         // 41846200603, daily G6).
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
-            if shows_through_notify_rust(NotificationPlatform::current(), content.target.is_some()) {
+            if shows_through_notify_rust(NotificationPlatform::current(), content.target.is_some())
+            {
                 let app_id = self.app.config().identifier.clone();
                 return crate::notification::notify_rust_adapter::submit_with_click_routing(
                     content,
@@ -694,11 +694,20 @@ mod tests {
     /// worker, where zbus's `block_on` panics (linux UI audit run 41846200603, daily G6).
     #[test]
     fn linux_shows_every_notification_through_notify_rust() {
-        assert!(shows_through_notify_rust(NotificationPlatform::Linux, false));
+        assert!(shows_through_notify_rust(
+            NotificationPlatform::Linux,
+            false
+        ));
         assert!(shows_through_notify_rust(NotificationPlatform::Linux, true));
         // Windows keeps the plugin for target-less notifications.
-        assert!(!shows_through_notify_rust(NotificationPlatform::Windows, false));
-        assert!(shows_through_notify_rust(NotificationPlatform::Windows, true));
+        assert!(!shows_through_notify_rust(
+            NotificationPlatform::Windows,
+            false
+        ));
+        assert!(shows_through_notify_rust(
+            NotificationPlatform::Windows,
+            true
+        ));
     }
 
     #[test]
@@ -825,7 +834,10 @@ mod tests {
         let tray = crate::tray::tray_status(app.handle());
         assert_eq!(tray.count, 5);
         assert!(!tray.supported);
-        assert_eq!(tray.reason.as_deref(), Some(crate::tray::REASON_NOT_INITIALIZED));
+        assert_eq!(
+            tray.reason.as_deref(),
+            Some(crate::tray::REASON_NOT_INITIALIZED)
+        );
 
         let _ = cmd_notification_set_badge_count(app.handle().clone(), 0).await;
         assert_eq!(crate::tray::tray_status(app.handle()).count, 0);
@@ -1009,7 +1021,10 @@ mod tests {
             }),
         );
         let result = service.dispatch_sequenced(&ipc_test_request(&target), &fence, dispatch_seq);
-        assert!(result.submitted, "a superseded submission is not a backend error");
+        assert!(
+            result.submitted,
+            "a superseded submission is not a backend error"
+        );
         assert_eq!(recalls.withdrawn_count(), 1);
         assert_eq!(shown.load(Ordering::SeqCst), 0);
         assert_eq!(

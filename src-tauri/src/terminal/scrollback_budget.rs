@@ -329,10 +329,7 @@ impl ScrollbackBudget {
     /// whose whole retained history is the unit it is still assembling, for example). Skipping
     /// keeps one stuck session from hiding the other victims; the skipped session keeps its
     /// ceiling, so the per-session bound still holds while the rest are brought down.
-    pub fn next_trim_excluding(
-        &self,
-        skip: &std::collections::HashSet<String>,
-    ) -> Option<Trim> {
+    pub fn next_trim_excluding(&self, skip: &std::collections::HashSet<String>) -> Option<Trim> {
         let ceiling = self.ceiling_bytes();
         // Fast path: every session the caller can still trim is inside its ceiling and the
         // aggregate is inside the budget, so no trim exists. One pass, no allocation: the
@@ -428,11 +425,7 @@ impl ScrollbackBudget {
                 stuck.insert(trim.session_id);
                 continue;
             }
-            evictions.push(self.record_trim(
-                &trim.session_id,
-                trim.target_bytes,
-                retained_after,
-            ));
+            evictions.push(self.record_trim(&trim.session_id, trim.target_bytes, retained_after));
         }
         Ok(evictions)
     }
@@ -454,7 +447,9 @@ mod tests {
         assert_eq!(MAX_CONCURRENT_SESSIONS, 192);
 
         for index in 0..192 {
-            budget.admit(&format!("s{index}")).expect("admit within limit");
+            budget
+                .admit(&format!("s{index}"))
+                .expect("admit within limit");
         }
 
         let error = budget.admit("s192").expect_err("session 193 is refused");
@@ -472,7 +467,10 @@ mod tests {
         assert_eq!(budget.live_sessions(), 192);
 
         // A reduced budget yields a proportionally lower limit, not an undefined state.
-        assert_eq!(ScrollbackBudget::new(256 * 1024 * 1024).admission_limit(), 32);
+        assert_eq!(
+            ScrollbackBudget::new(256 * 1024 * 1024).admission_limit(),
+            32
+        );
     }
 
     #[test]
@@ -515,7 +513,9 @@ mod tests {
         let mut budget = ScrollbackBudget::new_with_floor(4 * 1024 * 1024, 1024 * 1024);
         assert_eq!(budget.admission_limit(), 4);
         for index in 0..4 {
-            budget.admit(&format!("s{index}")).expect("admit within limit");
+            budget
+                .admit(&format!("s{index}"))
+                .expect("admit within limit");
         }
         let error = budget.admit("s4").expect_err("session 5 is refused");
         assert!(matches!(
@@ -576,7 +576,9 @@ mod tests {
         // One session over ceiling while aggregate is still <= 4 MiB must NOT short-circuit.
         budget.note_retained("a", 2 * 1024 * 1024 + 1);
         budget.note_retained("b", 0);
-        let trim = budget.next_trim().expect("over-ceiling session must be trimmed");
+        let trim = budget
+            .next_trim()
+            .expect("over-ceiling session must be trimmed");
         assert_eq!(trim.session_id, "a");
         assert_eq!(trim.target_bytes, 2 * 1024 * 1024);
 

@@ -95,7 +95,10 @@ pub async fn publish_discovered(owner: &DaemonServer, root: &Path, session: &Val
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let event = events.recv().await.expect("owner metadata event");
-            eprintln!("[A12 provider event] received on machine_events: type={:?} payload={}", event["type"], event["payload"]);
+            eprintln!(
+                "[A12 provider event] received on machine_events: type={:?} payload={}",
+                event["type"], event["payload"]
+            );
             if event["payload"]["providerSession"]["id"] == provider_id {
                 assert_eq!(event["payload"]["target"], session["target"]);
                 eprintln!("[A12 provider proven] providerSession.id={provider_id} matched target");

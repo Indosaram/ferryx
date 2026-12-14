@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::chat::slack::with_test_api;
 use crate::chat::slack_turn::{admit, handle, AllowBots};
 use crate::chat::slack_web::mock::{serve_scripted, Calls};
-use crate::meta::mhc_supervisor::WorkerPreference;
 use crate::lanes::state::{insert_lane, transition as transition_lane, LaneStatus};
+use crate::meta::mhc_supervisor::WorkerPreference;
 use crate::meta::omo_client::OmoClientConfig;
 use crate::supervisor::{
     bind_channel, bind_project_host, create_project, ensure_identity, ChannelAddress,
@@ -54,7 +54,10 @@ struct FakeConversation {
 impl FakeConversation {
     fn new(pool: &SqlitePool, submit: bool, reply: &str) -> Arc<Self> {
         Arc::new(Self {
-            tools: SlackWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()),
+            tools: SlackWorkTools::new(
+                pool.clone(),
+                crate::supervisor::SupervisorRuntime::of_test_thread(),
+            ),
             submit,
             capabilities: older_capabilities(),
             reply: reply.into(),
@@ -80,7 +83,10 @@ impl FakeConversation {
 
     fn with_error(pool: &SqlitePool, error: &str) -> Arc<Self> {
         Arc::new(Self {
-            tools: SlackWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()),
+            tools: SlackWorkTools::new(
+                pool.clone(),
+                crate::supervisor::SupervisorRuntime::of_test_thread(),
+            ),
             submit: false,
             capabilities: older_capabilities(),
             reply: String::new(),
@@ -96,7 +102,10 @@ impl FakeConversation {
     /// A conversation whose turns never finish on their own; `started` fires per turn.
     fn blocking(pool: &SqlitePool, started: Arc<tokio::sync::Notify>) -> Arc<Self> {
         Arc::new(Self {
-            tools: SlackWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()),
+            tools: SlackWorkTools::new(
+                pool.clone(),
+                crate::supervisor::SupervisorRuntime::of_test_thread(),
+            ),
             submit: false,
             capabilities: older_capabilities(),
             reply: String::new(),
@@ -145,15 +154,16 @@ impl SupervisorConversation for FakeConversation {
         if self.submit {
             self.tools
                 .handle(WorkToolRequest {
-                    engine_corrects: crate::meta::mhc_profile::engine_corrects(
-                        &self.capabilities,
-                    ),
+                    engine_corrects: crate::meta::mhc_profile::engine_corrects(&self.capabilities),
                     request_id: "req-1".into(),
                     scope: scope.clone(),
                     turn: Some(turn),
                     call: WorkToolCall::Submit {
                         title: "Write result.txt".into(),
-                        requirements: vec!["result.txt contains READY | check: command [\"cargo\",\"test\"]".into()],
+                        requirements: vec![
+                            "result.txt contains READY | check: command [\"cargo\",\"test\"]"
+                                .into(),
+                        ],
                         worker: WorkerPreference::Any,
                         project: None,
                         cwd: None,
@@ -270,16 +280,34 @@ const THREAD_REPLY: &str = "project 폴더 밑에 있어";
 
 /// A goal admitted from the owner's Slack thread `root` of `channel`, then moved to
 /// `state` with `detail`. Returns its id.
-async fn thread_goal(pool: &SqlitePool, channel: &str, root: &str, state: RunState, detail: Option<&str>) -> String {
+async fn thread_goal(
+    pool: &SqlitePool,
+    channel: &str,
+    root: &str,
+    state: RunState,
+    detail: Option<&str>,
+) -> String {
     let (supervisor_id, project_id): (String, String) =
         sqlx::query_as("SELECT supervisor_id, project_id FROM supervisor_projects LIMIT 1")
             .fetch_one(pool)
             .await
             .unwrap();
-    let binding = bind_channel(pool, &supervisor_id, &ChannelAddress {
-        provider: ChannelProvider::Slack, workspace_id: "T1".into(), account_id: "UBOT".into(),
-        channel_id: channel.into(), thread_id: root.into(), owner_principal: OWNER.into(),
-    }, Some(&project_id), None).await.unwrap();
+    let binding = bind_channel(
+        pool,
+        &supervisor_id,
+        &ChannelAddress {
+            provider: ChannelProvider::Slack,
+            workspace_id: "T1".into(),
+            account_id: "UBOT".into(),
+            channel_id: channel.into(),
+            thread_id: root.into(),
+            owner_principal: OWNER.into(),
+        },
+        Some(&project_id),
+        None,
+    )
+    .await
+    .unwrap();
     let actor = ActorContext {
         principal: OWNER.into(),
         source_adapter: ChannelProvider::Slack,
@@ -304,7 +332,15 @@ async fn thread_goal(pool: &SqlitePool, channel: &str, root: &str, state: RunSta
         operations: crate::supervisor::admission::OperationClass::BASELINE.to_vec(),
         turn_limit: None,
     };
-    let goal_id = match crate::supervisor::admission::submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() {
+    let goal_id = match crate::supervisor::admission::submit_work(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor,
+        &work,
+    )
+    .await
+    .unwrap()
+    {
         SubmitOutcome::Admitted(work) => work.receipt.goal_id,
         other => panic!("expected an admitted goal, got {other:?}"),
     };
@@ -327,14 +363,33 @@ async fn set_retry_count(pool: &SqlitePool, goal_id: &str, count: u32) {
         .unwrap();
 }
 
-async fn reply_in_thread(pool: &SqlitePool, channel: &str, root: &str, ts: &str, model: &str) -> String {
+async fn reply_in_thread(
+    pool: &SqlitePool,
+    channel: &str,
+    root: &str,
+    ts: &str,
+    model: &str,
+) -> String {
     let config = slack_config(false);
     let fake = FakeConversation::new(pool, false, model);
-    let admitted = admit(&config, &thread_message("UOWNER", channel, ts, root, "어떻게 되고 있어?"), "UBOT", true)
-        .expect("owner thread reply admitted");
+    let admitted = admit(
+        &config,
+        &thread_message("UOWNER", channel, ts, root, "어떻게 되고 있어?"),
+        "UBOT",
+        true,
+    )
+    .expect("owner thread reply admitted");
     let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
     with_test_api(base, "xoxb-test".into(), async {
-        try_handle(&config, pool, &admitted, "어떻게 되고 있어?", None, fake.as_ref()).await
+        try_handle(
+            &config,
+            pool,
+            &admitted,
+            "어떻게 되고 있어?",
+            None,
+            fake.as_ref(),
+        )
+        .await
     })
     .await
     .expect("supervised")
@@ -379,10 +434,12 @@ async fn mention_then_follow_up(
 }
 
 async fn thread_sources(pool: &SqlitePool) -> Vec<String> {
-    sqlx::query_scalar("SELECT source_message_id FROM supervisor_requests ORDER BY source_message_id")
-        .fetch_all(pool)
-        .await
-        .unwrap()
+    sqlx::query_scalar(
+        "SELECT source_message_id FROM supervisor_requests ORDER BY source_message_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }
 
 fn engine_health(
@@ -407,14 +464,9 @@ fn engine_health(
 
 async fn multi_project_pool() -> (SqlitePool, String, String, String) {
     let (pool, supervisor_id, ferryx) = owner_pool().await;
-    let other = create_project(
-        &pool,
-        &supervisor_id,
-        "other",
-        "github.com/example/other",
-    )
-    .await
-    .unwrap();
+    let other = create_project(&pool, &supervisor_id, "other", "github.com/example/other")
+        .await
+        .unwrap();
     bind_project_host(
         &pool,
         &other.project_id,

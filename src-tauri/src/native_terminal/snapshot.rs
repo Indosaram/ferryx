@@ -434,7 +434,15 @@ mod tests {
     fn cell_text_hash_and_partial_eq_match_str() {
         let exact = "z".repeat(22);
         let long = "z".repeat(40);
-        let samples = ["", "A", "東", "🦀", "e\u{0301}", exact.as_str(), long.as_str()];
+        let samples = [
+            "",
+            "A",
+            "東",
+            "🦀",
+            "e\u{0301}",
+            exact.as_str(),
+            long.as_str(),
+        ];
         for &sample in &samples {
             let ct = CellText::from(sample);
             assert_eq!(hash_value(&ct), hash_value(sample));
@@ -459,7 +467,15 @@ mod tests {
     fn cell_text_serde_json_round_trip() {
         let exact = "k".repeat(22);
         let long = "k".repeat(32);
-        let samples = ["", "A", "東", "🦀", "e\u{0301}", exact.as_str(), long.as_str()];
+        let samples = [
+            "",
+            "A",
+            "東",
+            "🦀",
+            "e\u{0301}",
+            exact.as_str(),
+            long.as_str(),
+        ];
         for sample in samples {
             let ct = CellText::from(sample);
             let json = serde_json::to_string(&ct).expect("serialize CellText");

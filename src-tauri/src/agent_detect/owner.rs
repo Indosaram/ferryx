@@ -35,7 +35,15 @@ pub enum OwnerProof {
 /// Interpreters whose `argv[1]` is the real entry point. A name is only ever evidence *after* the
 /// interpreter prefix, so this list decides where phase 2 starts, never who the agent is.
 const INTERPRETERS: &[&str] = &[
-    "bun", "node", "node.exe", "deno", "python", "py", "python.exe", "python3", "python3.exe",
+    "bun",
+    "node",
+    "node.exe",
+    "deno",
+    "python",
+    "py",
+    "python.exe",
+    "python3",
+    "python3.exe",
 ];
 
 /// Shells never classify: their command text is data the operator typed, so a shell whose argument
@@ -293,7 +301,10 @@ mod tests {
         );
         // Inline code and option-first entry points name nothing.
         assert_eq!(classify_agent_process("node -e 'x'"), None);
-        assert_eq!(classify_agent_process("node --require /x/omo.js /a.js"), None);
+        assert_eq!(
+            classify_agent_process("node --require /x/omo.js /a.js"),
+            None
+        );
     }
 
     #[test]
@@ -371,6 +382,9 @@ mod tests {
     #[test]
     fn empty_table_or_lost_pid_proves_nothing() {
         assert_eq!(owner_proof(&[], 100), OwnerProof::None);
-        assert_eq!(owner_proof(&table(&[(200, 100, "mhc")]), 999), OwnerProof::None);
+        assert_eq!(
+            owner_proof(&table(&[(200, 100, "mhc")]), 999),
+            OwnerProof::None
+        );
     }
 }

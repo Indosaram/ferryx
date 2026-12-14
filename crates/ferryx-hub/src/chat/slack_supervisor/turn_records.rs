@@ -165,7 +165,8 @@ pub(super) async fn referenced_question(
     if rows.len() > 1 {
         return Ok(None);
     }
-    let Some((question_id, channel, _conversation, _thread, status)) = rows.into_iter().next() else {
+    let Some((question_id, channel, _conversation, _thread, status)) = rows.into_iter().next()
+    else {
         return Ok(None);
     };
     let scope_channel = scope.channel_key.split(':').nth(3).unwrap_or_default();

@@ -27,19 +27,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(target_os = "macos")]
-fn bundle(output: &std::path::Path, release: bool) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-    use cef::build_util::mac::{build_bundle, bundle as bundle_app, BundleInfo};
+fn bundle(
+    output: &std::path::Path,
+    release: bool,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    use cef::build_util::mac::{BundleInfo, build_bundle, bundle as bundle_app};
     // CFBundleVersion is numeric only, so the `-ferryx.N` engine build suffix stays out of it.
     let mut version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
     version.pre = semver::Prerelease::EMPTY;
-    let info = BundleInfo::new("ferryx_engine", "app.ferryx.browser-engine", "Ferryx Browser Engine", "English", version);
+    let info = BundleInfo::new(
+        "ferryx_engine",
+        "app.ferryx.browser-engine",
+        "Ferryx Browser Engine",
+        "English",
+        version,
+    );
     let app = if release {
         // cef's build_bundle always builds debug binaries; a release bundle builds them here.
         let metadata = cef::build_util::metadata::get_cargo_metadata()?;
         let bundle_metadata = metadata.parse_bundle_metadata("ferryx_engine")?;
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
         let status = std::process::Command::new(cargo)
-            .args(["build", "--release", "--bin", "ferryx_engine", "--bin", &bundle_metadata.helper_name])
+            .args([
+                "build",
+                "--release",
+                "--bin",
+                "ferryx_engine",
+                "--bin",
+                &bundle_metadata.helper_name,
+            ])
             .status()?;
         if !status.success() {
             return Err(format!("cargo build --release failed: {status}").into());
@@ -83,20 +99,33 @@ fn set_plist_string(plist: &str, key: &str, value: &str) -> Option<String> {
     if !plist[after_key..open - "<string>".len()].trim().is_empty() {
         return None;
     }
-    let escaped = value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let escaped = value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
     Some(format!("{}{escaped}{}", &plist[..open], &plist[close..]))
 }
 
 #[cfg(target_os = "windows")]
-fn bundle(output: &std::path::Path, release: bool) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-    Ok(cef::build_util::win::build_bundle(output, "ferryx_engine", release)?)
+fn bundle(
+    output: &std::path::Path,
+    release: bool,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    Ok(cef::build_util::win::build_bundle(
+        output,
+        "ferryx_engine",
+        release,
+    )?)
 }
 
 /// Linux. CEF's `chrome-sandbox` only works setuid root, which a download into the user's data
 /// dir can never be, and a present but unprivileged helper makes Chromium refuse to start, so it
 /// is left out: the engine uses the namespace sandbox (see `engine/linux_sandbox.rs`).
 #[cfg(target_os = "linux")]
-fn bundle(output: &std::path::Path, release: bool) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+fn bundle(
+    output: &std::path::Path,
+    release: bool,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     let name = format!("engine-linux-{}", std::env::consts::ARCH);
     let dir = output.join(&name);
     if dir.exists() {
@@ -116,7 +145,10 @@ fn bundle(output: &std::path::Path, release: bool) -> Result<std::path::PathBuf,
 /// Zips `dir`'s contents (entry names relative to it) keeping each file's Unix mode, which the
 /// Ferryx installer restores.
 #[cfg(target_os = "linux")]
-fn zip_dir(dir: &std::path::Path, archive: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+fn zip_dir(
+    dir: &std::path::Path,
+    archive: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::fs::PermissionsExt;
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
@@ -147,7 +179,10 @@ fn zip_dir(dir: &std::path::Path, archive: &std::path::Path) -> Result<(), Box<d
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-fn bundle(_output: &std::path::Path, _release: bool) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+fn bundle(
+    _output: &std::path::Path,
+    _release: bool,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     Err("the engine is bundled on macOS, Windows and Linux only".into())
 }
 
@@ -158,12 +193,25 @@ mod tests {
     #[test]
     fn usage_strings_replace_only_their_key() {
         let plist = "<dict>\n\t<key>NSCameraUsageDescription</key>\n\t<string>ferryx_engine</string>\n\t<key>NSMicrophoneUsageDescription</key>\n\t<string>ferryx_engine</string>\n</dict>";
-        let updated = set_plist_string(plist, "NSCameraUsageDescription", CAMERA_USAGE).expect("camera key");
-        assert!(updated.contains(&format!("<key>NSCameraUsageDescription</key>\n\t<string>{CAMERA_USAGE}</string>")));
-        assert!(updated.contains("<key>NSMicrophoneUsageDescription</key>\n\t<string>ferryx_engine</string>"));
-        let both = set_plist_string(&updated, "NSMicrophoneUsageDescription", MICROPHONE_USAGE).expect("microphone key");
-        assert!(both.contains(&format!("<key>NSMicrophoneUsageDescription</key>\n\t<string>{MICROPHONE_USAGE}</string>")));
+        let updated =
+            set_plist_string(plist, "NSCameraUsageDescription", CAMERA_USAGE).expect("camera key");
+        assert!(updated.contains(&format!(
+            "<key>NSCameraUsageDescription</key>\n\t<string>{CAMERA_USAGE}</string>"
+        )));
+        assert!(
+            updated.contains(
+                "<key>NSMicrophoneUsageDescription</key>\n\t<string>ferryx_engine</string>"
+            )
+        );
+        let both = set_plist_string(&updated, "NSMicrophoneUsageDescription", MICROPHONE_USAGE)
+            .expect("microphone key");
+        assert!(both.contains(&format!(
+            "<key>NSMicrophoneUsageDescription</key>\n\t<string>{MICROPHONE_USAGE}</string>"
+        )));
         assert_eq!(set_plist_string(plist, "NSMissing", "x"), None);
-        assert_eq!(set_plist_string("<key>A</key><key>B</key><string>x</string>", "A", "y"), None);
+        assert_eq!(
+            set_plist_string("<key>A</key><key>B</key><string>x</string>", "A", "y"),
+            None
+        );
     }
 }

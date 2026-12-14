@@ -2,10 +2,14 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 fn fixture() -> (tempfile::TempDir, Arc<DaemonServer>) {
-    let dir = tempfile::Builder::new().prefix("fxrc").tempdir_in("/tmp").unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("fxrc")
+        .tempdir_in("/tmp")
+        .unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let daemon = Arc::new(DaemonServer::new_with_paths(
-        Some(dir.path().join("config")), Some(dir.path().join("auth")),
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
     ));
     (dir, daemon)
 }
@@ -29,7 +33,10 @@ async fn request(daemon: &Arc<DaemonServer>, value: DaemonRequest) -> DaemonResp
     write.write_all(&bytes).await.unwrap();
     let mut reader = BufReader::new(read);
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
     drop(write);
     drop(reader);
     task.await.unwrap();
@@ -37,10 +44,14 @@ async fn request(daemon: &Arc<DaemonServer>, value: DaemonRequest) -> DaemonResp
 }
 
 fn persist_ssh(daemon: &DaemonServer, id: &str) {
-    let mut saved = crate::session::PersistedWorkspaceSession { version: 3, ..Default::default() };
-    saved.extra.insert("remoteSessions".into(), serde_json::json!([
-        handover_persistence_record(id, "existing-target")
-    ]));
+    let mut saved = crate::session::PersistedWorkspaceSession {
+        version: 3,
+        ..Default::default()
+    };
+    saved.extra.insert(
+        "remoteSessions".into(),
+        serde_json::json!([handover_persistence_record(id, "existing-target")]),
+    );
     crate::session::save_session_to_path(&daemon.remote_sessions_path, &saved).unwrap();
 }
 
@@ -56,49 +67,125 @@ async fn retained_recovery_retries_dead_predecessor_without_replacing_ssh_target
         },
         reads: tokio::sync::Mutex::new(receiver),
     });
-    let terminals = Arc::new(TerminalService::with_remote_connector_for_test(Arc::new(RetryConnector(helper.clone()))));
+    let terminals = Arc::new(TerminalService::with_remote_connector_for_test(Arc::new(
+        RetryConnector(helper.clone()),
+    )));
     let daemon = Arc::new(DaemonServer::new_with_terminal_service(
-        Some(dir.path().join("config")), Some(dir.path().join("auth")), Some(terminals),
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
+        Some(terminals),
     ));
     persist_ssh(&daemon, "retained-ssh");
-    let peer = Arc::new(crate::daemon::proxy::LegacyPeer::new(dead_socket(dir.path()), vec!["retained-ssh".into()]));
+    let peer = Arc::new(crate::daemon::proxy::LegacyPeer::new(
+        dead_socket(dir.path()),
+        vec!["retained-ssh".into()],
+    ));
     daemon.session_router.add_legacy_peer(peer);
 
     let (first, second) = tokio::join!(
-        request(&daemon, DaemonRequest::RetryRemoteSession { session_id: "retained-ssh".into() }),
-        request(&daemon, DaemonRequest::RetryRemoteSession { session_id: "retained-ssh".into() }),
+        request(
+            &daemon,
+            DaemonRequest::RetryRemoteSession {
+                session_id: "retained-ssh".into()
+            }
+        ),
+        request(
+            &daemon,
+            DaemonRequest::RetryRemoteSession {
+                session_id: "retained-ssh".into()
+            }
+        ),
     );
 
-    assert!(matches!(first, DaemonResponse::RetryRemoteSessionOk), "{first:?}");
-    assert!(matches!(second, DaemonResponse::RetryRemoteSessionOk), "{second:?}");
-    let mut states = daemon.terminal_service.remote().subscribe("retained-ssh").unwrap();
-    tokio::time::timeout(Duration::from_secs(5), states.wait_for(|details|
-        details.state == crate::terminal::remote::RemoteConnectionState::Connected
-    )).await.unwrap().unwrap();
-    let details = daemon.terminal_service.remote().details("retained-ssh").unwrap();
-    assert_eq!(details.descriptor.target.backend_session_id, "existing-target");
+    assert!(
+        matches!(first, DaemonResponse::RetryRemoteSessionOk),
+        "{first:?}"
+    );
+    assert!(
+        matches!(second, DaemonResponse::RetryRemoteSessionOk),
+        "{second:?}"
+    );
+    let mut states = daemon
+        .terminal_service
+        .remote()
+        .subscribe("retained-ssh")
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        states.wait_for(|details| {
+            details.state == crate::terminal::remote::RemoteConnectionState::Connected
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let details = daemon
+        .terminal_service
+        .remote()
+        .details("retained-ssh")
+        .unwrap();
+    assert_eq!(
+        details.descriptor.target.backend_session_id,
+        "existing-target"
+    );
     assert_eq!(details.descriptor.target.owner_id, "owner");
-    assert_eq!(details.descriptor.target.epoch, crate::scoped_contracts::Epoch(1));
-    assert_eq!(daemon.terminal_service.remote().list(), vec!["retained-ssh"]);
-    assert!(daemon.session_router.find_legacy_peer_for_session("retained-ssh").is_none());
-    daemon.restore_remote_sessions_at(daemon.remote_sessions_path.clone()).await.unwrap();
-    assert_eq!(daemon.terminal_service.remote().list(), vec!["retained-ssh"]);
-    daemon.terminal_service.remote().close("retained-ssh").await.unwrap();
+    assert_eq!(
+        details.descriptor.target.epoch,
+        crate::scoped_contracts::Epoch(1)
+    );
+    assert_eq!(
+        daemon.terminal_service.remote().list(),
+        vec!["retained-ssh"]
+    );
+    assert!(daemon
+        .session_router
+        .find_legacy_peer_for_session("retained-ssh")
+        .is_none());
+    daemon
+        .restore_remote_sessions_at(daemon.remote_sessions_path.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        daemon.terminal_service.remote().list(),
+        vec!["retained-ssh"]
+    );
+    daemon
+        .terminal_service
+        .remote()
+        .close("retained-ssh")
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn retained_recovery_keeps_route_when_predecessor_process_is_alive() {
     let (dir, daemon) = fixture();
     persist_ssh(&daemon, "retained-ssh");
-    let path = dir.path().join(format!("legacy-{}-1.sock", std::process::id()));
+    let path = dir
+        .path()
+        .join(format!("legacy-{}-1.sock", std::process::id()));
     drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
-    daemon.session_router.add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(path, vec!["retained-ssh".into()])));
+    daemon
+        .session_router
+        .add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
+            path,
+            vec!["retained-ssh".into()],
+        )));
 
-    let result = request(&daemon, DaemonRequest::RetryRemoteSession { session_id: "retained-ssh".into() }).await;
+    let result = request(
+        &daemon,
+        DaemonRequest::RetryRemoteSession {
+            session_id: "retained-ssh".into(),
+        },
+    )
+    .await;
 
     assert!(matches!(result, DaemonResponse::Error { .. }));
     assert!(!daemon.terminal_service.remote().contains("retained-ssh"));
-    assert!(daemon.session_router.find_legacy_peer_for_session("retained-ssh").is_some());
+    assert!(daemon
+        .session_router
+        .find_legacy_peer_for_session("retained-ssh")
+        .is_some());
 }
 
 /// A session whose generation exited and that has no record in a readable table ended with that
@@ -239,13 +326,22 @@ async fn retained_recovery_hands_an_unrestorable_id_to_the_next_generation_in_a_
 async fn retained_recovery_does_not_rearm_a_retired_daemon() {
     let (dir, daemon) = fixture();
     persist_ssh(&daemon, "retained-ssh");
-    daemon.session_router.add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
-        dead_socket(dir.path()), vec!["retained-ssh".into()],
-    )));
+    daemon
+        .session_router
+        .add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
+            dead_socket(dir.path()),
+            vec!["retained-ssh".into()],
+        )));
     daemon.handover_manager.set_retirement_action(|| {});
     daemon.handover_manager.retire();
 
-    let result = request(&daemon, DaemonRequest::RetryRemoteSession { session_id: "retained-ssh".into() }).await;
+    let result = request(
+        &daemon,
+        DaemonRequest::RetryRemoteSession {
+            session_id: "retained-ssh".into(),
+        },
+    )
+    .await;
 
     assert!(matches!(result, DaemonResponse::Error { .. }));
     assert!(!daemon.terminal_service.remote().contains("retained-ssh"));
@@ -254,38 +350,72 @@ async fn retained_recovery_does_not_rearm_a_retired_daemon() {
 #[tokio::test]
 async fn retained_recovery_rearms_paired_actor_with_unchanged_remote_identity() {
     let (dir, daemon) = fixture();
-    let descriptor: crate::terminal::paired_daemon::Descriptor = serde_json::from_value(serde_json::json!({
-        "hostId":"https://relay.example.test/host/retained", "generation":"1",
-        "target":{"machineId":"retained","daemonEpoch":"7","sessionId":"existing-paired"},
-        "afterSequence":"3"
-    })).unwrap();
-    let id = crate::remote::machine_protocol::proxy_backend_id(&descriptor.host_id, &descriptor.target).unwrap();
+    let descriptor: crate::terminal::paired_daemon::Descriptor =
+        serde_json::from_value(serde_json::json!({
+            "hostId":"https://relay.example.test/host/retained", "generation":"1",
+            "target":{"machineId":"retained","daemonEpoch":"7","sessionId":"existing-paired"},
+            "afterSequence":"3"
+        }))
+        .unwrap();
+    let id =
+        crate::remote::machine_protocol::proxy_backend_id(&descriptor.host_id, &descriptor.target)
+            .unwrap();
     let path = dir.path().join("paired_descriptors.json");
-    std::fs::write(&path, serde_json::to_vec(&serde_json::json!({id.clone():descriptor})).unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({id.clone():descriptor})).unwrap(),
+    )
+    .unwrap();
     daemon.terminal_service.paired().set_store_path(path);
-    daemon.session_router.add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(dead_socket(dir.path()), vec![id.clone()])));
+    daemon
+        .session_router
+        .add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
+            dead_socket(dir.path()),
+            vec![id.clone()],
+        )));
 
     let (first, second) = tokio::join!(
-        request(&daemon, DaemonRequest::PairedRecoveryOutcome { backend_session_id: id.clone() }),
-        request(&daemon, DaemonRequest::PairedRecoveryOutcome { backend_session_id: id.clone() }),
+        request(
+            &daemon,
+            DaemonRequest::PairedRecoveryOutcome {
+                backend_session_id: id.clone()
+            }
+        ),
+        request(
+            &daemon,
+            DaemonRequest::PairedRecoveryOutcome {
+                backend_session_id: id.clone()
+            }
+        ),
     );
 
     let outcome = |response| match response {
-        DaemonResponse::PairedRecoveryOutcomeResult { outcome: Some(value) } => value,
+        DaemonResponse::PairedRecoveryOutcomeResult {
+            outcome: Some(value),
+        } => value,
         other => panic!("recovery did not install an actor: {other:?}"),
     };
     let first = outcome(first);
     let second = outcome(second);
     assert_eq!(first.incarnation, second.incarnation);
     assert_eq!(first.daemon_epoch, "7");
-    assert_eq!(daemon.terminal_service.paired().descriptor(&id).unwrap().target, descriptor.target);
+    assert_eq!(
+        daemon
+            .terminal_service
+            .paired()
+            .descriptor(&id)
+            .unwrap()
+            .target,
+        descriptor.target
+    );
     assert_eq!(daemon.terminal_service.paired().list(), vec![id.clone()]);
     daemon.terminal_service.paired().detach(&id).await.unwrap();
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_restores_on_successor() {
+async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_restores_on_successor(
+) {
     let (dir, _) = fixture();
     let (_pred_reads, pred_rx) = tokio::sync::mpsc::unbounded_channel();
     let (_, pred_inner_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -330,7 +460,9 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
     predecessor.handover_manager.set_retirement_action(move || {
         retired_flag_clone.store(true, std::sync::atomic::Ordering::SeqCst);
     });
-    let legacy_sock = dir.path().join(format!("legacy-{}-1.sock", std::process::id()));
+    let legacy_sock = dir
+        .path()
+        .join(format!("legacy-{}-1.sock", std::process::id()));
     let listener = tokio::net::UnixListener::bind(&legacy_sock).unwrap();
     let pred_serving = Arc::clone(&predecessor);
     let pred_task = tokio::spawn(async move {
@@ -340,7 +472,9 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
     });
 
     // Put predecessor into draining state.
-    predecessor.handover_manager.force_prepared_for_test(legacy_sock.clone());
+    predecessor
+        .handover_manager
+        .force_prepared_for_test(legacy_sock.clone());
     predecessor
         .handover_manager
         .commit_handover(&predecessor.terminal_service)
@@ -385,7 +519,10 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
     // and run its teardown branch so any accidental `remove_persisted_remote_record` would fire.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    assert_eq!(drained, 1, "expected 1 retained SSH session to be cooperatively drained");
+    assert_eq!(
+        drained, 1,
+        "expected 1 retained SSH session to be cooperatively drained"
+    );
     assert!(
         !predecessor.terminal_service.remote().contains("drain-ssh"),
         "predecessor must release local ownership of drained SSH session"
@@ -404,7 +541,10 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
         "successor must restore the drained SSH session locally"
     );
     assert!(
-        successor.session_router.find_legacy_peer_for_session("drain-ssh").is_none(),
+        successor
+            .session_router
+            .find_legacy_peer_for_session("drain-ssh")
+            .is_none(),
         "legacy route must be pruned after cooperative drain"
     );
     let persisted = crate::session::load_session_from_path(&successor.remote_sessions_path)
@@ -425,14 +565,21 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
         }),
         "predecessor watcher must NOT delete shared remote_sessions.json entry on cooperative release"
     );
-    successor.terminal_service.remote().close("drain-ssh").await.unwrap();
+    successor
+        .terminal_service
+        .remote()
+        .close("drain-ssh")
+        .await
+        .unwrap();
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn cooperative_drain_refuses_when_predecessor_is_not_draining() {
     let (dir, predecessor) = fixture();
-    let legacy_sock = dir.path().join(format!("legacy-{}-2.sock", std::process::id()));
+    let legacy_sock = dir
+        .path()
+        .join(format!("legacy-{}-2.sock", std::process::id()));
     let listener = tokio::net::UnixListener::bind(&legacy_sock).unwrap();
     let pred_serving = Arc::clone(&predecessor);
     let pred_task = tokio::spawn(async move {
@@ -443,9 +590,12 @@ async fn cooperative_drain_refuses_when_predecessor_is_not_draining() {
 
     let (_dir2, successor) = fixture();
     persist_ssh(&successor, "active-ssh");
-    successor.session_router.add_legacy_peer(Arc::new(
-        crate::daemon::proxy::LegacyPeer::new(legacy_sock, vec!["active-ssh".into()]),
-    ));
+    successor
+        .session_router
+        .add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
+            legacy_sock,
+            vec!["active-ssh".into()],
+        )));
 
     let drained = successor
         .session_service
@@ -455,7 +605,10 @@ async fn cooperative_drain_refuses_when_predecessor_is_not_draining() {
 
     assert_eq!(drained, 0);
     assert!(!successor.terminal_service.remote().contains("active-ssh"));
-    assert!(successor.session_router.find_legacy_peer_for_session("active-ssh").is_some());
+    assert!(successor
+        .session_router
+        .find_legacy_peer_for_session("active-ssh")
+        .is_some());
 }
 
 #[cfg(unix)]
@@ -492,9 +645,13 @@ async fn concurrent_remote_session_details_never_returns_null_during_cooperative
         .unwrap();
     predecessor.handover_manager.set_retirement_action(|| {});
 
-    let legacy_sock = dir.path().join(format!("legacy-{}-3.sock", std::process::id()));
+    let legacy_sock = dir
+        .path()
+        .join(format!("legacy-{}-3.sock", std::process::id()));
     let listener = tokio::net::UnixListener::bind(&legacy_sock).unwrap();
-    predecessor.handover_manager.force_prepared_for_test(legacy_sock.clone());
+    predecessor
+        .handover_manager
+        .force_prepared_for_test(legacy_sock.clone());
     predecessor
         .handover_manager
         .commit_handover(&predecessor.terminal_service)
@@ -560,9 +717,12 @@ async fn concurrent_remote_session_details_never_returns_null_during_cooperative
         Some(shared_auth),
         Some(succ_terminals),
     ));
-    successor.session_router.add_legacy_peer(Arc::new(
-        crate::daemon::proxy::LegacyPeer::new(legacy_sock, vec!["race-ssh".into()]),
-    ));
+    successor
+        .session_router
+        .add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
+            legacy_sock,
+            vec!["race-ssh".into()],
+        )));
 
     let succ_drain = Arc::clone(&successor);
     let drain_fut = async move {
@@ -599,6 +759,10 @@ async fn concurrent_remote_session_details_never_returns_null_during_cooperative
     let (drained, ()) = tokio::join!(drain_fut, probe_fut);
     assert_eq!(drained, 1);
     pred_task.abort();
-    successor.terminal_service.remote().close("race-ssh").await.unwrap();
+    successor
+        .terminal_service
+        .remote()
+        .close("race-ssh")
+        .await
+        .unwrap();
 }
-

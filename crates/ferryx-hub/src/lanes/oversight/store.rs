@@ -17,7 +17,14 @@ pub struct Row {
 
 type RawRow = (
     (i64, String, i64, i64, i64, i64, i64, i64, i64),
-    (Option<i64>, Option<i64>, Option<i64>, Option<i64>, i64, Option<i64>),
+    (
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        i64,
+        Option<i64>,
+    ),
 );
 
 const ROW_SQL: &str = "SELECT run, backend, ended, run_started_at_ms, last_progress_at_ms, reminders_sent,
@@ -25,8 +32,21 @@ const ROW_SQL: &str = "SELECT run, backend, ended, run_started_at_ms, last_progr
     cost_ceiling_micros, stuck_alerted, fingerprint_at_ms FROM lane_oversight WHERE lane_key = ?";
 
 type FlatRow = (
-    i64, String, i64, i64, i64, i64, i64, i64, i64,
-    Option<i64>, Option<i64>, Option<i64>, Option<i64>, i64, Option<i64>,
+    i64,
+    String,
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    i64,
+    Option<i64>,
 );
 
 fn split(flat: FlatRow) -> RawRow {
@@ -35,7 +55,10 @@ fn split(flat: FlatRow) -> RawRow {
 }
 
 fn row_of(raw: RawRow) -> Row {
-    let ((run, backend, ended, started, progress, reminders, stall, ceiling, waiting), (deadline_at, wall, tokens, cost, stuck, fingerprint_at)) = raw;
+    let (
+        (run, backend, ended, started, progress, reminders, stall, ceiling, waiting),
+        (deadline_at, wall, tokens, cost, stuck, fingerprint_at),
+    ) = raw;
     Row {
         run,
         backend: Backend::parse(&backend),
@@ -48,7 +71,11 @@ fn row_of(raw: RawRow) -> Row {
             stall_alerted: stall != 0,
             ceiling_reported: ceiling != 0,
             waiting_on_owner: waiting != 0,
-            ceilings: Ceilings { wall_minutes: wall, tokens, cost_micros: cost },
+            ceilings: Ceilings {
+                wall_minutes: wall,
+                tokens,
+                cost_micros: cost,
+            },
             stuck_alerted: stuck != 0,
             fingerprint_at_ms: fingerprint_at,
         },
@@ -56,17 +83,27 @@ fn row_of(raw: RawRow) -> Row {
 }
 
 pub(super) async fn load(pool: &SqlitePool, lane: &str) -> sqlx::Result<Option<Row>> {
-    let raw: Option<FlatRow> = sqlx::query_as(ROW_SQL).bind(lane).fetch_optional(pool).await?;
+    let raw: Option<FlatRow> = sqlx::query_as(ROW_SQL)
+        .bind(lane)
+        .fetch_optional(pool)
+        .await?;
     Ok(raw.map(split).map(row_of))
 }
 
 pub(super) async fn load_in(conn: &mut SqliteConnection, lane: &str) -> sqlx::Result<Option<Row>> {
-    let raw: Option<FlatRow> = sqlx::query_as(ROW_SQL).bind(lane).fetch_optional(&mut *conn).await?;
+    let raw: Option<FlatRow> = sqlx::query_as(ROW_SQL)
+        .bind(lane)
+        .fetch_optional(&mut *conn)
+        .await?;
     Ok(raw.map(split).map(row_of))
 }
 
 /// The current run of `lane`, creating run 1 with the default ceilings on first sight.
-pub async fn ensure_run_in(conn: &mut SqliteConnection, lane: &str, now_ms: i64) -> sqlx::Result<i64> {
+pub async fn ensure_run_in(
+    conn: &mut SqliteConnection,
+    lane: &str,
+    now_ms: i64,
+) -> sqlx::Result<i64> {
     sqlx::query(
         "INSERT INTO lane_oversight(lane_key, run, run_started_at_ms, last_progress_at_ms) VALUES(?, 1, ?, ?)
          ON CONFLICT(lane_key) DO NOTHING",
@@ -74,11 +111,19 @@ pub async fn ensure_run_in(conn: &mut SqliteConnection, lane: &str, now_ms: i64)
     .bind(lane).bind(now_ms).bind(now_ms)
     .execute(&mut *conn)
     .await?;
-    sqlx::query_scalar("SELECT run FROM lane_oversight WHERE lane_key = ?").bind(lane).fetch_one(&mut *conn).await
+    sqlx::query_scalar("SELECT run FROM lane_oversight WHERE lane_key = ?")
+        .bind(lane)
+        .fetch_one(&mut *conn)
+        .await
 }
 
 /// Starts a new run of `lane` with the ceilings set at open: a fresh quiet clock and evidence set.
-pub async fn start_run(pool: &SqlitePool, lane: &str, ceilings: Ceilings, now_ms: i64) -> Result<i64> {
+pub async fn start_run(
+    pool: &SqlitePool,
+    lane: &str,
+    ceilings: Ceilings,
+    now_ms: i64,
+) -> Result<i64> {
     let mut tx = pool.begin_write().await?;
     let run: i64 = sqlx::query_scalar(
         "INSERT INTO lane_oversight(lane_key, run, run_started_at_ms, last_progress_at_ms, wall_ceiling_min, token_ceiling, cost_ceiling_micros)
@@ -124,7 +169,9 @@ pub async fn note_report_in(
         .await?;
     }
     sqlx::query("UPDATE lane_oversight SET waiting_on_owner = ?, ended = ? WHERE lane_key = ?")
-        .bind(waiting).bind(ended).bind(lane)
+        .bind(waiting)
+        .bind(ended)
+        .bind(lane)
         .execute(&mut *conn)
         .await?;
     let row = load_in(conn, lane).await?.ok_or(sqlx::Error::RowNotFound)?;
@@ -132,8 +179,17 @@ pub async fn note_report_in(
     Ok(row.snapshot.last_progress_at_ms)
 }
 
-pub(super) async fn store_deadline_in(conn: &mut SqliteConnection, lane: &str, row: &Row, now_ms: i64) -> sqlx::Result<Option<i64>> {
-    let at = if row.ended { None } else { deadline(&row.snapshot, row.backend, now_ms) };
+pub(super) async fn store_deadline_in(
+    conn: &mut SqliteConnection,
+    lane: &str,
+    row: &Row,
+    now_ms: i64,
+) -> sqlx::Result<Option<i64>> {
+    let at = if row.ended {
+        None
+    } else {
+        deadline(&row.snapshot, row.backend, now_ms)
+    };
     if row.deadline_at_ms != at {
         sqlx::query("UPDATE lane_oversight SET deadline_at_ms = ? WHERE lane_key = ? AND deadline_at_ms IS NOT ?")
             .bind(at).bind(lane).bind(at)
@@ -145,22 +201,33 @@ pub(super) async fn store_deadline_in(conn: &mut SqliteConnection, lane: &str, r
 
 /// Usage totals of a run. No record, or any record without the figure, is unknown.
 pub async fn totals(pool: &SqlitePool, lane: &str, run: i64) -> Result<Totals> {
-    let (rows, tokens_known, tokens, cost_known, cost): (i64, i64, Option<i64>, i64, Option<i64>) = sqlx::query_as(
-        "SELECT COUNT(*), COUNT(tokens), SUM(tokens), COUNT(cost_micros), SUM(cost_micros)
+    let (rows, tokens_known, tokens, cost_known, cost): (i64, i64, Option<i64>, i64, Option<i64>) =
+        sqlx::query_as(
+            "SELECT COUNT(*), COUNT(tokens), SUM(tokens), COUNT(cost_micros), SUM(cost_micros)
            FROM lane_usage WHERE lane_key = ? AND run = ?",
-    )
-    .bind(lane).bind(run)
-    .fetch_one(pool)
-    .await?;
+        )
+        .bind(lane)
+        .bind(run)
+        .fetch_one(pool)
+        .await?;
     let total = |known: i64, sum: Option<i64>| match sum {
         Some(sum) if rows > 0 && known == rows => Total::Known(sum),
         _ => Total::Unknown,
     };
-    Ok(Totals { tokens: total(tokens_known, tokens), cost_micros: total(cost_known, cost) })
+    Ok(Totals {
+        tokens: total(tokens_known, tokens),
+        cost_micros: total(cost_known, cost),
+    })
 }
 
 /// Records a worker usage figure for the lane's current run. `None` is an unknown figure.
-pub async fn record_usage(pool: &SqlitePool, lane: &str, tokens: Option<i64>, cost_micros: Option<i64>, now_ms: i64) -> Result<()> {
+pub async fn record_usage(
+    pool: &SqlitePool,
+    lane: &str,
+    tokens: Option<i64>,
+    cost_micros: Option<i64>,
+    now_ms: i64,
+) -> Result<()> {
     let mut tx = pool.begin_write().await?;
     let run = ensure_run_in(&mut tx, lane, now_ms).await?;
     sqlx::query("INSERT INTO lane_usage(lane_key, run, tokens, cost_micros, recorded_at_ms) VALUES(?,?,?,?,?)")
@@ -204,7 +271,13 @@ pub async fn record_usage_total(
 
 /// Stores the worktree fingerprint read this pass. A changed (or first) fingerprint restarts the
 /// stuck rule's fingerprint window; `None` (unreadable) makes it unknown, which is never stuck.
-pub(super) async fn note_fingerprint(pool: &SqlitePool, lane: &str, run: i64, fingerprint: Option<&str>, now_ms: i64) -> Result<()> {
+pub(super) async fn note_fingerprint(
+    pool: &SqlitePool,
+    lane: &str,
+    run: i64,
+    fingerprint: Option<&str>,
+    now_ms: i64,
+) -> Result<()> {
     let mut tx = pool.begin_write().await?;
     match fingerprint {
         Some(fingerprint) => {
@@ -231,11 +304,16 @@ pub(super) async fn note_fingerprint(pool: &SqlitePool, lane: &str, run: i64, fi
 }
 
 /// The oversight status of `lane`, or `None` before its first run.
-pub async fn status(pool: &SqlitePool, lane: &str, now_ms: i64) -> Result<Option<super::OversightStatus>> {
+pub async fn status(
+    pool: &SqlitePool,
+    lane: &str,
+    now_ms: i64,
+) -> Result<Option<super::OversightStatus>> {
     let mut conn = pool.acquire().await?;
-    let Some(row) = load_in(&mut conn, lane).await? else { return Ok(None) };
+    let Some(row) = load_in(&mut conn, lane).await? else {
+        return Ok(None);
+    };
     drop(conn);
     let totals = totals(pool, lane, row.run).await?;
     Ok(Some(super::status_of(&row, &totals, now_ms)))
 }
-

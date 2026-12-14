@@ -222,10 +222,21 @@ impl FontManager {
         // Keep ASCII/CJK atlas misses on that existing fast path; shape full clusters
         // and emoji with PangoCairo, including color bitmap strike selection.
         #[cfg(target_os = "linux")]
-        if text.chars().nth(1).is_some() || is_color_glyph_candidate(text)
-            || text.chars().next().is_some_and(is_secondary_color_candidate) {
+        if text.chars().nth(1).is_some()
+            || is_color_glyph_candidate(text)
+            || text
+                .chars()
+                .next()
+                .is_some_and(is_secondary_color_candidate)
+        {
             if let Some(glyph) = super::linux_cluster_raster::rasterize(
-                &self.font_family, text, width, height, effective_font_size, bold, italic,
+                &self.font_family,
+                text,
+                width,
+                height,
+                effective_font_size,
+                bold,
+                italic,
             ) {
                 return glyph;
             }
@@ -482,8 +493,8 @@ mod tests {
         );
         assert_eq!(mgr.font_size(), DEFAULT_TERMINAL_FONT_SIZE);
 
-        let ascii_glyph = mgr
-            .rasterize_glyph("A", metrics.width_px, metrics.height_px, false, false);
+        let ascii_glyph =
+            mgr.rasterize_glyph("A", metrics.width_px, metrics.height_px, false, false);
         let ascii_bpp = bytes_per_pixel(&ascii_glyph);
         let ascii_mask = ascii_glyph.into_buffer();
         assert_eq!(
@@ -495,8 +506,8 @@ mod tests {
             "ASCII 'A' must produce non-empty mask when system font exists"
         );
 
-        let cjk_glyph = mgr
-            .rasterize_glyph("가", metrics.width_px * 2, metrics.height_px, false, false);
+        let cjk_glyph =
+            mgr.rasterize_glyph("가", metrics.width_px * 2, metrics.height_px, false, false);
         let cjk_bpp = bytes_per_pixel(&cjk_glyph);
         let cjk_mask = cjk_glyph.into_buffer();
         assert_eq!(
@@ -564,7 +575,10 @@ mod tests {
     fn test_non_macos_cell_metrics_use_the_documented_fallback() {
         let mgr = FontManager::new_with_family_and_size("monospace", 13.0);
         assert_eq!(mgr.cell_metrics(), unmeasured_cell_metrics(13.0));
-        assert_eq!(mgr.cell_metrics_for_scale(2.0), unmeasured_cell_metrics(26.0));
+        assert_eq!(
+            mgr.cell_metrics_for_scale(2.0),
+            unmeasured_cell_metrics(26.0)
+        );
     }
 
     #[test]
@@ -712,7 +726,10 @@ mod tests {
         // '─': horizontal bar must be centered within ±2px of buffer middle
         let line_glyph = mgr.rasterize_glyph("─", w, h, false, false);
         let line_bpp = bytes_per_pixel(&line_glyph);
-        assert_eq!(line_glyph.buffer().len(), (w * h * line_bpp as u32) as usize);
+        assert_eq!(
+            line_glyph.buffer().len(),
+            (w * h * line_bpp as u32) as usize
+        );
         let mut row_sums: Vec<(usize, u64)> = (0..h as usize)
             .map(|y| {
                 let sum: u64 = (0..w as usize)
@@ -756,8 +773,7 @@ mod tests {
         }
 
         // U+10FFFD (unassigned PUA codepoint) must produce an all-zero buffer, never arbitrary Han pixels
-        let missing_glyph = mgr
-            .rasterize_glyph("\u{10fffd}", 8, 16, false, false);
+        let missing_glyph = mgr.rasterize_glyph("\u{10fffd}", 8, 16, false, false);
         let missing_bpp = bytes_per_pixel(&missing_glyph);
         let missing_mask = missing_glyph.into_buffer();
         assert_eq!(missing_mask.len(), (8 * 16 * missing_bpp as u32) as usize);
@@ -791,11 +807,13 @@ mod tests {
         } else {
             metrics.width_px
         };
-        let glyph = mgr
-            .rasterize_glyph("I", odd_width, metrics.height_px, false, false);
+        let glyph = mgr.rasterize_glyph("I", odd_width, metrics.height_px, false, false);
         let bpp = bytes_per_pixel(&glyph);
         let mask = glyph.into_buffer();
-        assert_eq!(mask.len(), (odd_width * metrics.height_px * bpp as u32) as usize);
+        assert_eq!(
+            mask.len(),
+            (odd_width * metrics.height_px * bpp as u32) as usize
+        );
         let total_coverage: u32 = mask.iter().map(|&b| b as u32).sum();
         assert!(total_coverage > 0, "glyph mask must not be empty");
     }
@@ -806,11 +824,13 @@ mod tests {
         let metrics = mgr.cell_metrics();
         if metrics.width_px > 2 {
             let tight_width = metrics.width_px - 1;
-            let glyph = mgr
-                .rasterize_glyph("M", tight_width, metrics.height_px, false, false);
+            let glyph = mgr.rasterize_glyph("M", tight_width, metrics.height_px, false, false);
             let bpp = bytes_per_pixel(&glyph);
             let mask = glyph.into_buffer();
-            assert_eq!(mask.len(), (tight_width * metrics.height_px * bpp as u32) as usize);
+            assert_eq!(
+                mask.len(),
+                (tight_width * metrics.height_px * bpp as u32) as usize
+            );
             let total_coverage: u32 = mask.iter().map(|&b| b as u32).sum();
             assert!(
                 total_coverage > 0,
@@ -827,8 +847,7 @@ mod resolution_tests {
     #[test]
     fn rasterizes_the_glyphs_agents_actually_emit() {
         let family_stack = "MesloLGS NF, Noto Sans KR, monospace";
-        let manager =
-            FontManager::new_with_family_and_size(family_stack, 14.0);
+        let manager = FontManager::new_with_family_and_size(family_stack, 14.0);
 
         for ch in ["\u{2500}", "\u{28fe}", "\u{e0b0}", "\u{f418}", "\u{ac19}"] {
             // Nerd Font private-use glyphs exist only in MesloLGS NF. Gate on that font being
@@ -870,17 +889,35 @@ mod resolution_tests {
     fn linux_manager_routes_clusters_and_secondary_emoji_without_changing_ascii() {
         let manager = FontManager::new_with_family_and_size("DejaVu Sans Mono", 20.0);
         for text in ["🦀", "👩‍💻", "🏁", "⌚", "⏰", "❤\u{fe0f}"] {
-            assert!(manager.rasterize_glyph(text, 40, 40, false, false).is_color(),
-                "{text:?} must reach the Linux color cluster path (requires Noto Color Emoji)");
+            assert!(
+                manager
+                    .rasterize_glyph(text, 40, 40, false, false)
+                    .is_color(),
+                "{text:?} must reach the Linux color cluster path (requires Noto Color Emoji)"
+            );
         }
-        assert!(!manager.rasterize_glyph("❤\u{fe0e}", 40, 40, false, false).is_color());
-        assert_ne!(manager.rasterize_glyph("e\u{301}", 20, 30, false, false),
-            manager.rasterize_glyph("e", 20, 30, false, false));
+        assert!(!manager
+            .rasterize_glyph("❤\u{fe0e}", 40, 40, false, false)
+            .is_color());
+        assert_ne!(
+            manager.rasterize_glyph("e\u{301}", 20, 30, false, false),
+            manager.rasterize_glyph("e", 20, 30, false, false)
+        );
         let mut scalar = vec![0; 20 * 30];
         super::super::freetype_raster::rasterize_to_alpha_buffer(
-            "DejaVu Sans Mono", "A", &mut scalar, (20, 30), 20.0, false, false);
-        assert_eq!(manager.rasterize_glyph("A", 20, 30, false, false),
-            RasterizedGlyph::Alpha(scalar), "ASCII must retain the exact FreeType path");
+            "DejaVu Sans Mono",
+            "A",
+            &mut scalar,
+            (20, 30),
+            20.0,
+            false,
+            false,
+        );
+        assert_eq!(
+            manager.rasterize_glyph("A", 20, 30, false, false),
+            RasterizedGlyph::Alpha(scalar),
+            "ASCII must retain the exact FreeType path"
+        );
     }
 
     #[test]

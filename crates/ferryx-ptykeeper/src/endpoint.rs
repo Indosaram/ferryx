@@ -98,7 +98,10 @@ impl Endpoint {
                 if !metadata.is_dir() {
                     return Err(KeeperError::new(
                         KeeperErrorCode::InvalidSpawn,
-                        format!("keeper runtime path {} is not a directory", self.dir.display()),
+                        format!(
+                            "keeper runtime path {} is not a directory",
+                            self.dir.display()
+                        ),
                     ));
                 }
                 let owner = owner_uid(&metadata);
@@ -139,7 +142,10 @@ impl Endpoint {
         InstanceLock::acquire(&self.lock, true)?.ok_or_else(|| {
             KeeperError::new(
                 KeeperErrorCode::ShuttingDown,
-                format!("keeper lock {} is held by another keeper", self.lock.display()),
+                format!(
+                    "keeper lock {} is held by another keeper",
+                    self.lock.display()
+                ),
             )
         })
     }
@@ -149,7 +155,10 @@ impl Endpoint {
         let refusal = |error: &io::Error| {
             KeeperError::new(
                 KeeperErrorCode::InvalidSpawn,
-                format!("cannot inspect keeper socket {}: {error}", self.socket.display()),
+                format!(
+                    "cannot inspect keeper socket {}: {error}",
+                    self.socket.display()
+                ),
             )
         };
         let metadata = match fs::symlink_metadata(&self.socket) {
@@ -183,7 +192,10 @@ impl Endpoint {
         fs::remove_file(&self.socket).map_err(|error| {
             KeeperError::new(
                 KeeperErrorCode::InvalidSpawn,
-                format!("cannot remove the stale keeper socket {}: {error}", self.socket.display()),
+                format!(
+                    "cannot remove the stale keeper socket {}: {error}",
+                    self.socket.display()
+                ),
             )
         })?;
         Ok(true)
@@ -198,21 +210,30 @@ impl Endpoint {
         let listener = std::os::unix::net::UnixListener::bind(&self.socket).map_err(|error| {
             KeeperError::new(
                 KeeperErrorCode::InvalidSpawn,
-                format!("cannot bind the keeper socket {}: {error}", self.socket.display()),
+                format!(
+                    "cannot bind the keeper socket {}: {error}",
+                    self.socket.display()
+                ),
             )
         })?;
         fs::set_permissions(&self.socket, fs::Permissions::from_mode(SOCKET_MODE)).map_err(
             |error| {
                 KeeperError::new(
                     KeeperErrorCode::InvalidSpawn,
-                    format!("cannot set mode {SOCKET_MODE:o} on {}: {error}", self.socket.display()),
+                    format!(
+                        "cannot set mode {SOCKET_MODE:o} on {}: {error}",
+                        self.socket.display()
+                    ),
                 )
             },
         )?;
         let metadata = fs::symlink_metadata(&self.socket).map_err(|error| {
             KeeperError::new(
                 KeeperErrorCode::InvalidSpawn,
-                format!("cannot inspect the bound keeper socket {}: {error}", self.socket.display()),
+                format!(
+                    "cannot inspect the bound keeper socket {}: {error}",
+                    self.socket.display()
+                ),
             )
         })?;
         let owner = owner_uid(&metadata);
@@ -287,7 +308,11 @@ impl InstanceLock {
                     format!("cannot open the keeper lock {}: {error}", path.display()),
                 )
             })?;
-        let flags = if wait { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
+        let flags = if wait {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_EX | libc::LOCK_NB
+        };
         let result = flock(&file, flags);
         if result != 0 {
             let error = io::Error::last_os_error();
@@ -386,7 +411,10 @@ fn set_dir_mode(_dir: &Path) -> KeeperResult<()> {
 fn dir_error(dir: &Path, error: &io::Error) -> KeeperError {
     KeeperError::new(
         KeeperErrorCode::InvalidSpawn,
-        format!("cannot prepare the keeper runtime directory {}: {error}", dir.display()),
+        format!(
+            "cannot prepare the keeper runtime directory {}: {error}",
+            dir.display()
+        ),
     )
 }
 
@@ -409,7 +437,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(endpoint.dir()).expect("stat").permissions().mode() & 0o777;
+            let mode = fs::metadata(endpoint.dir())
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, DIR_MODE);
         }
         // Idempotent: a second call is a no-op, not an error.
@@ -448,7 +480,10 @@ mod tests {
             "a held lock must report a running keeper instead of a second listener"
         );
         drop(first);
-        assert!(endpoint.try_lock().expect("try").is_some(), "the lock is reusable after release");
+        assert!(
+            endpoint.try_lock().expect("try").is_some(),
+            "the lock is reusable after release"
+        );
     }
 
     #[test]
@@ -459,7 +494,10 @@ mod tests {
             .expect("plant a socket a dead keeper left behind");
         assert!(endpoint.clear_stale_socket().expect("clear"));
         assert!(!endpoint.socket_path().exists());
-        assert!(!endpoint.clear_stale_socket().expect("clear again"), "nothing left to clear");
+        assert!(
+            !endpoint.clear_stale_socket().expect("clear again"),
+            "nothing left to clear"
+        );
         endpoint.bind().expect("bind over the cleared path");
     }
 
@@ -484,7 +522,9 @@ mod tests {
         let inode = fs::metadata(endpoint.lock_path()).expect("stat").ino();
         drop(first);
         assert_eq!(
-            fs::metadata(endpoint.lock_path()).expect("stat after release").ino(),
+            fs::metadata(endpoint.lock_path())
+                .expect("stat after release")
+                .ino(),
             inode,
             "releasing the lock must not replace the inode a successor locks"
         );
@@ -525,10 +565,16 @@ mod tests {
         if std::env::var_os("FERRYX_RUNTIME_DIR").is_none() {
             assert_eq!(
                 dir,
-                PathBuf::from(format!("/tmp/ferryx-{uid}{}", if is_dev_runtime() { "-dev" } else { "" }))
+                PathBuf::from(format!(
+                    "/tmp/ferryx-{uid}{}",
+                    if is_dev_runtime() { "-dev" } else { "" }
+                ))
             );
         }
         let endpoint = Endpoint::new(dir, uid).expect("endpoint");
-        assert_eq!(endpoint.socket_path().file_name().and_then(|n| n.to_str()), Some(SOCKET_NAME));
+        assert_eq!(
+            endpoint.socket_path().file_name().and_then(|n| n.to_str()),
+            Some(SOCKET_NAME)
+        );
     }
 }

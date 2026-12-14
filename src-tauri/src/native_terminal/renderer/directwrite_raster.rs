@@ -205,7 +205,8 @@ unsafe fn family_exists(dc: Hdc, face: &[u16]) -> bool {
 }
 
 fn be_u16(data: &[u8], offset: usize) -> Option<u16> {
-    data.get(offset..offset + 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
+    data.get(offset..offset + 2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
 }
 
 fn be_u32(data: &[u8], offset: usize) -> Option<u32> {
@@ -229,8 +230,8 @@ fn cmap_format12_covers(cmap: &[u8], codepoint: u32) -> bool {
         ) else {
             return false;
         };
-        let full_unicode =
-            (platform == 3 && encoding == 10) || (platform == 0 && (encoding == 4 || encoding == 6));
+        let full_unicode = (platform == 3 && encoding == 10)
+            || (platform == 0 && (encoding == 4 || encoding == 6));
         let subtable = offset as usize;
         if !full_unicode || be_u16(cmap, subtable) != Some(12) {
             continue;
@@ -240,9 +241,11 @@ fn cmap_format12_covers(cmap: &[u8], codepoint: u32) -> bool {
         };
         for group in 0..num_groups as usize {
             let base = subtable + 16 + group * 12;
-            let (Some(start), Some(end), Some(start_glyph)) =
-                (be_u32(cmap, base), be_u32(cmap, base + 4), be_u32(cmap, base + 8))
-            else {
+            let (Some(start), Some(end), Some(start_glyph)) = (
+                be_u32(cmap, base),
+                be_u32(cmap, base + 4),
+                be_u32(cmap, base + 8),
+            ) else {
                 break;
             };
             if (start..=end).contains(&codepoint) {
@@ -320,7 +323,10 @@ unsafe fn select_covering_font(
         let old_font = SelectObject(dc, font);
 
         let text_units = &glyphs[..glyph_len as usize];
-        let all_covered = if text_units.iter().any(|unit| (0xD800..=0xDFFF).contains(unit)) {
+        let all_covered = if text_units
+            .iter()
+            .any(|unit| (0xD800..=0xDFFF).contains(unit))
+        {
             // Supplementary-plane text: GetGlyphIndicesW cannot see surrogate pairs.
             selected_font_covers_codepoints(dc, text_units)
         } else {
@@ -468,15 +474,8 @@ pub fn rasterize_to_alpha_buffer(
         }
         let old_bitmap = SelectObject(dc, bitmap);
 
-        let covering = select_covering_font(
-            dc,
-            family,
-            &glyphs,
-            glyph_len,
-            font_size,
-            bold,
-            italic,
-        );
+        let covering =
+            select_covering_font(dc, family, &glyphs, glyph_len, font_size, bold, italic);
 
         let Some((font, old_font)) = covering else {
             SelectObject(dc, old_bitmap);
@@ -518,7 +517,10 @@ mod tests {
     fn test_candidate_families_fallback_order_and_deduplication() {
         let candidates: Vec<&str> =
             candidate_families("MesloLGS NF, 'Noto Sans KR', monospace").collect();
-        assert_eq!(&candidates[..3], ["MesloLGS NF", "Noto Sans KR", "Consolas"]);
+        assert_eq!(
+            &candidates[..3],
+            ["MesloLGS NF", "Noto Sans KR", "Consolas"]
+        );
         let fallback_tail: Vec<&str> = SYSTEM_FALLBACK_FAMILIES
             .iter()
             .copied()
@@ -554,19 +556,18 @@ mod tests {
         assert!(any_family_covers("monospace", "\u{1F600}"));
 
         let mut buf = vec![0u8; 32 * 32];
-        let inked =
-            rasterize_to_alpha_buffer(
-                &AlphaGlyphRequest {
-                    family: "monospace",
-                    width: 32,
-                    height: 32,
-                    font_size: 20.0,
-                    bold: false,
-                    italic: false,
-                },
-                "\u{1F600}",
-                &mut buf,
-            );
+        let inked = rasterize_to_alpha_buffer(
+            &AlphaGlyphRequest {
+                family: "monospace",
+                width: 32,
+                height: 32,
+                font_size: 20.0,
+                bold: false,
+                italic: false,
+            },
+            "\u{1F600}",
+            &mut buf,
+        );
         assert!(inked, "U+1F600 must rasterize ink through the GDI path");
         assert!(buf.iter().any(|&b| b > 0));
     }
@@ -583,10 +584,16 @@ mod tests {
         cmap.extend_from_slice(&0x1F600u32.to_be_bytes());
         cmap.extend_from_slice(&0x1F601u32.to_be_bytes());
         cmap.extend_from_slice(&0u32.to_be_bytes());
-        assert!(!cmap_format12_covers(&cmap, 0x1F600), "glyph 0 is .notdef, not coverage");
+        assert!(
+            !cmap_format12_covers(&cmap, 0x1F600),
+            "glyph 0 is .notdef, not coverage"
+        );
         assert!(cmap_format12_covers(&cmap, 0x1F601));
         assert!(!cmap_format12_covers(&cmap, 0x1F602));
-        assert!(!cmap_format12_covers(&cmap[..10], 0x1F601), "truncated tables must not panic");
+        assert!(
+            !cmap_format12_covers(&cmap[..10], 0x1F601),
+            "truncated tables must not panic"
+        );
     }
 
     #[test]

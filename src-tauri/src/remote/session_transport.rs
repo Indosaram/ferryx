@@ -194,7 +194,8 @@ mod tests {
     async fn an_opaque_session_only_carries_decrypted_bytes() {
         let machine = attach_identity();
         let device_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
-        let device_public = STANDARD.encode(x25519_dalek::PublicKey::from(&device_secret).as_bytes());
+        let device_public =
+            STANDARD.encode(x25519_dalek::PublicKey::from(&device_secret).as_bytes());
         let device_private = device_secret.to_bytes();
 
         let (client, server) = tokio::io::duplex(64 * 1024);
@@ -209,10 +210,14 @@ mod tests {
             }
         });
 
-        let initiator = AttachInitiator::new(&device_private, &machine.public_key, "machine-1", "s1", "2")
-            .expect("initiator");
+        let initiator =
+            AttachInitiator::new(&device_private, &machine.public_key, "machine-1", "s1", "2")
+                .expect("initiator");
         let (mut secure, _) = initiator.connect(client).await.expect("handshake");
-        secure.send_frame(b"GET / HTTP/1.1\r\n").await.expect("send");
+        secure
+            .send_frame(b"GET / HTTP/1.1\r\n")
+            .await
+            .expect("send");
 
         let transport = responder_task.await.expect("join").expect("opaque session");
         assert!(transport.is_attached());
@@ -233,15 +238,27 @@ mod tests {
         let responder_task = tokio::spawn({
             let machine = machine.clone();
             async move {
-                establish_session(server, true, Some(&machine), "machine-1", "s1", "2", |_| false).await
+                establish_session(server, true, Some(&machine), "machine-1", "s1", "2", |_| {
+                    false
+                })
+                .await
             }
         });
 
-        let initiator = AttachInitiator::new(&stranger_private, &machine.public_key, "machine-1", "s1", "2")
-            .expect("initiator");
+        let initiator = AttachInitiator::new(
+            &stranger_private,
+            &machine.public_key,
+            "machine-1",
+            "s1",
+            "2",
+        )
+        .expect("initiator");
         let outcome = initiator.connect(client).await;
         let responder = responder_task.await.expect("join");
-        assert!(outcome.is_err() || responder.is_err(), "an unknown device must not attach");
+        assert!(
+            outcome.is_err() || responder.is_err(),
+            "an unknown device must not attach"
+        );
     }
 
     #[tokio::test]
@@ -256,11 +273,15 @@ mod tests {
         let responder_task = tokio::spawn({
             let machine = machine.clone();
             async move {
-                establish_session(server, true, Some(&machine), "machine-1", "s1", "2", |_| true).await
+                establish_session(server, true, Some(&machine), "machine-1", "s1", "2", |_| {
+                    true
+                })
+                .await
             }
         });
-        let initiator = AttachInitiator::new(&device_private, &machine.public_key, "machine-1", "s1", "2")
-            .expect("initiator");
+        let initiator =
+            AttachInitiator::new(&device_private, &machine.public_key, "machine-1", "s1", "2")
+                .expect("initiator");
         let (mut secure_client, _) = initiator.connect(client).await.expect("handshake");
 
         let transport = responder_task.await.expect("join").expect("session");
@@ -268,7 +289,10 @@ mod tests {
             panic!("expected an attached transport");
         };
         let (mut gateway_peer, gateway_local) = tokio::io::duplex(64 * 1024);
-        let proxy = tokio::spawn(async move { proxy_secure_to_gateway(secure_server, gateway_local).await });
+        let proxy =
+            tokio::spawn(
+                async move { proxy_secure_to_gateway(secure_server, gateway_local).await },
+            );
 
         secure_client
             .send_frame(b"GET / HTTP/1.1\r\n")
@@ -310,20 +334,32 @@ mod tests {
         let responder_task = tokio::spawn({
             let machine = machine.clone();
             async move {
-                establish_session(server, true, Some(&machine), "machine-1", "s1", "2", |_| true).await
+                establish_session(server, true, Some(&machine), "machine-1", "s1", "2", |_| {
+                    true
+                })
+                .await
             }
         });
-        let initiator = AttachInitiator::new(&device_private, &machine.public_key, "machine-1", "s1", "2")
-            .expect("initiator");
+        let initiator =
+            AttachInitiator::new(&device_private, &machine.public_key, "machine-1", "s1", "2")
+                .expect("initiator");
         let (mut secure_client, _) = initiator.connect(client).await.expect("handshake");
-        let SessionTransport::Attached(secure_server) = responder_task.await.expect("join").expect("session") else {
+        let SessionTransport::Attached(secure_server) =
+            responder_task.await.expect("join").expect("session")
+        else {
             panic!("expected an attached transport");
         };
         // The gateway stays open, as a loopback gateway does after a response.
         let (mut gateway_peer, gateway_local) = tokio::io::duplex(64 * 1024);
-        let proxy = tokio::spawn(async move { proxy_secure_to_gateway(secure_server, gateway_local).await });
+        let proxy =
+            tokio::spawn(
+                async move { proxy_secure_to_gateway(secure_server, gateway_local).await },
+            );
 
-        secure_client.send_frame(b"GET / HTTP/1.1\r\n").await.expect("client frame");
+        secure_client
+            .send_frame(b"GET / HTTP/1.1\r\n")
+            .await
+            .expect("client frame");
         let mut buffer = [0u8; 16];
         tokio::time::timeout(Duration::from_secs(5), gateway_peer.read_exact(&mut buffer))
             .await
@@ -344,7 +380,10 @@ mod tests {
         use tokio::io::AsyncWriteExt;
 
         let (mut client, mut server) = tokio::io::duplex(64);
-        client.write_all(&[0, 0, 0, 9, 1, 2]).await.expect("partial frame");
+        client
+            .write_all(&[0, 0, 0, 9, 1, 2])
+            .await
+            .expect("partial frame");
         drop(client);
         assert_eq!(
             crate::remote::attach_crypto::read_frame_or_end(&mut server, 64).await,

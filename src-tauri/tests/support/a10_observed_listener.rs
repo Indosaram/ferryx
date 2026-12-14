@@ -1,5 +1,14 @@
-use std::{io, net::SocketAddr, pin::Pin, task::{Context, Poll}};
-use tokio::{io::{AsyncRead, AsyncWrite, ReadBuf}, net::{TcpListener, TcpStream}, sync::{mpsc, watch}};
+use std::{
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, watch},
+};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Progress {
@@ -55,7 +64,12 @@ pub fn set_small_buffers(stream: &TcpStream) {
                 &size as *const _ as *const _,
                 std::mem::size_of_val(&size) as _,
             );
-            assert_eq!(result, 0, "SO_SNDBUF: WSA error {}", windows_sys::Win32::Networking::WinSock::WSAGetLastError());
+            assert_eq!(
+                result,
+                0,
+                "SO_SNDBUF: WSA error {}",
+                windows_sys::Win32::Networking::WinSock::WSAGetLastError()
+            );
             let result = windows_sys::Win32::Networking::WinSock::setsockopt(
                 sock as _,
                 windows_sys::Win32::Networking::WinSock::SOL_SOCKET,
@@ -63,7 +77,12 @@ pub fn set_small_buffers(stream: &TcpStream) {
                 &size as *const _ as *const _,
                 std::mem::size_of_val(&size) as _,
             );
-            assert_eq!(result, 0, "SO_RCVBUF: WSA error {}", windows_sys::Win32::Networking::WinSock::WSAGetLastError());
+            assert_eq!(
+                result,
+                0,
+                "SO_RCVBUF: WSA error {}",
+                windows_sys::Win32::Networking::WinSock::WSAGetLastError()
+            );
         }
     }
 }
@@ -77,25 +96,42 @@ impl axum::serve::Listener for ObservedListener {
         stream.set_nodelay(true).expect("set accepted TCP_NODELAY");
         set_small_buffers(&stream);
         let (progress, receiver) = watch::channel(Progress::default());
-        self.accepted.try_send((addr, receiver)).expect("bounded accepted observations");
+        self.accepted
+            .try_send((addr, receiver))
+            .expect("bounded accepted observations");
         (ObservedIo { stream, progress }, addr)
     }
 
-    fn local_addr(&self) -> io::Result<SocketAddr> { self.listener.local_addr() }
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
 }
 
 impl AsyncRead for ObservedIo {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
 
 impl AsyncWrite for ObservedIo {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.stream).poll_write(cx, bytes);
         if result.is_pending() {
             self.progress.send_if_modified(|state| {
-                if state.pending { false } else { state.pending = true; true }
+                if state.pending {
+                    false
+                } else {
+                    state.pending = true;
+                    true
+                }
             });
         }
         result
@@ -109,5 +145,7 @@ impl AsyncWrite for ObservedIo {
 }
 
 impl Drop for ObservedIo {
-    fn drop(&mut self) { self.progress.send_modify(|state| state.dropped = true); }
+    fn drop(&mut self) {
+        self.progress.send_modify(|state| state.dropped = true);
+    }
 }

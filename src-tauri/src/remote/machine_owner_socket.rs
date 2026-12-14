@@ -12,7 +12,9 @@ use hyper_util::rt::TokioIo;
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::{
-    tungstenite::{client::IntoClientRequest, handshake::derive_accept_key, protocol::Role, Message as Wire},
+    tungstenite::{
+        client::IntoClientRequest, handshake::derive_accept_key, protocol::Role, Message as Wire,
+    },
     WebSocketStream,
 };
 
@@ -23,34 +25,81 @@ async fn owner_handshake<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     mut request: Request<()>,
     json_refusal: bool,
-) -> Result<Result<WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>, Response>, (StatusCode, String)> {
+) -> Result<
+    Result<WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>, Response>,
+    (StatusCode, String),
+> {
     let unavailable = || machine_socket_error("HOST_UNAVAILABLE");
-    let accept = derive_accept_key(request.headers().get(header::SEC_WEBSOCKET_KEY).ok_or_else(unavailable)?.as_bytes());
-    let path = request.uri().path_and_query().cloned().ok_or_else(unavailable)?;
+    let accept = derive_accept_key(
+        request
+            .headers()
+            .get(header::SEC_WEBSOCKET_KEY)
+            .ok_or_else(unavailable)?
+            .as_bytes(),
+    );
+    let path = request
+        .uri()
+        .path_and_query()
+        .cloned()
+        .ok_or_else(unavailable)?;
     *request.uri_mut() = path.into(); // The IPC peer is the origin server, not an HTTP proxy.
     let (mut http, driver) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await.map_err(|_| unavailable())?;
+        .await
+        .map_err(|_| unavailable())?;
     let exchange = async move {
-        let mut reply = http.send_request(request.map(|()| Body::empty())).await.map_err(|_| unavailable())?;
+        let mut reply = http
+            .send_request(request.map(|()| Body::empty()))
+            .await
+            .map_err(|_| unavailable())?;
         let status = reply.status();
         let headers = reply.headers();
         if status != StatusCode::SWITCHING_PROTOCOLS {
-            let json = json_refusal && headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split(';').next()).is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
-            let mime = if json { "application/json" } else { "text/plain; charset=utf-8" };
-            let body = to_bytes(Body::new(reply.into_body()), 16 * 1024).await.map_err(|_| unavailable())?;
-            return Ok(Err((status, [(header::CONTENT_TYPE, mime)], body).into_response()));
+            let json = json_refusal
+                && headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.split(';').next())
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+            let mime = if json {
+                "application/json"
+            } else {
+                "text/plain; charset=utf-8"
+            };
+            let body = to_bytes(Body::new(reply.into_body()), 16 * 1024)
+                .await
+                .map_err(|_| unavailable())?;
+            return Ok(Err(
+                (status, [(header::CONTENT_TYPE, mime)], body).into_response()
+            ));
         }
-        let websocket = headers.get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
-        let upgrade = headers.get_all(header::CONNECTION).iter().filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(',')).any(|v| v.trim().eq_ignore_ascii_case("upgrade"));
-        if !websocket || !upgrade || headers.get(header::SEC_WEBSOCKET_ACCEPT).is_none_or(|v| v.as_bytes() != accept.as_bytes())
-            || headers.contains_key(header::SEC_WEBSOCKET_PROTOCOL) || headers.contains_key(header::SEC_WEBSOCKET_EXTENSIONS)
+        let websocket = headers
+            .get(header::UPGRADE)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        let upgrade = headers
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|v| v.trim().eq_ignore_ascii_case("upgrade"));
+        if !websocket
+            || !upgrade
+            || headers
+                .get(header::SEC_WEBSOCKET_ACCEPT)
+                .is_none_or(|v| v.as_bytes() != accept.as_bytes())
+            || headers.contains_key(header::SEC_WEBSOCKET_PROTOCOL)
+            || headers.contains_key(header::SEC_WEBSOCKET_EXTENSIONS)
         {
             return Err(unavailable());
         }
-        let socket = hyper::upgrade::on(&mut reply).await.map_err(|_| unavailable())?;
-        Ok(Ok(WebSocketStream::from_raw_socket(TokioIo::new(socket), Role::Client, None).await))
+        let socket = hyper::upgrade::on(&mut reply)
+            .await
+            .map_err(|_| unavailable())?;
+        Ok(Ok(WebSocketStream::from_raw_socket(
+            TokioIo::new(socket),
+            Role::Client,
+            None,
+        )
+        .await))
     };
     // Keep the driver inside the caller's existing timeout and revocation boundary.
     // Once a non-101 refusal response has been read completely, a trailing socket reset from the
@@ -126,7 +175,10 @@ pub(super) async fn upgrade(
                 .map_err(|_| machine_socket_error("UNAUTHORIZED"))?,
         );
         if json_refusal {
-            request.headers_mut().insert("x-ferryx-refusal-format", axum::http::HeaderValue::from_static("json"));
+            request.headers_mut().insert(
+                "x-ferryx-refusal-format",
+                axum::http::HeaderValue::from_static("json"),
+            );
         }
         owner_handshake(stream, request, json_refusal).await
     };
@@ -137,7 +189,10 @@ pub(super) async fn upgrade(
     };
     // A forwarder must preserve the original owner's negotiated refusal, not advertise
     // its own capabilities for a legacy owner.
-    let owner = match handshake { Ok(socket) => socket, Err(response) => return Ok(response) };
+    let owner = match handshake {
+        Ok(socket) => socket,
+        Err(response) => return Ok(response),
+    };
     Ok(ws.max_message_size(64 * 1024).max_frame_size(64 * 1024).on_upgrade(move |socket| async move {
         let (mut downstream, mut input) = socket.split();
         let (mut upstream, mut output) = owner.split();

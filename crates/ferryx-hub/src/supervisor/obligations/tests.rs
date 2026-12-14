@@ -170,7 +170,10 @@ async fn an_app_message_gets_its_60s_line_in_the_app_transcript() {
     .unwrap();
     let (role, text) = row.expect("a holding line in the app transcript");
     assert_eq!(role, "supervisor");
-    assert_eq!(text, "메시지 받았어요. 앞의 대화를 마치는 대로 바로 답할게요.");
+    assert_eq!(
+        text,
+        "메시지 받았어요. 앞의 대화를 마치는 대로 바로 답할게요."
+    );
     task.abort();
 }
 
@@ -178,12 +181,20 @@ async fn an_app_message_gets_its_60s_line_in_the_app_transcript() {
 async fn pending_obligations_survive_a_hub_restart() {
     let (pool, _id) = setup().await;
     let recorder = Arc::new(Recorder::default());
-    let timers = reconstruct_pending_obligations(&pool, recorder).await.unwrap();
+    let timers = reconstruct_pending_obligations(&pool, recorder)
+        .await
+        .unwrap();
     assert_eq!(timers.len(), 1, "the open row is re-armed");
     // An answered row is not: the owner was already told.
     mark_answered(&pool, "slack", "M1").await.unwrap();
     let recorder = Arc::new(Recorder::default());
-    assert_eq!(reconstruct_pending_obligations(&pool, recorder).await.unwrap().len(), 0);
+    assert_eq!(
+        reconstruct_pending_obligations(&pool, recorder)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
 }
 
 /// A stand-down aborts the task that owns the recovered timers; none may fire afterwards.
@@ -191,7 +202,9 @@ async fn pending_obligations_survive_a_hub_restart() {
 async fn aborting_the_recovery_task_aborts_its_recovered_timers() {
     let (pool, _id) = setup().await;
     let recorder = Arc::new(Recorder::default());
-    let mut timers = reconstruct_pending_obligations(&pool, recorder.clone()).await.unwrap();
+    let mut timers = reconstruct_pending_obligations(&pool, recorder.clone())
+        .await
+        .unwrap();
     let serving = tokio::spawn(async move { while timers.join_next().await.is_some() {} });
     while recorder.waits.load(Ordering::SeqCst) < 1 {
         recorder.waiting.notified().await;
@@ -216,13 +229,12 @@ async fn overlapping_timers_post_one_holding_line() {
     // row. Both are aborted here instead of awaited: the winner loops back and sleeps for its
     // next reminder line, so waiting for it to exit would only measure the clock.
     assert_eq!(recorder.count.load(Ordering::SeqCst), 1);
-    let reminded: i64 = sqlx::query_scalar(
-        "SELECT reminded_count FROM owner_answer_obligations WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let reminded: i64 =
+        sqlx::query_scalar("SELECT reminded_count FROM owner_answer_obligations WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(reminded, 1);
     first.abort();
     second.abort();
@@ -235,9 +247,7 @@ async fn overlapping_timers_post_one_holding_line() {
 #[tokio::test]
 async fn a_rejected_slack_post_keeps_the_obligation_open() {
     use crate::chat::slack::with_test_api;
-    use crate::chat::slack_supervisor::{
-        settle_owner_delivery, OwnerAnswer, OwnerDelivery,
-    };
+    use crate::chat::slack_supervisor::{settle_owner_delivery, OwnerAnswer, OwnerDelivery};
     use crate::chat::slack_web::mock::serve_scripted;
     use serde_json::json;
 
@@ -248,17 +258,27 @@ async fn a_rejected_slack_post_keeps_the_obligation_open() {
         settle_owner_delivery(
             &pool,
             "M1",
-            OwnerAnswer { channel: "C1", thread: Some("T1"), text: "the answer" },
+            OwnerAnswer {
+                channel: "C1",
+                thread: Some("T1"),
+                text: "the answer",
+            },
         )
         .await
     })
     .await;
     assert_eq!(outcome, OwnerDelivery::Unanswered);
     let ob = load(&pool, id).await.unwrap().unwrap();
-    assert!(ob.answered_at.is_none(), "a rejected post never answers the owner");
+    assert!(
+        ob.answered_at.is_none(),
+        "a rejected post never answers the owner"
+    );
     assert_eq!(ob.delivery_state, "uncertain");
     assert!(
-        ob.last_error.as_deref().unwrap_or("").contains("channel_not_found"),
+        ob.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("channel_not_found"),
         "{:?}",
         ob.last_error
     );
@@ -278,9 +298,7 @@ async fn a_rejected_slack_post_keeps_the_obligation_open() {
 #[tokio::test]
 async fn an_explicit_silence_reply_closes_the_obligation_and_leaves_health_clean() {
     use crate::chat::slack::with_test_api;
-    use crate::chat::slack_supervisor::{
-        settle_owner_delivery, OwnerAnswer, OwnerDelivery,
-    };
+    use crate::chat::slack_supervisor::{settle_owner_delivery, OwnerAnswer, OwnerDelivery};
     use crate::chat::slack_turn::PostOutcome;
     use crate::chat::slack_web::mock::serve_scripted;
     use crate::supervisor::setup::{setup_status, EngineView};
@@ -291,7 +309,11 @@ async fn an_explicit_silence_reply_closes_the_obligation_and_leaves_health_clean
         settle_owner_delivery(
             &pool,
             "M1",
-            OwnerAnswer { channel: "C1", thread: Some("T1"), text: "SILENT" },
+            OwnerAnswer {
+                channel: "C1",
+                thread: Some("T1"),
+                text: "SILENT",
+            },
         )
         .await
     })
@@ -304,7 +326,10 @@ async fn an_explicit_silence_reply_closes_the_obligation_and_leaves_health_clean
     let ob = load(&pool, id).await.unwrap().unwrap();
     assert!(ob.answered_at.is_some(), "the silence answered the owner");
     assert_eq!(ob.delivery_state, "delivered");
-    assert!(calls.lock().unwrap().is_empty(), "nothing was posted for a silence");
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "nothing was posted for a silence"
+    );
     let status = setup_status(&pool, EngineView::default()).await.unwrap();
     assert!(status.supervisor_healthy);
     assert_ne!(
@@ -318,13 +343,33 @@ async fn an_explicit_silence_reply_closes_the_obligation_and_leaves_health_clean
 #[test]
 fn holding_lines_are_sentences_in_the_owners_language() {
     assert_eq!(OwnerLanguage::detect("빌드 고쳐줘"), OwnerLanguage::Korean);
-    assert_eq!(OwnerLanguage::detect("<@UBOT> fix the build"), OwnerLanguage::English);
-    assert_eq!(OwnerLanguage::detect("<@UBOT> 빌드 fix 해줘"), OwnerLanguage::Korean);
-    assert_eq!(OwnerLanguage::detect(""), OwnerLanguage::Korean, "this owner's default");
+    assert_eq!(
+        OwnerLanguage::detect("<@UBOT> fix the build"),
+        OwnerLanguage::English
+    );
+    assert_eq!(
+        OwnerLanguage::detect("<@UBOT> 빌드 fix 해줘"),
+        OwnerLanguage::Korean
+    );
+    assert_eq!(
+        OwnerLanguage::detect(""),
+        OwnerLanguage::Korean,
+        "this owner's default"
+    );
     assert_eq!(OwnerLanguage::detect("👍"), OwnerLanguage::Korean);
     let states = [
-        "ready", "dispatching", "running", "waiting_children", "waiting_event", "awaiting_owner",
-        "verifying", "paused", "degraded", "delivery_uncertain", "completed", "cancelled",
+        "ready",
+        "dispatching",
+        "running",
+        "waiting_children",
+        "waiting_event",
+        "awaiting_owner",
+        "verifying",
+        "paused",
+        "degraded",
+        "delivery_uncertain",
+        "completed",
+        "cancelled",
     ];
     for language in [OwnerLanguage::Korean, OwnerLanguage::English] {
         for status in ["queued", "running", "unanswered"] {
@@ -332,21 +377,39 @@ fn holding_lines_are_sentences_in_the_owners_language() {
             assert!(!line.contains(status), "{line}");
         }
         for state in states {
-            let goal = GoalProgress { title: "Fix the release build".into(), run_state: state.into() };
-            for line in [holding_line(language, "running", Some(&goal)), progress_line(language, &goal)] {
+            let goal = GoalProgress {
+                title: "Fix the release build".into(),
+                run_state: state.into(),
+            };
+            for line in [
+                holding_line(language, "running", Some(&goal)),
+                progress_line(language, &goal),
+            ] {
                 assert!(line.contains("Fix the release build"), "{line}");
                 assert!(!line.contains(state), "a raw run state leaked: {line}");
             }
         }
     }
-    assert_eq!(holding_line(OwnerLanguage::Korean, "running", None), "생각 중이에요. 정리되는 대로 바로 답할게요.");
-    let running = GoalProgress { title: "릴리스 빌드 고치기".into(), run_state: "running".into() };
+    assert_eq!(
+        holding_line(OwnerLanguage::Korean, "running", None),
+        "생각 중이에요. 정리되는 대로 바로 답할게요."
+    );
+    let running = GoalProgress {
+        title: "릴리스 빌드 고치기".into(),
+        run_state: "running".into(),
+    };
     assert_eq!(
         holding_line(OwnerLanguage::Korean, "running", Some(&running)),
         "'릴리스 빌드 고치기' 작업은 지금 작업자가 진행하고 있어요. 끝나면 여기에 알려드릴게요."
     );
     assert_eq!(
-        progress_line(OwnerLanguage::English, &GoalProgress { title: "Fix CI".into(), run_state: "verifying".into() }),
+        progress_line(
+            OwnerLanguage::English,
+            &GoalProgress {
+                title: "Fix CI".into(),
+                run_state: "verifying".into()
+            }
+        ),
         "Progress on 'Fix CI': its result is being verified."
     );
 }
@@ -355,12 +418,29 @@ fn holding_lines_are_sentences_in_the_owners_language() {
 async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str) -> String {
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
     let identity = ensure_identity(pool, "desktop:owner").await.unwrap();
-    let project = match create_project(pool, &identity.supervisor_id, "ferryx", "github.com/example/ferryx").await {
+    let project = match create_project(
+        pool,
+        &identity.supervisor_id,
+        "ferryx",
+        "github.com/example/ferryx",
+    )
+    .await
+    {
         Ok(project) => {
-            bind_project_host(pool, &project.project_id, "host-a", "/home/owner/code/ferryx/.git").await.unwrap();
+            bind_project_host(
+                pool,
+                &project.project_id,
+                "host-a",
+                "/home/owner/code/ferryx/.git",
+            )
+            .await
+            .unwrap();
             project.project_id
         }
-        Err(_) => sqlx::query_scalar("SELECT project_id FROM supervisor_projects LIMIT 1").fetch_one(pool).await.unwrap(),
+        Err(_) => sqlx::query_scalar("SELECT project_id FROM supervisor_projects LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
     };
     let actor = crate::supervisor::admission::ActorContext {
         principal: "desktop:owner".into(),
@@ -369,7 +449,10 @@ async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str)
         source_body: "Fix the release build".into(),
         original_body: None,
         channel_binding_id: None,
-        choices: crate::supervisor::admission::OwnerChoices { project_id: Some(project), ..Default::default() },
+        choices: crate::supervisor::admission::OwnerChoices {
+            project_id: Some(project),
+            ..Default::default()
+        },
     };
     let work = crate::supervisor::app_work::submit_from_call(
         "Fix the release build",
@@ -379,9 +462,18 @@ async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str)
         &actor,
     )
     .unwrap();
-    let outcome = crate::supervisor::admission::handle_message(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, Some(&work), false).await.unwrap();
+    let outcome = crate::supervisor::admission::handle_message(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor,
+        Some(&work),
+        false,
+    )
+    .await
+    .unwrap();
     let goal_id = match outcome {
-        crate::supervisor::admission::SubmitOutcome::Admitted(work) | crate::supervisor::admission::SubmitOutcome::AwaitingOwner(work) => work.receipt.goal_id,
+        crate::supervisor::admission::SubmitOutcome::Admitted(work)
+        | crate::supervisor::admission::SubmitOutcome::AwaitingOwner(work) => work.receipt.goal_id,
         other => panic!("not admitted: {other:?}"),
     };
     sqlx::query("UPDATE supervisor_goals SET run_state = ? WHERE goal_id = ?")
@@ -398,7 +490,9 @@ async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str)
 #[tokio::test]
 async fn a_running_goal_gets_a_progress_line_every_15_minutes_until_it_settles() {
     let pool = memory_pool_long_timeout().await;
-    let id = open_obligation(&pool, "slack", "C9", "C9/1.1", Some("C9"), Some("1.1")).await.unwrap();
+    let id = open_obligation(&pool, "slack", "C9", "C9/1.1", Some("C9"), Some("1.1"))
+        .await
+        .unwrap();
     let goal_id = admit_goal(&pool, "C9/1.1", "running").await;
     mark_answered(&pool, "slack", "C9/1.1").await.unwrap();
     let recorder = Arc::new(Recorder::default());
@@ -407,12 +501,26 @@ async fn a_running_goal_gets_a_progress_line_every_15_minutes_until_it_settles()
     while recorder.waits.load(Ordering::SeqCst) < 1 {
         recorder.waiting.notified().await;
     }
-    let wait = recorder.last_wait.lock().unwrap().expect("a scheduled wait");
-    assert!(wait > Duration::from_secs(14 * 60) && wait <= Duration::from_secs(15 * 60), "{wait:?}");
+    let wait = recorder
+        .last_wait
+        .lock()
+        .unwrap()
+        .expect("a scheduled wait");
+    assert!(
+        wait > Duration::from_secs(14 * 60) && wait <= Duration::from_secs(15 * 60),
+        "{wait:?}"
+    );
     // Pretend the 15 minutes passed: move the answer back, then wake the timer.
     let earlier = (Utc::now() - chrono::Duration::minutes(16)).to_rfc3339();
-    sqlx::query("UPDATE owner_answer_obligations SET answered_at = ?, admitted_at = ? WHERE id = ?")
-        .bind(&earlier).bind(&earlier).bind(id).execute(&pool).await.unwrap();
+    sqlx::query(
+        "UPDATE owner_answer_obligations SET answered_at = ?, admitted_at = ? WHERE id = ?",
+    )
+    .bind(&earlier)
+    .bind(&earlier)
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
     recorder.release.notify_waiters();
     recorder.holding.notified().await;
     assert_eq!(recorder.count.load(Ordering::SeqCst), 1);
@@ -422,36 +530,73 @@ async fn a_running_goal_gets_a_progress_line_every_15_minutes_until_it_settles()
     while recorder.waits.load(Ordering::SeqCst) < 2 {
         recorder.waiting.notified().await;
     }
-    let wait = recorder.last_wait.lock().unwrap().expect("a scheduled wait");
-    assert!(wait > Duration::from_secs(14 * 60), "never more than one per 15 minutes: {wait:?}");
+    let wait = recorder
+        .last_wait
+        .lock()
+        .unwrap()
+        .expect("a scheduled wait");
+    assert!(
+        wait > Duration::from_secs(14 * 60),
+        "never more than one per 15 minutes: {wait:?}"
+    );
     // The goal stops running (a settled goal needs its lane closed first; paused is not active).
     sqlx::query("UPDATE supervisor_goals SET run_state = 'paused' WHERE goal_id = ?")
-        .bind(&goal_id).execute(&pool).await.unwrap();
+        .bind(&goal_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     recorder.release.notify_waiters();
     task.await.unwrap().unwrap();
-    assert_eq!(recorder.count.load(Ordering::SeqCst), 1, "a goal that stopped running gets no more progress lines");
+    assert_eq!(
+        recorder.count.load(Ordering::SeqCst),
+        1,
+        "a goal that stopped running gets no more progress lines"
+    );
 }
 
 /// One progress line per thread per 15 minutes, however many requests there watch running work.
 #[tokio::test]
 async fn a_thread_gets_at_most_one_progress_line_per_15_minutes() {
     let pool = memory_pool_long_timeout().await;
-    let first = open_obligation(&pool, "slack", "C8", "C8/1.1", Some("C8"), Some("T8")).await.unwrap();
-    let second = open_obligation(&pool, "slack", "C8", "C8/1.2", Some("C8"), Some("T8")).await.unwrap();
+    let first = open_obligation(&pool, "slack", "C8", "C8/1.1", Some("C8"), Some("T8"))
+        .await
+        .unwrap();
+    let second = open_obligation(&pool, "slack", "C8", "C8/1.2", Some("C8"), Some("T8"))
+        .await
+        .unwrap();
     // Both requests were admitted long ago, so only the thread's last line decides the slot.
     let admitted = (Utc::now() - chrono::Duration::minutes(20)).to_rfc3339();
     sqlx::query("UPDATE owner_answer_obligations SET admitted_at = ?")
-        .bind(&admitted).execute(&pool).await.unwrap();
+        .bind(&admitted)
+        .execute(&pool)
+        .await
+        .unwrap();
     let recent = (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
     sqlx::query("UPDATE owner_answer_obligations SET last_progress_at = ? WHERE id = ?")
-        .bind(&recent).bind(first).execute(&pool).await.unwrap();
+        .bind(&recent)
+        .bind(first)
+        .execute(&pool)
+        .await
+        .unwrap();
     let ob = load(&pool, second).await.unwrap().unwrap();
     let due = progress_due(&pool, &ob).await.unwrap();
-    let from_thread = DateTime::parse_from_rfc3339(&recent).unwrap().with_timezone(&Utc) + chrono::Duration::minutes(15);
-    assert_eq!(due, from_thread, "the second request waits for the thread's slot");
+    let from_thread = DateTime::parse_from_rfc3339(&recent)
+        .unwrap()
+        .with_timezone(&Utc)
+        + chrono::Duration::minutes(15);
+    assert_eq!(
+        due, from_thread,
+        "the second request waits for the thread's slot"
+    );
 }
 
-async fn unanswered(pool: &SqlitePool, conversation: &str, source: &str, minutes_ago: i64, text: &str) -> i64 {
+async fn unanswered(
+    pool: &SqlitePool,
+    conversation: &str,
+    source: &str,
+    minutes_ago: i64,
+    text: &str,
+) -> i64 {
     let id = open_owner_request(
         pool,
         &OwnerRequest {
@@ -467,7 +612,11 @@ async fn unanswered(pool: &SqlitePool, conversation: &str, source: &str, minutes
     .unwrap();
     let at = (Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339();
     sqlx::query("UPDATE owner_answer_obligations SET admitted_at = ? WHERE id = ?")
-        .bind(at).bind(id).execute(pool).await.unwrap();
+        .bind(at)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
     settle_turn(pool, "telegram", source).await;
     id
 }
@@ -478,39 +627,100 @@ async fn unanswered(pool: &SqlitePool, conversation: &str, source: &str, minutes
 async fn the_lead_continues_with_open_requests_under_catalys_limits() {
     let pool = memory_pool_long_timeout().await;
     for n in 0..7 {
-        unanswered(&pool, "telegram:42", &format!("telegram:42:{n}"), 7 - n, &format!("request {n}")).await;
+        unanswered(
+            &pool,
+            "telegram:42",
+            &format!("telegram:42:{n}"),
+            7 - n,
+            &format!("request {n}"),
+        )
+        .await;
     }
     // Too old, still waiting for its own turn, stopped by the owner, or possibly delivered:
     // none of them is listed.
     unanswered(&pool, "telegram:42", "telegram:42:old", 31, "old request").await;
-    open_obligation(&pool, "telegram", "telegram:42", "telegram:42:queued", Some("42"), None).await.unwrap();
+    open_obligation(
+        &pool,
+        "telegram",
+        "telegram:42",
+        "telegram:42:queued",
+        Some("42"),
+        None,
+    )
+    .await
+    .unwrap();
     let stopped = unanswered(&pool, "telegram:42", "telegram:42:stopped", 1, "stopped").await;
-    sqlx::query("UPDATE owner_answer_obligations SET turn_status = ? WHERE id = ?").bind(STOPPED).bind(stopped).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE owner_answer_obligations SET turn_status = ? WHERE id = ?")
+        .bind(STOPPED)
+        .bind(stopped)
+        .execute(&pool)
+        .await
+        .unwrap();
     unanswered(&pool, "telegram:42", "telegram:42:doubt", 1, "in doubt").await;
-    mark_delivery_uncertain(&pool, "telegram", "telegram:42:doubt", "timeout").await.unwrap();
+    mark_delivery_uncertain(&pool, "telegram", "telegram:42:doubt", "timeout")
+        .await
+        .unwrap();
     // Another conversation's request is its own lead's.
     unanswered(&pool, "telegram:43", "telegram:43:1", 1, "elsewhere").await;
 
     let now = Utc::now();
-    let first = take_continuation(&pool, "telegram", "telegram:42", None, now).await.unwrap().expect("a continuation");
+    let first = take_continuation(&pool, "telegram", "telegram:42", None, now)
+        .await
+        .unwrap()
+        .expect("a continuation");
     assert_eq!(first.requests.len(), 7);
-    let listed: Vec<&str> = first.notice.lines().filter(|line| line.starts_with("- ")).collect();
+    let listed: Vec<&str> = first
+        .notice
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .collect();
     assert_eq!(listed.len(), NOTICE_LIMIT, "{}", first.notice);
-    assert!(listed[0].contains("\"request 6\""), "newest first: {}", first.notice);
+    assert!(
+        listed[0].contains("\"request 6\""),
+        "newest first: {}",
+        first.notice
+    );
     assert!(first.notice.ends_with("(+2 more)"), "{}", first.notice);
     for excluded in ["old request", "stopped", "in doubt", "elsewhere", "queued"] {
-        assert!(!first.notice.contains(excluded), "{excluded}: {}", first.notice);
+        assert!(
+            !first.notice.contains(excluded),
+            "{excluded}: {}",
+            first.notice
+        );
     }
     // Two more continuations, then each request has had its three.
-    assert!(take_continuation(&pool, "telegram", "telegram:42", None, now).await.unwrap().is_some());
-    assert!(take_continuation(&pool, "telegram", "telegram:42", None, now).await.unwrap().is_some());
-    assert!(take_continuation(&pool, "telegram", "telegram:42", None, now).await.unwrap().is_none());
+    assert!(
+        take_continuation(&pool, "telegram", "telegram:42", None, now)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        take_continuation(&pool, "telegram", "telegram:42", None, now)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        take_continuation(&pool, "telegram", "telegram:42", None, now)
+            .await
+            .unwrap()
+            .is_none()
+    );
     // A delivered continuation answers every request it listed.
     let pool = memory_pool_long_timeout().await;
     unanswered(&pool, "telegram:42", "telegram:42:a", 1, "a").await;
-    let continuation = take_continuation(&pool, "telegram", "telegram:42", None, Utc::now()).await.unwrap().unwrap();
+    let continuation = take_continuation(&pool, "telegram", "telegram:42", None, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
     answer_continuation(&pool, &continuation).await;
-    assert!(take_continuation(&pool, "telegram", "telegram:42", None, Utc::now()).await.unwrap().is_none());
+    assert!(
+        take_continuation(&pool, "telegram", "telegram:42", None, Utc::now())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let answered: Option<String> = sqlx::query_scalar("SELECT answered_at FROM owner_answer_obligations WHERE source_message_id = 'telegram:42:a'")
         .fetch_one(&pool).await.unwrap();
     assert!(answered.is_some());
@@ -522,26 +732,47 @@ async fn only_the_200_newest_obligations_count() {
     let pool = memory_pool_long_timeout().await;
     unanswered(&pool, "telegram:42", "telegram:42:oldest", 20, "the oldest").await;
     for n in 0..KEEP_NEWEST {
-        open_obligation(&pool, "slack", "C1", &format!("C1/{n}"), Some("C1"), None).await.unwrap();
+        open_obligation(&pool, "slack", "C1", &format!("C1/{n}"), Some("C1"), None)
+            .await
+            .unwrap();
     }
-    assert!(take_continuation(&pool, "telegram", "telegram:42", None, Utc::now()).await.unwrap().is_none());
+    assert!(
+        take_continuation(&pool, "telegram", "telegram:42", None, Utc::now())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// `owner_messages_answered_60s` counts the owner's messages from every surface.
 #[tokio::test]
 async fn owner_messages_answered_within_60s_count_on_every_adapter() {
     let pool = memory_pool_long_timeout().await;
-    for (adapter, source) in [("slack", "C1/1"), ("telegram", "telegram:42:1"), ("discord", "discord:9:1"), ("desktop", "req-1"), ("phone", "req-2")] {
-        open_obligation(&pool, adapter, "c", source, None, None).await.unwrap();
+    for (adapter, source) in [
+        ("slack", "C1/1"),
+        ("telegram", "telegram:42:1"),
+        ("discord", "discord:9:1"),
+        ("desktop", "req-1"),
+        ("phone", "req-2"),
+    ] {
+        open_obligation(&pool, adapter, "c", source, None, None)
+            .await
+            .unwrap();
         mark_answered(&pool, adapter, source).await.unwrap();
     }
     // Answered after two minutes: counted as a message, not as answered within 60 seconds.
-    open_obligation(&pool, "discord", "c", "discord:9:late", None, None).await.unwrap();
+    open_obligation(&pool, "discord", "c", "discord:9:late", None, None)
+        .await
+        .unwrap();
     let late = (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
     sqlx::query("UPDATE owner_answer_obligations SET admitted_at = ? WHERE source_message_id = 'discord:9:late'")
         .bind(late).execute(&pool).await.unwrap();
-    mark_answered(&pool, "discord", "discord:9:late").await.unwrap();
+    mark_answered(&pool, "discord", "discord:9:late")
+        .await
+        .unwrap();
     let day = Utc::now().format("%Y-%m-%d").to_string();
-    let measured = crate::supervisor::measurements::rollup_day(&pool, &day).await.unwrap();
+    let measured = crate::supervisor::measurements::rollup_day(&pool, &day)
+        .await
+        .unwrap();
     assert_eq!(measured.owner_messages_answered_60s, 5);
 }

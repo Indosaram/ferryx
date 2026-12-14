@@ -319,8 +319,11 @@ pub fn mark_read(conn: &rusqlite::Connection, email_id: &str) -> Result<(), AppE
         return Err(AppError::NotFound(format!("Email {email_id} not found")));
     }
     super::folder::update_folder_unread_count(conn, email_id)?;
-    conn.execute("UPDATE folders SET reconciliation_version=reconciliation_version+1
-        WHERE id=(SELECT folder_id FROM emails WHERE id=?1)", [email_id])?;
+    conn.execute(
+        "UPDATE folders SET reconciliation_version=reconciliation_version+1
+        WHERE id=(SELECT folder_id FROM emails WHERE id=?1)",
+        [email_id],
+    )?;
     Ok(())
 }
 
@@ -330,8 +333,11 @@ pub fn mark_unread(conn: &rusqlite::Connection, email_id: &str) -> Result<(), Ap
         return Err(AppError::NotFound(format!("Email {email_id} not found")));
     }
     super::folder::update_folder_unread_count(conn, email_id)?;
-    conn.execute("UPDATE folders SET reconciliation_version=reconciliation_version+1
-        WHERE id=(SELECT folder_id FROM emails WHERE id=?1)", [email_id])?;
+    conn.execute(
+        "UPDATE folders SET reconciliation_version=reconciliation_version+1
+        WHERE id=(SELECT folder_id FROM emails WHERE id=?1)",
+        [email_id],
+    )?;
     Ok(())
 }
 
@@ -343,8 +349,11 @@ pub fn toggle_star(conn: &rusqlite::Connection, email_id: &str) -> Result<(), Ap
     if changed == 0 {
         return Err(AppError::NotFound(format!("Email {email_id} not found")));
     }
-    conn.execute("UPDATE folders SET reconciliation_version=reconciliation_version+1
-        WHERE id=(SELECT folder_id FROM emails WHERE id=?1)", [email_id])?;
+    conn.execute(
+        "UPDATE folders SET reconciliation_version=reconciliation_version+1
+        WHERE id=(SELECT folder_id FROM emails WHERE id=?1)",
+        [email_id],
+    )?;
     Ok(())
 }
 

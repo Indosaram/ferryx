@@ -49,8 +49,7 @@ pub fn millihertz_to_hz(millihertz: u32) -> u32 {
         DEFAULT_REFRESH_HZ
     } else {
         // Widen the addition so even an out-of-range OS value cannot overflow.
-        (((u64::from(millihertz) + 500) / 1000) as u32)
-            .clamp(MIN_REFRESH_HZ, MAX_REFRESH_HZ)
+        (((u64::from(millihertz) + 500) / 1000) as u32).clamp(MIN_REFRESH_HZ, MAX_REFRESH_HZ)
     }
 }
 
@@ -319,8 +318,8 @@ mod platform {
     use std::cell::RefCell;
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW,
-        ENUM_CURRENT_SETTINGS, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+        EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS,
+        MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -358,7 +357,10 @@ mod platform {
             } else {
                 clamp_refresh_hz(i64::from(mode.dmDisplayFrequency))
             };
-            let length = monitor_info.szDevice.iter().position(|c| *c == 0)
+            let length = monitor_info
+                .szDevice
+                .iter()
+                .position(|c| *c == 0)
                 .unwrap_or(monitor_info.szDevice.len());
             DisplayRefreshInfo {
                 refresh_hz,
@@ -441,7 +443,11 @@ mod platform {
         };
         // gdk 0.18 MonitorExt::refresh_rate returns signed i32 millihertz.
         let rate: i32 = monitor.refresh_rate();
-        let millihertz = if rate <= 0 { DEFAULT_REFRESH_HZ * 1000 } else { rate as u32 };
+        let millihertz = if rate <= 0 {
+            DEFAULT_REFRESH_HZ * 1000
+        } else {
+            rate as u32
+        };
         DisplayRefreshInfo {
             refresh_hz: millihertz_to_hz(millihertz),
             millihertz,
@@ -498,8 +504,14 @@ mod tests {
     #[test]
     fn millihertz_rounding_and_limits() {
         for (input, expected) in [
-            (59_940, 60), (74_973, 75), (75_000, 75), (119_880, 120),
-            (144_000, 144), (0, 60), (10_000, 24), (999_999, 240),
+            (59_940, 60),
+            (74_973, 75),
+            (75_000, 75),
+            (119_880, 120),
+            (144_000, 144),
+            (0, 60),
+            (10_000, 24),
+            (999_999, 240),
             (u32::MAX, 240),
         ] {
             assert_eq!(millihertz_to_hz(input), expected, "input {input}");
@@ -508,7 +520,14 @@ mod tests {
 
     #[test]
     fn hz_clamping_and_unknown_values() {
-        for (input, expected) in [(0, 60), (-1, 60), (12, 24), (75, 75), (500, 240), (i64::MAX, 240)] {
+        for (input, expected) in [
+            (0, 60),
+            (-1, 60),
+            (12, 24),
+            (75, 75),
+            (500, 240),
+            (i64::MAX, 240),
+        ] {
             assert_eq!(clamp_refresh_hz(input), expected, "input {input}");
         }
     }
@@ -528,9 +547,14 @@ mod tests {
         }
         assert_eq!(transitions, [75, 120]);
         for (hz, millihertz) in [(75, 75_000), (120, 120_000)] {
-            assert_eq!(receiver.try_recv().unwrap(), DisplayRefreshChange {
-                window_label: "main".into(), refresh_hz: hz, millihertz,
-            });
+            assert_eq!(
+                receiver.try_recv().unwrap(),
+                DisplayRefreshChange {
+                    window_label: "main".into(),
+                    refresh_hz: hz,
+                    millihertz,
+                }
+            );
         }
         assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
     }
@@ -542,9 +566,20 @@ mod tests {
         let now = Instant::now();
         assert_eq!(hub.observe_at("main", info(75_000), now), None);
         assert_eq!(hub.observe_at("other", info(60_000), now), None);
-        assert_eq!(hub.observe_at("main", info(74_973), now + DEBOUNCE_WINDOW / 2), None);
-        assert_eq!(hub.observe_at("main", info(75_000), now + DEBOUNCE_WINDOW), None);
-        assert_eq!(hub.observe_at("other", info(75_000), now).unwrap().refresh_hz, 75);
+        assert_eq!(
+            hub.observe_at("main", info(74_973), now + DEBOUNCE_WINDOW / 2),
+            None
+        );
+        assert_eq!(
+            hub.observe_at("main", info(75_000), now + DEBOUNCE_WINDOW),
+            None
+        );
+        assert_eq!(
+            hub.observe_at("other", info(75_000), now)
+                .unwrap()
+                .refresh_hz,
+            75
+        );
         assert_eq!(receiver.try_recv().unwrap().window_label, "other");
         assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
     }

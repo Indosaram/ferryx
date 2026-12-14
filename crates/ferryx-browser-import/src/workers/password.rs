@@ -89,7 +89,9 @@ impl ImportWorker for PasswordWorker {
                 continue;
             }
             if !destination.add_password(entry) {
-                return Err(ImportError::Io("password destination rejected the import".into()));
+                return Err(ImportError::Io(
+                    "password destination rejected the import".into(),
+                ));
             }
             count += 1;
             if count.is_multiple_of(100) {
@@ -164,9 +166,12 @@ fn chromium_passwords(
         .take(4)
         .map(|dir| dir.join("Local State"))
         .find(|path| path.exists())
-        .ok_or_else(|| ImportError::FileNotFound(profile_dir.join("../Local State").display().to_string()))?;
+        .ok_or_else(|| {
+            ImportError::FileNotFound(profile_dir.join("../Local State").display().to_string())
+        })?;
     use crate::decrypt::win_app_bound::WindowsAppBoundDecryptor;
-    let v10 = WindowsAppBoundDecryptor::for_v10(&local_state).map_err(ImportError::KeyUnavailable)?;
+    let v10 =
+        WindowsAppBoundDecryptor::for_v10(&local_state).map_err(ImportError::KeyUnavailable)?;
     let v20 = std::cell::OnceCell::new();
     parse_chromium_passwords_with(profile_dir, |blob| {
         let payload = blob.get(3..)?;
@@ -193,7 +198,9 @@ fn chromium_passwords(
     _profile_dir: &std::path::Path,
     _cancelled: &std::sync::atomic::AtomicBool,
 ) -> ImportResult<Vec<PasswordEntry>> {
-    Err(ImportError::UnsupportedScheme("Chromium password import on this platform".into()))
+    Err(ImportError::UnsupportedScheme(
+        "Chromium password import on this platform".into(),
+    ))
 }
 
 #[cfg(test)]
@@ -216,15 +223,24 @@ mod tests {
     fn review_destination_rejection_is_not_reported_as_success() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("passwords.csv");
-        std::fs::write(&path, "Title,URL,Username,Password\nExample,https://example.com,user,secret\n").unwrap();
+        std::fs::write(
+            &path,
+            "Title,URL,Username,Password\nExample,https://example.com,user,secret\n",
+        )
+        .unwrap();
         let mut destination = MockDestination::new();
         destination.reject_passwords = true;
         let (tx, _rx) = mpsc::channel();
         let result = PasswordWorker::new(Some(path)).run(
-            &safari_browser("/dev/null"), &destination,
-            &Arc::new(AtomicBool::new(false)), &tx,
+            &safari_browser("/dev/null"),
+            &destination,
+            &Arc::new(AtomicBool::new(false)),
+            &tx,
         );
-        assert!(result.is_err(), "destination rejected the password, got {result:?}");
+        assert!(
+            result.is_err(),
+            "destination rejected the password, got {result:?}"
+        );
         assert!(destination.passwords.lock().unwrap().is_empty());
     }
 

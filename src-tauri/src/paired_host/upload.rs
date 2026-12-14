@@ -44,7 +44,9 @@ pub async fn resolve_paired_host(
 ) -> Result<HostView, IpcError> {
     let (dir, id) = (data_dir.to_path_buf(), workspace_id.to_string());
     let stored = crate::ipc::run_blocking(move || {
-        Ok(crate::paired_host::projects::resolve_stored_project(&dir, &id))
+        Ok(crate::paired_host::projects::resolve_stored_project(
+            &dir, &id,
+        ))
     })
     .await?
     .ok_or_else(|| {
@@ -119,9 +121,7 @@ where
     {
         Ok(resp) => {
             if let OperationResult::Capabilities(caps) = resp.result {
-                caps.capabilities
-                    .iter()
-                    .any(|c| c == "pairedPasteUploadV2")
+                caps.capabilities.iter().any(|c| c == "pairedPasteUploadV2")
             } else {
                 false
             }
@@ -145,15 +145,7 @@ where
         .await
     } else {
         let legacy_name = crate::clipboard_image::legacy_safe_drop_file_name(&upload_id, file_name);
-        upload_sequential_legacy(
-            daemon,
-            host,
-            &upload_id,
-            &legacy_name,
-            &bytes,
-            progress,
-        )
-        .await
+        upload_sequential_legacy(daemon, host, &upload_id, &legacy_name, &bytes, progress).await
     }
 }
 
@@ -206,9 +198,8 @@ where
         }
     }
 
-    final_remote_path.ok_or_else(|| {
-        IpcError::internal("Paired host did not return a finalized remote path")
-    })
+    final_remote_path
+        .ok_or_else(|| IpcError::internal("Paired host did not return a finalized remote path"))
 }
 
 #[derive(Debug, Clone)]
@@ -314,7 +305,8 @@ where
 
                 match result {
                     Ok(response) => {
-                        let sent = sent_counter.fetch_add(chunk_data.len() as u64, Ordering::SeqCst)
+                        let sent = sent_counter
+                            .fetch_add(chunk_data.len() as u64, Ordering::SeqCst)
                             + chunk_data.len() as u64;
                         progress(sent);
 

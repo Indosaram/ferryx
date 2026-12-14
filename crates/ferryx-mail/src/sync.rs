@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ferryx_mail_core::folder_normalize::{
+    classify_folder, folder_type_to_string, is_visible_folder,
+};
+use ferryx_mail_core::imap_client::ImapEnvelope;
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use futures::FutureExt as _;
-use ferryx_mail_core::folder_normalize::{classify_folder, folder_type_to_string, is_visible_folder};
-use ferryx_mail_core::imap_client::ImapEnvelope;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -63,8 +65,9 @@ const FOLDER_MISSING_LISTS_BEFORE_DELETE: u32 = 3;
 
 /// Consecutive LIST misses per (database, account, folder path). In memory on
 /// purpose: a restart starts counting again, which only delays a deletion.
-static FOLDER_LIST_MISSES: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, String, String), u32>>> =
-    std::sync::LazyLock::new(Default::default);
+static FOLDER_LIST_MISSES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<(String, String, String), u32>>,
+> = std::sync::LazyLock::new(Default::default);
 
 pub fn start_sync_worker(ctx: Arc<AppCtx>, account_id: String) -> WorkerHandle {
     let stop = Arc::new(AtomicBool::new(false));
@@ -130,7 +133,10 @@ fn is_auth_error(err: &MailFfiError) -> bool {
 
 /// The server could not be reached: a network failure that is not a sign-in refusal.
 fn is_connection_error(err: &MailFfiError) -> bool {
-    matches!(err, MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))) && !is_auth_error(err)
+    matches!(
+        err,
+        MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))
+    ) && !is_auth_error(err)
 }
 
 async fn sync_loop(
@@ -261,7 +267,9 @@ async fn sync_account_pass(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> 
         log::info!("[mail-ffi] pending calendar intents for {account_id} stay queued: {error}");
     }
     // Outgoing mail queued while offline also drains on the sync pass.
-    if let Err(error) = crate::ffi::compose_api::flush_outbox_for_account(&ctx, Some(&account_id)).await {
+    if let Err(error) =
+        crate::ffi::compose_api::flush_outbox_for_account(&ctx, Some(&account_id)).await
+    {
         log::info!("[mail-ffi] queued outbox items for {account_id} stay queued: {error}");
     }
     // No database lease is held across the network: credential resolution
@@ -341,7 +349,11 @@ async fn sync_account_pass(ctx: Arc<AppCtx>, account_id: &str) -> Result<usize> 
                 let otp_account = account_id.clone();
                 let otp_email = arrival.email_id.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    crate::ffi::otp_api::maybe_emit_otp_for_email(&otp_ctx, &otp_account, &otp_email);
+                    crate::ffi::otp_api::maybe_emit_otp_for_email(
+                        &otp_ctx,
+                        &otp_account,
+                        &otp_email,
+                    );
                 })
                 .await;
             }
@@ -411,7 +423,9 @@ fn sync_folders(
     let suspicious = list_looks_truncated(&visible_paths, existing.len(), missing.len());
     let mut deletable = Vec::new();
     {
-        let mut misses = FOLDER_LIST_MISSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut misses = FOLDER_LIST_MISSES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         misses.retain(|(db, account, path), _| {
             !(db == &db_key && account == account_id && visible_paths.contains(path))
         });
@@ -449,7 +463,9 @@ fn sync_folders(
     }
     transaction.commit()?;
     if !deleted.is_empty() {
-        let mut misses = FOLDER_LIST_MISSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut misses = FOLDER_LIST_MISSES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for path in &deleted {
             misses.remove(&(db_key.clone(), account_id.to_string(), path.clone()));
         }
@@ -466,15 +482,23 @@ fn list_looks_truncated(
     missing: usize,
 ) -> bool {
     visible.is_empty()
-        || !visible.iter().any(|path| path.eq_ignore_ascii_case("INBOX"))
+        || !visible
+            .iter()
+            .any(|path| path.eq_ignore_ascii_case("INBOX"))
         || (known >= 4 && missing * 2 > known)
 }
 
 /// Whether deleting `path` would lose something the server does not have: an
 /// undelivered intent naming it, or a message with no server copy (uid <= 0:
 /// local-only rows and the placeholder a pending move parks on a message).
-fn folder_holds_local_state(conn: &rusqlite::Connection, account_id: &str, path: &str) -> Result<bool> {
-    if ferryx_mail_core::services::offline_queue::has_live_mail_mutation_for_folder(conn, account_id, path)? {
+fn folder_holds_local_state(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    path: &str,
+) -> Result<bool> {
+    if ferryx_mail_core::services::offline_queue::has_live_mail_mutation_for_folder(
+        conn, account_id, path,
+    )? {
         return Ok(true);
     }
     Ok(conn.query_row(
@@ -527,7 +551,11 @@ async fn sync_folder(
     let connect_ctx = Arc::clone(&ctx);
     sync_folder_with_connector(ctx, resolved, folder, move |auth| {
         let mut auth_copy = auth.clone();
-        connect_imap_with_retry_pooled(&connect_ctx.pool, &connect_ctx.credential_key, &mut auth_copy)
+        connect_imap_with_retry_pooled(
+            &connect_ctx.pool,
+            &connect_ctx.credential_key,
+            &mut auth_copy,
+        )
     })
     .await
 }
@@ -550,11 +578,14 @@ where
     let fetched_folder = folder.clone();
     let history_pool = ctx.pool.clone();
     let fetched = spawn_blocking_result("message fetch", move || {
-        let conn = history_pool.get().map_err(|error| MailFfiError::Pool(error.to_string()))?;
+        let conn = history_pool
+            .get()
+            .map_err(|error| MailFfiError::Pool(error.to_string()))?;
         let oldest_uid: Option<u32> = conn.query_row(
-                "SELECT MIN(uid) FROM emails WHERE account_id=?1 AND folder_id=?2 AND uid>0",
-                params![resolved.account.id, fetched_folder.id], |row| row.get(0),
-            )?;
+            "SELECT MIN(uid) FROM emails WHERE account_id=?1 AND folder_id=?2 AND uid>0",
+            params![resolved.account.id, fetched_folder.id],
+            |row| row.get(0),
+        )?;
         let flag_selection = reconciliation::select(&conn, &fetched_folder)?;
         drop(conn);
         let mut client = connect(&resolved)?;
@@ -576,20 +607,30 @@ where
         let (reconciliation, reconciliation_epoch, reconciliation_exists) =
             client.fetch_recent_envelopes(&fetched_folder.path)?;
         if reconciliation_epoch != server_uid_validity {
-            return Err(MailFfiError::Internal("mailbox epoch changed during reconciliation".into()));
+            return Err(MailFfiError::Internal(
+                "mailbox epoch changed during reconciliation".into(),
+            ));
         }
         if !reset_required && fetched_folder.uid_validity != 0 {
             if let Some(oldest_uid) = oldest_uid.filter(|uid| *uid > 1) {
-                let (history, history_epoch) = client.fetch_envelopes_before_uid(&fetched_folder.path, oldest_uid)?;
+                let (history, history_epoch) =
+                    client.fetch_envelopes_before_uid(&fetched_folder.path, oldest_uid)?;
                 if history_epoch != server_uid_validity {
                     safe_logout(client);
-                    return Err(MailFfiError::Internal("mailbox epoch changed during history fetch".into()));
+                    return Err(MailFfiError::Internal(
+                        "mailbox epoch changed during history fetch".into(),
+                    ));
                 }
                 envelopes.extend(history);
             }
         }
         let flag_snapshot = if !reset_required && fetched_folder.uid_validity != 0 {
-            Some(reconciliation::fetch(&mut client, &fetched_folder, server_uid_validity, flag_selection))
+            Some(reconciliation::fetch(
+                &mut client,
+                &fetched_folder,
+                server_uid_validity,
+                flag_selection,
+            ))
         } else {
             None
         };
@@ -649,7 +690,14 @@ fn sync_envelopes_into_cache(
     envelopes: &[ImapEnvelope],
     server_uid_validity: u32,
 ) -> Result<(usize, Vec<NewMailArrival>)> {
-    sync_envelopes_with_reconciliation(conn, account_id, folder, envelopes, server_uid_validity, None)
+    sync_envelopes_with_reconciliation(
+        conn,
+        account_id,
+        folder,
+        envelopes,
+        server_uid_validity,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -663,7 +711,16 @@ fn sync_envelopes_with_reconciliation(
 ) -> Result<(usize, Vec<NewMailArrival>)> {
     // Fixtures hand over the whole mailbox as the page.
     let exists = reconciliation.map(|page| u32::try_from(page.len()).unwrap_or(u32::MAX));
-    sync_envelopes_with_snapshots(conn, account_id, folder, envelopes, server_uid_validity, reconciliation, None, exists)
+    sync_envelopes_with_snapshots(
+        conn,
+        account_id,
+        folder,
+        envelopes,
+        server_uid_validity,
+        reconciliation,
+        None,
+        exists,
+    )
 }
 
 fn sync_envelopes_with_snapshots(
@@ -691,8 +748,12 @@ fn sync_envelopes_with_snapshots(
     }
     let mut current_folder = folder.clone();
     current_folder.last_synced_uid = current_cursor;
-    let flags_current = flag_snapshot.map(|snapshot| reconciliation::is_current(&transaction, folder, snapshot)).transpose()?.unwrap_or(true);
-    let reconciliation = reconciliation.filter(|_| current_cursor <= folder.last_synced_uid && flags_current);
+    let flags_current = flag_snapshot
+        .map(|snapshot| reconciliation::is_current(&transaction, folder, snapshot))
+        .transpose()?
+        .unwrap_or(true);
+    let reconciliation =
+        reconciliation.filter(|_| current_cursor <= folder.last_synced_uid && flags_current);
     // Both pages describe the same pre-rule server state. Merge their identities
     // before applying rules so no later pass can undo a rule or resurrect a row.
     let mut merged = envelopes.to_vec();
@@ -717,7 +778,9 @@ fn sync_envelopes_with_snapshots(
         // EXISTS (from the same SELECT) fits in one page and the page holds
         // every message. Otherwise it only proves membership at or above its
         // minimum UID (B7): a short page alone may just be missing messages.
-        let lower = if covers_whole_mailbox(snapshot.len(), mailbox_exists) { 1 } else {
+        let lower = if covers_whole_mailbox(snapshot.len(), mailbox_exists) {
+            1
+        } else {
             snapshot.iter().map(|env| env.uid).min().unwrap_or(u32::MAX)
         };
         let present: std::collections::HashSet<_> = snapshot.iter().map(|env| env.uid).collect();
@@ -725,11 +788,20 @@ fn sync_envelopes_with_snapshots(
             let mut statement = transaction.prepare(
                 "SELECT uid FROM emails WHERE account_id=?1 AND folder_id=?2 AND uid>=?3 ORDER BY uid LIMIT 500",
             )?;
-            let rows = statement.query_map(params![account_id, folder.id, lower], |row| row.get::<_, u32>(0))?;
+            let rows = statement.query_map(params![account_id, folder.id, lower], |row| {
+                row.get::<_, u32>(0)
+            })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
         for uid in candidates {
-            if !present.contains(&uid) && !ferryx_mail_core::services::offline_queue::has_pending_mail_mutation(&transaction, account_id, &folder.path, uid)? {
+            if !present.contains(&uid)
+                && !ferryx_mail_core::services::offline_queue::has_pending_mail_mutation(
+                    &transaction,
+                    account_id,
+                    &folder.path,
+                    uid,
+                )?
+            {
                 transaction.execute(
                     "DELETE FROM emails WHERE account_id=?1 AND folder_id=?2 AND uid=?3",
                     params![account_id, folder.id, uid],
@@ -768,14 +840,20 @@ fn sync_envelopes_with_snapshots(
         if rebuilding_baseline {
             Vec::new()
         } else {
-            arrivals.into_iter().filter(|arrival| arrival.cursor > u64::from(current_cursor)).collect()
+            arrivals
+                .into_iter()
+                .filter(|arrival| arrival.cursor > u64::from(current_cursor))
+                .collect()
         },
     ))
 }
 
 fn covers_whole_mailbox(page_len: usize, mailbox_exists: Option<u32>) -> bool {
     match mailbox_exists {
-        Some(exists) => exists <= RECONCILIATION_PAGE && usize::try_from(exists).is_ok_and(|exists| exists == page_len),
+        Some(exists) => {
+            exists <= RECONCILIATION_PAGE
+                && usize::try_from(exists).is_ok_and(|exists| exists == page_len)
+        }
         None => false,
     }
 }
@@ -832,7 +910,10 @@ fn insert_envelopes_with_arrivals_inner(
         && server_uid_validity != folder.uid_validity;
 
     if reset_required {
-        conn.execute("DELETE FROM emails WHERE folder_id = ?1 AND uid > 0", [&folder.id])?;
+        conn.execute(
+            "DELETE FROM emails WHERE folder_id = ?1 AND uid > 0",
+            [&folder.id],
+        )?;
     }
 
     let existing_uids = existing_uids(conn, &folder.id, envelopes)?;
@@ -842,7 +923,10 @@ fn insert_envelopes_with_arrivals_inner(
         server_uid_validity
     };
     // Rule-generated outbox rows must capture the epoch of this fetched page.
-    conn.execute("UPDATE folders SET uid_validity=?1 WHERE id=?2", params![effective_uid_validity, folder.id])?;
+    conn.execute(
+        "UPDATE folders SET uid_validity=?1 WHERE id=?2",
+        params![effective_uid_validity, folder.id],
+    )?;
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut inserted = 0usize;
     let mut arrivals = Vec::new();
@@ -858,7 +942,12 @@ fn insert_envelopes_with_arrivals_inner(
         if env.uid > max_uid {
             max_uid = env.uid;
         }
-        if ferryx_mail_core::services::offline_queue::has_pending_mail_mutation(conn, account_id, &folder.path, env.uid)? {
+        if ferryx_mail_core::services::offline_queue::has_pending_mail_mutation(
+            conn,
+            account_id,
+            &folder.path,
+            env.uid,
+        )? {
             continue;
         }
         if existing_uids.contains(&env.uid) {
@@ -1031,7 +1120,10 @@ fn insert_envelopes_with_arrivals_inner(
 fn normalize_envelope_date(date: &str) -> String {
     chrono::DateTime::parse_from_rfc2822(date)
         .or_else(|_| chrono::DateTime::parse_from_rfc3339(date))
-        .map(|date| date.with_timezone(&chrono::Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .map(|date| {
+            date.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        })
         // Missing or malformed provider dates have no trustworthy instant.
         .unwrap_or_else(|_| date.to_string())
 }
@@ -1059,7 +1151,8 @@ fn existing_uids(
         for uid in chunk {
             params_vec.push(Box::new(*uid as i64));
         }
-        let refs: Vec<&dyn rusqlite::types::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
+        let refs: Vec<&dyn rusqlite::types::ToSql> =
+            params_vec.iter().map(|p| p.as_ref()).collect();
         let mut stmt = conn.prepare(&query)?;
         let rows = stmt.query_map(refs.as_slice(), |row| row.get::<_, i64>(0))?;
         for row in rows.flatten() {
@@ -1076,7 +1169,8 @@ async fn idle_wait_once(ctx: Arc<AppCtx>, account_id: &str) -> Result<bool> {
     tokio::task::spawn_blocking(move || {
         // The database is one connection behind a mutex, and an IDLE wait blocks
         // for minutes: read what is needed, then release it before waiting.
-        let mut resolved = resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, &account_id)?;
+        let mut resolved =
+            resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, &account_id)?;
         let folders = ctx.with_db(|conn| sync_targets(conn, &account_id))?;
         for folder in folders {
             let mut client =

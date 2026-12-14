@@ -13,7 +13,9 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
-use super::prompts::{bare_screen_lines, raw_screen_lines, ReferencePromptFamily, ScreenPromptCard};
+use super::prompts::{
+    bare_screen_lines, raw_screen_lines, ReferencePromptFamily, ScreenPromptCard,
+};
 use super::types::{ReferenceKeyStep, ReferencePrompt, ReferencePromptKind};
 
 /// The registry id this family reads.
@@ -23,12 +25,17 @@ const FOOTER: &str = "Confirm with number keys or ↑↓ keys and Enter, Cancel 
 
 fn row_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| Regex::new(r"^(?:❯\s*)?(\d)\. (.+)$").expect("the copilot row pattern is valid"))
+    CELL.get_or_init(|| {
+        Regex::new(r"^(?:❯\s*)?(\d)\. (.+)$").expect("the copilot row pattern is valid")
+    })
 }
 
 /// The frozen detector shape.
 pub fn detect_reference_copilot_prompt(agent: &str, screen: &str) -> Option<ReferencePrompt> {
-    (agent == REFERENCE_COPILOT_AGENT).then(|| parse_copilot_prompt(screen)).flatten().map(|card| card.prompt)
+    (agent == REFERENCE_COPILOT_AGENT)
+        .then(|| parse_copilot_prompt(screen))
+        .flatten()
+        .map(|card| card.prompt)
 }
 
 /// The approval box, while its footer is still the bottom of the screen.
@@ -47,19 +54,33 @@ pub fn parse_copilot_prompt(screen: &str) -> Option<ScreenPromptCard> {
         .iter()
         .filter_map(|line| {
             let captures = row_re().captures(line)?;
-            Some((captures[1].parse().ok()?, captures[2].to_string(), line.starts_with('❯')))
+            Some((
+                captures[1].parse().ok()?,
+                captures[2].to_string(),
+                line.starts_with('❯'),
+            ))
         })
         .collect();
-    let numbered_in_order = rows.iter().enumerate().all(|(index, row)| row.0 == index as u32 + 1);
+    let numbered_in_order = rows
+        .iter()
+        .enumerate()
+        .all(|(index, row)| row.0 == index as u32 + 1);
     if rows.len() < 2 || !numbered_in_order || rows.iter().filter(|row| row.2).count() != 1 {
         return None;
     }
-    let question = lines.get(first_row.checked_sub(1)?).filter(|line| line.ends_with('?'))?.clone();
+    let question = lines
+        .get(first_row.checked_sub(1)?)
+        .filter(|line| line.ends_with('?'))?
+        .clone();
     // The body is the box's own rows above the question: the outer box starts on the last raw
     // line that opens a box at its left edge (a nested box's top sits behind the outer bar).
     let raw = raw_screen_lines(screen);
-    let question_raw = raw.iter().rposition(|line| line.contains(question.as_str()))?;
-    let top = raw[..question_raw].iter().rposition(|line| line.trim_start().starts_with('╭'))?;
+    let question_raw = raw
+        .iter()
+        .rposition(|line| line.contains(question.as_str()))?;
+    let top = raw[..question_raw]
+        .iter()
+        .rposition(|line| line.trim_start().starts_with('╭'))?;
     let body: Vec<String> = bare_screen_lines(&raw[top + 1..question_raw].join("\n"));
     let option_keys = rows
         .iter()
@@ -91,7 +112,10 @@ mod tests {
     const WORKING: &str = include_str!("fixtures/copilot/prompt/working.screen");
 
     fn pick(index: u32) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { option_index: Some(index), ..Default::default() }
+        ReferencePromptAnswer {
+            option_index: Some(index),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -105,7 +129,12 @@ mod tests {
                 card.prompt.body.as_deref(),
                 Some("Create an empty file named probe.txt\ntouch probe.txt")
             );
-            let labels: Vec<&str> = card.prompt.options.iter().map(|o| o.label.as_str()).collect();
+            let labels: Vec<&str> = card
+                .prompt
+                .options
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect();
             assert_eq!(
                 labels,
                 vec![
@@ -120,9 +149,19 @@ mod tests {
     #[test]
     fn copilot_answers_each_row_with_its_number_key() {
         let card = parse_copilot_prompt(APPROVAL).unwrap();
-        assert_eq!(card.selected_index, Some(0), "the `❯` row is the highlighted one");
-        assert_eq!(card.answer_steps(&pick(0)).unwrap(), vec![ReferenceKeyStep::typed("1")]);
-        assert_eq!(card.answer_steps(&pick(2)).unwrap(), vec![ReferenceKeyStep::typed("3")]);
+        assert_eq!(
+            card.selected_index,
+            Some(0),
+            "the `❯` row is the highlighted one"
+        );
+        assert_eq!(
+            card.answer_steps(&pick(0)).unwrap(),
+            vec![ReferenceKeyStep::typed("1")]
+        );
+        assert_eq!(
+            card.answer_steps(&pick(2)).unwrap(),
+            vec![ReferenceKeyStep::typed("3")]
+        );
         assert!(card.answer_steps(&pick(3)).is_err());
     }
 

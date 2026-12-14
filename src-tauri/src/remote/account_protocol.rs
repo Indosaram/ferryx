@@ -168,8 +168,8 @@ mod tests {
         let id = identity();
         let code = "enroll-code";
         let hash = enrollment_code_hash(code);
-        let signature = sign_account_enrollment(&id, "https://account.example", &hash, "n", 10)
-            .expect("sign");
+        let signature =
+            sign_account_enrollment(&id, "https://account.example", &hash, "n", 10).expect("sign");
         assert!(verify_account_enrollment(
             &id.public_key,
             &id.machine_id,
@@ -179,8 +179,8 @@ mod tests {
             10,
             &signature,
         ));
-        let control = sign_control_challenge(&id, "https://account.example", "n", 10)
-            .expect("control");
+        let control =
+            sign_control_challenge(&id, "https://account.example", "n", 10).expect("control");
         assert!(
             !verify_account_enrollment(
                 &id.public_key,
@@ -193,8 +193,8 @@ mod tests {
             ),
             "a ferryx-control-v1 signature must not verify as enrollment"
         );
-        let raw = sign_account_enrollment(&id, "https://account.example", code, "n", 10)
-            .expect("raw");
+        let raw =
+            sign_account_enrollment(&id, "https://account.example", code, "n", 10).expect("raw");
         assert!(!verify_account_enrollment(
             &id.public_key,
             &id.machine_id,

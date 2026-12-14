@@ -22,39 +22,40 @@ pub mod cli;
 pub mod clipboard_image;
 pub mod cloud_host;
 pub mod daemon;
+pub mod dag;
 pub mod hub_runtime;
 pub mod supervisor_checkpoint;
 pub mod supervisor_move;
-pub mod dag;
 pub use dag::journal as dag_journal;
+pub mod agent_history;
 pub mod host_boot;
 pub mod ipc;
-#[cfg(all(feature = "desktop", target_os = "macos"))]
-pub mod macos_file_drop;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux_file_drop;
-#[cfg(feature = "desktop")]
-pub mod system_file_drop;
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub mod macos_file_drop;
+pub mod mhc_install;
 pub mod native_terminal;
 pub mod notification;
 pub mod paired_host;
 pub mod permissions;
-pub mod remote;
 /// Front end of the remote desktop host, reached as `ferryx rd-host`.
 #[cfg(feature = "remote-desktop")]
 pub mod rd_host;
+pub mod remote;
 #[cfg(test)]
 mod rollout_tests;
-#[cfg(test)]
-pub(crate) mod test_support;
-pub mod agent_history;
 pub mod scoped_contracts;
 pub mod session;
-pub mod structured_chat;
 #[cfg(all(feature = "desktop", any(target_os = "macos", test)))]
 mod shortcut_dispatch;
 pub mod ssh;
+pub mod structured_chat;
+#[cfg(feature = "desktop")]
+pub mod system_file_drop;
 pub mod terminal;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod theme;
 #[cfg(feature = "desktop")]
 pub mod tray;
@@ -62,7 +63,6 @@ pub mod util;
 pub mod vault;
 #[cfg(feature = "desktop")]
 pub mod window_registry;
-pub mod mhc_install;
 pub mod worktree;
 pub use worktree::naming as worktree_naming;
 #[cfg(feature = "desktop")]
@@ -120,7 +120,9 @@ pub fn install_crypto_provider() {
 /// their time waiting on sockets and send blocking work to the separate blocking pool
 /// (`ipc::run_blocking`), so four workers serve the same load with a quarter of the threads.
 pub(crate) fn runtime_worker_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |cores| cores.get()).min(4)
+    std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get())
+        .min(4)
 }
 
 /// Raises the soft descriptor limit before a test binary reaches `main`.
@@ -339,7 +341,14 @@ fn app_menu_section<R: tauri::Runtime>(
     // Edit actions in a WKWebView need the predefined items; Windows' webview handles them.
     #[cfg(target_os = "macos")]
     if label == "Edit" {
-        builder = builder.undo().redo().separator().cut().copy().paste().select_all();
+        builder = builder
+            .undo()
+            .redo()
+            .separator()
+            .cut()
+            .copy()
+            .paste()
+            .select_all();
         has_entries = true;
     }
     #[cfg(target_os = "macos")]
@@ -408,10 +417,16 @@ fn install_app_menu<R: tauri::Runtime>(
             .quit()
             .build()?,
     )?;
-    let mut labels: Vec<&str> = sections.iter().map(|section| section.label.as_str()).collect();
+    let mut labels: Vec<&str> = sections
+        .iter()
+        .map(|section| section.label.as_str())
+        .collect();
     for required in ["Edit", "View", "Window"] {
         if !labels.contains(&required) {
-            let before_help = labels.iter().position(|label| *label == "Help").unwrap_or(labels.len());
+            let before_help = labels
+                .iter()
+                .position(|label| *label == "Help")
+                .unwrap_or(labels.len());
             labels.insert(before_help, required);
         }
     }
@@ -478,7 +493,10 @@ fn cmd_menu_set_table<R: tauri::Runtime>(
             return Ok(());
         }
         install_app_menu(&app, &sections).map_err(|error| {
-            ipc::IpcError::new(ipc::IpcErrorCode::InternalError, format!("menu rebuild failed: {error}"))
+            ipc::IpcError::new(
+                ipc::IpcErrorCode::InternalError,
+                format!("menu rebuild failed: {error}"),
+            )
         })?;
         *installed = Some(sections);
         Ok(())
@@ -522,7 +540,8 @@ impl MainWindowRevealReason {
 /// The main window starts hidden (`"visible": false`) and is shown on first meaningful paint;
 /// this deadline shows it anyway, so a stalled or failed frontend never leaves an invisible app.
 #[cfg(feature = "desktop")]
-pub const MAIN_WINDOW_REVEAL_DEADLINE: std::time::Duration = std::time::Duration::from_millis(1_200);
+pub const MAIN_WINDOW_REVEAL_DEADLINE: std::time::Duration =
+    std::time::Duration::from_millis(1_200);
 
 /// Shows, unminimizes and focuses the main window. Returns whether it was shown.
 ///
@@ -931,7 +950,10 @@ fn macos_guest_chord_action(
 /// Tracks Control across FlagsChanged events: returns the switcher-commit action when this
 /// event releases Control (it was down on the previous FlagsChanged and is not now).
 #[cfg(target_os = "macos")]
-fn macos_control_release(control_was_down: &std::cell::Cell<bool>, control_down: bool) -> Option<&'static str> {
+fn macos_control_release(
+    control_was_down: &std::cell::Cell<bool>,
+    control_down: bool,
+) -> Option<&'static str> {
     let released = control_was_down.replace(control_down) && !control_down;
     released.then_some(browser::bridge::keys::CONTROL_RELEASED_ACTION)
 }
@@ -1282,8 +1304,7 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
                 match action {
                     NativeTerminalPasteAction::EmitAndConsume => {
                         if let Some(window) = macos_event_app_window(&app_handle, event) {
-                            let _ =
-                                app_handle.emit_to(window.label(), "native_terminal_paste", ());
+                            let _ = app_handle.emit_to(window.label(), "native_terminal_paste", ());
                         }
                         ptr::null_mut()
                     }
@@ -1480,16 +1501,20 @@ struct ScrollRenderCoalescer {
 
 #[cfg(any(all(target_os = "macos", feature = "native-terminal"), test))]
 impl ScrollRenderCoalescer {
-    fn try_schedule(&self, session_id: &str) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
-        let flag = {
-            let mut map = self.pending.lock();
-            if map.len() > 64 {
-                map.retain(|_, flag| flag.load(std::sync::atomic::Ordering::Acquire));
-            }
-            std::sync::Arc::clone(map.entry(session_id.to_string()).or_insert_with(|| {
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
-            }))
-        };
+    fn try_schedule(
+        &self,
+        session_id: &str,
+    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        let flag =
+            {
+                let mut map = self.pending.lock();
+                if map.len() > 64 {
+                    map.retain(|_, flag| flag.load(std::sync::atomic::Ordering::Acquire));
+                }
+                std::sync::Arc::clone(map.entry(session_id.to_string()).or_insert_with(|| {
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+                }))
+            };
         if !flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
             Some(flag)
         } else {
@@ -1541,9 +1566,9 @@ fn install_macos_terminal_scroll_monitor<R: tauri::Runtime>(
                                 crate::native_terminal::NativeWheelDispatch::PassThrough => {
                                     return event_ptr.as_ptr();
                                 }
-                                crate::native_terminal::NativeWheelDispatch::Terminal(session_id) => {
-                                    session_id
-                                }
+                                crate::native_terminal::NativeWheelDispatch::Terminal(
+                                    session_id,
+                                ) => session_id,
                             };
                             {
                                 let delta_y = event.scrollingDeltaY();
@@ -1753,7 +1778,8 @@ fn install_notification_activation_routing<R: tauri::Runtime>(
         if let Err(error) = app_handle.emit(NOTIFICATION_ACTIVATED_EVENT, ()) {
             tracing::error!("notification activation event failed: {error}");
         }
-        if let Some(window) = notification_activation_window(&app_handle, clicked_session.as_deref())
+        if let Some(window) =
+            notification_activation_window(&app_handle, clicked_session.as_deref())
         {
             // AppKit/window ops must run on the main thread; schedule rather
             // than touch the window from the notification callback thread.
@@ -1812,13 +1838,20 @@ fn notification_activation_window<R: tauri::Runtime>(
 }
 
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-fn qa_primary_window_profile(barrier_dir: &str, run_id: &str) -> Result<std::path::PathBuf, String> {
+fn qa_primary_window_profile(
+    barrier_dir: &str,
+    run_id: &str,
+) -> Result<std::path::PathBuf, String> {
     use std::path::Path;
     let barriers = Path::new(barrier_dir);
-    if run_id.trim().is_empty() || barriers.file_name().and_then(|name| name.to_str()) != Some("barriers") {
+    if run_id.trim().is_empty()
+        || barriers.file_name().and_then(|name| name.to_str()) != Some("barriers")
+    {
         return Err("QA primary window requires a run id and isolated barriers directory".into());
     }
-    let root = barriers.parent().ok_or_else(|| "QA barriers directory has no profile root".to_string())?;
+    let root = barriers
+        .parent()
+        .ok_or_else(|| "QA barriers directory has no profile root".to_string())?;
     if !barriers.is_dir() || root.file_name().and_then(|name| name.to_str()) != Some(run_id) {
         return Err("QA barrier directory does not match the isolated run profile".into());
     }
@@ -1867,9 +1900,9 @@ fn defer_main_window<R: tauri::Runtime>(context: &mut tauri::Context<R>) {
 /// dir, or on macOS a website data store of its own.
 #[cfg(feature = "desktop")]
 fn build_isolated_main_window<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
-    let Some(data_dir) =
-        crate::browser::data_paths::shared_webview_dir(std::env::var_os("FERRYX_DATA_DIR").as_deref())
-    else {
+    let Some(data_dir) = crate::browser::data_paths::shared_webview_dir(
+        std::env::var_os("FERRYX_DATA_DIR").as_deref(),
+    ) else {
         return Ok(());
     };
     let Some(config) = app
@@ -1886,7 +1919,8 @@ fn build_isolated_main_window<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::
     #[cfg(not(target_os = "macos"))]
     let builder = builder.data_directory(data_dir);
     #[cfg(target_os = "macos")]
-    let builder = builder.data_store_identifier(crate::browser::data_paths::data_store_identifier(&data_dir));
+    let builder =
+        builder.data_store_identifier(crate::browser::data_paths::data_store_identifier(&data_dir));
     builder.build()?;
     Ok(())
 }
@@ -1923,14 +1957,15 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
     let browser_remote_service_setup = Arc::clone(&browser_remote_service);
     // A failed loopback bind must not take the app down: run without previews, and
     // the preview commands answer `previewServiceUnavailable` instead.
-    let file_preview_service =
-        match tauri::async_runtime::block_on(crate::ipc::file_preview::FilePreviewService::start()) {
-            Ok(service) => Some(service),
-            Err(error) => {
-                tracing::error!(%error, "File preview service failed to start; previews are disabled");
-                None
-            }
-        };
+    let file_preview_service = match tauri::async_runtime::block_on(
+        crate::ipc::file_preview::FilePreviewService::start(),
+    ) {
+        Ok(service) => Some(service),
+        Err(error) => {
+            tracing::error!(%error, "File preview service failed to start; previews are disabled");
+            None
+        }
+    };
     #[cfg(feature = "native-terminal")]
     let native_terminal_surface_host = NativeTerminalSurfaceHostState::default();
     let setup_activations = Arc::clone(&notification_activations);
@@ -1965,136 +2000,132 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         );
     }
 
-    let builder = builder
-        .on_window_event(|window, event| {
-            match event {
-                tauri::WindowEvent::Destroyed => {
-                    crate::ipc::display_refresh::global_refresh_hub().remove_window(window.label());
-                    crate::ipc::mail_window::note_mail_popout_destroyed(window);
-                    handle_window_destroyed(window)
-                }
-                tauri::WindowEvent::Focused(true)
-                    if window_registry::is_app_window_label(window.label()) =>
-                {
-                    if let Some(registry) =
-                        window.try_state::<window_registry::WindowRegistry>()
-                    {
-                        registry.note_focused(window.label());
-                    }
-                    // PTY size policy: the focused window drives the size of the sessions it shows.
-                    #[cfg(feature = "native-terminal")]
-                    if let Some(surfaces) = window.try_state::<NativeTerminalSurfaceHostState>() {
-                        surfaces.note_window_focused(window.label());
-                    }
-                    #[cfg(target_os = "windows")]
-                    crate::ipc::browser::forward_frame_focus(window);
-                }
-                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
-                    crate::ipc::window::note_window_geometry_changed(window);
-                }
-                tauri::WindowEvent::CloseRequested { .. } => {
-                    crate::ipc::window::note_window_close_requested(window);
-                    #[cfg(target_os = "macos")]
-                    end_macos_dialog_sheets(window);
-                }
-                _ => {}
+    let builder = builder.on_window_event(|window, event| {
+        match event {
+            tauri::WindowEvent::Destroyed => {
+                crate::ipc::display_refresh::global_refresh_hub().remove_window(window.label());
+                crate::ipc::mail_window::note_mail_popout_destroyed(window);
+                handle_window_destroyed(window)
             }
-            // The GUI watchdog paces its heartbeat by window visibility and focus.
-            if window_registry::is_app_window_label(window.label())
-                && matches!(
-                    event,
-                    tauri::WindowEvent::Focused(_)
-                        | tauri::WindowEvent::Moved(_)
-                        | tauri::WindowEvent::Resized(_)
-                        | tauri::WindowEvent::Destroyed
-                )
+            tauri::WindowEvent::Focused(true)
+                if window_registry::is_app_window_label(window.label()) =>
             {
-                if let Some(watchdog) = window.try_state::<crate::watchdog::WatchdogHandle>() {
-                    watchdog.observe_windows(window.app_handle());
+                if let Some(registry) = window.try_state::<window_registry::WindowRegistry>() {
+                    registry.note_focused(window.label());
                 }
+                // PTY size policy: the focused window drives the size of the sessions it shows.
+                #[cfg(feature = "native-terminal")]
+                if let Some(surfaces) = window.try_state::<NativeTerminalSurfaceHostState>() {
+                    surfaces.note_window_focused(window.label());
+                }
+                #[cfg(target_os = "windows")]
+                crate::ipc::browser::forward_frame_focus(window);
             }
-            // A move, resize or scale change may land the window on another monitor.
-            if matches!(
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                crate::ipc::window::note_window_geometry_changed(window);
+            }
+            tauri::WindowEvent::CloseRequested { .. } => {
+                crate::ipc::window::note_window_close_requested(window);
+                #[cfg(target_os = "macos")]
+                end_macos_dialog_sheets(window);
+            }
+            _ => {}
+        }
+        // The GUI watchdog paces its heartbeat by window visibility and focus.
+        if window_registry::is_app_window_label(window.label())
+            && matches!(
+                event,
+                tauri::WindowEvent::Focused(_)
+                    | tauri::WindowEvent::Moved(_)
+                    | tauri::WindowEvent::Resized(_)
+                    | tauri::WindowEvent::Destroyed
+            )
+        {
+            if let Some(watchdog) = window.try_state::<crate::watchdog::WatchdogHandle>() {
+                watchdog.observe_windows(window.app_handle());
+            }
+        }
+        // A move, resize or scale change may land the window on another monitor.
+        if matches!(
+            event,
+            tauri::WindowEvent::Moved(_)
+                | tauri::WindowEvent::Resized(_)
+                | tauri::WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            requery_display_refresh(window);
+        }
+        // Chromium panes on macOS are separate windows that must follow their app window.
+        #[cfg(all(feature = "desktop", target_os = "macos"))]
+        if window_registry::is_app_window_label(window.label())
+            && matches!(
                 event,
                 tauri::WindowEvent::Moved(_)
                     | tauri::WindowEvent::Resized(_)
-                    | tauri::WindowEvent::ScaleFactorChanged { .. }
-            ) {
-                requery_display_refresh(window);
-            }
-            // Chromium panes on macOS are separate windows that must follow their app window.
-            #[cfg(all(feature = "desktop", target_os = "macos"))]
-            if window_registry::is_app_window_label(window.label())
-                && matches!(
-                    event,
-                    tauri::WindowEvent::Moved(_)
-                        | tauri::WindowEvent::Resized(_)
-                        | tauri::WindowEvent::Focused(true)
-                )
+                    | tauri::WindowEvent::Focused(true)
+            )
+        {
+            if let Some(manager) =
+                window.try_state::<std::sync::Arc<crate::browser::BrowserManager>>()
             {
-                if let Some(manager) =
-                    window.try_state::<std::sync::Arc<crate::browser::BrowserManager>>()
-                {
-                    crate::ipc::browser::follow_app_window(window, manager.inner());
-                }
+                crate::ipc::browser::follow_app_window(window, manager.inner());
             }
-            #[cfg(target_os = "macos")]
-            if let tauri::WindowEvent::DragDrop(drag_event) = event {
-                static SWITCH_DEBUG_ENABLED: std::sync::OnceLock<bool> =
-                    std::sync::OnceLock::new();
-                let switch_debug = *SWITCH_DEBUG_ENABLED.get_or_init(|| {
-                    crate::ipc::debug::switch_debug_sink_enabled(
-                        cfg!(debug_assertions),
-                        std::env::var("FERRYX_SWITCH_DEBUG").ok().as_deref(),
-                    )
+        }
+        #[cfg(target_os = "macos")]
+        if let tauri::WindowEvent::DragDrop(drag_event) = event {
+            static SWITCH_DEBUG_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let switch_debug = *SWITCH_DEBUG_ENABLED.get_or_init(|| {
+                crate::ipc::debug::switch_debug_sink_enabled(
+                    cfg!(debug_assertions),
+                    std::env::var("FERRYX_SWITCH_DEBUG").ok().as_deref(),
+                )
+            });
+            if switch_debug {
+                let wall_time_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let details = match drag_event {
+                    tauri::DragDropEvent::Enter { paths, position } => serde_json::json!({
+                        "label": window.label(),
+                        "kind": "enter",
+                        "pathCount": paths.len(),
+                        "paths": paths,
+                        "position": { "x": position.x, "y": position.y },
+                    }),
+                    tauri::DragDropEvent::Over { position } => serde_json::json!({
+                        "label": window.label(),
+                        "kind": "over",
+                        "position": { "x": position.x, "y": position.y },
+                    }),
+                    tauri::DragDropEvent::Drop { paths, position } => serde_json::json!({
+                        "label": window.label(),
+                        "kind": "drop",
+                        "pathCount": paths.len(),
+                        "paths": paths,
+                        "position": { "x": position.x, "y": position.y },
+                    }),
+                    tauri::DragDropEvent::Leave => serde_json::json!({
+                        "label": window.label(),
+                        "kind": "leave",
+                    }),
+                    _ => serde_json::json!({
+                        "label": window.label(),
+                        "kind": "unknown",
+                    }),
+                };
+                let record = serde_json::json!({
+                    "runId": "rust-monitor",
+                    "sequence": 0,
+                    "event": "terminal.surface.dragdrop.window_event",
+                    "wallTimeMs": wall_time_ms,
+                    "details": details
                 });
-                if switch_debug {
-                    let wall_time_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0);
-                    let details = match drag_event {
-                        tauri::DragDropEvent::Enter { paths, position } => serde_json::json!({
-                            "label": window.label(),
-                            "kind": "enter",
-                            "pathCount": paths.len(),
-                            "paths": paths,
-                            "position": { "x": position.x, "y": position.y },
-                        }),
-                        tauri::DragDropEvent::Over { position } => serde_json::json!({
-                            "label": window.label(),
-                            "kind": "over",
-                            "position": { "x": position.x, "y": position.y },
-                        }),
-                        tauri::DragDropEvent::Drop { paths, position } => serde_json::json!({
-                            "label": window.label(),
-                            "kind": "drop",
-                            "pathCount": paths.len(),
-                            "paths": paths,
-                            "position": { "x": position.x, "y": position.y },
-                        }),
-                        tauri::DragDropEvent::Leave => serde_json::json!({
-                            "label": window.label(),
-                            "kind": "leave",
-                        }),
-                        _ => serde_json::json!({
-                            "label": window.label(),
-                            "kind": "unknown",
-                        }),
-                    };
-                    let record = serde_json::json!({
-                        "runId": "rust-monitor",
-                        "sequence": 0,
-                        "event": "terminal.surface.dragdrop.window_event",
-                        "wallTimeMs": wall_time_ms,
-                        "details": details
-                    });
-                    crate::ipc::debug::log_native_switch_debug(record);
-                }
+                crate::ipc::debug::log_native_switch_debug(record);
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = event;
-        });
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = event;
+    });
     // Installing this hook replaces `tauri-runtime-wry`'s built-in fallback reload for EVERY
     // webview, so the hook itself reloads app windows and `browser-*` guest webviews alike.
     #[cfg(target_os = "macos")]
@@ -2113,7 +2144,11 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             let qa_window = QA_PRIMARY_WINDOW_PROFILE.with(|slot| slot.borrow().is_some());
             #[cfg(not(all(feature = "local-split-qa", feature = "native-terminal")))]
             let qa_window = false;
-            if !qa_window && app.get_webview_window(window_registry::PRIMARY_WINDOW_LABEL).is_none() {
+            if !qa_window
+                && app
+                    .get_webview_window(window_registry::PRIMARY_WINDOW_LABEL)
+                    .is_none()
+            {
                 build_isolated_main_window(app)?;
             }
             // Seeds every window's refresh rate and follows stationary monitor mode switches.
@@ -2151,16 +2186,18 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             // the daemon's lifetime to the supervisor before a terminal can ask for one. An alive
             // or unidentifiable owner is never reloaded or replaced (owner admission). A failure
             // is not fatal: the client falls back to spawning a detached daemon.
-            tauri::async_runtime::spawn_blocking(|| match crate::daemon::supervisor::ensure_if_absent() {
-                Ok(started) => tracing::info!(
-                    started,
-                    supported = crate::daemon::supervisor::supported(),
-                    "Daemon supervisor armed"
-                ),
-                Err(error) => tracing::warn!(
-                    %error,
-                    "Could not arm the daemon supervisor; the daemon will be spawned detached"
-                ),
+            tauri::async_runtime::spawn_blocking(|| {
+                match crate::daemon::supervisor::ensure_if_absent() {
+                    Ok(started) => tracing::info!(
+                        started,
+                        supported = crate::daemon::supervisor::supported(),
+                        "Daemon supervisor armed"
+                    ),
+                    Err(error) => tracing::warn!(
+                        %error,
+                        "Could not arm the daemon supervisor; the daemon will be spawned detached"
+                    ),
+                }
             });
             #[cfg(not(target_os = "linux"))]
             {
@@ -2279,7 +2316,9 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         // Restore the main window's size, position, and maximized state from the last run.
         .plugin({
             let window_state = tauri_plugin_window_state::Builder::default()
-                .with_filter(|label| !label.starts_with(crate::ipc::mail_window::MAIL_POPOUT_PREFIX))
+                .with_filter(|label| {
+                    !label.starts_with(crate::ipc::mail_window::MAIL_POPOUT_PREFIX)
+                })
                 .with_state_flags(
                     tauri_plugin_window_state::StateFlags::SIZE
                         | tauri_plugin_window_state::StateFlags::POSITION
@@ -2338,9 +2377,13 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
     #[tauri::command]
     fn cmd_native_qa_enabled() -> bool {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-        { return crate::ipc::qa_barrier::active_channel().is_some(); }
+        {
+            return crate::ipc::qa_barrier::active_channel().is_some();
+        }
         #[cfg(not(all(feature = "local-split-qa", feature = "native-terminal")))]
-        { false }
+        {
+            false
+        }
     }
     let product_handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
         cmd_native_qa_enabled,
@@ -2786,8 +2829,9 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
     builder.invoke_handler(move |invoke: tauri::ipc::Invoke<R>| {
         crate::ipc::debug::record_webview_invoke(invoke.message.command());
         if invoke.message.command() == "cmd_retry_paired_session" {
-            let handler: Box<tauri::ipc::InvokeHandler<R>> =
-                Box::new(tauri::generate_handler![crate::ipc::paired_host::cmd_retry_paired_session]);
+            let handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
+                crate::ipc::paired_host::cmd_retry_paired_session
+            ]);
             return handler(invoke);
         }
         // Feature-gated outside the product list: a cfg attribute inside it would also end the
@@ -2856,7 +2900,11 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         }
         if matches!(
             invoke.message.command(),
-            "cmd_voice_call_status" | "cmd_voice_call_transcribe" | "cmd_voice_call_speak" | "cmd_voice_call_key_state" | "cmd_voice_call_set_key"
+            "cmd_voice_call_status"
+                | "cmd_voice_call_transcribe"
+                | "cmd_voice_call_speak"
+                | "cmd_voice_call_key_state"
+                | "cmd_voice_call_set_key"
         ) {
             let handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
                 crate::ipc::voice_call::cmd_voice_call_status,
@@ -2869,20 +2917,23 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         }
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         if invoke.message.command() == "cmd_qa_native_binding_persisted" {
-            let handler: Box<tauri::ipc::InvokeHandler<R>> =
-                Box::new(tauri::generate_handler![crate::ipc::qa_barrier::cmd_qa_native_binding_persisted]);
+            let handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
+                crate::ipc::qa_barrier::cmd_qa_native_binding_persisted
+            ]);
             return handler(invoke);
         }
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         if invoke.message.command() == "cmd_qa_native_recovery_snapshot" {
-            let handler: Box<tauri::ipc::InvokeHandler<R>> =
-                Box::new(tauri::generate_handler![crate::ipc::qa_barrier::cmd_qa_native_recovery_snapshot]);
+            let handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
+                crate::ipc::qa_barrier::cmd_qa_native_recovery_snapshot
+            ]);
             return handler(invoke);
         }
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         if invoke.message.command() == "cmd_qa_native_recovery_event" {
-            let handler: Box<tauri::ipc::InvokeHandler<R>> =
-                Box::new(tauri::generate_handler![crate::ipc::qa_barrier::cmd_qa_native_recovery_event]);
+            let handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
+                crate::ipc::qa_barrier::cmd_qa_native_recovery_event
+            ]);
             return handler(invoke);
         }
         product_handler(invoke)
@@ -2919,17 +2970,38 @@ mod tests {
             return Some(("menu_select_tab", Some(digit)));
         }
         if let Some(next) = is_ctrl_tab(flags, key_code) {
-            return Some((if next { "menu_next_tab" } else { "menu_prev_tab" }, None));
+            return Some((
+                if next {
+                    "menu_next_tab"
+                } else {
+                    "menu_prev_tab"
+                },
+                None,
+            ));
         }
         // Cmd+Shift+] / [ step to the adjacent tab directly instead of opening the switcher.
         if let Some(next) = is_cmd_shift_bracket(flags, key_code) {
-            return Some((if next { "menu_cycle_next_tab" } else { "menu_cycle_prev_tab" }, None));
+            return Some((
+                if next {
+                    "menu_cycle_next_tab"
+                } else {
+                    "menu_cycle_prev_tab"
+                },
+                None,
+            ));
         }
         if is_unshifted_cmd_key(flags, key_code, ANSI_KEY_CODE_T) {
             return Some(("menu_new_terminal_tab", None));
         }
         if let Some(down) = is_cmd_d_split(flags, key_code) {
-            return Some((if down { "menu_split_down" } else { "menu_split_right" }, None));
+            return Some((
+                if down {
+                    "menu_split_down"
+                } else {
+                    "menu_split_right"
+                },
+                None,
+            ));
         }
         for (code, event) in [
             (ANSI_KEY_CODE_K, "menu_command_palette"),
@@ -2947,9 +3019,23 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn default_table_matches_legacy_predicates() {
         use objc2_app_kit::NSEventModifierFlags as Flags;
-        let modifiers = [Flags::Command, Flags::Control, Flags::Option, Flags::Shift, Flags::CapsLock];
-        let characters: [Option<&str>; 8] =
-            [None, Some("w"), Some("W"), Some("1"), Some("5"), Some("9"), Some("0"), Some("t")];
+        let modifiers = [
+            Flags::Command,
+            Flags::Control,
+            Flags::Option,
+            Flags::Shift,
+            Flags::CapsLock,
+        ];
+        let characters: [Option<&str>; 8] = [
+            None,
+            Some("w"),
+            Some("W"),
+            Some("1"),
+            Some("5"),
+            Some("9"),
+            Some("0"),
+            Some("t"),
+        ];
         for bits in 0u32..(1 << modifiers.len()) {
             let flags = modifiers
                 .iter()
@@ -2979,21 +3065,26 @@ mod tests {
         use objc2_app_kit::NSEventModifierFlags as Flags;
         let table: NativeOverrides = [(
             "tab.close".to_string(),
-            Some(NativeBinding {
-                key: "q".to_string(),
-                primary: true,
-                control: false,
-                alt: false,
-                shift: true,
-            }
-            .into()),
+            Some(
+                NativeBinding {
+                    key: "q".to_string(),
+                    primary: true,
+                    control: false,
+                    alt: false,
+                    shift: true,
+                }
+                .into(),
+            ),
         )]
         .into_iter()
         .collect();
         let q = 12;
         // Cmd+W now reaches the webview/PTY; Cmd+Shift+Q closes the tab.
         assert_eq!(
-            monitor_action_in(Some(&table), &macos_monitor_chords(Flags::Command, Some("w"), ANSI_KEY_CODE_W)),
+            monitor_action_in(
+                Some(&table),
+                &macos_monitor_chords(Flags::Command, Some("w"), ANSI_KEY_CODE_W)
+            ),
             None
         );
         assert_eq!(
@@ -3004,7 +3095,10 @@ mod tests {
             Some(("menu_close_tab", None))
         );
         assert_eq!(
-            monitor_action_in(Some(&table), &macos_monitor_chords(Flags::Command, Some("q"), q)),
+            monitor_action_in(
+                Some(&table),
+                &macos_monitor_chords(Flags::Command, Some("q"), q)
+            ),
             None
         );
     }
@@ -3017,7 +3111,10 @@ mod tests {
         assert_eq!(macos_control_release(&was_down, false), None);
         assert_eq!(macos_control_release(&was_down, true), None);
         assert_eq!(macos_control_release(&was_down, true), None);
-        assert_eq!(macos_control_release(&was_down, false), Some("control-released"));
+        assert_eq!(
+            macos_control_release(&was_down, false),
+            Some("control-released")
+        );
         // A later FlagsChanged without Control (Shift released) does not commit again.
         assert_eq!(macos_control_release(&was_down, false), None);
     }
@@ -3027,9 +3124,14 @@ mod tests {
     fn unbound_action_is_not_intercepted() {
         use browser::bridge::keys::{monitor_action_in, NativeOverrides};
         use objc2_app_kit::NSEventModifierFlags as Flags;
-        let table: NativeOverrides = [("terminal.splitRight".to_string(), None)].into_iter().collect();
+        let table: NativeOverrides = [("terminal.splitRight".to_string(), None)]
+            .into_iter()
+            .collect();
         assert_eq!(
-            monitor_action_in(Some(&table), &macos_monitor_chords(Flags::Command, Some("d"), ANSI_KEY_CODE_D)),
+            monitor_action_in(
+                Some(&table),
+                &macos_monitor_chords(Flags::Command, Some("d"), ANSI_KEY_CODE_D)
+            ),
             None
         );
         assert_eq!(
@@ -3926,7 +4028,10 @@ mod window_lifecycle_tests {
             payload,
             serde_json::json!({ "label": "ws-test", "sessionIds": ["s-1", "s-2"] })
         );
-        assert!(secondary_events.try_recv().is_err(), "the closing window is not a target");
+        assert!(
+            secondary_events.try_recv().is_err(),
+            "the closing window is not a target"
+        );
         assert_eq!(registry.owner("s-1"), None);
         assert_eq!(registry.owner("s-main").as_deref(), Some("main"));
     }
@@ -3958,10 +4063,19 @@ mod reveal_main_window_tests {
         assert!(!crate::tray::main_window_revealed(app.handle()));
 
         // First paint reveals and sets the latch; the deadline and a duplicate call are no-ops.
-        assert!(reveal_main_window(app.handle(), MainWindowRevealReason::FirstPaint));
+        assert!(reveal_main_window(
+            app.handle(),
+            MainWindowRevealReason::FirstPaint
+        ));
         assert!(crate::tray::main_window_revealed(app.handle()));
-        assert!(!reveal_main_window(app.handle(), MainWindowRevealReason::Deadline));
-        assert!(!reveal_main_window(app.handle(), MainWindowRevealReason::FirstPaint));
+        assert!(!reveal_main_window(
+            app.handle(),
+            MainWindowRevealReason::Deadline
+        ));
+        assert!(!reveal_main_window(
+            app.handle(),
+            MainWindowRevealReason::FirstPaint
+        ));
     }
 
     #[test]
@@ -3969,15 +4083,24 @@ mod reveal_main_window_tests {
         let app = app_with_main_window();
         // The tray or the summon hotkey revealed the window before startup finished.
         assert!(crate::tray::mark_main_window_revealed(app.handle()));
-        assert!(!reveal_main_window(app.handle(), MainWindowRevealReason::Deadline));
+        assert!(!reveal_main_window(
+            app.handle(),
+            MainWindowRevealReason::Deadline
+        ));
         // A notification click is a user action and still brings the window forward.
-        assert!(reveal_main_window(app.handle(), MainWindowRevealReason::NotificationActivation));
+        assert!(reveal_main_window(
+            app.handle(),
+            MainWindowRevealReason::NotificationActivation
+        ));
     }
 
     #[test]
     fn reveal_main_window_without_a_main_window_keeps_the_latch_open() {
         let app = tauri::test::mock_app();
-        assert!(!reveal_main_window(app.handle(), MainWindowRevealReason::Deadline));
+        assert!(!reveal_main_window(
+            app.handle(),
+            MainWindowRevealReason::Deadline
+        ));
         assert!(!crate::tray::main_window_revealed(app.handle()));
     }
 
@@ -3997,7 +4120,10 @@ mod reveal_main_window_tests {
             .expect("browser child");
         // A browser pane makes "main" a multi-webview window, which a webview-window lookup misses.
         assert!(app.get_webview_window("main").is_none());
-        assert!(reveal_main_window(app.handle(), MainWindowRevealReason::Deadline));
+        assert!(reveal_main_window(
+            app.handle(),
+            MainWindowRevealReason::Deadline
+        ));
     }
 
     #[test]
@@ -4059,7 +4185,11 @@ pub fn run() {
     // data under that dir; a normal run keeps the config-created window and its data folder.
     let context = {
         let mut context = context;
-        if crate::browser::data_paths::shared_webview_dir(std::env::var_os("FERRYX_DATA_DIR").as_deref()).is_some() {
+        if crate::browser::data_paths::shared_webview_dir(
+            std::env::var_os("FERRYX_DATA_DIR").as_deref(),
+        )
+        .is_some()
+        {
             defer_main_window(&mut context);
         }
         context
@@ -4169,7 +4299,13 @@ mod quit_path_tests {
                 });
             }
         });
-        FakeDaemon { requests, connections, task, _dir: dir, socket_path }
+        FakeDaemon {
+            requests,
+            connections,
+            task,
+            _dir: dir,
+            socket_path,
+        }
     }
 
     impl FakeDaemon {
@@ -4183,14 +4319,19 @@ mod quit_path_tests {
         /// Positive control: the same managed client reaches this fake daemon, and the log
         /// after the ping holds the ping's own handshake and nothing that ends the daemon.
         async fn assert_reachable_and_never_shut_down(&self, client: &DaemonClient) {
-            client.ping().await.expect("fake daemon answers the control ping");
+            client
+                .ping()
+                .await
+                .expect("fake daemon answers the control ping");
             let (_, requests) = self.snapshot();
             assert!(
                 requests.iter().any(|r| matches!(r, DaemonRequest::Ping)),
                 "control ping must reach the fake daemon: {requests:?}"
             );
             assert!(
-                !requests.iter().any(|r| matches!(r, DaemonRequest::Shutdown)),
+                !requests
+                    .iter()
+                    .any(|r| matches!(r, DaemonRequest::Shutdown)),
                 "the GUI must never ask the daemon to shut down: {requests:?}"
             );
         }
@@ -4228,7 +4369,10 @@ mod quit_path_tests {
         // And it touched nothing of the daemon's: no connection, no request.
         let (connections, requests) = fake.snapshot();
         assert_eq!(connections, 0, "exit must not connect to the daemon");
-        assert!(requests.is_empty(), "exit must not send daemon requests: {requests:?}");
+        assert!(
+            requests.is_empty(),
+            "exit must not send daemon requests: {requests:?}"
+        );
         fake.assert_reachable_and_never_shut_down(&client).await;
         fake.task.abort();
     }
@@ -4245,8 +4389,14 @@ mod quit_path_tests {
         handle_run_event(app.handle(), &tauri::RunEvent::Exit);
 
         let (connections, requests) = fake.snapshot();
-        assert_eq!(connections, 0, "window destroy must not connect to the daemon");
-        assert!(requests.is_empty(), "window destroy must not send daemon requests: {requests:?}");
+        assert_eq!(
+            connections, 0,
+            "window destroy must not connect to the daemon"
+        );
+        assert!(
+            requests.is_empty(),
+            "window destroy must not send daemon requests: {requests:?}"
+        );
         fake.assert_reachable_and_never_shut_down(&client).await;
         fake.task.abort();
     }

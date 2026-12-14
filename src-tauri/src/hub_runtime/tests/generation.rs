@@ -9,8 +9,15 @@ async fn a_staged_database_replaces_the_hub_database_on_promotion() {
 fn move_here_force_needs_the_explicit_confirm() {
     let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     assert_eq!(move_here_flags(&args(&[])), Ok((false, false, false)));
-    assert_eq!(move_here_flags(&args(&["--force"])), Ok((true, false, false)), "force alone is not sent forced");
-    assert_eq!(move_here_flags(&args(&["--force", "--confirm"])), Ok((true, true, false)));
+    assert_eq!(
+        move_here_flags(&args(&["--force"])),
+        Ok((true, false, false)),
+        "force alone is not sent forced"
+    );
+    assert_eq!(
+        move_here_flags(&args(&["--force", "--confirm"])),
+        Ok((true, true, false))
+    );
     assert_eq!(
         move_here_flags(&args(&["--force", "--confirm", "--replace-local"])),
         Ok((true, true, true)),
@@ -32,8 +39,15 @@ async fn a_standby_boot_flushes_nothing_launches_no_pane_and_runs_no_generation(
 
     let running = boot_hub(&launch, false, Some(&lease as &dyn LeaseGate)).await;
 
-    assert!(running.lock().await.is_none(), "a standby boots without a generation");
-    assert_eq!(effects.counts(), (0, 0, 0), "no flush, no pane, no generation");
+    assert!(
+        running.lock().await.is_none(),
+        "a standby boots without a generation"
+    );
+    assert_eq!(
+        effects.counts(),
+        (0, 0, 0),
+        "no flush, no pane, no generation"
+    );
     assert!(control.ops().is_empty(), "nothing was sent");
     let (_, published) = supervisor_view().expect("the hub is published for the view");
     assert!(Arc::ptr_eq(&published, &running));
@@ -59,9 +73,19 @@ async fn a_standby_start_flushes_nothing_launches_no_pane_and_runs_no_generation
 
     let (gate, (_, running)) = start_opened_with(launch, false).await;
 
-    assert!(lease_gate().is_some_and(|installed| Arc::ptr_eq(&installed, &gate)), "the bound gate is installed");
-    assert!(running.lock().await.is_none(), "a standby starts without a generation");
-    assert_eq!(effects.counts(), (0, 0, 0), "no flush, no pane, no generation");
+    assert!(
+        lease_gate().is_some_and(|installed| Arc::ptr_eq(&installed, &gate)),
+        "the bound gate is installed"
+    );
+    assert!(
+        running.lock().await.is_none(),
+        "a standby starts without a generation"
+    );
+    assert_eq!(
+        effects.counts(),
+        (0, 0, 0),
+        "no flush, no pane, no generation"
+    );
     assert!(control.ops().is_empty(), "nothing was sent");
     set_lease_gate(None);
 }
@@ -75,17 +99,28 @@ async fn a_published_standby_refuses_lifecycle_writes_with_the_service_failure()
     publish_hub(&launch, &running);
     stand_by_for_test(Some(("mach-b", "Laptop B")));
     let expected = standby_refusal().expect("standby failure").to_json();
-    let refused = lane_lifecycle("apply", json!({
-        "worktreeKey": "p:ferryx/code/ferryx", "workspaceId": "ferryx",
-        "path": "/code/ferryx", "action": "pin", "pinned": true,
-    })).await;
+    let refused = lane_lifecycle(
+        "apply",
+        json!({
+            "worktreeKey": "p:ferryx/code/ferryx", "workspaceId": "ferryx",
+            "path": "/code/ferryx", "action": "pin", "pinned": true,
+        }),
+    )
+    .await;
     stand_by_for_test(None);
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);
-    assert_eq!(refused.expect_err("standby must refuse").to_json(), expected);
+    assert_eq!(
+        refused.expect_err("standby must refuse").to_json(),
+        expected
+    );
     let model = ferryx_hub::lanes::lifecycle::model(&pool, "2026-11-15T00:00:00Z")
-        .await.expect("read lifecycle rows");
-    assert!(model.sections.is_empty(), "the published stale database was not written");
+        .await
+        .expect("read lifecycle rows");
+    assert!(
+        model.sections.is_empty(),
+        "the published stale database was not written"
+    );
 }
 
 #[tokio::test]
@@ -116,7 +151,9 @@ async fn a_standby_forwards_lane_lifecycle_to_the_paired_holder_and_preserves_do
                     self.seen.lock().push((operation, body));
                     Ok(self.reply.lock().clone())
                 }
-                _ => Err(crate::paired_host::client::ClientError::local("UNEXPECTED_OP")),
+                _ => Err(crate::paired_host::client::ClientError::local(
+                    "UNEXPECTED_OP",
+                )),
             }
         }
     }
@@ -208,7 +245,10 @@ async fn a_standby_refuses_a_control_report_and_stores_nothing() {
         .await
         .unwrap();
     assert_eq!(served["status"], "ok", "{served}");
-    assert_eq!(served["decision"], "sent", "the standby stored nothing to dedupe against: {served}");
+    assert_eq!(
+        served["decision"], "sent",
+        "the standby stored nothing to dedupe against: {served}"
+    );
     assert!(served["outbox_id"].as_i64().is_some(), "{served}");
 }
 
@@ -240,12 +280,25 @@ fn a_standby_refuses_control_approve_rerun() {
 async fn a_standby_start_leaves_a_stored_chat_reply_undelivered() {
     let pool = ferryx_hub::storage::memory().await.unwrap();
     ferryx_hub::control::clear_stopped(&pool).await.unwrap();
-    let session = ferryx_hub::chat::session::SessionKey::new("slack", None::<String>, "C1", None::<String>, "U1");
+    let session = ferryx_hub::chat::session::SessionKey::new(
+        "slack",
+        None::<String>,
+        "C1",
+        None::<String>,
+        "U1",
+    );
     let standby: ferryx_hub::holder::HolderGate = Arc::new(|| false);
-    ferryx_hub::holder::scope(standby, ferryx_hub::chat::reply::chat_reply(&pool, &session, "queued", None))
-        .await
-        .unwrap();
-    assert_eq!(ferryx_hub::chat::reply::pending(&pool).await.unwrap().len(), 1, "seeded");
+    ferryx_hub::holder::scope(
+        standby,
+        ferryx_hub::chat::reply::chat_reply(&pool, &session, "queued", None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ferryx_hub::chat::reply::pending(&pool).await.unwrap().len(),
+        1,
+        "seeded"
+    );
     let counting = CountingEffects::new();
     let (mut launch, control) = test_launch(pool.clone(), pane_config(), &counting);
     let effects = Arc::new(FlushingEffects::default());
@@ -261,7 +314,8 @@ async fn a_standby_start_leaves_a_stored_chat_reply_undelivered() {
             published,
             move || Some(()),
             move |(), _wanted: tokio::sync::watch::Sender<bool>, _carried| {
-                let gate: Arc<dyn LeaseGate> = Arc::new(StandbyOnThisThread(std::thread::current().id()));
+                let gate: Arc<dyn LeaseGate> =
+                    Arc::new(StandbyOnThisThread(std::thread::current().id()));
                 // As `spawn_lease_client`: the bound client is the hub crate's holder gate.
                 install_holder_gate(Some(Arc::clone(&gate)));
                 let (generation, _ended) = pending_generation();
@@ -280,9 +334,21 @@ async fn a_standby_start_leaves_a_stored_chat_reply_undelivered() {
     };
     ferryx_hub::chat::reply::with_transport(transport.clone(), work).await;
 
-    assert_eq!(effects.0.load(std::sync::atomic::Ordering::SeqCst), 0, "the standby boot flushed nothing");
-    assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the chat transport");
-    assert_eq!(ferryx_hub::chat::reply::pending(&pool).await.unwrap().len(), 1, "the reply stays queued");
+    assert_eq!(
+        effects.0.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the standby boot flushed nothing"
+    );
+    assert_eq!(
+        transport.0.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing reached the chat transport"
+    );
+    assert_eq!(
+        ferryx_hub::chat::reply::pending(&pool).await.unwrap().len(),
+        1,
+        "the reply stays queued"
+    );
     assert!(control.ops().is_empty(), "nothing was sent");
     install_holder_gate(None);
     set_lease_gate(None);
@@ -298,8 +364,12 @@ async fn a_holder_start_runs_the_generation() {
 
     let (gate, (_, running)) = start_opened_with(launch, true).await;
 
-    assert!(lease_gate().is_some_and(|installed| Arc::ptr_eq(&installed, &gate) && installed.allows_hub()));
-    assert!(running.lock().await.is_some(), "the holder starts a generation");
+    assert!(lease_gate()
+        .is_some_and(|installed| Arc::ptr_eq(&installed, &gate) && installed.allows_hub()));
+    assert!(
+        running.lock().await.is_some(),
+        "the holder starts a generation"
+    );
     assert_eq!(effects.counts(), (1, 0, 1));
     set_lease_gate(None);
 }
@@ -325,7 +395,10 @@ async fn the_control_socket_start_is_refused_on_standby() {
     assert_eq!(effects.counts(), (0, 0, 0));
     assert!(control.ops().is_empty());
     assert!(running.lock().await.is_none());
-    assert!(ferryx_hub::control::is_stopped(&pool).await.unwrap(), "a refused start writes nothing");
+    assert!(
+        ferryx_hub::control::is_stopped(&pool).await.unwrap(),
+        "a refused start writes nothing"
+    );
     set_lease_gate(None);
 }
 
@@ -335,24 +408,48 @@ async fn the_control_socket_start_is_refused_on_standby() {
 async fn a_stand_down_leaves_the_published_hub_unstopped_and_regaining_starts_it() {
     let dir = tempfile::tempdir().unwrap();
     let pool = ferryx_hub::storage::memory().await.unwrap();
-    let config = HubConfig { database_path: Some(dir.path().join("hub.sqlite")), ..HubConfig::default() };
+    let config = HubConfig {
+        database_path: Some(dir.path().join("hub.sqlite")),
+        ..HubConfig::default()
+    };
     let effects = CountingEffects::new();
     let (launch, _) = test_launch(pool, config, &effects);
     let (generation, ended) = pending_generation();
-    publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(Some(generation))));
+    publish_hub(
+        &launch,
+        &Arc::new(tokio::sync::Mutex::new(Some(generation))),
+    );
     let (hub, running) = supervisor_view().unwrap();
     ferryx_hub::control::clear_stopped(&hub.pool).await.unwrap();
     let (wanted, decisions) = tokio::sync::watch::channel(true);
-    let follower = tokio::spawn(follow_lease(decisions, Arc::clone(&running), promote_generation));
+    let follower = tokio::spawn(follow_lease(
+        decisions,
+        Arc::clone(&running),
+        promote_generation,
+    ));
     let limit = std::time::Duration::from_secs(10);
 
     wanted.send_replace(false);
-    assert!(tokio::time::timeout(limit, ended).await.expect("bounded").is_err(), "the task was aborted");
+    assert!(
+        tokio::time::timeout(limit, ended)
+            .await
+            .expect("bounded")
+            .is_err(),
+        "the task was aborted"
+    );
     assert!(running.lock().await.is_none());
     let (hub, _) = supervisor_view().unwrap();
-    assert!(!ferryx_hub::control::is_stopped(&hub.pool).await.unwrap(), "the view's pool is not stopped");
+    assert!(
+        !ferryx_hub::control::is_stopped(&hub.pool).await.unwrap(),
+        "the view's pool is not stopped"
+    );
     let launch = supervisor_launch().unwrap();
-    assert!(!ferryx_hub::control::is_stopped(&launch.hub.pool).await.unwrap(), "the next generation's pool is not stopped");
+    assert!(
+        !ferryx_hub::control::is_stopped(&launch.hub.pool)
+            .await
+            .unwrap(),
+        "the next generation's pool is not stopped"
+    );
     assert_eq!(effects.counts(), (0, 0, 0));
 
     let mut spawned = effects.spawned.subscribe();
@@ -361,7 +458,10 @@ async fn a_stand_down_leaves_the_published_hub_unstopped_and_regaining_starts_it
         .await
         .expect("bounded")
         .expect("spawned");
-    assert!(running.lock().await.is_some(), "regaining the lease runs a generation again");
+    assert!(
+        running.lock().await.is_some(),
+        "regaining the lease runs a generation again"
+    );
     follower.abort();
 }
 
@@ -372,32 +472,52 @@ async fn a_stand_down_leaves_the_published_hub_unstopped_and_regaining_starts_it
 #[tokio::test]
 async fn after_a_promotion_autonomy_undo_and_rules_act_on_the_reopened_hub() {
     use ferryx_hub::supervisor::activity::SqliteActionLog;
-    use ferryx_hub::supervisor::panel_contract::{ActionEntry, ActionKind, ActionLog, SessionRef, UndoHandle};
+    use ferryx_hub::supervisor::panel_contract::{
+        ActionEntry, ActionKind, ActionLog, SessionRef, UndoHandle,
+    };
     use ferryx_hub::supervisor::undo::UndoError;
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("hub.sqlite");
     let local = ferryx_hub::storage::connect(&database).await.unwrap();
-    let imported = ferryx_hub::storage::connect(&staged_database(&database).unwrap()).await.unwrap();
+    let imported = ferryx_hub::storage::connect(&staged_database(&database).unwrap())
+        .await
+        .unwrap();
     // Stopped, so the promotion reopens the hub and runs no generation.
     ferryx_hub::control::mark_stopped(&imported).await.unwrap();
     ferryx_hub::storage::close_fully(&imported).await;
-    let config = HubConfig { database_path: Some(database.clone()), ..HubConfig::default() };
+    let config = HubConfig {
+        database_path: Some(database.clone()),
+        ..HubConfig::default()
+    };
     let effects = CountingEffects::new();
     let (launch, _) = test_launch(local.clone(), config, &effects);
     let state = Arc::clone(launch.server.remote_state());
     panel_autonomy::install(&launch).await;
     publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(None)));
 
-    assert!(promote_generation().await.is_none(), "the imported hub is stopped");
+    assert!(
+        promote_generation().await.is_none(),
+        "the imported hub is stopped"
+    );
 
-    assert!(local.is_closed(), "the standby's pool was closed for the swap");
+    assert!(
+        local.is_closed(),
+        "the standby's pool was closed for the swap"
+    );
     let (hub, _) = supervisor_view().unwrap();
     assert!(!hub.pool.is_closed());
     let autonomy = panel_autonomy::installed().expect("autonomy over the reopened hub");
-    assert!(!autonomy.gate().paused().await, "the pause flag is read from an open hub");
+    assert!(
+        !autonomy.gate().paused().await,
+        "the pause flag is read from an open hub"
+    );
     assert!(panel_autonomy::recovery().is_some());
     let rules = rule_store(&state).expect("the reopened hub's rules");
-    assert_eq!(rules.list().await.unwrap().len(), 4, "the default rules of the reopened hub");
+    assert_eq!(
+        rules.list().await.unwrap().len(),
+        4,
+        "the default rules of the reopened hub"
+    );
     let stored = SqliteActionLog::new(hub.pool.clone())
         .upsert_incident(ActionEntry {
             id: 0,
@@ -432,16 +552,26 @@ async fn after_a_promotion_autonomy_undo_and_rules_act_on_the_reopened_hub() {
 async fn a_promotion_reopens_the_hub_on_the_staged_database_before_the_first_generation() {
     use ferryx_hub::goals::contract::RequirementSpec;
     use ferryx_hub::goals::GoalMode;
-    use ferryx_hub::supervisor::{self as sv, AdmitRequest, ChannelProvider, ExecutionKind, ExecutionTarget};
+    use ferryx_hub::supervisor::{
+        self as sv, AdmitRequest, ChannelProvider, ExecutionKind, ExecutionTarget,
+    };
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("hub.sqlite");
     let local = ferryx_hub::storage::connect(&database).await.unwrap();
-    let imported = ferryx_hub::storage::connect(&staged_database(&database).unwrap()).await.unwrap();
+    let imported = ferryx_hub::storage::connect(&staged_database(&database).unwrap())
+        .await
+        .unwrap();
     let owner = "slack:T1:U-owner";
-    let (identity, project, _) =
-        sv::provision_owner(&imported, owner, "ferryx", "github.com/example/ferryx", "host-b", "/repo/.git")
-            .await
-            .unwrap();
+    let (identity, project, _) = sv::provision_owner(
+        &imported,
+        owner,
+        "ferryx",
+        "github.com/example/ferryx",
+        "host-b",
+        "/repo/.git",
+    )
+    .await
+    .unwrap();
     let request = AdmitRequest {
         supervisor_id: identity.supervisor_id,
         owner_principal: owner.into(),
@@ -450,7 +580,10 @@ async fn a_promotion_reopens_the_hub_on_the_staged_database_before_the_first_gen
         body: "Create result.txt containing READY.".into(),
         project_id: project.project_id,
         channel_binding_id: None,
-        target: ExecutionTarget { kind: ExecutionKind::Pty, host_id: "host-b".into() },
+        target: ExecutionTarget {
+            kind: ExecutionKind::Pty,
+            host_id: "host-b".into(),
+        },
         title: "Write result.txt".into(),
         cwd: "/repo".into(),
         instruction: "Create result.txt containing READY.".into(),
@@ -463,11 +596,25 @@ async fn a_promotion_reopens_the_hub_on_the_staged_database_before_the_first_gen
         turn_limit: 5,
         operation_grant: sv::admission::OperationClass::BASELINE.to_vec(),
     };
-    let goal_id = sv::admit_request(&imported, &ferryx_hub::supervisor::SupervisorRuntime::new(), &request).await.unwrap().receipt.goal_id;
+    let goal_id = sv::admit_request(
+        &imported,
+        &ferryx_hub::supervisor::SupervisorRuntime::new(),
+        &request,
+    )
+    .await
+    .unwrap()
+    .receipt
+    .goal_id;
     ferryx_hub::control::clear_stopped(&imported).await.unwrap();
     ferryx_hub::storage::close_fully(&imported).await;
-    assert!(sv::goal_of(&local, &goal_id).await.unwrap().is_none(), "the goal is only in the import");
-    let config = HubConfig { database_path: Some(database.clone()), ..HubConfig::default() };
+    assert!(
+        sv::goal_of(&local, &goal_id).await.unwrap().is_none(),
+        "the goal is only in the import"
+    );
+    let config = HubConfig {
+        database_path: Some(database.clone()),
+        ..HubConfig::default()
+    };
     let effects = CountingEffects::new();
     let (launch, _) = test_launch(local.clone(), config, &effects);
     let running = Arc::new(tokio::sync::Mutex::new(None));
@@ -475,16 +622,39 @@ async fn a_promotion_reopens_the_hub_on_the_staged_database_before_the_first_gen
 
     let generation = promote_generation().await;
 
-    assert!(generation.is_some(), "the imported hub is not stopped, so a generation runs");
-    assert!(local.is_closed(), "the standby's pool was closed for the swap");
-    let first = effects.pools.lock().unwrap().first().cloned().expect("one generation");
-    assert!(sv::goal_of(&first, &goal_id).await.unwrap().is_some(), "the first generation sees the imported goal");
-    let (hub, view_running) = supervisor_view().unwrap();
-    assert!(Arc::ptr_eq(&view_running, &running), "the running slot is kept");
-    assert!(sv::goal_of(&hub.pool, &goal_id).await.unwrap().is_some(), "the view shows the imported hub");
-    assert!(std::fs::read_dir(dir.path())
+    assert!(
+        generation.is_some(),
+        "the imported hub is not stopped, so a generation runs"
+    );
+    assert!(
+        local.is_closed(),
+        "the standby's pool was closed for the swap"
+    );
+    let first = effects
+        .pools
+        .lock()
         .unwrap()
-        .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("hub.sqlite.pre-move-")));
+        .first()
+        .cloned()
+        .expect("one generation");
+    assert!(
+        sv::goal_of(&first, &goal_id).await.unwrap().is_some(),
+        "the first generation sees the imported goal"
+    );
+    let (hub, view_running) = supervisor_view().unwrap();
+    assert!(
+        Arc::ptr_eq(&view_running, &running),
+        "the running slot is kept"
+    );
+    assert!(
+        sv::goal_of(&hub.pool, &goal_id).await.unwrap().is_some(),
+        "the view shows the imported hub"
+    );
+    assert!(std::fs::read_dir(dir.path()).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("hub.sqlite.pre-move-")));
     hub.pool.close().await;
 }
 
@@ -497,7 +667,8 @@ async fn a_relay_published_later_binds_and_a_replaced_relay_rebinds_the_lease_cl
     let (published_tx, published) = tokio::sync::watch::channel(0u64);
     let relay = Arc::new(std::sync::Mutex::new(None::<bool>));
     let (bound_tx, mut bound) = tokio::sync::mpsc::unbounded_channel::<bool>();
-    let (ended_tx, mut ended) = tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Receiver<()>>();
+    let (ended_tx, mut ended) =
+        tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Receiver<()>>();
     let (wanted, mut decisions) = tokio::sync::watch::channel(true);
     let current = Arc::clone(&relay);
     let follower = tokio::spawn(follow_relay(
@@ -517,21 +688,48 @@ async fn a_relay_published_later_binds_and_a_replaced_relay_rebinds_the_lease_cl
         wanted,
     ));
     let limit = std::time::Duration::from_secs(10);
-    assert!(lease_gate().is_none(), "account-less, no relay yet: unleased");
+    assert!(
+        lease_gate().is_none(),
+        "account-less, no relay yet: unleased"
+    );
 
     *relay.lock().unwrap() = Some(false);
     published_tx.send_modify(|n| *n += 1);
-    assert!(!tokio::time::timeout(limit, bound.recv()).await.expect("bounded").unwrap());
-    tokio::time::timeout(limit, decisions.changed()).await.expect("bounded").unwrap();
-    assert!(!*decisions.borrow_and_update(), "bound on standby: the generation stands down");
-    assert!(lease_gate().is_some_and(|gate| !gate.allows_hub()), "the hub is leased now");
+    assert!(!tokio::time::timeout(limit, bound.recv())
+        .await
+        .expect("bounded")
+        .unwrap());
+    tokio::time::timeout(limit, decisions.changed())
+        .await
+        .expect("bounded")
+        .unwrap();
+    assert!(
+        !*decisions.borrow_and_update(),
+        "bound on standby: the generation stands down"
+    );
+    assert!(
+        lease_gate().is_some_and(|gate| !gate.allows_hub()),
+        "the hub is leased now"
+    );
     let first = ended.recv().await.unwrap();
 
     *relay.lock().unwrap() = Some(true);
     published_tx.send_modify(|n| *n += 1);
-    assert!(tokio::time::timeout(limit, bound.recv()).await.expect("bounded").unwrap());
-    assert!(tokio::time::timeout(limit, first).await.expect("bounded").is_err(), "the previous client ended");
-    assert!(lease_gate().is_some_and(|gate| gate.allows_hub()), "rebound to the new relay");
+    assert!(tokio::time::timeout(limit, bound.recv())
+        .await
+        .expect("bounded")
+        .unwrap());
+    assert!(
+        tokio::time::timeout(limit, first)
+            .await
+            .expect("bounded")
+            .is_err(),
+        "the previous client ended"
+    );
+    assert!(
+        lease_gate().is_some_and(|gate| gate.allows_hub()),
+        "rebound to the new relay"
+    );
     follower.abort();
     set_lease_gate(None);
 }
@@ -553,9 +751,14 @@ async fn a_latched_standby_never_opens_a_generation_before_or_after_its_relay_is
     let relay = Arc::new(std::sync::Mutex::new(None::<bool>));
     let current = Arc::clone(&relay);
     let (bound_tx, mut bound) = tokio::sync::mpsc::unbounded_channel::<bool>();
-    let served = Arc::new(std::sync::Mutex::new(None::<Arc<tokio::sync::Mutex<Option<Generation>>>>));
+    let served = Arc::new(std::sync::Mutex::new(
+        None::<Arc<tokio::sync::Mutex<Option<Generation>>>>,
+    ));
     let serves = Arc::clone(&served);
-    let pending = Arc::new(PendingLease::new(&latched_lease(LastRole::Standby, 2), Box::new(|| false)));
+    let pending = Arc::new(PendingLease::new(
+        &latched_lease(LastRole::Standby, 2),
+        Box::new(|| false),
+    ));
 
     let followers = start_opened(
         launch,
@@ -573,22 +776,42 @@ async fn a_latched_standby_never_opens_a_generation_before_or_after_its_relay_is
         move |running, _launch| *serves.lock().unwrap() = Some(running),
     )
     .await;
-    let running = served.lock().unwrap().take().expect("control.sock was served");
+    let running = served
+        .lock()
+        .unwrap()
+        .take()
+        .expect("control.sock was served");
 
-    assert!(lease_gate().is_some_and(|gate| !gate.allows_hub()), "standby, not unleased");
+    assert!(
+        lease_gate().is_some_and(|gate| !gate.allows_hub()),
+        "standby, not unleased"
+    );
     assert!(running.lock().await.is_none());
     tokio::time::sleep(crate::daemon::supervisor_lease_client::BOOT_UNREACHABLE_AFTER * 2).await;
-    assert!(running.lock().await.is_none(), "the boot wait keeps a multi-machine standby off");
+    assert!(
+        running.lock().await.is_none(),
+        "the boot wait keeps a multi-machine standby off"
+    );
 
     *relay.lock().unwrap() = Some(false);
     published_tx.send_modify(|n| *n += 1);
     let limit = std::time::Duration::from_secs(10);
-    assert!(!tokio::time::timeout(limit, bound.recv()).await.expect("bounded").unwrap());
+    assert!(!tokio::time::timeout(limit, bound.recv())
+        .await
+        .expect("bounded")
+        .unwrap());
     tokio::time::sleep(limit).await;
 
-    assert!(lease_gate().is_some_and(|gate| !gate.allows_hub()), "the bound standby client is installed");
+    assert!(
+        lease_gate().is_some_and(|gate| !gate.allows_hub()),
+        "the bound standby client is installed"
+    );
     assert!(running.lock().await.is_none(), "no generation ever opened");
-    assert_eq!(effects.counts(), (0, 0, 0), "no flush, no pane, no generation");
+    assert_eq!(
+        effects.counts(),
+        (0, 0, 0),
+        "no flush, no pane, no generation"
+    );
     assert!(control.ops().is_empty(), "nothing was sent");
     for task in followers {
         task.abort();
@@ -608,7 +831,9 @@ async fn an_enrolled_boot_without_a_relay_client_opens_no_generation_before_a_le
     let (launch, control) = test_launch(pool, pane_config(), &effects);
     set_lease_gate(None);
     let (_published, published) = tokio::sync::watch::channel(0u64);
-    let served = Arc::new(std::sync::Mutex::new(None::<Arc<tokio::sync::Mutex<Option<Generation>>>>));
+    let served = Arc::new(std::sync::Mutex::new(
+        None::<Arc<tokio::sync::Mutex<Option<Generation>>>>,
+    ));
     let serves = Arc::clone(&served);
     let binds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let bound = Arc::clone(&binds);
@@ -616,7 +841,10 @@ async fn an_enrolled_boot_without_a_relay_client_opens_no_generation_before_a_le
     let followers = start_booted(
         launch,
         false,
-        BootLeaseFacts { enrolled: true, persisted: None },
+        BootLeaseFacts {
+            enrolled: true,
+            persisted: None,
+        },
         published,
         || None::<bool>,
         move |holder: bool, _wanted: tokio::sync::watch::Sender<bool>, _carried| {
@@ -632,12 +860,30 @@ async fn an_enrolled_boot_without_a_relay_client_opens_no_generation_before_a_le
     for task in followers {
         task.abort();
     }
-    let running = served.lock().unwrap().take().expect("control.sock was served");
+    let running = served
+        .lock()
+        .unwrap()
+        .take()
+        .expect("control.sock was served");
 
-    assert_eq!(binds.load(std::sync::atomic::Ordering::SeqCst), 0, "no relay client to bind");
-    assert!(lease_gate().is_some_and(|gate| !gate.allows_hub()), "a pending standby lease, not unleased");
-    assert!(running.lock().await.is_none(), "no generation before a lease");
-    assert_eq!(effects.counts(), (0, 0, 0), "no flush, no pane, no generation");
+    assert_eq!(
+        binds.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no relay client to bind"
+    );
+    assert!(
+        lease_gate().is_some_and(|gate| !gate.allows_hub()),
+        "a pending standby lease, not unleased"
+    );
+    assert!(
+        running.lock().await.is_none(),
+        "no generation before a lease"
+    );
+    assert_eq!(
+        effects.counts(),
+        (0, 0, 0),
+        "no flush, no pane, no generation"
+    );
     assert!(control.ops().is_empty(), "nothing was sent");
     install_holder_gate(None);
     set_lease_gate(None);
@@ -647,7 +893,10 @@ async fn an_enrolled_boot_without_a_relay_client_opens_no_generation_before_a_le
 #[tokio::test]
 async fn only_an_enrolled_or_latched_boot_holds_a_pending_lease() {
     let remote = Arc::clone(DaemonServer::new().remote_state());
-    let facts = |enrolled, persisted| BootLeaseFacts { enrolled, persisted };
+    let facts = |enrolled, persisted| BootLeaseFacts {
+        enrolled,
+        persisted,
+    };
     assert!(boot_pending_lease(facts(false, None), Arc::clone(&remote)).is_none());
     assert!(boot_pending_lease(facts(true, None), Arc::clone(&remote)).is_some());
     let latched = latched_lease(crate::daemon::supervisor_lease_role::LastRole::Standby, 2);
@@ -663,18 +912,29 @@ async fn the_boot_wait_runs_the_hub_provisionally_only_for_a_last_single_machine
         (latched_lease(LastRole::Holder, 1), true),
         (latched_lease(LastRole::Holder, 2), false),
         (latched_lease(LastRole::Standby, 1), false),
-        (crate::daemon::supervisor_lease_role::PersistedLease::default(), false),
+        (
+            crate::daemon::supervisor_lease_role::PersistedLease::default(),
+            false,
+        ),
     ] {
         let pending = Arc::new(PendingLease::new(&persisted, Box::new(|| false)));
         assert!(!pending.allows_hub(), "standby before the wait");
         let (wanted, decisions) = tokio::sync::watch::channel(false);
         let wait = tokio::spawn(provisional_after_boot_wait(Arc::clone(&pending), wanted));
-        tokio::time::sleep(crate::daemon::supervisor_lease_client::BOOT_UNREACHABLE_AFTER - std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(
+            crate::daemon::supervisor_lease_client::BOOT_UNREACHABLE_AFTER
+                - std::time::Duration::from_secs(1),
+        )
+        .await;
         assert!(!*decisions.borrow(), "nothing starts before the boot wait");
         wait.await.unwrap();
         assert_eq!(*decisions.borrow(), provisional, "{persisted:?}");
         assert_eq!(pending.allows_hub(), provisional);
-        let role = if provisional { Role::Provisional } else { Role::standby_unknown() };
+        let role = if provisional {
+            Role::Provisional
+        } else {
+            Role::standby_unknown()
+        };
         assert_eq!(pending.current_role(), role);
     }
 }
@@ -698,7 +958,10 @@ fn an_enrolled_machine_without_relay_mode_reports_why_the_lease_is_unavailable()
         Some(&restoring as &dyn LeaseGate),
         crate::supervisor_checkpoint::CheckpointState::default().status(0),
     );
-    assert!(status.lease_unavailable.is_none(), "relay mode on: the client is being restored");
+    assert!(
+        status.lease_unavailable.is_none(),
+        "relay mode on: the client is being restored"
+    );
     assert_eq!(status.role, ferryx_hub::control::LeaseRole::Standby);
 }
 
@@ -712,8 +975,9 @@ async fn a_rebind_carries_the_live_grant_and_keeps_the_holder_running() {
         deadline: std::time::SystemTime::now() + std::time::Duration::from_secs(60),
     };
     let (published_tx, published) = tokio::sync::watch::channel(0u64);
-    let (carried_tx, mut carried) =
-        tokio::sync::mpsc::unbounded_channel::<Option<crate::daemon::supervisor_lease_client::LiveGrant>>();
+    let (carried_tx, mut carried) = tokio::sync::mpsc::unbounded_channel::<
+        Option<crate::daemon::supervisor_lease_client::LiveGrant>,
+    >();
     let (wanted, decisions) = tokio::sync::watch::channel(true);
     let first: Arc<dyn LeaseGate> = Arc::new(Granted(grant));
     let (generation, first_alive) = pending_generation();
@@ -738,12 +1002,28 @@ async fn a_rebind_carries_the_live_grant_and_keeps_the_holder_running() {
     let limit = std::time::Duration::from_secs(10);
 
     published_tx.send_modify(|n| *n += 1);
-    let resumed = tokio::time::timeout(limit, carried.recv()).await.expect("bounded").unwrap();
+    let resumed = tokio::time::timeout(limit, carried.recv())
+        .await
+        .expect("bounded")
+        .unwrap();
 
-    assert_eq!(resumed, Some(grant), "the replaced client's grant was carried");
-    assert!(tokio::time::timeout(limit, first_alive).await.expect("bounded").is_err(), "the previous client ended");
+    assert_eq!(
+        resumed,
+        Some(grant),
+        "the replaced client's grant was carried"
+    );
+    assert!(
+        tokio::time::timeout(limit, first_alive)
+            .await
+            .expect("bounded")
+            .is_err(),
+        "the previous client ended"
+    );
     assert!(lease_gate().is_some_and(|gate| gate.allows_hub() && gate.live_grant() == Some(grant)));
-    assert!(*decisions.borrow(), "the holder generation was not stood down");
+    assert!(
+        *decisions.borrow(),
+        "the holder generation was not stood down"
+    );
     follower.abort();
     set_lease_gate(None);
 }
@@ -783,9 +1063,15 @@ async fn the_daemon_wire_hub_start_starts_the_stopped_hub_for_the_owner_only() {
                 frame["token"] = json!(token);
             }
             let (read_half, mut write_half) = tokio::io::split(client);
-            write_half.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+            write_half
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
             let mut line = String::new();
-            tokio::io::BufReader::new(read_half).read_line(&mut line).await.unwrap();
+            tokio::io::BufReader::new(read_half)
+                .read_line(&mut line)
+                .await
+                .unwrap();
             serving.abort();
             serde_json::from_str::<DaemonResponse>(line.trim()).unwrap()
         }
@@ -796,20 +1082,34 @@ async fn the_daemon_wire_hub_start_starts_the_stopped_hub_for_the_owner_only() {
         other => panic!("an unidentified peer's start answered {other:?}"),
     }
     assert_eq!(effects.counts().2, 0, "a refused start runs nothing");
-    assert!(ferryx_hub::control::is_stopped(&pool).await.unwrap(), "the owner's stop stands");
+    assert!(
+        ferryx_hub::control::is_stopped(&pool).await.unwrap(),
+        "the owner's stop stands"
+    );
 
     let owner = own_process_origin().await;
     assert!(matches!(owner, PeerOrigin::Process(_)), "{owner:?}");
     match exchange(Some(owner)).await {
-        DaemonResponse::SupervisorControlOk { result } => assert_eq!(result, json!({"started": true})),
+        DaemonResponse::SupervisorControlOk { result } => {
+            assert_eq!(result, json!({"started": true}))
+        }
         other => panic!("the owner's first start answered {other:?}"),
     }
     assert_eq!(effects.counts().2, 1, "one generation runs");
     assert!(running.lock().await.is_some());
-    assert!(!ferryx_hub::control::is_stopped(&pool).await.unwrap(), "the owner's stop is cleared");
+    assert!(
+        !ferryx_hub::control::is_stopped(&pool).await.unwrap(),
+        "the owner's stop is cleared"
+    );
     match exchange(Some(owner)).await {
-        DaemonResponse::SupervisorControlOk { result } => assert_eq!(result, json!({"started": false})),
+        DaemonResponse::SupervisorControlOk { result } => {
+            assert_eq!(result, json!({"started": false}))
+        }
         other => panic!("the owner's second start answered {other:?}"),
     }
-    assert_eq!(effects.counts().2, 1, "an already running hub is not started again");
+    assert_eq!(
+        effects.counts().2,
+        1,
+        "an already running hub is not started again"
+    );
 }

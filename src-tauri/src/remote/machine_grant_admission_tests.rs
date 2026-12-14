@@ -107,7 +107,10 @@ fn seed_account(
 
 /// Issue one real grant for `scope` and return the pairing token the account service minted,
 /// after the sealed offer has been opened and applied by the daemon's own sink.
-pub(crate) async fn issue_and_apply(auth: &crate::remote::AuthManager, scope: AccountGrantScope) -> String {
+pub(crate) async fn issue_and_apply(
+    auth: &crate::remote::AuthManager,
+    scope: AccountGrantScope,
+) -> String {
     use crate::account::service::{issue_grant, AccountState};
 
     let relay_origin = stub_relay().await;

@@ -10,8 +10,8 @@ mod audio_playback;
 mod clipboard;
 mod clock;
 pub mod error;
-pub mod frame_queue;
 mod frame_jpeg;
+pub mod frame_queue;
 mod input;
 pub mod latency;
 #[cfg(feature = "agent")]

@@ -334,8 +334,8 @@ pub fn keeper_service_with_label(
         env("HOME").as_deref(),
     )
     .ok_or(KeeperServiceError::NoServicePaths)?;
-    let log_dir = keeper_log_dir_for(env("HOME").as_deref())
-        .ok_or(KeeperServiceError::NoServicePaths)?;
+    let log_dir =
+        keeper_log_dir_for(env("HOME").as_deref()).ok_or(KeeperServiceError::NoServicePaths)?;
     Ok(KeeperService {
         label: label.to_string(),
         plist_path,
@@ -476,9 +476,8 @@ pub fn write_keeper_launchd_plist(
     run_at_load: bool,
 ) -> Result<bool, KeeperServiceError> {
     let content = service.render(executable_path, run_at_load);
-    generation::write_plist_if_changed(&content, &service.log_dir, &service.plist_path).map_err(
-        |detail| KeeperServiceError::Write { detail },
-    )
+    generation::write_plist_if_changed(&content, &service.log_dir, &service.plist_path)
+        .map_err(|detail| KeeperServiceError::Write { detail })
 }
 
 /// `$FERRYX_KEEPER_DIR`, else `$HOME/.ferryx/keeper`: the same rule and the same precedence as
@@ -646,7 +645,10 @@ pub fn resolve_keeper_generation(
     compatible: impl Fn(&KeeperGeneration) -> Result<(), KeeperIncompatibility>,
 ) -> Result<KeeperGeneration, KeeperServiceError> {
     let generations = generations_in(root)?;
-    let installed: Vec<String> = generations.iter().map(|g| g.version().to_string()).collect();
+    let installed: Vec<String> = generations
+        .iter()
+        .map(|g| g.version().to_string())
+        .collect();
     let mut rejected = Vec::new();
     for candidate in generations {
         match compatible(&candidate) {
@@ -760,10 +762,11 @@ pub fn install_keeper_generation(
             version: version.to_string(),
         });
     }
-    let incoming = fs::read(source_binary).map_err(|error| KeeperServiceError::SourceUnreadable {
-        path: source_binary.display().to_string(),
-        detail: error.to_string(),
-    })?;
+    let incoming =
+        fs::read(source_binary).map_err(|error| KeeperServiceError::SourceUnreadable {
+            path: source_binary.display().to_string(),
+            detail: error.to_string(),
+        })?;
     // Taken before the existence check: the check and the publish are one decision, and an
     // unlocked pair lets two installers both observe "absent" and both try to publish.
     let _lock = InstallLock::acquire(root)?;
@@ -825,19 +828,17 @@ pub fn install_keeper_generation(
         // makes that unreachable inside this process family, but the publish is still written to
         // be safe against a writer that does not take it. Identical bytes are the same no-op the
         // read would have returned; different bytes are the immutable-generation refusal.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            match fs::read(&binary) {
-                Ok(existing) if existing == incoming => {
-                    return Ok(KeeperInstallOutcome::AlreadyPresent(generation))
-                }
-                _ => {
-                    return Err(KeeperServiceError::GenerationImmutable {
-                        version: version.to_string(),
-                        dir: dir.display().to_string(),
-                    })
-                }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => match fs::read(&binary) {
+            Ok(existing) if existing == incoming => {
+                return Ok(KeeperInstallOutcome::AlreadyPresent(generation))
             }
-        }
+            _ => {
+                return Err(KeeperServiceError::GenerationImmutable {
+                    version: version.to_string(),
+                    dir: dir.display().to_string(),
+                })
+            }
+        },
         Err(error) => {
             return Err(KeeperServiceError::Install {
                 detail: format!("cannot plant {}: {error}", binary.display()),
@@ -845,11 +846,13 @@ pub fn install_keeper_generation(
         }
     }
     if let Some(digest) = digest {
-        fs::write(dir.join(DIGEST_NAME), format!("{}\n", digest.trim().to_ascii_lowercase())).map_err(
-            |error| KeeperServiceError::Install {
-                detail: format!("cannot record the digest in {}: {error}", dir.display()),
-            },
-        )?;
+        fs::write(
+            dir.join(DIGEST_NAME),
+            format!("{}\n", digest.trim().to_ascii_lowercase()),
+        )
+        .map_err(|error| KeeperServiceError::Install {
+            detail: format!("cannot record the digest in {}: {error}", dir.display()),
+        })?;
     }
     Ok(KeeperInstallOutcome::Installed(generation))
 }
@@ -877,9 +880,8 @@ struct InstallLock {
 impl InstallLock {
     fn acquire(root: &Path) -> Result<Self, KeeperServiceError> {
         let fail = |detail: String| KeeperServiceError::Install { detail };
-        fs::create_dir_all(root).map_err(|error| {
-            fail(format!("cannot create {}: {error}", root.display()))
-        })?;
+        fs::create_dir_all(root)
+            .map_err(|error| fail(format!("cannot create {}: {error}", root.display())))?;
         let path = root.join(INSTALL_LOCK_NAME);
         let file = fs::OpenOptions::new()
             .create(true)
@@ -946,7 +948,9 @@ pub fn prune_keeper_generations(
     for (index, generation) in generations.iter().enumerate() {
         let inside_window = index < RETAINED_GENERATIONS;
         let sessions = occupied(generation);
-        let referenced = keep_programs.iter().any(|program| same_path(program, &generation.binary()));
+        let referenced = keep_programs
+            .iter()
+            .any(|program| same_path(program, &generation.binary()));
         if inside_window || sessions > 0 || referenced {
             if sessions > 0 && !inside_window {
                 report.preserved_occupied.push(generation.version.clone());
@@ -1110,7 +1114,10 @@ pub enum KeeperRollbackRefusal {
         "refusing to roll back to {target_version}: {unknown} live session(s) report an owner label \
          this build does not recognize, so keeper ownership cannot be ruled out"
     )]
-    OwnershipUnknown { target_version: String, unknown: usize },
+    OwnershipUnknown {
+        target_version: String,
+        unknown: usize,
+    },
     #[error(
         "refusing to roll back to {target_version}: the oldest safe rollback version is \
          {oldest_safe_rollback}"
@@ -1288,9 +1295,15 @@ mod tests {
         let plist = generate_keeper_launchd_plist(PLIST_LABEL, executable, log_dir, true);
 
         assert_eq!(program_arguments(&plist), vec![executable.to_string()]);
-        assert!(plist.contains(executable), "the generation's binary is the program");
+        assert!(
+            plist.contains(executable),
+            "the generation's binary is the program"
+        );
         assert!(!plist.contains("--daemon-crash-supervisor"));
-        assert!(!plist.contains("--daemon"), "the daemon is never the keeper's program");
+        assert!(
+            !plist.contains("--daemon"),
+            "the daemon is never the keeper's program"
+        );
         assert!(
             !plist.contains("--socket"),
             "the endpoint stays derived from the runtime, never frozen into argv"
@@ -1317,7 +1330,11 @@ mod tests {
         assert_ne!(QA_PLIST_LABEL, PLIST_LABEL);
         assert_ne!(QA_PLIST_LABEL, launchd::PLIST_LABEL);
         assert_ne!(PLIST_LABEL, launchd::PLIST_LABEL, "one job, one label");
-        assert_ne!(PLIST_PATH_ENV, launchd::PLIST_PATH_ENV, "one override, one plist");
+        assert_ne!(
+            PLIST_PATH_ENV,
+            launchd::PLIST_PATH_ENV,
+            "one override, one plist"
+        );
 
         let home = OsStr::new("/Users/someone");
         let production = keeper_plist_path_for(PLIST_LABEL, None, Some(home)).expect("production");
@@ -1360,13 +1377,19 @@ mod tests {
         let daemon_paths = standard_paths(&daemon);
         let keeper_paths = standard_paths(&keeper);
 
-        assert!(keeper_paths.iter().all(|path| path.contains("keeper.")), "{keeper_paths:?}");
+        assert!(
+            keeper_paths.iter().all(|path| path.contains("keeper.")),
+            "{keeper_paths:?}"
+        );
         assert!(
             keeper_paths.iter().all(|path| !path.contains("daemon.")),
             "a keeper must never write into the daemon's capture file: {keeper_paths:?}"
         );
         for path in &keeper_paths {
-            assert!(!daemon_paths.contains(path), "{path} is shared with the daemon");
+            assert!(
+                !daemon_paths.contains(path),
+                "{path} is shared with the daemon"
+            );
         }
         assert_ne!(keeper_paths, daemon_paths);
     }
@@ -1380,10 +1403,7 @@ mod tests {
             log_dir: dir.path().join("logs"),
             environment: Vec::new(),
         };
-        let executable = dir
-            .path()
-            .join(".ferryx/keeper/0.4.0")
-            .join(BINARY_NAME);
+        let executable = dir.path().join(".ferryx/keeper/0.4.0").join(BINARY_NAME);
 
         assert!(write_keeper_launchd_plist(&service, &executable, true).unwrap());
         assert!(
@@ -1400,7 +1420,9 @@ mod tests {
             write_keeper_launchd_plist(&service, &next, true).unwrap(),
             "a new generation rewrites the job"
         );
-        assert!(fs::read_to_string(&service.plist_path).unwrap().contains("0.5.0"));
+        assert!(fs::read_to_string(&service.plist_path)
+            .unwrap()
+            .contains("0.5.0"));
     }
 
     #[test]
@@ -1429,7 +1451,10 @@ mod tests {
         let production = keeper_service_with_label(PLIST_LABEL, false, false, &env)
             .expect("a real runtime installs the production label");
         assert_eq!(production.label, PLIST_LABEL);
-        assert!(production.environment.is_empty(), "a production job forwards no environment");
+        assert!(
+            production.environment.is_empty(),
+            "a production job forwards no environment"
+        );
     }
 
     #[test]
@@ -1479,9 +1504,14 @@ mod tests {
             ("FERRYX_RUNTIME_DIR", "/tmp/fx-run/runtime"),
             ("FERRYX_DATA_DIR", "/tmp/fx-run/data"),
         ]);
-        let private = keeper_service_with_label("com.ferryx.qa.supervisor-abc123", true, true, &env)
-            .expect("a private label is usable in an isolated runtime");
-        assert!(is_private_label(&private.label), "{} must be private", private.label);
+        let private =
+            keeper_service_with_label("com.ferryx.qa.supervisor-abc123", true, true, &env)
+                .expect("a private label is usable in an isolated runtime");
+        assert!(
+            is_private_label(&private.label),
+            "{} must be private",
+            private.label
+        );
         assert_eq!(
             private.environment,
             vec![
@@ -1521,7 +1551,11 @@ mod tests {
 
         let newest = resolve_keeper_generation(&root, accept_installed_generation)
             .expect("a compatible generation exists");
-        assert_eq!(newest.version(), "0.10.0", "versions sort numerically, not lexically");
+        assert_eq!(
+            newest.version(),
+            "0.10.0",
+            "versions sort numerically, not lexically"
+        );
         assert_eq!(newest.binary(), root.join("0.10.0").join(BINARY_NAME));
 
         let older = resolve_keeper_generation(&root, |generation| {
@@ -1538,7 +1572,10 @@ mod tests {
         })
         .expect("an older compatible generation is a valid answer");
         assert_eq!(older.version(), "0.2.0");
-        assert!(root.join("0.10.0").exists(), "the incompatible keeper is preserved");
+        assert!(
+            root.join("0.10.0").exists(),
+            "the incompatible keeper is preserved"
+        );
         assert!(root.join("0.1.0").exists() && root.join("0.2.0").exists());
     }
 
@@ -1569,7 +1606,10 @@ mod tests {
             }
             other => panic!("expected a typed incompatibility, got {other:?}"),
         }
-        assert!(root.join("0.1.0").is_dir(), "nothing is deleted by resolution");
+        assert!(
+            root.join("0.1.0").is_dir(),
+            "nothing is deleted by resolution"
+        );
 
         let empty = dir.path().join("absent-tree");
         assert!(matches!(
@@ -1620,7 +1660,8 @@ mod tests {
         let root = dir.path().join("keeper");
         let built = source(dir.path(), b"binary-one");
 
-        let first = install_keeper_generation(&root, "2026.1115.1", &built, Some("abc123")).unwrap();
+        let first =
+            install_keeper_generation(&root, "2026.1115.1", &built, Some("abc123")).unwrap();
         assert!(matches!(first, KeeperInstallOutcome::Installed(_)));
         assert_eq!(
             fs::read(root.join("2026.1115.1").join(BINARY_NAME)).unwrap(),
@@ -1637,7 +1678,10 @@ mod tests {
         fs::write(&built, b"binary-two").unwrap();
         let refused = install_keeper_generation(&root, "2026.1115.1", &built, None)
             .expect_err("a generation is immutable");
-        assert!(matches!(refused, KeeperServiceError::GenerationImmutable { .. }));
+        assert!(matches!(
+            refused,
+            KeeperServiceError::GenerationImmutable { .. }
+        ));
         assert_eq!(
             fs::read(root.join("2026.1115.1").join(BINARY_NAME)).unwrap(),
             b"binary-one",
@@ -1674,7 +1718,10 @@ mod tests {
                 "0.1.0".to_string()
             ]
         );
-        assert!(root.join("0.1.0").exists(), "an occupied generation is never deleted");
+        assert!(
+            root.join("0.1.0").exists(),
+            "an occupied generation is never deleted"
+        );
         assert!(!root.join("0.2.0").exists());
 
         let free_now = prune_keeper_generations(&root, &[], |_| 0).unwrap();
@@ -1729,7 +1776,10 @@ mod tests {
             root.join("2026.1116.1").join(BINARY_NAME),
             "the job runs the new immutable generation"
         );
-        assert!(!root.join("2026.1114.1").exists(), "retention prunes past the window");
+        assert!(
+            !root.join("2026.1114.1").exists(),
+            "retention prunes past the window"
+        );
         assert!(!root.join("2026.1114.2").exists());
         assert!(root.join("2026.1115.1").exists());
         assert!(root.join("2026.1115.2").exists());
@@ -1745,7 +1795,10 @@ mod tests {
         )
         .expect("a second start is a no-op");
         assert!(!repeat.installed);
-        assert!(!repeat.plist_rewritten, "an unchanged plist is not rewritten");
+        assert!(
+            !repeat.plist_rewritten,
+            "an unchanged plist is not rewritten"
+        );
     }
 
     #[test]
@@ -1780,7 +1833,11 @@ mod tests {
             other => panic!("expected an occupancy refusal, got {other:?}"),
         }
 
-        let expected = root.join("2026.1115.1").join(BINARY_NAME).to_string_lossy().into_owned();
+        let expected = root
+            .join("2026.1115.1")
+            .join(BINARY_NAME)
+            .to_string_lossy()
+            .into_owned();
         let plist = fs::read_to_string(&service.plist_path).unwrap();
         assert_eq!(
             generation::plist_program(&plist),
@@ -1809,7 +1866,10 @@ mod tests {
             SessionOwnership::from_owner_labels(Vec::<String>::new()),
             SessionOwnership::default()
         );
-        assert_eq!(SessionOwnership::from_owner_labels(["keeper", "???"]).unknown, 1);
+        assert_eq!(
+            SessionOwnership::from_owner_labels(["keeper", "???"]).unknown,
+            1
+        );
     }
 
     #[test]
@@ -1828,7 +1888,10 @@ mod tests {
                 keeper_owned,
             } => {
                 assert_eq!(target_version, "2026.1115.1");
-                assert_eq!(*keeper_owned, 1, "the count names keeper-owned sessions only");
+                assert_eq!(
+                    *keeper_owned, 1,
+                    "the count names keeper-owned sessions only"
+                );
             }
             other => panic!("expected a keeper-ownership refusal, got {other:?}"),
         }
@@ -1841,7 +1904,10 @@ mod tests {
             Ok(()),
             "direct-owned sessions never block a rollback"
         );
-        assert_eq!(rollback_refusal_message(pre_keeper, direct_only, None), None);
+        assert_eq!(
+            rollback_refusal_message(pre_keeper, direct_only, None),
+            None
+        );
 
         let after_the_keeper_session_ends = SessionOwnership::from_owner_labels(["daemon"]);
         assert_eq!(
@@ -1858,7 +1924,11 @@ mod tests {
             supports_keeper: true,
         };
         assert_eq!(
-            rollback_gate(keeper_capable, SessionOwnership::default(), Some("2026.1116.1")),
+            rollback_gate(
+                keeper_capable,
+                SessionOwnership::default(),
+                Some("2026.1116.1")
+            ),
             Err(KeeperRollbackRefusal::OlderThanSafeRollback {
                 target_version: "2026.1115.1".to_string(),
                 oldest_safe_rollback: "2026.1116.1".to_string(),
@@ -1871,7 +1941,11 @@ mod tests {
             supports_keeper: true,
         };
         assert_eq!(
-            rollback_gate(at_the_floor, SessionOwnership::default(), Some("2026.1116.1")),
+            rollback_gate(
+                at_the_floor,
+                SessionOwnership::default(),
+                Some("2026.1116.1")
+            ),
             Ok(())
         );
 
@@ -1912,8 +1986,8 @@ mod tests {
             }),
             "an unreadable floor must not be skipped: skipping it admits every older build"
         );
-        let message =
-            rollback_refusal_message(target, SessionOwnership::default(), Some("keeper")).expect("a message");
+        let message = rollback_refusal_message(target, SessionOwnership::default(), Some("keeper"))
+            .expect("a message");
         assert!(message.contains("\"keeper\""), "{message}");
     }
 
@@ -1928,7 +2002,9 @@ mod tests {
         let refused = install_keeper_generation(&root, "2026.1116.1", &built, None)
             .expect_err("an uninspectable generation is never overwritten");
         match refused {
-            KeeperServiceError::ExistingUnreadable { version, .. } => assert_eq!(version, "2026.1116.1"),
+            KeeperServiceError::ExistingUnreadable { version, .. } => {
+                assert_eq!(version, "2026.1116.1")
+            }
             other => panic!("expected an unreadable-generation refusal, got {other:?}"),
         }
     }
@@ -1941,10 +2017,13 @@ mod tests {
         fs::create_dir_all(service.plist_path.clone()).unwrap();
         let built = source(dir.path(), b"binary");
 
-        let refused = ensure_keeper_service(&service, &root, "2026.1116.1", &built, None, &|_| 0, true)
-            .expect_err("an unreadable plist must not be treated as absent");
+        let refused =
+            ensure_keeper_service(&service, &root, "2026.1116.1", &built, None, &|_| 0, true)
+                .expect_err("an unreadable plist must not be treated as absent");
         match refused {
-            KeeperServiceError::PlistUnreadable { path, .. } => assert_eq!(path, service.plist_path.display().to_string()),
+            KeeperServiceError::PlistUnreadable { path, .. } => {
+                assert_eq!(path, service.plist_path.display().to_string())
+            }
             other => panic!("expected an unreadable-plist refusal, got {other:?}"),
         }
         assert!(
@@ -1972,7 +2051,14 @@ mod tests {
             assert!(!is_safe_version(escaped), "{escaped:?} must be refused");
         }
         // A suffix made of semver characters is still a version.
-        for accepted in ["1.2.3", "0.4.0", "1.2.3-pre", "1.2.3-pre.1", "1.2.3+build.5", "2026.1115.1"] {
+        for accepted in [
+            "1.2.3",
+            "0.4.0",
+            "1.2.3-pre",
+            "1.2.3-pre.1",
+            "1.2.3+build.5",
+            "2026.1115.1",
+        ] {
             assert!(is_safe_version(accepted), "{accepted:?} must be accepted");
         }
         // A non-numeric core is not a version, whatever else is true of it.
@@ -2017,7 +2103,10 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.contains(".partial"))
             .collect();
-        assert!(leftovers.is_empty(), "no staging file survives a publish: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "no staging file survives a publish: {leftovers:?}"
+        );
         assert_eq!(
             fs::read(root.join("1.0.0").join(BINARY_NAME)).unwrap(),
             b"binary-bytes".to_vec()
@@ -2041,7 +2130,9 @@ mod tests {
             Err(KeeperServiceError::GenerationImmutable { version, .. }) => {
                 assert_eq!(version, "1.0.0")
             }
-            other => panic!("different bytes at a published version must be refused, got {other:?}"),
+            other => {
+                panic!("different bytes at a published version must be refused, got {other:?}")
+            }
         }
         assert_eq!(
             fs::read(root.join("1.0.0").join(BINARY_NAME)).unwrap(),

@@ -132,7 +132,12 @@ pub fn random_state() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub fn google_authorize_url(client_id: &str, redirect_uri: &str, pkce_challenge: &str, state: &str) -> String {
+pub fn google_authorize_url(
+    client_id: &str,
+    redirect_uri: &str,
+    pkce_challenge: &str,
+    state: &str,
+) -> String {
     let mut url = url::Url::parse(GOOGLE_AUTHORIZE_URL).expect("static URL");
     url.query_pairs_mut()
         .append_pair("client_id", client_id)
@@ -215,13 +220,19 @@ pub async fn ms_start_device(http: &dyn HttpClient, client_id: &str) -> Result<D
 }
 
 /// Polls until the owner finishes the device sign-in, it is declined, or the code expires.
-pub async fn ms_poll_device(http: &dyn HttpClient, client_id: &str, device: &DeviceCode) -> Result<Tokens> {
+pub async fn ms_poll_device(
+    http: &dyn HttpClient,
+    client_id: &str,
+    device: &DeviceCode,
+) -> Result<Tokens> {
     let mut interval = device.interval_secs.max(1);
     let deadline = tokio::time::Instant::now() + StdDuration::from_secs(device.expires_in_secs);
     loop {
         tokio::time::sleep(StdDuration::from_secs(interval)).await;
         if tokio::time::Instant::now() > deadline {
-            return Err(CalendarError::Auth("the device code expired before sign-in finished".into()));
+            return Err(CalendarError::Auth(
+                "the device code expired before sign-in finished".into(),
+            ));
         }
         match post_token(
             http,
@@ -245,12 +256,15 @@ pub async fn ms_poll_device(http: &dyn HttpClient, client_id: &str, device: &Dev
 }
 
 /// New tokens for `secret`'s refresh token at `kind`'s token endpoint.
-pub async fn refresh(http: &dyn HttpClient, kind: ProviderKind, secret: &OAuthSecret) -> Result<Tokens> {
-    let refresh_token = secret
-        .tokens
-        .refresh_token
-        .clone()
-        .ok_or_else(|| CalendarError::Auth("no refresh token is stored; connect again".into()))?;
+pub async fn refresh(
+    http: &dyn HttpClient,
+    kind: ProviderKind,
+    secret: &OAuthSecret,
+) -> Result<Tokens> {
+    let refresh_token =
+        secret.tokens.refresh_token.clone().ok_or_else(|| {
+            CalendarError::Auth("no refresh token is stored; connect again".into())
+        })?;
     let client_secret = secret.client_secret.clone().unwrap_or_default();
     let (url, pairs): (&str, Vec<(&str, &str)>) = match kind {
         ProviderKind::Google => (
@@ -272,7 +286,9 @@ pub async fn refresh(http: &dyn HttpClient, kind: ProviderKind, secret: &OAuthSe
             ],
         ),
         other => {
-            return Err(CalendarError::Invalid(format!("{other} has no OAuth tokens")));
+            return Err(CalendarError::Invalid(format!(
+                "{other} has no OAuth tokens"
+            )));
         }
     };
     match post_token(http, url, &pairs).await? {
@@ -295,13 +311,19 @@ impl TokenKeeper {
         let raw = self
             .secrets
             .load(&secret_account(&self.connection_id))?
-            .ok_or_else(|| CalendarError::NotConnected(format!("{} has no stored sign-in", self.connection_id)))?;
-        serde_json::from_slice(&raw).map_err(|_| CalendarError::Auth("the stored sign-in is unreadable; connect again".into()))
+            .ok_or_else(|| {
+                CalendarError::NotConnected(format!("{} has no stored sign-in", self.connection_id))
+            })?;
+        serde_json::from_slice(&raw).map_err(|_| {
+            CalendarError::Auth("the stored sign-in is unreadable; connect again".into())
+        })
     }
 
     pub fn save(&self, secret: &OAuthSecret) -> Result<()> {
-        self.secrets
-            .store(&secret_account(&self.connection_id), &serde_json::to_vec(secret)?)
+        self.secrets.store(
+            &secret_account(&self.connection_id),
+            &serde_json::to_vec(secret)?,
+        )
     }
 
     pub async fn access_token(&self) -> Result<String> {
@@ -320,14 +342,19 @@ const LOOPBACK_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\">
 /// Runs one loopback redirect: binds `127.0.0.1:0`, asks `open` for the authorize URL for that
 /// redirect URI (`open` shows it to the owner), and returns the `code` of the first redirect whose `state`
 /// matches the URL's. Other requests (a favicon) are answered 404 and ignored.
-pub async fn loopback_code(timeout: StdDuration, open: impl FnOnce(&str) -> String) -> Result<String> {
+pub async fn loopback_code(
+    timeout: StdDuration,
+    open: impl FnOnce(&str) -> String,
+) -> Result<String> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}/");
     let authorize = open(&redirect_uri);
-    let expected_state = url::Url::parse(&authorize)
-        .ok()
-        .and_then(|url| url.query_pairs().find(|(k, _)| k == "state").map(|(_, v)| v.into_owned()));
+    let expected_state = url::Url::parse(&authorize).ok().and_then(|url| {
+        url.query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+    });
     let wait = async {
         loop {
             let (mut socket, _) = listener.accept().await?;
@@ -343,12 +370,23 @@ pub async fn loopback_code(timeout: StdDuration, open: impl FnOnce(&str) -> Stri
             let parsed = url::Url::parse(&format!("http://127.0.0.1{target}")).ok();
             let query: Vec<(String, String)> = parsed
                 .as_ref()
-                .map(|url| url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect())
+                .map(|url| {
+                    url.query_pairs()
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect()
+                })
                 .unwrap_or_default();
-            let get = |name: &str| query.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+            let get = |name: &str| {
+                query
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+            };
             if get("code").is_none() && get("error").is_none() {
                 let _ = socket
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
                     .await;
                 continue;
             }
@@ -361,7 +399,9 @@ pub async fn loopback_code(timeout: StdDuration, open: impl FnOnce(&str) -> Stri
                 return Err(CalendarError::Auth(format!("sign-in was refused: {error}")));
             }
             if expected_state.is_some() && get("state") != expected_state {
-                return Err(CalendarError::Auth("the sign-in redirect carried another state".into()));
+                return Err(CalendarError::Auth(
+                    "the sign-in redirect carried another state".into(),
+                ));
             }
             return get("code").ok_or_else(|| CalendarError::Auth("no code".into()));
         }
@@ -392,28 +432,58 @@ mod tests {
     fn google_url_carries_pkce_and_offline_access() {
         let url = google_authorize_url("cid", "http://127.0.0.1:5000/", "chal", "st");
         assert!(url.starts_with(GOOGLE_AUTHORIZE_URL));
-        for part in ["client_id=cid", "code_challenge=chal", "code_challenge_method=S256", "access_type=offline", "state=st"] {
+        for part in [
+            "client_id=cid",
+            "code_challenge=chal",
+            "code_challenge_method=S256",
+            "access_type=offline",
+            "state=st",
+        ] {
             assert!(url.contains(part), "{url}");
         }
     }
 
     #[tokio::test]
     async fn google_exchange_reads_tokens() {
-        let http = FixtureHttp::new().on("POST", GOOGLE_TOKEN_URL, 200, include_str!("../tests/fixtures/google_token.json"));
-        let tokens = google_exchange(&http, "cid", "sec", "code", "ver", "http://127.0.0.1:1/").await.unwrap();
+        let http = FixtureHttp::new().on(
+            "POST",
+            GOOGLE_TOKEN_URL,
+            200,
+            include_str!("../tests/fixtures/google_token.json"),
+        );
+        let tokens = google_exchange(&http, "cid", "sec", "code", "ver", "http://127.0.0.1:1/")
+            .await
+            .unwrap();
         assert_eq!(tokens.access_token, "ya29.fresh");
         assert_eq!(tokens.refresh_token.as_deref(), Some("1//refresh"));
         let body = http.requests()[0].body_text();
-        assert!(body.contains("code_verifier=ver") && body.contains("grant_type=authorization_code"));
+        assert!(
+            body.contains("code_verifier=ver") && body.contains("grant_type=authorization_code")
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn device_flow_waits_through_pending_and_slow_down() {
         let http = FixtureHttp::new()
-            .on("POST", MS_DEVICE_URL, 200, include_str!("../tests/fixtures/ms_device.json"))
-            .once("POST", MS_TOKEN_URL, 400, r#"{"error":"authorization_pending"}"#)
+            .on(
+                "POST",
+                MS_DEVICE_URL,
+                200,
+                include_str!("../tests/fixtures/ms_device.json"),
+            )
+            .once(
+                "POST",
+                MS_TOKEN_URL,
+                400,
+                r#"{"error":"authorization_pending"}"#,
+            )
             .once("POST", MS_TOKEN_URL, 400, r#"{"error":"slow_down"}"#)
-            .on("POST", MS_TOKEN_URL, 200, r#"{"access_token":"eyJ.ms","refresh_token":"M.r","expires_in":3600}"#);
+            .on(
+                "POST",
+                MS_TOKEN_URL,
+                200,
+                r#"{"access_token":"eyJ.ms","refresh_token":"M.r","expires_in":3600}"#,
+            );
         let device = ms_start_device(&http, "ms-cid").await.unwrap();
         assert_eq!(device.user_code, "ABCD-EFGH");
         assert_eq!(device.interval_secs, 5);
@@ -426,7 +496,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn device_flow_reports_a_decline() {
-        let http = FixtureHttp::new().on("POST", MS_TOKEN_URL, 400, r#"{"error":"authorization_declined","error_description":"no"}"#);
+        let http = FixtureHttp::new().on(
+            "POST",
+            MS_TOKEN_URL,
+            400,
+            r#"{"error":"authorization_declined","error_description":"no"}"#,
+        );
         let device = DeviceCode {
             user_code: "u".into(),
             verification_uri: "https://microsoft.com/devicelogin".into(),
@@ -434,13 +509,21 @@ mod tests {
             interval_secs: 1,
             expires_in_secs: 60,
         };
-        assert!(matches!(ms_poll_device(&http, "c", &device).await, Err(CalendarError::Auth(_))));
+        assert!(matches!(
+            ms_poll_device(&http, "c", &device).await,
+            Err(CalendarError::Auth(_))
+        ));
     }
 
     #[tokio::test]
     async fn an_expired_token_is_refreshed_and_stored_back() {
         let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
-        let http = Arc::new(FixtureHttp::new().on("POST", GOOGLE_TOKEN_URL, 200, r#"{"access_token":"new","expires_in":3600}"#));
+        let http = Arc::new(FixtureHttp::new().on(
+            "POST",
+            GOOGLE_TOKEN_URL,
+            200,
+            r#"{"access_token":"new","expires_in":3600}"#,
+        ));
         let keeper = TokenKeeper {
             kind: ProviderKind::Google,
             connection_id: "google-1".into(),
@@ -461,7 +544,11 @@ mod tests {
         assert_eq!(keeper.access_token().await.unwrap(), "new");
         let stored = keeper.load().unwrap();
         assert_eq!(stored.tokens.access_token, "new");
-        assert_eq!(stored.tokens.refresh_token.as_deref(), Some("r1"), "the refresh token is kept");
+        assert_eq!(
+            stored.tokens.refresh_token.as_deref(),
+            Some("r1"),
+            "the refresh token is kept"
+        );
         // Fresh now: no second refresh.
         assert_eq!(keeper.access_token().await.unwrap(), "new");
         assert_eq!(http.requests().len(), 1);
@@ -475,9 +562,17 @@ mod tests {
             format!("https://accounts.example/auth?state=s1&redirect_uri={redirect}")
         }));
         let redirect = rx.await.unwrap();
-        let port: u16 = redirect.trim_end_matches('/').rsplit(':').next().unwrap().parse().unwrap();
+        let port: u16 = redirect
+            .trim_end_matches('/')
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
         for path in ["/favicon.ico", "/?code=abc&state=s1"] {
-            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
             stream
                 .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
                 .await

@@ -71,13 +71,19 @@ impl KeyStore for Unsupported {
         "unsupported"
     }
     fn load(&self, _account: &str) -> Result<Option<Vec<u8>>, KeystoreError> {
-        Err(KeystoreError::Unavailable("this platform has no supported OS keystore".into()))
+        Err(KeystoreError::Unavailable(
+            "this platform has no supported OS keystore".into(),
+        ))
     }
     fn store(&self, _account: &str, _secret: &[u8]) -> Result<(), KeystoreError> {
-        Err(KeystoreError::Unavailable("this platform has no supported OS keystore".into()))
+        Err(KeystoreError::Unavailable(
+            "this platform has no supported OS keystore".into(),
+        ))
     }
     fn delete(&self, _account: &str) -> Result<(), KeystoreError> {
-        Err(KeystoreError::Unavailable("this platform has no supported OS keystore".into()))
+        Err(KeystoreError::Unavailable(
+            "this platform has no supported OS keystore".into(),
+        ))
     }
 }
 
@@ -104,7 +110,9 @@ impl KeyStore for MemoryKeyStore {
         if let Some(reason) = &self.unavailable {
             return Err(KeystoreError::Unavailable(reason.clone()));
         }
-        self.slots.lock().insert(account.to_string(), secret.to_vec());
+        self.slots
+            .lock()
+            .insert(account.to_string(), secret.to_vec());
         Ok(())
     }
     fn delete(&self, account: &str) -> Result<(), KeystoreError> {

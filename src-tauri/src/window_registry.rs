@@ -71,7 +71,11 @@ impl WindowRegistry {
             }
             None => None,
         };
-        if inner.viewers.get(session_id).is_some_and(BTreeSet::is_empty) {
+        if inner
+            .viewers
+            .get(session_id)
+            .is_some_and(BTreeSet::is_empty)
+        {
             inner.viewers.remove(session_id);
         }
         if let Some(next) = next {
@@ -334,7 +338,9 @@ mod tests {
         assert_eq!(registry.focused().as_deref(), Some("main"));
     }
 
-    fn two_window_app(managed: bool) -> (tauri::App<tauri::test::MockRuntime>, MockWindow, MockWindow) {
+    fn two_window_app(
+        managed: bool,
+    ) -> (tauri::App<tauri::test::MockRuntime>, MockWindow, MockWindow) {
         let mut builder = tauri::test::mock_builder();
         if managed {
             builder = builder.manage(WindowRegistry::default());
@@ -361,9 +367,18 @@ mod tests {
         record_owner(handle, "s-ws", "ws-test");
         record_owner(handle, "s-gone", "ws-closed");
 
-        assert_eq!(window_for_session(handle, "s-ws").unwrap().label(), "ws-test");
-        assert_eq!(window_for_session(handle, "s-unknown").unwrap().label(), "main");
-        assert_eq!(window_for_session(handle, "s-gone").unwrap().label(), "main");
+        assert_eq!(
+            window_for_session(handle, "s-ws").unwrap().label(),
+            "ws-test"
+        );
+        assert_eq!(
+            window_for_session(handle, "s-unknown").unwrap().label(),
+            "main"
+        );
+        assert_eq!(
+            window_for_session(handle, "s-gone").unwrap().label(),
+            "main"
+        );
 
         release_owner(handle, "s-ws");
         assert_eq!(window_for_session(handle, "s-ws").unwrap().label(), "main");
@@ -424,7 +439,10 @@ mod tests {
 
         emit_to_session_owner(handle, "s-ws", "registry-test-event", "owned").unwrap();
         assert_eq!(ws_events.try_recv().unwrap(), "\"owned\"");
-        assert!(main_events.try_recv().is_err(), "main must not receive ws-test's session event");
+        assert!(
+            main_events.try_recv().is_err(),
+            "main must not receive ws-test's session event"
+        );
 
         // No known owner: unchanged broadcast.
         emit_to_session_owner(handle, "s-unknown", "registry-test-event", "all").unwrap();

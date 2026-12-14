@@ -22,7 +22,10 @@ use crate::cloud_host::{CreateSandbox, SandboxState};
 
 /// Read `run interval` out of `launchctl print` for the job.
 fn printed_interval(target: &str) -> Option<u64> {
-    let output = std::process::Command::new("launchctl").args(["print", target]).output().ok()?;
+    let output = std::process::Command::new("launchctl")
+        .args(["print", target])
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -55,7 +58,9 @@ async fn launchd_acceptance_the_job_loads_with_interval_300_and_leaves_with_the_
     // temp directory, so the operator's `~/Library/LaunchAgents` is never written.
     let root = tempfile::tempdir().expect("a temp home for the reaper artifacts");
     let home = root.path().to_path_buf();
-    let plist = home.join("LaunchAgents").join("dev.ferryx.cloud-reaper.plist");
+    let plist = home
+        .join("LaunchAgents")
+        .join("dev.ferryx.cloud-reaper.plist");
     std::env::set_var("FERRYX_CLOUD_REAPER_HOME", &home);
     std::env::set_var("FERRYX_CLOUD_REAPER_PLIST_PATH", &plist);
     std::env::set_var("FERRYX_CLI_PATH", "/usr/bin/true");
@@ -91,8 +96,15 @@ async fn launchd_acceptance_the_job_loads_with_interval_300_and_leaves_with_the_
     )
     .await
     .expect("create_with_reaper");
-    assert!(created.reaper_installed, "the first create installs the reaper");
-    assert!(plist.is_file(), "the plist artifact exists at the overridden path: {}", plist.display());
+    assert!(
+        created.reaper_installed,
+        "the first create installs the reaper"
+    );
+    assert!(
+        plist.is_file(),
+        "the plist artifact exists at the overridden path: {}",
+        plist.display()
+    );
 
     let interval = printed_interval(&target);
     println!("launchctl print {target}: run interval = {interval:?}");
@@ -103,27 +115,47 @@ async fn launchd_acceptance_the_job_loads_with_interval_300_and_leaves_with_the_
         .args(["print", &target])
         .output()
         .expect("launchctl print");
-    println!("--- launchctl print {target} ---\n{}", String::from_utf8_lossy(&transcript.stdout));
+    println!(
+        "--- launchctl print {target} ---\n{}",
+        String::from_utf8_lossy(&transcript.stdout)
+    );
 
     // The plist names the reconcile argv, and the job's own log paths live under the temp home.
     let rendered = std::fs::read_to_string(&plist).expect("read the plist");
     println!("--- {} ---\n{rendered}", plist.display());
-    for expected in ["<string>cloud</string>", "<string>reconcile</string>", "<integer>300</integer>"] {
-        assert!(rendered.contains(expected), "the plist carries {expected}:\n{rendered}");
+    for expected in [
+        "<string>cloud</string>",
+        "<string>reconcile</string>",
+        "<integer>300</integer>",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "the plist carries {expected}:\n{rendered}"
+        );
     }
 
     let deleted = delete_with_reaper(&*provider, "fx-acceptance", &store, &slots)
         .await
         .expect("delete_with_reaper");
     assert_eq!(deleted.row.state, SandboxState::Deleted);
-    assert!(deleted.reaper_removed, "no live row is left, so the job is removed");
+    assert!(
+        deleted.reaper_removed,
+        "no live row is left, so the job is removed"
+    );
     assert!(!job_loaded(&target), "launchctl print fails after removal");
-    assert_eq!(printed_interval(&target), None, "the job is gone, not merely stopped");
+    assert_eq!(
+        printed_interval(&target),
+        None,
+        "the job is gone, not merely stopped"
+    );
 
     // The tombstone stays in the catalog.
     let catalog = store.load().await.expect("catalog");
     assert_eq!(catalog.rows.len(), 1);
-    assert_eq!(catalog.row("fx-acceptance").map(|row| row.state), Some(SandboxState::Deleted));
+    assert_eq!(
+        catalog.row("fx-acceptance").map(|row| row.state),
+        Some(SandboxState::Deleted)
+    );
     assert!(!catalog.has_live());
 
     println!("ACCEPTANCE OK: job loaded with run interval 300, then removed; tombstone kept");

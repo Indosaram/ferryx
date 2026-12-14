@@ -103,7 +103,10 @@ impl Drop for Lease {
     }
 }
 
-async fn handshake(client: &StdioClient, profile: &MhcProfile) -> Result<ProtocolInfo, SupervisorFault> {
+async fn handshake(
+    client: &StdioClient,
+    profile: &MhcProfile,
+) -> Result<ProtocolInfo, SupervisorFault> {
     let timeout = profile.config.timeouts.request;
     let data = client
         .request(json!({"type": "get_protocol_info"}), timeout)
@@ -239,9 +242,7 @@ impl Inner {
         // Checked under the engine lock: a turn bumps `in_flight` before it asks for the engine,
         // so a turn that started while the window ran is seen here, and an engine that ended on
         // its own is left to the exit path that records it.
-        if self.in_flight.load(Ordering::SeqCst) > 0
-            || self.is_stopped()
-            || engine.client.is_gone()
+        if self.in_flight.load(Ordering::SeqCst) > 0 || self.is_stopped() || engine.client.is_gone()
         {
             return false;
         }
@@ -422,7 +423,10 @@ impl Inner {
         }
     }
 
-    pub(super) async fn launch(self: &Arc<Self>, generation: u64) -> Result<Arc<Engine>, SupervisorFault> {
+    pub(super) async fn launch(
+        self: &Arc<Self>,
+        generation: u64,
+    ) -> Result<Arc<Engine>, SupervisorFault> {
         let lock = self.acquire_profile_lock().await?;
         // The lock wait can last SHUTDOWN_GRACE + drain + KILL_WAIT; a runtime stopped
         // meanwhile launches nothing.
@@ -498,7 +502,9 @@ impl Inner {
                 // for an engine that sends `correct`.
                 let profile = self.profile.clone();
                 let advertised = info.capabilities.clone();
-                match tokio::task::spawn_blocking(move || profile.write_instructions(&advertised)).await {
+                match tokio::task::spawn_blocking(move || profile.write_instructions(&advertised))
+                    .await
+                {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
                         tracing::warn!(%error, "the engine contract was not written for its capabilities")

@@ -138,7 +138,10 @@ mod tests {
         let control = AgentSessionControl::new(guarded);
 
         control.stop(&session("mac", "s1")).await.unwrap();
-        control.send(&session("local", "s2"), "continue").await.unwrap();
+        control
+            .send(&session("local", "s2"), "continue")
+            .await
+            .unwrap();
         control
             .answer(&session("far", "s3"), "p1", Some("r7"), 1)
             .await
@@ -152,11 +155,17 @@ mod tests {
         assert_eq!(ops[1].0, None);
         assert!(matches!(&ops[1].1, AgentOp::Send { text, request_id, .. }
             if text == "continue" && is_supervisor_request(Some(request_id.as_str()))));
-        assert_eq!(ops[2].0.as_deref(), Some("far"), "another host id is a paired host");
-        assert!(matches!(&ops[2].1, AgentOp::Answer { prompt_id, screen_revision, answer, request_id, .. }
+        assert_eq!(
+            ops[2].0.as_deref(),
+            Some("far"),
+            "another host id is a paired host"
+        );
+        assert!(
+            matches!(&ops[2].1, AgentOp::Answer { prompt_id, screen_revision, answer, request_id, .. }
             if prompt_id == "p1" && screen_revision == "r7"
                 && answer == &json!({"optionIndex": 1})
-                && is_supervisor_request(Some(request_id.as_str()))));
+                && is_supervisor_request(Some(request_id.as_str())))
+        );
         assert!(matches!(&ops[3].1, AgentOp::Read { .. }));
     }
 

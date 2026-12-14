@@ -1,5 +1,5 @@
-use super::machine_input_probe::Observation;
 use super::machine_input_fixture::{Fixture, Held, DEADLINE};
+use super::machine_input_probe::Observation;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 

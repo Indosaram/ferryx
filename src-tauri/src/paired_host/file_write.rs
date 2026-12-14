@@ -69,7 +69,8 @@ pub(super) fn is_staging_name(name: &str) -> bool {
         return false;
     };
     ["partial", "ok"].iter().any(|suffix| {
-        rest.strip_suffix(&format!(".ferryx-{suffix}")).is_some_and(m::is_hyphenated_uuid)
+        rest.strip_suffix(&format!(".ferryx-{suffix}"))
+            .is_some_and(m::is_hyphenated_uuid)
     })
 }
 
@@ -115,7 +116,9 @@ pub fn serve_host_write(
     // A completing chunk with a non-zero offset is a later page. If its staging file is
     // already gone, the publish either finished (receipt) or was lost.
     if completing(request, &bytes) && request.offset > 0 && !partial.exists() {
-        if receipt_matches(&receipt, request.total_bytes) && dest_len(&resolved)? == Some(request.total_bytes) {
+        if receipt_matches(&receipt, request.total_bytes)
+            && dest_len(&resolved)? == Some(request.total_bytes)
+        {
             return Ok(done(&resolved, request.offset));
         }
         return Err(HostWriteError::StagingLost);
@@ -229,7 +232,11 @@ fn sweep_stale(parent: &Path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        if meta.modified().ok().is_some_and(|modified| modified < cutoff) {
+        if meta
+            .modified()
+            .ok()
+            .is_some_and(|modified| modified < cutoff)
+        {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -243,8 +250,11 @@ pub fn max_chunk_fits_relay_body() -> bool {
         upload_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
         offset: 0,
         total_bytes: m::FILE_WRITE_CHUNK_MAX_BYTES as u64,
-        data: base64::engine::general_purpose::STANDARD
-            .encode(vec![b'x'; m::FILE_WRITE_CHUNK_MAX_BYTES as usize]),
+        data: base64::engine::general_purpose::STANDARD.encode(vec![
+            b'x';
+            m::FILE_WRITE_CHUNK_MAX_BYTES
+                as usize
+        ]),
     };
     serde_json::to_vec(&request)
         .map(|bytes| bytes.len() < m::MACHINE_JSON_MAX_BYTES)
@@ -316,7 +326,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            base64::engine::general_purpose::STANDARD.decode(page.data).unwrap(),
+            base64::engine::general_purpose::STANDARD
+                .decode(page.data)
+                .unwrap(),
             b"hello"
         );
         let _ = std::fs::remove_dir_all(&dir);

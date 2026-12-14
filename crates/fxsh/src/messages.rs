@@ -1,7 +1,13 @@
 use crate::types::*;
 use crate::wire::{record, Bytes, Codec, DResult, Put, Reader, Reason};
 
-record!(Hello { major: u16, minor: u16, capabilities: u64, client_kind: ClientKind, client_instance_id: Uuid });
+record!(Hello {
+    major: u16,
+    minor: u16,
+    capabilities: u64,
+    client_kind: ClientKind,
+    client_instance_id: Uuid
+});
 record!(HelloAck {
     major: u16,
     minor: u16,
@@ -29,9 +35,22 @@ record!(SpawnResult {
     created: bool,
     created_table_revision: u64,
 });
-record!(AcquireLease { client_instance_id: Uuid, lease_request_id: u64, scope: Scope });
-record!(PriorEpoch { epoch: u64, final_accepted: u64, committed: u64 });
-record!(ResizeApplied { epoch: u64, seq: u64, cols: u16, rows: u16 });
+record!(AcquireLease {
+    client_instance_id: Uuid,
+    lease_request_id: u64,
+    scope: Scope
+});
+record!(PriorEpoch {
+    epoch: u64,
+    final_accepted: u64,
+    committed: u64
+});
+record!(ResizeApplied {
+    epoch: u64,
+    seq: u64,
+    cols: u16,
+    rows: u16
+});
 record!(LeaseGranted {
     client_instance_id: Uuid,
     lease_request_id: u64,
@@ -46,12 +65,40 @@ record!(LeaseGranted {
     }
     Ok(())
 });
-record!(ReleaseLease { client_instance_id: Uuid, lease_request_id: u64, scope: Scope, epoch: u64 });
-record!(LeaseReleased { client_instance_id: Uuid, lease_request_id: u64, scope: Scope, epoch: u64, released: bool });
-record!(LeaseRevoked { holder_instance_id: Uuid, scope: Scope, revoked_epoch: u64, new_epoch: u64 });
-record!(Reclaim { client_instance_id: Uuid, lease_request_id: u64, scope: Scope, epoch: u64 });
-record!(InputProgress { accepted: u64, committed: u64 });
-record!(InputFinal { final_accepted: u64, committed: u64, pending_dropped: u64 });
+record!(ReleaseLease {
+    client_instance_id: Uuid,
+    lease_request_id: u64,
+    scope: Scope,
+    epoch: u64
+});
+record!(LeaseReleased {
+    client_instance_id: Uuid,
+    lease_request_id: u64,
+    scope: Scope,
+    epoch: u64,
+    released: bool
+});
+record!(LeaseRevoked {
+    holder_instance_id: Uuid,
+    scope: Scope,
+    revoked_epoch: u64,
+    new_epoch: u64
+});
+record!(Reclaim {
+    client_instance_id: Uuid,
+    lease_request_id: u64,
+    scope: Scope,
+    epoch: u64
+});
+record!(InputProgress {
+    accepted: u64,
+    committed: u64
+});
+record!(InputFinal {
+    final_accepted: u64,
+    committed: u64,
+    pending_dropped: u64
+});
 record!(ReclaimResult {
     client_instance_id: Uuid,
     lease_request_id: u64,
@@ -75,12 +122,42 @@ record!(ReclaimResult {
     }
     Ok(())
 });
-record!(WriteInput { client_instance_id: Uuid, epoch: u64, start: u64, bytes: Bytes, crc32c: u32 });
-record!(InputAck { client_instance_id: Uuid, epoch: u64, accepted: u64, committed: u64 });
-record!(GetEpochState { client_instance_id: Uuid, epoch: u64 });
-record!(EpochState { epoch: u64, final_accepted: u64, committed: u64, pending_dropped: u64, fenced: bool });
-record!(Resize { resize_epoch: u64, resize_seq: u64, cols: u16, rows: u16 });
-record!(ResizeAck { epoch: u64, seq: u64, cols: u16, rows: u16 });
+record!(WriteInput {
+    client_instance_id: Uuid,
+    epoch: u64,
+    start: u64,
+    bytes: Bytes,
+    crc32c: u32
+});
+record!(InputAck {
+    client_instance_id: Uuid,
+    epoch: u64,
+    accepted: u64,
+    committed: u64
+});
+record!(GetEpochState {
+    client_instance_id: Uuid,
+    epoch: u64
+});
+record!(EpochState {
+    epoch: u64,
+    final_accepted: u64,
+    committed: u64,
+    pending_dropped: u64,
+    fenced: bool
+});
+record!(Resize {
+    resize_epoch: u64,
+    resize_seq: u64,
+    cols: u16,
+    rows: u16
+});
+record!(ResizeAck {
+    epoch: u64,
+    seq: u64,
+    cols: u16,
+    rows: u16
+});
 record!(Subscribe {
     subscriber_id: Uuid,
     attach_seq: u64,
@@ -94,11 +171,23 @@ record!(SubscribeAck {
     revision: u64,
     snapshot_follows: bool,
 });
-record!(Resync { subscription_id: u64 });
-record!(Unsubscribe { subscription_id: u64 });
-record!(ListSessions { request_token: (Uuid, u64) });
-record!(Kill { operation_id: OperationId, signal: Signal });
-record!(KillResult { operation_id: OperationId, delivered: bool });
+record!(Resync {
+    subscription_id: u64
+});
+record!(Unsubscribe {
+    subscription_id: u64
+});
+record!(ListSessions {
+    request_token: (Uuid, u64)
+});
+record!(Kill {
+    operation_id: OperationId,
+    signal: Signal
+});
+record!(KillResult {
+    operation_id: OperationId,
+    delivered: bool
+});
 record!(ChildExited {
     session_incarnation: Uuid,
     exit_code: Option<i32>,
@@ -106,10 +195,22 @@ record!(ChildExited {
     table_revision: u64,
     pending_dropped_by_epoch: Vec<(u64, u64)>,
 } check |c| if c.pending_dropped_by_epoch.len() > 128 { Err(Reason::BadShape) } else { Ok(()) });
-record!(ErrorFrame { code: u16, message: String, detail: Bytes });
-record!(ReserveOperation { kind: OperationKind });
-record!(OperationReserved { operation_id: OperationId });
-record!(LeaseVacated { holder_instance_id: Uuid, scope: Scope, epoch: u64 });
+record!(ErrorFrame {
+    code: u16,
+    message: String,
+    detail: Bytes
+});
+record!(ReserveOperation {
+    kind: OperationKind
+});
+record!(OperationReserved {
+    operation_id: OperationId
+});
+record!(LeaseVacated {
+    holder_instance_id: Uuid,
+    scope: Scope,
+    epoch: u64
+});
 
 macro_rules! messages {
     ($($id:literal => $v:ident($t:ty)),* $(,)?) => {
@@ -182,26 +283,64 @@ pub enum PayloadError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorDetail {
-    StaleLease { scope: Scope, current_epoch: u64, epoch_final_accepted: u64 },
-    InputGap { accepted: u64 },
-    InputDiverged { epoch: u64, accepted: u64, committed: u64 },
-    InputUnverifiable { epoch: u64, accepted: u64, committed: u64, retained_start: u64 },
-    InputBackpressure { accepted: u64 },
+    StaleLease {
+        scope: Scope,
+        current_epoch: u64,
+        epoch_final_accepted: u64,
+    },
+    InputGap {
+        accepted: u64,
+    },
+    InputDiverged {
+        epoch: u64,
+        accepted: u64,
+        committed: u64,
+    },
+    InputUnverifiable {
+        epoch: u64,
+        accepted: u64,
+        committed: u64,
+        retained_start: u64,
+    },
+    InputBackpressure {
+        accepted: u64,
+    },
     CorruptFrame,
-    StaleResize { applied_epoch: u64, applied_seq: u64, cols: u16, rows: u16 },
+    StaleResize {
+        applied_epoch: u64,
+        applied_seq: u64,
+        cols: u16,
+        rows: u16,
+    },
     SessionNotFound,
     OperationConflict(OperationId),
     OperationExpired(OperationId),
     OperationUnknown(OperationId),
-    SlowConsumer { subscription_id: u64 },
-    VersionUnsupported { host_major: u16, host_minor: u16 },
-    UnsupportedCapability { capability_bit: u8 },
-    UnknownCommand { command: u16 },
-    LimitExceeded { limit_kind: u8, limit: u64 },
+    SlowConsumer {
+        subscription_id: u64,
+    },
+    VersionUnsupported {
+        host_major: u16,
+        host_minor: u16,
+    },
+    UnsupportedCapability {
+        capability_bit: u8,
+    },
+    UnknownCommand {
+        command: u16,
+    },
+    LimitExceeded {
+        limit_kind: u8,
+        limit: u64,
+    },
     ProtocolViolation(Reason),
     StaleViewport,
-    StaleSubscribe { current_attach_seq: u64 },
-    EpochUnknown { epoch: u64 },
+    StaleSubscribe {
+        current_attach_seq: u64,
+    },
+    EpochUnknown {
+        epoch: u64,
+    },
     InstanceRetired,
     OwnerUnreachable,
     SpawnFailed,
@@ -241,24 +380,42 @@ impl ErrorDetail {
         use ErrorDetail::*;
         let mut w = Vec::new();
         match self {
-            StaleLease { scope, current_epoch, epoch_final_accepted } => {
+            StaleLease {
+                scope,
+                current_epoch,
+                epoch_final_accepted,
+            } => {
                 scope.enc(&mut w);
                 w.put_u64(*current_epoch);
                 w.put_u64(*epoch_final_accepted);
             }
             InputGap { accepted } | InputBackpressure { accepted } => w.put_u64(*accepted),
-            InputDiverged { epoch, accepted, committed } => {
+            InputDiverged {
+                epoch,
+                accepted,
+                committed,
+            } => {
                 w.put_u64(*epoch);
                 w.put_u64(*accepted);
                 w.put_u64(*committed);
             }
-            InputUnverifiable { epoch, accepted, committed, retained_start } => {
+            InputUnverifiable {
+                epoch,
+                accepted,
+                committed,
+                retained_start,
+            } => {
                 w.put_u64(*epoch);
                 w.put_u64(*accepted);
                 w.put_u64(*committed);
                 w.put_u64(*retained_start);
             }
-            StaleResize { applied_epoch, applied_seq, cols, rows } => {
+            StaleResize {
+                applied_epoch,
+                applied_seq,
+                cols,
+                rows,
+            } => {
                 w.put_u64(*applied_epoch);
                 w.put_u64(*applied_seq);
                 w.put_u16(*cols);
@@ -266,7 +423,10 @@ impl ErrorDetail {
             }
             OperationConflict(id) | OperationExpired(id) | OperationUnknown(id) => id.enc(&mut w),
             SlowConsumer { subscription_id } => w.put_u64(*subscription_id),
-            VersionUnsupported { host_major, host_minor } => {
+            VersionUnsupported {
+                host_major,
+                host_minor,
+            } => {
                 w.put_u16(*host_major);
                 w.put_u16(*host_minor);
             }
@@ -279,7 +439,8 @@ impl ErrorDetail {
             ProtocolViolation(reason) => reason.enc(&mut w),
             StaleSubscribe { current_attach_seq } => w.put_u64(*current_attach_seq),
             EpochUnknown { epoch } => w.put_u64(*epoch),
-            CorruptFrame | SessionNotFound | StaleViewport | InstanceRetired | OwnerUnreachable | SpawnFailed => {}
+            CorruptFrame | SessionNotFound | StaleViewport | InstanceRetired | OwnerUnreachable
+            | SpawnFailed => {}
         }
         w
     }
@@ -289,25 +450,55 @@ impl ErrorDetail {
         let mut r = Reader::new(detail);
         let r = &mut r;
         Ok(match code {
-            1 => StaleLease { scope: Codec::dec(r)?, current_epoch: r.u64()?, epoch_final_accepted: r.u64()? },
+            1 => StaleLease {
+                scope: Codec::dec(r)?,
+                current_epoch: r.u64()?,
+                epoch_final_accepted: r.u64()?,
+            },
             2 => InputGap { accepted: r.u64()? },
-            3 => InputDiverged { epoch: r.u64()?, accepted: r.u64()?, committed: r.u64()? },
-            4 => InputUnverifiable { epoch: r.u64()?, accepted: r.u64()?, committed: r.u64()?, retained_start: r.u64()? },
+            3 => InputDiverged {
+                epoch: r.u64()?,
+                accepted: r.u64()?,
+                committed: r.u64()?,
+            },
+            4 => InputUnverifiable {
+                epoch: r.u64()?,
+                accepted: r.u64()?,
+                committed: r.u64()?,
+                retained_start: r.u64()?,
+            },
             5 => InputBackpressure { accepted: r.u64()? },
             6 => CorruptFrame,
-            7 => StaleResize { applied_epoch: r.u64()?, applied_seq: r.u64()?, cols: r.u16()?, rows: r.u16()? },
+            7 => StaleResize {
+                applied_epoch: r.u64()?,
+                applied_seq: r.u64()?,
+                cols: r.u16()?,
+                rows: r.u16()?,
+            },
             8 => SessionNotFound,
             9 => OperationConflict(Codec::dec(r)?),
             10 => OperationExpired(Codec::dec(r)?),
             11 => OperationUnknown(Codec::dec(r)?),
-            12 => SlowConsumer { subscription_id: r.u64()? },
-            13 => VersionUnsupported { host_major: r.u16()?, host_minor: r.u16()? },
-            14 => UnsupportedCapability { capability_bit: r.u8()? },
+            12 => SlowConsumer {
+                subscription_id: r.u64()?,
+            },
+            13 => VersionUnsupported {
+                host_major: r.u16()?,
+                host_minor: r.u16()?,
+            },
+            14 => UnsupportedCapability {
+                capability_bit: r.u8()?,
+            },
             15 => UnknownCommand { command: r.u16()? },
-            16 => LimitExceeded { limit_kind: r.u8()?, limit: r.u64()? },
+            16 => LimitExceeded {
+                limit_kind: r.u8()?,
+                limit: r.u64()?,
+            },
             17 => ProtocolViolation(Codec::dec(r)?),
             18 => StaleViewport,
-            19 => StaleSubscribe { current_attach_seq: r.u64()? },
+            19 => StaleSubscribe {
+                current_attach_seq: r.u64()?,
+            },
             20 => EpochUnknown { epoch: r.u64()? },
             21 => InstanceRetired,
             22 => OwnerUnreachable,
@@ -317,6 +508,10 @@ impl ErrorDetail {
     }
 
     pub fn to_frame(&self, message: impl Into<String>) -> ErrorFrame {
-        ErrorFrame { code: self.code(), message: message.into(), detail: Bytes(self.encode_detail()) }
+        ErrorFrame {
+            code: self.code(),
+            message: message.into(),
+            detail: Bytes(self.encode_detail()),
+        }
     }
 }

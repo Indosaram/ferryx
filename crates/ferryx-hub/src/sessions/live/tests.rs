@@ -99,11 +99,21 @@ async fn the_board_lists_the_hosts_the_fleet_watcher_follows() {
     fleet.hold(&[("studio", false, vec![entry("b", "idle", None)])]);
     let board = shape(&paired_snapshots(Some(&fleet)), Utc::now());
     assert_eq!(machines(&board), vec!["studio"]);
-    assert!(send_on(&control, Some(&fleet), "mini", "a", "hi").await.is_err());
+    assert!(send_on(&control, Some(&fleet), "mini", "a", "hi")
+        .await
+        .is_err());
 
     // A newly paired host is on the board, with its sessions, as soon as the watcher has rows.
     fleet.hold(&[
-        ("mini", false, vec![entry("a", "blocked", Some(json!({"id": "p1", "question": "Proceed?"})))]),
+        (
+            "mini",
+            false,
+            vec![entry(
+                "a",
+                "blocked",
+                Some(json!({"id": "p1", "question": "Proceed?"})),
+            )],
+        ),
         ("studio", false, vec![entry("b", "idle", None)]),
     ]);
     let board = shape(&paired_snapshots(Some(&fleet)), Utc::now());
@@ -112,7 +122,9 @@ async fn the_board_lists_the_hosts_the_fleet_watcher_follows() {
     assert_eq!(board["sessions"][0]["state"], "question");
     assert_eq!(board["sessions"][0]["questions"][0]["id"], "p1");
     assert_eq!(board["sessions"][0]["cwd"], "/work/a");
-    send_on(&control, Some(&fleet), "mini", "a", "hi").await.unwrap();
+    send_on(&control, Some(&fleet), "mini", "a", "hi")
+        .await
+        .unwrap();
     assert!(
         matches!(control.ops().last(), Some((Some(host), AgentOp::Send { .. })) if host == "mini")
     );
@@ -126,7 +138,9 @@ async fn the_board_lists_the_hosts_the_fleet_watcher_follows() {
         .unwrap()
         .iter()
         .all(|row| row["machine"] != "mini"));
-    assert!(send_on(&control, Some(&fleet), "mini", "a", "hi").await.is_err());
+    assert!(send_on(&control, Some(&fleet), "mini", "a", "hi")
+        .await
+        .is_err());
 }
 
 /// A paired host the watcher lost contact with is reported unreachable, as a hung local host is,
@@ -150,12 +164,16 @@ async fn an_unreachable_paired_host_is_not_live_and_an_empty_one_is_listed() {
     assert_eq!(board["sessions"], json!([]));
     assert_eq!(board["counts"]["working"], 0);
 
-    send_on(&control, Some(&fleet), "empty", "a", "hi").await.unwrap();
+    send_on(&control, Some(&fleet), "empty", "a", "hi")
+        .await
+        .unwrap();
     assert!(
         matches!(control.ops().last(), Some((Some(host), AgentOp::Send { .. })) if host == "empty")
     );
     // An unreachable host is still a paired host: the action goes out and fails or not there.
-    interrupt_on(&control, Some(&fleet), "mini", "a").await.unwrap();
+    interrupt_on(&control, Some(&fleet), "mini", "a")
+        .await
+        .unwrap();
     assert!(
         matches!(control.ops().last(), Some((Some(host), AgentOp::Stop { .. })) if host == "mini")
     );

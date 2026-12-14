@@ -42,7 +42,9 @@ pub fn keyval(key: &str) -> Option<u32> {
         return Some(named);
     }
     let mut chars = key.chars();
-    let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
     let code = u32::from(c);
     match code {
         0x20..=0x7e | 0xa0..=0xff => Some(code),
@@ -87,11 +89,23 @@ pub const BUTTON_RELEASE: i32 = 7;
 /// press/release pair per click a few ms apart. WebKitGTK counts clicks itself from the pairs'
 /// time and position (it ignores GTK's extra `GDK_2BUTTON_PRESS`), so none is sent.
 pub fn click_events(count: u32) -> Vec<PointerEvent> {
-    let mut events = vec![PointerEvent { event_type: MOTION_NOTIFY, offset_ms: 0, state: 0 }];
+    let mut events = vec![PointerEvent {
+        event_type: MOTION_NOTIFY,
+        offset_ms: 0,
+        state: 0,
+    }];
     for click in 0..count.max(1) {
         let at = 5 + click * 20;
-        events.push(PointerEvent { event_type: BUTTON_PRESS, offset_ms: at, state: 0 });
-        events.push(PointerEvent { event_type: BUTTON_RELEASE, offset_ms: at + 5, state: BUTTON1_MASK });
+        events.push(PointerEvent {
+            event_type: BUTTON_PRESS,
+            offset_ms: at,
+            state: 0,
+        });
+        events.push(PointerEvent {
+            event_type: BUTTON_RELEASE,
+            offset_ms: at + 5,
+            state: BUTTON1_MASK,
+        });
     }
     events
 }
@@ -99,11 +113,18 @@ pub fn click_events(count: u32) -> Vec<PointerEvent> {
 /// A widget-local point mapped into the coordinates of the `GdkWindow` the event is sent to:
 /// a widget with its own window gets widget coordinates, one drawing into its parent's window
 /// is offset by its allocation.
-pub fn window_point(widget_point: (f64, f64), has_window: bool, allocation: (i32, i32)) -> (f64, f64) {
+pub fn window_point(
+    widget_point: (f64, f64),
+    has_window: bool,
+    allocation: (i32, i32),
+) -> (f64, f64) {
     if has_window {
         widget_point
     } else {
-        (widget_point.0 + f64::from(allocation.0), widget_point.1 + f64::from(allocation.1))
+        (
+            widget_point.0 + f64::from(allocation.0),
+            widget_point.1 + f64::from(allocation.1),
+        )
     }
 }
 
@@ -112,7 +133,10 @@ pub(crate) use dispatch_impl::dispatch;
 
 #[cfg(target_os = "linux")]
 mod dispatch_impl {
-    use gtk::glib::{self, translate::{ToGlibPtr, ToGlibPtrMut}};
+    use gtk::glib::{
+        self,
+        translate::{ToGlibPtr, ToGlibPtrMut},
+    };
     use gtk::prelude::*;
 
     /// `GDK_BUTTON1_MASK` through `GDK_BUTTON5_MASK`.
@@ -141,14 +165,26 @@ mod dispatch_impl {
 
     fn target(view: &webkit2gtk::WebView) -> Result<Target, BrowserError> {
         let widget: gtk::Widget = view.clone().upcast();
-        let window = widget.window().ok_or_else(|| failed("the tab's webview is not realized"))?;
-        let seat = widget.display().default_seat().ok_or_else(|| failed("the display has no input seat"))?;
-        let pointer = seat.pointer().ok_or_else(|| failed("the input seat has no pointer"))?;
+        let window = widget
+            .window()
+            .ok_or_else(|| failed("the tab's webview is not realized"))?;
+        let seat = widget
+            .display()
+            .default_seat()
+            .ok_or_else(|| failed("the display has no input seat"))?;
+        let pointer = seat
+            .pointer()
+            .ok_or_else(|| failed("the input seat has no pointer"))?;
         let (_, _, _, mask) = window.device_position(&pointer);
         if mask.bits() & BUTTONS_MASK != 0 {
             return Err(user_busy_error());
         }
-        Ok(Target { widget, window, pointer, keyboard: seat.keyboard() })
+        Ok(Target {
+            widget,
+            window,
+            pointer,
+            keyboard: seat.keyboard(),
+        })
     }
 
     fn now_ms() -> u32 {
@@ -160,13 +196,26 @@ mod dispatch_impl {
         let target = target(view)?;
         // A click is hit-tested where it lands: a hidden tab has nowhere for it to go.
         if !target.widget.is_visible() || !target.widget.is_mapped() {
-            return Err(failed("the tab's webview is hidden; show the tab before a trusted click"));
+            return Err(failed(
+                "the tab's webview is hidden; show the tab before a trusted click",
+            ));
         }
         let allocation = target.widget.allocation();
         let zoom = view.zoom_level();
-        let point = css_to_view(x, y, zoom, f64::from(allocation.width()), f64::from(allocation.height()), true)
-            .ok_or_else(|| failed("the click point is outside the tab's visible page"))?;
-        let (wx, wy) = window_point(point, target.widget.has_window(), (allocation.x(), allocation.y()));
+        let point = css_to_view(
+            x,
+            y,
+            zoom,
+            f64::from(allocation.width()),
+            f64::from(allocation.height()),
+            true,
+        )
+        .ok_or_else(|| failed("the click point is outside the tab's visible page"))?;
+        let (wx, wy) = window_point(
+            point,
+            target.widget.has_window(),
+            (allocation.x(), allocation.y()),
+        );
         let (root_x, root_y) = target.window.root_coords(wx as i32, wy as i32);
         let base = now_ms();
         for spec in click_events(count) {
@@ -213,8 +262,9 @@ mod dispatch_impl {
     fn key(view: &webkit2gtk::WebView, keypress: &crate::ipc::browser::ParsedKeypress, done: Done) {
         let pressed = (|| {
             let target = target(view)?;
-            let keyval = keyval(&keypress.key)
-                .ok_or_else(|| BrowserError::PlatformUnsupported(format!("no GDK keyval for '{}'", keypress.key)))?;
+            let keyval = keyval(&keypress.key).ok_or_else(|| {
+                BrowserError::PlatformUnsupported(format!("no GDK keyval for '{}'", keypress.key))
+            })?;
             let keymap = gdk::Keymap::for_display(&target.widget.display())
                 .ok_or_else(|| failed("the display has no keymap"))?;
             // A key the layout cannot produce still has a keyval; its hardware code is then 0, as
@@ -229,7 +279,12 @@ mod dispatch_impl {
             if !target.widget.has_focus() {
                 target.widget.grab_focus();
             }
-            let key = KeyEvent { keyval, hardware, state: modifier_state(keypress), time: now_ms() };
+            let key = KeyEvent {
+                keyval,
+                hardware,
+                state: modifier_state(keypress),
+                time: now_ms(),
+            };
             deliver_key(&target, gdk::EventType::KeyPress, &key);
             Ok((target, key))
         })();
@@ -238,7 +293,10 @@ mod dispatch_impl {
                 glib::timeout_add_local_once(
                     std::time::Duration::from_millis(u64::from(KEY_RELEASE_DELAY_MS)),
                     move || {
-                        let release = KeyEvent { time: key.time.wrapping_add(KEY_RELEASE_DELAY_MS), ..key };
+                        let release = KeyEvent {
+                            time: key.time.wrapping_add(KEY_RELEASE_DELAY_MS),
+                            ..key
+                        };
                         deliver_key(&target, gdk::EventType::KeyRelease, &release);
                         let _ = done.send(Ok(()));
                     },
@@ -263,7 +321,11 @@ mod dispatch_impl {
     /// time from the main loop under the default input method module, so the page saw every keyup
     /// twice (measured on WebKitGTK 4.1 under X11; `GTK_IM_MODULE=gtk-im-context-none` hid it).
     fn deliver_key(target: &Target, event_type: gdk::EventType, key: &KeyEvent) {
-        let window = target.widget.toplevel().and_then(|toplevel| toplevel.window()).unwrap_or_else(|| target.window.clone());
+        let window = target
+            .widget
+            .toplevel()
+            .and_then(|toplevel| toplevel.window())
+            .unwrap_or_else(|| target.window.clone());
         let mut event = gdk::Event::new(event_type);
         if let Some(keyboard) = &target.keyboard {
             event.set_device(Some(keyboard));
@@ -292,10 +354,16 @@ mod dispatch_impl {
     }
 
     /// Dispatches one step to the tab's WebKitGTK widget on the GTK main thread.
-    pub(crate) async fn dispatch<R: tauri::Runtime>(webview: &tauri::Webview<R>, step: Step) -> Result<(), BrowserError> {
+    pub(crate) async fn dispatch<R: tauri::Runtime>(
+        webview: &tauri::Webview<R>,
+        step: Step,
+    ) -> Result<(), BrowserError> {
         if let Step::Key(keypress) = &step {
             if keyval(&keypress.key).is_none() {
-                return Err(BrowserError::PlatformUnsupported(format!("no GDK keyval for '{}'", keypress.key)));
+                return Err(BrowserError::PlatformUnsupported(format!(
+                    "no GDK keyval for '{}'",
+                    keypress.key
+                )));
             }
         }
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -326,7 +394,11 @@ mod tests {
         assert_eq!(keyval("Delete"), Some(0xffff));
         assert_eq!(keyval("a"), Some(u32::from('a')));
         assert_eq!(keyval("+"), Some(u32::from('+')));
-        assert_eq!(keyval("ñ"), Some(0xf1), "Latin-1 keyvals are the code point");
+        assert_eq!(
+            keyval("ñ"),
+            Some(0xf1),
+            "Latin-1 keyvals are the code point"
+        );
         assert_eq!(keyval("한"), Some(0x0100_0000 | u32::from('한')));
         assert_eq!(keyval("\u{7}"), None);
         assert_eq!(keyval("Hyper"), None);
@@ -343,8 +415,19 @@ mod tests {
     fn a_double_click_is_two_press_release_pairs_after_one_motion() {
         let events = click_events(2);
         let types: Vec<i32> = events.iter().map(|event| event.event_type).collect();
-        assert_eq!(types, [MOTION_NOTIFY, BUTTON_PRESS, BUTTON_RELEASE, BUTTON_PRESS, BUTTON_RELEASE]);
-        assert!(events.windows(2).all(|pair| pair[0].offset_ms < pair[1].offset_ms));
+        assert_eq!(
+            types,
+            [
+                MOTION_NOTIFY,
+                BUTTON_PRESS,
+                BUTTON_RELEASE,
+                BUTTON_PRESS,
+                BUTTON_RELEASE
+            ]
+        );
+        assert!(events
+            .windows(2)
+            .all(|pair| pair[0].offset_ms < pair[1].offset_ms));
         // A release reports button 1 as held before it, as GDK does.
         assert_eq!(events[2].state, BUTTON1_MASK);
         assert_eq!(events[1].state, 0);

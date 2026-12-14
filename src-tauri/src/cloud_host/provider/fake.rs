@@ -32,13 +32,32 @@ use super::{
 /// One recorded call, in arrival order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FakeCall {
-    Create { idempotency_key: String, name: String, ttl_seconds: Option<u64> },
-    Get { sandbox_id: String },
-    Stop { sandbox_id: String },
-    Resume { sandbox_id: String, ttl_seconds: Option<u64> },
-    Delete { sandbox_id: String },
-    ExtendTtl { sandbox_id: String, ttl_seconds: Option<u64> },
-    Exec { sandbox_id: String, command: String },
+    Create {
+        idempotency_key: String,
+        name: String,
+        ttl_seconds: Option<u64>,
+    },
+    Get {
+        sandbox_id: String,
+    },
+    Stop {
+        sandbox_id: String,
+    },
+    Resume {
+        sandbox_id: String,
+        ttl_seconds: Option<u64>,
+    },
+    Delete {
+        sandbox_id: String,
+    },
+    ExtendTtl {
+        sandbox_id: String,
+        ttl_seconds: Option<u64>,
+    },
+    Exec {
+        sandbox_id: String,
+        command: String,
+    },
     List,
 }
 
@@ -149,7 +168,12 @@ impl FakeProvider {
 
     /// Method names of every call so far, in arrival order.
     pub fn call_methods(&self) -> Vec<&'static str> {
-        self.inner.lock().calls.iter().map(FakeCall::method).collect()
+        self.inner
+            .lock()
+            .calls
+            .iter()
+            .map(FakeCall::method)
+            .collect()
     }
 
     /// Commands a machine ran, in order.
@@ -174,12 +198,20 @@ impl FakeProvider {
 
     /// The auto-stop a machine currently carries, as last set by create/resume/extend_ttl.
     pub fn ttl_of(&self, sandbox_id: &str) -> Option<Option<u64>> {
-        self.inner.lock().machines.get(sandbox_id).map(|machine| machine.ttl_seconds)
+        self.inner
+            .lock()
+            .machines
+            .get(sandbox_id)
+            .map(|machine| machine.ttl_seconds)
     }
 
     /// The id a machine was created under, for a key.
     pub fn id_for_key(&self, idempotency_key: &str) -> Option<String> {
-        self.inner.lock().keys.get(idempotency_key).map(|(id, _)| id.clone())
+        self.inner
+            .lock()
+            .keys
+            .get(idempotency_key)
+            .map(|(id, _)| id.clone())
     }
 
     /// Ids of every machine the provider still knows, in creation order.
@@ -199,7 +231,12 @@ impl FakeProvider {
             return None;
         }
         let kind = inner.fail_next.remove(0);
-        Some(SandboxError::new(kind, "fake", "injected", format!("injected {kind} failure")))
+        Some(SandboxError::new(
+            kind,
+            "fake",
+            "injected",
+            format!("injected {kind} failure"),
+        ))
     }
 
     fn record(&self, call: FakeCall) {
@@ -246,7 +283,10 @@ impl SandboxProvider for FakeProvider {
                 "this provider cannot disable auto-stop; pass a TTL",
             ));
         }
-        let fingerprint = format!("{}|{:?}|{:?}", request.name, request.ttl_seconds, request.env);
+        let fingerprint = format!(
+            "{}|{:?}|{:?}",
+            request.name, request.ttl_seconds, request.env
+        );
         self.record(FakeCall::Create {
             idempotency_key: request.idempotency_key.clone(),
             name: request.name.clone(),
@@ -260,7 +300,10 @@ impl SandboxProvider for FakeProvider {
                     ErrorKind::Conflict,
                     "fake",
                     "idempotency_key_reused",
-                    format!("idempotency key {} was used with a different request", request.idempotency_key),
+                    format!(
+                        "idempotency key {} was used with a different request",
+                        request.idempotency_key
+                    ),
                 ));
             }
             let id = id.clone();
@@ -284,7 +327,9 @@ impl SandboxProvider for FakeProvider {
                 execs: Vec::new(),
             },
         );
-        inner.keys.insert(request.idempotency_key, (id.clone(), fingerprint));
+        inner
+            .keys
+            .insert(request.idempotency_key, (id.clone(), fingerprint));
         Ok(id)
     }
 
@@ -292,7 +337,9 @@ impl SandboxProvider for FakeProvider {
         if let Some(error) = self.injected() {
             return Err(error);
         }
-        self.record(FakeCall::Get { sandbox_id: sandbox_id.to_string() });
+        self.record(FakeCall::Get {
+            sandbox_id: sandbox_id.to_string(),
+        });
         let mut inner = self.inner.lock();
         let machine = Self::find(&inner, sandbox_id)?;
         // Promotion only: a status check reports the transition a wake already started, and
@@ -315,7 +362,9 @@ impl SandboxProvider for FakeProvider {
         if let Some(error) = self.injected() {
             return Err(error);
         }
-        self.record(FakeCall::Stop { sandbox_id: sandbox_id.to_string() });
+        self.record(FakeCall::Stop {
+            sandbox_id: sandbox_id.to_string(),
+        });
         let mut inner = self.inner.lock();
         let machine = Self::find(&inner, sandbox_id)?;
         match machine.state {
@@ -359,7 +408,9 @@ impl SandboxProvider for FakeProvider {
         if let Some(error) = self.injected() {
             return Err(error);
         }
-        self.record(FakeCall::Delete { sandbox_id: sandbox_id.to_string() });
+        self.record(FakeCall::Delete {
+            sandbox_id: sandbox_id.to_string(),
+        });
         let mut inner = self.inner.lock();
         Self::find(&inner, sandbox_id)?;
         if let Some(stored) = inner.machines.get_mut(sandbox_id) {
@@ -398,7 +449,10 @@ impl SandboxProvider for FakeProvider {
         if let Some(error) = self.injected() {
             return Err(error);
         }
-        self.record(FakeCall::Exec { sandbox_id: sandbox_id.to_string(), command: command.to_string() });
+        self.record(FakeCall::Exec {
+            sandbox_id: sandbox_id.to_string(),
+            command: command.to_string(),
+        });
         let mut inner = self.inner.lock();
         let machine = Self::find(&inner, sandbox_id)?;
         if machine.state != SandboxState::Ready {
@@ -412,7 +466,12 @@ impl SandboxProvider for FakeProvider {
         if let Some(stored) = inner.machines.get_mut(sandbox_id) {
             stored.execs.push(command.to_string());
         }
-        Ok(ExecResult { exit_code: Some(0), stdout: String::new(), stderr: String::new(), timed_out: false })
+        Ok(ExecResult {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+        })
     }
 
     async fn list(&self) -> Result<Vec<ListedSandbox>, SandboxError> {
@@ -451,26 +510,44 @@ mod tests {
     #[tokio::test]
     async fn create_is_idempotent_per_key() {
         let provider = FakeProvider::new();
-        let first = provider.create(request("fx-a-1")).await.expect("first create");
-        let second = provider.create(request("fx-a-1")).await.expect("repeat create");
+        let first = provider
+            .create(request("fx-a-1"))
+            .await
+            .expect("first create");
+        let second = provider
+            .create(request("fx-a-1"))
+            .await
+            .expect("repeat create");
 
         assert_eq!(first, second);
         assert_eq!(provider.live_ids(), BTreeSet::from([first.clone()]));
-        assert_eq!(provider.id_for_key("fx-a-1").as_deref(), Some(first.as_str()));
+        assert_eq!(
+            provider.id_for_key("fx-a-1").as_deref(),
+            Some(first.as_str())
+        );
 
         // A second key is a second machine; that is what the key is for.
-        let other = provider.create(request("fx-b-1")).await.expect("second key");
+        let other = provider
+            .create(request("fx-b-1"))
+            .await
+            .expect("second key");
         assert_ne!(other, first);
     }
 
     #[tokio::test]
     async fn reusing_a_key_with_a_different_request_conflicts() {
         let provider = FakeProvider::new();
-        provider.create(request("fx-a-1")).await.expect("first create");
+        provider
+            .create(request("fx-a-1"))
+            .await
+            .expect("first create");
 
         let mut changed = request("fx-a-1");
         changed.ttl_seconds = Some(600);
-        let error = provider.create(changed).await.expect_err("different request under a used key");
+        let error = provider
+            .create(changed)
+            .await
+            .expect_err("different request under a used key");
         assert_eq!(error.kind, ErrorKind::Conflict);
         assert_eq!(error.provider_code, "idempotency_key_reused");
         assert_eq!(provider.live_ids().len(), 1);
@@ -488,7 +565,10 @@ mod tests {
         assert_eq!(error.provider, "fake");
 
         // The injection is one-shot: the same call succeeds afterwards.
-        assert_eq!(provider.get(&id).await.expect("get after injection").state, SandboxState::Ready);
+        assert_eq!(
+            provider.get(&id).await.expect("get after injection").state,
+            SandboxState::Ready
+        );
     }
 
     #[tokio::test]
@@ -509,8 +589,14 @@ mod tests {
     #[tokio::test]
     async fn list_returns_only_created_not_deleted_ids() {
         let provider = FakeProvider::new();
-        let keep = provider.create(request("fx-keep-1")).await.expect("create keep");
-        let gone = provider.create(request("fx-gone-1")).await.expect("create gone");
+        let keep = provider
+            .create(request("fx-keep-1"))
+            .await
+            .expect("create keep");
+        let gone = provider
+            .create(request("fx-gone-1"))
+            .await
+            .expect("create gone");
         provider.delete(&gone).await.expect("delete");
 
         let listed: Vec<String> = provider
@@ -531,8 +617,14 @@ mod tests {
         let id = provider.create(request("fx-a-1")).await.expect("create");
         provider.delete(&id).await.expect("delete");
 
-        assert_eq!(provider.get(&id).await.expect_err("deleted get").kind, ErrorKind::NotFound);
-        assert_eq!(provider.delete(&id).await.expect_err("double delete").kind, ErrorKind::NotFound);
+        assert_eq!(
+            provider.get(&id).await.expect_err("deleted get").kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            provider.delete(&id).await.expect_err("double delete").kind,
+            ErrorKind::NotFound
+        );
     }
 
     #[tokio::test]
@@ -542,12 +634,21 @@ mod tests {
 
         assert_eq!(provider.get(&id).await.unwrap().state, SandboxState::Ready);
         provider.stop(&id).await.expect("stop");
-        assert_eq!(provider.get(&id).await.unwrap().state, SandboxState::Stopped);
-        assert_eq!(provider.get(&id).await.unwrap().state, SandboxState::Stopped);
+        assert_eq!(
+            provider.get(&id).await.unwrap().state,
+            SandboxState::Stopped
+        );
+        assert_eq!(
+            provider.get(&id).await.unwrap().state,
+            SandboxState::Stopped
+        );
 
         // Stopping twice is a no-op, and neither `get` nor `stop` woke anything.
         provider.stop(&id).await.expect("stop again");
-        assert!(!provider.call_methods().contains(&"resume"), "no status path may resume");
+        assert!(
+            !provider.call_methods().contains(&"resume"),
+            "no status path may resume"
+        );
 
         provider.resume(&id, Some(600)).await.expect("resume");
         assert_eq!(provider.get(&id).await.unwrap().state, SandboxState::Ready);
@@ -560,7 +661,10 @@ mod tests {
         let id = provider.create(request("fx-a-1")).await.expect("create");
         provider.get(&id).await.expect("promote");
 
-        let error = provider.resume(&id, None).await.expect_err("resume a ready machine");
+        let error = provider
+            .resume(&id, None)
+            .await
+            .expect_err("resume a ready machine");
         assert_eq!(error.kind, ErrorKind::Conflict);
         assert_eq!(error.provider_code, "not_stopped");
     }
@@ -605,7 +709,10 @@ mod tests {
         let id = provider.create(request("fx-a-1")).await.expect("create");
 
         // Still Provisioning: the first `get` is what makes a fake machine Ready.
-        let error = provider.exec(&id, "true", 30).await.expect_err("not ready yet");
+        let error = provider
+            .exec(&id, "true", 30)
+            .await
+            .expect_err("not ready yet");
         assert_eq!(error.kind, ErrorKind::Conflict);
         assert_eq!(error.provider_code, "not_ready");
         assert!(provider.execs_of(&id).is_empty());

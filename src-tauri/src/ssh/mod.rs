@@ -251,8 +251,15 @@ impl SshHost {
     /// Presets (`pwsh`, `cmd`, `wsl`, `zsh`, ...) mean whatever the remote platform says
     /// they mean; anything else is passed through as a path. `None` leaves the helper's own
     /// login-shell resolution in charge, which is the historical behaviour.
-    pub fn shell_program(&self, platform: Option<crate::ssh::runtime::RemotePlatform>) -> Option<String> {
-        let preference = self.shell.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    pub fn shell_program(
+        &self,
+        platform: Option<crate::ssh::runtime::RemotePlatform>,
+    ) -> Option<String> {
+        let preference = self
+            .shell
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
         let target = match platform {
             Some(crate::ssh::runtime::RemotePlatform::Windows) => {
                 crate::terminal::shell::TargetPlatform::Windows
@@ -263,8 +270,13 @@ impl SshHost {
             None => crate::terminal::shell::TargetPlatform::Linux,
         };
         Some(
-            crate::terminal::shell::resolve_shell_command_pure(Some(preference), target, |_| false, |_| None)
-                .program,
+            crate::terminal::shell::resolve_shell_command_pure(
+                Some(preference),
+                target,
+                |_| false,
+                |_| None,
+            )
+            .program,
         )
     }
 }
@@ -334,7 +346,8 @@ mod tests {
         for invalid in [serde_json::json!("unknown"), serde_json::json!(42)] {
             assert!(serde_json::from_value::<SshHost>(serde_json::json!({
                 "id": "box", "hostname": "box", "os": invalid,
-            })).is_err());
+            }))
+            .is_err());
         }
     }
 
@@ -535,7 +548,9 @@ mod tests {
         // PowerShell on Windows and pwsh on POSIX instead of leaking one OS's names.
         probe.shell = Some("pwsh".into());
         assert_eq!(
-            probe.shell_program(Some(RemotePlatform::Windows)).as_deref(),
+            probe
+                .shell_program(Some(RemotePlatform::Windows))
+                .as_deref(),
             Some("pwsh.exe")
         );
         assert_eq!(
@@ -546,7 +561,9 @@ mod tests {
         // An explicit path is never rewritten, and blank means "remote default".
         probe.shell = Some(r"C:\Windows\System32\cmd.exe".into());
         assert_eq!(
-            probe.shell_program(Some(RemotePlatform::Windows)).as_deref(),
+            probe
+                .shell_program(Some(RemotePlatform::Windows))
+                .as_deref(),
             Some(r"C:\Windows\System32\cmd.exe")
         );
         probe.shell = Some("   ".into());

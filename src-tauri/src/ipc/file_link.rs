@@ -270,7 +270,11 @@ pub fn find_relative_near_cwd(cwd: &Path, token: &str, home: Option<&Path>) -> O
     if segments.is_empty() || segments.iter().any(|s| *s == "." || *s == "..") {
         return None;
     }
-    for (level, dir) in cwd.ancestors().take(RELATIVE_SEARCH_ANCESTORS + 1).enumerate() {
+    for (level, dir) in cwd
+        .ancestors()
+        .take(RELATIVE_SEARCH_ANCESTORS + 1)
+        .enumerate()
+    {
         if !is_searchable_dir(dir, home) {
             break;
         }
@@ -662,7 +666,11 @@ mod bundled_cli_platform_tests {
     fn bundled_cli_paths_stay_macos_only() {
         assert!(EditorTarget::System.bundled_cli_paths().is_empty());
 
-        for editor in [EditorTarget::VsCode, EditorTarget::Cursor, EditorTarget::Zed] {
+        for editor in [
+            EditorTarget::VsCode,
+            EditorTarget::Cursor,
+            EditorTarget::Zed,
+        ] {
             let paths = editor.bundled_cli_paths();
             if cfg!(target_os = "macos") {
                 assert!(

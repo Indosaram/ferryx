@@ -78,9 +78,7 @@ fn test_terminal_text_selection_survives_line_inspection_regression() {
     );
 
     // Query row 0 (the same row where active selection resides)
-    let line0 = terminal
-        .line_text_at(0, 0)
-        .expect("read row 0 text");
+    let line0 = terminal.line_text_at(0, 0).expect("read row 0 text");
     assert!(
         line0.contains("first line has user-selected target"),
         "line 0 must contain row 0 content"

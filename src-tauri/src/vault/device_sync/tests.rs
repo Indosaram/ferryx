@@ -159,11 +159,13 @@ fn sas_is_deterministic_and_both_sides_agree() {
 #[test]
 fn changing_one_bit_of_any_sas_input_changes_the_code() {
     let join = DevicePubkeys {
-        x25519_recipient: "age1joinrecipientexample00000000000000000000000000000000000000".to_owned(),
+        x25519_recipient: "age1joinrecipientexample00000000000000000000000000000000000000"
+            .to_owned(),
         ed25519_pub_b64: BASE64.encode([2_u8; 32]),
     };
     let existing = DevicePubkeys {
-        x25519_recipient: "age1existingrecipient0000000000000000000000000000000000000000".to_owned(),
+        x25519_recipient: "age1existingrecipient0000000000000000000000000000000000000000"
+            .to_owned(),
         ed25519_pub_b64: BASE64.encode([4_u8; 32]),
     };
     let nonce = [5_u8; 32];
@@ -213,7 +215,11 @@ fn a_wrong_or_absent_sas_adds_no_device_and_keeps_the_pending_join() {
 
     // A code that does not match the one both screens derive is a substitution signal, not a
     // dismissal: it is reported separately and the join stays for the user to look at again.
-    let wrong = if sas == "000-000" { "111-111" } else { "000-000" };
+    let wrong = if sas == "000-000" {
+        "111-111"
+    } else {
+        "000-000"
+    };
     let mismatch =
         approve_device_join(&mut store, &audit, &guard, &context, &join.device_id, wrong)
             .unwrap_err();
@@ -226,8 +232,8 @@ fn a_wrong_or_absent_sas_adds_no_device_and_keeps_the_pending_join() {
     );
     assert!(store.list_devices().unwrap().is_empty());
 
-    let absent = approve_device_join(&mut store, &audit, &guard, &context, &join.device_id, "")
-        .unwrap_err();
+    let absent =
+        approve_device_join(&mut store, &audit, &guard, &context, &join.device_id, "").unwrap_err();
     assert_eq!(absent, DeviceSyncError::SasNotConfirmed);
     assert_eq!(absent.code(), "SAS_NOT_CONFIRMED");
     assert_eq!(
@@ -236,7 +242,9 @@ fn a_wrong_or_absent_sas_adds_no_device_and_keeps_the_pending_join() {
         "a refusal must leave the join for the user to compare again"
     );
     assert!(store.list_devices().unwrap().is_empty());
-    assert!(audit_tail(&home).iter().any(|line| line.contains("\"rejected\"")));
+    assert!(audit_tail(&home)
+        .iter()
+        .any(|line| line.contains("\"rejected\"")));
     assert!(audit_tail(&home)
         .iter()
         .all(|line| !line.contains("\"device_added\"")));
@@ -267,8 +275,8 @@ fn a_stale_or_mistyped_join_id_leaves_the_pending_join_intact() {
         presence_timeout: TIMEOUT,
     };
 
-    let error = approve_device_join(&mut store, &audit, &guard, &context, "dev-unknown", &sas)
-        .unwrap_err();
+    let error =
+        approve_device_join(&mut store, &audit, &guard, &context, "dev-unknown", &sas).unwrap_err();
     assert_eq!(error, DeviceSyncError::NoPendingJoin);
     let kept = pending_device_join(&store)
         .unwrap()
@@ -306,9 +314,15 @@ fn the_confirmed_code_must_match_the_stored_join_keys_and_nonce() {
     let foreign_nonce = [54_u8; 32];
     let foreign = compute_sas_code(&join.pubkeys(), &owner.pubkeys(), &foreign_nonce).unwrap();
     assert_ne!(foreign, sas);
-    let rejected =
-        approve_device_join(&mut store, &audit, &guard, &context, &join.device_id, &foreign)
-            .unwrap_err();
+    let rejected = approve_device_join(
+        &mut store,
+        &audit,
+        &guard,
+        &context,
+        &join.device_id,
+        &foreign,
+    )
+    .unwrap_err();
     assert_eq!(rejected, DeviceSyncError::SasMismatch);
     assert!(store.list_devices().unwrap().is_empty());
     assert_eq!(
@@ -358,7 +372,8 @@ fn sas_is_derived_from_the_session_nonce_and_a_wrong_code_never_matches() {
         session_nonce_b64: BASE64.encode([32_u8; 32]),
         ..join.clone()
     };
-    let replayed_sas = compute_sas_code(&replayed.pubkeys(), &owner.pubkeys(), &[32_u8; 32]).unwrap();
+    let replayed_sas =
+        compute_sas_code(&replayed.pubkeys(), &owner.pubkeys(), &[32_u8; 32]).unwrap();
     assert_ne!(sas, replayed_sas);
 
     // Six digits as 3+3, and the stored code is the one both screens show.
@@ -384,7 +399,9 @@ fn rejected_join_produces_no_batches_and_emits_rejected_event() {
         .get_meta(PENDING_JOIN_KEY)
         .unwrap()
         .is_some_and(|bytes| bytes.is_empty()));
-    assert!(audit_tail(&home).iter().any(|line| line.contains("\"rejected\"")));
+    assert!(audit_tail(&home)
+        .iter()
+        .any(|line| line.contains("\"rejected\"")));
 }
 
 #[test]
@@ -420,22 +437,25 @@ fn denied_presence_leaves_the_pending_join_for_a_retry() {
     let mut store = Store::open(&home, &owner.identity, &[owner.identity.recipient()]).unwrap();
     let join = join_for(&joiner, &[41_u8; 32]);
     let sas = request_device_join(&home, &mut store, join.clone(), &owner.pubkeys()).unwrap();
-    let denied_presence = ScriptedPresence::new([Err(
-        keyferryx_core::presence::PresenceError::Denied,
-    )]);
+    let denied_presence =
+        ScriptedPresence::new([Err(keyferryx_core::presence::PresenceError::Denied)]);
     let denied_ctx = SyncContext {
         home: &home,
         identity: &owner.identity,
         presence: &denied_presence,
         presence_timeout: TIMEOUT,
     };
-    let error = approve_device_join(&mut store, &audit, &guard, &denied_ctx, &join.device_id, &sas)
-        .unwrap_err();
+    let error = approve_device_join(
+        &mut store,
+        &audit,
+        &guard,
+        &denied_ctx,
+        &join.device_id,
+        &sas,
+    )
+    .unwrap_err();
     assert_eq!(error, DeviceSyncError::PresenceDenied);
-    assert_eq!(
-        pending_device_join(&store).unwrap().unwrap().sas_code,
-        sas
-    );
+    assert_eq!(pending_device_join(&store).unwrap().unwrap().sas_code, sas);
     assert!(store.list_devices().unwrap().is_empty());
 
     let ok_ctx = SyncContext {
@@ -457,7 +477,12 @@ fn two_devices_enroll_and_sync_one_encrypted_item() {
     let home_a = device_a.root.path().join("home");
     let home_b = device_b.root.path().join("home");
     let (audit, guard) = audit_and_guard(&home_a, &device_a.identity);
-    let mut store_a = Store::open(&home_a, &device_a.identity, &[device_a.identity.recipient()]).unwrap();
+    let mut store_a = Store::open(
+        &home_a,
+        &device_a.identity,
+        &[device_a.identity.recipient()],
+    )
+    .unwrap();
     let item = new_item("api", "canary-secret-value");
     let item_id = item.id.clone();
     store_a.add(&item).unwrap();
@@ -465,7 +490,8 @@ fn two_devices_enroll_and_sync_one_encrypted_item() {
     let nonce = [11_u8; 32];
     let join = join_for(&device_b, &nonce);
     let expected_sas = compute_sas_code(&join.pubkeys(), &device_a.pubkeys(), &nonce).unwrap();
-    let observed = request_device_join(&home_a, &mut store_a, join.clone(), &device_a.pubkeys()).unwrap();
+    let observed =
+        request_device_join(&home_a, &mut store_a, join.clone(), &device_a.pubkeys()).unwrap();
     assert_eq!(observed, expected_sas);
     let context = SyncContext {
         home: &home_a,
@@ -473,13 +499,24 @@ fn two_devices_enroll_and_sync_one_encrypted_item() {
         presence: &approved_script(),
         presence_timeout: TIMEOUT,
     };
-    let enrolled =
-        approve_device_join(&mut store_a, &audit, &guard, &context, &join.device_id, &observed)
-            .unwrap();
+    let enrolled = approve_device_join(
+        &mut store_a,
+        &audit,
+        &guard,
+        &context,
+        &join.device_id,
+        &observed,
+    )
+    .unwrap();
     assert_eq!(enrolled.sas_code, expected_sas);
     assert_eq!(store_a.list_devices().unwrap().len(), 1);
 
-    let mut store_b = Store::open(&home_b, &device_b.identity, &[device_b.identity.recipient()]).unwrap();
+    let mut store_b = Store::open(
+        &home_b,
+        &device_b.identity,
+        &[device_b.identity.recipient()],
+    )
+    .unwrap();
     enroll_peer(&mut store_b, &device_a, "device a");
     enroll_peer(&mut store_b, &device_b, "device b");
     for batch in &enrolled.batches {
@@ -509,18 +546,31 @@ fn an_item_written_after_enrollment_through_the_sync_store_reaches_the_enrolled_
     let home_a = device_a.root.path().join("home");
     let home_b = device_b.root.path().join("home");
     let (audit, guard) = audit_and_guard(&home_a, &device_a.identity);
-    let mut store_a =
-        Store::open(&home_a, &device_a.identity, &[device_a.identity.recipient()]).unwrap();
+    let mut store_a = Store::open(
+        &home_a,
+        &device_a.identity,
+        &[device_a.identity.recipient()],
+    )
+    .unwrap();
 
     let join = join_for(&device_b, &[23_u8; 32]);
-    let sas = request_device_join(&home_a, &mut store_a, join.clone(), &device_a.pubkeys()).unwrap();
+    let sas =
+        request_device_join(&home_a, &mut store_a, join.clone(), &device_a.pubkeys()).unwrap();
     let context = SyncContext {
         home: &home_a,
         identity: &device_a.identity,
         presence: &approved_script(),
         presence_timeout: TIMEOUT,
     };
-    approve_device_join(&mut store_a, &audit, &guard, &context, &join.device_id, &sas).unwrap();
+    approve_device_join(
+        &mut store_a,
+        &audit,
+        &guard,
+        &context,
+        &join.device_id,
+        &sas,
+    )
+    .unwrap();
     drop(store_a);
 
     let mut store_a = open_authorized_store(&home_a, &device_a.identity).unwrap();
@@ -530,8 +580,12 @@ fn an_item_written_after_enrollment_through_the_sync_store_reaches_the_enrolled_
     let batches = build_sync_batches(&home_a, &mut store_a, &device_a.identity).unwrap();
     drop(store_a);
 
-    let mut store_b =
-        Store::open(&home_b, &device_b.identity, &[device_b.identity.recipient()]).unwrap();
+    let mut store_b = Store::open(
+        &home_b,
+        &device_b.identity,
+        &[device_b.identity.recipient()],
+    )
+    .unwrap();
     enroll_peer(&mut store_b, &device_a, "device a");
     enroll_peer(&mut store_b, &device_b, "device b");
     for batch in &batches {

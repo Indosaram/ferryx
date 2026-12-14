@@ -569,11 +569,7 @@ mod tests {
 
         // 3. dup() the master fd into an OwnedFd.
         let dup_fd = unsafe { libc::dup(master_raw) };
-        assert!(
-            dup_fd >= 0,
-            "dup failed: {:?}",
-            io::Error::last_os_error()
-        );
+        assert!(dup_fd >= 0, "dup failed: {:?}", io::Error::last_os_error());
 
         // Verify that plain dup() does not have FD_CLOEXEC set.
         let initial_flags = unsafe { libc::fcntl(dup_fd, libc::F_GETFD) };

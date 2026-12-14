@@ -104,15 +104,25 @@ impl SessionTools {
                 self.gate
                     .allow(session, prompt, option_index)
                     .await
-                    .map_err(|reason| WorkToolRejection::new("SUPERVISOR_ANSWER_REFUSED", &reason))?;
+                    .map_err(|reason| {
+                        WorkToolRejection::new("SUPERVISOR_ANSWER_REFUSED", &reason)
+                    })?;
                 self.control
-                    .answer(&session_ref, &prompt_id, screen_revision.as_deref(), option_index)
+                    .answer(
+                        &session_ref,
+                        &prompt_id,
+                        screen_revision.as_deref(),
+                        option_index,
+                    )
                     .await
                     .map_err(failed)?;
                 Ok(json!({ "ok": true, "sessionRef": session_ref, "optionIndex": option_index }))
             }
             WorkToolCall::SendToSession { session_ref, text } => {
-                self.control.send(&session_ref, &text).await.map_err(failed)?;
+                self.control
+                    .send(&session_ref, &text)
+                    .await
+                    .map_err(failed)?;
                 Ok(json!({ "ok": true, "sessionRef": session_ref }))
             }
             WorkToolCall::StopSession { session_ref } => {
@@ -123,9 +133,10 @@ impl SessionTools {
             | WorkToolCall::Status { .. }
             | WorkToolCall::Correct { .. }
             | WorkToolCall::RecommendOption { .. }
-            | WorkToolCall::Secretary(_) => Err(
-                WorkToolRejection::new("SUPERVISOR_WORK_INVALID", "not a session tool"),
-            ),
+            | WorkToolCall::Secretary(_) => Err(WorkToolRejection::new(
+                "SUPERVISOR_WORK_INVALID",
+                "not a session tool",
+            )),
         }
     }
 }
@@ -161,7 +172,11 @@ pub trait OwnerMemory: Send + Sync {
     /// session, the only memory-write-enabled role.
     async fn memory_request(&self, name: &str, data: Value) -> Result<Value, MemoryRequestError>;
     /// Authenticated owner-authored text for learning, once per source message.
-    async fn ingest_owner_text(&self, source_message_id: &str, text: &str) -> Result<IngestOutcome, SupervisorFault>;
+    async fn ingest_owner_text(
+        &self,
+        source_message_id: &str,
+        text: &str,
+    ) -> Result<IngestOutcome, SupervisorFault>;
 }
 
 #[async_trait]
@@ -170,7 +185,11 @@ impl OwnerMemory for MhcSupervisor {
         self.owner_memory(name, data).await
     }
 
-    async fn ingest_owner_text(&self, source_message_id: &str, text: &str) -> Result<IngestOutcome, SupervisorFault> {
+    async fn ingest_owner_text(
+        &self,
+        source_message_id: &str,
+        text: &str,
+    ) -> Result<IngestOutcome, SupervisorFault> {
         self.ingest_owner(source_message_id, text).await
     }
 }
@@ -178,7 +197,9 @@ impl OwnerMemory for MhcSupervisor {
 /// What an owner ingest did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestOutcome {
-    Learned { reply: String },
+    Learned {
+        reply: String,
+    },
     /// The source message was already ingested; nothing was sent.
     Duplicate,
 }

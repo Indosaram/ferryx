@@ -6,12 +6,20 @@ use super::*;
 async fn the_mcp_open_leaves_a_staged_import_in_place() {
     let dir = tempfile::tempdir().unwrap();
     let live = dir.path().join("hub.sqlite");
-    ferryx_hub::storage::connect(&live).await.unwrap().close().await;
+    ferryx_hub::storage::connect(&live)
+        .await
+        .unwrap()
+        .close()
+        .await;
     let incoming = dir.path().join(ferryx_hub::checkpoint_import::INCOMING_DB);
     std::fs::write(&incoming, b"staged import").unwrap();
     let pool = open_mcp_pool(&live).await.unwrap();
     pool.close().await;
-    assert_eq!(std::fs::read(&incoming).unwrap(), b"staged import", "still staged");
+    assert_eq!(
+        std::fs::read(&incoming).unwrap(),
+        b"staged import",
+        "still staged"
+    );
     let swapped = std::fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|entry| entry.ok())
@@ -32,13 +40,19 @@ fn only_an_accepted_worker_report_tells_the_views_to_read_again() {
     let refused = json!({"ok": false, "code": "NOT_FOUND", "message": "not bound"});
     assert!(!announce_worker_report(state, &refused));
     assert!(!announce_worker_report(state, &json!({"laneKey": "x"})));
-    assert!(seen.lock().unwrap().is_empty(), "a refused report announces nothing");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "a refused report announces nothing"
+    );
 
     let accepted = json!({"ok": true, "wakeEventId": "lane_event:3", "duplicate": false});
     assert!(announce_worker_report(state, &accepted));
     let events = seen.lock().unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].0, crate::remote::server::agent_control_service::SUPERVISOR_CHANGED_EVENT);
+    assert_eq!(
+        events[0].0,
+        crate::remote::server::agent_control_service::SUPERVISOR_CHANGED_EVENT
+    );
     assert_eq!(events[0].1["supervisorReport"], true);
 }
 
@@ -62,14 +76,24 @@ fn run_now_parses_its_flags() {
     let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     assert_eq!(
         RunNow::parse(&args(&["nightly", "--json", "--started-by", "verifier:g1"])),
-        Some(RunNow { job: "nightly".into(), json: true, started_by: "verifier:g1".into() })
+        Some(RunNow {
+            job: "nightly".into(),
+            json: true,
+            started_by: "verifier:g1".into()
+        })
     );
     let plain = RunNow::parse(&args(&["nightly"])).unwrap();
     assert_eq!(plain.started_by, "run-now");
     assert!(!plain.json);
     let line: Value = serde_json::from_str(plain.line().trim()).unwrap();
     assert_eq!(line, json!({"id": "nightly", "startedBy": "run-now"}));
-    for bad in [&[][..], &["--json"][..], &["a", "b"][..], &["a", "--started-by"][..], &["a", "--force"][..]] {
+    for bad in [
+        &[][..],
+        &["--json"][..],
+        &["a", "b"][..],
+        &["a", "--started-by"][..],
+        &["a", "--force"][..],
+    ] {
         assert_eq!(RunNow::parse(&args(bad)), None, "{bad:?}");
     }
     assert_eq!(hub_cron_cli(&args(&["run-now"])), 2);
@@ -77,22 +101,39 @@ fn run_now_parses_its_flags() {
 
 #[test]
 fn run_now_exits_zero_only_for_a_successful_receipt() {
-    let request = RunNow { job: "nightly".into(), json: true, started_by: "run-now".into() };
+    let request = RunNow {
+        job: "nightly".into(),
+        json: true,
+        started_by: "run-now".into(),
+    };
     let receipt = |status: &str, error: Option<&str>, delivery: Option<&str>| {
         json!({"job_id": "nightly", "run_id": "r1", "status": status, "output": "ok",
                "last_delivery_error": delivery, "error": error})
         .to_string()
     };
-    assert_eq!(report_run_now(&request, &receipt("succeeded", None, None)), 0);
-    assert_eq!(report_run_now(&request, &receipt("failed", Some("boom"), None)), 1);
-    assert_eq!(report_run_now(&request, &receipt("succeeded", None, Some("slack down"))), 1);
+    assert_eq!(
+        report_run_now(&request, &receipt("succeeded", None, None)),
+        0
+    );
+    assert_eq!(
+        report_run_now(&request, &receipt("failed", Some("boom"), None)),
+        1
+    );
+    assert_eq!(
+        report_run_now(&request, &receipt("succeeded", None, Some("slack down"))),
+        1
+    );
     assert_eq!(report_run_now(&request, "not json"), 1);
 }
 
 #[cfg(unix)]
 #[test]
 fn run_now_over_the_socket_exits_by_the_receipt() {
-    let request = RunNow { job: "nightly".into(), json: true, started_by: "verifier:g1".into() };
+    let request = RunNow {
+        job: "nightly".into(),
+        json: true,
+        started_by: "verifier:g1".into(),
+    };
     let (_dir, socket, served) = stub_run_now_socket(
         r#"{"job_id":"nightly","run_id":"r1","status":"succeeded","output":"ok","last_delivery_error":null,"error":null}"#,
     );
@@ -114,7 +155,11 @@ fn run_now_over_the_socket_exits_by_the_receipt() {
 #[test]
 fn run_now_without_a_socket_needs_the_hub_database() {
     let dir = tempfile::tempdir().unwrap();
-    let request = RunNow { job: "nightly".into(), json: true, started_by: "verifier:g1".into() };
+    let request = RunNow {
+        job: "nightly".into(),
+        json: true,
+        started_by: "verifier:g1".into(),
+    };
     assert!(run_now_in_process(&dir.path().join("missing.sqlite"), &request).is_err());
 }
 
@@ -135,9 +180,14 @@ fn goal_refusals_map_to_the_cli_exit_codes() {
     assert_eq!(exit_code_for(missing.code()), EXIT_NOT_FOUND);
     let invalid = SupervisorGoalError::from(GoalError::EmptyContract);
     assert_eq!(exit_code_for(invalid.code()), EXIT_INVALID);
-    let decided = revision_refusal(GoalError::InvalidContract("revision 3 is already accepted".into()));
+    let decided = revision_refusal(GoalError::InvalidContract(
+        "revision 3 is already accepted".into(),
+    ));
     assert_eq!(decided.code(), "REQUEST_CONFLICT");
-    assert_eq!(SupervisorGoalError::Unavailable.code(), "SUPERVISOR_UNAVAILABLE");
+    assert_eq!(
+        SupervisorGoalError::Unavailable.code(),
+        "SUPERVISOR_UNAVAILABLE"
+    );
 }
 
 /// The desktop goal actions reach the SUPERVISOR_OWNED fence: on a supervisor goal's lane a
@@ -147,13 +197,21 @@ async fn a_desktop_goal_action_on_a_supervisor_lane_is_refused() {
     use crate::daemon::protocol::SupervisorGoalAction as Action;
     use ferryx_hub::goals::contract::{contract_of, RequirementSpec};
     use ferryx_hub::goals::GoalMode;
-    use ferryx_hub::supervisor::{self as sv, AdmitRequest, ChannelProvider, ExecutionKind, ExecutionTarget};
+    use ferryx_hub::supervisor::{
+        self as sv, AdmitRequest, ChannelProvider, ExecutionKind, ExecutionTarget,
+    };
     let pool = ferryx_hub::storage::memory().await.unwrap();
     let owner = "slack:T1:U-owner";
-    let (identity, project, _) =
-        sv::provision_owner(&pool, owner, "ferryx", "github.com/example/ferryx", "host-a", "/repo/.git")
-            .await
-            .unwrap();
+    let (identity, project, _) = sv::provision_owner(
+        &pool,
+        owner,
+        "ferryx",
+        "github.com/example/ferryx",
+        "host-a",
+        "/repo/.git",
+    )
+    .await
+    .unwrap();
     let request = AdmitRequest {
         supervisor_id: identity.supervisor_id,
         owner_principal: owner.into(),
@@ -162,7 +220,10 @@ async fn a_desktop_goal_action_on_a_supervisor_lane_is_refused() {
         body: "Create result.txt containing READY.".into(),
         project_id: project.project_id,
         channel_binding_id: None,
-        target: ExecutionTarget { kind: ExecutionKind::Pty, host_id: "host-a".into() },
+        target: ExecutionTarget {
+            kind: ExecutionKind::Pty,
+            host_id: "host-a".into(),
+        },
         title: "Write result.txt".into(),
         cwd: "/repo".into(),
         instruction: "Create result.txt containing READY.".into(),
@@ -175,19 +236,41 @@ async fn a_desktop_goal_action_on_a_supervisor_lane_is_refused() {
         turn_limit: 5,
         operation_grant: sv::admission::OperationClass::BASELINE.to_vec(),
     };
-    let lane = sv::admit_request(&pool, &ferryx_hub::supervisor::SupervisorRuntime::new(), &request).await.unwrap().receipt.lane_key;
+    let lane = sv::admit_request(
+        &pool,
+        &ferryx_hub::supervisor::SupervisorRuntime::new(),
+        &request,
+    )
+    .await
+    .unwrap()
+    .receipt
+    .lane_key;
 
-    let refused = apply_goal_action(&pool, Action::Mode { lane_key: lane.clone(), mode: GoalMode::Off })
-        .await
-        .unwrap_err();
+    let refused = apply_goal_action(
+        &pool,
+        Action::Mode {
+            lane_key: lane.clone(),
+            mode: GoalMode::Off,
+        },
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(&refused, SupervisorGoalError::Conflict(message) if message.starts_with("SUPERVISOR_OWNED")),
         "{refused}"
     );
-    assert_eq!(contract_of(&pool, &lane).await.unwrap().unwrap().mode, GoalMode::Full);
-    let (shown, _) = apply_goal_action(&pool, Action::Show { lane_key: lane.clone() })
-        .await
-        .unwrap();
+    assert_eq!(
+        contract_of(&pool, &lane).await.unwrap().unwrap().mode,
+        GoalMode::Full
+    );
+    let (shown, _) = apply_goal_action(
+        &pool,
+        Action::Show {
+            lane_key: lane.clone(),
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(shown, lane);
     // A revision reaches the fence through its lane: proposed with the owner's words (the
     // lane title), it is neither accepted nor rejected through the legacy path.
@@ -195,7 +278,9 @@ async fn a_desktop_goal_action_on_a_supervisor_lane_is_refused() {
     let proposed = revision::propose(
         &pool,
         &lane,
-        &RevisionChange::Waive { req_id: "r1".into() },
+        &RevisionChange::Waive {
+            req_id: "r1".into(),
+        },
         "Write result.txt",
     )
     .await
@@ -205,9 +290,7 @@ async fn a_desktop_goal_action_on_a_supervisor_lane_is_refused() {
         Action::AcceptRevision { id: proposed.id },
         Action::RejectRevision { id: proposed.id },
     ] {
-        let refused = apply_goal_action(&pool, action)
-            .await
-            .unwrap_err();
+        let refused = apply_goal_action(&pool, action).await.unwrap_err();
         assert!(
             matches!(&refused, SupervisorGoalError::Conflict(message) if message.starts_with("SUPERVISOR_OWNED")),
             "{refused}"
@@ -228,21 +311,41 @@ async fn approving_a_legacy_proposal_is_refused_as_history() {
     use ferryx_hub::goals::contract::{contract_of, set_contract, RequirementSpec};
     use ferryx_hub::goals::GoalMode;
     let pool = ferryx_hub::storage::memory().await.unwrap();
-    ferryx_hub::lanes::state::insert_lane(&pool, "ledger", "Ledger", "lead", "/repo", "file marker")
-        .await
-        .unwrap();
+    ferryx_hub::lanes::state::insert_lane(
+        &pool,
+        "ledger",
+        "Ledger",
+        "lead",
+        "/repo",
+        "file marker",
+    )
+    .await
+    .unwrap();
     let requirement = RequirementSpec {
         id: "r1".into(),
         text: "reconcile runs".into(),
         verifier: "cargo test reconcile".into(),
     };
-    set_contract(&pool, "ledger", &[requirement], GoalMode::Supervised, 5).await.unwrap();
-    let before = contract_of(&pool, "ledger").await.unwrap().unwrap();
-    let refused = apply_goal_action(&pool, Action::Approve { lane_key: "ledger".into() })
+    set_contract(&pool, "ledger", &[requirement], GoalMode::Supervised, 5)
         .await
-        .unwrap_err();
-    assert!(matches!(&refused, SupervisorGoalError::LegacyLaneHistorical(_)), "{refused}");
-    assert_eq!(refused.code(), ferryx_hub::lanes::runner::LEGACY_LANE_HISTORICAL);
+        .unwrap();
+    let before = contract_of(&pool, "ledger").await.unwrap().unwrap();
+    let refused = apply_goal_action(
+        &pool,
+        Action::Approve {
+            lane_key: "ledger".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&refused, SupervisorGoalError::LegacyLaneHistorical(_)),
+        "{refused}"
+    );
+    assert_eq!(
+        refused.code(),
+        ferryx_hub::lanes::runner::LEGACY_LANE_HISTORICAL
+    );
     assert_eq!(contract_of(&pool, "ledger").await.unwrap().unwrap(), before);
 }
 
@@ -254,7 +357,16 @@ async fn dispatch_submit_binds_the_pane_and_status_reads_without_writing() {
     use crate::daemon::protocol::SupervisorDispatchAction as Action;
     use ferryx_hub::supervisor as sv;
     let pool = ferryx_hub::storage::memory().await.unwrap();
-    sv::provision_owner(&pool, "qa-owner", "qa", "qa:qa", "paired-1", "/work/qa/.git").await.unwrap();
+    sv::provision_owner(
+        &pool,
+        "qa-owner",
+        "qa",
+        "qa:qa",
+        "paired-1",
+        "/work/qa/.git",
+    )
+    .await
+    .unwrap();
     let work: sv::admission::SubmitWork = serde_json::from_value(json!({
         "title": "Write result.txt",
         "instruction": "Create result.txt containing READY.",
@@ -272,7 +384,9 @@ async fn dispatch_submit_binds_the_pane_and_status_reads_without_writing() {
     let admitted = apply_dispatch_action(&pool, submit("m-1")).await.unwrap();
     assert_eq!(admitted["outcome"], "admitted", "{admitted}");
     let goal_id = admitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
-    let refused = apply_dispatch_action(&pool, submit("m-2")).await.unwrap_err();
+    let refused = apply_dispatch_action(&pool, submit("m-2"))
+        .await
+        .unwrap_err();
     assert_eq!(refused.code(), sv::SESSION_ALREADY_BOUND, "{refused}");
 
     // Every row the status reads, in full (revision and timestamps included).
@@ -284,7 +398,14 @@ async fn dispatch_submit_binds_the_pane_and_status_reads_without_writing() {
         )
     };
     let before = fingerprint().await;
-    let status = apply_dispatch_action(&pool, Action::Status { goal_id: goal_id.clone() }).await.unwrap();
+    let status = apply_dispatch_action(
+        &pool,
+        Action::Status {
+            goal_id: goal_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(fingerprint().await, before, "a status read writes nothing");
     assert_eq!(status["goal"]["runState"], "ready", "{status}");
     assert_eq!(status["goal"]["revision"], 1);
@@ -292,24 +413,47 @@ async fn dispatch_submit_binds_the_pane_and_status_reads_without_writing() {
     assert_eq!(status["binding"]["providerSessionId"], "pane-1");
     let dispatches = status["dispatches"].as_array().unwrap();
     assert_eq!(dispatches.len(), 1);
-    assert_eq!(dispatches[0]["requestId"], admitted["receipt"]["dispatch_request_id"]);
+    assert_eq!(
+        dispatches[0]["requestId"],
+        admitted["receipt"]["dispatch_request_id"]
+    );
     assert_eq!(dispatches[0]["state"], "ready");
     assert!(dispatches[0]["acceptedAt"].is_null() && dispatches[0]["uncertainCode"].is_null());
 
-    let missing = apply_dispatch_action(&pool, Action::Status { goal_id: "00000000-0000-4000-8000-000000000000".into() })
-        .await
-        .unwrap_err();
+    let missing = apply_dispatch_action(
+        &pool,
+        Action::Status {
+            goal_id: "00000000-0000-4000-8000-000000000000".into(),
+        },
+    )
+    .await
+    .unwrap_err();
     assert_eq!(missing.code(), "NOT_FOUND");
 }
 
 #[test]
 fn a_failed_control_reply_exits_nonzero() {
-    assert_eq!(control_exit_code("{\"status\":\"ok\",\"op\":\"start\"}\n", false), 0);
     assert_eq!(
-        control_exit_code("{\"status\":\"failed\",\"error\":\"hub start was not persisted\"}\n", false),
+        control_exit_code("{\"status\":\"ok\",\"op\":\"start\"}\n", false),
+        0
+    );
+    assert_eq!(
+        control_exit_code(
+            "{\"status\":\"failed\",\"error\":\"hub start was not persisted\"}\n",
+            false
+        ),
         1
     );
-    assert_eq!(control_exit_code("{\"status\":\"ok\",\"healthy\":false}", false), 0);
-    assert_eq!(control_exit_code("{\"status\":\"ok\",\"healthy\":false}", true), 1);
-    assert_eq!(control_exit_code("{\"status\":\"ok\",\"healthy\":true}", true), 0);
+    assert_eq!(
+        control_exit_code("{\"status\":\"ok\",\"healthy\":false}", false),
+        0
+    );
+    assert_eq!(
+        control_exit_code("{\"status\":\"ok\",\"healthy\":false}", true),
+        1
+    );
+    assert_eq!(
+        control_exit_code("{\"status\":\"ok\",\"healthy\":true}", true),
+        0
+    );
 }

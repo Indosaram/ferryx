@@ -99,9 +99,8 @@ impl Owner {
         // Darwin killpg reports EPERM for a group containing only zombies.
         // Do not blanket-ignore EPERM: inspect this exact anchored group.
         const PID_SIZE: usize = std::mem::size_of::<i32>();
-        let needed = unsafe {
-            libc::proc_listpids(PROC_PGRP_ONLY, self.0 as u32, std::ptr::null_mut(), 0)
-        };
+        let needed =
+            unsafe { libc::proc_listpids(PROC_PGRP_ONLY, self.0 as u32, std::ptr::null_mut(), 0) };
         if needed < 0 {
             return Err(io::Error::last_os_error());
         }

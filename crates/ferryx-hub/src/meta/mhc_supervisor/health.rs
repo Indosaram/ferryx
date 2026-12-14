@@ -15,7 +15,9 @@ pub fn parse_protocol_info(data: &Value) -> Result<ProtocolInfo, SupervisorFault
         .get("protocolVersion")
         .and_then(Value::as_u64)
         .filter(|version| *version >= 1)
-        .ok_or_else(|| SupervisorFault::protocol("get_protocol_info has no protocolVersion >= 1"))?;
+        .ok_or_else(|| {
+            SupervisorFault::protocol("get_protocol_info has no protocolVersion >= 1")
+        })?;
     if data.get("mode").and_then(Value::as_str) != Some("multi") {
         return Err(SupervisorFault::protocol(
             "the engine is not a multi-session host",

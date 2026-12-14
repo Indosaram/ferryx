@@ -7,7 +7,10 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use ferryx_rd_app::{frame_queue::PlayoutMode, ClientSession, PairingStore, SessionConfig};
-use ferryx_rd_host::session::{stop_server, DisplayInfo, SyntheticHostObserver, SyntheticHostSpec, QUIC_TUNNEL_MAX_UDP_PAYLOAD_BYTES};
+use ferryx_rd_host::session::{
+    stop_server, DisplayInfo, SyntheticHostObserver, SyntheticHostSpec,
+    QUIC_TUNNEL_MAX_UDP_PAYLOAD_BYTES,
+};
 use ferryx_rd_host::{HostConfig, HostServer};
 use ferryx_rd_proto::{InputEventType, StreamCodecPreference};
 use tauri::ipc::{Channel, InvokeResponseBody, Response};
@@ -16,9 +19,14 @@ use tokio_tungstenite::{tungstenite::client::IntoClientRequest, MaybeTlsStream};
 use super::{transport, viewer, wire};
 use crate::ipc::remote_desktop_media::RdAudioPlayer;
 use crate::ipc::remote_desktop_stats::RdSessionStats;
-use crate::paired_host::client::{MachineClient, RdBridgeTransport, RdStreamConnection, RD_DGRAM_ID_HEADER, RD_DGRAM_OPT_IN_HEADER};
+use crate::paired_host::client::{
+    MachineClient, RdBridgeTransport, RdStreamConnection, RD_DGRAM_ID_HEADER,
+    RD_DGRAM_OPT_IN_HEADER,
+};
+use crate::paired_host::direct::datagram::{
+    spawn_datagram_reader, DatagramMux, DirectDatagramPeer, LoopbackPeerGuard,
+};
 use crate::paired_host::direct::{create_quic_endpoint, generate_ephemeral_cert};
-use crate::paired_host::direct::datagram::{spawn_datagram_reader, DatagramMux, DirectDatagramPeer, LoopbackPeerGuard};
 use crate::paired_host::direct_route::{DirectGuard, GLOBAL_DIRECT_ROUTES};
 use crate::paired_host::secure_http::PairedStream;
 use crate::paired_host::service::PairedHostService;
@@ -37,8 +45,10 @@ struct QuicPair {
 
 impl Drop for QuicPair {
     fn drop(&mut self) {
-        self.server_endpoint.close(0u32.into(), b"contract finished");
-        self.client_endpoint.close(0u32.into(), b"contract finished");
+        self.server_endpoint
+            .close(0u32.into(), b"contract finished");
+        self.client_endpoint
+            .close(0u32.into(), b"contract finished");
     }
 }
 
@@ -48,13 +58,20 @@ async fn quic_pair() -> QuicPair {
     let addr = server_sock.local_addr().unwrap();
     let server_cert = generate_ephemeral_cert().unwrap();
     let client_cert = generate_ephemeral_cert().unwrap();
-    let server_endpoint = create_quic_endpoint(server_sock, &server_cert, &client_cert.cert_der, true).unwrap();
-    let client_endpoint = create_quic_endpoint(client_sock, &client_cert, &server_cert.cert_der, false).unwrap();
+    let server_endpoint =
+        create_quic_endpoint(server_sock, &server_cert, &client_cert.cert_der, true).unwrap();
+    let client_endpoint =
+        create_quic_endpoint(client_sock, &client_cert, &server_cert.cert_der, false).unwrap();
     let (client, host) = tokio::join!(
         client_endpoint.connect(addr, "ferryx-direct").unwrap(),
         async { server_endpoint.accept().await.unwrap().await },
     );
-    QuicPair { server_endpoint, client_endpoint, host: host.unwrap(), client: client.unwrap() }
+    QuicPair {
+        server_endpoint,
+        client_endpoint,
+        host: host.unwrap(),
+        client: client.unwrap(),
+    }
 }
 
 struct Harness {
@@ -95,7 +112,11 @@ impl Harness {
     /// its media to a direct UDP path.
     fn with(direct: bool, relay: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
         let state = {
             let _entered = rt.enter();
             Arc::new(RemoteGatewayState::new_with_paths(
@@ -105,8 +126,14 @@ impl Harness {
                 Some(dir.path().join("remote-auth.json")),
             ))
         };
-        let code = state.auth_manager.create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine).unwrap();
-        let (token, device) = state.auth_manager.exchange_pairing_code(&code, "contract viewer").unwrap();
+        let code = state
+            .auth_manager
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .unwrap();
+        let (token, device) = state
+            .auth_manager
+            .exchange_pairing_code(&code, "contract viewer")
+            .unwrap();
         let host_store = ferryx_rd_host::PairingStore::new(dir.path().join("host-pairings.json"));
         let record = pairing_for_device(&host_store, &device.id, &device.name).unwrap();
         use base64::Engine as _;
@@ -114,20 +141,38 @@ impl Harness {
             "pairingId": record.id,
             "keyB64": base64::engine::general_purpose::STANDARD.encode(record.key),
             "hostName": "synthetic"
-        })).unwrap();
+        }))
+        .unwrap();
         let pairing = transport::pairing_record(&grant, 0).unwrap();
         let store_path = dir.path().join("client-pairings.json");
-        PairingStore::new(store_path.clone()).save(pairing.clone()).unwrap();
-        let fixture = include_str!("../../../crates/ferryx-rd/ferryx-rd-decode/tests/fixtures/black_16x16.hevc.hex");
-        let keyframe_bytes = fixture.split_whitespace().map(|hex| u8::from_str_radix(hex, 16).unwrap()).collect();
+        PairingStore::new(store_path.clone())
+            .save(pairing.clone())
+            .unwrap();
+        let fixture = include_str!(
+            "../../../crates/ferryx-rd/ferryx-rd-decode/tests/fixtures/black_16x16.hevc.hex"
+        );
+        let keyframe_bytes = fixture
+            .split_whitespace()
+            .map(|hex| u8::from_str_radix(hex, 16).unwrap())
+            .collect();
         let config = HostConfig {
             tcp_addr: "127.0.0.1:0".parse().unwrap(),
-            udp_addr: if relay { "0.0.0.0:0" } else { "127.0.0.1:0" }.parse().unwrap(),
+            udp_addr: if relay { "0.0.0.0:0" } else { "127.0.0.1:0" }
+                .parse()
+                .unwrap(),
             bootstrap_pin: None,
             pairing_window: BOUND,
             pairing_store: host_store,
             host_name: "synthetic".into(),
-            display: DisplayInfo { desktop_x: 0, desktop_y: 0, logical_width: 16, logical_height: 16, pixel_width: 16, pixel_height: 16, scale_factor_milli: 1000 },
+            display: DisplayInfo {
+                desktop_x: 0,
+                desktop_y: 0,
+                logical_width: 16,
+                logical_height: 16,
+                pixel_width: 16,
+                pixel_height: 16,
+                scale_factor_milli: 1000,
+            },
             frames_per_second: 60,
             bitrate: 1_500_000,
             capture_audio: true,
@@ -137,84 +182,150 @@ impl Harness {
             allow_clipboard: Arc::new(AtomicBool::new(false)),
             max_udp_payload_bytes: QUIC_TUNNEL_MAX_UDP_PAYLOAD_BYTES,
         };
-        let (host, observer) = HostServer::bind_synthetic_for_test(config, SyntheticHostSpec {
-            keyframe_bytes,
-            codec: StreamCodecPreference::Hevc,
-            audio_pcm_48khz_f32_le: (0..480 * 2).flat_map(|_| 0.125_f32.to_le_bytes()).collect(),
-            width: 16,
-            height: 16,
-            // Media cadence is stimulus, not a synchronization delay.
-            frame_interval: Duration::from_secs(1) / 60,
-        }).unwrap();
+        let (host, observer) = HostServer::bind_synthetic_for_test(
+            config,
+            SyntheticHostSpec {
+                keyframe_bytes,
+                codec: StreamCodecPreference::Hevc,
+                audio_pcm_48khz_f32_le: (0..480 * 2)
+                    .flat_map(|_| 0.125_f32.to_le_bytes())
+                    .collect(),
+                width: 16,
+                height: 16,
+                // Media cadence is stimulus, not a synchronization delay.
+                frame_interval: Duration::from_secs(1) / 60,
+            },
+        )
+        .unwrap();
         let host_tcp = host.tcp_addr().unwrap();
-        state.remote_desktop.set_test_endpoints(host_tcp, host.udp_addr().unwrap());
+        state
+            .remote_desktop
+            .set_test_endpoints(host_tcp, host.udp_addr().unwrap());
         let host_stop = Arc::new(AtomicBool::new(false));
         let (host_tx, host_done) = mpsc::channel();
         let host_thread = std::thread::spawn({
             let stop = Arc::clone(&host_stop);
-            move || { host.serve_with_stop(stop).unwrap(); host_tx.send(()).unwrap(); }
+            move || {
+                host.serve_with_stop(stop).unwrap();
+                host_tx.send(()).unwrap();
+            }
         });
         let host_id = format!("rd-contract-{}", uuid::Uuid::new_v4());
         let shared = viewer::ViewerShared::new(&host_id, 60, PlayoutMode::Immediate);
         *shared.audio.lock() = RdAudioPlayer::new_headless_for_test();
         // Keep the HEVC fixture on HEVC even when a platform chooses software decode.
-        let options = viewer::ViewerOptions { codec_override: Some(StreamCodecPreference::Hevc) };
+        let options = viewer::ViewerOptions {
+            codec_override: Some(StreamCodecPreference::Hevc),
+        };
         let host_mux = DatagramMux::new();
         let client_mux = DatagramMux::new();
-        let (quic, peer, reader, server, bridge, bridge_stop, tcp_port, udp_port) = rt.block_on(async {
-            tokio::time::timeout(BOUND, async {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let addr = listener.local_addr().unwrap();
-                let router = crate::remote::create_remote_router(Arc::clone(&state));
-                let server = tokio::spawn(async move {
-                    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
-                });
-                let quic = quic_pair().await;
-                let reader = spawn_datagram_reader(quic.host.clone(), Arc::clone(&host_mux));
-                let client_reader = spawn_datagram_reader(quic.client.clone(), Arc::clone(&client_mux));
-                let mut guard = DirectGuard::new(quic.client.clone(), quic.client_endpoint.clone()).with_datagram_mux(Arc::clone(&client_mux));
-                guard.track(client_reader.abort_handle());
-                let epoch = GLOBAL_DIRECT_ROUTES.begin_attempt(&host_id, Instant::now()).unwrap();
-                assert!(GLOBAL_DIRECT_ROUTES.publish(&host_id, epoch, format!("http://{addr}"), guard));
-                let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-                let peer = direct.then(|| state.direct_datagram_peers.register(tcp.local_addr().unwrap(), DirectDatagramPeer {
-                    connection: quic.host.clone(), mux: Arc::clone(&host_mux),
-                }));
-                let mut request = format!("ws://{addr}{STREAM_ROUTE}").into_client_request().unwrap();
-                request.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
-                request.headers_mut().insert(RD_DGRAM_OPT_IN_HEADER, "1".parse().unwrap());
-                let (socket, response) = tokio_tungstenite::client_async_with_config(request, MaybeTlsStream::Plain(PairedStream::Net(tcp)), None).await.unwrap();
-                let channel_id = response.headers().get(RD_DGRAM_ID_HEADER).map(|value| {
-                    let hex = value.to_str().unwrap();
-                    assert_eq!(hex.len(), 16);
-                    let id = u64::from_str_radix(hex, 16).unwrap();
-                    assert_ne!(id, 0);
-                    id
-                });
-                assert_eq!(channel_id.is_some(), direct);
-                assert_eq!(host_mux.len(), usize::from(direct));
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let tcp_port = listener.local_addr().unwrap().port();
-                let udp_port = udp.local_addr().unwrap().port();
-                let (bridge_stop, stopped) = tokio::sync::watch::channel(false);
-                let transport = if relay {
-                    RdBridgeTransport::Relay
-                } else {
-                    RdBridgeTransport::Direct { epoch, dgram_channel_id: channel_id }
-                };
-                let bridge = tokio::spawn(transport::start_bridge(listener, udp, RdStreamConnection {
-                    socket, transport,
-                }, transport::StreamSource {
-                    client: Arc::new(MachineClient::new()),
-                    service: PairedHostService::open(dir.path().join("client")),
-                    host_id: host_id.clone(),
-                    generation: crate::scoped_contracts::Epoch(0),
-                    on_route: None,
-                }, stopped, Some(Arc::clone(&shared.telemetry))));
-                (quic, peer, reader, server, bridge, bridge_stop, tcp_port, udp_port)
-            }).await.expect("bounded gateway setup")
-        });
+        let (quic, peer, reader, server, bridge, bridge_stop, tcp_port, udp_port) =
+            rt.block_on(async {
+                tokio::time::timeout(BOUND, async {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let router = crate::remote::create_remote_router(Arc::clone(&state));
+                    let server = tokio::spawn(async move {
+                        axum::serve(
+                            listener,
+                            router.into_make_service_with_connect_info::<SocketAddr>(),
+                        )
+                        .await
+                        .unwrap();
+                    });
+                    let quic = quic_pair().await;
+                    let reader = spawn_datagram_reader(quic.host.clone(), Arc::clone(&host_mux));
+                    let client_reader =
+                        spawn_datagram_reader(quic.client.clone(), Arc::clone(&client_mux));
+                    let mut guard =
+                        DirectGuard::new(quic.client.clone(), quic.client_endpoint.clone())
+                            .with_datagram_mux(Arc::clone(&client_mux));
+                    guard.track(client_reader.abort_handle());
+                    let epoch = GLOBAL_DIRECT_ROUTES
+                        .begin_attempt(&host_id, Instant::now())
+                        .unwrap();
+                    assert!(GLOBAL_DIRECT_ROUTES.publish(
+                        &host_id,
+                        epoch,
+                        format!("http://{addr}"),
+                        guard
+                    ));
+                    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    let peer = direct.then(|| {
+                        state.direct_datagram_peers.register(
+                            tcp.local_addr().unwrap(),
+                            DirectDatagramPeer {
+                                connection: quic.host.clone(),
+                                mux: Arc::clone(&host_mux),
+                            },
+                        )
+                    });
+                    let mut request = format!("ws://{addr}{STREAM_ROUTE}")
+                        .into_client_request()
+                        .unwrap();
+                    request
+                        .headers_mut()
+                        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+                    request
+                        .headers_mut()
+                        .insert(RD_DGRAM_OPT_IN_HEADER, "1".parse().unwrap());
+                    let (socket, response) = tokio_tungstenite::client_async_with_config(
+                        request,
+                        MaybeTlsStream::Plain(PairedStream::Net(tcp)),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    let channel_id = response.headers().get(RD_DGRAM_ID_HEADER).map(|value| {
+                        let hex = value.to_str().unwrap();
+                        assert_eq!(hex.len(), 16);
+                        let id = u64::from_str_radix(hex, 16).unwrap();
+                        assert_ne!(id, 0);
+                        id
+                    });
+                    assert_eq!(channel_id.is_some(), direct);
+                    assert_eq!(host_mux.len(), usize::from(direct));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    let tcp_port = listener.local_addr().unwrap().port();
+                    let udp_port = udp.local_addr().unwrap().port();
+                    let (bridge_stop, stopped) = tokio::sync::watch::channel(false);
+                    let transport = if relay {
+                        RdBridgeTransport::Relay
+                    } else {
+                        RdBridgeTransport::Direct {
+                            epoch,
+                            dgram_channel_id: channel_id,
+                        }
+                    };
+                    let bridge = tokio::spawn(transport::start_bridge(
+                        listener,
+                        udp,
+                        RdStreamConnection { socket, transport },
+                        transport::StreamSource {
+                            client: Arc::new(MachineClient::new()),
+                            service: PairedHostService::open(dir.path().join("client")),
+                            host_id: host_id.clone(),
+                            generation: crate::scoped_contracts::Epoch(0),
+                            on_route: None,
+                        },
+                        stopped,
+                        Some(Arc::clone(&shared.telemetry)),
+                    ));
+                    (
+                        quic,
+                        peer,
+                        reader,
+                        server,
+                        bridge,
+                        bridge_stop,
+                        tcp_port,
+                        udp_port,
+                    )
+                })
+                .await
+                .expect("bounded gateway setup")
+            });
         let mut config = SessionConfig::direct("127.0.0.1", "contract viewer");
         config.tcp_port = tcp_port;
         config.udp_port = udp_port;
@@ -222,25 +333,58 @@ impl Harness {
         let session = ClientSession::new(config).unwrap();
         let (tx, frames) = mpsc::channel();
         let channel = Channel::<Response>::new(move |body: InvokeResponseBody| {
-            if let InvokeResponseBody::Raw(bytes) = body { let _ = tx.send(bytes); }
+            if let InvokeResponseBody::Raw(bytes) = body {
+                let _ = tx.send(bytes);
+            }
             Ok(())
         });
         let viewer_stop = Arc::new(AtomicBool::new(false));
         let (done, viewer_done) = mpsc::channel();
         let viewer_config = viewer::ViewerConfig {
-            session: session.clone(), pairing, loopback_tcp: tcp_port, loopback_udp: udp_port,
-            runtime: Arc::new(viewer::ViewerRuntime::new("direct", channel, shared.clone())),
+            session: session.clone(),
+            pairing,
+            loopback_tcp: tcp_port,
+            loopback_udp: udp_port,
+            runtime: Arc::new(viewer::ViewerRuntime::new(
+                "direct",
+                channel,
+                shared.clone(),
+            )),
             stop: Arc::clone(&viewer_stop),
-            on_exit: Box::new(move || { done.send(()).unwrap(); }),
+            on_exit: Box::new(move || {
+                done.send(()).unwrap();
+            }),
         };
         let viewer_thread = std::thread::spawn({
             let shared = shared.clone();
             move || viewer::run_with(viewer_config, shared, options)
         });
-        Self { rt, _dir: dir, state, device_id: device.id, host_id, _quic: quic, _peer: peer,
-            host_mux, client_mux, reader, server, bridge: Some(bridge), bridge_stop,
-            host_stop, host_tcp, host_done, host_thread: Some(host_thread), viewer_stop, viewer_done,
-            viewer_thread: Some(viewer_thread), frames, shared, session, observer }
+        Self {
+            rt,
+            _dir: dir,
+            state,
+            device_id: device.id,
+            host_id,
+            _quic: quic,
+            _peer: peer,
+            host_mux,
+            client_mux,
+            reader,
+            server,
+            bridge: Some(bridge),
+            bridge_stop,
+            host_stop,
+            host_tcp,
+            host_done,
+            host_thread: Some(host_thread),
+            viewer_stop,
+            viewer_done,
+            viewer_thread: Some(viewer_thread),
+            frames,
+            shared,
+            session,
+            observer,
+        }
     }
 
     fn stats(&self) -> RdSessionStats {
@@ -251,7 +395,10 @@ impl Harness {
         let deadline = Instant::now() + BOUND;
         let mut video_count = 0;
         loop {
-            let bytes = self.frames.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("decoded video and PCM within bound");
+            let bytes = self
+                .frames
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("decoded video and PCM within bound");
             match bytes[0] {
                 wire::FRAME_KIND_VIDEO => {
                     assert_eq!(u32::from_le_bytes(bytes[1..5].try_into().unwrap()), 16);
@@ -275,12 +422,18 @@ impl Harness {
             }
             // Each channel delivery is an actual pipeline event, not a polling timer.
             let stats = self.stats();
-            if video_count >= 3 && stats.present_fps > 0.0 && self.shared.audio.lock().queued_samples() > 0 {
+            if video_count >= 3
+                && stats.present_fps > 0.0
+                && self.shared.audio.lock().queued_samples() > 0
+            {
                 assert_eq!(stats.transport_mode, mode);
                 assert_eq!(stats.codec, "hevc");
                 assert!(stats.decode_us.is_some());
                 assert!(stats.present_us.is_some());
-                println!("RD_CONTRACT_STATS_JSON={}", serde_json::to_string(&stats).unwrap());
+                println!(
+                    "RD_CONTRACT_STATS_JSON={}",
+                    serde_json::to_string(&stats).unwrap()
+                );
                 let audio = self.shared.audio.lock();
                 assert_eq!(audio.queued_samples() % 2, 0, "stereo PCM");
                 let (active, underruns, drops) = audio.stats();
@@ -298,17 +451,32 @@ impl Harness {
         self.viewer_stop.store(true, Ordering::SeqCst);
         self.session.interrupt();
         self.bridge_stop.send_replace(true);
-        self.viewer_done.recv_timeout(BOUND).expect("viewer shutdown is bounded");
-        self.viewer_thread.take().unwrap().join().expect("viewer did not panic");
+        self.viewer_done
+            .recv_timeout(BOUND)
+            .expect("viewer shutdown is bounded");
+        self.viewer_thread
+            .take()
+            .unwrap()
+            .join()
+            .expect("viewer did not panic");
         self.rt.block_on(async {
-            tokio::time::timeout(BOUND, self.bridge.take().unwrap()).await.expect("bridge shutdown is bounded").expect("bridge did not panic");
+            tokio::time::timeout(BOUND, self.bridge.take().unwrap())
+                .await
+                .expect("bridge shutdown is bounded")
+                .expect("bridge did not panic");
         });
         assert!(self.shared.frame_queue.current().is_none());
         assert!(self.shared.session_handle.lock().is_none());
         assert_eq!(self.shared.audio.lock().queued_samples(), 0);
         stop_server(&self.host_stop, self.host_tcp);
-        self.host_done.recv_timeout(BOUND).expect("host shutdown is bounded");
-        self.host_thread.take().unwrap().join().expect("host did not panic");
+        self.host_done
+            .recv_timeout(BOUND)
+            .expect("host shutdown is bounded");
+        self.host_thread
+            .take()
+            .unwrap()
+            .join()
+            .expect("host did not panic");
     }
 }
 
@@ -318,7 +486,9 @@ impl Drop for Harness {
         self.session.interrupt();
         self.bridge_stop.send_replace(true);
         stop_server(&self.host_stop, self.host_tcp);
-        if let Some(bridge) = &self.bridge { bridge.abort(); }
+        if let Some(bridge) = &self.bridge {
+            bridge.abort();
+        }
         self.server.abort();
         self.reader.abort();
         GLOBAL_DIRECT_ROUTES.reset(&self.host_id);
@@ -364,8 +534,14 @@ fn relay_stream_session_moves_media_to_a_direct_udp_path() {
             }
         }
     }
-    assert!(h.session.direct_path_active(), "the direct path held past verification");
-    assert!(video_after > 10, "video decoded on the direct path ({video_after} frames)");
+    assert!(
+        h.session.direct_path_active(),
+        "the direct path held past verification"
+    );
+    assert!(
+        video_after > 10,
+        "video decoded on the direct path ({video_after} frames)"
+    );
     h.shutdown();
 }
 
@@ -388,7 +564,10 @@ fn live_refresh_change_requests_75_fps_and_updates_stats() {
     assert!(viewer::send_stream_options(&h.session, &h.shared, false));
     assert!(h.observer.wait_for_restart(|&(fps, _, _)| fps == 75, BOUND));
     assert_eq!(h.stats().target_fps, 75);
-    println!("RD_CONTRACT_STATS_75HZ_JSON={}", serde_json::to_string(&h.stats()).unwrap());
+    println!(
+        "RD_CONTRACT_STATS_75HZ_JSON={}",
+        serde_json::to_string(&h.stats()).unwrap()
+    );
     h.shutdown();
 }
 
@@ -396,9 +575,16 @@ fn live_refresh_change_requests_75_fps_and_updates_stats() {
 fn relative_move_reaches_the_host_input_observer() {
     let mut h = Harness::new(true);
     h.media_ready("quic_datagram");
-    let event = wire::InputMapper::default().map(&wire::RdInputEvent::RelativeMove { dx: 12.0, dy: -5.0 }).unwrap();
+    let event = wire::InputMapper::default()
+        .map(&wire::RdInputEvent::RelativeMove { dx: 12.0, dy: -5.0 })
+        .unwrap();
     h.session.send_input(event).unwrap();
-    assert!(h.observer.wait_for_input(|ev| ev.event_type == InputEventType::RelativeMove && ev.scroll_dx == 12.0 && ev.scroll_dy == -5.0, BOUND));
+    assert!(h.observer.wait_for_input(
+        |ev| ev.event_type == InputEventType::RelativeMove
+            && ev.scroll_dx == 12.0
+            && ev.scroll_dy == -5.0,
+        BOUND
+    ));
     h.shutdown();
 }
 
@@ -413,10 +599,15 @@ fn midstream_revocation_closes_bridge_removes_channels_and_allows_clean_shutdown
     // channel guard drops before that close, and the client pump drops its guard
     // before the viewer can observe its TCP EOF. Do not clear either mux ourselves.
     loop {
-        let bytes = h.frames.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("revocation closes the stream");
+        let bytes = h
+            .frames
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("revocation closes the stream");
         if bytes[0] == wire::FRAME_KIND_STATUS {
             let status: serde_json::Value = serde_json::from_slice(&bytes[1..]).unwrap();
-            if status["state"] == "reconnecting" || status["state"] == "ended" { break; }
+            if status["state"] == "reconnecting" || status["state"] == "ended" {
+                break;
+            }
         }
     }
     assert_eq!(h.host_mux.len(), 0);

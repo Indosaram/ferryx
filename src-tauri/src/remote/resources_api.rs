@@ -30,7 +30,8 @@ pub(super) async fn read(
     let probes = probes(&state);
     let sampler = Arc::clone(&SAMPLER);
     let disk = crate::daemon::server::get_runtime_dir();
-    let Ok(snapshot) = crate::ipc::run_blocking(move || Ok(sampler.sample(&probes, &disk))).await else {
+    let Ok(snapshot) = crate::ipc::run_blocking(move || Ok(sampler.sample(&probes, &disk))).await
+    else {
         return super::session_api::failure("MACHINE_SERVICE_UNAVAILABLE", &id);
     };
     (
@@ -164,11 +165,19 @@ mod tests {
         sample.load_average_1m = Some(99.0);
         let value = placement_value(sample);
         assert_eq!(value["sessions"][0]["worktreePath"], "fix-login");
-        assert!(!value.to_string().contains("/home/me"), "no absolute path leaves: {value}");
-        assert!(value[HELD_CORES_FIELD].as_f64().is_some_and(|held| held >= 0.0));
+        assert!(
+            !value.to_string().contains("/home/me"),
+            "no absolute path leaves: {value}"
+        );
+        assert!(value[HELD_CORES_FIELD]
+            .as_f64()
+            .is_some_and(|held| held >= 0.0));
         assert_eq!(value["cpuIdleRatio"], 0.9);
         let parsed: HostResourceSnapshot = serde_json::from_value(value).unwrap();
-        assert_eq!(parsed.cpu_count, 4, "the extra field does not break the snapshot type");
+        assert_eq!(
+            parsed.cpu_count, 4,
+            "the extra field does not break the snapshot type"
+        );
     }
 
     #[tokio::test]
@@ -177,9 +186,13 @@ mod tests {
         assert_eq!(value["platform"], std::env::consts::OS);
         assert_eq!(value["sessions"], serde_json::json!([]));
         assert!(value[HELD_CORES_FIELD].is_number());
-        let unavailable: Vec<String> = serde_json::from_value(value["unavailable"].clone()).unwrap();
+        let unavailable: Vec<String> =
+            serde_json::from_value(value["unavailable"].clone()).unwrap();
         // A pressure level is either reported or named missing, never invented.
-        assert_eq!(value.get("memoryPressure").is_none(), unavailable.iter().any(|name| name == "memory_pressure"));
+        assert_eq!(
+            value.get("memoryPressure").is_none(),
+            unavailable.iter().any(|name| name == "memory_pressure")
+        );
     }
 
     #[tokio::test]

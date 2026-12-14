@@ -308,7 +308,10 @@ async fn sidebar_snapshot_never_reloads_live_signals_from_disk() {
             served.get("signals").is_none(),
             "a previous desktop session's live state is not served: {served}"
         );
-        assert_eq!(served["projects"][0]["label"], "published", "the structure persists");
+        assert_eq!(
+            served["projects"][0]["label"], "published",
+            "the structure persists"
+        );
         drop(reloaded);
         root.close().unwrap();
         Ok(())
@@ -320,7 +323,10 @@ async fn sidebar_snapshot_never_reloads_live_signals_from_disk() {
 /// Opens the desktop's event stream the way lib.rs's bridge does and returns the open stream.
 async fn open_desktop_stream(
     server: &Arc<DaemonServer>,
-) -> (BufReader<tokio::io::DuplexStream>, tokio::task::JoinHandle<()>) {
+) -> (
+    BufReader<tokio::io::DuplexStream>,
+    tokio::task::JoinHandle<()>,
+) {
     let mut frame = serde_json::to_value(&DaemonRequest::SubscribeRemoteEvents).unwrap();
     if let (Some(token), Value::Object(map)) = (server.transport_token(), &mut frame) {
         map.insert("token".into(), token.into());
@@ -382,10 +388,22 @@ async fn sidebar_live_signals_are_dropped_when_the_desktop_disconnects() {
     let (first, first_serving) = open_desktop_stream(&fixture.server).await;
     let (mut second, second_serving) = open_desktop_stream(&fixture.server).await;
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(10), second.read_line(&mut line)).await.unwrap().unwrap();
-    assert_eq!(serde_json::from_str::<Value>(line.trim()).unwrap()["event"], "desktop_local_projects_resync");
+    tokio::time::timeout(Duration::from_secs(10), second.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(line.trim()).unwrap()["event"],
+        "desktop_local_projects_resync"
+    );
     wait_streams(&streams, 2).await;
-    exchange(&fixture.server, &DaemonRequest::SyncDesktopSidebar { model: live_model("desktop-b") }).await;
+    exchange(
+        &fixture.server,
+        &DaemonRequest::SyncDesktopSidebar {
+            model: live_model("desktop-b"),
+        },
+    )
+    .await;
     let response = exchange(
         &fixture.server,
         &DaemonRequest::SyncDesktopSidebar {
@@ -394,7 +412,10 @@ async fn sidebar_live_signals_are_dropped_when_the_desktop_disconnects() {
     )
     .await;
     assert!(
-        matches!(response, DaemonResponse::SyncDesktopSidebarOk { revision: 5 }),
+        matches!(
+            response,
+            DaemonResponse::SyncDesktopSidebarOk { revision: 5 }
+        ),
         "{response:?}"
     );
     let (_, body) = get_sidebar(&fixture.server, Some(&fixture.token)).await;
@@ -408,20 +429,32 @@ async fn sidebar_live_signals_are_dropped_when_the_desktop_disconnects() {
     assert_eq!(body["model"]["revision"], 6);
     assert_eq!(events.try_recv().unwrap()["payload"]["revision"], 6);
     line.clear();
-    tokio::time::timeout(Duration::from_secs(10), second.read_line(&mut line)).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), second.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
     let resync: Value = serde_json::from_str(line.trim()).unwrap();
     assert_eq!(resync["event"], "desktop_local_projects_resync");
     let mut replacement = live_model("desktop-b");
     replacement["signals"]["unreadWorktreePaths"] = json!({"/desktop-b": true});
-    exchange(&fixture.server, &DaemonRequest::SyncDesktopSidebar { model: replacement }).await;
+    exchange(
+        &fixture.server,
+        &DaemonRequest::SyncDesktopSidebar { model: replacement },
+    )
+    .await;
     let (_, body) = get_sidebar(&fixture.server, Some(&fixture.token)).await;
-    assert_eq!(body["model"]["signals"]["unreadWorktreePaths"], json!({"/desktop-b": true}));
+    assert_eq!(
+        body["model"]["signals"]["unreadWorktreePaths"],
+        json!({"/desktop-b": true})
+    );
     assert_eq!(events.try_recv().unwrap()["payload"]["revision"], 7);
 
     // The last desktop stream ends (the app quit): the live part goes, announced once.
     drop(second);
     wait_streams(&streams, 0).await;
-    let event = events.try_recv().expect("sidebarChanged after the desktop disconnects");
+    let event = events
+        .try_recv()
+        .expect("sidebarChanged after the desktop disconnects");
     assert_eq!(
         (event["type"].clone(), event["payload"].clone()),
         (json!("sidebarChanged"), json!({"revision": 8}))
@@ -430,10 +463,15 @@ async fn sidebar_live_signals_are_dropped_when_the_desktop_disconnects() {
     let (_, body) = get_sidebar(&fixture.server, Some(&fixture.token)).await;
     assert!(body["model"].get("signals").is_none(), "{body}");
     assert_eq!(body["model"]["revision"], 8);
-    assert_eq!(body["model"]["projects"][0]["label"], "desktop-b", "the structure stays");
+    assert_eq!(
+        body["model"]["projects"][0]["label"], "desktop-b",
+        "the structure stays"
+    );
     for serving in [first_serving, second_serving] {
         serving.abort();
-        let result = tokio::time::timeout(Duration::from_secs(10), serving).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap();
         if let Err(error) = result {
             assert!(error.is_cancelled(), "{error}");
         }
@@ -465,14 +503,25 @@ fn pause_lifecycle(
 #[tokio::test]
 async fn sidebar_publish_cannot_restore_signals_after_final_close() {
     let fixture = fixture().await;
-    let service = Arc::clone(&fixture.server.remote_state().machine_services.as_ref().unwrap().workspaces);
+    let service = Arc::clone(
+        &fixture
+            .server
+            .remote_state()
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .workspaces,
+    );
     crate::ipc::run_blocking(move || {
-        service.sidebar.desktop_stream_opened(&service.machine_events);
+        service
+            .sidebar
+            .desktop_stream_opened(&service.machine_events);
         service.sync_desktop_sidebar(live_model("initial")).unwrap();
         let mut events = service.machine_events.subscribe();
         let (paused, resume) = pause_lifecycle(&service.sidebar, "presenceCaptured");
         let publisher = Arc::clone(&service);
-        let publish = std::thread::spawn(move || publisher.sync_desktop_sidebar(live_model("racing")));
+        let publish =
+            std::thread::spawn(move || publisher.sync_desktop_sidebar(live_model("racing")));
         paused.recv_timeout(Duration::from_secs(10)).unwrap();
 
         service.desktop_stream_closed();
@@ -485,32 +534,52 @@ async fn sidebar_publish_cannot_restore_signals_after_final_close() {
         assert!(closed.get("signals").is_none());
         assert_eq!(close_event["payload"]["revision"], closed["revision"]);
         let last_model = service.sidebar.model().unwrap();
-        assert!(matches!(result, Err(SidebarRejection::StaleLifetime)), "{result:?}");
+        assert!(
+            matches!(result, Err(SidebarRejection::StaleLifetime)),
+            "{result:?}"
+        );
         assert_eq!(last_model["revision"], closed["revision"]);
         assert!(last_model.get("signals").is_none(), "{last_model}");
         assert_eq!(last_model["projects"][0]["label"], "initial");
         assert!(events.try_recv().is_err());
         Ok(())
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     close(fixture).await;
 }
 
 #[tokio::test]
 async fn sidebar_old_publish_cannot_replace_new_lifetime_snapshot() {
     let fixture = fixture().await;
-    let service = Arc::clone(&fixture.server.remote_state().machine_services.as_ref().unwrap().workspaces);
+    let service = Arc::clone(
+        &fixture
+            .server
+            .remote_state()
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .workspaces,
+    );
     crate::ipc::run_blocking(move || {
-        service.sidebar.desktop_stream_opened(&service.machine_events);
-        service.sync_desktop_sidebar(live_model("desktop-a")).unwrap();
+        service
+            .sidebar
+            .desktop_stream_opened(&service.machine_events);
+        service
+            .sync_desktop_sidebar(live_model("desktop-a"))
+            .unwrap();
         let mut events = service.machine_events.subscribe();
         let (paused, resume) = pause_lifecycle(&service.sidebar, "presenceCaptured");
         let publisher = Arc::clone(&service);
-        let publish = std::thread::spawn(move || publisher.sync_desktop_sidebar(live_model("old-a")));
+        let publish =
+            std::thread::spawn(move || publisher.sync_desktop_sidebar(live_model("old-a")));
         paused.recv_timeout(Duration::from_secs(10)).unwrap();
 
         service.desktop_stream_closed();
         assert_eq!(events.try_recv().unwrap()["payload"]["revision"], 2);
-        service.sidebar.desktop_stream_opened(&service.machine_events);
+        service
+            .sidebar
+            .desktop_stream_opened(&service.machine_events);
         assert_eq!(events.try_recv().unwrap()["payload"]["revision"], 3);
         let mut replacement = live_model("desktop-b");
         replacement["signals"]["unreadWorktreePaths"] = json!({"/desktop-b": true});
@@ -522,63 +591,117 @@ async fn sidebar_old_publish_cannot_replace_new_lifetime_snapshot() {
         let result = publish.join().unwrap();
         *service.sidebar.lifecycle_probe.write() = None;
 
-        assert!(matches!(result, Err(SidebarRejection::StaleLifetime)), "{result:?}");
+        assert!(
+            matches!(result, Err(SidebarRejection::StaleLifetime)),
+            "{result:?}"
+        );
         assert_eq!(SidebarRejection::StaleLifetime.code(), "STALE_EPOCH");
         assert_eq!(accepted["projects"][0]["label"], "desktop-b");
-        assert_eq!(accepted["signals"]["unreadWorktreePaths"], json!({"/desktop-b": true}));
+        assert_eq!(
+            accepted["signals"]["unreadWorktreePaths"],
+            json!({"/desktop-b": true})
+        );
         assert_eq!(service.sidebar.model().unwrap(), accepted);
-        let persisted: Value = serde_json::from_slice(&std::fs::read(&service.sidebar.path).unwrap()).unwrap();
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(&service.sidebar.path).unwrap()).unwrap();
         assert_eq!(persisted, *accepted);
-        assert!(events.try_recv().is_err(), "rejected publish must not announce");
+        assert!(
+            events.try_recv().is_err(),
+            "rejected publish must not announce"
+        );
         Ok(())
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     close(fixture).await;
 }
 
 #[tokio::test]
 async fn sidebar_old_publish_is_rejected_after_new_lifetime_opens() {
     let fixture = fixture().await;
-    let service = Arc::clone(&fixture.server.remote_state().machine_services.as_ref().unwrap().workspaces);
+    let service = Arc::clone(
+        &fixture
+            .server
+            .remote_state()
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .workspaces,
+    );
     crate::ipc::run_blocking(move || {
-        service.sidebar.desktop_stream_opened(&service.machine_events);
+        service
+            .sidebar
+            .desktop_stream_opened(&service.machine_events);
         service.sync_desktop_sidebar(live_model("initial")).unwrap();
         let mut events = service.machine_events.subscribe();
         let (paused, resume) = pause_lifecycle(&service.sidebar, "presenceCaptured");
         let publisher = Arc::clone(&service);
-        let publish = std::thread::spawn(move || publisher.sync_desktop_sidebar(live_model("old-a")));
+        let publish =
+            std::thread::spawn(move || publisher.sync_desktop_sidebar(live_model("old-a")));
         paused.recv_timeout(Duration::from_secs(10)).unwrap();
 
         service.desktop_stream_closed();
         let closed = service.sidebar.model().unwrap();
-        assert_eq!(events.try_recv().unwrap()["payload"]["revision"], closed["revision"]);
-        service.sidebar.desktop_stream_opened(&service.machine_events);
+        assert_eq!(
+            events.try_recv().unwrap()["payload"]["revision"],
+            closed["revision"]
+        );
+        service
+            .sidebar
+            .desktop_stream_opened(&service.machine_events);
         let opened = service.sidebar.model().unwrap();
-        assert_eq!(events.try_recv().unwrap()["payload"]["revision"], opened["revision"]);
+        assert_eq!(
+            events.try_recv().unwrap()["payload"]["revision"],
+            opened["revision"]
+        );
         resume.send(()).unwrap();
         let result = publish.join().unwrap();
         *service.sidebar.lifecycle_probe.write() = None;
 
-        assert!(matches!(result, Err(SidebarRejection::StaleLifetime)), "{result:?}");
+        assert!(
+            matches!(result, Err(SidebarRejection::StaleLifetime)),
+            "{result:?}"
+        );
         assert_eq!(service.sidebar.model().unwrap(), opened);
-        let persisted: Value = serde_json::from_slice(&std::fs::read(&service.sidebar.path).unwrap()).unwrap();
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(&service.sidebar.path).unwrap()).unwrap();
         assert_eq!(persisted, *closed);
-        assert!(events.try_recv().is_err(), "rejected publish must not announce");
+        assert!(
+            events.try_recv().is_err(),
+            "rejected publish must not announce"
+        );
         Ok(())
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     close(fixture).await;
 }
 
 #[tokio::test]
 async fn sidebar_final_close_invalidates_even_when_persistence_fails() {
     let fixture = fixture().await;
-    let service = Arc::clone(&fixture.server.remote_state().machine_services.as_ref().unwrap().workspaces);
+    let service = Arc::clone(
+        &fixture
+            .server
+            .remote_state()
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .workspaces,
+    );
     crate::ipc::run_blocking(move || {
-        service.sidebar.desktop_stream_opened(&service.machine_events);
-        service.sync_desktop_sidebar(live_model("published")).unwrap();
+        service
+            .sidebar
+            .desktop_stream_opened(&service.machine_events);
+        service
+            .sync_desktop_sidebar(live_model("published"))
+            .unwrap();
         let mut events = service.machine_events.subscribe();
         *service.sidebar.lifecycle_probe.write() = Some(Arc::new(|stage| {
             if stage == "dropLivePersist" {
-                return Err(std::io::Error::other("injected sidebar persistence failure"));
+                return Err(std::io::Error::other(
+                    "injected sidebar persistence failure",
+                ));
             }
             Ok(())
         }));
@@ -588,33 +711,55 @@ async fn sidebar_final_close_invalidates_even_when_persistence_fails() {
         let current = service.sidebar.model().unwrap();
         assert!(current.get("signals").is_none(), "{current}");
         assert_eq!(current["revision"], 2);
-        let event = events.try_recv().expect("invalidation even on persistence failure");
+        let event = events
+            .try_recv()
+            .expect("invalidation even on persistence failure");
         assert_eq!(event["type"], "sidebarChanged");
         assert_eq!(event["payload"]["revision"], current["revision"]);
         assert!(events.try_recv().is_err());
-        let persisted: Value = serde_json::from_slice(&std::fs::read(&service.sidebar.path).unwrap()).unwrap();
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(&service.sidebar.path).unwrap()).unwrap();
         assert_eq!(persisted["revision"], 1, "the injected write failed");
         assert!(persisted.get("signals").is_some());
         *service.sidebar.lifecycle_probe.write() = None;
         Ok(())
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     close(fixture).await;
 }
 
 #[tokio::test]
 async fn sidebar_nonfinal_close_fences_old_admission_and_survivor_republishes() {
     let fixture = fixture().await;
-    let service = Arc::clone(&fixture.server.remote_state().machine_services.as_ref().unwrap().workspaces);
+    let service = Arc::clone(
+        &fixture
+            .server
+            .remote_state()
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .workspaces,
+    );
     crate::ipc::run_blocking(move || {
-        service.sidebar.desktop_stream_opened(&service.machine_events);
-        service.sidebar.desktop_stream_opened(&service.machine_events);
-        service.sync_desktop_sidebar(live_model("desktop-b")).unwrap();
-        service.sync_desktop_sidebar(live_model("desktop-a")).unwrap();
+        service
+            .sidebar
+            .desktop_stream_opened(&service.machine_events);
+        service
+            .sidebar
+            .desktop_stream_opened(&service.machine_events);
+        service
+            .sync_desktop_sidebar(live_model("desktop-b"))
+            .unwrap();
+        service
+            .sync_desktop_sidebar(live_model("desktop-a"))
+            .unwrap();
         let mut epochs = service.sidebar.desktop_epoch();
         let mut events = service.machine_events.subscribe();
         let (paused, resume) = pause_lifecycle(&service.sidebar, "presenceCaptured");
         let publisher = Arc::clone(&service);
-        let publish = std::thread::spawn(move || publisher.sync_desktop_sidebar(live_model("old-a")));
+        let publish =
+            std::thread::spawn(move || publisher.sync_desktop_sidebar(live_model("old-a")));
         paused.recv_timeout(Duration::from_secs(10)).unwrap();
 
         service.desktop_stream_closed();
@@ -628,52 +773,92 @@ async fn sidebar_nonfinal_close_fences_old_admission_and_survivor_republishes() 
         assert_eq!(events.try_recv().unwrap()["payload"]["revision"], 3);
         assert!(epochs.has_changed().unwrap());
         assert_eq!(*epochs.borrow_and_update(), 3);
-        assert!(matches!(result, Err(SidebarRejection::StaleLifetime)), "{result:?}");
+        assert!(
+            matches!(result, Err(SidebarRejection::StaleLifetime)),
+            "{result:?}"
+        );
         assert_eq!(SidebarRejection::StaleLifetime.code(), "STALE_EPOCH");
         let mut replacement = live_model("desktop-b");
         replacement["signals"]["unreadWorktreePaths"] = json!({"/b": true});
         service.sync_desktop_sidebar(replacement).unwrap();
         let current = service.sidebar.model().unwrap();
-        assert_eq!(current["signals"]["unreadWorktreePaths"], json!({"/b": true}));
+        assert_eq!(
+            current["signals"]["unreadWorktreePaths"],
+            json!({"/b": true})
+        );
         assert_eq!(current["projects"][0]["label"], "desktop-b");
         Ok(())
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     close(fixture).await;
 }
 
 #[tokio::test]
 async fn sidebar_open_during_publish_persistence_fences_memory_commit() {
     let fixture = fixture().await;
-    let service = Arc::clone(&fixture.server.remote_state().machine_services.as_ref().unwrap().workspaces);
+    let service = Arc::clone(
+        &fixture
+            .server
+            .remote_state()
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .workspaces,
+    );
     crate::ipc::run_blocking(move || {
-        service.sidebar.desktop_stream_opened(&service.machine_events);
+        service
+            .sidebar
+            .desktop_stream_opened(&service.machine_events);
         service.sync_desktop_sidebar(live_model("initial")).unwrap();
         let (paused, resume) = pause_lifecycle(&service.sidebar, "publishPersist");
         let publisher = Arc::clone(&service);
-        let publish = std::thread::spawn(move || publisher.sync_desktop_sidebar(live_model("old-a")));
+        let publish =
+            std::thread::spawn(move || publisher.sync_desktop_sidebar(live_model("old-a")));
         paused.recv_timeout(Duration::from_secs(10)).unwrap();
-        service.sidebar.desktop_stream_opened(&service.machine_events);
+        service
+            .sidebar
+            .desktop_stream_opened(&service.machine_events);
         let opened = service.sidebar.model().unwrap();
         resume.send(()).unwrap();
         let result = publish.join().unwrap();
         *service.sidebar.lifecycle_probe.write() = None;
-        assert!(matches!(result, Err(SidebarRejection::StaleLifetime)), "{result:?}");
+        assert!(
+            matches!(result, Err(SidebarRejection::StaleLifetime)),
+            "{result:?}"
+        );
         assert_eq!(service.sidebar.model().unwrap(), opened);
         assert!(opened.get("signals").is_none());
-        service.sync_desktop_sidebar(live_model("current-b")).unwrap();
+        service
+            .sync_desktop_sidebar(live_model("current-b"))
+            .unwrap();
         assert!(service.sidebar.model().unwrap().get("signals").is_some());
         Ok(())
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     close(fixture).await;
 }
 
 #[tokio::test]
 async fn sidebar_open_does_not_wait_for_stalled_close_persistence() {
     let fixture = fixture().await;
-    let service = Arc::clone(&fixture.server.remote_state().machine_services.as_ref().unwrap().workspaces);
+    let service = Arc::clone(
+        &fixture
+            .server
+            .remote_state()
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .workspaces,
+    );
     crate::ipc::run_blocking(move || {
-        service.sidebar.desktop_stream_opened(&service.machine_events);
-        service.sync_desktop_sidebar(live_model("published")).unwrap();
+        service
+            .sidebar
+            .desktop_stream_opened(&service.machine_events);
+        service
+            .sync_desktop_sidebar(live_model("published"))
+            .unwrap();
         let (paused, resume) = pause_lifecycle(&service.sidebar, "dropLivePersist");
         let mut streams = service.desktop_stream_count();
         let closer = Arc::clone(&service);
@@ -695,11 +880,20 @@ async fn sidebar_open_does_not_wait_for_stalled_close_persistence() {
         *service.sidebar.lifecycle_probe.write() = None;
         std::thread::spawn(move || drop(guard)).join().unwrap();
 
-        assert_eq!(count_during_persistence, 1, "close count waits for persistence");
-        assert_eq!(*streams.borrow(), 0, "completed closes publish the current count");
+        assert_eq!(
+            count_during_persistence, 1,
+            "close count waits for persistence"
+        );
+        assert_eq!(
+            *streams.borrow(),
+            0,
+            "completed closes publish the current count"
+        );
         result.expect("stream open must finish while close persistence is still stalled");
         assert!(service.sidebar.model().unwrap().get("signals").is_none());
         Ok(())
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     close(fixture).await;
 }

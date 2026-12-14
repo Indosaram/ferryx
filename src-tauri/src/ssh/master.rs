@@ -168,7 +168,12 @@ fn ensure_socket_dir(path: &Path) -> std::io::Result<()> {
 
 pub(crate) fn master_args(key: &ConnectionKey, socket: &Path) -> Vec<String> {
     let program = super::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_string());
-    let mut args = vec![program, "-M".to_string(), "-N".to_string(), "-T".to_string()];
+    let mut args = vec![
+        program,
+        "-M".to_string(),
+        "-N".to_string(),
+        "-T".to_string(),
+    ];
     for option in [
         "BatchMode=yes".to_string(),
         "StrictHostKeyChecking=yes".to_string(),
@@ -371,8 +376,7 @@ pub async fn acquire(host: &SshHost) -> Result<Option<MasterLease>, IpcError> {
             // A cached entry whose master has died (host rebooted, connection dropped) must never
             // be handed out: the client would fail with a socket nobody is listening on. Re-check
             // and fall through to establish a fresh one.
-            let program =
-                super::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_string());
+            let program = super::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_string());
             if master_is_live(&program, &entry.socket, &key.target, key.port).await {
                 entry.mark_verified();
                 true
@@ -400,10 +404,12 @@ pub async fn acquire(host: &SshHost) -> Result<Option<MasterLease>, IpcError> {
     }
     let dir_target = socket.clone();
     let dir_ready = crate::ipc::run_blocking(move || {
-        ensure_socket_dir(&dir_target).map_err(|error| IpcError::new(
-            IpcErrorCode::IoError,
-            format!("SSH master socket directory is unusable: {error}"),
-        ))
+        ensure_socket_dir(&dir_target).map_err(|error| {
+            IpcError::new(
+                IpcErrorCode::IoError,
+                format!("SSH master socket directory is unusable: {error}"),
+            )
+        })
     })
     .await;
     dir_ready?;
@@ -462,8 +468,8 @@ pub async fn acquire(host: &SshHost) -> Result<Option<MasterLease>, IpcError> {
     });
     let entry = {
         let mut masters = MASTERS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         masters.insert(key.clone(), Arc::clone(&entry));
         entry
     };
@@ -633,7 +639,12 @@ mod tests {
     #[test]
     fn supervisor_kills_its_own_group_and_quotes_the_master_command() {
         let command = supervisor_command(&["ssh".into(), "-N".into(), "it's".into()]);
-        let script = command.get_args().nth(1).unwrap().to_string_lossy().into_owned();
+        let script = command
+            .get_args()
+            .nth(1)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert!(script.contains("kill -TERM $child"));
         assert!(script.contains("kill -KILL -- -$$"));
         assert!(script.contains(r"'it'\''s'"));
@@ -648,7 +659,10 @@ mod tests {
             .stdin(std::process::Stdio::piped())
             .spawn()
             .expect("placeholder supervisor spawns");
-        let liveness = child.stdin.take().expect("placeholder supervisor has a stdin pipe");
+        let liveness = child
+            .stdin
+            .take()
+            .expect("placeholder supervisor has a stdin pipe");
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
@@ -669,7 +683,11 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(key.clone(), Arc::clone(&entry));
         let held = lease(key.clone(), Arc::clone(&entry));
-        reap_when_idle(key.clone(), Arc::clone(&entry), std::time::Duration::from_millis(20));
+        reap_when_idle(
+            key.clone(),
+            Arc::clone(&entry),
+            std::time::Duration::from_millis(20),
+        );
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         assert!(
             MASTERS
@@ -696,7 +714,11 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(key.clone(), Arc::clone(&entry));
-        reap_when_idle(key.clone(), Arc::clone(&entry), std::time::Duration::from_millis(20));
+        reap_when_idle(
+            key.clone(),
+            Arc::clone(&entry),
+            std::time::Duration::from_millis(20),
+        );
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         assert!(
             !MASTERS
@@ -705,7 +727,10 @@ mod tests {
                 .contains_key(&key),
             "an idle master must leave the table so the next call re-establishes it"
         );
-        assert!(!socket.exists(), "the control socket must not outlive its master");
+        assert!(
+            !socket.exists(),
+            "the control socket must not outlive its master"
+        );
     }
 
     #[tokio::test]
@@ -784,7 +809,10 @@ mod tests {
         assert_eq!(second, std::time::Duration::from_millis(100));
         let third = next_poll_delay(second);
         assert_eq!(third, std::time::Duration::from_millis(250));
-        assert_eq!(next_poll_delay(third), std::time::Duration::from_millis(250));
+        assert_eq!(
+            next_poll_delay(third),
+            std::time::Duration::from_millis(250)
+        );
     }
 
     #[tokio::test]
@@ -793,8 +821,8 @@ mod tests {
         let entry = entry_for(&key).await;
         assert!(entry.recently_verified(LIVENESS_TTL));
         assert!(!entry.recently_verified(std::time::Duration::ZERO));
-        if let Some(stale) = std::time::Instant::now()
-            .checked_sub(LIVENESS_TTL + std::time::Duration::from_secs(1))
+        if let Some(stale) =
+            std::time::Instant::now().checked_sub(LIVENESS_TTL + std::time::Duration::from_secs(1))
         {
             *entry
                 .last_verified

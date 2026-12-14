@@ -54,7 +54,10 @@ pub enum LifecycleError {
     /// The provider has no native auto-stop and the local reaper is not loaded. Refused **before**
     /// any `create`, so no billable machine exists for a machine nothing would ever stop.
     /// `detail` carries why the reaper could not be installed, when an attempt was made.
-    ReaperRequired { provider: String, detail: Option<String> },
+    ReaperRequired {
+        provider: String,
+        detail: Option<String>,
+    },
     /// No provider of that name is registered in this build.
     UnknownProvider(String),
     /// No catalog row carries that name.
@@ -118,7 +121,9 @@ impl std::fmt::Display for LifecycleError {
             }
             LifecycleError::UnknownProvider(provider) => write!(f, "unknown provider: {provider}"),
             LifecycleError::NotInCatalog(message) => f.write_str(message),
-            LifecycleError::AlreadyDeleted(name) => write!(f, "cloud machine {name} is already deleted"),
+            LifecycleError::AlreadyDeleted(name) => {
+                write!(f, "cloud machine {name} is already deleted")
+            }
             LifecycleError::ProviderNotConfigured { name, provider } => {
                 write!(f, "cloud machine {name} names provider {provider}, which this build does not configure")
             }
@@ -183,7 +188,9 @@ impl ProviderRegistry {
 
     /// Names and providers in registry order (sorted by name), so a sweep is deterministic.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Arc<dyn SandboxProvider>)> {
-        self.entries.iter().map(|(name, provider)| (name.as_str(), provider))
+        self.entries
+            .iter()
+            .map(|(name, provider)| (name.as_str(), provider))
     }
 }
 
@@ -270,18 +277,26 @@ pub struct ReconcileReport {
 
 impl ReconcileReport {
     pub fn acted(&self, action: SweepAction) -> Vec<&SweepRecord> {
-        self.records.iter().filter(|record| record.action == action).collect()
+        self.records
+            .iter()
+            .filter(|record| record.action == action)
+            .collect()
     }
 }
 
 /// The idle window a create lands on: the caller's request, clamped to the hard ceiling.
 pub fn idle_seconds(capabilities: Capabilities, requested: Option<u64>) -> u64 {
-    requested.unwrap_or(DEFAULT_IDLE_STOP_SECONDS).max(60).min(hard_max_seconds(capabilities))
+    requested
+        .unwrap_or(DEFAULT_IDLE_STOP_SECONDS)
+        .max(60)
+        .min(hard_max_seconds(capabilities))
 }
 
 /// `min(provider maximum, 6 h)`, in seconds.
 pub fn hard_max_seconds(capabilities: Capabilities) -> u64 {
-    capabilities.max_ttl_seconds.map_or(HARD_MAX_SECONDS, |maximum| maximum.min(HARD_MAX_SECONDS))
+    capabilities
+        .max_ttl_seconds
+        .map_or(HARD_MAX_SECONDS, |maximum| maximum.min(HARD_MAX_SECONDS))
 }
 
 /// The provider-side machine name: the operator's name with our tag prefix.
@@ -417,7 +432,11 @@ pub async fn create_with_scheduler(
         release_slot(slots, lease.as_ref()).await;
         return Err(LifecycleError::Catalog(error));
     }
-    Ok(Created { row, reaper_installed, slot: lease })
+    Ok(Created {
+        row,
+        reaper_installed,
+        slot: lease,
+    })
 }
 
 /// Give a held slot back, reporting a failure to do so without hiding the error that caused it.
@@ -458,7 +477,10 @@ pub async fn delete_with_scheduler(
         // stale lease does not keep a record out of the pool forever.
         release_slot(slots, slots.lease_of(name).await?.as_ref()).await;
         let reaper_removed = uninstall_reaper_if_idle(catalog, &mut current, scheduler).await?;
-        return Ok(Deleted { row: existing, reaper_removed });
+        return Ok(Deleted {
+            row: existing,
+            reaper_removed,
+        });
     }
 
     // The provider may already be gone (a delete that landed but whose response was lost).
@@ -486,7 +508,10 @@ pub async fn delete_with_scheduler(
     // the pool while the box still ran would be leased to a second machine at the same time.
     release_slot(slots, slots.lease_of(name).await?.as_ref()).await;
     let reaper_removed = uninstall_reaper_if_idle(catalog, &mut current, scheduler).await?;
-    Ok(Deleted { row: tombstone, reaper_removed })
+    Ok(Deleted {
+        row: tombstone,
+        reaper_removed,
+    })
 }
 
 /// Remove the scheduler entry when the catalog no longer holds anything live.
@@ -518,7 +543,15 @@ pub async fn reconcile(
     let scheduler: Option<&dyn ReaperScheduler> =
         reaper.as_ref().map(|reaper| reaper as &dyn ReaperScheduler);
     let slots = SlotRegistry::default_location().ok();
-    Sweep { catalog, providers, scheduler, slots: slots.as_ref(), now_ms: now_ms() }.run().await
+    Sweep {
+        catalog,
+        providers,
+        scheduler,
+        slots: slots.as_ref(),
+        now_ms: now_ms(),
+    }
+    .run()
+    .await
 }
 
 /// [`reconcile`] at an explicit instant, so a test never races a clock.
@@ -527,7 +560,15 @@ pub async fn reconcile_at(
     providers: &ProviderRegistry,
     now_ms: i64,
 ) -> Result<ReconcileReport, LifecycleError> {
-    Sweep { catalog, providers, scheduler: None, slots: None, now_ms }.run().await
+    Sweep {
+        catalog,
+        providers,
+        scheduler: None,
+        slots: None,
+        now_ms,
+    }
+    .run()
+    .await
 }
 
 /// [`reconcile`] with an explicit scheduler, slot pool and instant: what the tests drive.
@@ -538,7 +579,15 @@ pub async fn reconcile_with(
     slots: Option<&SlotRegistry>,
     now_ms: i64,
 ) -> Result<ReconcileReport, LifecycleError> {
-    Sweep { catalog, providers, scheduler, slots, now_ms }.run().await
+    Sweep {
+        catalog,
+        providers,
+        scheduler,
+        slots,
+        now_ms,
+    }
+    .run()
+    .await
 }
 
 struct Sweep<'a> {
@@ -558,9 +607,7 @@ impl Sweep<'_> {
         let provider_entries: Vec<(&str, &Arc<dyn SandboxProvider>)> =
             self.providers.iter().collect();
         let listed_results = futures_util::future::join_all(
-            provider_entries
-                .iter()
-                .map(|(_, provider)| provider.list()),
+            provider_entries.iter().map(|(_, provider)| provider.list()),
         )
         .await;
 
@@ -598,12 +645,20 @@ impl Sweep<'_> {
                     match provider.get(&row.sandbox_id).await {
                         Ok(info) if info.state == SandboxState::Deleted => {
                             mark_deleted(&mut current, &row.name);
-                            report.records.push(record(provider_name, &row, SweepAction::ConfirmedGone));
+                            report.records.push(record(
+                                provider_name,
+                                &row,
+                                SweepAction::ConfirmedGone,
+                            ));
                             changed = true;
                         }
                         Err(error) if error.is_not_found() => {
                             mark_deleted(&mut current, &row.name);
-                            report.records.push(record(provider_name, &row, SweepAction::ConfirmedGone));
+                            report.records.push(record(
+                                provider_name,
+                                &row,
+                                SweepAction::ConfirmedGone,
+                            ));
                             changed = true;
                         }
                         Ok(_) => {}
@@ -621,12 +676,16 @@ impl Sweep<'_> {
                     match provider.delete(&row.sandbox_id).await {
                         Ok(()) => {
                             mark_deleted(&mut current, &row.name);
-                            report.records.push(record(provider_name, &row, SweepAction::Deleted));
+                            report
+                                .records
+                                .push(record(provider_name, &row, SweepAction::Deleted));
                             changed = true;
                         }
                         Err(error) if error.is_not_found() => {
                             mark_deleted(&mut current, &row.name);
-                            report.records.push(record(provider_name, &row, SweepAction::Deleted));
+                            report
+                                .records
+                                .push(record(provider_name, &row, SweepAction::Deleted));
                             changed = true;
                         }
                         Err(error) => report.failures.push(SweepFailure {
@@ -642,7 +701,9 @@ impl Sweep<'_> {
                 if row.is_idle(self.now_ms) {
                     match provider.stop(&row.sandbox_id).await {
                         Ok(()) => {
-                            report.records.push(record(provider_name, &row, SweepAction::Stopped));
+                            report
+                                .records
+                                .push(record(provider_name, &row, SweepAction::Stopped));
                         }
                         Err(error) => report.failures.push(SweepFailure {
                             provider: provider_name.to_string(),
@@ -677,7 +738,11 @@ impl Sweep<'_> {
                     .is_some_and(|created_at| self.now_ms.saturating_sub(created_at) > hard_max);
                 if old_enough {
                     match provider.delete(&listed_row.sandbox_id).await {
-                        Ok(()) | Err(SandboxError { kind: ErrorKind::NotFound, .. }) => {
+                        Ok(())
+                        | Err(SandboxError {
+                            kind: ErrorKind::NotFound,
+                            ..
+                        }) => {
                             orphan.deleted = true;
                         }
                         Err(error) => report.failures.push(SweepFailure {
@@ -693,13 +758,19 @@ impl Sweep<'_> {
 
         // A row naming a provider this build does not configure cannot be checked. It is reported
         // and left alone: a missing provider must never look like a deleted machine.
-        let configured: BTreeSet<String> = self.providers.names().into_iter().map(str::to_string).collect();
+        let configured: BTreeSet<String> = self
+            .providers
+            .names()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         for row in current.live() {
             if !configured.contains(&row.provider) {
                 report.failures.push(SweepFailure {
                     provider: row.provider.clone(),
                     name: row.name.clone(),
-                    detail: "provider is not configured in this build; the row was left unchanged".to_string(),
+                    detail: "provider is not configured in this build; the row was left unchanged"
+                        .to_string(),
                 });
             }
         }
@@ -720,7 +791,8 @@ impl Sweep<'_> {
         }
 
         if let Some(scheduler) = self.scheduler {
-            report.reaper_removed = uninstall_reaper_if_idle(self.catalog, &mut current, scheduler).await?;
+            report.reaper_removed =
+                uninstall_reaper_if_idle(self.catalog, &mut current, scheduler).await?;
         }
         Ok(report)
     }
@@ -801,7 +873,10 @@ mod tests {
 
         async fn install(&self) -> Result<(), ReaperError> {
             if self.unsupported.load(Ordering::SeqCst) {
-                return Err(ReaperError::Unsupported { platform: "fake", detail: "none".into() });
+                return Err(ReaperError::Unsupported {
+                    platform: "fake",
+                    detail: "none".into(),
+                });
             }
             self.installs.fetch_add(1, Ordering::SeqCst);
             self.loaded.store(true, Ordering::SeqCst);
@@ -810,7 +885,10 @@ mod tests {
 
         async fn remove(&self) -> Result<(), ReaperError> {
             if self.unsupported.load(Ordering::SeqCst) {
-                return Err(ReaperError::Unsupported { platform: "fake", detail: "none".into() });
+                return Err(ReaperError::Unsupported {
+                    platform: "fake",
+                    detail: "none".into(),
+                });
             }
             self.removes.fetch_add(1, Ordering::SeqCst);
             self.loaded.store(false, Ordering::SeqCst);
@@ -828,11 +906,19 @@ mod tests {
 
     impl Delegating {
         fn listing_empty(inner: Arc<FakeProvider>) -> Self {
-            Self { inner, empty_listing: true, stop_fails: false }
+            Self {
+                inner,
+                empty_listing: true,
+                stop_fails: false,
+            }
         }
 
         fn failing_stop(inner: Arc<FakeProvider>) -> Self {
-            Self { inner, empty_listing: false, stop_fails: true }
+            Self {
+                inner,
+                empty_listing: false,
+                stop_fails: true,
+            }
         }
     }
 
@@ -862,7 +948,11 @@ mod tests {
             self.inner.stop(sandbox_id).await
         }
 
-        async fn resume(&self, sandbox_id: &str, ttl_seconds: Option<u64>) -> Result<(), SandboxError> {
+        async fn resume(
+            &self,
+            sandbox_id: &str,
+            ttl_seconds: Option<u64>,
+        ) -> Result<(), SandboxError> {
             self.inner.resume(sandbox_id, ttl_seconds).await
         }
 
@@ -981,9 +1071,16 @@ mod tests {
         let provider = Arc::new(FakeProvider::ssh());
         let scheduler = FakeScheduler::unloaded();
 
-        let created = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &pool(&dir, &["record-1"]), &scheduler)
-            .await
-            .expect("create");
+        let created = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &pool(&dir, &["record-1"]),
+            &scheduler,
+        )
+        .await
+        .expect("create");
 
         assert!(created.reaper_installed);
         assert_eq!(scheduler.installs(), 1);
@@ -991,7 +1088,10 @@ mod tests {
         assert_eq!(created.row.provider, "fake");
         assert_eq!(created.row.transport, Transport::Ssh);
         assert_eq!(created.row.ttl_seconds, DEFAULT_IDLE_STOP_SECONDS);
-        assert_eq!(created.row.hard_deadline, created.row.created_at + seconds_to_ms(HARD_MAX_SECONDS));
+        assert_eq!(
+            created.row.hard_deadline,
+            created.row.created_at + seconds_to_ms(HARD_MAX_SECONDS)
+        );
         assert_eq!(provider.capabilities().native_auto_stop, true);
 
         let saved = store.load().await.expect("catalog");
@@ -999,7 +1099,10 @@ mod tests {
         // The provider-side name carries our tag, so the orphan scan can recognise it.
         let listed = provider.list().await.expect("list");
         assert_eq!(listed[0].name.as_deref(), Some("fx-a"));
-        assert_eq!(provider.ttl_of(&created.row.sandbox_id), Some(Some(HARD_MAX_SECONDS)));
+        assert_eq!(
+            provider.ttl_of(&created.row.sandbox_id),
+            Some(Some(HARD_MAX_SECONDS))
+        );
         // Nothing about create resumed anything.
         assert!(!provider.call_methods().contains(&"resume"));
     }
@@ -1012,14 +1115,28 @@ mod tests {
         let provider = Arc::new(FakeProvider::new());
         let scheduler = FakeScheduler::on_unsupported();
 
-        let error = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &pool(&dir, &["record-1"]), &scheduler)
-            .await
-            .expect_err("REAPER_REQUIRED");
+        let error = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &pool(&dir, &["record-1"]),
+            &scheduler,
+        )
+        .await
+        .expect_err("REAPER_REQUIRED");
 
         assert_eq!(error.code(), "REAPER_REQUIRED");
         assert!(error.to_string().starts_with("REAPER_REQUIRED:"));
-        assert_eq!(provider.call_methods(), Vec::<&'static str>::new(), "zero provider calls");
-        assert!(!store.path().exists(), "a refused create writes no catalog row");
+        assert_eq!(
+            provider.call_methods(),
+            Vec::<&'static str>::new(),
+            "zero provider calls"
+        );
+        assert!(
+            !store.path().exists(),
+            "a refused create writes no catalog row"
+        );
     }
 
     #[tokio::test]
@@ -1029,9 +1146,16 @@ mod tests {
         let provider = Arc::new(FakeProvider::new());
         let scheduler = FakeScheduler::loaded();
 
-        let created = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &pool(&dir, &["record-1"]), &scheduler)
-            .await
-            .expect("create with a loaded reaper");
+        let created = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &pool(&dir, &["record-1"]),
+            &scheduler,
+        )
+        .await
+        .expect("create with a loaded reaper");
         assert!(!created.reaper_installed, "the reaper was already loaded");
         assert_eq!(scheduler.installs(), 0);
         assert_eq!(provider.call_methods().first(), Some(&"create"));
@@ -1044,9 +1168,16 @@ mod tests {
         let provider = Arc::new(FakeProvider::ssh());
         let scheduler = FakeScheduler::on_unsupported();
 
-        let created = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &pool(&dir, &["record-1"]), &scheduler)
-            .await
-            .expect("native auto-stop needs no reaper");
+        let created = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &pool(&dir, &["record-1"]),
+            &scheduler,
+        )
+        .await
+        .expect("native auto-stop needs no reaper");
         assert!(!created.reaper_installed);
         assert_eq!(provider.live_ids().len(), 1);
     }
@@ -1060,11 +1191,21 @@ mod tests {
         let mut create = request("fx-a");
         create.ttl_seconds = Some(900);
 
-        let created = create_with_scheduler(&*provider, "fake", create, &store, &pool(&dir, &["record-1"]), &scheduler)
-            .await
-            .expect("create");
+        let created = create_with_scheduler(
+            &*provider,
+            "fake",
+            create,
+            &store,
+            &pool(&dir, &["record-1"]),
+            &scheduler,
+        )
+        .await
+        .expect("create");
         assert_eq!(created.row.ttl_seconds, 900);
-        assert_eq!(provider.ttl_of(&created.row.sandbox_id), Some(Some(HARD_MAX_SECONDS)));
+        assert_eq!(
+            provider.ttl_of(&created.row.sandbox_id),
+            Some(Some(HARD_MAX_SECONDS))
+        );
     }
 
     #[tokio::test]
@@ -1081,11 +1222,24 @@ mod tests {
         let mut create = request("fx-a");
         create.ttl_seconds = Some(7_200);
 
-        let created = create_with_scheduler(&*provider, "fake", create, &store, &pool(&dir, &["record-1"]), &scheduler)
-            .await
-            .expect("create");
-        assert_eq!(created.row.ttl_seconds, 3_600, "the idle window cannot exceed the provider cap");
-        assert_eq!(created.row.hard_deadline, created.row.created_at + seconds_to_ms(3_600));
+        let created = create_with_scheduler(
+            &*provider,
+            "fake",
+            create,
+            &store,
+            &pool(&dir, &["record-1"]),
+            &scheduler,
+        )
+        .await
+        .expect("create");
+        assert_eq!(
+            created.row.ttl_seconds, 3_600,
+            "the idle window cannot exceed the provider cap"
+        );
+        assert_eq!(
+            created.row.hard_deadline,
+            created.row.created_at + seconds_to_ms(3_600)
+        );
         assert_eq!(provider.ttl_of(&created.row.sandbox_id), Some(Some(3_600)));
     }
 
@@ -1097,11 +1251,21 @@ mod tests {
         let scheduler = FakeScheduler::on_unsupported();
         let slots = pool(&dir, &["record-1"]);
 
-        let error = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &slots, &scheduler)
-            .await
-            .expect_err("REAPER_REQUIRED");
+        let error = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &slots,
+            &scheduler,
+        )
+        .await
+        .expect_err("REAPER_REQUIRED");
         assert_eq!(error.code(), "REAPER_REQUIRED");
-        assert!(slots.lease_of("fx-a").await.unwrap().is_none(), "a refused create leases nothing");
+        assert!(
+            slots.lease_of("fx-a").await.unwrap().is_none(),
+            "a refused create leases nothing"
+        );
     }
 
     // ---- relay slots --------------------------------------------------------------------------
@@ -1112,19 +1276,39 @@ mod tests {
         let store = store(&dir);
         let slots = pool(&dir, &["record-1"]);
         // Another machine already holds the only record in the pool.
-        slots.lease("fx-other").await.expect("the other machine leases the only slot");
+        slots
+            .lease("fx-other")
+            .await
+            .expect("the other machine leases the only slot");
         let provider = Arc::new(FakeProvider::new());
         let scheduler = FakeScheduler::loaded();
 
-        let error = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &slots, &scheduler)
-            .await
-            .expect_err("NO_RELAY_SLOT");
+        let error = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &slots,
+            &scheduler,
+        )
+        .await
+        .expect_err("NO_RELAY_SLOT");
 
         assert_eq!(error.code(), "NO_RELAY_SLOT");
         assert!(error.to_string().starts_with("NO_RELAY_SLOT:"), "{error}");
-        assert_eq!(provider.call_methods(), Vec::<&'static str>::new(), "zero provider calls");
-        assert!(!store.path().exists(), "a refused create writes no catalog row");
-        assert!(slots.lease_of("fx-other").await.unwrap().is_some(), "the live lease is untouched");
+        assert_eq!(
+            provider.call_methods(),
+            Vec::<&'static str>::new(),
+            "zero provider calls"
+        );
+        assert!(
+            !store.path().exists(),
+            "a refused create writes no catalog row"
+        );
+        assert!(
+            slots.lease_of("fx-other").await.unwrap().is_some(),
+            "the live lease is untouched"
+        );
     }
 
     #[tokio::test]
@@ -1135,9 +1319,16 @@ mod tests {
         let provider = Arc::new(FakeProvider::new());
         let scheduler = FakeScheduler::loaded();
 
-        let error = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &slots, &scheduler)
-            .await
-            .expect_err("NO_RELAY_SLOT");
+        let error = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &slots,
+            &scheduler,
+        )
+        .await
+        .expect_err("NO_RELAY_SLOT");
         assert_eq!(error.code(), "NO_RELAY_SLOT");
         assert!(provider.call_methods().is_empty());
     }
@@ -1150,33 +1341,75 @@ mod tests {
         let provider = Arc::new(FakeProvider::new());
         let scheduler = FakeScheduler::loaded();
 
-        let created = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &slots, &scheduler)
-            .await
-            .expect("create");
+        let created = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &slots,
+            &scheduler,
+        )
+        .await
+        .expect("create");
         let lease = created.slot.clone().expect("a relay create leases a slot");
         assert_eq!(lease.name(), "fx-a");
         assert_eq!(lease.machine_id(), "record-1-machine");
         assert_eq!(
-            slots.lease_of("fx-a").await.unwrap().map(|held| held.slot().to_string()),
+            slots
+                .lease_of("fx-a")
+                .await
+                .unwrap()
+                .map(|held| held.slot().to_string()),
             Some(lease.slot().to_string())
         );
-        assert!(lease.identity_path().is_file(), "the record carries the pinned keypair");
+        assert!(
+            lease.identity_path().is_file(),
+            "the record carries the pinned keypair"
+        );
 
         // A second machine takes the other record, not this one.
-        let second = create_with_scheduler(&*provider, "fake", request("fx-b"), &store, &slots, &scheduler)
-            .await
-            .expect("second create");
-        assert_eq!(second.slot.as_ref().map(|lease| lease.slot()), Some("record-2"));
+        let second = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-b"),
+            &store,
+            &slots,
+            &scheduler,
+        )
+        .await
+        .expect("second create");
+        assert_eq!(
+            second.slot.as_ref().map(|lease| lease.slot()),
+            Some("record-2")
+        );
 
-        delete_with_scheduler(&*provider, "fx-a", &store, &slots, &scheduler).await.expect("delete");
-        assert!(slots.lease_of("fx-a").await.unwrap().is_none(), "delete returns the slot");
-        assert!(lease.identity_path().is_file(), "the record itself survives the delete");
+        delete_with_scheduler(&*provider, "fx-a", &store, &slots, &scheduler)
+            .await
+            .expect("delete");
+        assert!(
+            slots.lease_of("fx-a").await.unwrap().is_none(),
+            "delete returns the slot"
+        );
+        assert!(
+            lease.identity_path().is_file(),
+            "the record itself survives the delete"
+        );
 
         // The freed record is the next machine's.
-        let third = create_with_scheduler(&*provider, "fake", request("fx-c"), &store, &slots, &scheduler)
-            .await
-            .expect("third create");
-        assert_eq!(third.slot.as_ref().map(|lease| lease.slot()), Some("record-1"));
+        let third = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-c"),
+            &store,
+            &slots,
+            &scheduler,
+        )
+        .await
+        .expect("third create");
+        assert_eq!(
+            third.slot.as_ref().map(|lease| lease.slot()),
+            Some("record-1")
+        );
     }
 
     #[tokio::test]
@@ -1189,16 +1422,33 @@ mod tests {
         // The injected failure lands on the first provider call, which is `create`.
         provider.fail_next(ErrorKind::Retryable);
 
-        let error = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &slots, &scheduler)
-            .await
-            .expect_err("the provider failed");
+        let error = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &slots,
+            &scheduler,
+        )
+        .await
+        .expect_err("the provider failed");
 
         assert_eq!(error.code(), "PROVIDER_ERROR");
-        assert!(slots.lease_of("fx-a").await.unwrap().is_none(), "no machine exists, so no lease");
+        assert!(
+            slots.lease_of("fx-a").await.unwrap().is_none(),
+            "no machine exists, so no lease"
+        );
         // The slot is immediately usable again.
-        create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &slots, &scheduler)
-            .await
-            .expect("a retried create takes the freed slot");
+        create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &slots,
+            &scheduler,
+        )
+        .await
+        .expect("a retried create takes the freed slot");
     }
 
     #[tokio::test]
@@ -1209,10 +1459,20 @@ mod tests {
         let provider = Arc::new(FakeProvider::ssh());
         let scheduler = FakeScheduler::loaded();
 
-        let created = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &slots, &scheduler)
-            .await
-            .expect("an ssh create needs no machine record");
-        assert!(created.slot.is_none(), "an SSH machine leases nothing from the relay pool");
+        let created = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &slots,
+            &scheduler,
+        )
+        .await
+        .expect("an ssh create needs no machine record");
+        assert!(
+            created.slot.is_none(),
+            "an SSH machine leases nothing from the relay pool"
+        );
     }
 
     #[tokio::test]
@@ -1224,9 +1484,16 @@ mod tests {
         let provider = Arc::new(FakeProvider::ssh());
         let scheduler = FakeScheduler::loaded();
 
-        create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &slots, &scheduler)
-            .await
-            .expect("an ssh machine never asks the relay pool");
+        create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &slots,
+            &scheduler,
+        )
+        .await
+        .expect("an ssh machine never asks the relay pool");
     }
 
     #[tokio::test]
@@ -1237,16 +1504,37 @@ mod tests {
         let provider = Arc::new(FakeProvider::new());
         let scheduler = FakeScheduler::loaded();
 
-        let first = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &slots, &scheduler)
-            .await
-            .expect("create");
+        let first = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &slots,
+            &scheduler,
+        )
+        .await
+        .expect("create");
         // A second create of the same name (the operator retried) must not take a second record.
-        let retried = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &slots, &scheduler)
-            .await
-            .expect("retried create");
-        assert_eq!(retried.slot.as_ref().map(|lease| lease.slot()), first.slot.as_ref().map(|lease| lease.slot()));
+        let retried = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &slots,
+            &scheduler,
+        )
+        .await
+        .expect("retried create");
         assert_eq!(
-            slots.lease_of("fx-a").await.unwrap().map(|held| held.slot().to_string()),
+            retried.slot.as_ref().map(|lease| lease.slot()),
+            first.slot.as_ref().map(|lease| lease.slot())
+        );
+        assert_eq!(
+            slots
+                .lease_of("fx-a")
+                .await
+                .unwrap()
+                .map(|held| held.slot().to_string()),
             Some("record-1".to_string())
         );
     }
@@ -1259,23 +1547,42 @@ mod tests {
         let store = store(&dir);
         let provider = Arc::new(FakeProvider::ssh());
         let scheduler = FakeScheduler::unloaded();
-        let created = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &pool(&dir, &["record-1"]), &scheduler)
-            .await
-            .expect("create");
+        let created = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &pool(&dir, &["record-1"]),
+            &scheduler,
+        )
+        .await
+        .expect("create");
         assert_eq!(created.row.name, "fx-a");
         assert!(scheduler.is_loaded_flag());
 
-        let deleted = delete_with_scheduler(&*provider, "fx-a", &store, &pool(&dir, &["record-1"]), &scheduler)
-            .await
-            .expect("delete");
+        let deleted = delete_with_scheduler(
+            &*provider,
+            "fx-a",
+            &store,
+            &pool(&dir, &["record-1"]),
+            &scheduler,
+        )
+        .await
+        .expect("delete");
         assert_eq!(deleted.row.state, SandboxState::Deleted);
         assert!(deleted.reaper_removed);
-        assert!(!scheduler.is_loaded_flag(), "nothing live is left, so the job is gone");
+        assert!(
+            !scheduler.is_loaded_flag(),
+            "nothing live is left, so the job is gone"
+        );
         assert_eq!(scheduler.removes(), 1);
 
         let saved = store.load().await.expect("catalog");
         assert_eq!(saved.rows.len(), 1, "the tombstone stays in the catalog");
-        assert_eq!(saved.row("fx-a").map(|row| row.state), Some(SandboxState::Deleted));
+        assert_eq!(
+            saved.row("fx-a").map(|row| row.state),
+            Some(SandboxState::Deleted)
+        );
         assert!(!saved.has_live());
         assert!(provider.live_ids().is_empty());
         assert!(!provider.call_methods().contains(&"resume"));
@@ -1287,12 +1594,36 @@ mod tests {
         let provider = Arc::new(FakeProvider::ssh());
         let scheduler = FakeScheduler::unloaded();
         let store = store(&dir);
-        create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &pool(&dir, &["record-1"]), &scheduler).await.expect("a");
-        create_with_scheduler(&*provider, "fake", request("fx-b"), &store, &pool(&dir, &["record-1", "record-2"]), &scheduler).await.expect("b");
+        create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &pool(&dir, &["record-1"]),
+            &scheduler,
+        )
+        .await
+        .expect("a");
+        create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-b"),
+            &store,
+            &pool(&dir, &["record-1", "record-2"]),
+            &scheduler,
+        )
+        .await
+        .expect("b");
 
-        let deleted = delete_with_scheduler(&*provider, "fx-a", &store, &pool(&dir, &["record-1"]), &scheduler)
-            .await
-            .expect("delete a");
+        let deleted = delete_with_scheduler(
+            &*provider,
+            "fx-a",
+            &store,
+            &pool(&dir, &["record-1"]),
+            &scheduler,
+        )
+        .await
+        .expect("delete a");
         assert!(!deleted.reaper_removed);
         assert!(scheduler.is_loaded_flag());
         let saved = store.load().await.expect("catalog");
@@ -1306,9 +1637,15 @@ mod tests {
         let provider = Arc::new(FakeProvider::new());
         let scheduler = FakeScheduler::loaded();
 
-        let error = delete_with_scheduler(&*provider, "fx-missing", &store, &pool(&dir, &["record-1"]), &scheduler)
-            .await
-            .expect_err("unknown name");
+        let error = delete_with_scheduler(
+            &*provider,
+            "fx-missing",
+            &store,
+            &pool(&dir, &["record-1"]),
+            &scheduler,
+        )
+        .await
+        .expect_err("unknown name");
         assert_eq!(error.code(), "NOT_IN_CATALOG");
         assert!(error.to_string().contains("fx-missing"));
         assert!(provider.call_methods().is_empty());
@@ -1321,12 +1658,24 @@ mod tests {
         let provider = Arc::new(FakeProvider::new());
         let scheduler = FakeScheduler::loaded();
 
-        let deleted = delete_with_scheduler(&*provider, "fx-a", &store, &pool(&dir, &["record-1"]), &scheduler)
-            .await
-            .expect("delete an already-gone machine");
+        let deleted = delete_with_scheduler(
+            &*provider,
+            "fx-a",
+            &store,
+            &pool(&dir, &["record-1"]),
+            &scheduler,
+        )
+        .await
+        .expect("delete an already-gone machine");
         assert_eq!(deleted.row.state, SandboxState::Deleted);
-        assert!(!provider.call_methods().contains(&"delete"), "nothing was there to delete");
-        assert_eq!(store.load().await.unwrap().row("fx-a").unwrap().state, SandboxState::Deleted);
+        assert!(
+            !provider.call_methods().contains(&"delete"),
+            "nothing was there to delete"
+        );
+        assert_eq!(
+            store.load().await.unwrap().row("fx-a").unwrap().state,
+            SandboxState::Deleted
+        );
     }
 
     #[tokio::test]
@@ -1336,9 +1685,15 @@ mod tests {
         let provider = Arc::new(FakeProvider::new());
         let scheduler = FakeScheduler::loaded();
 
-        let deleted = delete_with_scheduler(&*provider, "fx-a", &store, &pool(&dir, &["record-1"]), &scheduler)
-            .await
-            .expect("idempotent delete");
+        let deleted = delete_with_scheduler(
+            &*provider,
+            "fx-a",
+            &store,
+            &pool(&dir, &["record-1"]),
+            &scheduler,
+        )
+        .await
+        .expect("idempotent delete");
         assert_eq!(deleted.row.state, SandboxState::Deleted);
         assert!(provider.call_methods().is_empty());
         // The tombstone is still the only row, and the reaper is removed because nothing is live.
@@ -1353,7 +1708,10 @@ mod tests {
         // The tombstone exists but the record is still held: a first delete that died between the
         // provider call and the release leaves exactly this. Without clearing it, the record would
         // stay out of the pool forever.
-        let stale = slots.lease("fx-a").await.expect("the lease the first delete left behind");
+        let stale = slots
+            .lease("fx-a")
+            .await
+            .expect("the lease the first delete left behind");
         let store = seed(&dir, vec![row("fx-a", "fake-1", SandboxState::Deleted)]).await;
         let provider = Arc::new(FakeProvider::new());
         let scheduler = FakeScheduler::loaded();
@@ -1363,12 +1721,21 @@ mod tests {
             .expect("a repeat delete is already true");
 
         assert_eq!(deleted.row.state, SandboxState::Deleted);
-        assert!(provider.call_methods().is_empty(), "a tombstone is never sent to the provider");
-        assert!(slots.lease_of("fx-a").await.unwrap().is_none(), "the stale lease is cleared");
+        assert!(
+            provider.call_methods().is_empty(),
+            "a tombstone is never sent to the provider"
+        );
+        assert!(
+            slots.lease_of("fx-a").await.unwrap().is_none(),
+            "the stale lease is cleared"
+        );
         assert!(!stale.dir().join(super::super::slots::LEASE_FILE).exists());
         // The record itself survives, still holding its keypair, and the next machine can use it.
         assert!(stale.identity_path().is_file());
-        let next = slots.lease("fx-b").await.expect("the record went back to the pool");
+        let next = slots
+            .lease("fx-b")
+            .await
+            .expect("the record went back to the pool");
         assert_eq!(next.slot(), "record-1");
     }
 
@@ -1382,28 +1749,63 @@ mod tests {
         // The atomic write publishes through `<catalog>.json.tmp.<pid>`; a directory there makes the
         // `open` fail with EISDIR, so `save` fails the way a full or read-only disk does. This works
         // even as root, where a permission bit would not.
-        let blocked = store.path().with_extension(format!("json.tmp.{}", std::process::id()));
+        let blocked = store
+            .path()
+            .with_extension(format!("json.tmp.{}", std::process::id()));
         std::fs::create_dir_all(&blocked).unwrap();
 
-        let error = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &slots, &scheduler)
-            .await
-            .expect_err("the catalog could not be written");
+        let error = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &slots,
+            &scheduler,
+        )
+        .await
+        .expect_err("the catalog could not be written");
 
         assert_eq!(error.code(), "CATALOG_ERROR");
         // The machine exists but nothing records it, so the record must not stay out of the pool.
-        assert!(slots.lease_of("fx-a").await.unwrap().is_none(), "the slot went back");
-        assert_eq!(provider.live_ids().len(), 1, "the machine itself was created");
+        assert!(
+            slots.lease_of("fx-a").await.unwrap().is_none(),
+            "the slot went back"
+        );
+        assert_eq!(
+            provider.live_ids().len(),
+            1,
+            "the machine itself was created"
+        );
         assert!(!store.path().exists(), "no catalog file was published");
 
         // With the disk writable again the freed record is usable, and the idempotent create
         // returns the machine it already made instead of a second one.
         std::fs::remove_dir_all(&blocked).unwrap();
-        let retried = create_with_scheduler(&*provider, "fake", request("fx-a"), &store, &slots, &scheduler)
-            .await
-            .expect("a retried create after the catalog is writable");
-        assert_eq!(retried.slot.as_ref().map(|lease| lease.slot()), Some("record-1"));
+        let retried = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &slots,
+            &scheduler,
+        )
+        .await
+        .expect("a retried create after the catalog is writable");
+        assert_eq!(
+            retried.slot.as_ref().map(|lease| lease.slot()),
+            Some("record-1")
+        );
         assert_eq!(provider.live_ids().len(), 1, "the retry reused the machine");
-        assert_eq!(store.load().await.unwrap().row("fx-a").map(|row| row.slot.as_deref()), Some(Some("record-1")), "the row records the slot");
+        assert_eq!(
+            store
+                .load()
+                .await
+                .unwrap()
+                .row("fx-a")
+                .map(|row| row.slot.as_deref()),
+            Some(Some("record-1")),
+            "the row records the slot"
+        );
     }
 
     // ---- reconcile ----------------------------------------------------------------------------
@@ -1412,9 +1814,16 @@ mod tests {
     async fn an_idle_row_is_stopped_and_never_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let provider = Arc::new(FakeProvider::new());
-        let created = create_with_scheduler(&*provider, "fake", request("fx-a"), &store(&dir), &pool(&dir, &["record-1"]), &FakeScheduler::loaded())
-            .await
-            .expect("create");        // 31 minutes of no use on a 30-minute idle window.
+        let created = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store(&dir),
+            &pool(&dir, &["record-1"]),
+            &FakeScheduler::loaded(),
+        )
+        .await
+        .expect("create"); // 31 minutes of no use on a 30-minute idle window.
         let mut idle = created.row.clone();
         idle.last_used_at = T0;
         idle.state = SandboxState::Ready;
@@ -1425,7 +1834,10 @@ mod tests {
             .expect("reconcile");
 
         assert_eq!(report.acted(SweepAction::Stopped).len(), 1);
-        assert!(report.records.iter().all(|record| record.action != SweepAction::Deleted));
+        assert!(report
+            .records
+            .iter()
+            .all(|record| record.action != SweepAction::Deleted));
         assert!(provider.call_methods().contains(&"stop"));
         assert!(!provider.call_methods().contains(&"delete"));
         let saved = store.load().await.expect("catalog");
@@ -1481,11 +1893,16 @@ mod tests {
         let store = seed(&dir, vec![stale]).await;
 
         let past = T0 + seconds_to_ms(HARD_MAX_SECONDS) + 1;
-        let report = reconcile_at(&store, &registry(provider.clone()), past).await.expect("reconcile");
+        let report = reconcile_at(&store, &registry(provider.clone()), past)
+            .await
+            .expect("reconcile");
 
         assert_eq!(report.acted(SweepAction::Deleted).len(), 1);
         assert!(provider.call_methods().contains(&"delete"));
-        assert!(!provider.call_methods().contains(&"stop"), "a machine past the ceiling is deleted, not stopped");
+        assert!(
+            !provider.call_methods().contains(&"stop"),
+            "a machine past the ceiling is deleted, not stopped"
+        );
         let saved = store.load().await.expect("catalog");
         assert!(!saved.has_live());
         assert_eq!(saved.row("fx-a").unwrap().state, SandboxState::Deleted);
@@ -1525,7 +1942,11 @@ mod tests {
             .await
             .expect("reconcile again");
         assert_eq!(report.failures.len(), 1);
-        assert!(report.failures[0].detail.contains("idle stop failed"), "{:?}", report.failures);
+        assert!(
+            report.failures[0].detail.contains("idle stop failed"),
+            "{:?}",
+            report.failures
+        );
         assert!(report.records.is_empty());
         assert_eq!(store.load().await.unwrap().row("fx-a"), Some(&stale));
         assert!(!provider.call_methods().contains(&"resume"));
@@ -1546,7 +1967,10 @@ mod tests {
         let saved = store.load().await.expect("catalog");
         assert!(!saved.has_live());
         assert_eq!(saved.rows.len(), 1, "the tombstone is kept");
-        assert!(!provider.call_methods().contains(&"delete"), "a machine the provider lost is not deleted twice");
+        assert!(
+            !provider.call_methods().contains(&"delete"),
+            "a machine the provider lost is not deleted twice"
+        );
     }
 
     #[tokio::test]
@@ -1574,7 +1998,10 @@ mod tests {
 
         assert!(report.records.is_empty(), "{:?}", report.records);
         assert!(report.failures.is_empty(), "{:?}", report.failures);
-        assert!(store.load().await.unwrap().has_live(), "a live machine stays live");
+        assert!(
+            store.load().await.unwrap().has_live(),
+            "a live machine stays live"
+        );
         assert!(!provider.call_methods().contains(&"delete"));
     }
 
@@ -1613,17 +2040,38 @@ mod tests {
             .expect("theirs");
 
         // The fake's clock starts at T0 and advances one second per machine.
-        let report = reconcile_at(&store, &registry(provider.clone()), T0 + seconds_to_ms(HARD_MAX_SECONDS) + 5_000)
-            .await
-            .expect("reconcile");
+        let report = reconcile_at(
+            &store,
+            &registry(provider.clone()),
+            T0 + seconds_to_ms(HARD_MAX_SECONDS) + 5_000,
+        )
+        .await
+        .expect("reconcile");
 
-        let names: Vec<&str> = report.orphans.iter().filter_map(|orphan| orphan.name.as_deref()).collect();
-        assert!(names.contains(&"fx-young") && names.contains(&"fx-old"), "{names:?}");
-        assert!(!names.contains(&"bong-i-1"), "a machine we did not tag is never touched");
-        assert!(report.orphans.iter().all(|orphan| orphan.deleted), "both are past the ceiling");
+        let names: Vec<&str> = report
+            .orphans
+            .iter()
+            .filter_map(|orphan| orphan.name.as_deref())
+            .collect();
+        assert!(
+            names.contains(&"fx-young") && names.contains(&"fx-old"),
+            "{names:?}"
+        );
+        assert!(
+            !names.contains(&"bong-i-1"),
+            "a machine we did not tag is never touched"
+        );
+        assert!(
+            report.orphans.iter().all(|orphan| orphan.deleted),
+            "both are past the ceiling"
+        );
         assert!(!provider.live_ids().contains(&young));
         assert!(!provider.live_ids().contains(&old));
-        assert_eq!(provider.live_ids().len(), 1, "the hand-made machine survives");
+        assert_eq!(
+            provider.live_ids().len(),
+            1,
+            "the hand-made machine survives"
+        );
     }
 
     #[tokio::test]
@@ -1641,7 +2089,9 @@ mod tests {
             .await
             .expect("young");
 
-        let report = reconcile_at(&store, &registry(provider.clone()), T0 + MINUTE_MS).await.expect("reconcile");
+        let report = reconcile_at(&store, &registry(provider.clone()), T0 + MINUTE_MS)
+            .await
+            .expect("reconcile");
 
         assert_eq!(report.orphans.len(), 1);
         assert!(!report.orphans[0].deleted);
@@ -1657,7 +2107,9 @@ mod tests {
         let store = seed(&dir, vec![unknown.clone()]).await;
         let provider = Arc::new(FakeProvider::new());
 
-        let report = reconcile_at(&store, &registry(provider), T0 + MINUTE_MS).await.expect("reconcile");
+        let report = reconcile_at(&store, &registry(provider), T0 + MINUTE_MS)
+            .await
+            .expect("reconcile");
 
         assert_eq!(report.failures.len(), 1);
         assert!(report.failures[0].detail.contains("not configured"));
@@ -1671,14 +2123,24 @@ mod tests {
         let provider = Arc::new(FakeProvider::new());
         let scheduler = FakeScheduler::loaded();
 
-        let report = reconcile_with(&store, &registry(provider), Some(&scheduler), None, T0 + MINUTE_MS)
-            .await
-            .expect("reconcile");
+        let report = reconcile_with(
+            &store,
+            &registry(provider),
+            Some(&scheduler),
+            None,
+            T0 + MINUTE_MS,
+        )
+        .await
+        .expect("reconcile");
 
         assert_eq!(report.acted(SweepAction::ConfirmedGone).len(), 1);
         assert!(report.reaper_removed);
         assert!(!scheduler.is_loaded_flag());
-        assert_eq!(store.load().await.unwrap().rows.len(), 1, "the tombstone stays");
+        assert_eq!(
+            store.load().await.unwrap().rows.len(),
+            1,
+            "the tombstone stays"
+        );
     }
 
     #[tokio::test]
@@ -1688,7 +2150,10 @@ mod tests {
         // an older build that left its slot leased. Both records must come back to the pool.
         let store = seed(
             &dir,
-            vec![row("fx-a", "fake-404", SandboxState::Ready), row("fx-old", "fake-405", SandboxState::Deleted)],
+            vec![
+                row("fx-a", "fake-404", SandboxState::Ready),
+                row("fx-old", "fake-405", SandboxState::Deleted),
+            ],
         )
         .await;
         let slots = pool(&dir, &["record-1", "record-2"]);
@@ -1696,14 +2161,29 @@ mod tests {
         slots.lease("fx-old").await.expect("lease for fx-old");
         let provider = Arc::new(FakeProvider::new());
 
-        let report = reconcile_with(&store, &registry(provider), None, Some(&slots), T0 + MINUTE_MS)
-            .await
-            .expect("reconcile");
+        let report = reconcile_with(
+            &store,
+            &registry(provider),
+            None,
+            Some(&slots),
+            T0 + MINUTE_MS,
+        )
+        .await
+        .expect("reconcile");
 
         assert_eq!(report.acted(SweepAction::ConfirmedGone).len(), 1);
-        assert!(slots.lease_of("fx-a").await.unwrap().is_none(), "the swept box's slot went back");
-        assert!(slots.lease_of("fx-old").await.unwrap().is_none(), "the leaked slot went back");
-        slots.lease("fx-b").await.expect("a new relay box gets a record");
+        assert!(
+            slots.lease_of("fx-a").await.unwrap().is_none(),
+            "the swept box's slot went back"
+        );
+        assert!(
+            slots.lease_of("fx-old").await.unwrap().is_none(),
+            "the leaked slot went back"
+        );
+        slots
+            .lease("fx-b")
+            .await
+            .expect("a new relay box gets a record");
     }
 
     #[tokio::test]
@@ -1723,9 +2203,15 @@ mod tests {
         let store = seed(&dir, vec![row("fx-a", "fake-1", SandboxState::Ready)]).await;
         let scheduler = FakeScheduler::loaded();
 
-        let report = reconcile_with(&store, &registry(provider), Some(&scheduler), None, T0 + MINUTE_MS)
-            .await
-            .expect("reconcile");
+        let report = reconcile_with(
+            &store,
+            &registry(provider),
+            Some(&scheduler),
+            None,
+            T0 + MINUTE_MS,
+        )
+        .await
+        .expect("reconcile");
         assert!(!report.reaper_removed);
         assert!(scheduler.is_loaded_flag());
         assert_eq!(scheduler.removes(), 0);
@@ -1876,12 +2362,22 @@ mod tests {
         };
         assert_eq!(hard_max_seconds(unbounded), HARD_MAX_SECONDS);
         assert_eq!(idle_seconds(unbounded, None), DEFAULT_IDLE_STOP_SECONDS);
-        assert_eq!(idle_seconds(unbounded, Some(60 * 60 * 24)), HARD_MAX_SECONDS);
+        assert_eq!(
+            idle_seconds(unbounded, Some(60 * 60 * 24)),
+            HARD_MAX_SECONDS
+        );
 
-        let short = Capabilities { max_ttl_seconds: Some(600), ..unbounded };
+        let short = Capabilities {
+            max_ttl_seconds: Some(600),
+            ..unbounded
+        };
         assert_eq!(hard_max_seconds(short), 600);
         assert_eq!(idle_seconds(short, None), 600);
-        assert_eq!(idle_seconds(short, Some(1)), 60, "a one-second idle window is nonsense");
+        assert_eq!(
+            idle_seconds(short, Some(1)),
+            60,
+            "a one-second idle window is nonsense"
+        );
     }
 
     #[test]
@@ -1894,25 +2390,47 @@ mod tests {
     #[test]
     fn every_error_code_is_stable() {
         assert_eq!(
-            LifecycleError::ReaperRequired { provider: "e2b".into(), detail: None }.code(),
+            LifecycleError::ReaperRequired {
+                provider: "e2b".into(),
+                detail: None
+            }
+            .code(),
             "REAPER_REQUIRED"
         );
-        assert_eq!(LifecycleError::UnknownProvider("nope".into()).code(), "UNKNOWN_PROVIDER");
-        assert_eq!(LifecycleError::NotInCatalog("x".into()).code(), "NOT_IN_CATALOG");
-        assert_eq!(LifecycleError::AlreadyDeleted("x".into()).code(), "ALREADY_DELETED");
         assert_eq!(
-            LifecycleError::ProviderNotConfigured { name: "x".into(), provider: "p".into() }.code(),
+            LifecycleError::UnknownProvider("nope".into()).code(),
+            "UNKNOWN_PROVIDER"
+        );
+        assert_eq!(
+            LifecycleError::NotInCatalog("x".into()).code(),
+            "NOT_IN_CATALOG"
+        );
+        assert_eq!(
+            LifecycleError::AlreadyDeleted("x".into()).code(),
+            "ALREADY_DELETED"
+        );
+        assert_eq!(
+            LifecycleError::ProviderNotConfigured {
+                name: "x".into(),
+                provider: "p".into()
+            }
+            .code(),
             "PROVIDER_NOT_CONFIGURED"
         );
         assert_eq!(
-            LifecycleError::Provider(SandboxError::new(ErrorKind::Retryable, "fake", "", "boom")).code(),
+            LifecycleError::Provider(SandboxError::new(ErrorKind::Retryable, "fake", "", "boom"))
+                .code(),
             "PROVIDER_ERROR"
         );
         assert_eq!(
-            LifecycleError::Provider(SandboxError::new(ErrorKind::Retryable, "fake", "", "boom")).provider_kind(),
+            LifecycleError::Provider(SandboxError::new(ErrorKind::Retryable, "fake", "", "boom"))
+                .provider_kind(),
             Some(ErrorKind::Retryable)
         );
-        assert_eq!(LifecycleError::Reaper(ReaperError::failed("install", "boom")).code(), "REAPER_ERROR");
+        assert_eq!(
+            LifecycleError::Reaper(ReaperError::failed("install", "boom")).code(),
+            "REAPER_ERROR"
+        );
         assert_eq!(
             LifecycleError::Catalog(IpcError::new(IpcErrorCode::IoError, "boom")).code(),
             "CATALOG_ERROR"

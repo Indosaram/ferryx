@@ -50,8 +50,11 @@ pub fn prompt_kinds(bits: u32) -> Vec<PermissionKind> {
         (PROMPT_GEOLOCATION, PermissionKind::Geolocation),
         (PROMPT_CLIPBOARD, PermissionKind::Clipboard),
     ];
-    let mut kinds: Vec<PermissionKind> =
-        named.iter().filter(|(bit, _)| bits & bit != 0).map(|(_, kind)| *kind).collect();
+    let mut kinds: Vec<PermissionKind> = named
+        .iter()
+        .filter(|(bit, _)| bits & bit != 0)
+        .map(|(_, kind)| *kind)
+        .collect();
     let known = named.iter().fold(0, |all, (bit, _)| all | bit);
     if bits & !known != 0 {
         kinds.push(PermissionKind::Other);
@@ -60,8 +63,14 @@ pub fn prompt_kinds(bits: u32) -> Vec<PermissionKind> {
 }
 
 enum Held {
-    Media { callback: MediaAccessCallback, requested: u32 },
-    Prompt { callback: PermissionPromptCallback, prompt_id: u64 },
+    Media {
+        callback: MediaAccessCallback,
+        requested: u32,
+    },
+    Prompt {
+        callback: PermissionPromptCallback,
+        prompt_id: u64,
+    },
 }
 
 struct Pending {
@@ -77,8 +86,21 @@ thread_local! {
 fn hold(tab: String, held: Held, kinds: Vec<PermissionKind>, origin: &str) {
     let request = NEXT_REQUEST.get();
     NEXT_REQUEST.set(request + 1);
-    PENDING.with_borrow_mut(|pending| pending.insert(request, Pending { tab: tab.clone(), held }));
-    super::emit(Event::PermissionRequest { tab, request, kinds, origin: origin.to_string() });
+    PENDING.with_borrow_mut(|pending| {
+        pending.insert(
+            request,
+            Pending {
+                tab: tab.clone(),
+                held,
+            },
+        )
+    });
+    super::emit(Event::PermissionRequest {
+        tab,
+        request,
+        kinds,
+        origin: origin.to_string(),
+    });
 }
 
 fn deny(held: &Held) {
@@ -94,7 +116,13 @@ pub fn answer(request: u64, allow: bool) {
         return;
     };
     match (&pending.held, allow) {
-        (Held::Media { callback, requested }, true) => callback.cont(*requested),
+        (
+            Held::Media {
+                callback,
+                requested,
+            },
+            true,
+        ) => callback.cont(*requested),
         (Held::Prompt { callback, .. }, true) => callback.cont(PermissionRequestResult::ACCEPT),
         (held, false) => deny(held),
     }
@@ -103,12 +131,21 @@ pub fn answer(request: u64, allow: bool) {
 /// The tab's browser closed: its requests are denied and their prompts go.
 pub fn forget_tab(tab: &str) {
     let dropped: Vec<(u64, Pending)> = PENDING.with_borrow_mut(|pending| {
-        let ids: Vec<u64> = pending.iter().filter(|(_, held)| held.tab == tab).map(|(id, _)| *id).collect();
-        ids.into_iter().filter_map(|id| pending.remove(&id).map(|held| (id, held))).collect()
+        let ids: Vec<u64> = pending
+            .iter()
+            .filter(|(_, held)| held.tab == tab)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| pending.remove(&id).map(|held| (id, held)))
+            .collect()
     });
     for (request, held) in dropped {
         deny(&held.held);
-        super::emit(Event::PermissionDismissed { tab: tab.to_string(), request });
+        super::emit(Event::PermissionDismissed {
+            tab: tab.to_string(),
+            request,
+        });
     }
 }
 
@@ -194,20 +231,32 @@ mod tests {
 
     #[test]
     fn media_bits_name_camera_microphone_and_screen() {
-        assert_eq!(media_kinds(DEVICE_VIDEO | DEVICE_AUDIO), vec![PermissionKind::Camera, PermissionKind::Microphone]);
-        assert_eq!(media_kinds(DESKTOP_VIDEO | DESKTOP_AUDIO), vec![PermissionKind::Screen]);
+        assert_eq!(
+            media_kinds(DEVICE_VIDEO | DEVICE_AUDIO),
+            vec![PermissionKind::Camera, PermissionKind::Microphone]
+        );
+        assert_eq!(
+            media_kinds(DESKTOP_VIDEO | DESKTOP_AUDIO),
+            vec![PermissionKind::Screen]
+        );
         assert!(media_kinds(0).is_empty());
     }
 
     #[test]
     fn prompt_bits_name_what_ferryx_knows_and_the_rest_is_other() {
-        assert_eq!(prompt_kinds(PROMPT_NOTIFICATIONS), vec![PermissionKind::Notifications]);
+        assert_eq!(
+            prompt_kinds(PROMPT_NOTIFICATIONS),
+            vec![PermissionKind::Notifications]
+        );
         assert_eq!(
             prompt_kinds(PROMPT_GEOLOCATION | PROMPT_CLIPBOARD),
             vec![PermissionKind::Geolocation, PermissionKind::Clipboard]
         );
         // MIDI sysex (8192) has no Ferryx name.
-        assert_eq!(prompt_kinds(PROMPT_CAMERA | 8192), vec![PermissionKind::Camera, PermissionKind::Other]);
+        assert_eq!(
+            prompt_kinds(PROMPT_CAMERA | 8192),
+            vec![PermissionKind::Camera, PermissionKind::Other]
+        );
         assert!(prompt_kinds(0).is_empty());
     }
 }

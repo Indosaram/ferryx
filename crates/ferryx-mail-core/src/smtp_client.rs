@@ -199,8 +199,23 @@ pub fn send_email(
     calendar_alternative: Option<&CalendarAlternativePart>,
 ) -> Result<(), AppError> {
     send_email_returning_message(
-        smtp_host, smtp_port, encryption, username, password, use_xoauth2, from, to, cc, bcc,
-        subject, body_text, body_html, in_reply_to, references, read_receipt_to, attachments,
+        smtp_host,
+        smtp_port,
+        encryption,
+        username,
+        password,
+        use_xoauth2,
+        from,
+        to,
+        cc,
+        bcc,
+        subject,
+        body_text,
+        body_html,
+        in_reply_to,
+        references,
+        read_receipt_to,
+        attachments,
         calendar_alternative,
     )
     .map(|_| ())
@@ -295,10 +310,13 @@ pub fn send_email_returning_message(
             Encryption::StartTls | Encryption::None => None,
         },
         None,
-    ).map_err(smtp_presend_error)?;
+    )
+    .map_err(smtp_presend_error)?;
     let mut connection = SmtpSession(connection);
     if matches!(encryption, Encryption::StartTls) {
-        connection.0.starttls(&tls, &hello)
+        connection
+            .0
+            .starttls(&tls, &hello)
             .map_err(smtp_presend_error)?;
     }
     let mechanisms = if use_xoauth2 {
@@ -306,7 +324,12 @@ pub fn send_email_returning_message(
     } else {
         &[Mechanism::Plain, Mechanism::Login][..]
     };
-    connection.0.auth(mechanisms, &Credentials::new(username.into(), password.into()))
+    connection
+        .0
+        .auth(
+            mechanisms,
+            &Credentials::new(username.into(), password.into()),
+        )
         .map_err(|error| {
             if error.is_transient() {
                 AppError::Network(error.to_string())
@@ -315,7 +338,9 @@ pub fn send_email_returning_message(
             }
         })?;
     let formatted = message.formatted();
-    connection.0.send(message.envelope(), &formatted)
+    connection
+        .0
+        .send(message.envelope(), &formatted)
         .map(|_| formatted)
         .map_err(|error| {
             if error.is_permanent() || error.is_client() {
@@ -426,7 +451,13 @@ pub fn build_mime_message(
     attachments: &[ComposeAttachment],
     calendar_alternative: Option<&CalendarAlternativePart>,
 ) -> Result<Message, AppError> {
-    match build_mime_body(body_text, body_html, inline_images, attachments, calendar_alternative)? {
+    match build_mime_body(
+        body_text,
+        body_html,
+        inline_images,
+        attachments,
+        calendar_alternative,
+    )? {
         TextBody::Alternative(body) => builder.multipart(body),
         TextBody::Single(body) => builder.singlepart(body),
     }
@@ -438,10 +469,12 @@ pub fn build_mime_entity(
     body_html: Option<&str>,
     attachments: &[ComposeAttachment],
 ) -> Result<Vec<u8>, AppError> {
-    Ok(match build_mime_body(body_text, body_html, &[], attachments, None)? {
-        TextBody::Alternative(body) => body.formatted(),
-        TextBody::Single(body) => body.formatted(),
-    })
+    Ok(
+        match build_mime_body(body_text, body_html, &[], attachments, None)? {
+            TextBody::Alternative(body) => body.formatted(),
+            TextBody::Single(body) => body.formatted(),
+        },
+    )
 }
 
 fn build_mime_body(

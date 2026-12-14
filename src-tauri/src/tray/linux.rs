@@ -46,7 +46,9 @@ pub(super) fn classify_indicator_probe(
     }
     match watcher {
         WatcherProbe::Present => Ok(()),
-        WatcherProbe::Absent | WatcherProbe::Unreachable(_) => Err(REASON_LINUX_INDICATOR_UNAVAILABLE),
+        WatcherProbe::Absent | WatcherProbe::Unreachable(_) => {
+            Err(REASON_LINUX_INDICATOR_UNAVAILABLE)
+        }
     }
 }
 
@@ -154,13 +156,18 @@ mod tests {
 
     #[test]
     fn library_and_host_present_is_available() {
-        assert_eq!(classify_indicator_probe(true, &WatcherProbe::Present), Ok(()));
+        assert_eq!(
+            classify_indicator_probe(true, &WatcherProbe::Present),
+            Ok(())
+        );
     }
 
     #[test]
     fn probe_names_match_libappindicator_sys_load_order() {
         assert_eq!(INDICATOR_LIBRARIES[0], "libayatana-appindicator3.so.1");
-        assert!(INDICATOR_LIBRARIES.iter().all(|name| name.starts_with("lib")));
+        assert!(INDICATOR_LIBRARIES
+            .iter()
+            .all(|name| name.starts_with("lib")));
         assert_eq!(STATUS_NOTIFIER_WATCHER, "org.kde.StatusNotifierWatcher");
     }
 }

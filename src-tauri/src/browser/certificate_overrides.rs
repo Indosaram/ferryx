@@ -33,7 +33,10 @@ pub(crate) static PRIVATE_SCOPE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::
 
 /// The host of `url`, lowercased, as the exceptions are keyed.
 pub fn host_of(url: &str) -> Option<String> {
-    url::Url::parse(url).ok()?.host_str().map(str::to_ascii_lowercase)
+    url::Url::parse(url)
+        .ok()?
+        .host_str()
+        .map(str::to_ascii_lowercase)
 }
 
 /// `host` as [`host_of`] reads it from a URL: engines name it with a port (Chromium) or an
@@ -50,12 +53,17 @@ fn normalize(host: &str) -> Option<String> {
 /// the host as URLs name it when the exception is new.
 pub fn record(engine: BrowserEngine, profile: &BrowserProfileId, host: &str) -> Option<String> {
     let host = normalize(host)?;
-    OVERRIDES.write().insert((scope(engine, profile), host.clone())).then_some(host)
+    OVERRIDES
+        .write()
+        .insert((scope(engine, profile), host.clone()))
+        .then_some(host)
 }
 
 /// Whether a tab of `engine` and `profile` showing `url` loads it past a certificate error.
 pub fn covers(engine: BrowserEngine, profile: &BrowserProfileId, url: &str) -> bool {
-    let Some(host) = host_of(url) else { return false };
+    let Some(host) = host_of(url) else {
+        return false;
+    };
     OVERRIDES.read().contains(&(scope(engine, profile), host))
 }
 
@@ -94,36 +102,109 @@ mod tests {
     fn an_exception_covers_its_host_in_its_own_engine_store_only() {
         let named = BrowserProfileId::Named("work".into());
         assert_eq!(
-            record(BrowserEngine::Chromium, &named, "Scope.Cert-Test.example:8443").as_deref(),
+            record(
+                BrowserEngine::Chromium,
+                &named,
+                "Scope.Cert-Test.example:8443"
+            )
+            .as_deref(),
             Some("scope.cert-test.example"),
         );
-        assert_eq!(record(BrowserEngine::Chromium, &named, "scope.cert-test.example"), None, "recorded once");
+        assert_eq!(
+            record(BrowserEngine::Chromium, &named, "scope.cert-test.example"),
+            None,
+            "recorded once"
+        );
 
-        assert!(covers(BrowserEngine::Chromium, &named, "https://scope.cert-test.example/a?b"));
-        assert!(covers(BrowserEngine::Chromium, &named, "https://SCOPE.cert-test.example:8443/"));
-        assert!(!covers(BrowserEngine::Chromium, &named, "https://other.cert-test.example/"));
-        assert!(!covers(BrowserEngine::Chromium, &BrowserProfileId::Default, "https://scope.cert-test.example/"));
-        assert!(!covers(BrowserEngine::System, &named, "https://scope.cert-test.example/"));
+        assert!(covers(
+            BrowserEngine::Chromium,
+            &named,
+            "https://scope.cert-test.example/a?b"
+        ));
+        assert!(covers(
+            BrowserEngine::Chromium,
+            &named,
+            "https://SCOPE.cert-test.example:8443/"
+        ));
+        assert!(!covers(
+            BrowserEngine::Chromium,
+            &named,
+            "https://other.cert-test.example/"
+        ));
+        assert!(!covers(
+            BrowserEngine::Chromium,
+            &BrowserProfileId::Default,
+            "https://scope.cert-test.example/"
+        ));
+        assert!(!covers(
+            BrowserEngine::System,
+            &named,
+            "https://scope.cert-test.example/"
+        ));
         assert!(!covers(BrowserEngine::Chromium, &named, "not a url"));
     }
 
     #[test]
     fn a_private_exception_and_a_normal_one_never_cover_each_other() {
-        let _private = PRIVATE_SCOPE_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _private = PRIVATE_SCOPE_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let work = BrowserProfileId::Named("work".into());
-        assert!(record(BrowserEngine::System, &BrowserProfileId::Private, "private.cert-test.example").is_some());
-        assert!(covers(BrowserEngine::System, &BrowserProfileId::Private, "https://private.cert-test.example/"));
-        assert!(accepts(BrowserEngine::System, &BrowserProfileId::Private, "PRIVATE.cert-test.example"));
+        assert!(record(
+            BrowserEngine::System,
+            &BrowserProfileId::Private,
+            "private.cert-test.example"
+        )
+        .is_some());
+        assert!(covers(
+            BrowserEngine::System,
+            &BrowserProfileId::Private,
+            "https://private.cert-test.example/"
+        ));
+        assert!(accepts(
+            BrowserEngine::System,
+            &BrowserProfileId::Private,
+            "PRIVATE.cert-test.example"
+        ));
         for normal in [&BrowserProfileId::Default, &work] {
-            assert!(!covers(BrowserEngine::System, normal, "https://private.cert-test.example/"));
-            assert!(!accepts(BrowserEngine::System, normal, "private.cert-test.example"));
+            assert!(!covers(
+                BrowserEngine::System,
+                normal,
+                "https://private.cert-test.example/"
+            ));
+            assert!(!accepts(
+                BrowserEngine::System,
+                normal,
+                "private.cert-test.example"
+            ));
         }
 
-        assert!(record(BrowserEngine::System, &BrowserProfileId::Default, "normal.cert-test.example").is_some());
-        assert!(accepts(BrowserEngine::System, &BrowserProfileId::Default, "normal.cert-test.example"));
-        assert!(!accepts(BrowserEngine::System, &work, "normal.cert-test.example"));
-        assert!(!accepts(BrowserEngine::System, &BrowserProfileId::Private, "normal.cert-test.example"));
-        assert!(!accepts(BrowserEngine::Chromium, &BrowserProfileId::Default, "normal.cert-test.example"));
+        assert!(record(
+            BrowserEngine::System,
+            &BrowserProfileId::Default,
+            "normal.cert-test.example"
+        )
+        .is_some());
+        assert!(accepts(
+            BrowserEngine::System,
+            &BrowserProfileId::Default,
+            "normal.cert-test.example"
+        ));
+        assert!(!accepts(
+            BrowserEngine::System,
+            &work,
+            "normal.cert-test.example"
+        ));
+        assert!(!accepts(
+            BrowserEngine::System,
+            &BrowserProfileId::Private,
+            "normal.cert-test.example"
+        ));
+        assert!(!accepts(
+            BrowserEngine::Chromium,
+            &BrowserProfileId::Default,
+            "normal.cert-test.example"
+        ));
     }
 
     #[test]
@@ -131,14 +212,30 @@ mod tests {
         let profile = BrowserProfileId::Named("forget-me".into());
         let kept = BrowserProfileId::Named("keep-me".into());
         record(BrowserEngine::System, &profile, "forget.cert-test.example");
-        record(BrowserEngine::Chromium, &profile, "forget.cert-test.example");
+        record(
+            BrowserEngine::Chromium,
+            &profile,
+            "forget.cert-test.example",
+        );
         record(BrowserEngine::System, &kept, "forget.cert-test.example");
 
         forget(BrowserEngine::System, &profile);
 
-        assert!(!accepts(BrowserEngine::System, &profile, "forget.cert-test.example"));
-        assert!(accepts(BrowserEngine::Chromium, &profile, "forget.cert-test.example"));
-        assert!(accepts(BrowserEngine::System, &kept, "forget.cert-test.example"));
+        assert!(!accepts(
+            BrowserEngine::System,
+            &profile,
+            "forget.cert-test.example"
+        ));
+        assert!(accepts(
+            BrowserEngine::Chromium,
+            &profile,
+            "forget.cert-test.example"
+        ));
+        assert!(accepts(
+            BrowserEngine::System,
+            &kept,
+            "forget.cert-test.example"
+        ));
         // Proceeding again records it anew.
         assert!(record(BrowserEngine::System, &profile, "forget.cert-test.example").is_some());
     }
@@ -146,21 +243,40 @@ mod tests {
     #[test]
     fn only_the_macos_bridge_private_exceptions_end_with_the_session() {
         let work = BrowserProfileId::Named("work".into());
-        assert_eq!(ends_with_session(BrowserEngine::System, &BrowserProfileId::Private), cfg!(target_os = "macos"));
+        assert_eq!(
+            ends_with_session(BrowserEngine::System, &BrowserProfileId::Private),
+            cfg!(target_os = "macos")
+        );
         // The Chromium engine keeps its own record, so the exception stays and the bar warns.
-        assert!(!ends_with_session(BrowserEngine::Chromium, &BrowserProfileId::Private));
-        assert!(!ends_with_session(BrowserEngine::System, &BrowserProfileId::Default));
+        assert!(!ends_with_session(
+            BrowserEngine::Chromium,
+            &BrowserProfileId::Private
+        ));
+        assert!(!ends_with_session(
+            BrowserEngine::System,
+            &BrowserProfileId::Default
+        ));
         assert!(!ends_with_session(BrowserEngine::System, &work));
     }
 
     #[test]
     fn an_unbracketed_ipv6_host_matches_its_url() {
-        assert_eq!(record(BrowserEngine::System, &BrowserProfileId::Default, "::1").as_deref(), Some("[::1]"));
-        assert!(covers(BrowserEngine::System, &BrowserProfileId::Default, "https://[::1]:8443/"));
+        assert_eq!(
+            record(BrowserEngine::System, &BrowserProfileId::Default, "::1").as_deref(),
+            Some("[::1]")
+        );
+        assert!(covers(
+            BrowserEngine::System,
+            &BrowserProfileId::Default,
+            "https://[::1]:8443/"
+        ));
     }
 
     #[test]
     fn an_empty_host_is_not_recorded() {
-        assert_eq!(record(BrowserEngine::System, &BrowserProfileId::Default, "  "), None);
+        assert_eq!(
+            record(BrowserEngine::System, &BrowserProfileId::Default, "  "),
+            None
+        );
     }
 }

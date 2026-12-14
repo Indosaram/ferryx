@@ -91,9 +91,9 @@ impl DaytonaProvider {
     }
 
     fn token(&self) -> Result<&str, SandboxError> {
-        self.token.as_deref().ok_or_else(|| {
-            config("missing_token", "no Daytona key: set DAYTONA_API_KEY")
-        })
+        self.token
+            .as_deref()
+            .ok_or_else(|| config("missing_token", "no Daytona key: set DAYTONA_API_KEY"))
     }
 
     async fn send(
@@ -103,14 +103,23 @@ impl DaytonaProvider {
         body: Option<Value>,
     ) -> Result<(u16, String), SandboxError> {
         let token = self.token()?;
-        let mut request =
-            self.client.request(method, url).bearer_auth(token).timeout(CONTROL_TIMEOUT);
+        let mut request = self
+            .client
+            .request(method, url)
+            .bearer_auth(token)
+            .timeout(CONTROL_TIMEOUT);
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request.send().await.map_err(|error| transport_error(&error))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| transport_error(&error))?;
         let status = response.status().as_u16();
-        let text = response.text().await.map_err(|error| transport_error(&error))?;
+        let text = response
+            .text()
+            .await
+            .map_err(|error| transport_error(&error))?;
         Ok((status, text))
     }
 
@@ -191,7 +200,9 @@ impl SandboxProvider for DaytonaProvider {
         let raw = sandbox.state.unwrap_or_default();
         let state = map_state(Some(raw.as_str()));
         let error = (state == SandboxState::Error).then(|| {
-            sandbox.error_reason.unwrap_or_else(|| format!("sandbox state is {raw}"))
+            sandbox
+                .error_reason
+                .unwrap_or_else(|| format!("sandbox state is {raw}"))
         });
         Ok(SandboxInfo { state, error })
     }
@@ -258,7 +269,10 @@ impl SandboxProvider for DaytonaProvider {
         let base = sandbox
             .toolbox_proxy_url
             .unwrap_or_else(|| DEFAULT_TOOLBOX_BASE.to_string());
-        let url = format!("{}/{sandbox_id}/process/execute", base.trim_end_matches('/'));
+        let url = format!(
+            "{}/{sandbox_id}/process/execute",
+            base.trim_end_matches('/')
+        );
         let body = json!({ "command": command, "timeout": timeout_seconds });
         let token = self.token()?;
         let request = self
@@ -344,8 +358,9 @@ impl SandboxProvider for DaytonaProvider {
         let mut cursor: Option<String> = None;
         // The orphan scan walks the whole account, bounded so a repeated cursor cannot loop.
         for _ in 0..MAX_LIST_PAGES {
-            let mut url = url::Url::parse(&format!("{API_BASE}/sandbox"))
-                .map_err(|error| config("bad_url", format!("could not build the list URL: {error}")))?;
+            let mut url = url::Url::parse(&format!("{API_BASE}/sandbox")).map_err(|error| {
+                config("bad_url", format!("could not build the list URL: {error}"))
+            })?;
             {
                 let mut query = url.query_pairs_mut();
                 query.append_pair("limit", "100");
@@ -382,8 +397,10 @@ impl SandboxProvider for DaytonaProvider {
 
 impl DaytonaProvider {
     async fn set_autostop(&self, sandbox_id: &str, ttl_seconds: u64) -> Result<(), SandboxError> {
-        let url =
-            format!("{API_BASE}/sandbox/{sandbox_id}/autostop/{}", minutes(ttl_seconds));
+        let url = format!(
+            "{API_BASE}/sandbox/{sandbox_id}/autostop/{}",
+            minutes(ttl_seconds)
+        );
         let (status, body) = self.send(reqwest::Method::POST, &url, None).await?;
         if status == 200 {
             Ok(())
@@ -483,7 +500,12 @@ fn rfc3339_millis(text: &str) -> Option<i64> {
 }
 
 fn timed_out() -> ExecResult {
-    ExecResult { exit_code: None, stdout: String::new(), stderr: String::new(), timed_out: true }
+    ExecResult {
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        timed_out: true,
+    }
 }
 
 fn config(code: impl Into<String>, message: impl Into<String>) -> SandboxError {
@@ -510,7 +532,12 @@ fn status_error(status: u16, body: &str, call: &str) -> SandboxError {
         429 | 500..=599 => ErrorKind::Retryable,
         _ => ErrorKind::Fatal,
     };
-    SandboxError::new(kind, PROVIDER, code, format!("{call}: HTTP {status}: {detail}"))
+    SandboxError::new(
+        kind,
+        PROVIDER,
+        code,
+        format!("{call}: HTTP {status}: {detail}"),
+    )
 }
 
 fn transport_error(error: &reqwest::Error) -> SandboxError {
@@ -520,7 +547,12 @@ fn transport_error(error: &reqwest::Error) -> SandboxError {
         ErrorKind::Fatal
     };
     // Never include the request: the header carries the key and the URL names the sandbox.
-    SandboxError::new(kind, PROVIDER, "transport", format!("request failed: {error}"))
+    SandboxError::new(
+        kind,
+        PROVIDER,
+        "transport",
+        format!("request failed: {error}"),
+    )
 }
 
 #[cfg(test)]
@@ -528,7 +560,8 @@ mod tests {
     use super::*;
 
     const CREATE: &str = include_str!("../../../tests/fixtures/cloud_host/daytona/create_200.json");
-    const GET_READY: &str = include_str!("../../../tests/fixtures/cloud_host/daytona/get_ready.json");
+    const GET_READY: &str =
+        include_str!("../../../tests/fixtures/cloud_host/daytona/get_ready.json");
     const GET_STOPPED: &str =
         include_str!("../../../tests/fixtures/cloud_host/daytona/get_stopped.json");
     const DELETE: &str = include_str!("../../../tests/fixtures/cloud_host/daytona/delete_200.json");
@@ -543,8 +576,14 @@ mod tests {
     fn create_live_carries_the_idempotency_label_and_the_toolbox_base() {
         let created: SandboxBody = parse_json(CREATE, "create").unwrap();
         assert_eq!(created.id, "00000000-0000-4000-8000-000000000001");
-        assert_eq!(created.name.as_deref(), Some("00000000-0000-4000-8000-000000000001"));
-        assert_eq!(created.labels.get("fx").map(String::as_str), Some("t8-fixture"));
+        assert_eq!(
+            created.name.as_deref(),
+            Some("00000000-0000-4000-8000-000000000001")
+        );
+        assert_eq!(
+            created.labels.get("fx").map(String::as_str),
+            Some("t8-fixture")
+        );
         assert_eq!(
             created.toolbox_proxy_url.as_deref(),
             Some("https://proxy.app.daytona.io/toolbox")
@@ -563,7 +602,13 @@ mod tests {
     #[test]
     fn a_deleted_sandbox_reports_deleted() {
         let deleted: SandboxBody = parse_json(DELETE, "delete").unwrap();
-        assert_eq!(deleted.name.as_deref().map(|name| name.starts_with("DESTROYED_")), Some(true));
+        assert_eq!(
+            deleted
+                .name
+                .as_deref()
+                .map(|name| name.starts_with("DESTROYED_")),
+            Some(true)
+        );
         assert_eq!(map_state(deleted.state.as_deref()), SandboxState::Deleted);
     }
 
@@ -574,7 +619,10 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         let row = &page.items[0];
         assert_eq!(row.id, "00000000-0000-4000-8000-000000000001");
-        assert_eq!(row.created_at.as_deref().and_then(rfc3339_millis), Some(1_767_225_600_000));
+        assert_eq!(
+            row.created_at.as_deref().and_then(rfc3339_millis),
+            Some(1_767_225_600_000)
+        );
         assert_eq!(row.labels.get("fx").map(String::as_str), Some("spike1"));
     }
 
@@ -611,9 +659,20 @@ mod tests {
 
     #[test]
     fn every_state_the_api_documents_has_a_home() {
-        for raw in ["creating", "starting", "restoring", "pulling_snapshot", "building_snapshot",
-                    "pending_build", "archiving", "resizing", "snapshotting", "forking", "resuming",
-                    "unknown"] {
+        for raw in [
+            "creating",
+            "starting",
+            "restoring",
+            "pulling_snapshot",
+            "building_snapshot",
+            "pending_build",
+            "archiving",
+            "resizing",
+            "snapshotting",
+            "forking",
+            "resuming",
+            "unknown",
+        ] {
             assert_eq!(map_state(Some(raw)), SandboxState::Provisioning, "{raw}");
         }
         for raw in ["stopping", "pausing"] {

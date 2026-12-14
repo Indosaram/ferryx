@@ -18,9 +18,9 @@ pub fn confirm_user(reason: &str) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 mod platform {
     use block2::RcBlock;
+    use objc2::msg_send;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2::msg_send;
     use objc2_foundation::{NSError, NSString};
 
     /// LAPolicyDeviceOwnerAuthentication: biometrics, watch or the account password.
@@ -56,7 +56,9 @@ mod platform {
                 reply: &*reply
             ];
         }
-        receiver.recv().map_err(|_| "authentication was interrupted".to_string())?
+        receiver
+            .recv()
+            .map_err(|_| "authentication was interrupted".to_string())?
     }
 }
 
@@ -72,11 +74,15 @@ mod platform {
             .and_then(|operation| operation.get())
             .map_err(|error| format!("Windows Hello is unavailable: {error}"))?;
         if available != UserConsentVerifierAvailability::Available {
-            return Err("set up Windows Hello (PIN, face or fingerprint) to show saved passwords".into());
+            return Err(
+                "set up Windows Hello (PIN, face or fingerprint) to show saved passwords".into(),
+            );
         }
-        let result = UserConsentVerifier::RequestVerificationAsync(&HSTRING::from(format!("Ferryx wants to {reason}.")))
-            .and_then(|operation| operation.get())
-            .map_err(|error| format!("Windows Hello failed: {error}"))?;
+        let result = UserConsentVerifier::RequestVerificationAsync(&HSTRING::from(format!(
+            "Ferryx wants to {reason}."
+        )))
+        .and_then(|operation| operation.get())
+        .map_err(|error| format!("Windows Hello failed: {error}"))?;
         if result == UserConsentVerificationResult::Verified {
             Ok(())
         } else {
@@ -109,11 +115,19 @@ mod platform {
         }
         let pid = std::process::id().to_string();
         let status = Command::new("pkcheck")
-            .args(["--action-id", ACTION, "--process", &pid, "--allow-user-interaction"])
+            .args([
+                "--action-id",
+                ACTION,
+                "--process",
+                &pid,
+                "--allow-user-interaction",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|error| format!("polkit (pkcheck) is unavailable to confirm the user: {error}"))?;
+            .map_err(|error| {
+                format!("polkit (pkcheck) is unavailable to confirm the user: {error}")
+            })?;
         if status.success() {
             Ok(())
         } else {

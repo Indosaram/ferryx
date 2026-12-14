@@ -71,7 +71,8 @@ pub(super) async fn ws_socket_forward_handler(
         query.ticket.as_deref(),
         None,
         SOCKET_FORWARD_TARGET,
-    ).await?;
+    )
+    .await?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {

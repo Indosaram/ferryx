@@ -27,7 +27,13 @@ pub struct PackedWorkspace {
 pub fn sanitize_task_id(raw: &str) -> Result<String, String> {
     let clean: String = raw
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let trimmed = clean.trim_matches('.');
     if trimmed.is_empty() || trimmed.len() > 96 {
@@ -38,7 +44,10 @@ pub fn sanitize_task_id(raw: &str) -> Result<String, String> {
 
 pub fn pack_local_workspace(local_cwd: &Path) -> Result<PackedWorkspace, String> {
     if !local_cwd.is_dir() {
-        return Err(format!("local workspace does not exist: {}", local_cwd.display()));
+        return Err(format!(
+            "local workspace does not exist: {}",
+            local_cwd.display()
+        ));
     }
     let candidates = collect_workspace_files(local_cwd)?;
     let mut included: Vec<String> = Vec::new();
@@ -128,7 +137,13 @@ fn collect_workspace_files(local_cwd: &Path) -> Result<Vec<String>, String> {
     if let Ok(output) = Command::new("git")
         .arg("-C")
         .arg(local_cwd)
-        .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
         .output()
     {
         if output.status.success() {
@@ -184,7 +199,10 @@ fn has_skipped_segment(rel: &str) -> bool {
 }
 
 pub fn remote_workspace_dir(remote_home: &str, task_id: &str) -> String {
-    format!("{}/{REMOTE_WORKSPACES_REL}/{task_id}", remote_home.trim_end_matches('/'))
+    format!(
+        "{}/{REMOTE_WORKSPACES_REL}/{task_id}",
+        remote_home.trim_end_matches('/')
+    )
 }
 
 pub fn remote_archive_rel(task_id: &str) -> String {

@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 use tokio::sync::Notify;
 
-use super::settle::{Settler, SettleTarget, SETTLED_REASON};
+use super::settle::{SettleTarget, Settler, SETTLED_REASON};
 use super::settle_close::{close_intent, finish_close, CloseRequest};
 use super::settle_stop::SessionStopper;
 use crate::error::Result;
@@ -21,7 +21,10 @@ const RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// The claim whose window closes first: lane key, working directory, deadline. An unreadable
 /// deadline is due now, so the settlement re-opens a full window for it.
-async fn next_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Option<(String, String, DateTime<Utc>)>> {
+async fn next_due(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+) -> Result<Option<(String, String, DateTime<Utc>)>> {
     let row: Option<(String, String, String)> = sqlx::query_as(
         "SELECT key, cwd, claim_objection_until FROM lanes
           WHERE status = 'done_claimed' AND claim_objection_until IS NOT NULL
@@ -126,7 +129,13 @@ impl DueDriver {
                 stopper: self.stopper.as_deref(),
             };
             match settler
-                .settle_claim(SettleTarget { key: &key, cwd: &cwd }, (self.clock)())
+                .settle_claim(
+                    SettleTarget {
+                        key: &key,
+                        cwd: &cwd,
+                    },
+                    (self.clock)(),
+                )
                 .await
             {
                 Ok(settlement) => tracing::info!(

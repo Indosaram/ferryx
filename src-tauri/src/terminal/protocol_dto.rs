@@ -93,7 +93,9 @@ pub mod base64_bytes {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SnapshotProtocolError {
-    #[error("Snapshot envelope too short: expected at least {GHOSTTY_ENVELOPE_LEN} bytes, got {0}")]
+    #[error(
+        "Snapshot envelope too short: expected at least {GHOSTTY_ENVELOPE_LEN} bytes, got {0}"
+    )]
     EnvelopeTooShort(usize),
 
     #[error("Invalid Ghostty snapshot magic bytes: expected 'GHOSTSNP', got {0:?}")]
@@ -229,7 +231,10 @@ impl EngineCompatibility {
             });
         }
 
-        if !self.source_revision.eq_ignore_ascii_case(GHOSTTY_CLEAN_REVISION) {
+        if !self
+            .source_revision
+            .eq_ignore_ascii_case(GHOSTTY_CLEAN_REVISION)
+        {
             return Err(SnapshotProtocolError::IncompatibleRevision {
                 expected: GHOSTTY_CLEAN_REVISION.to_string(),
                 actual: self.source_revision.clone(),
@@ -308,7 +313,8 @@ impl SnapshotMetadata {
             });
         }
 
-        let max_possible_chunks = (compressed_len.max(1) as u32).min(MAX_COMPRESSED_PAYLOAD_BYTES as u32);
+        let max_possible_chunks =
+            (compressed_len.max(1) as u32).min(MAX_COMPRESSED_PAYLOAD_BYTES as u32);
         if self.total_chunks > max_possible_chunks {
             return Err(SnapshotProtocolError::PayloadExceedsCap {
                 actual: self.total_chunks as usize,
@@ -356,9 +362,7 @@ pub enum SnapshotAbortReason {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum SnapshotTransferMessage {
     #[serde(rename_all = "camelCase")]
-    Begin {
-        metadata: SnapshotMetadata,
-    },
+    Begin { metadata: SnapshotMetadata },
     #[serde(rename_all = "camelCase")]
     Chunk {
         snapshot_id: String,
@@ -411,7 +415,10 @@ impl SnapshotTransferAssembler {
         self.received_bytes = 0;
     }
 
-    pub fn handle_begin(&mut self, metadata: SnapshotMetadata) -> Result<(), SnapshotProtocolError> {
+    pub fn handle_begin(
+        &mut self,
+        metadata: SnapshotMetadata,
+    ) -> Result<(), SnapshotProtocolError> {
         metadata.validate_pre_allocation()?;
 
         if metadata.generation < self.current_generation {
@@ -488,7 +495,9 @@ impl SnapshotTransferAssembler {
 
         if let Some(existing) = self.chunks.get(&chunk_index) {
             if existing != &chunk_bytes {
-                return Err(SnapshotProtocolError::ConflictingDuplicateChunk(chunk_index));
+                return Err(SnapshotProtocolError::ConflictingDuplicateChunk(
+                    chunk_index,
+                ));
             }
             return Ok(());
         }
@@ -618,7 +627,14 @@ pub fn chunk_snapshot_payload(
     payload: &[u8],
     snapshot_id: &str,
     generation: u64,
-) -> Result<(SnapshotMetadata, Vec<SnapshotTransferMessage>, SnapshotTransferMessage), SnapshotProtocolError> {
+) -> Result<
+    (
+        SnapshotMetadata,
+        Vec<SnapshotTransferMessage>,
+        SnapshotTransferMessage,
+    ),
+    SnapshotProtocolError,
+> {
     if payload.len() > MAX_COMPRESSED_PAYLOAD_BYTES {
         return Err(SnapshotProtocolError::PayloadExceedsCap {
             actual: payload.len(),
@@ -763,7 +779,11 @@ impl ResizeLeaseMessage {
             return Err(SnapshotProtocolError::BlankLeaseId);
         }
 
-        if self.cols == 0 || self.cols > MAX_RESIZE_COLS || self.rows == 0 || self.rows > MAX_RESIZE_ROWS {
+        if self.cols == 0
+            || self.cols > MAX_RESIZE_COLS
+            || self.rows == 0
+            || self.rows > MAX_RESIZE_ROWS
+        {
             return Err(SnapshotProtocolError::InvalidDimensions {
                 cols: self.cols,
                 rows: self.rows,
@@ -819,7 +839,10 @@ mod tests {
         let bad_version = b"GHOSTSNP\x02\x00";
         assert!(matches!(
             validate_ghostty_snapshot_envelope(bad_version),
-            Err(SnapshotProtocolError::UnsupportedVersion { expected: 1, actual: 2 })
+            Err(SnapshotProtocolError::UnsupportedVersion {
+                expected: 1,
+                actual: 2
+            })
         ));
 
         let short = b"GHOST";
@@ -896,7 +919,10 @@ mod tests {
         };
         assert!(matches!(
             assembler.handle_begin(stale_meta),
-            Err(SnapshotProtocolError::StaleGeneration { current: 5, incoming: 4 })
+            Err(SnapshotProtocolError::StaleGeneration {
+                current: 5,
+                incoming: 4
+            })
         ));
 
         let chunk0_bytes = b"GHOSTSNP\x01\x0012".to_vec();
@@ -907,7 +933,10 @@ mod tests {
 
         assert!(matches!(
             assembler.handle_chunk("snap-1", 4, 1, vec![1, 2], 123),
-            Err(SnapshotProtocolError::StaleGeneration { current: 5, incoming: 4 })
+            Err(SnapshotProtocolError::StaleGeneration {
+                current: 5,
+                incoming: 4
+            })
         ));
 
         assert!(matches!(
@@ -979,7 +1008,10 @@ mod tests {
             Err(SnapshotProtocolError::UnauthorizedLeaseToken)
         ));
 
-        let zero_cols = ResizeLeaseMessage { cols: 0, ..msg.clone() };
+        let zero_cols = ResizeLeaseMessage {
+            cols: 0,
+            ..msg.clone()
+        };
         assert!(matches!(
             zero_cols.validate(5_000, None),
             Err(SnapshotProtocolError::InvalidDimensions { .. })
@@ -992,8 +1024,14 @@ mod tests {
             serde_json::from_str(SHARED_FIXTURE_JSON).expect("valid fixture JSON");
 
         let constants = &parsed["constants"];
-        assert_eq!(constants["ghosttySnapshotMagic"].as_str().unwrap(), "GHOSTSNP");
-        assert_eq!(constants["ghosttySnapshotFormatVersion"].as_u64().unwrap(), 1);
+        assert_eq!(
+            constants["ghosttySnapshotMagic"].as_str().unwrap(),
+            "GHOSTSNP"
+        );
+        assert_eq!(
+            constants["ghosttySnapshotFormatVersion"].as_u64().unwrap(),
+            1
+        );
         assert_eq!(
             constants["ghosttyCleanRevision"].as_str().unwrap(),
             GHOSTTY_CLEAN_REVISION
@@ -1007,6 +1045,9 @@ mod tests {
             env_bytes.push(u8::from_str_radix(&env_hex[i..i + 2], 16).unwrap());
         }
         assert_eq!(validate_ghostty_snapshot_envelope(&env_bytes).unwrap(), 1);
-        assert_eq!(crc32c(&env_bytes), parsed["envelope"]["crc32c"].as_u64().unwrap() as u32);
+        assert_eq!(
+            crc32c(&env_bytes),
+            parsed["envelope"]["crc32c"].as_u64().unwrap() as u32
+        );
     }
 }

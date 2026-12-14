@@ -29,7 +29,9 @@ pub struct FileCp {
 }
 
 pub fn parse_file_cp(args: &[String]) -> Result<FileCp, String> {
-    if args.get(1).map(String::as_str) != Some("file") || args.get(2).map(String::as_str) != Some("cp") {
+    if args.get(1).map(String::as_str) != Some("file")
+        || args.get(2).map(String::as_str) != Some("cp")
+    {
         return Err(FILE_CP_USAGE.into());
     }
     let mut json = false;
@@ -63,7 +65,9 @@ pub fn parse_file_cp(args: &[String]) -> Result<FileCp, String> {
             put: false,
             json,
         }),
-        _ => Err(format!("exactly one of src or dst must be <host>:<path>\n{FILE_CP_USAGE}")),
+        _ => Err(format!(
+            "exactly one of src or dst must be <host>:<path>\n{FILE_CP_USAGE}"
+        )),
     }
 }
 
@@ -86,7 +90,10 @@ fn remote_path_ok(path: &str) -> bool {
         return true;
     }
     let bytes = path.as_bytes();
-    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/')
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
 }
 
 pub fn run_file_cli(args: &[String]) -> i32 {
@@ -98,12 +105,19 @@ pub fn run_file_cli(args: &[String]) -> i32 {
         }
     };
     let json = command.json;
-    match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => {
             let (value, code) = runtime.block_on(copy_file(command));
             finish(value, code, json)
         }
-        Err(error) => finish(failure("INTERNAL", &error.to_string()).0, EXIT_FAILURE, json),
+        Err(error) => finish(
+            failure("INTERNAL", &error.to_string()).0,
+            EXIT_FAILURE,
+            json,
+        ),
     }
 }
 
@@ -117,7 +131,10 @@ fn finish(value: Value, code: i32, json: bool) -> i32 {
 }
 
 fn failure(code: &str, message: &str) -> (Value, i32) {
-    (json!({ "ok": false, "code": code, "message": message }), EXIT_FAILURE)
+    (
+        json!({ "ok": false, "code": code, "message": message }),
+        EXIT_FAILURE,
+    )
 }
 
 async fn copy_file(command: FileCp) -> (Value, i32) {
@@ -130,13 +147,27 @@ async fn copy_file(command: FileCp) -> (Value, i32) {
     if let Err(message) = handshake(&mut reader, &mut write_half).await {
         return failure("INTERNAL", &message);
     }
-    match exchange(&mut reader, &mut write_half, &DaemonRequest::GetCapabilities).await {
+    match exchange(
+        &mut reader,
+        &mut write_half,
+        &DaemonRequest::GetCapabilities,
+    )
+    .await
+    {
         Ok(DaemonResponse::CapabilitiesOk { capabilities }) => {
             if let Some(missing) = required_capabilities(&command, &capabilities) {
-                return (json!({ "ok": false, "code": "UNSUPPORTED", "message": format!("this daemon does not advertise {missing}; restart it") }), EXIT_REFUSED);
+                return (
+                    json!({ "ok": false, "code": "UNSUPPORTED", "message": format!("this daemon does not advertise {missing}; restart it") }),
+                    EXIT_REFUSED,
+                );
             }
         }
-        Ok(other) => return failure("INTERNAL", &format!("unexpected capabilities response: {other:?}")),
+        Ok(other) => {
+            return failure(
+                "INTERNAL",
+                &format!("unexpected capabilities response: {other:?}"),
+            )
+        }
         Err(message) => return failure("INTERNAL", &message),
     }
     let hosts = match exchange(&mut reader, &mut write_half, &DaemonRequest::PairedHostList).await {
@@ -146,19 +177,47 @@ async fn copy_file(command: FileCp) -> (Value, i32) {
         Err(message) => return failure("INTERNAL", &message),
     };
     let Some(host) = resolve_host(&hosts, &command.host) else {
-        return (json!({ "ok": false, "code": "NOT_FOUND", "message": format!("no paired host named {}", command.host) }), EXIT_NOT_FOUND);
+        return (
+            json!({ "ok": false, "code": "NOT_FOUND", "message": format!("no paired host named {}", command.host) }),
+            EXIT_NOT_FOUND,
+        );
     };
     if host.auth_status != AuthStatus::Paired {
-        return (json!({ "ok": false, "code": "UNAUTHORIZED", "message": "machine authorization required for this paired host" }), EXIT_REFUSED);
+        return (
+            json!({ "ok": false, "code": "UNAUTHORIZED", "message": "machine authorization required for this paired host" }),
+            EXIT_REFUSED,
+        );
     }
     let result = if command.put {
         if std::fs::symlink_metadata(&command.local_path).is_ok_and(|meta| meta.is_dir()) {
-            put_tree(&mut reader, &mut write_half, &host, &command.remote_path, &command.local_path, 0).await
+            put_tree(
+                &mut reader,
+                &mut write_half,
+                &host,
+                &command.remote_path,
+                &command.local_path,
+                0,
+            )
+            .await
         } else {
-            put_file(&mut reader, &mut write_half, &host, &command.local_path, &command.remote_path).await
+            put_file(
+                &mut reader,
+                &mut write_half,
+                &host,
+                &command.local_path,
+                &command.remote_path,
+            )
+            .await
         }
     } else {
-        get_any(&mut reader, &mut write_half, &host, &command.local_path, &command.remote_path).await
+        get_any(
+            &mut reader,
+            &mut write_half,
+            &host,
+            &command.local_path,
+            &command.remote_path,
+        )
+        .await
     };
     result
 }
@@ -169,27 +228,44 @@ fn required_capabilities(command: &FileCp, capabilities: &[String]) -> Option<&'
     } else {
         crate::paired_host::file_read::PAIRED_FILE_READ_PROXY_CAPABILITY
     }];
-    if command.put && std::fs::symlink_metadata(&command.local_path).is_ok_and(|meta| meta.is_dir()) {
+    if command.put && std::fs::symlink_metadata(&command.local_path).is_ok_and(|meta| meta.is_dir())
+    {
         needed.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_PROXY_CAPABILITY);
     }
     if !command.put {
         needed.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_PROXY_CAPABILITY);
     }
-    needed.into_iter().find(|need| !capabilities.iter().any(|cap| cap == *need))
+    needed
+        .into_iter()
+        .find(|need| !capabilities.iter().any(|cap| cap == *need))
 }
 
 fn resolve_host(hosts: &[HostView], name: &str) -> Option<HostView> {
-    hosts.iter().find(|host| host.host_id == name || host.display_label == name).cloned()
+    hosts
+        .iter()
+        .find(|host| host.host_id == name || host.display_label == name)
+        .cloned()
 }
 
-async fn put_file<R, W>(reader: &mut tokio::io::BufReader<R>, writer: &mut W, host: &HostView, local: &Path, remote: &str) -> (Value, i32)
+async fn put_file<R, W>(
+    reader: &mut tokio::io::BufReader<R>,
+    writer: &mut W,
+    host: &HostView,
+    local: &Path,
+    remote: &str,
+) -> (Value, i32)
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut file = match std::fs::File::open(local) {
         Ok(file) => file,
-        Err(error) => return failure("NOT_FOUND", &format!("cannot read {}: {error}", local.display())),
+        Err(error) => {
+            return failure(
+                "NOT_FOUND",
+                &format!("cannot read {}: {error}", local.display()),
+            )
+        }
     };
     let total = match file.metadata() {
         Ok(meta) if meta.is_file() => meta.len(),
@@ -206,7 +282,9 @@ where
             0
         } else {
             match file.read(&mut buf) {
-                Ok(0) if offset != total => return failure("INTERNAL", "local file ended before its declared length"),
+                Ok(0) if offset != total => {
+                    return failure("INTERNAL", "local file ended before its declared length")
+                }
                 Ok(n) => n,
                 Err(error) => return failure("INTERNAL", &error.to_string()),
             }
@@ -249,14 +327,23 @@ where
     ok_copy(total, remote, "put")
 }
 
-async fn get_file<R, W>(reader: &mut tokio::io::BufReader<R>, writer: &mut W, host: &HostView, local: &Path, remote: &str) -> (Value, i32)
+async fn get_file<R, W>(
+    reader: &mut tokio::io::BufReader<R>,
+    writer: &mut W,
+    host: &HostView,
+    local: &Path,
+    remote: &str,
+) -> (Value, i32)
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let parent = local.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() && !parent.exists() {
-        return failure("NOT_FOUND", &format!("local directory {} does not exist", parent.display()));
+        return failure(
+            "NOT_FOUND",
+            &format!("local directory {} does not exist", parent.display()),
+        );
     }
     let partial = parent.join(format!(".{}.ferryx-partial", uuid::Uuid::new_v4()));
     let mut out = match std::fs::File::create(&partial) {
@@ -323,14 +410,28 @@ where
 }
 
 fn join_remote(parent: &str, name: &str) -> Result<String, String> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.chars().any(char::is_control) {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(char::is_control)
+    {
         return Err(format!("refusing child name {name}"));
     }
     if parent == "~" {
         return Ok(format!("~/{name}"));
     }
-    let sep = if parent.contains('\\') && !parent.contains('/') { '\\' } else { '/' };
-    if parent.ends_with(sep) { Ok(format!("{parent}{name}")) } else { Ok(format!("{parent}{sep}{name}")) }
+    let sep = if parent.contains('\\') && !parent.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    if parent.ends_with(sep) {
+        Ok(format!("{parent}{name}"))
+    } else {
+        Ok(format!("{parent}{sep}{name}"))
+    }
 }
 
 /// Joins a remote entry name under the local root. The name must be one plain component
@@ -349,21 +450,37 @@ fn error_code(message: &str) -> &str {
 }
 
 const TREE_DEPTH_MAX: u32 = 64;
-struct Copied { bytes: u64, files: u64, dirs: u64 }
+struct Copied {
+    bytes: u64,
+    files: u64,
+    dirs: u64,
+}
 
 fn ok_tree(copied: Copied, path: &str, direction: &str) -> (Value, i32) {
-    (json!({ "ok": true, "direction": direction, "bytes": copied.bytes, "files": copied.files, "directories": copied.dirs, "path": path, "message": format!("copied {} files ({} bytes) {direction} {path}", copied.files, copied.bytes) }), EXIT_OK)
+    (
+        json!({ "ok": true, "direction": direction, "bytes": copied.bytes, "files": copied.files, "directories": copied.dirs, "path": path, "message": format!("copied {} files ({} bytes) {direction} {path}", copied.files, copied.bytes) }),
+        EXIT_OK,
+    )
 }
 
 fn ensure_local_dir(path: &Path) -> Result<(), (Value, i32)> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(failure("UNSUPPORTED_PATH", "refusing to copy onto a symlink")),
+        Ok(meta) if meta.file_type().is_symlink() => Err(failure(
+            "UNSUPPORTED_PATH",
+            "refusing to copy onto a symlink",
+        )),
         Ok(meta) if meta.is_dir() => Ok(()),
-        Ok(_) => Err(failure("INVALID_REQUEST", "local destination is not a directory")),
+        Ok(_) => Err(failure(
+            "INVALID_REQUEST",
+            "local destination is not a directory",
+        )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let parent = path.parent().unwrap_or_else(|| Path::new("."));
             if !parent.as_os_str().is_empty() && !parent.exists() {
-                return Err(failure("NOT_FOUND", &format!("local directory {} does not exist", parent.display())));
+                return Err(failure(
+                    "NOT_FOUND",
+                    &format!("local directory {} does not exist", parent.display()),
+                ));
             }
             std::fs::create_dir(path).map_err(|error| failure("INTERNAL", &error.to_string()))
         }
@@ -371,12 +488,20 @@ fn ensure_local_dir(path: &Path) -> Result<(), (Value, i32)> {
     }
 }
 
-async fn mkdir_remote<R, W>(reader: &mut tokio::io::BufReader<R>, writer: &mut W, host: &HostView, path: &str) -> Result<(), String>
+async fn mkdir_remote<R, W>(
+    reader: &mut tokio::io::BufReader<R>,
+    writer: &mut W,
+    host: &HostView,
+    path: &str,
+) -> Result<(), String>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let request = m::FileMkdirRequest { request_id: uuid::Uuid::new_v4().to_string(), path: path.to_string() };
+    let request = m::FileMkdirRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        path: path.to_string(),
+    };
     match operation(reader, writer, host, Operation::FileMkdir { request }).await {
         Ok(OperationResult::FileMkdir(_)) => Ok(()),
         Ok(_) => Err("paired host answered a different operation".into()),
@@ -384,7 +509,12 @@ where
     }
 }
 
-async fn list_all<R, W>(reader: &mut tokio::io::BufReader<R>, writer: &mut W, host: &HostView, path: &str) -> Result<Vec<m::FileListEntry>, String>
+async fn list_all<R, W>(
+    reader: &mut tokio::io::BufReader<R>,
+    writer: &mut W,
+    host: &HostView,
+    path: &str,
+) -> Result<Vec<m::FileListEntry>, String>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -392,14 +522,22 @@ where
     let mut cursor = None;
     let mut entries = Vec::new();
     loop {
-        let request = m::FileListRequest { request_id: uuid::Uuid::new_v4().to_string(), path: path.to_string(), cursor: cursor.clone() };
+        let request = m::FileListRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            path: path.to_string(),
+            cursor: cursor.clone(),
+        };
         match operation(reader, writer, host, Operation::FileList { request }).await {
             Ok(OperationResult::FileList(page)) => {
                 let next = page.entries.last().map(|entry| entry.name.clone());
                 let truncated = page.truncated;
                 entries.extend(page.entries);
-                if !truncated { return Ok(entries); }
-                let Some(next) = next else { return Err("directory page was truncated with no entries".into()); };
+                if !truncated {
+                    return Ok(entries);
+                }
+                let Some(next) = next else {
+                    return Err("directory page was truncated with no entries".into());
+                };
                 cursor = Some(next);
             }
             Ok(_) => return Err("paired host answered a different operation".into()),
@@ -408,7 +546,14 @@ where
     }
 }
 
-async fn put_tree<R, W>(reader: &mut tokio::io::BufReader<R>, writer: &mut W, host: &HostView, remote: &str, local: &Path, depth: u32) -> (Value, i32)
+async fn put_tree<R, W>(
+    reader: &mut tokio::io::BufReader<R>,
+    writer: &mut W,
+    host: &HostView,
+    remote: &str,
+    local: &Path,
+    depth: u32,
+) -> (Value, i32)
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -419,27 +564,73 @@ where
     }
 }
 
-async fn put_tree_counted<R, W>(reader: &mut tokio::io::BufReader<R>, writer: &mut W, host: &HostView, remote: &str, local: &Path, depth: u32) -> Result<Copied, (Value, i32)>
+async fn put_tree_counted<R, W>(
+    reader: &mut tokio::io::BufReader<R>,
+    writer: &mut W,
+    host: &HostView,
+    remote: &str,
+    local: &Path,
+    depth: u32,
+) -> Result<Copied, (Value, i32)>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    if depth > TREE_DEPTH_MAX { return Err(failure("INVALID_REQUEST", "directory is too deep")); }
-    let meta = std::fs::symlink_metadata(local).map_err(|error| failure("NOT_FOUND", &error.to_string()))?;
-    if meta.file_type().is_symlink() { return Err(failure("UNSUPPORTED_PATH", &format!("refusing to copy symlink {}", local.display()))); }
+    if depth > TREE_DEPTH_MAX {
+        return Err(failure("INVALID_REQUEST", "directory is too deep"));
+    }
+    let meta = std::fs::symlink_metadata(local)
+        .map_err(|error| failure("NOT_FOUND", &error.to_string()))?;
+    if meta.file_type().is_symlink() {
+        return Err(failure(
+            "UNSUPPORTED_PATH",
+            &format!("refusing to copy symlink {}", local.display()),
+        ));
+    }
     if meta.is_file() {
         let (value, code) = put_file(reader, writer, host, local, remote).await;
-        if code != EXIT_OK { return Err((value, code)); }
-        return Ok(Copied { bytes: value.get("bytes").and_then(Value::as_u64).unwrap_or(0), files: 1, dirs: 0 });
+        if code != EXIT_OK {
+            return Err((value, code));
+        }
+        return Ok(Copied {
+            bytes: value.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+            files: 1,
+            dirs: 0,
+        });
     }
-    if !meta.is_dir() { return Err(failure("UNSUPPORTED_PATH", &format!("refusing to copy {}", local.display()))); }
-    mkdir_remote(reader, writer, host, remote).await.map_err(|message| failure("INTERNAL", &message))?;
-    let mut copied = Copied { bytes: 0, files: 0, dirs: 1 };
-    for child in std::fs::read_dir(local).map_err(|error| failure("INTERNAL", &error.to_string()))? {
+    if !meta.is_dir() {
+        return Err(failure(
+            "UNSUPPORTED_PATH",
+            &format!("refusing to copy {}", local.display()),
+        ));
+    }
+    mkdir_remote(reader, writer, host, remote)
+        .await
+        .map_err(|message| failure("INTERNAL", &message))?;
+    let mut copied = Copied {
+        bytes: 0,
+        files: 0,
+        dirs: 1,
+    };
+    for child in
+        std::fs::read_dir(local).map_err(|error| failure("INTERNAL", &error.to_string()))?
+    {
         let child = child.map_err(|error| failure("INTERNAL", &error.to_string()))?;
-        let name = child.file_name().into_string().map_err(|_| failure("INVALID_PATH", "a child name is not utf-8"))?;
-        let child_remote = join_remote(remote, &name).map_err(|message| failure("INVALID_PATH", &message))?;
-        let nested = Box::pin(put_tree_counted(reader, writer, host, &child_remote, &local.join(name), depth + 1)).await?;
+        let name = child
+            .file_name()
+            .into_string()
+            .map_err(|_| failure("INVALID_PATH", "a child name is not utf-8"))?;
+        let child_remote =
+            join_remote(remote, &name).map_err(|message| failure("INVALID_PATH", &message))?;
+        let nested = Box::pin(put_tree_counted(
+            reader,
+            writer,
+            host,
+            &child_remote,
+            &local.join(name),
+            depth + 1,
+        ))
+        .await?;
         copied.bytes += nested.bytes;
         copied.files += nested.files;
         copied.dirs += nested.dirs;
@@ -447,7 +638,13 @@ where
     Ok(copied)
 }
 
-async fn get_any<R, W>(reader: &mut tokio::io::BufReader<R>, writer: &mut W, host: &HostView, local: &Path, remote: &str) -> (Value, i32)
+async fn get_any<R, W>(
+    reader: &mut tokio::io::BufReader<R>,
+    writer: &mut W,
+    host: &HostView,
+    local: &Path,
+    remote: &str,
+) -> (Value, i32)
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -457,48 +654,88 @@ where
             Ok(copied) => ok_tree(copied, remote, "get"),
             Err(failed) => failed,
         },
-        Err(message) if error_code(&message) == "NOT_DIRECTORY" => get_file(reader, writer, host, local, remote).await,
+        Err(message) if error_code(&message) == "NOT_DIRECTORY" => {
+            get_file(reader, writer, host, local, remote).await
+        }
         Err(message) => failure("INTERNAL", &message),
     }
 }
 
-async fn get_tree_counted<R, W>(reader: &mut tokio::io::BufReader<R>, writer: &mut W, host: &HostView, remote: &str, local: &Path, depth: u32) -> Result<Copied, (Value, i32)>
+async fn get_tree_counted<R, W>(
+    reader: &mut tokio::io::BufReader<R>,
+    writer: &mut W,
+    host: &HostView,
+    remote: &str,
+    local: &Path,
+    depth: u32,
+) -> Result<Copied, (Value, i32)>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    if depth > TREE_DEPTH_MAX { return Err(failure("INVALID_REQUEST", "directory is too deep")); }
+    if depth > TREE_DEPTH_MAX {
+        return Err(failure("INVALID_REQUEST", "directory is too deep"));
+    }
     ensure_local_dir(local)?;
-    let entries = list_all(reader, writer, host, remote).await.map_err(|message| failure("INTERNAL", &message))?;
-    let mut copied = Copied { bytes: 0, files: 0, dirs: 1 };
+    let entries = list_all(reader, writer, host, remote)
+        .await
+        .map_err(|message| failure("INTERNAL", &message))?;
+    let mut copied = Copied {
+        bytes: 0,
+        files: 0,
+        dirs: 1,
+    };
     for entry in entries {
-        let child_remote = join_remote(remote, &entry.name).map_err(|message| failure("INVALID_PATH", &message))?;
-        let child_local = local_child(local, &entry.name).map_err(|message| failure("INVALID_PATH", &message))?;
+        let child_remote = join_remote(remote, &entry.name)
+            .map_err(|message| failure("INVALID_PATH", &message))?;
+        let child_local =
+            local_child(local, &entry.name).map_err(|message| failure("INVALID_PATH", &message))?;
         match entry.kind {
             m::FileKind::Dir => {
-                let nested = Box::pin(get_tree_counted(reader, writer, host, &child_remote, &child_local, depth + 1)).await?;
-                copied.bytes += nested.bytes; copied.files += nested.files; copied.dirs += nested.dirs;
+                let nested = Box::pin(get_tree_counted(
+                    reader,
+                    writer,
+                    host,
+                    &child_remote,
+                    &child_local,
+                    depth + 1,
+                ))
+                .await?;
+                copied.bytes += nested.bytes;
+                copied.files += nested.files;
+                copied.dirs += nested.dirs;
             }
             m::FileKind::File => {
-                let (value, code) = get_file(reader, writer, host, &child_local, &child_remote).await;
-                if code != EXIT_OK { return Err((value, code)); }
+                let (value, code) =
+                    get_file(reader, writer, host, &child_local, &child_remote).await;
+                if code != EXIT_OK {
+                    return Err((value, code));
+                }
                 copied.bytes += value.get("bytes").and_then(Value::as_u64).unwrap_or(0);
                 copied.files += 1;
             }
-            m::FileKind::Symlink | m::FileKind::Other => return Err(failure("UNSUPPORTED_PATH", &format!("refusing to copy {}", entry.name))),
+            m::FileKind::Symlink | m::FileKind::Other => {
+                return Err(failure(
+                    "UNSUPPORTED_PATH",
+                    &format!("refusing to copy {}", entry.name),
+                ))
+            }
         }
     }
     Ok(copied)
 }
 
 fn ok_copy(bytes: u64, path: &str, direction: &str) -> (Value, i32) {
-    (json!({
-        "ok": true,
-        "direction": direction,
-        "bytes": bytes,
-        "path": path,
-        "message": format!("copied {bytes} bytes {direction} {path}"),
-    }), EXIT_OK)
+    (
+        json!({
+            "ok": true,
+            "direction": direction,
+            "bytes": bytes,
+            "path": path,
+            "message": format!("copied {bytes} bytes {direction} {path}"),
+        }),
+        EXIT_OK,
+    )
 }
 
 async fn operation<R, W>(
@@ -511,17 +748,26 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let response = exchange(reader, writer, &DaemonRequest::PairedHostOperation {
-        request: OperationRequest {
-            host_id: host.host_id.clone(),
-            generation: host.generation,
-            operation,
+    let response = exchange(
+        reader,
+        writer,
+        &DaemonRequest::PairedHostOperation {
+            request: OperationRequest {
+                host_id: host.host_id.clone(),
+                generation: host.generation,
+                operation,
+            },
         },
-    }).await?;
+    )
+    .await?;
     match response {
         DaemonResponse::PairedHostOperationOk { response } => Ok(response.result),
         DaemonResponse::PairedHostOperationError { error } => {
-            let machine = error.machine_error.as_ref().map(|item| item.code.as_str()).unwrap_or("");
+            let machine = error
+                .machine_error
+                .as_ref()
+                .map(|item| item.code.as_str())
+                .unwrap_or("");
             Err(format!("{} {machine}", error.code))
         }
         other => Err(format!("unexpected operation response: {other:?}")),
@@ -529,25 +775,43 @@ where
 }
 
 pub(crate) fn map_service(error: &crate::paired_host::service::ServiceError) -> (Value, i32) {
-    (json!({ "ok": false, "code": error.code, "message": error.message }), EXIT_REFUSED)
+    (
+        json!({ "ok": false, "code": error.code, "message": error.message }),
+        EXIT_REFUSED,
+    )
 }
 
-pub(crate) async fn handshake<R, W>(reader: &mut tokio::io::BufReader<R>, writer: &mut W) -> Result<(), String>
+pub(crate) async fn handshake<R, W>(
+    reader: &mut tokio::io::BufReader<R>,
+    writer: &mut W,
+) -> Result<(), String>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    match exchange(reader, writer, &DaemonRequest::Handshake {
-        version: DAEMON_PROTOCOL_VERSION,
-        token: crate::daemon::client::read_transport_token(),
-    }).await? {
+    match exchange(
+        reader,
+        writer,
+        &DaemonRequest::Handshake {
+            version: DAEMON_PROTOCOL_VERSION,
+            token: crate::daemon::client::read_transport_token(),
+        },
+    )
+    .await?
+    {
         DaemonResponse::HandshakeOk { .. } => Ok(()),
-        DaemonResponse::ProtocolMismatch { .. } => Err("the daemon speaks another protocol version".into()),
+        DaemonResponse::ProtocolMismatch { .. } => {
+            Err("the daemon speaks another protocol version".into())
+        }
         other => Err(format!("unexpected handshake response: {other:?}")),
     }
 }
 
-pub(crate) async fn exchange<R, W>(reader: &mut tokio::io::BufReader<R>, writer: &mut W, request: &DaemonRequest) -> Result<DaemonResponse, String>
+pub(crate) async fn exchange<R, W>(
+    reader: &mut tokio::io::BufReader<R>,
+    writer: &mut W,
+    request: &DaemonRequest,
+) -> Result<DaemonResponse, String>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -555,35 +819,65 @@ where
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let mut line = serde_json::to_string(request).map_err(|error| error.to_string())?;
     line.push('\n');
-    writer.write_all(line.as_bytes()).await.map_err(|error| error.to_string())?;
+    writer
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|error| error.to_string())?;
     writer.flush().await.map_err(|error| error.to_string())?;
     let mut response = String::new();
-    if reader.read_line(&mut response).await.map_err(|error| error.to_string())? == 0 {
+    if reader
+        .read_line(&mut response)
+        .await
+        .map_err(|error| error.to_string())?
+        == 0
+    {
         return Err("the daemon closed the connection".into());
     }
-    serde_json::from_str(response.trim()).map_err(|error| format!("unreadable daemon response: {error}"))
+    serde_json::from_str(response.trim())
+        .map_err(|error| format!("unreadable daemon response: {error}"))
 }
 
 #[cfg(unix)]
 pub(crate) async fn connect_daemon() -> Result<tokio::net::UnixStream, (Value, i32)> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let path = crate::daemon::server::get_socket_path();
-    let not_running = || (json!({ "ok": false, "code": "NOT_FOUND", "message": format!("no Ferryx daemon is listening at {}", path.display()) }), EXIT_NOT_FOUND);
+    let not_running = || {
+        (
+            json!({ "ok": false, "code": "NOT_FOUND", "message": format!("no Ferryx daemon is listening at {}", path.display()) }),
+            EXIT_NOT_FOUND,
+        )
+    };
     let metadata = std::fs::symlink_metadata(&path).map_err(|_| not_running())?;
     // SAFETY: getuid takes no arguments, dereferences nothing and cannot fail.
     let uid = unsafe { libc::getuid() };
     if !metadata.file_type().is_socket() || metadata.uid() != uid {
-        return Err((json!({ "ok": false, "code": "FORBIDDEN", "message": "the daemon socket is not a socket owned by this user" }), EXIT_REFUSED));
+        return Err((
+            json!({ "ok": false, "code": "FORBIDDEN", "message": "the daemon socket is not a socket owned by this user" }),
+            EXIT_REFUSED,
+        ));
     }
-    tokio::net::UnixStream::connect(&path).await.map_err(|_| not_running())
+    tokio::net::UnixStream::connect(&path)
+        .await
+        .map_err(|_| not_running())
 }
 
 #[cfg(not(unix))]
 pub(crate) async fn connect_daemon() -> Result<tokio::net::TcpStream, (Value, i32)> {
     let path = crate::daemon::server::get_socket_path();
-    let not_running = || (json!({ "ok": false, "code": "NOT_FOUND", "message": "no Ferryx daemon is listening" }), EXIT_NOT_FOUND);
-    let port: u16 = tokio::fs::read_to_string(&path).await.ok().and_then(|text| text.trim().parse().ok()).ok_or_else(not_running)?;
-    tokio::net::TcpStream::connect(("127.0.0.1", port)).await.map_err(|_| not_running())
+    let not_running = || {
+        (
+            json!({ "ok": false, "code": "NOT_FOUND", "message": "no Ferryx daemon is listening" }),
+            EXIT_NOT_FOUND,
+        )
+    };
+    let port: u16 = tokio::fs::read_to_string(&path)
+        .await
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .ok_or_else(not_running)?;
+    tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|_| not_running())
 }
 
 #[cfg(test)]
@@ -592,23 +886,55 @@ mod tests {
 
     #[test]
     fn parse_accepts_put_and_get_and_rejects_two_remotes() {
-        let put = parse_file_cp(&["ferryx".into(), "file".into(), "cp".into(), "./note.txt".into(), "omarchy:~/note.txt".into()]).unwrap();
+        let put = parse_file_cp(&[
+            "ferryx".into(),
+            "file".into(),
+            "cp".into(),
+            "./note.txt".into(),
+            "omarchy:~/note.txt".into(),
+        ])
+        .unwrap();
         assert!(put.put);
         assert_eq!(put.host, "omarchy");
         assert_eq!(put.remote_path, "~/note.txt");
-        let get = parse_file_cp(&["ferryx".into(), "file".into(), "cp".into(), "box:/tmp/a.txt".into(), "C:/local/a.txt".into(), "--json".into()]).unwrap();
+        let get = parse_file_cp(&[
+            "ferryx".into(),
+            "file".into(),
+            "cp".into(),
+            "box:/tmp/a.txt".into(),
+            "C:/local/a.txt".into(),
+            "--json".into(),
+        ])
+        .unwrap();
         assert!(!get.put);
         assert!(get.json);
         assert_eq!(get.local_path, PathBuf::from("C:/local/a.txt"));
-        assert!(parse_file_cp(&["ferryx".into(), "file".into(), "cp".into(), "a:~/x".into(), "b:~/y".into()]).is_err());
-        assert!(parse_file_cp(&["ferryx".into(), "file".into(), "cp".into(), "note.txt".into(), "other.txt".into()]).is_err());
+        assert!(parse_file_cp(&[
+            "ferryx".into(),
+            "file".into(),
+            "cp".into(),
+            "a:~/x".into(),
+            "b:~/y".into()
+        ])
+        .is_err());
+        assert!(parse_file_cp(&[
+            "ferryx".into(),
+            "file".into(),
+            "cp".into(),
+            "note.txt".into(),
+            "other.txt".into()
+        ])
+        .is_err());
     }
 
     #[test]
     fn join_remote_uses_the_caller_path_and_refuses_a_climb() {
         assert_eq!(join_remote("~/notes", "a.txt").unwrap(), "~/notes/a.txt");
         assert_eq!(join_remote("~", "a.txt").unwrap(), "~/a.txt");
-        assert_eq!(join_remote("C:\\notes", "a.txt").unwrap(), "C:\\notes\\a.txt");
+        assert_eq!(
+            join_remote("C:\\notes", "a.txt").unwrap(),
+            "C:\\notes\\a.txt"
+        );
         assert!(join_remote("/tmp", "..").is_err());
         assert!(join_remote("/tmp", "a/b").is_err());
     }
@@ -658,7 +984,12 @@ mod tests {
         })
         .unwrap();
         DaemonResponse::PairedHostOperationError {
-            error: crate::paired_host::client::map_operation_http_error(reqwest::StatusCode::BAD_REQUEST, None, None, &body),
+            error: crate::paired_host::client::map_operation_http_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                None,
+                None,
+                &body,
+            ),
         }
     }
 
@@ -706,7 +1037,10 @@ mod tests {
         let (mut reader, mut writer, daemon) = fake_daemon(|operation| match operation {
             Operation::FileList { .. } => host_refusal("NOT_DIRECTORY"),
             Operation::FileRead { request } => {
-                assert!(request.copy, "a copy read must refuse symlinks and skip the viewer cap");
+                assert!(
+                    request.copy,
+                    "a copy read must refuse symlinks and skip the viewer cap"
+                );
                 ok(OperationResult::FileRead(m::FileReadResult {
                     resolved_path: "/h/a.txt".into(),
                     total_bytes: 5,
@@ -738,7 +1072,11 @@ mod tests {
                 if seen.len() == 1 {
                     host_refusal("STAGING_LOST")
                 } else {
-                    ok(OperationResult::FileWrite(m::FileWriteResult { path: "/h/a.txt".into(), offset: 0, complete: true }))
+                    ok(OperationResult::FileWrite(m::FileWriteResult {
+                        path: "/h/a.txt".into(),
+                        offset: 0,
+                        complete: true,
+                    }))
                 }
             }
             other => panic!("unexpected operation {other:?}"),

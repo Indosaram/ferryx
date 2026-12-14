@@ -52,6 +52,7 @@ use tokio::sync::{mpsc, oneshot, Notify};
 
 use super::admission::goal_grant;
 use super::fence_gate::{FenceGate, SUPERVISOR_FENCE_PENDING};
+use super::lane_admission::{AdmissionLimits, ResourceProbe};
 use super::receipts::{
     record_pty_settle, watch_paired_settle, IdleLedger, PtySettle, PtyWorker, SettleReport,
     SettleWatch, WorkerTransport,
@@ -62,7 +63,6 @@ use super::{
     record_start, transition_goal, Dispatch, DispatchRow, ExecutionBinding, ExecutionKind, Receipt,
     RunState, SupervisorError, SupervisorGoal, SupervisorRuntime, DISPATCH_COLUMNS,
 };
-use super::lane_admission::{AdmissionLimits, ResourceProbe};
 use crate::agent_control::{
     AgentControl, AgentOp, Delivery, StartReceipt, TaskLauncher, WorkerSend,
     AGENT_LAUNCH_UNAVAILABLE, LANE_LAUNCH_HELD, RECEIPT_MISMATCH, STALE_SUPERVISOR_FENCE,
@@ -420,7 +420,9 @@ impl Dispatcher {
         };
         let mut requeued = Vec::new();
         for (goal_id, revision) in due {
-            match super::requeue_after_launch_failure(&self.pool, &self.runtime, &goal_id, revision).await {
+            match super::requeue_after_launch_failure(&self.pool, &self.runtime, &goal_id, revision)
+                .await
+            {
                 Ok(dispatch) => {
                     let reported = match super::auto_retry_count(&self.pool, &goal_id).await {
                         Ok(attempt) => {
@@ -556,9 +558,10 @@ impl Dispatcher {
         host: &str,
         dispatch: Dispatch,
     ) -> Result<(), SupervisorError> {
-        let (Some(run_id), Some(session_id)) =
-            (dispatch.run_id.clone(), dispatch.provider_session_id.clone())
-        else {
+        let (Some(run_id), Some(session_id)) = (
+            dispatch.run_id.clone(),
+            dispatch.provider_session_id.clone(),
+        ) else {
             return Err(SupervisorError::Invalid(format!(
                 "the started dispatch {} names no run",
                 dispatch.request_id
@@ -613,12 +616,10 @@ impl Dispatcher {
                 );
                 match crate::lanes::reconcile::build_lead_recovery_summary(&self.pool).await {
                     Ok(summary) => {
-                        if let Err(error) =
-                            crate::lanes::reconcile::persist_lead_recovery_summary(
-                                &self.pool,
-                                &summary,
-                            )
-                            .await
+                        if let Err(error) = crate::lanes::reconcile::persist_lead_recovery_summary(
+                            &self.pool, &summary,
+                        )
+                        .await
                         {
                             tracing::warn!(%error, "the lead recovery summary was not persisted");
                         }
@@ -878,7 +879,8 @@ impl Dispatcher {
             if let HostReach::Unreachable(reason) =
                 crate::paired_lane::current().reach(&binding.host_id).await
             {
-                self.note_host_wait(&goal, &binding.host_id, &reason).await?;
+                self.note_host_wait(&goal, &binding.host_id, &reason)
+                    .await?;
                 return Ok(skipped(request_id, PAIRED_HOST_UNREACHABLE));
             }
         }
@@ -953,7 +955,11 @@ impl Dispatcher {
         }
         let Some(binding) = execution_binding_of(&self.pool, &goal.goal_id).await? else {
             return self
-                .hold_claimed(claimed, RunState::Degraded, "the execution binding disappeared".into())
+                .hold_claimed(
+                    claimed,
+                    RunState::Degraded,
+                    "the execution binding disappeared".into(),
+                )
                 .await;
         };
         if let Some((to, detail)) = self.grant_hold(goal, &binding).await? {
@@ -978,7 +984,8 @@ impl Dispatcher {
             request_id: request_id.to_owned(),
         };
         let (settle_tx, settle_rx) = oneshot::channel();
-        let sent = match confirm_claim_before_transmit(&self.pool, &self.runtime, request_id).await {
+        let sent = match confirm_claim_before_transmit(&self.pool, &self.runtime, request_id).await
+        {
             Ok(sent) => sent,
             Err(SupervisorError::Sql(error)) => return Err(SupervisorError::Sql(error)),
             Err(error) => return Ok(released(request_id, &error)),
@@ -989,9 +996,14 @@ impl Dispatcher {
         // before the first byte. A goal hold or correction moved the goal, so the confirm call
         // releases the claim; a lane pause did not, so the goal is held paused.
         if matches!(delivery, Delivery::Refused { .. })
-            && self.runtime.revocations().check_before_typing(request_id).is_err()
+            && self
+                .runtime
+                .revocations()
+                .check_before_typing(request_id)
+                .is_err()
         {
-            return match confirm_claim_before_transmit(&self.pool, &self.runtime, request_id).await {
+            return match confirm_claim_before_transmit(&self.pool, &self.runtime, request_id).await
+            {
                 Ok(_) => {
                     let detail = format!(
                         "{LANE_PAUSED}: the owner paused lane {} before {request_id} was typed",
@@ -1042,7 +1054,10 @@ impl Dispatcher {
             Ok(_) => {}
             Err(SupervisorError::Sql(error)) => return Err(SupervisorError::Sql(error)),
             Err(error) => {
-                return Ok(Some((RunState::AwaitingOwner, format!("{GRANT_REVOKED}: {error}"))))
+                return Ok(Some((
+                    RunState::AwaitingOwner,
+                    format!("{GRANT_REVOKED}: {error}"),
+                )))
             }
         }
         let mapped: bool = sqlx::query_scalar(
@@ -1062,22 +1077,26 @@ impl Dispatcher {
                 ),
             )));
         }
-        let contract: Option<(String, i64, i64)> = sqlx::query_as(
-            "SELECT mode, turn_limit, turns_used FROM lane_goal WHERE lane_key = ?",
-        )
-        .bind(&goal.lane_key)
-        .fetch_optional(&self.pool)
-        .await?;
+        let contract: Option<(String, i64, i64)> =
+            sqlx::query_as("SELECT mode, turn_limit, turns_used FROM lane_goal WHERE lane_key = ?")
+                .bind(&goal.lane_key)
+                .fetch_optional(&self.pool)
+                .await?;
         let Some((mode, turn_limit, turns_used)) = contract else {
             return Ok(Some((
                 RunState::AwaitingOwner,
-                format!("{OWNER_APPROVAL_REQUIRED}: lane {} has no goal contract", goal.lane_key),
+                format!(
+                    "{OWNER_APPROVAL_REQUIRED}: lane {} has no goal contract",
+                    goal.lane_key
+                ),
             )));
         };
         if mode != GoalMode::Full.as_str() {
             return Ok(Some((
                 RunState::AwaitingOwner,
-                format!("{OWNER_APPROVAL_REQUIRED}: a {mode} goal is not dispatched without the owner"),
+                format!(
+                    "{OWNER_APPROVAL_REQUIRED}: a {mode} goal is not dispatched without the owner"
+                ),
             )));
         }
         // The first dispatch consumes no turn; each corrective run counts its turn when it is
@@ -1098,8 +1117,7 @@ impl Dispatcher {
         let mut conn = self.pool.acquire().await?;
         let record = refused_retry_of(&mut conn, &goal.goal_id).await?;
         Ok(record.is_some_and(|record| {
-            record.revision == goal.revision
-                && epoch_ms(chrono::Utc::now()) < record.not_before_ms
+            record.revision == goal.revision && epoch_ms(chrono::Utc::now()) < record.not_before_ms
         }))
     }
 
@@ -1134,11 +1152,14 @@ impl Dispatcher {
         let Some(cwd) = cwd else {
             let detail = format!("{LAUNCH_FAILED}: lane {} is missing", goal.lane_key);
             return Ok(Launch::Held(
-                self.hold_claimed(claimed, RunState::Degraded, detail).await?,
+                self.hold_claimed(claimed, RunState::Degraded, detail)
+                    .await?,
             ));
         };
         if binding.host_id != self.local_host_id {
-            return self.launch_remote(goal, claimed, &binding.host_id, cwd).await;
+            return self
+                .launch_remote(goal, claimed, &binding.host_id, cwd)
+                .await;
         }
         // Before a worktree or a pane exists: a host short of disk or memory, or already
         // running its limit of agents, takes no new lane. Held as a setup failure, so the
@@ -1152,7 +1173,8 @@ impl Dispatcher {
                 tracing::warn!(lane = %goal.lane_key, %reason, "a lane launch was held for host resources");
                 let detail = format!("{LAUNCH_FAILED_CONFIG}: {reason}");
                 return Ok(Launch::Held(
-                    self.hold_claimed(claimed, RunState::Degraded, detail).await?,
+                    self.hold_claimed(claimed, RunState::Degraded, detail)
+                        .await?,
                 ));
             }
         }
@@ -1173,7 +1195,8 @@ impl Dispatcher {
                     goal.lane_key
                 );
                 return Ok(Launch::Held(
-                    self.hold_claimed(claimed, RunState::Degraded, detail).await?,
+                    self.hold_claimed(claimed, RunState::Degraded, detail)
+                        .await?,
                 ));
             }
         };
@@ -1193,7 +1216,8 @@ impl Dispatcher {
                 };
                 let detail = format!("{code}: {error}");
                 Ok(Launch::Held(
-                    self.hold_claimed(claimed, RunState::Degraded, detail).await?,
+                    self.hold_claimed(claimed, RunState::Degraded, detail)
+                        .await?,
                 ))
             }
         }
@@ -1221,14 +1245,18 @@ impl Dispatcher {
             } else {
                 REMOTE_LAUNCH_UNAVAILABLE
             };
-            format!("{code}: host {host} did not {step} for lane {}: {refusal}", goal.lane_key)
+            format!(
+                "{code}: host {host} did not {step} for lane {}: {refusal}",
+                goal.lane_key
+            )
         };
         let readings = match paired.readings(host, &cwd).await {
             Ok(readings) => readings,
             Err(refusal) => {
                 let detail = refused("report its resources", refusal);
                 return Ok(Launch::Held(
-                    self.hold_claimed(claimed, RunState::Degraded, detail).await?,
+                    self.hold_claimed(claimed, RunState::Degraded, detail)
+                        .await?,
                 ));
             }
         };
@@ -1239,7 +1267,8 @@ impl Dispatcher {
             tracing::warn!(lane = %goal.lane_key, host, %reason, "a paired-host lane launch was held for host resources");
             let detail = format!("{LAUNCH_FAILED_CONFIG}: on host {host}: {reason}");
             return Ok(Launch::Held(
-                self.hold_claimed(claimed, RunState::Degraded, detail).await?,
+                self.hold_claimed(claimed, RunState::Degraded, detail)
+                    .await?,
             ));
         }
         let live_checkout = super::system_work::is_cron_goal(&self.pool, &goal.goal_id).await?;
@@ -1262,7 +1291,8 @@ impl Dispatcher {
                 Err(refusal) => {
                     let detail = refused("create the lane worktree", refusal);
                     return Ok(Launch::Held(
-                        self.hold_claimed(claimed, RunState::Degraded, detail).await?,
+                        self.hold_claimed(claimed, RunState::Degraded, detail)
+                            .await?,
                     ));
                 }
             },
@@ -1276,7 +1306,8 @@ impl Dispatcher {
             Err(refusal) => {
                 let detail = refused("launch a lane agent", refusal);
                 Ok(Launch::Held(
-                    self.hold_claimed(claimed, RunState::Degraded, detail).await?,
+                    self.hold_claimed(claimed, RunState::Degraded, detail)
+                        .await?,
                 ))
             }
         }
@@ -1299,9 +1330,12 @@ impl Dispatcher {
                 // check out.
                 Some(reason) => {
                     tracing::warn!(session_id = %session, goal_id = %goal.goal_id, %reason, "a launched lane pane is held before its brief");
-                    let detail = format!("{LANE_LAUNCH_HELD}: {reason}; nothing was typed into pane {session}");
+                    let detail = format!(
+                        "{LANE_LAUNCH_HELD}: {reason}; nothing was typed into pane {session}"
+                    );
                     Ok(Launch::Held(
-                        self.hold_claimed(claimed, RunState::AwaitingOwner, detail).await?,
+                        self.hold_claimed(claimed, RunState::AwaitingOwner, detail)
+                            .await?,
                     ))
                 }
             },
@@ -1310,7 +1344,8 @@ impl Dispatcher {
                 tracing::warn!(%error, session_id = %session, goal_id = %goal.goal_id, "a launched pane was not bound to the goal and is left unused");
                 let detail = format!("{LAUNCH_FAILED}: pane {session} was not bound: {error}");
                 Ok(Launch::Held(
-                    self.hold_claimed(claimed, RunState::Degraded, detail).await?,
+                    self.hold_claimed(claimed, RunState::Degraded, detail)
+                        .await?,
                 ))
             }
         }
@@ -1362,7 +1397,10 @@ impl Dispatcher {
     /// (`held_from` = `ready`) and `held_detail` [`STALE_SUPERVISOR_FENCE`], so a resume on the
     /// holder queues it again; the claim is released (never settled or completed), and this
     /// hub stands down.
-    async fn hold_stale_fence(&self, claimed: &Dispatch) -> Result<DispatchResult, SupervisorError> {
+    async fn hold_stale_fence(
+        &self,
+        claimed: &Dispatch,
+    ) -> Result<DispatchResult, SupervisorError> {
         let detail = format!(
             "{STALE_SUPERVISOR_FENCE}: another machine holds the supervisor lease; nothing was typed for {}",
             claimed.request_id
@@ -1426,14 +1464,19 @@ impl Dispatcher {
     /// This only undoes this hub's own claim of a request that never left, so it is written
     /// without the holder gate (which is false at exactly this moment); left `claimed`, a
     /// restart would hold it as an uncertain delivery.
-    async fn requeue_not_holder(&self, claimed: &Dispatch) -> Result<DispatchResult, SupervisorError> {
+    async fn requeue_not_holder(
+        &self,
+        claimed: &Dispatch,
+    ) -> Result<DispatchResult, SupervisorError> {
         let now = crate::storage::now_rfc3339();
         let mut tx = self.pool.begin_write().await?;
         let goal_back = sqlx::query(
             "UPDATE supervisor_goals SET run_state = 'ready', state_detail = ?, updated_at = ?
              WHERE goal_id = ? AND run_state = 'dispatching' AND revision = ?",
         )
-        .bind(format!("{SUPERVISOR_NOT_HOLDER}: waiting for the supervisor lease"))
+        .bind(format!(
+            "{SUPERVISOR_NOT_HOLDER}: waiting for the supervisor lease"
+        ))
         .bind(&now)
         .bind(&claimed.goal_id)
         .bind(claimed.goal_revision)
@@ -1616,7 +1659,10 @@ impl Dispatcher {
         delivery: Delivery,
         settle: oneshot::Receiver<SettleReport>,
     ) -> Result<DispatchResult, SupervisorError> {
-        let host = send.host_id.as_deref().unwrap_or(self.local_host_id.as_str());
+        let host = send
+            .host_id
+            .as_deref()
+            .unwrap_or(self.local_host_id.as_str());
         match delivery {
             Delivery::Unsupported { code } => {
                 let detail = format!(
@@ -1635,7 +1681,11 @@ impl Dispatcher {
             // request, so no pause, cancel or correction revoked it.
             Delivery::Refused { code }
                 if code == BUSY_PANE_REFUSAL
-                    && self.runtime.revocations().check_before_typing(&sent.request_id).is_ok() =>
+                    && self
+                        .runtime
+                        .revocations()
+                        .check_before_typing(&sent.request_id)
+                        .is_ok() =>
             {
                 self.retry_refused(sent, &code).await
             }
@@ -1653,7 +1703,8 @@ impl Dispatcher {
                     "{SEND_REFUSED}: {reason}; nothing was typed for {} (refusal {refusals} at revision {}), the owner decides whether to send it again",
                     sent.request_id, sent.goal_revision
                 );
-                self.hold_claimed(sent, RunState::AwaitingOwner, detail).await
+                self.hold_claimed(sent, RunState::AwaitingOwner, detail)
+                    .await
             }
             Delivery::Started(receipt) if receipt.names(send) => {
                 if let Err(error) = self.record_started(goal, sent, &receipt).await {
@@ -1763,18 +1814,34 @@ impl Dispatcher {
 
     /// No start can be attributed to this dispatch: accepted (when the target confirmed it),
     /// then uncertain, and the goal holds `delivery_uncertain`. Never resent.
-    async fn record_uncertain(&self, sent: &Dispatch, accepted: bool, code: String) -> DispatchResult {
+    async fn record_uncertain(
+        &self,
+        sent: &Dispatch,
+        accepted: bool,
+        code: String,
+    ) -> DispatchResult {
         if accepted {
-            if let Err(error) =
-                record_receipt(&self.pool, &self.runtime, &sent.request_id, sent.generation, &Receipt::Accepted)
-                    .await
+            if let Err(error) = record_receipt(
+                &self.pool,
+                &self.runtime,
+                &sent.request_id,
+                sent.generation,
+                &Receipt::Accepted,
+            )
+            .await
             {
                 tracing::warn!(%error, request_id = %sent.request_id, "accepted receipt was not recorded");
             }
         }
         let receipt = Receipt::Uncertain { code: code.clone() };
-        if let Err(error) =
-            record_receipt(&self.pool, &self.runtime, &sent.request_id, sent.generation, &receipt).await
+        if let Err(error) = record_receipt(
+            &self.pool,
+            &self.runtime,
+            &sent.request_id,
+            sent.generation,
+            &receipt,
+        )
+        .await
         {
             tracing::warn!(%error, request_id = %sent.request_id, "uncertain receipt was not recorded");
         }
@@ -1804,7 +1871,10 @@ impl Dispatcher {
 
     /// Runs `watch` as a child of this dispatcher, reaping the watches that already ended.
     fn own_watch(&self, watch: impl std::future::Future<Output = ()> + Send + 'static) {
-        let mut watches = self.watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut watches = self
+            .watches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while watches.try_join_next().is_some() {}
         watches.spawn(watch);
     }

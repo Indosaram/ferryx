@@ -11,19 +11,28 @@
 // All peers use loopback sockets, synthetic identities/capabilities and temporary stores.
 // The exchange responder is synthetic: these tests establish relay admission/forwarding,
 // not unauthorized access to a real user's gateway or terminal.
-use std::{net::SocketAddr, time::{Duration, SystemTime, UNIX_EPOCH}};
-use std::future::IntoFuture;
-use axum::{Router, http::StatusCode};
+use axum::{http::StatusCode, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::SigningKey;
 use ferryx_lib::remote::{
-    auth::{MachineIdentity, sign_control_challenge},
-    protocol::{ControlAuth, ControlAuthResponse, ControlChallenge, RegisterPairingPin, RegisterPairingPinAck},
-    relay_server::{RelayState, relay_router, IncomingSessionNotice},
+    auth::{sign_control_challenge, MachineIdentity},
+    protocol::{
+        ControlAuth, ControlAuthResponse, ControlChallenge, RegisterPairingPin,
+        RegisterPairingPinAck,
+    },
+    relay_server::{relay_router, IncomingSessionNotice, RelayState},
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use tokio::{net::{TcpListener, TcpStream}, time::timeout};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use std::future::IntoFuture;
+use std::{
+    net::SocketAddr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -32,10 +41,18 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 // listener address is passed exclusively to the production reverse client.
 #[test]
 fn a11_joint_machine_relay_runtime() {
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(a11_joint_fixture(false))));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(a11_joint_fixture(false))
+    }));
     drop(runtime);
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 async fn a11_response(request: reqwest::RequestBuilder, status: StatusCode) -> serde_json::Value {
@@ -43,13 +60,26 @@ async fn a11_response(request: reqwest::RequestBuilder, status: StatusCode) -> s
     let actual = response.status();
     let bytes = response.bytes().await.unwrap();
     assert_eq!(actual, status, "{}", String::from_utf8_lossy(&bytes));
-    if bytes.is_empty() { serde_json::Value::Null } else { serde_json::from_slice(&bytes).unwrap() }
+    if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    }
 }
 
 async fn a11_ticket(client: &reqwest::Client, base: &str, token: &str, id: &str) -> String {
-    a11_response(client.post(format!("{base}/api/v1/socket-ticket")).bearer_auth(token)
-        .header("content-type", "application/json")
-        .body(serde_json::json!({"target":format!("/api/v1/terminal/{id}")}).to_string()), StatusCode::OK).await["ticket"].as_str().unwrap().into()
+    a11_response(
+        client
+            .post(format!("{base}/api/v1/socket-ticket"))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(serde_json::json!({"target":format!("/api/v1/terminal/{id}")}).to_string()),
+        StatusCode::OK,
+    )
+    .await["ticket"]
+        .as_str()
+        .unwrap()
+        .into()
 }
 
 async fn a11_marker(socket: &mut Ws, marker: &str) -> String {
@@ -60,46 +90,78 @@ async fn a11_marker_cursor(socket: &mut Ws, marker: &str) -> (String, u64) {
     timeout(LIMIT, async {
         let mut bytes = Vec::new();
         loop {
-            if let Message::Binary(frame) = socket.next().await.expect("marker stream ended").unwrap_or_else(|error| panic!("marker {marker}: {error}")) {
+            if let Message::Binary(frame) = socket
+                .next()
+                .await
+                .expect("marker stream ended")
+                .unwrap_or_else(|error| panic!("marker {marker}: {error}"))
+            {
                 let decoded = ferryx_lib::remote::terminal_wire::decode_frame(&frame).unwrap();
                 bytes.extend_from_slice(decoded.terminal_bytes);
                 if let Some((_, tail)) = String::from_utf8_lossy(&bytes).split_once(marker) {
                     if let Some((value, _)) = tail.split_once(":END") {
                         let sequence = match decoded.metadata {
-                            ferryx_lib::remote::terminal_wire::Metadata::Output { sequence, .. } => sequence,
-                            ferryx_lib::remote::terminal_wire::Metadata::Replay { end, .. } => end.expect("nonempty replay"),
+                            ferryx_lib::remote::terminal_wire::Metadata::Output {
+                                sequence,
+                                ..
+                            } => sequence,
+                            ferryx_lib::remote::terminal_wire::Metadata::Replay { end, .. } => {
+                                end.expect("nonempty replay")
+                            }
                         };
                         return (value.to_owned(), sequence);
                     }
                 }
             }
         }
-    }).await.unwrap()
+    })
+    .await
+    .unwrap()
 }
 
 #[test]
 fn a11_real_pty_failure_containment() {
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(a11_joint_fixture(true))));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(a11_joint_fixture(true))
+    }));
     drop(runtime);
     let panic = result.expect_err("injected scenario must propagate failure after cleanup");
-    assert_eq!(panic.downcast_ref::<&str>(), Some(&"A11 injected failure with two live relay PTYs"));
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"A11 injected failure with two live relay PTYs")
+    );
 }
 
 async fn a11_joint_fixture(inject_failure: bool) {
-    use ferryx_lib::remote::{auth::{DeviceAccessScope, DevicePermission}, relay_client::RelayClient};
+    use ferryx_lib::remote::{
+        auth::{DeviceAccessScope, DevicePermission},
+        relay_client::RelayClient,
+    };
     use serde_json::json;
     let (dir, daemon, path) = tokio::task::spawn_blocking(|| {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("project %2F space");
         std::fs::create_dir(&path).unwrap();
         let daemon = ferryx_lib::daemon::server::DaemonServer::new_with_paths(
-            Some(dir.path().join("config.json")), Some(dir.path().join("auth.json")));
+            Some(dir.path().join("config.json")),
+            Some(dir.path().join("auth.json")),
+        );
         (dir, daemon, path.canonicalize().unwrap())
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let backend = daemon.terminal_service().clone();
     let identity_path = dir.path().to_owned();
-    let actual_identity = tokio::task::spawn_blocking(move || ferryx_lib::remote::auth::load_or_generate_machine_identity(&identity_path).unwrap()).await.unwrap();
+    let actual_identity = tokio::task::spawn_blocking(move || {
+        ferryx_lib::remote::auth::load_or_generate_machine_identity(&identity_path).unwrap()
+    })
+    .await
+    .unwrap();
     let machine = actual_identity.machine_id.clone();
     let state = RelayState::new_with_key_store(vec![], dir.path().join("keys.json")).unwrap();
     state.set_require_e2e(false);
@@ -108,26 +170,42 @@ async fn a11_joint_fixture(inject_failure: bool) {
     // completed; aborting the client before release really loses the reply.
     let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
-    let gate = std::sync::Arc::new(tokio::sync::Mutex::new(Some((committed_tx, release.clone()))));
-    let router = relay_router(state).layer(axum::middleware::from_fn(move |request: axum::extract::Request, next: axum::middleware::Next| {
-        let gate = gate.clone();
-        async move {
-            let lose = request.headers().contains_key("x-a11-lose-reply");
-            let response = next.run(request).await;
-            if lose {
-                let (parts, body) = response.into_parts();
-                let bytes = axum::body::to_bytes(body, 65536).await.unwrap();
-                let (sent, release) = gate.lock().await.take().unwrap();
-                sent.send((parts.status, bytes.clone())).unwrap();
-                timeout(LIMIT, release.notified()).await.expect("client did not release the held relay response");
-                axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
-            } else { response }
-        }
-    }));
+    let gate = std::sync::Arc::new(tokio::sync::Mutex::new(Some((
+        committed_tx,
+        release.clone(),
+    ))));
+    let router = relay_router(state).layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let gate = gate.clone();
+            async move {
+                let lose = request.headers().contains_key("x-a11-lose-reply");
+                let response = next.run(request).await;
+                if lose {
+                    let (parts, body) = response.into_parts();
+                    let bytes = axum::body::to_bytes(body, 65536).await.unwrap();
+                    let (sent, release) = gate.lock().await.take().unwrap();
+                    sent.send((parts.status, bytes.clone())).unwrap();
+                    timeout(LIMIT, release.notified())
+                        .await
+                        .expect("client did not release the held relay response");
+                    axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
+                } else {
+                    response
+                }
+            }
+        },
+    ));
     let (relay_origin, relay) = serve_router(router).await;
-    let (direct, gateway) = serve_router(ferryx_lib::remote::server::create_remote_router(daemon.remote_state().clone())).await;
-    let reverse = RelayClient::with_identity(&relay_origin, actual_identity, direct.strip_prefix("http://").unwrap())
-        .with_auth_manager((*daemon.remote_state().auth_manager).clone());
+    let (direct, gateway) = serve_router(ferryx_lib::remote::server::create_remote_router(
+        daemon.remote_state().clone(),
+    ))
+    .await;
+    let reverse = RelayClient::with_identity(
+        &relay_origin,
+        actual_identity,
+        direct.strip_prefix("http://").unwrap(),
+    )
+    .with_auth_manager((*daemon.remote_state().auth_manager).clone());
     let coordinator = reverse.pairing_coordinator();
     let control = tokio::spawn(async move { reverse.run().await });
     let result = std::panic::AssertUnwindSafe(async {
@@ -312,15 +390,21 @@ async fn a11_joint_fixture(inject_failure: bool) {
         assert!(second_pty.is_reaped()); assert!(backend.list_sessions().is_empty());
         eprintln!("A11 DELETE body preserved; original pid={pid} reaped; create replay/detail/ticket replay passed");
     }).catch_unwind().await;
-    control.abort(); assert!(control.await.unwrap_err().is_cancelled());
+    control.abort();
+    assert!(control.await.unwrap_err().is_cancelled());
     for id in backend.list_sessions() {
         let pty = backend.get_session(&id).unwrap();
-        timeout(Duration::from_secs(10), backend.close_session(&id)).await.unwrap().unwrap();
+        timeout(Duration::from_secs(10), backend.close_session(&id))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(pty.is_reaped());
         eprintln!("A11 cleanup original pid={:?} reaped", pty.pid());
     }
     drop(gateway);
-    assert!(TcpStream::connect(direct.strip_prefix("http://").unwrap()).await.is_err());
+    assert!(TcpStream::connect(direct.strip_prefix("http://").unwrap())
+        .await
+        .is_err());
     drop(daemon);
     finish_scoped_fixture(relay, dir, result).await;
 }
@@ -330,43 +414,77 @@ async fn machine_routes_reach_relay_admission() {
     let (dir, state) = isolated_state(vec![]).await;
     let (base, server) = serve(state).await;
     let outcome = std::panic::AssertUnwindSafe(async {
-    for route in ["capabilities", "fs/directories?path=%2Ftmp%2Fa%252Fb&includeHidden=true", "sessions"] {
-        let response = client().get(format!("{base}/host/offline/api/v1/{route}"))
-            .bearer_auth("synthetic").send().await.unwrap();
-        // An unknown machine is 404 after admission, not an allowlist 403.
-        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{route}");
-    }
-    }).catch_unwind().await;
+        for route in [
+            "capabilities",
+            "fs/directories?path=%2Ftmp%2Fa%252Fb&includeHidden=true",
+            "sessions",
+        ] {
+            let response = client()
+                .get(format!("{base}/host/offline/api/v1/{route}"))
+                .bearer_auth("synthetic")
+                .send()
+                .await
+                .unwrap();
+            // An unknown machine is 404 after admission, not an allowlist 403.
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{route}");
+        }
+    })
+    .catch_unwind()
+    .await;
     finish_scoped_fixture(server, dir, outcome).await;
 }
 #[test]
 fn r4_absolute_replacement_filename_direct_and_relay() {
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(absolute_filename_fixture())));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(absolute_filename_fixture())
+    }));
     drop(runtime); // Also joins coordinator expiry and reverse client's data tasks.
-    if let Err(panic) = outcome { std::panic::resume_unwind(panic); }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 async fn absolute_filename_fixture() {
-    use ferryx_lib::remote::{auth::{DeviceAccessScope, DevicePermission}, relay_client::RelayClient};
+    use ferryx_lib::remote::{
+        auth::{DeviceAccessScope, DevicePermission},
+        relay_client::RelayClient,
+    };
     let (dir, daemon, path) = tokio::task::spawn_blocking(|| {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("replacement-\u{fffd}");
         std::fs::create_dir(&path).unwrap();
         std::fs::create_dir(path.join("child")).unwrap();
         let daemon = ferryx_lib::daemon::server::DaemonServer::new_with_paths(
-            Some(dir.path().join("config.json")), Some(dir.path().join("auth.json")));
+            Some(dir.path().join("config.json")),
+            Some(dir.path().join("auth.json")),
+        );
         let canonical = path.canonicalize().unwrap();
         // Browser requests use navigable drive paths, not OS verbatim syntax.
-        let path = std::path::PathBuf::from(ferryx_lib::worktree::strip_verbatim_prefix(canonical.to_str().unwrap()));
+        let path = std::path::PathBuf::from(ferryx_lib::worktree::strip_verbatim_prefix(
+            canonical.to_str().unwrap(),
+        ));
         (dir, daemon, path)
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let state = RelayState::new_with_key_store(vec![], dir.path().join("keys.json")).unwrap();
     state.set_require_e2e(false);
     let (base, relay) = serve(state).await;
-    let (direct, gateway) = serve_router(ferryx_lib::remote::server::create_remote_router(daemon.remote_state().clone())).await;
-    let reverse = RelayClient::with_identity(&base, identity(96, "r4-machine"), direct.strip_prefix("http://").unwrap())
-        .with_auth_manager((*daemon.remote_state().auth_manager).clone());
+    let (direct, gateway) = serve_router(ferryx_lib::remote::server::create_remote_router(
+        daemon.remote_state().clone(),
+    ))
+    .await;
+    let reverse = RelayClient::with_identity(
+        &base,
+        identity(96, "r4-machine"),
+        direct.strip_prefix("http://").unwrap(),
+    )
+    .with_auth_manager((*daemon.remote_state().auth_manager).clone());
     let coordinator = reverse.pairing_coordinator();
     let control = tokio::spawn(async move { reverse.run().await });
     let outcome = std::panic::AssertUnwindSafe(async {
@@ -412,7 +530,9 @@ async fn isolated_state(tokens: Vec<String>) -> (tempfile::TempDir, RelayState) 
         // These fixtures exercise the legacy plaintext relay proxy.
         state.set_require_e2e(false);
         (dir, state)
-    }).await.unwrap()
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -424,12 +544,18 @@ async fn r4_failure_path_joins_connections_and_removes_store() {
         let mut socket = authenticate(&base, &identity(97, "cleanup")).await;
         register(&mut socket, &registration("cleanup", Some(1), "991122")).await;
         panic!("injected failure after live control registration");
-    }).catch_unwind().await;
+    })
+    .catch_unwind()
+    .await;
     assert!(outcome.is_err());
-    let propagated = std::panic::AssertUnwindSafe(finish_scoped_fixture(server, dir, outcome)).catch_unwind().await;
+    let propagated = std::panic::AssertUnwindSafe(finish_scoped_fixture(server, dir, outcome))
+        .catch_unwind()
+        .await;
     assert!(propagated.is_err());
     assert!(!path.exists());
-    assert!(TcpStream::connect(base.strip_prefix("http://").unwrap()).await.is_err());
+    assert!(TcpStream::connect(base.strip_prefix("http://").unwrap())
+        .await
+        .is_err());
     println!("R4 injected failure: panic propagated after runtime joined; store absent; listener refused");
 }
 
@@ -438,47 +564,124 @@ async fn machine_http_transport() {
     let (dir, state) = isolated_state(vec!["fixture-machine".into()]).await;
     let (base, server) = serve(state).await;
     let outcome = std::panic::AssertUnwindSafe(async {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    let mut request = format!("{}/tunnel/control", base.replace("http://", "ws://")).into_client_request().unwrap();
-    request.headers_mut().insert("authorization", "Bearer fixture-machine".parse().unwrap());
-    let (mut control, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-    control.send(Message::Text(r#"{"type":"AllocateSession"}"#.into())).await.unwrap();
-    let _: IncomingSessionNotice = json(&mut control).await;
-    for (method, path) in [
-        ("GET", "capabilities"),
-        ("GET", "fs/directories?path=%2Ftmp%2Fa%252Fb+%E9%9B%AA&includeHidden=true"),
-        ("GET", "workspace/projects"), ("POST", "workspace/projects"),
-        ("DELETE", "workspace/projects/project-one"),
-        ("GET", "workspace/worktrees?workspaceId=project-one"),
-        ("POST", "workspace/worktrees"), ("DELETE", "workspace/worktrees"),
-        ("GET", "workspace/worktrees/status?workspaceId=p&wsId=p&slug=s"),
-        ("GET", "workspace/operations/request-one"),
-        ("GET", "sessions"), ("POST", "sessions"),
-        ("GET", "sessions/session-one"), ("DELETE", "sessions/session-one"),
-    ] {
-        let body = if method == "DELETE" { r#"{"requestId":"fixture","daemonEpoch":"9007199254740993","expectedRevision":"7"}"# } else { "" };
-        let http = client().request(method.parse().unwrap(), format!("{base}/host/fixture-machine/api/v1/{path}"))
-            .bearer_auth("fixture-device").body(body).send();
-        let peer = async {
-            let notice: IncomingSessionNotice = json(&mut control).await;
-            let (mut data, _) = tokio_tungstenite::connect_async(format!("{}/tunnel/data/{}", base.replace("http://", "ws://"), notice.session_id)).await.unwrap();
-            let wire = timeout(LIMIT, data.next()).await.unwrap().unwrap().unwrap().into_data();
-            let raw = std::str::from_utf8(&wire).unwrap();
-            assert!(raw.starts_with(&format!("{method} /api/v1/{path} HTTP/1.1\r\n")));
-            assert!(raw.contains("authorization: Bearer fixture-device\r\n"));
-            assert_eq!(raw.split_once("\r\n\r\n").unwrap().1, body);
-            data.send(Message::Binary(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec().into())).await.unwrap();
-        };
-        let (response, ()) = timeout(LIMIT, async { tokio::join!(http, peer) }).await.unwrap();
-        assert_eq!(response.unwrap().status(), StatusCode::OK, "{method} {path}");
-    }
-    for path in ["fs/read", "workspace/arbitrary", "sessions/s/extra"] {
-        assert_eq!(client().get(format!("{base}/host/fixture-machine/api/v1/{path}")).send().await.unwrap().status(), StatusCode::FORBIDDEN);
-    }
-    assert_eq!(client().put(format!("{base}/host/fixture-machine/api/v1/sessions")).send().await.unwrap().status(), StatusCode::FORBIDDEN);
-    assert_eq!(client().post(format!("{base}/host/fixture-machine/api/v1/sessions")).body(vec![0; 65537]).send().await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
-    control.close(None).await.unwrap();
-    }).catch_unwind().await;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("{}/tunnel/control", base.replace("http://", "ws://"))
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", "Bearer fixture-machine".parse().unwrap());
+        let (mut control, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        control
+            .send(Message::Text(r#"{"type":"AllocateSession"}"#.into()))
+            .await
+            .unwrap();
+        let _: IncomingSessionNotice = json(&mut control).await;
+        for (method, path) in [
+            ("GET", "capabilities"),
+            (
+                "GET",
+                "fs/directories?path=%2Ftmp%2Fa%252Fb+%E9%9B%AA&includeHidden=true",
+            ),
+            ("GET", "workspace/projects"),
+            ("POST", "workspace/projects"),
+            ("DELETE", "workspace/projects/project-one"),
+            ("GET", "workspace/worktrees?workspaceId=project-one"),
+            ("POST", "workspace/worktrees"),
+            ("DELETE", "workspace/worktrees"),
+            (
+                "GET",
+                "workspace/worktrees/status?workspaceId=p&wsId=p&slug=s",
+            ),
+            ("GET", "workspace/operations/request-one"),
+            ("GET", "sessions"),
+            ("POST", "sessions"),
+            ("GET", "sessions/session-one"),
+            ("DELETE", "sessions/session-one"),
+        ] {
+            let body = if method == "DELETE" {
+                r#"{"requestId":"fixture","daemonEpoch":"9007199254740993","expectedRevision":"7"}"#
+            } else {
+                ""
+            };
+            let http = client()
+                .request(
+                    method.parse().unwrap(),
+                    format!("{base}/host/fixture-machine/api/v1/{path}"),
+                )
+                .bearer_auth("fixture-device")
+                .body(body)
+                .send();
+            let peer = async {
+                let notice: IncomingSessionNotice = json(&mut control).await;
+                let (mut data, _) = tokio_tungstenite::connect_async(format!(
+                    "{}/tunnel/data/{}",
+                    base.replace("http://", "ws://"),
+                    notice.session_id
+                ))
+                .await
+                .unwrap();
+                let wire = timeout(LIMIT, data.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
+                    .into_data();
+                let raw = std::str::from_utf8(&wire).unwrap();
+                assert!(raw.starts_with(&format!("{method} /api/v1/{path} HTTP/1.1\r\n")));
+                assert!(raw.contains("authorization: Bearer fixture-device\r\n"));
+                assert_eq!(raw.split_once("\r\n\r\n").unwrap().1, body);
+                data.send(Message::Binary(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                        .to_vec()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            };
+            let (response, ()) = timeout(LIMIT, async { tokio::join!(http, peer) })
+                .await
+                .unwrap();
+            assert_eq!(
+                response.unwrap().status(),
+                StatusCode::OK,
+                "{method} {path}"
+            );
+        }
+        for path in ["fs/read", "workspace/arbitrary", "sessions/s/extra"] {
+            assert_eq!(
+                client()
+                    .get(format!("{base}/host/fixture-machine/api/v1/{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            client()
+                .put(format!("{base}/host/fixture-machine/api/v1/sessions"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client()
+                .post(format!("{base}/host/fixture-machine/api/v1/sessions"))
+                .body(vec![0; 65537])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        control.close(None).await.unwrap();
+    })
+    .catch_unwind()
+    .await;
     finish_scoped_fixture(server, dir, outcome).await;
 }
 
@@ -493,8 +696,13 @@ async fn finish_scoped_fixture(
     let thread = server.1.take().unwrap();
     let stopped = tokio::task::spawn_blocking(move || thread.join()).await;
     let removed = tokio::task::spawn_blocking(move || dir.close()).await;
-    assert!(matches!(stopped, Ok(Ok(()))), "relay runtime did not join: {stopped:?}");
-    removed.expect("fixture cleanup task failed").expect("fixture directory cleanup failed");
+    assert!(
+        matches!(stopped, Ok(Ok(()))),
+        "relay runtime did not join: {stopped:?}"
+    );
+    removed
+        .expect("fixture cleanup task failed")
+        .expect("fixture directory cleanup failed");
     println!("R4 CLEANUP runtime/connection tasks joined; private directory explicitly removed; failed_scenario={}", outcome.is_err());
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
@@ -504,18 +712,24 @@ async fn finish_scoped_fixture(
 const LIMIT: Duration = Duration::from_secs(8);
 // A dedicated runtime owns Axum's otherwise detached connection/upgrade tasks.
 // Stopping and joining its thread drops every task, not only the listener.
-struct Running(Option<tokio::sync::oneshot::Sender<()>>, Option<std::thread::JoinHandle<()>>);
+struct Running(
+    Option<tokio::sync::oneshot::Sender<()>>,
+    Option<std::thread::JoinHandle<()>>,
+);
 impl Drop for Running {
     fn drop(&mut self) {
         drop(self.0.take());
-        if let Some(thread) = self.1.take() { thread.join().expect("fixture runtime panicked"); }
+        if let Some(thread) = self.1.take() {
+            thread.join().expect("fixture runtime panicked");
+        }
     }
 }
 
 fn identity(seed: u8, machine: &str) -> MachineIdentity {
     let key = SigningKey::from_bytes(&[seed; 32]);
     MachineIdentity {
-        machine_id: machine.into(), display_name: "isolated final audit".into(),
+        machine_id: machine.into(),
+        display_name: "isolated final audit".into(),
         public_key: STANDARD.encode(key.verifying_key().to_bytes()),
         private_key: STANDARD.encode(key.to_bytes()),
     }
@@ -530,7 +744,10 @@ async fn serve_router(router: Router) -> (String, Running) {
 
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let task = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         runtime.block_on(async move {
             let listener = TcpListener::from_std(listener).unwrap();
             tokio::select! {
@@ -544,11 +761,20 @@ async fn serve_router(router: Router) -> (String, Running) {
 }
 fn client() -> reqwest::Client {
     // Keep loopback observations independent of workstation/system HTTP proxies.
-    reqwest::Client::builder().no_proxy().timeout(LIMIT).redirect(reqwest::redirect::Policy::none()).build().unwrap()
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(LIMIT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
 }
 async fn json<T: serde::de::DeserializeOwned>(socket: &mut Ws) -> T {
     loop {
-        let message = timeout(LIMIT, socket.next()).await.unwrap().unwrap().unwrap();
+        let message = timeout(LIMIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         match message {
             Message::Text(text) => return serde_json::from_str(&text).unwrap(),
             Message::Ping(data) => socket.send(Message::Pong(data)).await.unwrap(),
@@ -557,55 +783,105 @@ async fn json<T: serde::de::DeserializeOwned>(socket: &mut Ws) -> T {
     }
 }
 async fn authenticate(base: &str, id: &MachineIdentity) -> Ws {
-    let (mut socket, _) = tokio_tungstenite::connect_async(format!("{}/tunnel/control", base.replace("http://", "ws://"))).await.unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "{}/tunnel/control",
+        base.replace("http://", "ws://")
+    ))
+    .await
+    .unwrap();
     let challenge: ControlChallenge = json(&mut socket).await;
     let auth = ControlAuth {
-        enrollment_token: None, machine_id: id.machine_id.clone(),
-        display_name: id.display_name.clone(), public_key: id.public_key.clone(),
-        signature: sign_control_challenge(id, "relay", &challenge.nonce, challenge.timestamp).unwrap(),
+        enrollment_token: None,
+        machine_id: id.machine_id.clone(),
+        display_name: id.display_name.clone(),
+        public_key: id.public_key.clone(),
+        signature: sign_control_challenge(id, "relay", &challenge.nonce, challenge.timestamp)
+            .unwrap(),
         timestamp: challenge.timestamp,
     };
-    socket.send(Message::Text(serde_json::to_string(&auth).unwrap().into())).await.unwrap();
+    socket
+        .send(Message::Text(serde_json::to_string(&auth).unwrap().into()))
+        .await
+        .unwrap();
     let reply: ControlAuthResponse = json(&mut socket).await;
-    assert!(reply.success, "Synthetic owner failed authentication: {:?}", reply.error);
+    assert!(
+        reply.success,
+        "Synthetic owner failed authentication: {:?}",
+        reply.error
+    );
     socket
 }
 fn registration(machine: &str, generation: Option<u64>, pin: &str) -> RegisterPairingPin {
     RegisterPairingPin {
-        generation, machine_id: machine.into(), pin: pin.into(),
+        generation,
+        machine_id: machine.into(),
+        pin: pin.into(),
         pairing_token: format!("audit-capability-{pin}-synthetic"),
-        expires_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 60,
+        expires_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 60,
     }
 }
 async fn register(socket: &mut Ws, request: &RegisterPairingPin) {
-    socket.send(Message::Text(serde_json::to_string(request).unwrap().into())).await.unwrap();
+    socket
+        .send(Message::Text(
+            serde_json::to_string(request).unwrap().into(),
+        ))
+        .await
+        .unwrap();
     let ack: RegisterPairingPinAck = json(socket).await;
     assert_eq!(ack.status, "ready");
     assert_eq!(ack.pin, request.pin);
     assert_eq!(ack.generation, request.generation);
 }
 async fn exchange(base: &str, pin: &str) -> reqwest::Response {
-    client().post(format!("{base}/api/v1/pair/exchange"))
+    client()
+        .post(format!("{base}/api/v1/pair/exchange"))
         .header("content-type", "application/json")
         .body(serde_json::json!({"pin":pin,"deviceName":"audit browser"}).to_string())
-        .send().await.unwrap()
+        .send()
+        .await
+        .unwrap()
 }
 // A 409 from the synthetic responder makes it unambiguous that the relay accepted
 // the claim and forwarded its secret. It is NOT a successful real device exchange.
 async fn observe_forwarded_claim(base: &str, owner: &mut Ws, request: &RegisterPairingPin) {
     let http = exchange(base, &request.pin);
     let peer = async {
-    let notice: IncomingSessionNotice = json(owner).await;
-    let (mut data, _) = tokio_tungstenite::connect_async(format!("{}/tunnel/data/{}", base.replace("http://", "ws://"), notice.session_id)).await.unwrap();
-    let wire = timeout(LIMIT, data.next()).await.unwrap().unwrap().unwrap();
-    let bytes = wire.into_data();
-    let raw = std::str::from_utf8(&bytes).unwrap();
-    assert!(raw.starts_with("POST /api/v1/pair/exchange HTTP/1.1\r\n"));
-    assert!(raw.contains(&request.pairing_token), "Claim must actually forward the old capability");
-    data.send(Message::Binary(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec().into())).await.unwrap();
+        let notice: IncomingSessionNotice = json(owner).await;
+        let (mut data, _) = tokio_tungstenite::connect_async(format!(
+            "{}/tunnel/data/{}",
+            base.replace("http://", "ws://"),
+            notice.session_id
+        ))
+        .await
+        .unwrap();
+        let wire = timeout(LIMIT, data.next()).await.unwrap().unwrap().unwrap();
+        let bytes = wire.into_data();
+        let raw = std::str::from_utf8(&bytes).unwrap();
+        assert!(raw.starts_with("POST /api/v1/pair/exchange HTTP/1.1\r\n"));
+        assert!(
+            raw.contains(&request.pairing_token),
+            "Claim must actually forward the old capability"
+        );
+        data.send(Message::Binary(
+            b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec()
+                .into(),
+        ))
+        .await
+        .unwrap();
     };
-    let (result, ()) = timeout(LIMIT, async { tokio::join!(http, peer) }).await.unwrap();
-    assert_eq!(result.status(), StatusCode::CONFLICT, "Expected the responder's status, not relay rejection");
+    let (result, ()) = timeout(LIMIT, async { tokio::join!(http, peer) })
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status(),
+        StatusCode::CONFLICT,
+        "Expected the responder's status, not relay rejection"
+    );
 }
 
 /// The exact case the audit reproduced: an unrelated machine connects first and
@@ -617,18 +893,23 @@ async fn second_machine_first_pairing_is_not_blocked_by_an_unrelated_connection(
     let state = RelayState::new_with_key_store(vec![], dir.path().join("keys.json")).unwrap();
     let (base, server) = serve(state).await;
     let outcome = std::panic::AssertUnwindSafe(async {
+        let mut unrelated = authenticate(&base, &identity(91, "unrelated")).await;
+        register(
+            &mut unrelated,
+            &registration("unrelated", Some(1), "110001"),
+        )
+        .await;
 
-    let mut unrelated = authenticate(&base, &identity(91, "unrelated")).await;
-    register(&mut unrelated, &registration("unrelated", Some(1), "110001")).await;
+        let mut second = authenticate(&base, &identity(92, "second-machine")).await;
+        let request = registration("second-machine", Some(1), "110002");
+        register(&mut second, &request).await;
 
-    let mut second = authenticate(&base, &identity(92, "second-machine")).await;
-    let request = registration("second-machine", Some(1), "110002");
-    register(&mut second, &request).await;
-
-    // The relay must accept the claim and forward it to the owning daemon. The
-    // synthetic responder's 409 proves forwarding happened rather than rejection.
-    observe_forwarded_claim(&base, &mut second, &request).await;
-    }).catch_unwind().await;
+        // The relay must accept the claim and forward it to the owning daemon. The
+        // synthetic responder's 409 proves forwarding happened rather than rejection.
+        observe_forwarded_claim(&base, &mut second, &request).await;
+    })
+    .catch_unwind()
+    .await;
     finish_scoped_fixture(server, dir, outcome).await;
 }
 
@@ -644,24 +925,29 @@ async fn stale_registration_stops_being_claimable_after_control_replacement() {
         let state = RelayState::new_with_key_store(vec![], dir.path().join("keys.json")).unwrap();
         let (base, _server) = serve(state).await;
         let outcome = std::panic::AssertUnwindSafe(async {
+            let id = identity(seed, machine);
+            let mut original = authenticate(&base, &id).await;
+            let request = registration(&id.machine_id, generation, pin);
+            register(&mut original, &request).await;
 
-        let id = identity(seed, machine);
-        let mut original = authenticate(&base, &id).await;
-        let request = registration(&id.machine_id, generation, pin);
-        register(&mut original, &request).await;
+            // Replace the owner's control channel. ACKing a DIFFERENT registration proves
+            // the replacement is live without touching the PIN under test.
+            let mut replacement = authenticate(&base, &id).await;
+            let other = format!("{}9", &pin[..5]);
+            register(
+                &mut replacement,
+                &registration(&id.machine_id, generation, &other),
+            )
+            .await;
 
-        // Replace the owner's control channel. ACKing a DIFFERENT registration proves
-        // the replacement is live without touching the PIN under test.
-        let mut replacement = authenticate(&base, &id).await;
-        let other = format!("{}9", &pin[..5]);
-        register(&mut replacement, &registration(&id.machine_id, generation, &other)).await;
-
-        assert_eq!(
+            assert_eq!(
             exchange(&base, &request.pin).await.status(),
             StatusCode::NOT_FOUND,
             "a registration from a superseded control generation must not be claimable ({machine})"
         );
-        }).catch_unwind().await;
+        })
+        .catch_unwind()
+        .await;
         finish_scoped_fixture(_server, dir, outcome).await;
     }
 }

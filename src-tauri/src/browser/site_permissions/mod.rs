@@ -54,18 +54,26 @@ mod kind_name {
     use super::PermissionKind;
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<S: Serializer>(kind: &PermissionKind, serializer: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(
+        kind: &PermissionKind,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(kind.as_str())
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PermissionKind, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PermissionKind, D::Error> {
         let name = String::deserialize(deserializer)?;
         PermissionKind::parse(&name)
             .ok_or_else(|| serde::de::Error::custom(format!("unknown permission kind {name}")))
     }
 }
 
-fn kind_names<S: serde::Serializer>(kinds: &[PermissionKind], serializer: S) -> Result<S::Ok, S::Error> {
+fn kind_names<S: serde::Serializer>(
+    kinds: &[PermissionKind],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeSeq;
     let mut seq = serializer.serialize_seq(Some(kinds.len()))?;
     for kind in kinds {
@@ -130,12 +138,19 @@ impl SitePermissionStore {
     }
 
     /// Remembers a decision; returns false (and remembers nothing) for the private profile.
-    pub fn set(&mut self, profile: &str, origin: &str, kind: PermissionKind, decision: Decision) -> bool {
+    pub fn set(
+        &mut self,
+        profile: &str,
+        origin: &str,
+        kind: PermissionKind,
+        decision: Decision,
+    ) -> bool {
         if profile == PRIVATE_PROFILE {
             return false;
         }
-        self.entries
-            .retain(|entry| !(entry.profile == profile && entry.origin == origin && entry.kind == kind));
+        self.entries.retain(|entry| {
+            !(entry.profile == profile && entry.origin == origin && entry.kind == kind)
+        });
         self.entries.push(SitePermission {
             profile: profile.to_string(),
             origin: origin.to_string(),
@@ -150,7 +165,9 @@ impl SitePermissionStore {
     pub fn revoke(&mut self, profile: &str, origin: &str, kind: Option<PermissionKind>) -> bool {
         let before = self.entries.len();
         self.entries.retain(|entry| {
-            !(entry.profile == profile && entry.origin == origin && kind.is_none_or(|kind| entry.kind == kind))
+            !(entry.profile == profile
+                && entry.origin == origin
+                && kind.is_none_or(|kind| entry.kind == kind))
         });
         self.entries.len() != before
     }
@@ -161,11 +178,16 @@ impl SitePermissionStore {
         if profile == PRIVATE_PROFILE || kinds.is_empty() {
             return Verdict::Ask;
         }
-        let decisions: Vec<Option<Decision>> =
-            kinds.iter().map(|kind| self.get(profile, origin, *kind)).collect();
+        let decisions: Vec<Option<Decision>> = kinds
+            .iter()
+            .map(|kind| self.get(profile, origin, *kind))
+            .collect();
         if decisions.contains(&Some(Decision::Block)) {
             Verdict::Block
-        } else if decisions.iter().all(|decision| *decision == Some(Decision::Allow)) {
+        } else if decisions
+            .iter()
+            .all(|decision| *decision == Some(Decision::Allow))
+        {
             Verdict::Allow
         } else {
             Verdict::Ask
@@ -173,7 +195,12 @@ impl SitePermissionStore {
     }
 
     /// The remembered decision for one kind, as [`SitePermissionDecision`].
-    pub fn decision(&self, profile: &str, origin: &str, kind: PermissionKind) -> SitePermissionDecision {
+    pub fn decision(
+        &self,
+        profile: &str,
+        origin: &str,
+        kind: PermissionKind,
+    ) -> SitePermissionDecision {
         match self.verdict(profile, origin, &[kind]) {
             Verdict::Allow => SitePermissionDecision::Granted,
             Verdict::Block => SitePermissionDecision::Denied,
@@ -186,7 +213,9 @@ impl SitePermissionStore {
 pub fn load_store(path: &Path) -> std::io::Result<SitePermissionStore> {
     match std::fs::read_to_string(path) {
         Ok(text) => SitePermissionStore::from_json(&text).map_err(std::io::Error::other),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SitePermissionStore::default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(SitePermissionStore::default())
+        }
         Err(error) => Err(error),
     }
 }
@@ -291,7 +320,12 @@ fn dedup_kinds(kinds: &[PermissionKind]) -> Vec<PermissionKind> {
 }
 
 impl Broker {
-    pub fn request(&mut self, store: &SitePermissionStore, ask: PermissionAsk, answer: Answer) -> Outcome {
+    pub fn request(
+        &mut self,
+        store: &SitePermissionStore,
+        ask: PermissionAsk,
+        answer: Answer,
+    ) -> Outcome {
         let kinds = dedup_kinds(&ask.kinds);
         let Some(origin) = ask.origin.as_deref().and_then(site_origin) else {
             return Outcome::Decided(answer, false);
@@ -314,7 +348,11 @@ impl Broker {
                 };
                 self.pending.insert(
                     prompt.request_id,
-                    Pending { prompt: prompt.clone(), answer, external: ask.external },
+                    Pending {
+                        prompt: prompt.clone(),
+                        answer,
+                        external: ask.external,
+                    },
                 );
                 Outcome::Prompt(prompt)
             }
@@ -333,12 +371,25 @@ impl Broker {
         let pending = self.pending.remove(&request_id)?;
         let mut store_changed = false;
         if remember {
-            let decision = if allow { Decision::Allow } else { Decision::Block };
+            let decision = if allow {
+                Decision::Allow
+            } else {
+                Decision::Block
+            };
             for kind in &pending.prompt.kinds {
-                store_changed |= store.set(&pending.prompt.profile, &pending.prompt.origin, *kind, decision);
+                store_changed |= store.set(
+                    &pending.prompt.profile,
+                    &pending.prompt.origin,
+                    *kind,
+                    decision,
+                );
             }
         }
-        Some(Decided { prompt: pending.prompt, answer: pending.answer, store_changed })
+        Some(Decided {
+            prompt: pending.prompt,
+            answer: pending.answer,
+            store_changed,
+        })
     }
 
     /// The engine dropped a request on its own; dropping the returned answer denies it.
@@ -348,7 +399,9 @@ impl Broker {
             .iter()
             .find(|(_, pending)| pending.external.as_deref() == Some(external))
             .map(|(id, _)| *id)?;
-        self.pending.remove(&id).map(|pending| (pending.prompt, pending.answer))
+        self.pending
+            .remove(&id)
+            .map(|pending| (pending.prompt, pending.answer))
     }
 
     /// The tab closed; dropping the returned answers denies its requests.

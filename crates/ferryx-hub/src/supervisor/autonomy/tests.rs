@@ -5,9 +5,7 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::lanes::oversight::AgentState;
-use crate::meta::mhc_supervisor::{
-    parse_work_call, FleetSource, SessionTools, WorkToolCall,
-};
+use crate::meta::mhc_supervisor::{parse_work_call, FleetSource, SessionTools, WorkToolCall};
 use crate::supervisor::prompt_judge::{JudgeVerdict, PromptJudge};
 use serde_json::json;
 
@@ -35,7 +33,10 @@ impl SessionControl for Control {
     }
 
     async fn send(&self, session: &SessionRef, text: &str) -> Result<()> {
-        self.calls.lock().unwrap().push(format!("send {session} {text}"));
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("send {session} {text}"));
         Ok(())
     }
 
@@ -75,22 +76,38 @@ impl Frames {
     }
 
     fn count(&self, prefix: &str) -> usize {
-        self.events().iter().filter(|event| event.starts_with(prefix)).count()
+        self.events()
+            .iter()
+            .filter(|event| event.starts_with(prefix))
+            .count()
     }
 }
 
 impl PanelPublisher for Frames {
     fn decision(&self, session_ref: &SessionRef, decision: Option<&Escalation>) {
-        let what = if decision.is_some() { "open" } else { "resolved" };
-        self.events.lock().unwrap().push(format!("decision {session_ref} {what}"));
+        let what = if decision.is_some() {
+            "open"
+        } else {
+            "resolved"
+        };
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("decision {session_ref} {what}"));
     }
 
     fn action(&self, action: &ActionEntry) {
-        self.events.lock().unwrap().push(format!("action {}", action.summary));
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("action {}", action.summary));
     }
 
     fn rules(&self, rules: &[StandingRule]) {
-        self.events.lock().unwrap().push(format!("rules {}", rules.len()));
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("rules {}", rules.len()));
     }
 }
 
@@ -279,9 +296,19 @@ fn session(prompt: Option<PendingPrompt>) -> FleetSession {
 /// The owner answers `option` of a fresh prompt `n` of the same question three times over.
 async fn teach(fixture: &Fixture, option: usize, times: usize) {
     for n in 0..times {
-        let prompt = question(&format!("t{n}"), "Which package manager should I use?", None);
-        fixture.autonomy.observe(&session(Some(prompt.clone()))).await;
-        fixture.autonomy.owner_answered("s1", &prompt.prompt_id, option).await;
+        let prompt = question(
+            &format!("t{n}"),
+            "Which package manager should I use?",
+            None,
+        );
+        fixture
+            .autonomy
+            .observe(&session(Some(prompt.clone())))
+            .await;
+        fixture
+            .autonomy
+            .owner_answered("s1", &prompt.prompt_id, option)
+            .await;
     }
 }
 
@@ -291,7 +318,12 @@ async fn an_unseen_question_becomes_a_published_decision_with_a_recommendation()
     let prompt = question("p1", "Which package manager should I use?", None);
     fixture.autonomy.observe(&session(Some(prompt))).await;
 
-    let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
     assert_eq!(open.len(), 1);
     assert!(open[0].recommended_index < 2);
     assert!(!open[0].reason.is_empty());
@@ -301,7 +333,11 @@ async fn an_unseen_question_becomes_a_published_decision_with_a_recommendation()
     // The same observation again is not a second card.
     fixture
         .autonomy
-        .observe(&session(Some(question("p1", "Which package manager should I use?", None))))
+        .observe(&session(Some(question(
+            "p1",
+            "Which package manager should I use?",
+            None,
+        ))))
         .await;
     assert_eq!(fixture.frames.count("decision mac:s1 open"), 1);
 }
@@ -314,16 +350,38 @@ async fn three_owner_answers_teach_it_and_the_fourth_is_answered_with_a_log_line
     // Each owner answer logged "You chose" and resolved its card.
     assert_eq!(fixture.frames.count("action You chose pnpm"), 3);
     assert_eq!(fixture.frames.count("decision mac:s1 resolved"), 3);
-    assert!(fixture.autonomy.escalation_source().pending().await.unwrap().is_empty());
+    assert!(fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap()
+        .is_empty());
     let history = AnswerHistory::new(fixture.pool.clone());
     let probe = question("x", "Which package manager should I use?", None);
-    assert_eq!(history.recent_labels(&probe, "/nonexistent/ferryx-autonomy-test", "claude").await.unwrap().len(), 3);
+    assert_eq!(
+        history
+            .recent_labels(&probe, "/nonexistent/ferryx-autonomy-test", "claude")
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
 
     let fourth = question("p4", "Which package manager should I use?", None);
     fixture.autonomy.observe(&session(Some(fourth))).await;
 
-    assert_eq!(fixture.control.calls(), vec!["answer mac:s1 p4 1".to_owned()]);
-    assert!(fixture.autonomy.escalation_source().pending().await.unwrap().is_empty());
+    assert_eq!(
+        fixture.control.calls(),
+        vec!["answer mac:s1 p4 1".to_owned()]
+    );
+    assert!(fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap()
+        .is_empty());
     let log = fixture.autonomy.action_log().list_today(0).await.unwrap();
     let answered = log
         .iter()
@@ -334,13 +392,23 @@ async fn three_owner_answers_teach_it_and_the_fourth_is_answered_with_a_log_line
     // The evidence is the request id agent control accepted the answer under, not the prompt id.
     assert_eq!(
         answered.evidence,
-        vec![EvidenceRef { kind: "receipt".to_owned(), id: "req-p4".to_owned() }]
+        vec![EvidenceRef {
+            kind: "receipt".to_owned(),
+            id: "req-p4".to_owned()
+        }]
     );
     assert_eq!(fixture.frames.count("action Answered"), 1);
 
     // The supervisor's own answer is never learned as the owner's.
     fixture.autonomy.owner_answered("s1", "p4", 1).await;
-    assert_eq!(history.recent_labels(&probe, "/nonexistent/ferryx-autonomy-test", "claude").await.unwrap().len(), 3);
+    assert_eq!(
+        history
+            .recent_labels(&probe, "/nonexistent/ferryx-autonomy-test", "claude")
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
 }
 
 #[tokio::test]
@@ -351,7 +419,10 @@ async fn an_answer_accepted_without_a_receipt_is_logged_with_no_evidence() {
     let fourth = question("p4", "Which package manager should I use?", None);
     fixture.autonomy.observe(&session(Some(fourth))).await;
 
-    assert_eq!(fixture.control.calls(), vec!["answer mac:s1 p4 1".to_owned()]);
+    assert_eq!(
+        fixture.control.calls(),
+        vec!["answer mac:s1 p4 1".to_owned()]
+    );
     let log = fixture.autonomy.action_log().list_today(0).await.unwrap();
     let answered = log
         .iter()
@@ -365,10 +436,16 @@ async fn an_answer_accepted_without_a_receipt_is_logged_with_no_evidence() {
 async fn an_owner_answer_recorded_twice_is_learned_once() {
     let fixture = fixture().await;
     let prompt = question("p1", "Which package manager should I use?", None);
-    fixture.autonomy.observe(&session(Some(prompt.clone()))).await;
+    fixture
+        .autonomy
+        .observe(&session(Some(prompt.clone())))
+        .await;
     fixture.autonomy.owner_answered("s1", "p1", 1).await;
     // The card route and the terminal observer both report the same answer.
-    fixture.autonomy.observe(&session(Some(prompt.clone()))).await;
+    fixture
+        .autonomy
+        .observe(&session(Some(prompt.clone())))
+        .await;
     fixture.autonomy.owner_answered("s1", "p1", 1).await;
 
     let history = AnswerHistory::new(fixture.pool.clone());
@@ -383,34 +460,77 @@ async fn an_owner_answer_recorded_twice_is_learned_once() {
 async fn an_irreversible_step_is_escalated_even_after_three_matching_answers() {
     let fixture = fixture().await;
     for n in 0..3 {
-        let prompt = question(&format!("m{n}"), "Apply the migration?", Some("sqlx migrate run --database-url postgres://prod/db"));
-        fixture.autonomy.observe(&session(Some(prompt.clone()))).await;
-        fixture.autonomy.owner_answered("s1", &prompt.prompt_id, 0).await;
+        let prompt = question(
+            &format!("m{n}"),
+            "Apply the migration?",
+            Some("sqlx migrate run --database-url postgres://prod/db"),
+        );
+        fixture
+            .autonomy
+            .observe(&session(Some(prompt.clone())))
+            .await;
+        fixture
+            .autonomy
+            .owner_answered("s1", &prompt.prompt_id, 0)
+            .await;
     }
-    let again = question("m9", "Apply the migration?", Some("sqlx migrate run --database-url postgres://prod/db"));
+    let again = question(
+        "m9",
+        "Apply the migration?",
+        Some("sqlx migrate run --database-url postgres://prod/db"),
+    );
     fixture.autonomy.observe(&session(Some(again))).await;
 
-    assert!(fixture.control.calls().is_empty(), "D1a is never answered by the supervisor");
-    let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+    assert!(
+        fixture.control.calls().is_empty(),
+        "D1a is never answered by the supervisor"
+    );
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
     assert_eq!(open.len(), 1);
-    assert!(open[0].reason.contains("irreversible"), "{}", open[0].reason);
+    assert!(
+        open[0].reason.contains("irreversible"),
+        "{}",
+        open[0].reason
+    );
 }
 
 #[tokio::test]
 async fn pause_stops_autonomous_answers_but_the_card_still_appears() {
     let fixture = fixture().await;
     teach(&fixture, 1, 3).await;
-    crate::control::set_paused(&fixture.pool, true).await.unwrap();
+    crate::control::set_paused(&fixture.pool, true)
+        .await
+        .unwrap();
 
     let prompt = question("p9", "Which package manager should I use?", None);
-    fixture.autonomy.observe(&session(Some(prompt.clone()))).await;
+    fixture
+        .autonomy
+        .observe(&session(Some(prompt.clone())))
+        .await;
 
     assert!(fixture.control.calls().is_empty());
-    let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].recommended_index, 1);
     let gate = fixture.autonomy.gate();
-    let refused = gate.allow(&session(Some(prompt)), &question("p9", "Which package manager should I use?", None), 1).await.unwrap_err();
+    let refused = gate
+        .allow(
+            &session(Some(prompt)),
+            &question("p9", "Which package manager should I use?", None),
+            1,
+        )
+        .await
+        .unwrap_err();
     assert!(refused.contains("paused"), "{refused}");
 }
 
@@ -422,12 +542,25 @@ async fn a_failed_autonomous_answer_becomes_a_decision_not_a_lost_prompt() {
 
     fixture
         .autonomy
-        .observe(&session(Some(question("p5", "Which package manager should I use?", None))))
+        .observe(&session(Some(question(
+            "p5",
+            "Which package manager should I use?",
+            None,
+        ))))
         .await;
 
-    let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
     assert_eq!(open.len(), 1);
-    assert!(open[0].reason.contains("could not answer"), "{}", open[0].reason);
+    assert!(
+        open[0].reason.contains("could not answer"),
+        "{}",
+        open[0].reason
+    );
     assert_eq!(fixture.frames.count("action Answered"), 0);
 }
 
@@ -435,17 +568,45 @@ async fn a_failed_autonomous_answer_becomes_a_decision_not_a_lost_prompt() {
 async fn a_session_without_a_prompt_or_a_stale_one_changes_nothing_and_clears_its_card() {
     let fixture = fixture().await;
     let prompt = question("p1", "Which package manager should I use?", None);
-    fixture.autonomy.observe(&session(Some(prompt.clone()))).await;
-    assert_eq!(fixture.autonomy.escalation_source().pending().await.unwrap().len(), 1);
+    fixture
+        .autonomy
+        .observe(&session(Some(prompt.clone())))
+        .await;
+    assert_eq!(
+        fixture
+            .autonomy
+            .escalation_source()
+            .pending()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     fixture.autonomy.observe(&session(None)).await;
-    assert!(fixture.autonomy.escalation_source().pending().await.unwrap().is_empty());
+    assert!(fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap()
+        .is_empty());
     assert_eq!(fixture.frames.count("decision mac:s1 resolved"), 1);
 
-    let mut stale = session(Some(question("p2", "Which package manager should I use?", None)));
+    let mut stale = session(Some(question(
+        "p2",
+        "Which package manager should I use?",
+        None,
+    )));
     stale.stale = true;
     fixture.autonomy.observe(&stale).await;
-    assert!(fixture.autonomy.escalation_source().pending().await.unwrap().is_empty());
+    assert!(fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -496,13 +657,26 @@ async fn the_engine_answer_tool_obeys_the_real_decision_gate() {
     tools.execute(answer_call(&prompt, 1)).await.unwrap();
     let refused = tools.execute(answer_call(&prompt, 0)).await.unwrap_err();
     assert_eq!(refused.code, "SUPERVISOR_ANSWER_REFUSED");
-    assert_eq!(fixture.control.calls(), vec!["answer mac:s1 e1 1".to_owned()]);
+    assert_eq!(
+        fixture.control.calls(),
+        vec!["answer mac:s1 e1 1".to_owned()]
+    );
 
     // A prompt with no precedent is refused whatever option the engine picks.
     let unseen = question("e2", "Which database driver should I use?", None);
-    let tools = SessionTools::new(fixture.control.clone(), Arc::new(OneSession(session(Some(unseen.clone())))))
-        .with_gate(fixture.autonomy.gate());
-    assert_eq!(tools.execute(answer_call(&unseen, 0)).await.unwrap_err().code, "SUPERVISOR_ANSWER_REFUSED");
+    let tools = SessionTools::new(
+        fixture.control.clone(),
+        Arc::new(OneSession(session(Some(unseen.clone())))),
+    )
+    .with_gate(fixture.autonomy.gate());
+    assert_eq!(
+        tools
+            .execute(answer_call(&unseen, 0))
+            .await
+            .unwrap_err()
+            .code,
+        "SUPERVISOR_ANSWER_REFUSED"
+    );
     assert_eq!(fixture.control.calls().len(), 1);
 }
 
@@ -518,16 +692,25 @@ async fn the_gate_uses_the_irreversible_classifier_not_a_word_list() {
         "chmod 777 /etc/passwd",
     ] {
         let prompt = risky(command);
-        let refused = gate.allow(&session(Some(prompt.clone())), &prompt, 0).await.unwrap_err();
+        let refused = gate
+            .allow(&session(Some(prompt.clone())), &prompt, 0)
+            .await
+            .unwrap_err();
         assert!(refused.contains("irreversible"), "{command}: {refused}");
     }
     // Whatever the classifier does not know is still never answered without a precedent.
     let prompt = risky("alembic upgrade head");
-    assert!(gate.allow(&session(Some(prompt.clone())), &prompt, 0).await.is_err());
+    assert!(gate
+        .allow(&session(Some(prompt.clone())), &prompt, 0)
+        .await
+        .is_err());
     // A prompt with nothing risky in it still needs a precedent: the gate refuses it with the
     // decision's own reason, not the classifier's.
     let plain = question("g2", "Rename the helper module?", None);
-    let reason = gate.allow(&session(Some(plain.clone())), &plain, 0).await.unwrap_err();
+    let reason = gate
+        .allow(&session(Some(plain.clone())), &plain, 0)
+        .await
+        .unwrap_err();
     assert!(!reason.contains("irreversible"), "{reason}");
 }
 
@@ -541,22 +724,34 @@ async fn a_typed_prompt_event_is_answered_but_screen_text_only_is_refused() {
     let mut live = session(Some(prompt.clone()));
     live.event_sequence = Some(1);
     live.event_is_snapshot = true;
-    fixture
+    fixture.autonomy.gate().note_event(
+        &live.session_ref,
+        Backend::Claude,
+        AgentEvent::prompt(
+            1,
+            AgentState::AwaitingOwner,
+            StateSource::TypedEvent,
+            &prompt.prompt_id,
+        ),
+    );
+    assert!(fixture
         .autonomy
         .gate()
-        .note_event(
-            &live.session_ref,
-            Backend::Claude,
-            AgentEvent::prompt(1, AgentState::AwaitingOwner, StateSource::TypedEvent, &prompt.prompt_id),
-        );
-    assert!(fixture.autonomy.gate().allow(&live, &prompt, 1).await.is_ok());
+        .allow(&live, &prompt, 1)
+        .await
+        .is_ok());
 
     // The same prompt with no typed event, only screen text, is observe-only.
     let mut blind = session(Some(prompt.clone()));
     blind.state_source = "screen".to_owned();
     blind.event_sequence = None;
     blind.event_is_snapshot = false;
-    let refused = fixture.autonomy.gate().allow(&blind, &prompt, 1).await.unwrap_err();
+    let refused = fixture
+        .autonomy
+        .gate()
+        .allow(&blind, &prompt, 1)
+        .await
+        .unwrap_err();
     assert!(refused.contains("typed agent event"), "{refused}");
     assert!(fixture.control.calls().is_empty());
 }
@@ -573,12 +768,22 @@ async fn a_sequence_gap_refuses_auto_answers_until_a_snapshot_resyncs() {
     gate.note_event(
         &live.session_ref,
         Backend::Claude,
-        AgentEvent::prompt(1, AgentState::AwaitingOwner, StateSource::TypedEvent, &prompt.prompt_id),
+        AgentEvent::prompt(
+            1,
+            AgentState::AwaitingOwner,
+            StateSource::TypedEvent,
+            &prompt.prompt_id,
+        ),
     );
     gate.note_event(
         &live.session_ref,
         Backend::Claude,
-        AgentEvent::prompt(5, AgentState::AwaitingOwner, StateSource::TypedEvent, &prompt.prompt_id),
+        AgentEvent::prompt(
+            5,
+            AgentState::AwaitingOwner,
+            StateSource::TypedEvent,
+            &prompt.prompt_id,
+        ),
     );
     assert!(gate.supervision(&live.session_ref).in_gap());
     assert!(gate.allow(&live, &prompt, 1).await.is_err());
@@ -604,7 +809,10 @@ async fn autonomous_answer(fixture: &Fixture) -> ActionEntry {
     teach(fixture, 1, 3).await;
     let fourth = question("p4", "Which package manager should I use?", None);
     fixture.autonomy.observe(&session(Some(fourth))).await;
-    assert_eq!(fixture.control.calls(), vec!["answer mac:s1 p4 1".to_owned()]);
+    assert_eq!(
+        fixture.control.calls(),
+        vec!["answer mac:s1 p4 1".to_owned()]
+    );
     fixture
         .autonomy
         .action_log()
@@ -620,9 +828,18 @@ async fn autonomous_answer(fixture: &Fixture) -> ActionEntry {
 async fn undoing_an_autonomous_answer_restores_the_decision_card_without_a_second_send() {
     let fixture = fixture().await;
     let answered = autonomous_answer(&fixture).await;
-    let handle = answered.undo.clone().expect("an autonomous answer carries an undo handle");
+    let handle = answered
+        .undo
+        .clone()
+        .expect("an autonomous answer carries an undo handle");
     assert_eq!(handle.kind, RESTORE_DECISION);
-    assert!(fixture.autonomy.escalation_source().pending().await.unwrap().is_empty());
+    assert!(fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap()
+        .is_empty());
 
     // Baselines after the autonomous answer: teaching opened one card per owner answer.
     let calls_before = fixture.control.calls();
@@ -630,14 +847,30 @@ async fn undoing_an_autonomous_answer_restores_the_decision_card_without_a_secon
 
     fixture.autonomy.undo(answered.id).await.unwrap();
 
-    let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
     assert_eq!(open.len(), 1, "the item is pending again");
     assert_eq!(open[0].prompt.prompt_id, "p4");
     assert_eq!(open[0].prompt.screen_revision.as_deref(), Some("rev-p4"));
     assert_eq!(open[0].recommended_index, 1);
-    assert!(open[0].reason.contains("You chose pnpm the last 3 times"), "{}", open[0].reason);
-    assert_eq!(fixture.frames.count("decision mac:s1 open"), opened_before + 1);
-    assert_eq!(fixture.control.calls(), calls_before, "undo never answers by itself");
+    assert!(
+        open[0].reason.contains("You chose pnpm the last 3 times"),
+        "{}",
+        open[0].reason
+    );
+    assert_eq!(
+        fixture.frames.count("decision mac:s1 open"),
+        opened_before + 1
+    );
+    assert_eq!(
+        fixture.control.calls(),
+        calls_before,
+        "undo never answers by itself"
+    );
 
     let entry = fixture
         .autonomy
@@ -653,12 +886,34 @@ async fn undoing_an_autonomous_answer_restores_the_decision_card_without_a_secon
     // Neither the autonomous answer nor its undo became an owner precedent.
     let history = AnswerHistory::new(fixture.pool.clone());
     let probe = question("x", "Which package manager should I use?", None);
-    assert_eq!(history.recent_labels(&probe, POOL_CWD, "claude").await.unwrap().len(), 3);
+    assert_eq!(
+        history
+            .recent_labels(&probe, POOL_CWD, "claude")
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
 
     // Repeating the undo is a typed refusal and changes nothing.
-    assert_eq!(fixture.autonomy.undo(answered.id).await, Err(UndoError::Nothing(answered.id)));
-    assert_eq!(fixture.autonomy.escalation_source().pending().await.unwrap().len(), 1);
-    assert_eq!(fixture.frames.count("decision mac:s1 open"), opened_before + 1);
+    assert_eq!(
+        fixture.autonomy.undo(answered.id).await,
+        Err(UndoError::Nothing(answered.id))
+    );
+    assert_eq!(
+        fixture
+            .autonomy
+            .escalation_source()
+            .pending()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        fixture.frames.count("decision mac:s1 open"),
+        opened_before + 1
+    );
     assert_eq!(fixture.control.calls(), calls_before);
 }
 
@@ -670,13 +925,23 @@ async fn a_newer_screen_revision_stops_undo_from_resurrecting_the_card() {
     // The pane moved on: a new prompt, escalated because this one is unlike the precedents.
     let newer = question("p5", "Rename the helper module?", None);
     fixture.autonomy.observe(&session(Some(newer))).await;
-    let before = fixture.autonomy.escalation_source().pending().await.unwrap();
+    let before = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
     assert_eq!(before.len(), 1);
 
     let refused = fixture.autonomy.undo(answered.id).await.unwrap_err();
     assert_eq!(refused, UndoError::Stale(answered.id));
     assert_eq!(refused.code(), "STALE");
-    let after = fixture.autonomy.escalation_source().pending().await.unwrap();
+    let after = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
     assert_eq!(after, before, "the newer card is untouched");
     assert_eq!(after[0].prompt.prompt_id, "p5");
     let entry = fixture
@@ -696,9 +961,21 @@ async fn a_newer_screen_revision_stops_undo_from_resurrecting_the_card() {
 async fn undo_of_an_unknown_or_handleless_action_is_not_found() {
     let fixture = fixture().await;
     teach(&fixture, 1, 1).await;
-    assert_eq!(fixture.autonomy.undo(9_999).await, Err(UndoError::Nothing(9_999)));
-    let owner_line = fixture.autonomy.action_log().list_today(0).await.unwrap().remove(0);
-    assert_eq!(fixture.autonomy.undo(owner_line.id).await, Err(UndoError::Nothing(owner_line.id)));
+    assert_eq!(
+        fixture.autonomy.undo(9_999).await,
+        Err(UndoError::Nothing(9_999))
+    );
+    let owner_line = fixture
+        .autonomy
+        .action_log()
+        .list_today(0)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        fixture.autonomy.undo(owner_line.id).await,
+        Err(UndoError::Nothing(owner_line.id))
+    );
 }
 
 #[tokio::test]
@@ -706,17 +983,44 @@ async fn an_owner_tap_is_not_gated_the_owner_may_answer_any_prompt() {
     let fixture = fixture().await;
     // The owner answers an irreversible prompt: no gate stands in the way, the choice is
     // logged, and the card resolves. The supervisor's gate would have refused the same prompt.
-    let prompt = question("o1", "Deploy to production?", Some("kubectl apply -f prod.yaml"));
+    let prompt = question(
+        "o1",
+        "Deploy to production?",
+        Some("kubectl apply -f prod.yaml"),
+    );
     let live = session(Some(prompt.clone()));
     fixture.autonomy.observe(&live).await;
-    assert_eq!(fixture.autonomy.escalation_source().pending().await.unwrap().len(), 1);
-    assert!(fixture.autonomy.gate().allow(&live, &prompt, 0).await.is_err());
+    assert_eq!(
+        fixture
+            .autonomy
+            .escalation_source()
+            .pending()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(fixture
+        .autonomy
+        .gate()
+        .allow(&live, &prompt, 0)
+        .await
+        .is_err());
 
     fixture.autonomy.owner_answered("s1", "o1", 0).await;
 
-    assert!(fixture.autonomy.escalation_source().pending().await.unwrap().is_empty());
+    assert!(fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap()
+        .is_empty());
     assert_eq!(fixture.frames.count("action You chose npm"), 1);
-    assert!(fixture.control.calls().is_empty(), "the owner's tap went to the pane, not through the supervisor");
+    assert!(
+        fixture.control.calls().is_empty(),
+        "the owner's tap went to the pane, not through the supervisor"
+    );
 }
 
 fn recovery_escalation(session_ref: &SessionRef) -> Escalation {
@@ -746,7 +1050,12 @@ async fn a_recovery_escalation_survives_clear_and_is_withdrawn_only_by_recovery(
     let session_ref = SessionRef::new("mac", "s1");
     RecoveryEscalations::open(&*fixture.autonomy, recovery_escalation(&session_ref));
 
-    let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].reason, "restarted once, stalled again");
     assert_eq!(fixture.frames.count("decision mac:s1 open"), 1);
@@ -754,14 +1063,25 @@ async fn a_recovery_escalation_survives_clear_and_is_withdrawn_only_by_recovery(
     // A prompt observation clearing its own card never withdraws the recovery escalation.
     fixture.autonomy.clear(&session_ref);
     fixture.autonomy.observe(&session(None)).await;
-    let still_open = fixture.autonomy.escalation_source().pending().await.unwrap();
+    let still_open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
     assert_eq!(still_open.len(), 1);
     assert_eq!(fixture.frames.count("decision mac:s1 resolved"), 0);
 
     // Recovery withdraws it once the session is healthy; a second resolve publishes nothing.
     RecoveryEscalations::resolve(&*fixture.autonomy, &session_ref);
     RecoveryEscalations::resolve(&*fixture.autonomy, &session_ref);
-    assert!(fixture.autonomy.escalation_source().pending().await.unwrap().is_empty());
+    assert!(fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap()
+        .is_empty());
     assert_eq!(fixture.frames.count("decision mac:s1 resolved"), 1);
 }
 
@@ -775,7 +1095,9 @@ async fn taught(pool: &SqlitePool) {
                 'Bun only in this repo, never npm.', ?, 'ok', '2026-11-15', '2026-11-15'
            FROM supervisor_identity LIMIT 1",
     )
-    .bind(crate::usage::sha256_hex("Bun only in this repo, never npm."))
+    .bind(crate::usage::sha256_hex(
+        "Bun only in this repo, never npm.",
+    ))
     .execute(pool)
     .await
     .unwrap();
@@ -783,9 +1105,16 @@ async fn taught(pool: &SqlitePool) {
 
 /// An identity for the owner: memory rows and goal bindings need one.
 async fn owner(pool: &SqlitePool) {
-    crate::supervisor::provision_owner(pool, "qa-owner", "ferryx", "github.com/x/ferryx", "mac", "/work/ferryx/.git")
-        .await
-        .unwrap();
+    crate::supervisor::provision_owner(
+        pool,
+        "qa-owner",
+        "ferryx",
+        "github.com/x/ferryx",
+        "mac",
+        "/work/ferryx/.git",
+    )
+    .await
+    .unwrap();
 }
 
 /// One admitted goal bound to the pane `s1` on host `mac`, at revision 1, with the owner
@@ -837,7 +1166,8 @@ async fn bound_goal_on(
         operation_grant: vec![crate::supervisor::admission::OperationClass::Edit],
     };
     crate::supervisor::admit_request_bound(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &request,
         &crate::supervisor::AdmitTerms::default(),
         Some(&crate::supervisor::BoundSession {
@@ -857,19 +1187,41 @@ async fn a_confident_engine_verdict_answers_the_prompt_and_logs_the_basis() {
 
     fixture
         .autonomy
-        .observe(&session(Some(question("j1", "Which package manager should I use?", None))))
+        .observe(&session(Some(question(
+            "j1",
+            "Which package manager should I use?",
+            None,
+        ))))
         .await;
 
-    assert_eq!(fixture.control.calls(), vec!["answer mac:s1 j1 1".to_owned()]);
-    assert_eq!(fixture.autonomy.escalation_source().pending().await.unwrap().len(), 0);
+    assert_eq!(
+        fixture.control.calls(),
+        vec!["answer mac:s1 j1 1".to_owned()]
+    );
+    assert_eq!(
+        fixture
+            .autonomy
+            .escalation_source()
+            .pending()
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
     let log = fixture.autonomy.action_log().list_today(0).await.unwrap();
     let answered = log
         .iter()
         .find(|entry| entry.summary.starts_with("Answered"))
         .expect("the judged answer is logged");
-    assert_eq!(answered.basis, "Judged from your memory: Bun only in this repo");
+    assert_eq!(
+        answered.basis,
+        "Judged from your memory: Bun only in this repo"
+    );
     // The undo of an autonomous answer restores the card, exactly as a learned one does.
-    assert_eq!(answered.undo.as_ref().map(|undo| undo.kind.as_str()), Some(RESTORE_DECISION));
+    assert_eq!(
+        answered.undo.as_ref().map(|undo| undo.kind.as_str()),
+        Some(RESTORE_DECISION)
+    );
 }
 
 #[tokio::test]
@@ -880,14 +1232,30 @@ async fn a_low_confidence_verdict_escalates_with_the_engine_choice_as_recommenda
 
     fixture
         .autonomy
-        .observe(&session(Some(question("j2", "Which package manager should I use?", None))))
+        .observe(&session(Some(question(
+            "j2",
+            "Which package manager should I use?",
+            None,
+        ))))
         .await;
 
-    assert!(fixture.control.calls().is_empty(), "nothing is typed below the threshold");
-    let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+    assert!(
+        fixture.control.calls().is_empty(),
+        "nothing is typed below the threshold"
+    );
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].recommended_index, 1);
-    assert!(open[0].reason.contains("probably bun"), "{}", open[0].reason);
+    assert!(
+        open[0].reason.contains("probably bun"),
+        "{}",
+        open[0].reason
+    );
 }
 
 #[tokio::test]
@@ -898,11 +1266,20 @@ async fn a_failed_engine_call_escalates_and_answers_nothing() {
 
     fixture
         .autonomy
-        .observe(&session(Some(question("j3", "Which package manager should I use?", None))))
+        .observe(&session(Some(question(
+            "j3",
+            "Which package manager should I use?",
+            None,
+        ))))
         .await;
 
     assert!(fixture.control.calls().is_empty());
-    let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(fixture.frames.count("action Answered"), 0);
 }
@@ -918,8 +1295,17 @@ async fn an_irreversible_prompt_never_reaches_the_engine() {
 
     assert!(judge.asked().is_empty(), "the engine was never asked");
     assert!(fixture.control.calls().is_empty());
-    let open = fixture.autonomy.escalation_source().pending().await.unwrap();
-    assert!(open[0].reason.contains("irreversible"), "{}", open[0].reason);
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
+    assert!(
+        open[0].reason.contains("irreversible"),
+        "{}",
+        open[0].reason
+    );
 }
 
 #[tokio::test]
@@ -928,15 +1314,27 @@ async fn a_screen_sourced_approval_never_reaches_the_engine_and_types_nothing() 
     let fixture = judged(judge.clone(), Health::healthy()).await;
     owner(&fixture.pool).await;
 
-    let mut approval = question("j5", "Do you want to proceed?", Some("cargo test -p ferryx-hub"));
+    let mut approval = question(
+        "j5",
+        "Do you want to proceed?",
+        Some("cargo test -p ferryx-hub"),
+    );
     approval.kind = "approval".into();
     let mut screen = session(Some(approval));
     screen.state_source = "screen".into();
     fixture.autonomy.observe(&screen).await;
 
-    assert!(judge.asked().is_empty(), "a screen-sourced approval is the owner's");
+    assert!(
+        judge.asked().is_empty(),
+        "a screen-sourced approval is the owner's"
+    );
     assert!(fixture.control.calls().is_empty(), "0 keystrokes");
-    let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
     assert_eq!(open.len(), 1);
 }
 
@@ -946,7 +1344,11 @@ async fn an_unreadable_screen_is_held_and_types_nothing_even_with_a_confident_ve
     let fixture = judged(judge, Health::healthy()).await;
     owner(&fixture.pool).await;
 
-    let mut blind = session(Some(question("j6", "Which package manager should I use?", None)));
+    let mut blind = session(Some(question(
+        "j6",
+        "Which package manager should I use?",
+        None,
+    )));
     blind.screen_readable = false;
     blind.state_source = "screen".to_owned();
     blind.event_sequence = None;
@@ -954,8 +1356,17 @@ async fn an_unreadable_screen_is_held_and_types_nothing_even_with_a_confident_ve
     fixture.autonomy.observe(&blind).await;
 
     assert!(fixture.control.calls().is_empty());
-    let open = fixture.autonomy.escalation_source().pending().await.unwrap();
-    assert!(open[0].reason.contains("No typed prompt event"), "{}", open[0].reason);
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
+    assert!(
+        open[0].reason.contains("No typed prompt event"),
+        "{}",
+        open[0].reason
+    );
 }
 
 #[tokio::test]
@@ -964,11 +1375,18 @@ async fn a_provider_sourced_approval_that_names_its_command_may_be_answered() {
     let fixture = judged(judge, Health::healthy()).await;
     owner(&fixture.pool).await;
 
-    let mut approval = question("j7", "Do you want to proceed?", Some("cargo test -p ferryx-hub"));
+    let mut approval = question(
+        "j7",
+        "Do you want to proceed?",
+        Some("cargo test -p ferryx-hub"),
+    );
     approval.kind = "approval".into();
     fixture.autonomy.observe(&session(Some(approval))).await;
 
-    assert_eq!(fixture.control.calls(), vec!["answer mac:s1 j7 0".to_owned()]);
+    assert_eq!(
+        fixture.control.calls(),
+        vec!["answer mac:s1 j7 0".to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -980,11 +1398,24 @@ async fn a_malformed_verdict_escalates_instead_of_answering() {
 
     fixture
         .autonomy
-        .observe(&session(Some(question("j8", "Which package manager should I use?", None))))
+        .observe(&session(Some(question(
+            "j8",
+            "Which package manager should I use?",
+            None,
+        ))))
         .await;
 
     assert!(fixture.control.calls().is_empty());
-    assert_eq!(fixture.autonomy.escalation_source().pending().await.unwrap().len(), 1);
+    assert_eq!(
+        fixture
+            .autonomy
+            .escalation_source()
+            .pending()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -995,13 +1426,26 @@ async fn a_verdict_naming_an_option_that_does_not_exist_escalates() {
 
     fixture
         .autonomy
-        .observe(&session(Some(question("j9", "Which package manager should I use?", None))))
+        .observe(&session(Some(question(
+            "j9",
+            "Which package manager should I use?",
+            None,
+        ))))
         .await;
 
     assert!(fixture.control.calls().is_empty());
-    let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
     // No recommendation from an index that is not an option.
-    assert!(open[0].recommended_index < 2, "{}", open[0].recommended_index);
+    assert!(
+        open[0].recommended_index < 2,
+        "{}",
+        open[0].recommended_index
+    );
 }
 
 #[tokio::test]
@@ -1020,14 +1464,31 @@ async fn a_degraded_engine_escalates_every_prompt_including_learned_ones() {
 
     fixture
         .autonomy
-        .observe(&session(Some(question("j10", "Which package manager should I use?", None))))
+        .observe(&session(Some(question(
+            "j10",
+            "Which package manager should I use?",
+            None,
+        ))))
         .await;
 
     assert!(fixture.control.calls().is_empty(), "nothing was typed");
-    assert_eq!(judge.asked().len(), asked_before, "a degraded engine is not asked");
-    let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+    assert_eq!(
+        judge.asked().len(),
+        asked_before,
+        "a degraded engine is not asked"
+    );
+    let open = fixture
+        .autonomy
+        .escalation_source()
+        .pending()
+        .await
+        .unwrap();
     assert_eq!(open.len(), 1);
-    assert!(open[0].reason.starts_with("supervisor degraded:"), "{}", open[0].reason);
+    assert!(
+        open[0].reason.starts_with("supervisor degraded:"),
+        "{}",
+        open[0].reason
+    );
     // The learned recommendation still travels with the card.
     assert_eq!(open[0].recommended_index, 1);
 }
@@ -1044,7 +1505,11 @@ async fn the_prompt_shows_the_engine_the_owner_memory_the_goal_and_the_screen() 
         "? Which package manager should I use?\n  1. npm\n  2. pnpm".to_owned();
     fixture
         .autonomy
-        .observe(&session(Some(question("j11", "Which package manager should I use?", None))))
+        .observe(&session(Some(question(
+            "j11",
+            "Which package manager should I use?",
+            None,
+        ))))
         .await;
 
     let asked = judge.asked();
@@ -1094,10 +1559,12 @@ async fn the_goal_contract_answers_before_the_engine_is_asked() {
     let fixture = judged(judge.clone(), Health::healthy()).await;
     owner(&fixture.pool).await;
     bound_goal(&fixture.pool, "Use pnpm").await;
-    let goal_id: String = sqlx::query_scalar("SELECT goal_id FROM supervisor_execution_bindings WHERE provider_session_id = 's1'")
-        .fetch_one(&fixture.pool)
-        .await
-        .unwrap();
+    let goal_id: String = sqlx::query_scalar(
+        "SELECT goal_id FROM supervisor_execution_bindings WHERE provider_session_id = 's1'",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO supervisor_goal_decisions(goal_id, goal_revision, prompt_id, option_label, source, created_at)
          VALUES(?, 1, 'd1', 'pnpm', 'owner', '2026-11-15')",
@@ -1109,14 +1576,31 @@ async fn the_goal_contract_answers_before_the_engine_is_asked() {
 
     fixture
         .autonomy
-        .observe(&session(Some(question("d1", "Which package manager should I use?", None))))
+        .observe(&session(Some(question(
+            "d1",
+            "Which package manager should I use?",
+            None,
+        ))))
         .await;
 
-    assert!(judge.asked().is_empty(), "the contract settled it; the engine was not asked");
-    assert_eq!(fixture.control.calls(), vec!["answer mac:s1 d1 1".to_owned()]);
+    assert!(
+        judge.asked().is_empty(),
+        "the contract settled it; the engine was not asked"
+    );
+    assert_eq!(
+        fixture.control.calls(),
+        vec!["answer mac:s1 d1 1".to_owned()]
+    );
     let log = fixture.autonomy.action_log().list_today(0).await.unwrap();
-    let answered = log.iter().find(|entry| entry.summary.starts_with("Answered")).unwrap();
-    assert!(answered.basis.contains("goal contract"), "{}", answered.basis);
+    let answered = log
+        .iter()
+        .find(|entry| entry.summary.starts_with("Answered"))
+        .unwrap();
+    assert!(
+        answered.basis.contains("goal contract"),
+        "{}",
+        answered.basis
+    );
 }
 
 #[tokio::test]
@@ -1125,10 +1609,12 @@ async fn a_decision_of_an_older_goal_revision_does_not_answer() {
     let fixture = judged(judge.clone(), Health::healthy()).await;
     owner(&fixture.pool).await;
     bound_goal(&fixture.pool, "Use pnpm").await;
-    let goal_id: String = sqlx::query_scalar("SELECT goal_id FROM supervisor_execution_bindings WHERE provider_session_id = 's1'")
-        .fetch_one(&fixture.pool)
-        .await
-        .unwrap();
+    let goal_id: String = sqlx::query_scalar(
+        "SELECT goal_id FROM supervisor_execution_bindings WHERE provider_session_id = 's1'",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO supervisor_goal_decisions(goal_id, goal_revision, prompt_id, option_label, source, created_at)
          VALUES(?, 2, 'd2', 'npm', 'owner', '2026-11-15')",
@@ -1140,12 +1626,19 @@ async fn a_decision_of_an_older_goal_revision_does_not_answer() {
 
     fixture
         .autonomy
-        .observe(&session(Some(question("d2", "Which package manager should I use?", None))))
+        .observe(&session(Some(question(
+            "d2",
+            "Which package manager should I use?",
+            None,
+        ))))
         .await;
 
     // The stale revision is ignored: the engine judged, and its answer stands.
     assert_eq!(judge.asked().len(), 1);
-    assert_eq!(fixture.control.calls(), vec!["answer mac:s1 d2 1".to_owned()]);
+    assert_eq!(
+        fixture.control.calls(),
+        vec!["answer mac:s1 d2 1".to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -1162,7 +1655,10 @@ async fn the_gate_never_asks_the_engine_for_a_supervisor_initiated_answer() {
         .await
         .unwrap_err();
     assert!(!refused.is_empty());
-    assert!(judge.asked().is_empty(), "the gate stays rules, contract and history");
+    assert!(
+        judge.asked().is_empty(),
+        "the gate stays rules, contract and history"
+    );
 }
 
 /// An engine that replies in prose, like a model that ignored the output contract.
@@ -1177,11 +1673,15 @@ impl PromptJudge for ProseJudge {
 
 #[tokio::test]
 async fn the_engine_prose_instead_of_json_of_a_verdict_escalates() {
-    let fixture = judged(Arc::new(FakeJudge::with(Ok(JudgeVerdict {
-        option_index: 1,
-        confidence: 0.9,
-        reason: "unused".into(),
-    }))), Health::healthy()).await;
+    let fixture = judged(
+        Arc::new(FakeJudge::with(Ok(JudgeVerdict {
+            option_index: 1,
+            confidence: 0.9,
+            reason: "unused".into(),
+        }))),
+        Health::healthy(),
+    )
+    .await;
     // The real parser, on a real model reply, is what refuses it.
     let autonomy = Autonomy::open_with_health(
         fixture.pool.clone(),
@@ -1195,7 +1695,11 @@ async fn the_engine_prose_instead_of_json_of_a_verdict_escalates() {
     owner(&fixture.pool).await;
 
     autonomy
-        .observe(&session(Some(question("j13", "Which package manager should I use?", None))))
+        .observe(&session(Some(question(
+            "j13",
+            "Which package manager should I use?",
+            None,
+        ))))
         .await;
 
     assert!(fixture.control.calls().is_empty(), "nothing is typed");

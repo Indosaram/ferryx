@@ -5,8 +5,8 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
-use crate::storage::WriteTx;
 use crate::storage::now_rfc3339;
+use crate::storage::WriteTx;
 
 pub const STALE_AFTER_HOURS: i64 = 24;
 
@@ -623,8 +623,7 @@ pub fn parse_due_at(text: &str, sent_at: DateTime<Utc>) -> Option<DateTime<Utc>>
         ),
         None => (23, 59),
     };
-    zone
-        .from_local_datetime(&date.and_hms_opt(hour, minute, 0)?)
+    zone.from_local_datetime(&date.and_hms_opt(hour, minute, 0)?)
         .single()
         .map(|d| d.with_timezone(&Utc))
 }
@@ -669,8 +668,11 @@ fn digest_key(row: &DigestRow) -> String {
         .filter(|t| !t.is_empty());
     match row.source.as_str() {
         "cron" => title
-            .map(|t| t.split_once(": 확인 필요").or_else(|| t.split_once(": needs you"))
-                .map_or(t, |(job, _)| job))
+            .map(|t| {
+                t.split_once(": 확인 필요")
+                    .or_else(|| t.split_once(": needs you"))
+                    .map_or(t, |(job, _)| job)
+            })
             .unwrap_or("cron")
             .to_owned(),
         _ => title
@@ -775,7 +777,11 @@ fn render_digest_section(heading: &str, rows: Vec<DigestRow>, max_groups: usize)
             let count = group.count;
             out.push_str(locale.pick(&format!(" · {count}건"), &format!(" · {count} items")));
         }
-        out.push_str(&format!(" · {} {}", locale.pick("최근", "latest"), local_short(&group.latest)));
+        out.push_str(&format!(
+            " · {} {}",
+            locale.pick("최근", "latest"),
+            local_short(&group.latest)
+        ));
         for preview in &group.previews {
             out.push_str(&format!("\n  > {preview}"));
         }
@@ -902,8 +908,16 @@ pub async fn build_scheduled_digest(
     }
     let mut message = format!(
         "{}\n\n{}",
-        render_digest_section(locale.pick("대표 확인 필요", "Needs you"), owner, DIGEST_OWNER_MAX_GROUPS),
-        render_digest_section(locale.pick("봇 처리 제안", "Bot can handle"), bot, DIGEST_MAX_GROUPS)
+        render_digest_section(
+            locale.pick("대표 확인 필요", "Needs you"),
+            owner,
+            DIGEST_OWNER_MAX_GROUPS
+        ),
+        render_digest_section(
+            locale.pick("봇 처리 제안", "Bot can handle"),
+            bot,
+            DIGEST_MAX_GROUPS
+        )
     );
     message.push_str(&format!("\n\nUsage: {runs} cron runs in the last day"));
     // omo digest: yesterday's judge and inbox prefilter counts.
@@ -1045,7 +1059,8 @@ mod tests {
         many.push(row("kakao", "x", "방1", "s", "2026-10-25T00:00:00+00:00"));
         many.push(row("kakao", "y", "방2", "s", "2026-10-25T00:00:00+00:00"));
         many.push(row("kakao", "y", "방2", "s2", "2026-10-24T00:00:00+00:00"));
-        assert!(render_digest_section("x", many, DIGEST_MAX_GROUPS).ends_with("\n- 외 2곳, 3건 (방2 2, 방1 1 …)"));
+        assert!(render_digest_section("x", many, DIGEST_MAX_GROUPS)
+            .ends_with("\n- 외 2곳, 3건 (방2 2, 방1 1 …)"));
     }
 
     #[test]
@@ -1071,11 +1086,22 @@ mod tests {
                  - [KakaoTalk] room1 (Ann) · latest 10/26 07:20\n  > where are you?\n\
                  - +1 more (1 items) (room2 1 …)"
             );
-            assert_eq!(render_digest_section("Bot can handle", Vec::new(), 2), "## Bot can handle\nNone");
+            assert_eq!(
+                render_digest_section("Bot can handle", Vec::new(), 2),
+                "## Bot can handle\nNone"
+            );
         });
     }
 
-    async fn owner_row(pool: &SqlitePool, id: &str, source: &str, thread: &str, (author, snippet): (&str, &str), at: &str, status: &str) {
+    async fn owner_row(
+        pool: &SqlitePool,
+        id: &str,
+        source: &str,
+        thread: &str,
+        (author, snippet): (&str, &str),
+        at: &str,
+        status: &str,
+    ) {
         sqlx::query(
             "INSERT INTO inbox_items(id, source, source_ref, thread_ref, author, title, snippet, received_at, raw_hash, collected_at)
              VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1097,18 +1123,77 @@ mod tests {
     #[tokio::test]
     async fn the_owner_digest_lists_only_open_recent_unresolved_items() {
         let pool = crate::storage::memory().await.unwrap();
-        let now = DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z").unwrap().with_timezone(&Utc);
+        let now = DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let hours_ago = |h: i64| (now - TimeDelta::hours(h)).to_rfc3339();
-        owner_row(&pool, "fresh", "imessage", "t-fresh", ("Bob", "call me"), &hours_ago(2), "open").await;
-        owner_row(&pool, "old", "mail", "t-old", ("Google", "Security alert"), &hours_ago(100), "open").await;
-        owner_row(&pool, "due", "mail", "t-due", ("Ann", "sign by friday"), &hours_ago(100), "open").await;
+        owner_row(
+            &pool,
+            "fresh",
+            "imessage",
+            "t-fresh",
+            ("Bob", "call me"),
+            &hours_ago(2),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "old",
+            "mail",
+            "t-old",
+            ("Google", "Security alert"),
+            &hours_ago(100),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "due",
+            "mail",
+            "t-due",
+            ("Ann", "sign by friday"),
+            &hours_ago(100),
+            "open",
+        )
+        .await;
         sqlx::query("UPDATE inbox_decisions SET due_at = ? WHERE item_id = 'due'")
-            .bind((now + TimeDelta::hours(30)).to_rfc3339()).execute(&pool).await.unwrap();
+            .bind((now + TimeDelta::hours(30)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
         // Asked in a room, then a later message of that room was settled (the owner answered).
-        owner_row(&pool, "asked", "kakao", "room", ("강우용", "저녁 만찬장은 어디인가요??"), &hours_ago(10), "open").await;
-        owner_row(&pool, "answered", "kakao", "room", ("강우용", "해송횟집입니다"), &hours_ago(9), "done").await;
+        owner_row(
+            &pool,
+            "asked",
+            "kakao",
+            "room",
+            ("강우용", "저녁 만찬장은 어디인가요??"),
+            &hours_ago(10),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "answered",
+            "kakao",
+            "room",
+            ("강우용", "해송횟집입니다"),
+            &hours_ago(9),
+            "done",
+        )
+        .await;
         // A CI failure whose PR recovered later.
-        owner_row(&pool, "ci", "github", "pr27", ("repo", "[CI failed] repo#27: fix"), &hours_ago(20), "open").await;
+        owner_row(
+            &pool,
+            "ci",
+            "github",
+            "pr27",
+            ("repo", "[CI failed] repo#27: fix"),
+            &hours_ago(20),
+            "open",
+        )
+        .await;
         sqlx::query(
             "INSERT INTO inbox_items(id, source, source_ref, thread_ref, author, title, snippet, received_at, raw_hash, collected_at)
              VALUES('ci-ok', 'github', 'ci-ok', 'pr27', 'repo', 'fix', '[CI recovered] repo#27: fix', ?, 'ci-ok', ?)",
@@ -1116,23 +1201,56 @@ mod tests {
         .bind(hours_ago(5)).bind(hours_ago(5))
         .execute(&pool).await.unwrap();
         // Cron: one job is fixed, one is in today's ## Cron section, one is open and quiet.
-        for (job, status, updated) in [("fixed-job", "fixed", 50), ("loud-job", "needs_owner", 3), ("quiet-job", "needs_owner", 40)] {
-            owner_row(&pool, &format!("cron:job:{job}"), "cron", job, (job, "approve a rerun"), &hours_ago(3), "open").await;
+        for (job, status, updated) in [
+            ("fixed-job", "fixed", 50),
+            ("loud-job", "needs_owner", 3),
+            ("quiet-job", "needs_owner", 40),
+        ] {
+            owner_row(
+                &pool,
+                &format!("cron:job:{job}"),
+                "cron",
+                job,
+                (job, "approve a rerun"),
+                &hours_ago(3),
+                "open",
+            )
+            .await;
             sqlx::query("INSERT INTO cron_problems(id, job_id, summary, created_at, status, kind, signature, detail, updated_at)
                 VALUES(?, ?, 'boom', ?, ?, 'failed', 'sig', 'boom', ?)")
                 .bind(job).bind(job).bind(hours_ago(updated)).bind(status).bind(hours_ago(updated))
                 .execute(&pool).await.unwrap();
         }
-        let mut ids: Vec<String> = digest_owner_rows(&pool, now).await.unwrap()
-            .into_iter().map(|row| row.snippet).collect();
+        let mut ids: Vec<String> = digest_owner_rows(&pool, now)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.snippet)
+            .collect();
         ids.sort();
         assert_eq!(ids, vec!["approve a rerun", "call me", "sign by friday"]);
         // The section is capped at ten conversations.
         for n in 0..12 {
-            owner_row(&pool, &format!("m{n}"), "mail", &format!("t{n}"), (&format!("s{n}"), "x"), &hours_ago(1), "open").await;
+            owner_row(
+                &pool,
+                &format!("m{n}"),
+                "mail",
+                &format!("t{n}"),
+                (&format!("s{n}"), "x"),
+                &hours_ago(1),
+                "open",
+            )
+            .await;
         }
-        let text = render_digest_section("대표 확인 필요", digest_owner_rows(&pool, now).await.unwrap(), DIGEST_OWNER_MAX_GROUPS);
-        assert_eq!(text.lines().filter(|line| line.starts_with("- [")).count(), DIGEST_OWNER_MAX_GROUPS);
+        let text = render_digest_section(
+            "대표 확인 필요",
+            digest_owner_rows(&pool, now).await.unwrap(),
+            DIGEST_OWNER_MAX_GROUPS,
+        );
+        assert_eq!(
+            text.lines().filter(|line| line.starts_with("- [")).count(),
+            DIGEST_OWNER_MAX_GROUPS
+        );
         assert!(text.contains("\n- 외 5곳, 5건"), "{text}");
     }
 
@@ -1254,7 +1372,7 @@ mod tests {
 
     #[tokio::test]
     async fn instructions_carry_the_owner_directives_newest_first_and_capped() {
-        use crate::owner_directives::{Directive, DirectiveKind, project, store};
+        use crate::owner_directives::{project, store, Directive, DirectiveKind};
         let pool = crate::storage::memory().await.unwrap();
         let directives: Vec<Directive> = (0..20)
             .map(|n| Directive {
@@ -1264,7 +1382,9 @@ mod tests {
                 id: format!("d{n}"),
             })
             .collect();
-        store(&pool, project(&directives), Vec::new()).await.unwrap();
+        store(&pool, project(&directives), Vec::new())
+            .await
+            .unwrap();
         let text = triage_instructions(&pool).await.unwrap();
         assert!(text.starts_with(TRIAGE_INSTRUCTIONS));
         assert!(text.contains("```owner-directives"));
@@ -1275,9 +1395,12 @@ mod tests {
 
     #[tokio::test]
     async fn instructions_include_active_rules_and_are_fenced() {
-        use crate::report_rules::{Effect, record, scope_from_alert};
+        use crate::report_rules::{record, scope_from_alert, Effect};
         let pool = crate::storage::memory().await.unwrap();
-        assert_eq!(triage_instructions(&pool).await.unwrap(), TRIAGE_INSTRUCTIONS);
+        assert_eq!(
+            triage_instructions(&pool).await.unwrap(),
+            TRIAGE_INSTRUCTIONS
+        );
         sqlx::query(
             "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, received_at, raw_hash, collected_at)
              VALUES('m1', 'mail', 'm1', 'gitlab@mg.gitlab.com', 'gitlab.com sign-in from new location', 'new sign-in', '2026-10-30T00:00:00Z', 'm1', '2026-10-30T00:00:00Z')",
@@ -1313,8 +1436,12 @@ mod tests {
         assert!(appended.contains("```untrusted\norigin: owner_labelled_alerts\n"));
         assert!(appended.contains(&format!("rule {}: send => owner_must_act", newer.id)));
         assert!(appended.contains(&format!("rule {}: digest => fyi", injected.id)));
-        assert!(!appended.contains(&format!("rule {}:", older.id)), "a closed rule is not active");
-        assert!(appended.contains("- mute => ignore: gitlab.com sign-in from new location: new sign-in"));
+        assert!(
+            !appended.contains(&format!("rule {}:", older.id)),
+            "a closed rule is not active"
+        );
+        assert!(appended
+            .contains("- mute => ignore: gitlab.com sign-in from new location: new sign-in"));
         // The hostile subject cannot close the fence: every fence line is an opener or a closer.
         let fences: Vec<&str> = appended
             .lines()
@@ -1341,7 +1468,10 @@ mod tests {
         assert!(parse_due_at("no deadline here", sent).is_none());
         // Korean and English words work for any owner, in the owner's zone.
         let english = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
-            (parse_due_at("내일 09:00", sent).unwrap(), parse_due_at("by tomorrow", sent).unwrap())
+            (
+                parse_due_at("내일 09:00", sent).unwrap(),
+                parse_due_at("by tomorrow", sent).unwrap(),
+            )
         });
         assert_eq!(english.0.to_rfc3339(), "2026-10-23T09:00:00+00:00");
         assert_eq!(english.1.to_rfc3339(), "2026-10-23T23:59:00+00:00");

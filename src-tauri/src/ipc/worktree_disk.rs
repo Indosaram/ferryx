@@ -79,7 +79,9 @@ impl WorktreeDiskScans {
         if was_running {
             Some(scan.current.clone())
         } else if removed {
-            scan.completed.clone().or_else(|| Some(scan.current.clone()))
+            scan.completed
+                .clone()
+                .or_else(|| Some(scan.current.clone()))
         } else {
             None
         }
@@ -319,7 +321,11 @@ mod tests {
     fn completed_scan(scans: &WorktreeDiskScans) -> DiskScanSnapshot {
         let (started, _) = scans.begin("ws", false);
         scans
-            .finish("ws", &started.scan_id, Ok(vec![row("deleted"), row("kept")]))
+            .finish(
+                "ws",
+                &started.scan_id,
+                Ok(vec![row("deleted"), row("kept")]),
+            )
             .unwrap()
     }
 
@@ -347,7 +353,9 @@ mod tests {
         let scans = WorktreeDiskScans::default();
         completed_scan(&scans);
         assert!(scans.remove_deleted("ws", Path::new("missing")).is_none());
-        assert!(scans.remove_deleted("unknown", Path::new("deleted")).is_none());
+        assert!(scans
+            .remove_deleted("unknown", Path::new("deleted"))
+            .is_none());
         assert_eq!(scans.result("ws").unwrap().rows.len(), 2);
         let (reused, worker) = scans.begin("ws", false);
         assert!(worker.is_none());
@@ -364,7 +372,9 @@ mod tests {
         assert!(updated.progress.current_path.is_none());
         assert_eq!(updated.error.unwrap().code, IpcErrorCode::ScanCancelled);
         assert!(worker.unwrap().load(Ordering::Acquire));
-        assert!(scans.finish("ws", &running.scan_id, Ok(vec![row("deleted")])).is_none());
+        assert!(scans
+            .finish("ws", &running.scan_id, Ok(vec![row("deleted")]))
+            .is_none());
         let (reused, worker) = scans.begin("ws", false);
         assert!(worker.is_none());
         assert_eq!(reused.status, DiskScanStatus::Completed);
@@ -377,7 +387,13 @@ mod tests {
         let scans = WorktreeDiskScans::default();
         let completed = completed_scan(&scans);
         let (refresh, _) = scans.begin("ws", true);
-        scans.finish("ws", &refresh.scan_id, Err(IpcError::internal("scan failed"))).unwrap();
+        scans
+            .finish(
+                "ws",
+                &refresh.scan_id,
+                Err(IpcError::internal("scan failed")),
+            )
+            .unwrap();
         let updated = scans.remove_deleted("ws", Path::new("deleted")).unwrap();
         assert_eq!(updated.status, DiskScanStatus::Completed);
         assert_eq!(updated.scan_id, completed.scan_id);

@@ -143,7 +143,10 @@ fn main() -> std::process::ExitCode {
 
     // Safe now that the lock is held: any socket on this path is a dead keeper's leftover.
     let cleared = if socket_override.is_none() {
-        endpoint.clear_stale_socket().map(|_| ()).map_err(|err| err.to_string())
+        endpoint
+            .clear_stale_socket()
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     } else {
         clear_path(&socket_path, uid).map_err(|err| err.to_string())
     };
@@ -164,7 +167,10 @@ fn main() -> std::process::ExitCode {
         match bind_owner_only(&socket_path, uid) {
             Ok(listener) => listener,
             Err(err) => {
-                eprintln!("ferryx-ptykeeper: cannot bind {}: {err}", socket_path.display());
+                eprintln!(
+                    "ferryx-ptykeeper: cannot bind {}: {err}",
+                    socket_path.display()
+                );
                 return std::process::ExitCode::FAILURE;
             }
         }
@@ -260,14 +266,20 @@ fn clear_path(path: &Path, uid: u32) -> io::Result<()> {
         Err(error) => {
             return Err(io::Error::new(
                 error.kind(),
-                format!("cannot inspect the stale keeper socket {}: {error}", path.display()),
+                format!(
+                    "cannot inspect the stale keeper socket {}: {error}",
+                    path.display()
+                ),
             ))
         }
     };
     if !metadata.file_type().is_socket() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{} exists and is not a socket; it is not removed", path.display()),
+            format!(
+                "{} exists and is not a socket; it is not removed",
+                path.display()
+            ),
         ));
     }
     if metadata.uid() != uid {
@@ -283,7 +295,10 @@ fn clear_path(path: &Path, uid: u32) -> io::Result<()> {
     fs::remove_file(path).map_err(|error| {
         io::Error::new(
             error.kind(),
-            format!("cannot remove the stale keeper socket {}: {error}", path.display()),
+            format!(
+                "cannot remove the stale keeper socket {}: {error}",
+                path.display()
+            ),
         )
     })
 }
@@ -300,7 +315,10 @@ fn bind_owner_only(path: &Path, uid: u32) -> io::Result<UnixListener> {
         let _ = fs::remove_file(path);
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("bound socket {} is owned by uid {owner}, not {uid}", path.display()),
+            format!(
+                "bound socket {} is owned by uid {owner}, not {uid}",
+                path.display()
+            ),
         ));
     }
     Ok(listener)
@@ -325,7 +343,11 @@ mod tests {
             fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode)).expect("chmod");
             let error = require_private_parent(&target, uid())
                 .expect_err("a parent others may write to lets them replace the socket");
-            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "mode {mode:o}");
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied,
+                "mode {mode:o}"
+            );
         }
     }
 
@@ -335,7 +357,10 @@ mod tests {
         let target = temp.path().join("missing").join("keeper.sock");
         let error = require_private_parent(&target, uid()).expect_err("must refuse");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        assert!(!temp.path().join("missing").exists(), "the keeper does not invent a parent");
+        assert!(
+            !temp.path().join("missing").exists(),
+            "the keeper does not invent a parent"
+        );
     }
 
     #[test]

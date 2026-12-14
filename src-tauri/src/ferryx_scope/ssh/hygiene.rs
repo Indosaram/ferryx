@@ -318,7 +318,11 @@ fn session_cgroup_pids(id: &str) -> Vec<u32> {
         return Vec::new();
     }
     std::fs::read_to_string(format!("/sys/fs/cgroup{cgroup}/cgroup.procs"))
-        .map(|text| text.lines().filter_map(|line| line.trim().parse().ok()).collect())
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| line.trim().parse().ok())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -516,10 +520,7 @@ mod tests {
     fn hygiene_decide_keeps_live_leader() {
         let mut session = facts("c12");
         session.leader_alive = true;
-        assert_eq!(
-            decide(&session, 99),
-            ReapDecision::Keep("leader alive")
-        );
+        assert_eq!(decide(&session, 99), ReapDecision::Keep("leader alive"));
     }
 
     #[test]
@@ -588,7 +589,10 @@ mod tests {
         assert_eq!(interval_from_env(None), Some(Duration::from_secs(300)));
         assert_eq!(interval_from_env(Some("0")), None);
         assert_eq!(interval_from_env(Some("42")), Some(Duration::from_secs(42)));
-        assert_eq!(interval_from_env(Some("junk")), Some(Duration::from_secs(300)));
+        assert_eq!(
+            interval_from_env(Some("junk")),
+            Some(Duration::from_secs(300))
+        );
     }
 
     #[test]
@@ -598,7 +602,10 @@ mod tests {
         let host = FakeHost::new(vec![facts("c11"), kept], true);
         let reaped = run_tick(&host, 99, Duration::ZERO);
         assert_eq!(reaped, vec!["c11".to_string()]);
-        assert_eq!(host.kills(), vec![("c11".to_string(), "SIGTERM".to_string())]);
+        assert_eq!(
+            host.kills(),
+            vec![("c11".to_string(), "SIGTERM".to_string())]
+        );
     }
 
     #[test]

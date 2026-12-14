@@ -115,7 +115,11 @@ fn task_user(env: Env<'_>) -> Result<String> {
     })
 }
 fn forwarded_env(env: Env<'_>) -> Vec<(String, String)> {
-    let qa = if non_empty(env, SUPERVISOR_NAME_ENV).is_some() { &QA_FORWARDED_ENV[..] } else { &[][..] };
+    let qa = if non_empty(env, SUPERVISOR_NAME_ENV).is_some() {
+        &QA_FORWARDED_ENV[..]
+    } else {
+        &[][..]
+    };
     FORWARDED_ENV
         .iter()
         .chain(qa.iter())
@@ -254,7 +258,9 @@ fn decode_utf16_with_bom(bytes: &[u8]) -> Option<String> {
         return None;
     }
     let units: Vec<u16> = body
-        .as_chunks::<2>().0.iter()
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect();
     String::from_utf16(&units).ok()
@@ -319,7 +325,9 @@ fn decode_task_xml(bytes: &[u8]) -> String {
     let looks_utf16 = bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes[1] == 0;
     if looks_utf16 {
         let units: Vec<u16> = bytes
-            .as_chunks::<2>().0.iter()
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         if let Ok(text) = String::from_utf16(&units) {
@@ -476,7 +484,9 @@ pub fn migrate_legacy_task_with(
             return remove_logon_trigger(env, scheduler, &name);
         }
         if !scheduler.run(&["/Delete", "/TN", &name, "/F"])? {
-            return Err(format!("schtasks /Delete failed for the legacy task {name}"));
+            return Err(format!(
+                "schtasks /Delete failed for the legacy task {name}"
+            ));
         }
         changed = true;
     }
@@ -508,7 +518,12 @@ fn remove_logon_trigger(
         write_task_xml(&xml_path, &registered)?;
         return Ok(false);
     }
-    import_definition(scheduler, name, &xml_path, &strip_logon_trigger(&registered))?;
+    import_definition(
+        scheduler,
+        name,
+        &xml_path,
+        &strip_logon_trigger(&registered),
+    )?;
     Ok(true)
 }
 
@@ -994,7 +1009,10 @@ mod platform {
         let probe = RuntimeProbe { paths: &paths };
         let state = classify_owner(&IgnoreOwnPendingStart(&probe));
         if state != OwnerState::Absent {
-            tracing::info!(?state, "A daemon owner exists; the generation task is not run");
+            tracing::info!(
+                ?state,
+                "A daemon owner exists; the generation task is not run"
+            );
         }
         state == OwnerState::Absent
     }
@@ -1036,7 +1054,8 @@ mod platform {
                 Ok(_) => {}
                 Err(error) => tracing::warn!(%error, "Daemon runtime garbage collection failed"),
             }
-            let probe = |key: &str| task_registered(&mut SystemScheduler, &generation_task_name(env, key));
+            let probe =
+                |key: &str| task_registered(&mut SystemScheduler, &generation_task_name(env, key));
             let liveness = crate::daemon::supervisor::SystemGenerationLiveness::new(
                 &probe,
                 registered_executables(env),
@@ -1162,7 +1181,8 @@ mod platform {
             std::env::current_exe().map_err(|e| format!("Failed to get current exe path: {e}"))?;
         let root = crate::daemon::server::daemon_runtime_root()
             .ok_or("Cannot determine the daemon runtime directory")?;
-        let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canonical =
+            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         staged_daemon_executable(&canonical(&current), &canonical(&root))
     }
 
@@ -1353,19 +1373,51 @@ mod tests {
         // QA barrier variables are forwarded only for a QA-named task, and accepted by the parser.
         let plain = env_of(&[("FERRYX_QA_BARRIER_DIR", r"C:\qa\b")]);
         assert!(forwarded_env(&plain).is_empty());
-        let qa = env_of(&[(SUPERVISOR_NAME_ENV, "DaemonQa"), ("FERRYX_QA_BARRIER_DIR", r"C:\qa\b"), ("FERRYX_QA_RUN_ID", "r1")]);
+        let qa = env_of(&[
+            (SUPERVISOR_NAME_ENV, "DaemonQa"),
+            ("FERRYX_QA_BARRIER_DIR", r"C:\qa\b"),
+            ("FERRYX_QA_RUN_ID", "r1"),
+        ]);
         let keys: Vec<String> = forwarded_env(&qa).into_iter().map(|(key, _)| key).collect();
         if cfg!(feature = "local-split-qa") {
-            assert_eq!(keys, [SUPERVISOR_NAME_ENV, "FERRYX_QA_BARRIER_DIR", "FERRYX_QA_RUN_ID"]);
-            assert!(matches!(parse_supervisor_args(&[SUPERVISOR_ARG, ENV_ARG, "FERRYX_QA_RUN_ID=r1"]), Some(Ok(_))));
+            assert_eq!(
+                keys,
+                [
+                    SUPERVISOR_NAME_ENV,
+                    "FERRYX_QA_BARRIER_DIR",
+                    "FERRYX_QA_RUN_ID"
+                ]
+            );
+            assert!(matches!(
+                parse_supervisor_args(&[SUPERVISOR_ARG, ENV_ARG, "FERRYX_QA_RUN_ID=r1"]),
+                Some(Ok(_))
+            ));
             // Q09 part 3: the no-control switch reaches the task's daemon only through the task.
-            let off = env_of(&[(SUPERVISOR_NAME_ENV, "DaemonQa"), ("FERRYX_QA_DISABLE_CONTROL", "1")]);
-            assert_eq!(forwarded_env(&off), [(SUPERVISOR_NAME_ENV.to_string(), "DaemonQa".to_string()), ("FERRYX_QA_DISABLE_CONTROL".to_string(), "1".to_string())]);
-            assert!(forwarded_env(&env_of(&[("FERRYX_QA_DISABLE_CONTROL", "1")])).is_empty(), "never into a user task");
-            assert!(matches!(parse_supervisor_args(&[SUPERVISOR_ARG, ENV_ARG, "FERRYX_QA_DISABLE_CONTROL=1"]), Some(Ok(_))));
+            let off = env_of(&[
+                (SUPERVISOR_NAME_ENV, "DaemonQa"),
+                ("FERRYX_QA_DISABLE_CONTROL", "1"),
+            ]);
+            assert_eq!(
+                forwarded_env(&off),
+                [
+                    (SUPERVISOR_NAME_ENV.to_string(), "DaemonQa".to_string()),
+                    ("FERRYX_QA_DISABLE_CONTROL".to_string(), "1".to_string())
+                ]
+            );
+            assert!(
+                forwarded_env(&env_of(&[("FERRYX_QA_DISABLE_CONTROL", "1")])).is_empty(),
+                "never into a user task"
+            );
+            assert!(matches!(
+                parse_supervisor_args(&[SUPERVISOR_ARG, ENV_ARG, "FERRYX_QA_DISABLE_CONTROL=1"]),
+                Some(Ok(_))
+            ));
         } else {
             assert_eq!(keys, [SUPERVISOR_NAME_ENV]);
-            assert!(matches!(parse_supervisor_args(&[SUPERVISOR_ARG, ENV_ARG, "FERRYX_QA_RUN_ID=r1"]), Some(Err(_))));
+            assert!(matches!(
+                parse_supervisor_args(&[SUPERVISOR_ARG, ENV_ARG, "FERRYX_QA_RUN_ID=r1"]),
+                Some(Err(_))
+            ));
         }
         assert!(matches!(
             parse_supervisor_args(&[SUPERVISOR_ARG, ENV_ARG, "PATH=x"]),
@@ -1594,7 +1646,11 @@ mod tests {
         }
 
         fn gui_exe(&self) -> PathBuf {
-            self.dir.path().join("Program Files").join("Ferryx").join("ferryx.exe")
+            self.dir
+                .path()
+                .join("Program Files")
+                .join("Ferryx")
+                .join("ferryx.exe")
         }
 
         fn xml_path(&self, name: &str) -> PathBuf {
@@ -1617,22 +1673,49 @@ mod tests {
     fn qa_task_arguments_carry_the_barrier_env_to_the_watchdog() {
         let f = Fixture::new();
         let staged = f.staged("2026.1013.2-0a1b2c3d");
-        let base = [("LOCALAPPDATA", f.local.to_str().unwrap()), ("USERNAME", "sook"), ("USERDOMAIN", "DESKTOP-1")];
-        let barrier = [("FERRYX_QA_BARRIER_DIR", r"C:\qa\barrier"), ("FERRYX_QA_RUN_ID", "run-1")];
+        let base = [
+            ("LOCALAPPDATA", f.local.to_str().unwrap()),
+            ("USERNAME", "sook"),
+            ("USERDOMAIN", "DESKTOP-1"),
+        ];
+        let barrier = [
+            ("FERRYX_QA_BARRIER_DIR", r"C:\qa\barrier"),
+            ("FERRYX_QA_RUN_ID", "run-1"),
+        ];
         let user: Vec<(&str, &str)> = base.into_iter().chain(barrier).collect();
-        assert!(!generation_definition(&env_of(&user), &staged).unwrap().contains("FERRYX_QA_"));
+        assert!(!generation_definition(&env_of(&user), &staged)
+            .unwrap()
+            .contains("FERRYX_QA_"));
 
-        let qa: Vec<(&str, &str)> = base.into_iter().chain([(SUPERVISOR_NAME_ENV, "DaemonQa")]).chain(barrier).collect();
+        let qa: Vec<(&str, &str)> = base
+            .into_iter()
+            .chain([(SUPERVISOR_NAME_ENV, "DaemonQa")])
+            .chain(barrier)
+            .collect();
         let forwarded = forwarded_env(&env_of(&qa));
         let xml = generation_definition(&env_of(&qa), &staged).unwrap();
-        assert!(xml.contains(&xml_escape(&task_arguments(&forwarded))), "{xml}");
+        assert!(
+            xml.contains(&xml_escape(&task_arguments(&forwarded))),
+            "{xml}"
+        );
         let args: Vec<String> = std::iter::once(SUPERVISOR_ARG.to_string())
-            .chain(forwarded.iter().flat_map(|(k, v)| [ENV_ARG.to_string(), format!("{k}={v}")]))
+            .chain(
+                forwarded
+                    .iter()
+                    .flat_map(|(k, v)| [ENV_ARG.to_string(), format!("{k}={v}")]),
+            )
             .collect();
         let parsed = parse_supervisor_args(&args).unwrap().unwrap();
         let keys: Vec<&str> = parsed.iter().map(|(k, _)| k.as_str()).collect();
         if cfg!(feature = "local-split-qa") {
-            assert_eq!(keys, [SUPERVISOR_NAME_ENV, "FERRYX_QA_BARRIER_DIR", "FERRYX_QA_RUN_ID"]);
+            assert_eq!(
+                keys,
+                [
+                    SUPERVISOR_NAME_ENV,
+                    "FERRYX_QA_BARRIER_DIR",
+                    "FERRYX_QA_RUN_ID"
+                ]
+            );
         } else {
             assert_eq!(keys, [SUPERVISOR_NAME_ENV]);
         }
@@ -1643,7 +1726,10 @@ mod tests {
         let f = Fixture::new();
         let staged = f.staged("v2-00000002");
         let mut scheduler = FakeScheduler::default();
-        assert_eq!(ensure_with(&f.env(), &staged, &mut scheduler, true, true), Ok(true));
+        assert_eq!(
+            ensure_with(&f.env(), &staged, &mut scheduler, true, true),
+            Ok(true)
+        );
         let name = "Ferryx\\Daemon-v2-00000002";
         assert_eq!(scheduler.calls[0], format!("/Query /TN {name}"));
         assert!(
@@ -1655,8 +1741,14 @@ mod tests {
         assert_eq!(scheduler.calls[2], format!("/Run /TN {name}"));
         assert_eq!(scheduler.calls.len(), 3);
         let registered = &scheduler.registered[name];
-        assert_eq!(task_command(registered).as_deref(), staged.executable.to_str());
-        assert_ne!(task_command(registered), f.gui_exe().to_str().map(str::to_owned));
+        assert_eq!(
+            task_command(registered).as_deref(),
+            staged.executable.to_str()
+        );
+        assert_ne!(
+            task_command(registered),
+            f.gui_exe().to_str().map(str::to_owned)
+        );
         assert!(registered.contains("<Arguments>--daemon-supervisor"));
         assert!(has_logon_trigger(registered));
     }
@@ -1667,7 +1759,10 @@ mod tests {
         let staged = f.staged("v2-00000002");
         let name = "Ferryx\\Daemon-v2-00000002";
         let mut scheduler = FakeScheduler::default().with_task(name, "<Task/>");
-        assert_eq!(ensure_with(&f.env(), &staged, &mut scheduler, true, true), Ok(true));
+        assert_eq!(
+            ensure_with(&f.env(), &staged, &mut scheduler, true, true),
+            Ok(true)
+        );
         assert_eq!(
             scheduler.calls,
             vec![format!("/Query /TN {name}"), format!("/Run /TN {name}")]
@@ -1683,10 +1778,16 @@ mod tests {
         // recreated such a task. Now it is left alone, because its instance may own every terminal.
         let stale = render_task_xml("u", r"C:\gone\ferryx.exe", SUPERVISOR_ARG);
         let mut scheduler = FakeScheduler::default().with_task(name, &stale);
-        assert_eq!(ensure_with(&f.env(), &staged, &mut scheduler, false, true), Ok(false));
+        assert_eq!(
+            ensure_with(&f.env(), &staged, &mut scheduler, false, true),
+            Ok(false)
+        );
         assert_eq!(scheduler.calls, vec![format!("/Query /TN {name}")]);
         assert!(scheduler.mutations().is_empty(), "{:?}", scheduler.calls);
-        assert_eq!(scheduler.registered[name], stale, "the definition is untouched");
+        assert_eq!(
+            scheduler.registered[name], stale,
+            "the definition is untouched"
+        );
     }
 
     #[test]
@@ -1694,8 +1795,14 @@ mod tests {
         let f = Fixture::new();
         let staged = f.staged("v2-00000002");
         let mut scheduler = FakeScheduler::default();
-        assert_eq!(ensure_with(&f.env(), &staged, &mut scheduler, false, true), Ok(false));
-        assert!(scheduler.calls.iter().any(|call| call.starts_with("/Create")));
+        assert_eq!(
+            ensure_with(&f.env(), &staged, &mut scheduler, false, true),
+            Ok(false)
+        );
+        assert!(scheduler
+            .calls
+            .iter()
+            .any(|call| call.starts_with("/Create")));
         assert!(
             !scheduler.calls.iter().any(|call| {
                 call.starts_with("/Run") || call.starts_with("/End") || call.starts_with("/Delete")
@@ -1707,7 +1814,11 @@ mod tests {
 
     #[test]
     fn strip_logon_trigger_removes_only_the_trigger() {
-        let xml = render_task_xml("DESKTOP-1\\sook", r"C:\rt\k\ferryx-daemon.exe", SUPERVISOR_ARG);
+        let xml = render_task_xml(
+            "DESKTOP-1\\sook",
+            r"C:\rt\k\ferryx-daemon.exe",
+            SUPERVISOR_ARG,
+        );
         let stripped = strip_logon_trigger(&xml);
         assert!(!has_logon_trigger(&stripped), "{stripped}");
         assert!(stripped.contains("<Triggers>\n  </Triggers>"), "{stripped}");
@@ -1741,7 +1852,10 @@ mod tests {
         write_task_xml(&f.xml_path(old_name), &old_definition).unwrap();
         let mut scheduler = FakeScheduler::default().with_task(old_name, &old_definition);
 
-        assert_eq!(register_for_login_with(&f.env(), &new, &mut scheduler), Ok(true));
+        assert_eq!(
+            register_for_login_with(&f.env(), &new, &mut scheduler),
+            Ok(true)
+        );
 
         let old_calls: Vec<&String> = scheduler
             .calls
@@ -1755,7 +1869,10 @@ mod tests {
         let demoted = &scheduler.registered[old_name];
         assert!(!has_logon_trigger(demoted), "{demoted}");
         assert_eq!(task_command(demoted).as_deref(), old.executable.to_str());
-        assert!(has_logon_trigger(&scheduler.registered[new_name]), "the newest keeps it");
+        assert!(
+            has_logon_trigger(&scheduler.registered[new_name]),
+            "the newest keeps it"
+        );
         assert!(
             !scheduler.calls.iter().any(|call| {
                 call.starts_with("/Run") || call.starts_with("/End") || call.starts_with("/Delete")
@@ -1766,7 +1883,10 @@ mod tests {
 
         // A second reconcile changes nothing and re-imports nothing.
         scheduler.calls.clear();
-        assert_eq!(register_for_login_with(&f.env(), &new, &mut scheduler), Ok(false));
+        assert_eq!(
+            register_for_login_with(&f.env(), &new, &mut scheduler),
+            Ok(false)
+        );
         assert!(scheduler.mutations().is_empty(), "{:?}", scheduler.calls);
     }
 
@@ -1781,7 +1901,10 @@ mod tests {
         write_task_xml(&f.xml_path(old_name), &old_definition).unwrap();
         let mut scheduler = FakeScheduler::default().with_task(old_name, &old_definition);
 
-        assert_eq!(register_for_login_with(&f.env(), &new, &mut scheduler), Ok(true));
+        assert_eq!(
+            register_for_login_with(&f.env(), &new, &mut scheduler),
+            Ok(true)
+        );
 
         let demoted = &scheduler.registered[old_name];
         assert!(!has_logon_trigger(demoted), "{demoted}");
@@ -1801,7 +1924,10 @@ mod tests {
         let mut scheduler = FakeScheduler::default();
         register_for_login_with(&f.env(), &new, &mut scheduler).unwrap();
         assert!(!f.xml_path(old_name).exists());
-        assert!(!scheduler.calls.iter().any(|call| call.contains(old_name) && !call.starts_with("/Query")));
+        assert!(!scheduler
+            .calls
+            .iter()
+            .any(|call| call.contains(old_name) && !call.starts_with("/Query")));
     }
 
     /// No `/Run`, `/End` or `/Delete`: opting out of autostart must never start, end or remove a
@@ -1817,7 +1943,11 @@ mod tests {
 
     #[test]
     fn strip_login_launch_removes_the_trigger_and_restart_on_failure_only() {
-        let xml = render_task_xml("DESKTOP-1\\sook", r"C:\rt\k\ferryx-daemon.exe", SUPERVISOR_ARG);
+        let xml = render_task_xml(
+            "DESKTOP-1\\sook",
+            r"C:\rt\k\ferryx-daemon.exe",
+            SUPERVISOR_ARG,
+        );
         assert!(has_login_launch(&xml));
         let stripped = strip_login_launch(&xml);
         assert!(!has_login_launch(&stripped), "{stripped}");
@@ -1833,7 +1963,9 @@ mod tests {
             assert!(stripped.contains(kept), "lost {kept}");
         }
         assert_eq!(strip_login_launch(&stripped), stripped, "idempotent");
-        assert!(!has_login_launch(&strip_login_launch(&xml.replace('\n', "\r\n"))));
+        assert!(!has_login_launch(&strip_login_launch(
+            &xml.replace('\n', "\r\n")
+        )));
     }
 
     #[test]
@@ -1848,7 +1980,11 @@ mod tests {
         // 6 leaves it); the newest has its trigger; the legacy task has both. All three may be running.
         let old_definition = strip_logon_trigger(&f.definition(&old));
         let new_definition = f.definition(&new);
-        let legacy_definition = render_task_xml("DESKTOP-1\\sook", r"C:\Program Files\Ferryx\ferryx.exe", SUPERVISOR_ARG);
+        let legacy_definition = render_task_xml(
+            "DESKTOP-1\\sook",
+            r"C:\Program Files\Ferryx\ferryx.exe",
+            SUPERVISOR_ARG,
+        );
         write_task_xml(&f.xml_path(old_name), &old_definition).unwrap();
         write_task_xml(&f.xml_path(new_name), &new_definition).unwrap();
         let mut scheduler = FakeScheduler::default()
@@ -1856,7 +1992,10 @@ mod tests {
             .with_task(new_name, &new_definition)
             .with_task(legacy_name, &legacy_definition);
 
-        assert_eq!(remove_login_autostart_with(&f.env(), &mut scheduler), Ok(true));
+        assert_eq!(
+            remove_login_autostart_with(&f.env(), &mut scheduler),
+            Ok(true)
+        );
 
         assert_no_run_end_or_delete(&scheduler.calls);
         for name in [old_name, new_name, legacy_name] {
@@ -1867,25 +2006,46 @@ mod tests {
                 .collect();
             assert_eq!(calls.len(), 2, "{name}: {:?}", scheduler.calls);
             assert_eq!(*calls[0], format!("/Query /TN {name} /XML"));
-            assert!(calls[1].starts_with(&format!("/Create /TN {name} /XML ")), "{calls:?}");
+            assert!(
+                calls[1].starts_with(&format!("/Create /TN {name} /XML ")),
+                "{calls:?}"
+            );
             assert!(calls[1].ends_with(" /F"), "{calls:?}");
             let registered = &scheduler.registered[name];
             assert!(!has_login_launch(registered), "{name}: {registered}");
-            assert!(registered.contains("<AllowStartOnDemand>true</AllowStartOnDemand>"), "{name} must stay runnable on demand");
+            assert!(
+                registered.contains("<AllowStartOnDemand>true</AllowStartOnDemand>"),
+                "{name} must stay runnable on demand"
+            );
         }
-        assert_eq!(task_command(&scheduler.registered[old_name]).as_deref(), old.executable.to_str());
-        assert_eq!(task_command(&scheduler.registered[new_name]).as_deref(), new.executable.to_str());
+        assert_eq!(
+            task_command(&scheduler.registered[old_name]).as_deref(),
+            old.executable.to_str()
+        );
+        assert_eq!(
+            task_command(&scheduler.registered[new_name]).as_deref(),
+            new.executable.to_str()
+        );
         for name in [old_name, new_name, legacy_name] {
-            assert!(f.xml_path(name).exists(), "{name} stays recorded, so its runtime is kept");
+            assert!(
+                f.xml_path(name).exists(),
+                "{name} stays recorded, so its runtime is kept"
+            );
         }
 
         // A second opt-out reads only the records: no schtasks call at all.
         scheduler.calls.clear();
-        assert_eq!(remove_login_autostart_with(&f.env(), &mut scheduler), Ok(false));
+        assert_eq!(
+            remove_login_autostart_with(&f.env(), &mut scheduler),
+            Ok(false)
+        );
         assert!(scheduler.calls.is_empty(), "{:?}", scheduler.calls);
 
         // Re-enabling registers the newest with its trigger again; the older generation stays demoted.
-        assert_eq!(register_for_login_with(&f.env(), &new, &mut scheduler), Ok(true));
+        assert_eq!(
+            register_for_login_with(&f.env(), &new, &mut scheduler),
+            Ok(true)
+        );
         assert!(has_logon_trigger(&scheduler.registered[new_name]));
         assert!(!has_logon_trigger(&scheduler.registered[old_name]));
         assert_no_run_end_or_delete(&scheduler.calls);
@@ -1899,9 +2059,15 @@ mod tests {
         let definition = f.definition(&old);
         write_task_xml(&f.xml_path(old_name), &definition).unwrap();
         let mut scheduler = FakeScheduler::default();
-        assert_eq!(remove_login_autostart_with(&f.env(), &mut scheduler), Ok(false));
+        assert_eq!(
+            remove_login_autostart_with(&f.env(), &mut scheduler),
+            Ok(false)
+        );
         assert!(scheduler.mutations().is_empty(), "{:?}", scheduler.calls);
-        assert_eq!(read_task_xml(&f.xml_path(old_name)).as_deref(), Some(definition.as_str()));
+        assert_eq!(
+            read_task_xml(&f.xml_path(old_name)).as_deref(),
+            Some(definition.as_str())
+        );
     }
 
     #[test]
@@ -1910,26 +2076,51 @@ mod tests {
         let staged = f.staged("v2-00000002");
         let name = "Ferryx\\Daemon-v2-00000002";
         let mut scheduler = FakeScheduler::default();
-        assert_eq!(ensure_with(&f.env(), &staged, &mut scheduler, true, false), Ok(true));
+        assert_eq!(
+            ensure_with(&f.env(), &staged, &mut scheduler, true, false),
+            Ok(true)
+        );
         assert_eq!(scheduler.calls.len(), 3, "{:?}", scheduler.calls);
         assert!(scheduler.calls[1].starts_with(&format!("/Create /TN {name} /XML ")));
-        assert_eq!(scheduler.calls[2], format!("/Run /TN {name}"), "the start goes through the task, not a GUI child");
+        assert_eq!(
+            scheduler.calls[2],
+            format!("/Run /TN {name}"),
+            "the start goes through the task, not a GUI child"
+        );
         let registered = scheduler.registered[name].clone();
         assert!(!has_login_launch(&registered), "{registered}");
-        assert_eq!(task_command(&registered).as_deref(), staged.executable.to_str());
-        assert_eq!(read_task_xml(&f.xml_path(name)).as_deref(), Some(registered.as_str()));
+        assert_eq!(
+            task_command(&registered).as_deref(),
+            staged.executable.to_str()
+        );
+        assert_eq!(
+            read_task_xml(&f.xml_path(name)).as_deref(),
+            Some(registered.as_str())
+        );
 
         // An existing task is only run, whatever its definition, and a second opt-out finds nothing to do.
         scheduler.calls.clear();
-        assert_eq!(ensure_with(&f.env(), &staged, &mut scheduler, true, false), Ok(true));
-        assert_eq!(scheduler.calls, vec![format!("/Query /TN {name}"), format!("/Run /TN {name}")]);
+        assert_eq!(
+            ensure_with(&f.env(), &staged, &mut scheduler, true, false),
+            Ok(true)
+        );
+        assert_eq!(
+            scheduler.calls,
+            vec![format!("/Query /TN {name}"), format!("/Run /TN {name}")]
+        );
         scheduler.calls.clear();
-        assert_eq!(remove_login_autostart_with(&f.env(), &mut scheduler), Ok(false));
+        assert_eq!(
+            remove_login_autostart_with(&f.env(), &mut scheduler),
+            Ok(false)
+        );
         assert!(scheduler.mutations().is_empty(), "{:?}", scheduler.calls);
 
         // An Alive or Unknown owner is never run, opted out or not.
         let mut scheduler = FakeScheduler::default().with_task(name, &registered);
-        assert_eq!(ensure_with(&f.env(), &staged, &mut scheduler, false, false), Ok(false));
+        assert_eq!(
+            ensure_with(&f.env(), &staged, &mut scheduler, false, false),
+            Ok(false)
+        );
         assert!(scheduler.mutations().is_empty(), "{:?}", scheduler.calls);
     }
 
@@ -1937,12 +2128,18 @@ mod tests {
     fn the_legacy_task_is_not_a_generation() {
         let f = Fixture::new();
         let new = f.staged("v2-00000002");
-        write_task_xml(&f.xml_path("Ferryx\\Daemon"), "<Task><LogonTrigger/></Task>").unwrap();
+        write_task_xml(
+            &f.xml_path("Ferryx\\Daemon"),
+            "<Task><LogonTrigger/></Task>",
+        )
+        .unwrap();
         let mut scheduler = FakeScheduler::default().with_task("Ferryx\\Daemon", "x");
         register_for_login_with(&f.env(), &new, &mut scheduler).unwrap();
         assert!(
-            !scheduler.calls.iter().any(|call| call.contains("Ferryx\\Daemon ")
-                || call.ends_with("Ferryx\\Daemon")),
+            !scheduler
+                .calls
+                .iter()
+                .any(|call| call.contains("Ferryx\\Daemon ") || call.ends_with("Ferryx\\Daemon")),
             "the legacy task is the migration's (todo 14): {:?}",
             scheduler.calls
         );
@@ -1965,7 +2162,10 @@ mod tests {
     fn assert_never_ends(calls: &[String]) {
         for call in calls {
             assert!(!call.starts_with("/End"), "forbidden schtasks call {call}");
-            assert!(!call.starts_with("/Run"), "the migration never starts a task: {call}");
+            assert!(
+                !call.starts_with("/Run"),
+                "the migration never starts a task: {call}"
+            );
         }
     }
 
@@ -1977,21 +2177,45 @@ mod tests {
         let f = Fixture::new();
         let (name, xml) = install_legacy_task(&f);
         let mut scheduler = FakeScheduler::default().with_task(&name, &xml);
-        assert_eq!(migrate_legacy_task_with(&f.env(), &mut scheduler, false), Ok(true));
+        assert_eq!(
+            migrate_legacy_task_with(&f.env(), &mut scheduler, false),
+            Ok(true)
+        );
         assert_eq!(scheduler.calls.len(), 2, "{:?}", scheduler.calls);
         assert_eq!(scheduler.calls[0], format!("/Query /TN {name} /XML"));
         assert!(scheduler.calls[1].starts_with(&format!("/Create /TN {name} /XML ")));
         assert!(scheduler.calls[1].ends_with(" /F"));
-        assert!(!scheduler.calls.iter().any(|call| call.starts_with("/Delete")), "{:?}", scheduler.calls);
+        assert!(
+            !scheduler
+                .calls
+                .iter()
+                .any(|call| call.starts_with("/Delete")),
+            "{:?}",
+            scheduler.calls
+        );
         assert_never_ends(&scheduler.calls);
         let registered = scheduler.registered.get(&name).unwrap().clone();
         assert!(!has_logon_trigger(&registered), "{registered}");
-        assert_eq!(task_command(&registered), task_command(&xml), "only the trigger changes");
-        assert!(f.xml_path(&name).exists(), "the legacy task stays registered");
+        assert_eq!(
+            task_command(&registered),
+            task_command(&xml),
+            "only the trigger changes"
+        );
+        assert!(
+            f.xml_path(&name).exists(),
+            "the legacy task stays registered"
+        );
 
         scheduler.calls.clear();
-        assert_eq!(migrate_legacy_task_with(&f.env(), &mut scheduler, false), Ok(false));
-        assert!(scheduler.calls.is_empty(), "the second run issues nothing: {:?}", scheduler.calls);
+        assert_eq!(
+            migrate_legacy_task_with(&f.env(), &mut scheduler, false),
+            Ok(false)
+        );
+        assert!(
+            scheduler.calls.is_empty(),
+            "the second run issues nothing: {:?}",
+            scheduler.calls
+        );
     }
 
     /// Todo 14: an Absent legacy owner's `Ready` task is deleted once and its record removed; the
@@ -2003,7 +2227,10 @@ mod tests {
         let mut scheduler = FakeScheduler::default()
             .with_task(&name, &xml)
             .with_state("Ready");
-        assert_eq!(migrate_legacy_task_with(&f.env(), &mut scheduler, true), Ok(true));
+        assert_eq!(
+            migrate_legacy_task_with(&f.env(), &mut scheduler, true),
+            Ok(true)
+        );
         assert_eq!(
             scheduler.calls,
             vec![
@@ -2016,12 +2243,22 @@ mod tests {
         assert!(!f.xml_path(&name).exists());
 
         scheduler.calls.clear();
-        assert_eq!(migrate_legacy_task_with(&f.env(), &mut scheduler, true), Ok(false));
-        assert!(scheduler.calls.is_empty(), "the second run issues nothing: {:?}", scheduler.calls);
+        assert_eq!(
+            migrate_legacy_task_with(&f.env(), &mut scheduler, true),
+            Ok(false)
+        );
+        assert!(
+            scheduler.calls.is_empty(),
+            "the second run issues nothing: {:?}",
+            scheduler.calls
+        );
 
         let (_, _) = install_legacy_task(&f);
         let mut gone = FakeScheduler::default();
-        assert_eq!(migrate_legacy_task_with(&f.env(), &mut gone, true), Ok(true));
+        assert_eq!(
+            migrate_legacy_task_with(&f.env(), &mut gone, true),
+            Ok(true)
+        );
         assert_eq!(gone.calls, vec![format!("/Query /TN {name}")]);
         assert!(!f.xml_path(&name).exists());
     }
@@ -2036,25 +2273,42 @@ mod tests {
             let (name, xml) = install_legacy_task(&f);
             let mut scheduler = FakeScheduler::default().with_task(&name, &xml);
             scheduler.state = state.map(str::to_string);
-            assert_eq!(migrate_legacy_task_with(&f.env(), &mut scheduler, true), Ok(true), "{state:?}");
+            assert_eq!(
+                migrate_legacy_task_with(&f.env(), &mut scheduler, true),
+                Ok(true),
+                "{state:?}"
+            );
             assert_eq!(scheduler.calls.len(), 4, "{state:?}: {:?}", scheduler.calls);
             assert_eq!(scheduler.calls[0], format!("/Query /TN {name}"));
             assert_eq!(scheduler.calls[1], format!("/Query /TN {name} State"));
             assert_eq!(scheduler.calls[2], format!("/Query /TN {name} /XML"));
             assert!(scheduler.calls[3].starts_with(&format!("/Create /TN {name} /XML ")));
             assert!(
-                !scheduler.calls.iter().any(|call| call.starts_with("/Delete")),
+                !scheduler
+                    .calls
+                    .iter()
+                    .any(|call| call.starts_with("/Delete")),
                 "{state:?}: {:?}",
                 scheduler.calls
             );
             assert_never_ends(&scheduler.calls);
             let registered = scheduler.registered.get(&name).unwrap().clone();
             assert!(!has_logon_trigger(&registered), "{registered}");
-            assert!(f.xml_path(&name).exists(), "the legacy task stays registered");
+            assert!(
+                f.xml_path(&name).exists(),
+                "the legacy task stays registered"
+            );
 
             scheduler.calls.clear();
-            assert_eq!(migrate_legacy_task_with(&f.env(), &mut scheduler, true), Ok(false));
-            assert!(scheduler.mutations().is_empty(), "{state:?}: {:?}", scheduler.calls);
+            assert_eq!(
+                migrate_legacy_task_with(&f.env(), &mut scheduler, true),
+                Ok(false)
+            );
+            assert!(
+                scheduler.mutations().is_empty(),
+                "{state:?}: {:?}",
+                scheduler.calls
+            );
         }
     }
 
@@ -2063,8 +2317,16 @@ mod tests {
         let f = Fixture::new();
         let old = f.staged_legacy("v1-00000001");
         let new = f.staged("v2-00000002");
-        write_task_xml(&f.xml_path("Ferryx\\Daemon-v1-00000001"), &f.definition(&old)).unwrap();
-        write_task_xml(&f.xml_path("Ferryx\\Daemon-v2-00000002"), &f.definition(&new)).unwrap();
+        write_task_xml(
+            &f.xml_path("Ferryx\\Daemon-v1-00000001"),
+            &f.definition(&old),
+        )
+        .unwrap();
+        write_task_xml(
+            &f.xml_path("Ferryx\\Daemon-v2-00000002"),
+            &f.definition(&new),
+        )
+        .unwrap();
         let mut found = registered_executables(&f.env());
         found.sort();
         assert_eq!(found, vec![old.executable.clone(), new.executable.clone()]);
@@ -2077,13 +2339,18 @@ mod tests {
         assert_eq!(staged_daemon_executable(&staged, root), Ok(staged.clone()));
         assert_eq!(generation_key_of(&staged).as_deref(), Some("v1-00000001"));
         let legacy_staged = root.join("v1-00000001").join("ferryx.exe");
-        assert_eq!(staged_daemon_executable(&legacy_staged, root), Ok(legacy_staged.clone()));
-        assert_eq!(generation_key_of(&legacy_staged).as_deref(), Some("v1-00000001"));
-        assert!(staged_daemon_executable(
-            Path::new(r"C:\Program Files\Ferryx\ferryx.exe"),
-            root
-        )
-        .is_err());
+        assert_eq!(
+            staged_daemon_executable(&legacy_staged, root),
+            Ok(legacy_staged.clone())
+        );
+        assert_eq!(
+            generation_key_of(&legacy_staged).as_deref(),
+            Some("v1-00000001")
+        );
+        assert!(
+            staged_daemon_executable(Path::new(r"C:\Program Files\Ferryx\ferryx.exe"), root)
+                .is_err()
+        );
         assert!(staged_daemon_executable(&root.join("ferryx-daemon.exe"), root).is_err());
         assert!(staged_daemon_executable(&root.join("ferryx.exe"), root).is_err());
     }
@@ -2092,11 +2359,23 @@ mod tests {
     fn retirement_marker_must_name_the_exited_pid() {
         assert_eq!(
             retirement_marker_names(Some("v1-00000001"), 7),
-            vec!["retired-v1-00000001.json".to_string(), "retired-7.json".to_string()]
+            vec![
+                "retired-v1-00000001.json".to_string(),
+                "retired-7.json".to_string()
+            ]
         );
-        assert_eq!(retirement_marker_names(None, 7), vec!["retired-7.json".to_string()]);
-        assert!(marker_names_pid(r#"{"pid":7,"reason":"control-v1 Shutdown"}"#, 7));
-        assert!(!marker_names_pid(r#"{"pid":8}"#, 7), "an earlier daemon's marker");
+        assert_eq!(
+            retirement_marker_names(None, 7),
+            vec!["retired-7.json".to_string()]
+        );
+        assert!(marker_names_pid(
+            r#"{"pid":7,"reason":"control-v1 Shutdown"}"#,
+            7
+        ));
+        assert!(
+            !marker_names_pid(r#"{"pid":8}"#, 7),
+            "an earlier daemon's marker"
+        );
         assert!(!marker_names_pid("not json", 7));
     }
 
@@ -2188,7 +2467,11 @@ mod tests {
         };
         assert_eq!(run_watchdog_with(&mut host), 0);
         assert_eq!(host.spawns, 1);
-        assert_eq!(host.successors.len(), 1, "no successor wait after a retirement");
+        assert_eq!(
+            host.successors.len(),
+            1,
+            "no successor wait after a retirement"
+        );
     }
 
     #[test]
@@ -2200,7 +2483,11 @@ mod tests {
         };
         assert_eq!(run_watchdog_with(&mut host), 0);
         assert_eq!(host.spawns, 1, "the successor is followed, not respawned");
-        assert!(host.log.iter().any(|line| line.contains("Follow(555)")), "{:?}", host.log);
+        assert!(
+            host.log.iter().any(|line| line.contains("Follow(555)")),
+            "{:?}",
+            host.log
+        );
     }
 
     #[test]
@@ -2244,7 +2531,10 @@ mod tests {
         let own = Probe(std::process::id());
         assert_eq!(IgnoreOwnPendingStart(&own).read_starting(), Ok(None));
         let other = Probe(std::process::id().wrapping_add(1));
-        assert!(IgnoreOwnPendingStart(&other).read_starting().unwrap().is_some());
+        assert!(IgnoreOwnPendingStart(&other)
+            .read_starting()
+            .unwrap()
+            .is_some());
     }
 
     /// maho-win only (run with --ignored): the running instance of an older generation's task
@@ -2289,8 +2579,13 @@ mod tests {
             &format!("-NoProfile -WindowStyle Hidden -Command \"{script}\""),
         );
         let mut scheduler = SystemScheduler;
-        import_definition(&mut scheduler, &name, &task_xml_path(&env, &name).unwrap(), &xml)
-            .unwrap();
+        import_definition(
+            &mut scheduler,
+            &name,
+            &task_xml_path(&env, &name).unwrap(),
+            &xml,
+        )
+        .unwrap();
         let _task = QaTask(name.clone());
         assert_eq!(scheduler.run(&["/Run", "/TN", &name]), Ok(true));
 
@@ -2302,7 +2597,9 @@ mod tests {
             .recv_timeout(Duration::from_secs(30))
             .expect("the QA task never connected")
             .expect("accepting the QA task's connection failed");
-        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let mut text = String::new();
         std::io::Read::read_to_string(&mut stream, &mut text)
             .expect("the QA task never sent its pid");
@@ -2312,7 +2609,10 @@ mod tests {
 
         assert_eq!(remove_logon_trigger(&env, &mut scheduler, &name), Ok(true));
 
-        let registered = scheduler.query_xml(&name).unwrap().expect("task still registered");
+        let registered = scheduler
+            .query_xml(&name)
+            .unwrap()
+            .expect("task still registered");
         assert!(!has_logon_trigger(&registered), "{registered}");
         assert_eq!(
             crate::daemon::owner_admission::process_start_time(pid),

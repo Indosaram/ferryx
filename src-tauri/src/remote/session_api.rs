@@ -30,9 +30,9 @@ pub(super) fn failure(code: &str, request: &str) -> Response {
         | "PARENT_SESSION_MISMATCH"
         | "AGENT_SESSION_CONFLICT"
         | "AGENT_CONTINUE_CONFLICT" => 409,
-        "AGENT_RESUME_UNSUPPORTED"
-        | "AGENT_CONTINUE_UNSUPPORTED"
-        | "MACHINE_OWNER_UNSUPPORTED" => 422,
+        "AGENT_RESUME_UNSUPPORTED" | "AGENT_CONTINUE_UNSUPPORTED" | "MACHINE_OWNER_UNSUPPORTED" => {
+            422
+        }
         "CAPACITY_EXCEEDED" => 429,
         "MACHINE_SERVICE_UNAVAILABLE" | "HOST_UNAVAILABLE" => 503,
         "TIMEOUT" => 504,
@@ -62,16 +62,22 @@ fn json(status: u16, value: impl serde::Serialize) -> Response {
 }
 fn replay(record: super::machine_operation_journal::Record) -> Response {
     match record.operation {
-        Operation::Completed { request_id, outcome } => match *outcome {
+        Operation::Completed {
+            request_id,
+            outcome,
+        } => match *outcome {
             OperationOutcome::Session { session } => json(record.status, session),
             OperationOutcome::NoContent => {
                 (StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response()
             }
             OperationOutcome::Error { error } => json(record.status, ErrorEnvelope { error }),
-            outcome => json(record.status, Operation::Completed {
-                request_id,
-                outcome: Box::new(outcome),
-            }),
+            outcome => json(
+                record.status,
+                Operation::Completed {
+                    request_id,
+                    outcome: Box::new(outcome),
+                },
+            ),
         },
         Operation::OutcomeUnknown { request_id } => {
             failure("OPERATION_OUTCOME_UNKNOWN", &request_id)
@@ -228,10 +234,10 @@ async fn mutation(
         let auth_state = state.clone();
         let auth_headers = headers.clone();
         let device = crate::ipc::run_blocking(move || {
-            Ok(super::server::authenticate_machine_request(
-                &auth_state,
-                &auth_headers,
-            ).map_err(|response| *response))
+            Ok(
+                super::server::authenticate_machine_request(&auth_state, &auth_headers)
+                    .map_err(|response| *response),
+            )
         })
         .await
         .map_err(|_| failure("MACHINE_SERVICE_UNAVAILABLE", &id))??;
@@ -471,7 +477,10 @@ async fn read(
                     .filter(|requested| *requested != 0 && *requested <= epoch.0)
                     .map(crate::scoped_contracts::Epoch)
                     .unwrap_or(epoch);
-                json(200, sessions.machine_detail_routed(&path, detail_epoch).await?)
+                json(
+                    200,
+                    sessions.machine_detail_routed(&path, detail_epoch).await?,
+                )
             }
             None => {
                 let mut rows = sessions.machine_sessions_routed(epoch).await?;
@@ -526,7 +535,13 @@ mod tests {
             "mode": "resume"
         })))
         .expect("claude resume");
-        assert!(matches!(ok.startup, Startup::AgentContinue { mode: crate::daemon::protocol::ContinueMode::Resume, .. }));
+        assert!(matches!(
+            ok.startup,
+            Startup::AgentContinue {
+                mode: crate::daemon::protocol::ContinueMode::Resume,
+                ..
+            }
+        ));
 
         let fork = decode_create(&body(serde_json::json!({
             "kind": "agentContinue",
@@ -535,7 +550,13 @@ mod tests {
             "mode": "fork"
         })))
         .expect("codex fork");
-        assert!(matches!(fork.startup, Startup::AgentContinue { mode: crate::daemon::protocol::ContinueMode::Fork, .. }));
+        assert!(matches!(
+            fork.startup,
+            Startup::AgentContinue {
+                mode: crate::daemon::protocol::ContinueMode::Fork,
+                ..
+            }
+        ));
 
         for extra in ["argv", "args", "command"] {
             let mut startup = serde_json::json!({
@@ -545,7 +566,11 @@ mod tests {
                 "mode": "fork"
             });
             startup[extra] = serde_json::json!(["rm", "-rf", "/"]);
-            assert_eq!(decode_create(&body(startup)).unwrap_err(), "INVALID_REQUEST", "{extra}");
+            assert_eq!(
+                decode_create(&body(startup)).unwrap_err(),
+                "INVALID_REQUEST",
+                "{extra}"
+            );
         }
         assert_eq!(
             decode_create(&body(serde_json::json!({

@@ -3,12 +3,12 @@ use std::ffi::{CStr, CString};
 use std::sync::mpsc;
 use std::time::Duration;
 
-#[path = "calendar_upgrade_tests.rs"]
-mod upgrade;
 #[path = "calendar_date_wire_tests.rs"]
 mod date_wire;
 #[path = "calendar_reply_boundary_tests.rs"]
 mod reply_boundary;
+#[path = "calendar_upgrade_tests.rs"]
+mod upgrade;
 
 unsafe extern "C" fn capture(ok: bool, payload: *const c_char, data: *mut c_void) {
     let sender = unsafe { Box::from_raw(data.cast::<mpsc::Sender<(bool, Vec<u8>)>>()) };
@@ -160,7 +160,8 @@ fn cc10_missing_credentials_retains_durable_rsvp_intent() {
     let event = f.import("DTSTART:20260905T100000Z");
     let _result = f.rsvp(&event);
     let db = f.ctx.pool.get().unwrap();
-    let pending = ferryx_mail_core::services::offline_queue::list_pending_mutations(&db, "acc1").unwrap();
+    let pending =
+        ferryx_mail_core::services::offline_queue::list_pending_mutations(&db, "acc1").unwrap();
     assert_eq!(pending.len(), 1, "delivery failure lost recovery intent");
     assert_eq!(
         pending[0].calendar_event_id.as_deref(),

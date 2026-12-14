@@ -128,10 +128,7 @@ pub async fn restore_snapshot(
         let in_tree_entries =
             split_z(&index.run(&root, &["ls-tree", "-r", "--name-only", "-z", &tree_oid])?);
         let in_tree: HashSet<&str> = in_tree_entries.iter().map(String::as_str).collect();
-        let present = split_z(&index.run(
-            &root,
-            &["ls-files", "-co", "--exclude-standard", "-z"],
-        )?);
+        let present = split_z(&index.run(&root, &["ls-files", "-co", "--exclude-standard", "-z"])?);
 
         let mut remove_errors = Vec::new();
         for relative in &present {
@@ -375,17 +372,26 @@ mod tests {
             next_sequence()
         ));
         std::fs::create_dir_all(&plain).expect("plain dir");
-        assert!(!supports_revert(&plain), "a plain temp dir is not a worktree");
+        assert!(
+            !supports_revert(&plain),
+            "a plain temp dir is not a worktree"
+        );
         let _ = std::fs::remove_dir_all(&plain);
 
         let repo = Repo::new();
         assert!(supports_revert(&repo.dir));
         let nested = repo.dir.join("a/b/c");
         std::fs::create_dir_all(&nested).expect("nested");
-        assert!(supports_revert(&nested), "a subdirectory resolves to its worktree");
+        assert!(
+            supports_revert(&nested),
+            "a subdirectory resolves to its worktree"
+        );
 
         let missing = repo.dir.join("does/not/exist");
-        assert!(!supports_revert(&missing), "a path that is not a dir is refused");
+        assert!(
+            !supports_revert(&missing),
+            "a path that is not a dir is refused"
+        );
     }
 
     #[test]
@@ -403,7 +409,10 @@ mod tests {
             repo.dir.join("linked/.git").is_file(),
             "a linked worktree has a .git file"
         );
-        assert!(supports_revert(&linked), "a linked worktree is snapshottable");
+        assert!(
+            supports_revert(&linked),
+            "a linked worktree is snapshottable"
+        );
 
         let bare = std::env::temp_dir().join(format!(
             "ferryx-revert-bare-{}-{}",
@@ -459,10 +468,20 @@ mod tests {
         let index_before = repo.git(&["ls-files", "-s"]);
         let stash_before = repo.git(&["stash", "list"]);
 
-        restore_snapshot(&repo.dir, &snapshot).await.expect("restore");
+        restore_snapshot(&repo.dir, &snapshot)
+            .await
+            .expect("restore");
 
-        assert_eq!(repo.read("tracked.txt"), "before\n", "a modified file is restored");
-        assert_eq!(repo.read("doomed.txt"), "still here\n", "a deleted file is restored");
+        assert_eq!(
+            repo.read("tracked.txt"),
+            "before\n",
+            "a modified file is restored"
+        );
+        assert_eq!(
+            repo.read("doomed.txt"),
+            "still here\n",
+            "a deleted file is restored"
+        );
         assert!(
             !repo.exists("created/nested/new.txt"),
             "a file created after the snapshot is removed"
@@ -471,19 +490,44 @@ mod tests {
             !repo.exists("created"),
             "the empty directory the delete leaves is pruned"
         );
-        assert_eq!(repo.read("ignored.txt"), "keep me\n", "an ignored file survives");
-        assert_eq!(repo.read("build/artifact.bin"), "keep me too\n", "an ignored tree survives");
-        assert_eq!(repo.git(&["rev-parse", "HEAD"]), head_before, "HEAD is untouched");
-        assert_eq!(repo.git(&["ls-files", "-s"]), index_before, "the real index is untouched");
-        assert_eq!(repo.git(&["stash", "list"]), stash_before, "the stash list is untouched");
+        assert_eq!(
+            repo.read("ignored.txt"),
+            "keep me\n",
+            "an ignored file survives"
+        );
+        assert_eq!(
+            repo.read("build/artifact.bin"),
+            "keep me too\n",
+            "an ignored tree survives"
+        );
+        assert_eq!(
+            repo.git(&["rev-parse", "HEAD"]),
+            head_before,
+            "HEAD is untouched"
+        );
+        assert_eq!(
+            repo.git(&["ls-files", "-s"]),
+            index_before,
+            "the real index is untouched"
+        );
+        assert_eq!(
+            repo.git(&["stash", "list"]),
+            stash_before,
+            "the stash list is untouched"
+        );
     }
 
     #[tokio::test]
     async fn restore_leaves_a_gitignored_file_created_after_the_snapshot_alone() {
         let repo = Repo::new();
-        let snapshot = capture_snapshot(&repo.dir).await.expect("capture").expect("tree");
+        let snapshot = capture_snapshot(&repo.dir)
+            .await
+            .expect("capture")
+            .expect("tree");
         repo.write("ignored.txt", "written during the turn\n");
-        restore_snapshot(&repo.dir, &snapshot).await.expect("restore");
+        restore_snapshot(&repo.dir, &snapshot)
+            .await
+            .expect("restore");
         assert_eq!(
             repo.read("ignored.txt"),
             "written during the turn\n",
@@ -495,9 +539,14 @@ mod tests {
     async fn a_snapshot_of_a_dirty_worktree_restores_the_dirty_state() {
         let repo = Repo::new();
         repo.write("tracked.txt", "uncommitted edit\n");
-        let snapshot = capture_snapshot(&repo.dir).await.expect("capture").expect("tree");
+        let snapshot = capture_snapshot(&repo.dir)
+            .await
+            .expect("capture")
+            .expect("tree");
         repo.write("tracked.txt", "a later edit\n");
-        restore_snapshot(&repo.dir, &snapshot).await.expect("restore");
+        restore_snapshot(&repo.dir, &snapshot)
+            .await
+            .expect("restore");
         assert_eq!(
             repo.read("tracked.txt"),
             "uncommitted edit\n",
@@ -511,10 +560,15 @@ mod tests {
         repo.git(&["config", "core.autocrlf", "true"]);
         repo.write("lf.txt", "line one\nline two\n");
         repo.write("crlf.txt", "line one\r\nline two\r\n");
-        let snapshot = capture_snapshot(&repo.dir).await.expect("capture").expect("tree");
+        let snapshot = capture_snapshot(&repo.dir)
+            .await
+            .expect("capture")
+            .expect("tree");
         repo.write("lf.txt", "changed\n");
         repo.write("crlf.txt", "changed\r\n");
-        restore_snapshot(&repo.dir, &snapshot).await.expect("restore");
+        restore_snapshot(&repo.dir, &snapshot)
+            .await
+            .expect("restore");
         assert_eq!(repo.read("lf.txt"), "line one\nline two\n");
         assert_eq!(repo.read("crlf.txt"), "line one\r\nline two\r\n");
     }
@@ -530,12 +584,17 @@ mod tests {
             "0123456789012345678901234567890123456789; rm -rf /",
             "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
         ] {
-            let snapshot = TurnSnapshot { tree_oid: bad.to_string() };
+            let snapshot = TurnSnapshot {
+                tree_oid: bad.to_string(),
+            };
             let error = restore_snapshot(&repo.dir, &snapshot)
                 .await
                 .expect_err("an invalid tree id is refused");
             assert_eq!(error.code(), "INVALID_REQUEST", "{bad:?} must be refused");
-            assert!(repo.exists("tracked.txt"), "nothing was deleted for {bad:?}");
+            assert!(
+                repo.exists("tracked.txt"),
+                "nothing was deleted for {bad:?}"
+            );
         }
     }
 
@@ -559,7 +618,10 @@ mod tests {
         let index_before = std::fs::read(repo.dir.join(".git/index")).expect("real index");
         let _ = capture_snapshot(&repo.dir).await.expect("capture");
         let index_after = std::fs::read(repo.dir.join(".git/index")).expect("real index");
-        assert_eq!(index_before, index_after, "the real .git/index is byte-identical");
+        assert_eq!(
+            index_before, index_after,
+            "the real .git/index is byte-identical"
+        );
         assert_eq!(repo.git(&["stash", "list"]), "", "no stash was created");
     }
 
@@ -586,14 +648,23 @@ mod tests {
         repo.git(&["add", "-A"]);
         repo.git(&["commit", "-q", "-m", "sub"]);
 
-        let snap = capture_snapshot(&sub).await.expect("capture").expect("tree");
+        let snap = capture_snapshot(&sub)
+            .await
+            .expect("capture")
+            .expect("tree");
         repo.write("root.txt", "after-root");
         repo.write("packages/app/sub.txt", "after-sub");
         repo.write("packages/app/extra.txt", "extra");
 
         restore_snapshot(&sub, &snap).await.expect("restore");
-        assert_eq!(std::fs::read_to_string(repo.dir.join("root.txt")).unwrap(), "before-root");
-        assert_eq!(std::fs::read_to_string(sub.join("sub.txt")).unwrap(), "before-sub");
+        assert_eq!(
+            std::fs::read_to_string(repo.dir.join("root.txt")).unwrap(),
+            "before-root"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sub.join("sub.txt")).unwrap(),
+            "before-sub"
+        );
         assert!(!sub.join("extra.txt").exists());
         assert!(safe_join(&repo.dir, "sub/.git/config").is_none());
     }
@@ -601,7 +672,10 @@ mod tests {
     #[test]
     fn safe_join_refuses_escapes_and_the_git_directory() {
         let root = Path::new("/work");
-        assert_eq!(safe_join(root, "a/b.txt"), Some(PathBuf::from("/work/a/b.txt")));
+        assert_eq!(
+            safe_join(root, "a/b.txt"),
+            Some(PathBuf::from("/work/a/b.txt"))
+        );
         assert_eq!(safe_join(root, "../etc/passwd"), None);
         assert_eq!(safe_join(root, "/etc/passwd"), None);
         assert_eq!(safe_join(root, ".git/config"), None);

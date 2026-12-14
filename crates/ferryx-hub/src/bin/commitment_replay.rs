@@ -57,7 +57,11 @@ fn parse_kst(kst: &str) -> Option<DateTime<Utc>> {
     };
     let local = date.and_hms_opt(hour, minute, second)?;
     let kst = FixedOffset::east_opt(9 * 3600)?;
-    Some(kst.from_local_datetime(&local).single()?.with_timezone(&Utc))
+    Some(
+        kst.from_local_datetime(&local)
+            .single()?
+            .with_timezone(&Utc),
+    )
 }
 
 fn stamp(at: DateTime<Utc>) -> String {
@@ -70,7 +74,8 @@ fn fail(message: String) -> ! {
 }
 
 fn load_rows(path: &str) -> Vec<AuditRow> {
-    let raw = std::fs::read_to_string(path).unwrap_or_else(|error| fail(format!("{path}: {error}")));
+    let raw =
+        std::fs::read_to_string(path).unwrap_or_else(|error| fail(format!("{path}: {error}")));
     let mut rows = Vec::new();
     for (number, line) in raw.lines().enumerate() {
         if line.trim().is_empty() {
@@ -78,7 +83,13 @@ fn load_rows(path: &str) -> Vec<AuditRow> {
         }
         let value: Value = serde_json::from_str(line)
             .unwrap_or_else(|error| fail(format!("{path}:{}: {error}", number + 1)));
-        let field = |name: &str| value.get(name).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let field = |name: &str| {
+            value
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
         let i = value
             .get("i")
             .and_then(Value::as_u64)
@@ -109,15 +120,22 @@ fn load_rows(path: &str) -> Vec<AuditRow> {
 
 /// `promise row -> fulfilling row` (`None` = never fulfilled).
 fn load_pairs(path: &str) -> BTreeMap<u32, Option<u32>> {
-    let raw = std::fs::read_to_string(path).unwrap_or_else(|error| fail(format!("{path}: {error}")));
-    let value: Value = serde_json::from_str(&raw).unwrap_or_else(|error| fail(format!("{path}: {error}")));
-    let row = |value: Option<&Value>| value.and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+    let raw =
+        std::fs::read_to_string(path).unwrap_or_else(|error| fail(format!("{path}: {error}")));
+    let value: Value =
+        serde_json::from_str(&raw).unwrap_or_else(|error| fail(format!("{path}: {error}")));
+    let row = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+    };
     value
         .as_array()
         .unwrap_or_else(|| fail(format!("{path}: expected an array")))
         .iter()
         .map(|entry| {
-            let promise = row(entry.get("i")).unwrap_or_else(|| fail(format!("{path}: entry without i")));
+            let promise =
+                row(entry.get("i")).unwrap_or_else(|| fail(format!("{path}: entry without i")));
             (promise, row(entry.get("fulfilled_by")))
         })
         .collect()
@@ -138,9 +156,16 @@ fn audit_judge(
         }
     }
     Judge::scripted(move |_, state, options| {
-        let row = *current.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let row = *current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if options.contains(&"promise") {
-            return if promises.contains(&row) { "promise" } else { "none" }.to_owned();
+            return if promises.contains(&row) {
+                "promise"
+            } else {
+                "none"
+            }
+            .to_owned();
         }
         let what = state
             .strip_prefix("promise:\n")
@@ -168,9 +193,12 @@ async fn main() {
     };
     let texts: HashMap<u32, String> = rows.iter().map(|row| (row.i, row.text.clone())).collect();
     let row_at: HashMap<u32, DateTime<Utc>> = rows.iter().map(|row| (row.i, row.at)).collect();
-    let row_of_ref: HashMap<String, u32> =
-        rows.iter().map(|row| (row.message_ref.clone(), row.i)).collect();
-    let sender_of: HashMap<u32, String> = rows.iter().map(|row| (row.i, row.sender.clone())).collect();
+    let row_of_ref: HashMap<String, u32> = rows
+        .iter()
+        .map(|row| (row.message_ref.clone(), row.i))
+        .collect();
+    let sender_of: HashMap<u32, String> =
+        rows.iter().map(|row| (row.i, row.sender.clone())).collect();
 
     let pool = ferryx_hub::storage::memory()
         .await
@@ -188,7 +216,9 @@ async fn main() {
         if row.sender != HUB_SENDER {
             continue;
         }
-        *current.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = row.i;
+        *current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = row.i;
         tracked_rows += 1;
         if let Err(error) = commitments::track(
             &pool,
@@ -229,7 +259,9 @@ async fn main() {
         let message_ref: String = entry.get("message_ref");
         let fulfilled_by: Option<String> = entry.get("fulfilled_by");
         let row = row_of_ref.get(&message_ref).copied();
-        let fulfilled_row = fulfilled_by.as_ref().and_then(|by| row_of_ref.get(by).copied());
+        let fulfilled_row = fulfilled_by
+            .as_ref()
+            .and_then(|by| row_of_ref.get(by).copied());
         let state: String = entry.get("state");
         if let Some(row) = row {
             row_of_commitment.insert(id.clone(), row);
@@ -305,7 +337,8 @@ async fn main() {
                 "ok": count == 1,
             })),
             Some(by) => {
-                let closed_right = matches!(&state, Some((state, Some(row))) if state == "fulfilled" && row == by);
+                let closed_right =
+                    matches!(&state, Some((state, Some(row))) if state == "fulfilled" && row == by);
                 if !closed_right {
                     fulfilment_mismatches.push(json!({
                         "row": promise,

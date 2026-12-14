@@ -63,10 +63,9 @@ const DEV_ORIGINS: &[&str] = &["http://127.0.0.1:5173", "http://localhost:5173"]
 /// not support. They are refused as `UnsupportedFormat` instead of being
 /// mis-decoded as text.
 const UNSUPPORTED_EXTENSIONS: &[&str] = &[
-    "heic", "heif", "avif", "tiff", "tif", "icns", "psd", "mkv", "avi", "wmv", "flv",
-    "mpg", "mpeg", "3gp", "zip", "gz",
-    "bz2", "xz", "tar", "7z", "rar", "exe", "dll", "so", "dylib", "wasm", "bin", "class", "jar",
-    "o", "a", "pyc", "woff", "woff2", "ttf", "otf",
+    "heic", "heif", "avif", "tiff", "tif", "icns", "psd", "mkv", "avi", "wmv", "flv", "mpg",
+    "mpeg", "3gp", "zip", "gz", "bz2", "xz", "tar", "7z", "rar", "exe", "dll", "so", "dylib",
+    "wasm", "bin", "class", "jar", "o", "a", "pyc", "woff", "woff2", "ttf", "otf",
 ];
 
 // ---------------------------------------------------------------- pure logic
@@ -182,10 +181,31 @@ pub fn is_explicit_classify_extension(name: &str) -> bool {
     let ext = extension_of(name);
     matches!(
         ext.as_str(),
-        "md" | "markdown" | "html" | "htm" | "xhtml"
-            | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg"
-            | "mp4" | "m4v" | "mov" | "webm" | "ogv"
-            | "mp3" | "m4a" | "wav" | "flac" | "aac" | "ogg" | "opus" | "oga"
+        "md" | "markdown"
+            | "html"
+            | "htm"
+            | "xhtml"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "svg"
+            | "mp4"
+            | "m4v"
+            | "mov"
+            | "webm"
+            | "ogv"
+            | "mp3"
+            | "m4a"
+            | "wav"
+            | "flac"
+            | "aac"
+            | "ogg"
+            | "opus"
+            | "oga"
             | "pdf"
     ) || UNSUPPORTED_EXTENSIONS.contains(&ext.as_str())
 }
@@ -437,7 +457,12 @@ fn decode_utf16(bytes: &[u8], convert: fn([u8; 2]) -> u16) -> Option<String> {
     if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| convert(*pair)).collect();
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| convert(*pair))
+        .collect();
     String::from_utf16(&units).ok()
 }
 
@@ -779,15 +804,16 @@ impl FilePreviewService {
         // discarded instead of revoking the newer preview.
         let epoch = self.begin_main_open(&slot);
         let opened =
-            crate::ipc::run_blocking(move || open_blocking(&path, cwd.as_deref(), line, col))
-                .await;
+            crate::ipc::run_blocking(move || open_blocking(&path, cwd.as_deref(), line, col)).await;
         let opened = match opened {
             Ok(opened) => opened,
             Err(error) => {
                 let mut registry = self.registry.lock();
                 if registry.windows.get(&slot).is_some_and(|owner| {
-                    owner.epoch == epoch && owner.main.is_none()
-                        && owner.children.is_empty() && owner.pending_children == 0
+                    owner.epoch == epoch
+                        && owner.main.is_none()
+                        && owner.children.is_empty()
+                        && owner.pending_children == 0
                 }) {
                     registry.windows.remove(&slot);
                 }
@@ -899,7 +925,9 @@ impl FilePreviewService {
             if !window_owns_key(window_label, key) {
                 return None;
             }
-            if slot.main.as_deref() == Some(handle) || slot.children.iter().any(|child| child == handle) {
+            if slot.main.as_deref() == Some(handle)
+                || slot.children.iter().any(|child| child == handle)
+            {
                 Some(key.clone())
             } else {
                 None
@@ -969,7 +997,11 @@ impl FilePreviewService {
                         self.started_at.elapsed().as_millis() as u64,
                         Ordering::Relaxed,
                     );
-                    (record.resolved_path.clone(), record.byte_length, record.modified)
+                    (
+                        record.resolved_path.clone(),
+                        record.byte_length,
+                        record.modified,
+                    )
                 }
                 _ => {
                     return Err(preview_error(
@@ -990,7 +1022,8 @@ impl FilePreviewService {
             .windows
             .iter()
             .find_map(|(key, slot)| {
-                if window_owns_key(window_label, key) && slot.main.as_deref() == Some(parent_handle) {
+                if window_owns_key(window_label, key) && slot.main.as_deref() == Some(parent_handle)
+                {
                     Some(key.clone())
                 } else {
                     None
@@ -1418,7 +1451,11 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
     if let Some(rest) = text.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
-        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
             return PathBuf::from(rest);
         }
     }
@@ -1757,14 +1794,15 @@ fn resolve_contained_child(boundary: &ChildBoundary, relative: &str) -> Result<P
         return Err(outside_boundary(relative));
     }
     let candidate = boundary.dir.join(relative);
-    let canonical = canonical_path(&candidate).map_err(|error| match io_failure_reason(&error) {
-        FilePreviewErrorReason::MissingFile => preview_error(
-            FilePreviewErrorReason::MissingFile,
-            "this document reference does not exist",
-            Some(json!({ "displayName": relative })),
-        ),
-        _ => outside_boundary(relative),
-    })?;
+    let canonical =
+        canonical_path(&candidate).map_err(|error| match io_failure_reason(&error) {
+            FilePreviewErrorReason::MissingFile => preview_error(
+                FilePreviewErrorReason::MissingFile,
+                "this document reference does not exist",
+                Some(json!({ "displayName": relative })),
+            ),
+            _ => outside_boundary(relative),
+        })?;
     if !canonical.starts_with(&boundary.dir) {
         return Err(outside_boundary(relative));
     }
@@ -2016,7 +2054,10 @@ fn chunk_stream(
             if state.remaining == 0 {
                 return None;
             }
-            let record = state.permit.as_ref().map(|permit| Arc::clone(&permit.record))?;
+            let record = state
+                .permit
+                .as_ref()
+                .map(|permit| Arc::clone(&permit.record))?;
             if record.revoked.load(Ordering::SeqCst) {
                 state.permit.take();
                 return Some((
@@ -2252,7 +2293,11 @@ pub async fn cmd_file_preview_resolve<R: tauri::Runtime>(
         ));
     }
     crate::ipc::run_blocking(move || {
-        Ok(resolve_preview_target(&path, cwd.as_deref(), crate::ipc::file_link::home_dir()))
+        Ok(resolve_preview_target(
+            &path,
+            cwd.as_deref(),
+            crate::ipc::file_link::home_dir(),
+        ))
     })
     .await
 }

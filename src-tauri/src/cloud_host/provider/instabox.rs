@@ -106,13 +106,19 @@ impl InstaboxProvider {
     }
 
     pub fn with_meta(meta: Vec<(String, String)>) -> Self {
-        Self { meta, cli: PathBuf::from(EXE) }
+        Self {
+            meta,
+            cli: PathBuf::from(EXE),
+        }
     }
 
     /// A provider that spawns `cli` instead of the `instabox` on PATH.
     #[cfg(test)]
     fn with_cli(cli: impl Into<PathBuf>) -> Self {
-        Self { cli: cli.into(), ..Self::new() }
+        Self {
+            cli: cli.into(),
+            ..Self::new()
+        }
     }
 
     async fn run(&self, args: &[&str], timeout: Duration) -> Result<CliOutput, SandboxError> {
@@ -168,7 +174,10 @@ pub fn parse_get(stdout: &str) -> Result<SandboxInfo, SandboxError> {
             format!("instabox get --json did not return a JSON object: {error}"),
         )
     })?;
-    Ok(SandboxInfo { state: map_state(&row.state), error: None })
+    Ok(SandboxInfo {
+        state: map_state(&row.state),
+        error: None,
+    })
 }
 
 /// The sandbox's guest user, needed by `ssh_target` (`instabox ssh-config` also states it).
@@ -274,7 +283,9 @@ pub fn parse_ssh_config(text: &str) -> Result<SshTarget, SandboxError> {
             format!("`instabox ssh-config` output has no {what}"),
         )
     };
-    let host = hostname.or(alias).ok_or_else(|| missing("HostName or Host"))?;
+    let host = hostname
+        .or(alias)
+        .ok_or_else(|| missing("HostName or Host"))?;
     let user = user.ok_or_else(|| missing("User line"))?;
     let identity = identity.ok_or_else(|| missing("IdentityFile line"))?;
 
@@ -359,8 +370,9 @@ impl SandboxProvider for InstaboxProvider {
         match self.get(&request.name).await {
             Ok(_) => {
                 let listed = parse_list(&self.query(&["ls", "--json"]).await?)?;
-                if let Some(existing) =
-                    listed.into_iter().find(|row| row.name.as_deref() == Some(request.name.as_str()))
+                if let Some(existing) = listed
+                    .into_iter()
+                    .find(|row| row.name.as_deref() == Some(request.name.as_str()))
                 {
                     return Ok(existing.sandbox_id);
                 }
@@ -372,8 +384,12 @@ impl SandboxProvider for InstaboxProvider {
         let ttl = request.ttl_seconds.unwrap_or(DEFAULT_AUTO_SUSPEND_SECONDS);
         let auto_suspend = auto_suspend_arg(ttl);
 
-        let mut args: Vec<String> =
-            vec!["create".into(), "--name".into(), request.name.clone(), "--no-wait".into()];
+        let mut args: Vec<String> = vec![
+            "create".into(),
+            "--name".into(),
+            request.name.clone(),
+            "--no-wait".into(),
+        ];
         args.extend(["--auto-suspend".into(), auto_suspend]);
         for (key, value) in &self.meta {
             args.extend(["--meta".into(), format!("{key}={value}")]);
@@ -388,7 +404,13 @@ impl SandboxProvider for InstaboxProvider {
         // `create` prints `<name>: <state>` then the new sandbox id on the last line. Take the
         // id when it is there and fall back to the listing, since only the listing is a
         // documented shape (`ls --json`).
-        if let Some(id) = output.stdout.lines().map(str::trim).rev().find(|line| line.starts_with("m_")) {
+        if let Some(id) = output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .rev()
+            .find(|line| line.starts_with("m_"))
+        {
             return Ok(id.to_string());
         }
         let listed = parse_list(&self.query(&["ls", "--json"]).await?)?;
@@ -401,7 +423,10 @@ impl SandboxProvider for InstaboxProvider {
                     ErrorKind::Fatal,
                     PROVIDER,
                     "create_not_visible",
-                    format!("instabox created a sandbox but none is named {}", request.name),
+                    format!(
+                        "instabox created a sandbox but none is named {}",
+                        request.name
+                    ),
                 )
             })
     }
@@ -429,10 +454,17 @@ impl SandboxProvider for InstaboxProvider {
         self.mutate(&["rm", sandbox_id]).await
     }
 
-    async fn extend_ttl(&self, sandbox_id: &str, ttl_seconds: Option<u64>) -> Result<(), SandboxError> {
+    async fn extend_ttl(
+        &self,
+        sandbox_id: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Result<(), SandboxError> {
         // `0` clears the deadline (the sandbox then runs until it is stopped by hand).
-        let value = ttl_seconds.map(auto_suspend_arg).unwrap_or_else(|| "0".to_string());
-        self.mutate(&["auto-suspend", sandbox_id, value.as_str()]).await
+        let value = ttl_seconds
+            .map(auto_suspend_arg)
+            .unwrap_or_else(|| "0".to_string());
+        self.mutate(&["auto-suspend", sandbox_id, value.as_str()])
+            .await
     }
 
     async fn exec(
@@ -451,7 +483,10 @@ impl SandboxProvider for InstaboxProvider {
         let argv = exec_argv(sandbox_id, command, timeout_seconds);
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
         let output = self
-            .run(&args, Duration::from_secs(timeout_seconds.clamp(1, 600) + 30))
+            .run(
+                &args,
+                Duration::from_secs(timeout_seconds.clamp(1, 600) + 30),
+            )
             .await?;
         if !cli_run::succeeded(&output) && output.code.is_none() {
             return Err(cli_run::failure(PROVIDER, EXE, &output));
@@ -499,14 +534,16 @@ mod tests {
     use super::*;
 
     const LS_LIVE: &str = include_str!("../../../tests/fixtures/cloud_host/instabox/ls_live.json");
-    const GET_LIVE: &str = include_str!("../../../tests/fixtures/cloud_host/instabox/get_live.json");
+    const GET_LIVE: &str =
+        include_str!("../../../tests/fixtures/cloud_host/instabox/get_live.json");
     const SSH_CONFIG_LIVE: &str =
         include_str!("../../../tests/fixtures/cloud_host/instabox/ssh_config_live.txt");
     const QUOTA_ERROR_LIVE: &str =
         include_str!("../../../tests/fixtures/cloud_host/instabox/create_quota_error_live.txt");
     const UNAUTHENTICATED_LIVE: &str =
         include_str!("../../../tests/fixtures/cloud_host/instabox/unauthenticated_live.txt");
-    const USAGE_LIVE: &str = include_str!("../../../tests/fixtures/cloud_host/instabox/usage_live.json");
+    const USAGE_LIVE: &str =
+        include_str!("../../../tests/fixtures/cloud_host/instabox/usage_live.json");
 
     #[cfg(unix)]
     fn make_executable(script: &std::path::Path) {
@@ -614,7 +651,10 @@ mod tests {
                 .iter()
                 .find(|line| line.starts_with("exec\t"))
                 .unwrap_or_else(|| panic!("exec was never invoked; calls: {calls:?}"));
-            exec.split('\t').filter(|part| !part.is_empty()).map(str::to_string).collect()
+            exec.split('\t')
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect()
         }
     }
 
@@ -632,7 +672,10 @@ mod tests {
 
     #[test]
     fn live_get_fixture_reads_running_and_the_guest_user() {
-        assert_eq!(parse_get(GET_LIVE).expect("parse live get").state, SandboxState::Ready);
+        assert_eq!(
+            parse_get(GET_LIVE).expect("parse live get").state,
+            SandboxState::Ready
+        );
         assert_eq!(parse_guest_user(GET_LIVE).expect("guest user"), "indo");
     }
 
@@ -698,7 +741,11 @@ mod tests {
         };
         let error = cli_run::failure(PROVIDER, EXE, &output);
         assert_eq!(error.kind, ErrorKind::Conflict);
-        assert!(error.message.contains("quota_exceeded"), "{}", error.message);
+        assert!(
+            error.message.contains("quota_exceeded"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
@@ -708,7 +755,10 @@ mod tests {
             stderr: String::new(),
             code: Some(1),
         };
-        assert_eq!(cli_run::failure(PROVIDER, EXE, &output).kind, ErrorKind::Config);
+        assert_eq!(
+            cli_run::failure(PROVIDER, EXE, &output).kind,
+            ErrorKind::Config
+        );
     }
 
     #[test]
@@ -791,7 +841,11 @@ mod tests {
         assert_eq!(error.provider_code, "ssh_needs_running");
         // And the refused call left the machine exactly where it was.
         let after = provider.get(&id).await.expect("get");
-        assert_eq!(after.state, SandboxState::Stopped, "the guard must not wake the box");
+        assert_eq!(
+            after.state,
+            SandboxState::Stopped,
+            "the guard must not wake the box"
+        );
     }
 
     /// D2, at the CALL SITE: `exec()` really builds its argv through `exec_argv`, so the integer
@@ -859,7 +913,11 @@ mod tests {
             !calls.iter().any(|line| line.starts_with("ssh-config")),
             "the guard must refuse before `instabox ssh-config` can wake the box; calls: {calls:?}"
         );
-        assert_eq!(calls.len(), 1, "the guard makes exactly one CLI call (get): {calls:?}");
+        assert_eq!(
+            calls.len(),
+            1,
+            "the guard makes exactly one CLI call (get): {calls:?}"
+        );
         assert!(calls[0].starts_with("get\t"), "calls: {calls:?}");
     }
 
@@ -875,6 +933,9 @@ mod tests {
             .await
             .expect("a running machine has an ssh target");
         assert_eq!(target.host, "ssh.instabox.sh");
-        assert!(stub.calls().iter().any(|line| line.starts_with("ssh-config\t")));
+        assert!(stub
+            .calls()
+            .iter()
+            .any(|line| line.starts_with("ssh-config\t")));
     }
 }

@@ -12,10 +12,12 @@
 //! cancelled dialog (Chrome's exact `kUninstallCanceledError`) answers with
 //! `{"message":"cancelled"}`; every other error passes through.
 
-use super::{emit, same, EngineBrowserViewDelegate, EngineClient, EngineWindowDelegate, Key, QUITTING};
+use super::{
+    EngineBrowserViewDelegate, EngineClient, EngineWindowDelegate, Key, QUITTING, emit, same,
+};
 use cef::*;
-use ferryx_browser_engine_protocol::{is_extension_id, json_string, Event, ExtensionCall};
-use serde_json::{json, Value};
+use ferryx_browser_engine_protocol::{Event, ExtensionCall, is_extension_id, json_string};
+use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
@@ -105,7 +107,11 @@ fn failure(message: &str) -> String {
 }
 
 fn fail(id: u32, message: &str) {
-    emit(Event::Extensions { id, ok: false, result: failure(message) });
+    emit(Event::Extensions {
+        id,
+        ok: false,
+        result: failure(message),
+    });
 }
 
 /// The JS expression a call runs, or `None` for an invalid extension id.
@@ -114,10 +120,16 @@ fn body(call: &ExtensionCall) -> Option<String> {
     Some(match call {
         ExtensionCall::List => LIST_BODY.replace("__MAX_ICON_BYTES__", &MAX_ICON_BYTES.to_string()),
         ExtensionCall::SetEnabled { extension, enabled } => {
-            format!("chrome.management.setEnabled({}, {enabled})", checked(extension)?)
+            format!(
+                "chrome.management.setEnabled({}, {enabled})",
+                checked(extension)?
+            )
         }
         ExtensionCall::Remove { extension } => {
-            format!("chrome.management.uninstall({}, {{showConfirmDialog: false}})", checked(extension)?)
+            format!(
+                "chrome.management.uninstall({}, {{showConfirmDialog: false}})",
+                checked(extension)?
+            )
         }
         ExtensionCall::Pin { extension, pinned } => format!(
             "chrome.developerPrivate.updateExtensionConfiguration({{extensionId: {}, pinnedToToolbar: {pinned}}})",
@@ -161,7 +173,14 @@ fn answer(success: bool, raw: &[u8]) -> (bool, String) {
         return (false, failure("malformed devtools answer"));
     };
     if !success {
-        return (false, failure(value["message"].as_str().unwrap_or("the devtools call failed")));
+        return (
+            false,
+            failure(
+                value["message"]
+                    .as_str()
+                    .unwrap_or("the devtools call failed"),
+            ),
+        );
     }
     if let Some(details) = value.get("exceptionDetails") {
         let message = details["exception"]["description"]
@@ -170,21 +189,36 @@ fn answer(success: bool, raw: &[u8]) -> (bool, String) {
             .unwrap_or("the extensions page threw");
         return (false, failure(message));
     }
-    let Some(outcome) = value["result"]["value"].as_str().and_then(|text| serde_json::from_str::<Value>(text).ok())
+    let Some(outcome) = value["result"]["value"]
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
     else {
         return (false, failure("no answer from the extensions page"));
     };
     if outcome["ok"].as_bool() == Some(true) {
         (true, outcome["value"].to_string())
     } else {
-        let message = outcome["message"].as_str().unwrap_or("the extension change failed");
-        (false, failure(if is_uninstall_canceled(message) { "cancelled" } else { message }))
+        let message = outcome["message"]
+            .as_str()
+            .unwrap_or("the extension change failed");
+        (
+            false,
+            failure(if is_uninstall_canceled(message) {
+                "cancelled"
+            } else {
+                message
+            }),
+        )
     }
 }
 
 /// Whether `browser` is the hidden extensions page.
 pub(super) fn is_manager(browser: &mut Browser) -> bool {
-    MANAGER.with_borrow(|manager| manager.as_ref().is_some_and(|manager| same(&manager.view, browser)))
+    MANAGER.with_borrow(|manager| {
+        manager
+            .as_ref()
+            .is_some_and(|manager| same(&manager.view, browser))
+    })
 }
 
 /// Runs `call` now, or once the page has loaded (opening it on the first call).
@@ -223,7 +257,12 @@ fn open() -> bool {
     // Known before its window (and so its browser) exists, so the browser is never taken for
     // a stray Chrome window or a tab.
     MANAGER.with_borrow_mut(|manager| {
-        *manager = Some(Manager { view: view.clone(), window: None, ready: false, _registration: None });
+        *manager = Some(Manager {
+            view: view.clone(),
+            window: None,
+            ready: false,
+            _registration: None,
+        });
     });
     let mut window_delegate = EngineWindowDelegate::new(RefCell::new(Some(view)), Key::Manager);
     window_create_top_level(Some(&mut window_delegate));
@@ -298,7 +337,10 @@ fn manager_window() -> Option<Window> {
 /// Brings the page's window up on top so Chrome's remove dialog has a visible parent.
 fn show_window() {
     if let Some(window) = manager_window() {
-        window.center_window(Some(&Size { width: 960, height: 640 }));
+        window.center_window(Some(&Size {
+            width: 960,
+            height: 640,
+        }));
         window.show();
         window.activate();
         window.bring_to_top();
@@ -317,8 +359,13 @@ fn hide_window_when_idle() {
 
 /// Answers every queued and waiting call with `message` and forgets the page.
 fn fail_all(message: &str) {
-    let queued: Vec<u32> = QUEUE.with_borrow_mut(std::mem::take).into_iter().map(|(id, _)| id).collect();
-    let waiting: Vec<u32> = CALLS.with_borrow_mut(|calls| calls.drain().map(|(_, pending)| pending.id).collect());
+    let queued: Vec<u32> = QUEUE
+        .with_borrow_mut(std::mem::take)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let waiting: Vec<u32> =
+        CALLS.with_borrow_mut(|calls| calls.drain().map(|(_, pending)| pending.id).collect());
     for id in queued.into_iter().chain(waiting) {
         fail(id, message);
     }
@@ -335,7 +382,9 @@ pub(super) fn on_closed() {
 pub(super) fn take_view() -> Option<BrowserView> {
     QUEUE.with_borrow_mut(Vec::clear);
     CALLS.with_borrow_mut(HashMap::clear);
-    MANAGER.with_borrow_mut(Option::take).map(|manager| manager.view)
+    MANAGER
+        .with_borrow_mut(Option::take)
+        .map(|manager| manager.view)
 }
 
 wrap_dev_tools_message_observer! {
@@ -367,29 +416,54 @@ mod tests {
     const ID: &str = "cjpalhdlnbpafiamejdnhcphjbkeiagm";
 
     fn evaluated(value: &Value) -> Vec<u8> {
-        json!({ "result": { "type": "string", "value": value.to_string() } }).to_string().into_bytes()
+        json!({ "result": { "type": "string", "value": value.to_string() } })
+            .to_string()
+            .into_bytes()
     }
 
     #[test]
     fn scripts_name_the_extension_and_reject_bad_ids() {
-        let enable = script(&ExtensionCall::SetEnabled { extension: ID.into(), enabled: false }).unwrap();
+        let enable = script(&ExtensionCall::SetEnabled {
+            extension: ID.into(),
+            enabled: false,
+        })
+        .unwrap();
         assert!(enable.contains(&format!("chrome.management.setEnabled(\"{ID}\", false)")));
-        let pin = script(&ExtensionCall::Pin { extension: ID.into(), pinned: true }).unwrap();
+        let pin = script(&ExtensionCall::Pin {
+            extension: ID.into(),
+            pinned: true,
+        })
+        .unwrap();
         assert!(pin.contains(&format!("extensionId: \"{ID}\", pinnedToToolbar: true")));
-        let remove = script(&ExtensionCall::Remove { extension: ID.into() }).unwrap();
+        let remove = script(&ExtensionCall::Remove {
+            extension: ID.into(),
+        })
+        .unwrap();
         assert!(remove.contains(&format!("chrome.management.uninstall(\"{ID}\"")));
         let list = script(&ExtensionCall::List).unwrap();
         assert!(list.contains("getExtensionsInfo"));
         assert!(list.contains(&MAX_ICON_BYTES.to_string()));
         assert!(!list.contains("__MAX_ICON_BYTES__"));
-        assert_eq!(script(&ExtensionCall::Remove { extension: "x\"); evil(\"".into() }), None);
-        assert_eq!(script(&ExtensionCall::Pin { extension: String::new(), pinned: true }), None);
+        assert_eq!(
+            script(&ExtensionCall::Remove {
+                extension: "x\"); evil(\"".into()
+            }),
+            None
+        );
+        assert_eq!(
+            script(&ExtensionCall::Pin {
+                extension: String::new(),
+                pinned: true
+            }),
+            None
+        );
         assert!(!remove.contains("/cancel/i"));
     }
 
     #[test]
     fn evaluate_params_are_one_json_object_that_awaits_with_a_user_gesture() {
-        let params: Value = serde_json::from_str(&evaluate_params("(async () => 'a\n\"b')()")).unwrap();
+        let params: Value =
+            serde_json::from_str(&evaluate_params("(async () => 'a\n\"b')()")).unwrap();
         assert_eq!(params["expression"], "(async () => 'a\n\"b')()");
         assert_eq!(params["awaitPromise"], true);
         assert_eq!(params["returnByValue"], true);
@@ -401,12 +475,21 @@ mod tests {
         let list = json!({ "ok": true, "value": [{ "id": ID, "name": "A b" }] });
         let (ok, result) = answer(true, &evaluated(&list));
         assert!(ok);
-        assert_eq!(serde_json::from_str::<Value>(&result).unwrap(), list["value"]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap(),
+            list["value"]
+        );
         assert!(!result.contains('\n'));
 
-        assert_eq!(answer(true, &evaluated(&json!({ "ok": true, "value": null }))), (true, "null".to_string()));
         assert_eq!(
-            answer(true, &evaluated(&json!({ "ok": false, "message": "cancelled" }))),
+            answer(true, &evaluated(&json!({ "ok": true, "value": null }))),
+            (true, "null".to_string())
+        );
+        assert_eq!(
+            answer(
+                true,
+                &evaluated(&json!({ "ok": false, "message": "cancelled" }))
+            ),
             (false, r#"{"message":"cancelled"}"#.to_string())
         );
         assert_eq!(
@@ -414,14 +497,22 @@ mod tests {
             (false, r#"{"message":"no target"}"#.to_string())
         );
         let thrown = br#"{"result":{},"exceptionDetails":{"text":"Uncaught","exception":{"description":"TypeError: x"}}}"#;
-        assert_eq!(answer(true, thrown), (false, r#"{"message":"TypeError: x"}"#.to_string()));
+        assert_eq!(
+            answer(true, thrown),
+            (false, r#"{"message":"TypeError: x"}"#.to_string())
+        );
         assert!(!answer(true, b"not json").0);
         assert!(!answer(true, br#"{"result":{"type":"number","value":3}}"#).0);
     }
 
     #[test]
     fn only_chromes_exact_uninstall_cancel_error_is_cancelled() {
-        let failed = |message: &str| answer(true, &evaluated(&json!({ "ok": false, "message": message })));
+        let failed = |message: &str| {
+            answer(
+                true,
+                &evaluated(&json!({ "ok": false, "message": message })),
+            )
+        };
         assert_eq!(
             failed(&format!("Extension {ID} uninstall canceled by user.")),
             (false, r#"{"message":"cancelled"}"#.to_string())

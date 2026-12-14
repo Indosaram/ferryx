@@ -137,7 +137,9 @@ mod tests {
 
     #[tokio::test]
     async fn pane_liveness_native_binding_disabled_render_never_reports_success() {
-        let error = cmd_native_terminal_set_bounds().await.expect_err("unsupported presentation");
+        let error = cmd_native_terminal_set_bounds()
+            .await
+            .expect_err("unsupported presentation");
         assert_eq!(error.code, IpcErrorCode::NativeTerminalUnsupported);
         assert!(cmd_native_terminal_attach().await.is_err());
     }

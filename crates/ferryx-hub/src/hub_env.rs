@@ -57,7 +57,10 @@ pub fn home() -> Option<PathBuf> {
 /// The hub workspace root: an explicit `OMON_WORKSPACE_ROOT` value if set (a blank value counts
 /// as unset), else `<home>/.ferryx/hub/workspace`. Lives here, not in the Slack client, so a
 /// build without `hub-slack` still resolves the workspace every hub session runs in.
-pub fn workspace_root_from(configured: Option<String>, home: Option<&std::path::Path>) -> Option<PathBuf> {
+pub fn workspace_root_from(
+    configured: Option<String>,
+    home: Option<&std::path::Path>,
+) -> Option<PathBuf> {
     configured
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
@@ -112,7 +115,10 @@ pub fn set_file_entries(entries: &BTreeMap<String, String>) -> Result<Vec<String
 }
 
 fn set_entries_at(dest: &Path, entries: &BTreeMap<String, String>) -> Result<Vec<String>> {
-    if let Some(parent) = dest.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    if let Some(parent) = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         if !parent.exists() {
             let mut builder = std::fs::DirBuilder::new();
             builder.recursive(true);
@@ -365,14 +371,20 @@ mod tests {
             ]
         );
         assert_eq!(incoming.keys().collect::<Vec<_>>(), ["SLACK_APP_TOKEN"]);
-        let mut slack_home = BTreeMap::from([("OMON_HOME_PLATFORM".to_owned(), "slack".to_owned())]);
+        let mut slack_home =
+            BTreeMap::from([("OMON_HOME_PLATFORM".to_owned(), "slack".to_owned())]);
         assert!(super::drop_telegram_keys(&mut slack_home).is_empty());
     }
 
     use super::*;
 
     fn env_of<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
-        move |key| pairs.iter().find(|(name, _)| *name == key).map(|(_, value)| OsString::from(value))
+        move |key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| OsString::from(value))
+        }
     }
 
     #[test]
@@ -395,8 +407,14 @@ mod tests {
     fn on_windows_userprofile_is_the_home() {
         let home = home_dir_from(env_of(&[("USERPROFILE", r"C:\Users\me")])).unwrap();
         assert!(home.is_absolute());
-        assert_eq!(home.join(".ferryx").join("hub").join("env"), PathBuf::from(r"C:\Users\me\.ferryx\hub\env"));
-        assert!(home_dir().is_some_and(|home| home.is_absolute()), "the test host resolves a home");
+        assert_eq!(
+            home.join(".ferryx").join("hub").join("env"),
+            PathBuf::from(r"C:\Users\me\.ferryx\hub\env")
+        );
+        assert!(
+            home_dir().is_some_and(|home| home.is_absolute()),
+            "the test host resolves a home"
+        );
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -446,7 +464,10 @@ mod tests {
         file.insert("SLACK_HOME_CHANNEL".to_owned(), "C1".to_owned());
         file.insert("PATH".to_owned(), "/nope".to_owned());
         let env = child_env_from(&file, |key| key == "SLACK_HOME_CHANNEL");
-        assert_eq!(env, vec![("FERRYX_HUB_MHC_BIN".to_owned(), "/x/mhc".to_owned())]);
+        assert_eq!(
+            env,
+            vec![("FERRYX_HUB_MHC_BIN".to_owned(), "/x/mhc".to_owned())]
+        );
     }
 
     #[test]
@@ -500,7 +521,10 @@ mod tests {
     #[test]
     fn the_home_falls_back_to_userprofile() {
         assert_eq!(
-            home_dir_from(env_of(&[("HOME", "/home/me"), ("USERPROFILE", "C:\\Users\\me")])),
+            home_dir_from(env_of(&[
+                ("HOME", "/home/me"),
+                ("USERPROFILE", "C:\\Users\\me")
+            ])),
             Some(PathBuf::from("/home/me"))
         );
         assert_eq!(
@@ -518,25 +542,37 @@ mod tests {
     fn entries_set_into_a_missing_directory_are_read_back_fresh() {
         let dir = scratch("set");
         let dest = dir.join("nested/hub/env");
-        assert!(read_env_file_at(&dest).is_empty(), "a missing file is empty");
+        assert!(
+            read_env_file_at(&dest).is_empty(),
+            "a missing file is empty"
+        );
         let mut entries = BTreeMap::new();
         entries.insert("FERRYX_HUB_MHC_SUPERVISOR".to_owned(), "1".to_owned());
         let keys = set_entries_at(&dest, &entries).unwrap();
         assert_eq!(keys, ["FERRYX_HUB_MHC_SUPERVISOR"]);
         assert_eq!(
-            read_env_file_at(&dest).get("FERRYX_HUB_MHC_SUPERVISOR").map(String::as_str),
+            read_env_file_at(&dest)
+                .get("FERRYX_HUB_MHC_SUPERVISOR")
+                .map(String::as_str),
             Some("1")
         );
         entries.insert("FERRYX_HUB_MHC_SUPERVISOR".to_owned(), "0".to_owned());
         entries.insert("OTHER".to_owned(), "x".to_owned());
         set_entries_at(&dest, &entries).unwrap();
         let fresh = read_env_file_at(&dest);
-        assert_eq!(fresh.get("FERRYX_HUB_MHC_SUPERVISOR").map(String::as_str), Some("0"));
+        assert_eq!(
+            fresh.get("FERRYX_HUB_MHC_SUPERVISOR").map(String::as_str),
+            Some("0")
+        );
         assert_eq!(fresh.len(), 2);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dest.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+            let mode = std::fs::metadata(dest.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o700);
             let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);

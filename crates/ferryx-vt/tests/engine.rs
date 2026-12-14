@@ -4,7 +4,17 @@ use proptest::prelude::*;
 use session_core::replica::{diff, Replica, S_MAX};
 
 fn text_of(r: &Replica, row: usize) -> String {
-    r.screen[row].cells.iter().map(|c| char::from_u32(c.codepoint).filter(|_| c.codepoint != 0).unwrap_or(' ')).collect::<String>().trim_end().to_owned()
+    r.screen[row]
+        .cells
+        .iter()
+        .map(|c| {
+            char::from_u32(c.codepoint)
+                .filter(|_| c.codepoint != 0)
+                .unwrap_or(' ')
+        })
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 #[test]
@@ -14,10 +24,16 @@ fn printable_output_lands_on_screen_with_styles_and_links() {
     let r = &t.replica;
     assert_eq!(text_of(r, 0), "plain red link");
     let red = &r.screen[0].cells[6];
-    assert_eq!((red.codepoint, red.attrs & 1, red.fg), ('r' as u32, 1, Color::Indexed(1)));
+    assert_eq!(
+        (red.codepoint, red.attrs & 1, red.fg),
+        ('r' as u32, 1, Color::Indexed(1))
+    );
     let link = r.screen[0].cells[10].hyperlink_id;
     assert_ne!(link, 0);
-    assert_eq!(r.hyperlinks.get(&link).map(String::as_str), Some("https://ex.com/a"));
+    assert_eq!(
+        r.hyperlinks.get(&link).map(String::as_str),
+        Some("https://ex.com/a")
+    );
     assert_eq!((r.cursor.row, r.cursor.col), (0, 14));
 }
 
@@ -29,7 +45,23 @@ fn scrolled_rows_get_increasing_line_ids_and_eviction_keeps_order() {
     }
     let ids: Vec<u64> = t.replica.scrollback.iter().map(|(id, _)| *id).collect();
     assert!(ids.windows(2).all(|w| w[1] == w[0] + 1), "{ids:?}");
-    let texts: Vec<String> = t.replica.scrollback.iter().map(|(_, r)| r.cells.iter().map(|c| char::from_u32(c.codepoint).filter(|_| c.codepoint != 0).unwrap_or(' ')).collect::<String>().trim_end().to_owned()).collect();
+    let texts: Vec<String> = t
+        .replica
+        .scrollback
+        .iter()
+        .map(|(_, r)| {
+            r.cells
+                .iter()
+                .map(|c| {
+                    char::from_u32(c.codepoint)
+                        .filter(|_| c.codepoint != 0)
+                        .unwrap_or(' ')
+                })
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect();
     assert_eq!(texts.last().map(String::as_str), Some("line 7"));
 }
 
@@ -49,19 +81,46 @@ fn eviction_from_the_front_keeps_line_ids_and_content_aligned() {
             next += 1;
         }
         let adv = t.feed(chunk.as_bytes());
-        assert!(!adv.rewritten, "appending output is never a rewrite (up to line {next})");
+        assert!(
+            !adv.rewritten,
+            "appending output is never a rewrite (up to line {next})"
+        );
         let d = diff(&prev, &t.replica, 1, rev, rev + 1).expect("append-only");
         client.apply_delta(&d);
         rev += 1;
     }
     let sb = &t.replica.scrollback;
     assert_eq!(sb.len(), t.engine.scrollback_rows());
-    assert!(sb.len() < 20_000, "the engine must have evicted rows: {}", sb.len());
-    assert!(sb.front().is_some_and(|(id, _)| *id > 10_000), "line ids of evicted rows are never reused");
-    assert!(sb.iter().zip(sb.iter().skip(1)).all(|((a, _), (b, _))| *b == *a + 1));
-    let last: String = sb.back().unwrap().1.cells.iter().map(|c| char::from_u32(c.codepoint).filter(|_| c.codepoint != 0).unwrap_or(' ')).collect();
+    assert!(
+        sb.len() < 20_000,
+        "the engine must have evicted rows: {}",
+        sb.len()
+    );
+    assert!(
+        sb.front().is_some_and(|(id, _)| *id > 10_000),
+        "line ids of evicted rows are never reused"
+    );
+    assert!(sb
+        .iter()
+        .zip(sb.iter().skip(1))
+        .all(|((a, _), (b, _))| *b == *a + 1));
+    let last: String = sb
+        .back()
+        .unwrap()
+        .1
+        .cells
+        .iter()
+        .map(|c| {
+            char::from_u32(c.codepoint)
+                .filter(|_| c.codepoint != 0)
+                .unwrap_or(' ')
+        })
+        .collect();
     assert_eq!(last.trim_end(), format!("line {}", next - 24));
-    assert_eq!(fxsh::state_digest(&client.to_body()), fxsh::state_digest(&t.replica.to_body()));
+    assert_eq!(
+        fxsh::state_digest(&client.to_body()),
+        fxsh::state_digest(&t.replica.to_body())
+    );
 }
 
 #[test]
@@ -86,14 +145,26 @@ fn wide_fifty_thousand_row_history_is_trimmed_to_s_max() {
             fed += 1;
         }
         let adv = t.feed(chunk.as_bytes());
-        evicted_reported |= adv.delta.as_ref().is_some_and(|d| d.scrollback_evicted_before.is_some());
+        evicted_reported |= adv
+            .delta
+            .as_ref()
+            .is_some_and(|d| d.scrollback_evicted_before.is_some());
     }
     let encoded = fxsh::canonical_encode(&t.replica.to_body()).len();
     let retained = t.replica.scrollback.len();
-    eprintln!("ferryx-vt wide 50k: engine rows {} retained rows {retained} encoded {encoded} bytes", t.engine.scrollback_rows());
-    assert!(encoded <= S_MAX, "canonical_encode(S) = {encoded} exceeds S_MAX");
+    eprintln!(
+        "ferryx-vt wide 50k: engine rows {} retained rows {retained} encoded {encoded} bytes",
+        t.engine.scrollback_rows()
+    );
+    assert!(
+        encoded <= S_MAX,
+        "canonical_encode(S) = {encoded} exceeds S_MAX"
+    );
     assert!(evicted_reported, "enforce_limit must report eviction");
-    assert!(retained < t.engine.scrollback_rows(), "S_MAX trim keeps fewer rows than the engine");
+    assert!(
+        retained < t.engine.scrollback_rows(),
+        "S_MAX trim keeps fewer rows than the engine"
+    );
 }
 
 #[test]
@@ -101,7 +172,9 @@ fn compress_step_drains_without_changing_replicated_state() {
     let mut t = HostTerminal::new(80, 24, DEFAULT_SCROLLBACK_LINES);
     let mut input = String::new();
     for i in 0..20_000 {
-        input.push_str(&format!("line {i:06} repeated and compressible terminal history\r\n"));
+        input.push_str(&format!(
+            "line {i:06} repeated and compressible terminal history\r\n"
+        ));
     }
     t.feed(input.as_bytes());
     let before = fxsh::state_digest(&t.replica.to_body());
@@ -112,7 +185,11 @@ fn compress_step_drains_without_changing_replicated_state() {
             break;
         }
     }
-    assert_ne!(last, CompressStep::Pending, "incremental compression never completed");
+    assert_ne!(
+        last,
+        CompressStep::Pending,
+        "incremental compression never completed"
+    );
     // Output after compression reads compressed rows back transparently.
     let adv = t.feed(b"after compression\r\n");
     assert!(!adv.rewritten);
@@ -121,8 +198,17 @@ fn compress_step_drains_without_changing_replicated_state() {
     fresh.feed(input.as_bytes());
     fresh.feed(b"after compression\r\n");
     assert_eq!(
-        t.replica.scrollback.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>(),
-        fresh.replica.scrollback.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>()
+        t.replica
+            .scrollback
+            .iter()
+            .map(|(_, r)| r.clone())
+            .collect::<Vec<_>>(),
+        fresh
+            .replica
+            .scrollback
+            .iter()
+            .map(|(_, r)| r.clone())
+            .collect::<Vec<_>>()
     );
     assert_eq!(t.replica.screen, fresh.replica.screen);
 }
@@ -144,13 +230,19 @@ fn rewrites_are_reported() {
             Some((c, r)) => t.resize(c, r),
             None => t.feed(seq),
         };
-        assert!(adv.rewritten, "{name} must be reported as a scrollback rewrite");
+        assert!(
+            adv.rewritten,
+            "{name} must be reported as a scrollback rewrite"
+        );
     }
     let mut t = HostTerminal::new(40, 6, 100);
     for i in 0..20 {
         t.feed(format!("row {i}\r\n").as_bytes());
     }
-    assert!(!t.feed(b"more\r\n").rewritten, "plain scrolling is not a rewrite");
+    assert!(
+        !t.feed(b"more\r\n").rewritten,
+        "plain scrolling is not a rewrite"
+    );
 }
 
 #[test]
@@ -161,8 +253,12 @@ fn device_queries_produce_replies_and_osc_produces_ui_events() {
     let b = t.feed(b"\x07\x1b]52;c;aGVsbG8=\x07\x1b]777;notify;T;B\x07");
     let kinds: Vec<UiEventKind> = b.ui_events.iter().map(|e| e.kind.clone()).collect();
     assert!(kinds.contains(&UiEventKind::Bell));
-    assert!(kinds.iter().any(|k| matches!(k, UiEventKind::ClipboardWrite { text, .. } if text == "hello")));
-    assert!(kinds.iter().any(|k| matches!(k, UiEventKind::Notification { title, body } if title == "T" && body == "B")));
+    assert!(kinds
+        .iter()
+        .any(|k| matches!(k, UiEventKind::ClipboardWrite { text, .. } if text == "hello")));
+    assert!(kinds.iter().any(
+        |k| matches!(k, UiEventKind::Notification { title, body } if title == "T" && body == "B")
+    ));
     let ids: Vec<u64> = b.ui_events.iter().map(|e| e.event_id).collect();
     assert_eq!(ids, (1..=ids.len() as u64).collect::<Vec<_>>());
 }
@@ -175,12 +271,21 @@ fn clipboard_write_is_answered_through_the_reply_callback() {
     let mut t = HostTerminal::new(40, 6, 100);
     // Queued: text/plain "hello" is surfaced and replied SUCCESS -> DONE.
     let a = t.feed(b"\x1b]5522;type=write:id=7\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGVsbG8=\x1b\\\x1b]5522;type=wdata\x1b\\");
-    assert!(a.ui_events.iter().any(|e| matches!(&e.kind, UiEventKind::ClipboardWrite { text, .. } if text == "hello")));
-    assert_eq!(a.vt_replies.concat(), b"\x1b]5522;type=write:status=DONE:id=7\x1b\\".to_vec());
+    assert!(a
+        .ui_events
+        .iter()
+        .any(|e| matches!(&e.kind, UiEventKind::ClipboardWrite { text, .. } if text == "hello")));
+    assert_eq!(
+        a.vt_replies.concat(),
+        b"\x1b]5522;type=write:status=DONE:id=7\x1b\\".to_vec()
+    );
     // Denied: an empty commit has no text to queue, replied UNSUPPORTED -> ENOSYS.
     let b = t.feed(b"\x1b]5522;type=write:id=8\x1b\\\x1b]5522;type=wdata\x1b\\");
     assert!(b.ui_events.is_empty());
-    assert_eq!(b.vt_replies.concat(), b"\x1b]5522;type=write:status=ENOSYS:id=8\x1b\\".to_vec());
+    assert_eq!(
+        b.vt_replies.concat(),
+        b"\x1b]5522;type=write:status=ENOSYS:id=8\x1b\\".to_vec()
+    );
 }
 
 #[test]
@@ -196,7 +301,9 @@ fn kitty_image_storage_limit_is_set_explicitly() {
 #[test]
 fn title_modes_and_palette_are_extracted() {
     let mut t = HostTerminal::new(40, 6, 100);
-    t.feed(b"\x1b]0;my title\x07\x1b[?2004h\x1b[?1h\x1b[?1006h\x1b[?1002h\x1b]4;1;rgb:12/34/56\x1b\\");
+    t.feed(
+        b"\x1b]0;my title\x07\x1b[?2004h\x1b[?1h\x1b[?1006h\x1b[?1002h\x1b]4;1;rgb:12/34/56\x1b\\",
+    );
     let r = &t.replica;
     assert_eq!(r.title, "my title");
     assert_ne!(r.modes.flags & (1 << 3), 0, "bracketed paste");

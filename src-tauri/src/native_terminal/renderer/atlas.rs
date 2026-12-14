@@ -541,7 +541,9 @@ impl SharedGlyphAtlas {
             return Ok(own);
         }
         // A union no atlas can hold leaves the holders evicting each other at the frame's size.
-        Ok(self.dimension_for(union, config).map_or(own, |shared| shared.max(own)))
+        Ok(self
+            .dimension_for(union, config)
+            .map_or(own, |shared| shared.max(own)))
     }
 
     /// Forgets a holder that dropped or moved to another atlas, and shrinks the atlas when

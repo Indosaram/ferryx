@@ -18,14 +18,13 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
 use crate::checkpoint::{
-    create_private, create_private_dir, env_key_exported, memory_agent_dir, render_env,
-    sha256_hex, visit_archive, CheckpointError, CheckpointManifest, MemorySource,
-    PairedHostMapping, PrivateFileWriter, ARCHIVE_DATABASE, ARCHIVE_ENV, ARCHIVE_MANIFEST,
-    ARCHIVE_MEMORY_BUNDLE, ARCHIVE_PROFILE, CHECKPOINT_FORMAT_VERSION,
-    CHECKPOINT_MAX_ARCHIVE_BYTES, CHECKPOINT_MAX_BUFFERED_ENTRY_BYTES,
-    CHECKPOINT_MAX_COMPRESSED_BYTES, CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED, HOST_ID_TABLES,
-    LOCAL_HOST_ID, MACHINE_HOST_PREFIX, REMOTE_HOST_UNMAPPED, SUPERVISOR_IDENTITY_MISMATCH,
-    UNMAPPED_HOST_PREFIX,
+    create_private, create_private_dir, env_key_exported, memory_agent_dir, render_env, sha256_hex,
+    visit_archive, CheckpointError, CheckpointManifest, MemorySource, PairedHostMapping,
+    PrivateFileWriter, ARCHIVE_DATABASE, ARCHIVE_ENV, ARCHIVE_MANIFEST, ARCHIVE_MEMORY_BUNDLE,
+    ARCHIVE_PROFILE, CHECKPOINT_FORMAT_VERSION, CHECKPOINT_MAX_ARCHIVE_BYTES,
+    CHECKPOINT_MAX_BUFFERED_ENTRY_BYTES, CHECKPOINT_MAX_COMPRESSED_BYTES,
+    CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED, HOST_ID_TABLES, LOCAL_HOST_ID, MACHINE_HOST_PREFIX,
+    REMOTE_HOST_UNMAPPED, SUPERVISOR_IDENTITY_MISMATCH, UNMAPPED_HOST_PREFIX,
 };
 
 /// The live hub database file name.
@@ -334,7 +333,11 @@ async fn check_identity(target_hub_dir: &Path, incoming: Option<&str>) -> Result
         match fs::read_dir(&dir) {
             Ok(entries) => {
                 for entry in entries {
-                    if entry?.file_name().to_string_lossy().starts_with(ARCHIVED_PREFIX) {
+                    if entry?
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(ARCHIVED_PREFIX)
+                    {
                         return Ok(true);
                     }
                 }
@@ -413,12 +416,11 @@ pub async fn map_host_ids(
     // Export rewrites `host_id` only in tables that have the column; so does import.
     let mut tables = Vec::new();
     for &table in HOST_ID_TABLES {
-        let columns: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pragma_table_info(?) WHERE name = 'host_id'",
-        )
-        .bind(table)
-        .fetch_one(&mut *tx)
-        .await?;
+        let columns: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pragma_table_info(?) WHERE name = 'host_id'")
+                .bind(table)
+                .fetch_one(&mut *tx)
+                .await?;
         if columns > 0 {
             tables.push(table);
         }
@@ -733,9 +735,11 @@ pub enum ImportKind {
 /// parse.
 async fn peek(archive: &Path) -> Result<Option<CheckpointManifest>, ImportError> {
     let archive = archive.to_owned();
-    Ok(tokio::task::spawn_blocking(move || crate::checkpoint::peek_manifest(&archive))
-        .await
-        .map_err(io::Error::other)??)
+    Ok(
+        tokio::task::spawn_blocking(move || crate::checkpoint::peek_manifest(&archive))
+            .await
+            .map_err(io::Error::other)??,
+    )
 }
 
 fn provider_gate(manifest: &CheckpointManifest) -> Result<(), ImportError> {
@@ -771,7 +775,15 @@ pub async fn import(
     paired: &[PairedHostMapping],
     options: ImportOptions,
 ) -> Result<ImportOutcome, ImportError> {
-    import_kind(archive, target_hub_dir, own_machine_id, paired, options, ImportKind::Restore).await
+    import_kind(
+        archive,
+        target_hub_dir,
+        own_machine_id,
+        paired,
+        options,
+        ImportKind::Restore,
+    )
+    .await
 }
 
 /// Import a checkpoint archive written by [`crate::checkpoint::export`] into `target_hub_dir`,
@@ -800,8 +812,15 @@ pub async fn import_kind(
         }
     }
     let staging = target_hub_dir.join(format!(".checkpoint-staging-{}", uuid::Uuid::new_v4()));
-    let result =
-        import_staged(archive, target_hub_dir, own_machine_id, paired, options, &staging).await;
+    let result = import_staged(
+        archive,
+        target_hub_dir,
+        own_machine_id,
+        paired,
+        options,
+        &staging,
+    )
+    .await;
     let cleanup = staging.clone();
     let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(cleanup)).await;
     result
@@ -854,20 +873,26 @@ async fn import_staged(
             staged_tmp: Some(tmp.clone()),
             ..Undo::default()
         };
-        let restored = restore_memory(&manifest, bundle.as_deref(), &memory_root, now_ts, &mut undo)
-            .and_then(|memory| {
-                let secrets = install_env(&env, &env_file, &write_private, now_ts, &mut undo)?;
-                let profile = match (profile, profile_omo_jsonc) {
-                    (Some(body), Some(dest)) => {
-                        install_private(&dest, &body, &write_private, now_ts, &mut undo)?;
-                        Some(dest)
-                    }
-                    _ => None,
-                };
-                // Commit point: the staged file becomes visible to the next open.
-                fs::rename(&tmp, target.join(INCOMING_DB))?;
-                Ok((memory, secrets, profile))
-            });
+        let restored = restore_memory(
+            &manifest,
+            bundle.as_deref(),
+            &memory_root,
+            now_ts,
+            &mut undo,
+        )
+        .and_then(|memory| {
+            let secrets = install_env(&env, &env_file, &write_private, now_ts, &mut undo)?;
+            let profile = match (profile, profile_omo_jsonc) {
+                (Some(body), Some(dest)) => {
+                    install_private(&dest, &body, &write_private, now_ts, &mut undo)?;
+                    Some(dest)
+                }
+                _ => None,
+            };
+            // Commit point: the staged file becomes visible to the next open.
+            fs::rename(&tmp, target.join(INCOMING_DB))?;
+            Ok((memory, secrets, profile))
+        });
         if restored.is_err() {
             undo.rollback();
         }
@@ -911,7 +936,9 @@ async fn import_staged(
 /// of the kept database, `None` when nothing was staged or no database existed before. A
 /// failed swap puts the old files back.
 pub fn apply_staged_swap(hub_dir: &Path, now_ts: i64) -> io::Result<Option<PathBuf>> {
-    swap_under_open_lock(hub_dir, now_ts, &|from: &Path, to: &Path| fs::rename(from, to))
+    swap_under_open_lock(hub_dir, now_ts, &|from: &Path, to: &Path| {
+        fs::rename(from, to)
+    })
 }
 
 /// [`apply_staged_swap`] with the install step passed in, so a test can look at the open
@@ -958,7 +985,10 @@ fn swap_in(
         undo_moves(&moved);
         return Err(error);
     }
-    Ok(moved.first().filter(|(from, _)| *from == live).map(|(_, to)| to.clone()))
+    Ok(moved
+        .first()
+        .filter(|(from, _)| *from == live)
+        .map(|(_, to)| to.clone()))
 }
 
 fn undo_moves(moved: &[(PathBuf, PathBuf)]) {
@@ -1016,8 +1046,8 @@ pub async fn open_with_staged_swap(
 mod tests {
     use super::*;
     use crate::checkpoint::{
-        build_archive, export, read_archive, ExportRequest, CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED,
-        CHECKPOINT_TOO_LARGE, SUPERVISOR_MEMORY_AGENT,
+        build_archive, export, read_archive, ExportRequest,
+        CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED, CHECKPOINT_TOO_LARGE, SUPERVISOR_MEMORY_AGENT,
     };
 
     const SUP: &str = "aaaaaaaa-0000-4000-8000-000000000001";
@@ -1027,18 +1057,29 @@ mod tests {
     const G2: &str = "dddddddd-0000-4000-8000-000000000002";
     const G3: &str = "dddddddd-0000-4000-8000-000000000003";
     const NOW: &str = "2026-11-01T00:00:00Z";
-    const SEEN: [&str; 3] = ["1700000000.000100", "1700000000.000200", "1700000000.000300"];
+    const SEEN: [&str; 3] = [
+        "1700000000.000100",
+        "1700000000.000200",
+        "1700000000.000300",
+    ];
 
     fn temp_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir()
-            .join(format!("ferryx-checkpoint-{name}-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("ferryx-checkpoint-{name}-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         root
     }
 
     fn git_ok(args: &[&str]) -> String {
         let output = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(args)
             .output()
             .unwrap();
@@ -1057,7 +1098,14 @@ mod tests {
         git_ok(&["init", "-q", repo]);
         fs::write(dir.join("facts.md"), "owner prefers small diffs\n").unwrap();
         git_ok(&["-C", repo, "add", "."]);
-        git_ok(&["-C", repo, "commit", "-q", "-m", "chore(facts): extract 1 fact"]);
+        git_ok(&[
+            "-C",
+            repo,
+            "commit",
+            "-q",
+            "-m",
+            "chore(facts): extract 1 fact",
+        ]);
         git_ok(&["-C", repo, "rev-parse", "HEAD"])
     }
 
@@ -1108,7 +1156,12 @@ mod tests {
                 &[lane, NOW, host],
             )
             .await;
-            exec(&pool, "INSERT INTO lane_goal(lane_key, updated_at) VALUES(?, ?)", &[lane, NOW]).await;
+            exec(
+                &pool,
+                "INSERT INTO lane_goal(lane_key, updated_at) VALUES(?, ?)",
+                &[lane, NOW],
+            )
+            .await;
             exec(
                 &pool,
                 "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal,
@@ -1219,8 +1272,11 @@ mod tests {
         fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
         fs::write(&profile_path, &profile).unwrap();
         let env = source.join("env");
-        fs::write(&env, b"FERRYX_HUB_DB=/Users/a/.ferryx/hub/hub.sqlite\nSLACK_BOT_TOKEN=xoxb-secret\n")
-            .unwrap();
+        fs::write(
+            &env,
+            b"FERRYX_HUB_DB=/Users/a/.ferryx/hub/hub.sqlite\nSLACK_BOT_TOKEN=xoxb-secret\n",
+        )
+        .unwrap();
         // Machine-local provider sessions: never part of a checkpoint.
         fs::write(
             source.join("mhc-supervisor-sessions.json"),
@@ -1271,7 +1327,9 @@ mod tests {
     }
 
     async fn open_target(hub: &Path) -> SqlitePool {
-        open_with_staged_swap(&hub.join(LIVE_DB), 1_800_000_000).await.unwrap()
+        open_with_staged_swap(&hub.join(LIVE_DB), 1_800_000_000)
+            .await
+            .unwrap()
     }
 
     async fn host_of(pool: &SqlitePool, table: &str, key_sql: &str, key: &str) -> String {
@@ -1288,9 +1346,15 @@ mod tests {
         let files = read_archive(&fs::read(&fx.archive).unwrap()).unwrap();
         assert!(files.keys().all(|name| !name.contains("sessions")));
         let hub = fx.root.join("hub");
-        let outcome = import(&fx.archive, &hub, "machine-a", &[], options(&fx.root, &hub, 1_800_000_000))
-            .await
-            .unwrap();
+        let outcome = import(
+            &fx.archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(outcome.checkpoint_id, fx.checkpoint_id);
         assert_eq!(outcome.supervisor_id.as_deref(), Some(SUP));
@@ -1298,35 +1362,58 @@ mod tests {
         assert!(outcome.unmapped_hosts.is_empty());
         assert_eq!(outcome.profile, Some(profile_path(&fx.root)));
         assert_eq!(fs::read(profile_path(&fx.root)).unwrap(), fx.profile);
-        assert!(!hub.join("mhc-supervisor-sessions.json").exists(), "sessions start fresh");
+        assert!(
+            !hub.join("mhc-supervisor-sessions.json").exists(),
+            "sessions start fresh"
+        );
         let staging: Vec<_> = fs::read_dir(&hub)
             .unwrap()
             .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".checkpoint-staging-"))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".checkpoint-staging-")
+            })
             .collect();
         assert!(staging.is_empty(), "staging dir is removed");
 
         let pool = open_target(&hub).await;
-        let identity: (String, String, String) =
-            sqlx::query_as("SELECT supervisor_id, owner_principal, memory_name FROM supervisor_identity")
+        let identity: (String, String, String) = sqlx::query_as(
+            "SELECT supervisor_id, owner_principal, memory_name FROM supervisor_identity",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            identity,
+            (
+                SUP.to_owned(),
+                "owner:u1".to_owned(),
+                "ferryx-supervisor".to_owned()
+            )
+        );
+        let goal: (String, String) =
+            sqlx::query_as("SELECT lane_key, run_state FROM supervisor_goals WHERE goal_id = ?")
+                .bind(G1)
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(identity, (SUP.to_owned(), "owner:u1".to_owned(), "ferryx-supervisor".to_owned()));
-        let goal: (String, String) = sqlx::query_as("SELECT lane_key, run_state FROM supervisor_goals WHERE goal_id = ?")
-            .bind(G1)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
         assert_eq!(goal, ("lane-a".to_owned(), "ready".to_owned()));
-        assert_eq!(host_of(&pool, "lanes", "key", "lane-a").await, LOCAL_HOST_ID);
+        assert_eq!(
+            host_of(&pool, "lanes", "key", "lane-a").await,
+            LOCAL_HOST_ID
+        );
         pool.close().await;
 
         let repo = memory_repo(&fx.root);
         assert!(repo.ends_with("ferryx-supervisor-d08240e6/repo"));
         let repo = repo.to_str().unwrap().to_owned();
         assert_eq!(git_ok(&["-C", &repo, "rev-parse", "HEAD"]), fx.memory_head);
-        assert_eq!(git_ok(&["-C", &repo, "config", "omo.agentid"]), "ferryx-supervisor-d08240e6");
+        assert_eq!(
+            git_ok(&["-C", &repo, "config", "omo.agentid"]),
+            "ferryx-supervisor-d08240e6"
+        );
         fs::remove_dir_all(&fx.root).unwrap();
     }
 
@@ -1336,13 +1423,25 @@ mod tests {
         let files = read_archive(&fs::read(&fx.archive).unwrap()).unwrap();
         assert!(!files.contains_key(ARCHIVE_MEMORY_BUNDLE));
         let hub = fx.root.join("hub");
-        let outcome = import(&fx.archive, &hub, "machine-a", &[], options(&fx.root, &hub, 1_800_000_000))
-            .await
-            .unwrap();
+        let outcome = import(
+            &fx.archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap();
         let remote = fx.root.join("source").join("memory-remote");
-        assert_eq!(outcome.memory, MemoryRestore::Remote(remote.to_str().unwrap().to_owned()));
+        assert_eq!(
+            outcome.memory,
+            MemoryRestore::Remote(remote.to_str().unwrap().to_owned())
+        );
         let repo = memory_repo(&fx.root);
-        assert_eq!(git_ok(&["-C", repo.to_str().unwrap(), "rev-parse", "HEAD"]), fx.memory_head);
+        assert_eq!(
+            git_ok(&["-C", repo.to_str().unwrap(), "rev-parse", "HEAD"]),
+            fx.memory_head
+        );
         fs::remove_dir_all(&fx.root).unwrap();
     }
 
@@ -1354,9 +1453,15 @@ mod tests {
         // Back on machine-a: its own rows become local, machine-b's become machine-a's pairing.
         let (root_a, hub_a) = (fx.root.join("a"), fx.root.join("hub-a"));
         let paired_a = [paired("paired-b", "machine-b")];
-        let outcome = import(&fx.archive, &hub_a, "machine-a", &paired_a, options(&root_a, &hub_a, 1_800_000_000))
-            .await
-            .unwrap();
+        let outcome = import(
+            &fx.archive,
+            &hub_a,
+            "machine-a",
+            &paired_a,
+            options(&root_a, &hub_a, 1_800_000_000),
+        )
+        .await
+        .unwrap();
         assert!(outcome.unmapped_hosts.is_empty() && outcome.held_goals.is_empty());
         let pool = open_target(&hub_a).await;
         for (table, key_sql, key, expected) in [
@@ -1364,29 +1469,56 @@ mod tests {
             ("lanes", "key", "lane-b", "paired-b"),
             ("supervisor_execution_bindings", "goal_id", G1, "local"),
             ("supervisor_execution_bindings", "goal_id", G2, "paired-b"),
-            ("supervisor_project_hosts", "git_common_dir", "/repo/lane-a", "local"),
-            ("supervisor_project_hosts", "git_common_dir", "/repo/lane-b", "paired-b"),
+            (
+                "supervisor_project_hosts",
+                "git_common_dir",
+                "/repo/lane-a",
+                "local",
+            ),
+            (
+                "supervisor_project_hosts",
+                "git_common_dir",
+                "/repo/lane-b",
+                "paired-b",
+            ),
         ] {
-            assert_eq!(host_of(&pool, table, key_sql, key).await, expected, "{table} {key}");
+            assert_eq!(
+                host_of(&pool, table, key_sql, key).await,
+                expected,
+                "{table} {key}"
+            );
         }
-        let cached: Vec<String> = sqlx::query_scalar("SELECT host_id FROM fleet_inventory_cache ORDER BY host_id")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+        let cached: Vec<String> =
+            sqlx::query_scalar("SELECT host_id FROM fleet_inventory_cache ORDER BY host_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
         assert_eq!(cached, ["local", "paired-b"]);
         pool.close().await;
 
         // On machine-b: 'local' of machine-a becomes b's pairing of a, and b's own rows local.
         let (root_b, hub_b) = (fx.root.join("b"), fx.root.join("hub-b"));
         let paired_b = [paired("paired-a", "machine-a")];
-        import(&fx.archive, &hub_b, "machine-b", &paired_b, options(&root_b, &hub_b, 1_800_000_000))
-            .await
-            .unwrap();
+        import(
+            &fx.archive,
+            &hub_b,
+            "machine-b",
+            &paired_b,
+            options(&root_b, &hub_b, 1_800_000_000),
+        )
+        .await
+        .unwrap();
         let pool = open_target(&hub_b).await;
         assert_eq!(host_of(&pool, "lanes", "key", "lane-a").await, "paired-a");
         assert_eq!(host_of(&pool, "lanes", "key", "lane-b").await, "local");
-        assert_eq!(host_of(&pool, "supervisor_execution_bindings", "goal_id", G1).await, "paired-a");
-        assert_eq!(host_of(&pool, "supervisor_execution_bindings", "goal_id", G2).await, "local");
+        assert_eq!(
+            host_of(&pool, "supervisor_execution_bindings", "goal_id", G1).await,
+            "paired-a"
+        );
+        assert_eq!(
+            host_of(&pool, "supervisor_execution_bindings", "goal_id", G2).await,
+            "local"
+        );
         pool.close().await;
         fs::remove_dir_all(&fx.root).unwrap();
     }
@@ -1394,13 +1526,26 @@ mod tests {
     #[tokio::test]
     async fn an_unmapped_host_holds_its_goal_visibly_until_that_machine_is_paired() {
         // `stranger` is neither local nor paired on machine-a: export marks it unmapped.
-        let goals = [("lane-a", G1, "local"), ("lane-c", G2, "mac-c"), ("lane-s", G3, "stranger")];
+        let goals = [
+            ("lane-a", G1, "local"),
+            ("lane-c", G2, "mac-c"),
+            ("lane-s", G3, "stranger"),
+        ];
         let fx = fixture("unmapped", &goals, false).await;
         let hub = fx.root.join("hub");
-        let outcome = import(&fx.archive, &hub, "machine-a", &[], options(&fx.root, &hub, 1_800_000_000))
-            .await
-            .unwrap();
-        assert_eq!(outcome.unmapped_hosts, ["machine:machine-c", "unmapped:stranger"]);
+        let outcome = import(
+            &fx.archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.unmapped_hosts,
+            ["machine:machine-c", "unmapped:stranger"]
+        );
         assert_eq!(outcome.held_goals, [G2, G3]);
         assert_eq!(outcome.released_dispatches, 2);
         let status: serde_json::Value =
@@ -1420,28 +1565,53 @@ mod tests {
         .await
         .unwrap();
         let code = Some(REMOTE_HOST_UNMAPPED.to_owned());
-        assert_eq!(held, ("paused".to_owned(), code.clone(), Some("ready".to_owned()), code));
-        let dispatch: String = sqlx::query_scalar("SELECT state FROM supervisor_dispatches WHERE goal_id = ?")
-            .bind(G2)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        assert_eq!(
+            held,
+            (
+                "paused".to_owned(),
+                code.clone(),
+                Some("ready".to_owned()),
+                code
+            )
+        );
+        let dispatch: String =
+            sqlx::query_scalar("SELECT state FROM supervisor_dispatches WHERE goal_id = ?")
+                .bind(G2)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(dispatch, "released");
         // Never redirected: the binding still names the remote machine, not another pane.
-        assert_eq!(host_of(&pool, "supervisor_execution_bindings", "goal_id", G2).await, "machine:machine-c");
-        assert_eq!(host_of(&pool, "lanes", "key", "lane-s").await, "unmapped:stranger");
-        let mapped_goal: String = sqlx::query_scalar("SELECT run_state FROM supervisor_goals WHERE goal_id = ?")
-            .bind(G1)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        assert_eq!(
+            host_of(&pool, "supervisor_execution_bindings", "goal_id", G2).await,
+            "machine:machine-c"
+        );
+        assert_eq!(
+            host_of(&pool, "lanes", "key", "lane-s").await,
+            "unmapped:stranger"
+        );
+        let mapped_goal: String =
+            sqlx::query_scalar("SELECT run_state FROM supervisor_goals WHERE goal_id = ?")
+                .bind(G1)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(mapped_goal, "ready");
 
         // Once machine-c is paired, the next mapping pass maps it and lifts the hold.
-        let later = map_host_ids(&pool, "machine-a", &[paired("paired-c", "machine-c")], 1_800_000_100)
-            .await
-            .unwrap();
-        assert_eq!(later.unmapped_hosts, ["unmapped:stranger"], "no machine id to map it by");
+        let later = map_host_ids(
+            &pool,
+            "machine-a",
+            &[paired("paired-c", "machine-c")],
+            1_800_000_100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            later.unmapped_hosts,
+            ["unmapped:stranger"],
+            "no machine id to map it by"
+        );
         assert_eq!(later.held_goals, [G3]);
         assert_eq!(later.restored_goals, [G2]);
         let restored: (String, Option<String>) =
@@ -1465,9 +1635,15 @@ mod tests {
         seed_identity(&pool, OTHER_SUP).await;
         pool.close().await;
 
-        let error = import(&fx.archive, &hub, "machine-a", &[], options(&fx.root, &hub, 1_800_000_000))
-            .await
-            .unwrap_err();
+        let error = import(
+            &fx.archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code(), SUPERVISOR_IDENTITY_MISMATCH);
         assert!(!hub.join(INCOMING_DB).exists(), "nothing staged");
         assert!(!hub.join("env").exists(), "no secret installed");
@@ -1480,15 +1656,27 @@ mod tests {
         let pool = crate::storage::connect(&same.join(LIVE_DB)).await.unwrap();
         seed_identity(&pool, SUP).await;
         pool.close().await;
-        import(&fx.archive, &same, "machine-a", &[], options(&fx.root.join("same"), &same, 1_800_000_000))
-            .await
-            .unwrap();
+        import(
+            &fx.archive,
+            &same,
+            "machine-a",
+            &[],
+            options(&fx.root.join("same"), &same, 1_800_000_000),
+        )
+        .await
+        .unwrap();
 
         // An archived target (a pre-lease copy exists) counts as fresh.
         fs::write(hub.join("hub.sqlite.pre-lease-1799999999"), b"").unwrap();
-        import(&fx.archive, &hub, "machine-a", &[], options(&fx.root, &hub, 1_800_000_000))
-            .await
-            .unwrap();
+        import(
+            &fx.archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap();
         assert!(hub.join(INCOMING_DB).exists());
         fs::remove_dir_all(&fx.root).unwrap();
     }
@@ -1501,9 +1689,15 @@ mod tests {
         file.set_len(CHECKPOINT_MAX_COMPRESSED_BYTES + 1).unwrap();
         drop(file);
         let hub = root.join("hub");
-        let error = import(&archive, &hub, "machine-a", &[], options(&root, &hub, 1_800_000_000))
-            .await
-            .unwrap_err();
+        let error = import(
+            &archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code(), CHECKPOINT_TOO_LARGE);
         fs::remove_dir_all(&root).unwrap();
     }
@@ -1516,19 +1710,38 @@ mod tests {
         let hub = fx.root.join("hub");
         fs::create_dir_all(&hub).unwrap();
         fs::write(hub.join("env"), b"OLD=1\n").unwrap();
-        let outcome = import(&fx.archive, &hub, "machine-a", &[], options(&fx.root, &hub, 1_800_000_000))
-            .await
-            .unwrap();
+        let outcome = import(
+            &fx.archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome.secrets, [hub.join("env")]);
         for path in [hub.join("env"), profile_path(&fx.root)] {
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{}", path.display());
         }
         let env = crate::hub_env::parse_env_file(&fs::read_to_string(hub.join("env")).unwrap());
-        assert_eq!(env.get("SLACK_BOT_TOKEN").map(String::as_str), Some("xoxb-secret"));
-        assert_eq!(env.get("OLD").map(String::as_str), Some("1"), "local keys stay");
-        assert!(!env.contains_key("FERRYX_HUB_DB"), "machine-local keys never travel");
-        assert_eq!(fs::read(hub.join("env.pre-move-1800000000")).unwrap(), b"OLD=1\n");
+        assert_eq!(
+            env.get("SLACK_BOT_TOKEN").map(String::as_str),
+            Some("xoxb-secret")
+        );
+        assert_eq!(
+            env.get("OLD").map(String::as_str),
+            Some("1"),
+            "local keys stay"
+        );
+        assert!(
+            !env.contains_key("FERRYX_HUB_DB"),
+            "machine-local keys never travel"
+        );
+        assert_eq!(
+            fs::read(hub.join("env.pre-move-1800000000")).unwrap(),
+            b"OLD=1\n"
+        );
         fs::remove_dir_all(&fx.root).unwrap();
     }
 
@@ -1547,11 +1760,19 @@ mod tests {
         });
         let mut opts = options(&fx.root, &hub, 1_800_000_000);
         opts.write_private = writer;
-        import(&fx.archive, &hub, "machine-a", &[], opts).await.unwrap();
+        import(&fx.archive, &hub, "machine-a", &[], opts)
+            .await
+            .unwrap();
         let profile_incoming = profile_path(&fx.root).with_file_name("omo.jsonc.incoming");
-        assert_eq!(*created.lock().unwrap(), [hub.join("env.incoming"), profile_incoming]);
+        assert_eq!(
+            *created.lock().unwrap(),
+            [hub.join("env.incoming"), profile_incoming]
+        );
         let env = crate::hub_env::parse_env_file(&fs::read_to_string(hub.join("env")).unwrap());
-        assert_eq!(env.get("SLACK_BOT_TOKEN").map(String::as_str), Some("xoxb-secret"));
+        assert_eq!(
+            env.get("SLACK_BOT_TOKEN").map(String::as_str),
+            Some("xoxb-secret")
+        );
         // The private creation path never overwrites: an existing file is an error.
         let error = write_private_file(&hub.join("env"), b"x").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
@@ -1560,14 +1781,17 @@ mod tests {
 
     /// Identity rows and goal ids of a hub database: its logical content.
     async fn hub_rows(pool: &SqlitePool) -> (Vec<String>, Vec<String>) {
-        let identity: Vec<String> = sqlx::query_scalar("SELECT supervisor_id FROM supervisor_identity ORDER BY supervisor_id")
-            .fetch_all(pool)
-            .await
-            .unwrap();
-        let goals: Vec<String> = sqlx::query_scalar("SELECT goal_id FROM supervisor_goals ORDER BY goal_id")
-            .fetch_all(pool)
-            .await
-            .unwrap();
+        let identity: Vec<String> = sqlx::query_scalar(
+            "SELECT supervisor_id FROM supervisor_identity ORDER BY supervisor_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let goals: Vec<String> =
+            sqlx::query_scalar("SELECT goal_id FROM supervisor_goals ORDER BY goal_id")
+                .fetch_all(pool)
+                .await
+                .unwrap();
         (identity, goals)
     }
 
@@ -1579,9 +1803,15 @@ mod tests {
         let pool = crate::storage::connect(&hub.join(LIVE_DB)).await.unwrap();
         seed_identity(&pool, SUP).await;
         pool.close().await;
-        import(&fx.archive, &hub, "machine-a", &[], options(&fx.root, &hub, 1_800_000_000))
-            .await
-            .unwrap();
+        import(
+            &fx.archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap();
         (fx, hub)
     }
 
@@ -1606,7 +1836,11 @@ mod tests {
         assert!(!hub.join(INCOMING_DB).exists());
         let kept = hub.join("hub.sqlite.pre-move-1800000050");
         assert!(kept.exists(), "the old database is kept");
-        assert_eq!(apply_staged_swap(&hub, 1_800_000_060).unwrap(), None, "nothing staged twice");
+        assert_eq!(
+            apply_staged_swap(&hub, 1_800_000_060).unwrap(),
+            None,
+            "nothing staged twice"
+        );
         fs::remove_dir_all(&fx.root).unwrap();
     }
 
@@ -1619,7 +1853,11 @@ mod tests {
         let pool = crate::storage::connect(&hub.join(LIVE_DB)).await.unwrap();
         assert_eq!(hub_rows(&pool).await, (vec![SUP.to_owned()], Vec::new()));
         pool.close().await;
-        assert_eq!(fs::read(hub.join(INCOMING_DB)).unwrap(), staged, "still staged, unchanged");
+        assert_eq!(
+            fs::read(hub.join(INCOMING_DB)).unwrap(),
+            staged,
+            "still staged, unchanged"
+        );
         let kept = fs::read_dir(&hub)
             .unwrap()
             .filter_map(|entry| entry.ok())
@@ -1634,14 +1872,20 @@ mod tests {
         fs::write(hub.join(LIVE_DB), b"old db").unwrap();
         fs::write(hub.join("hub.sqlite-wal"), b"old wal").unwrap();
         fs::write(hub.join(INCOMING_DB), b"new db").unwrap();
-        let error = swap_in(&hub, 1_800_000_070, &|_: &Path, _: &Path| -> io::Result<()> {
+        let error = swap_in(&hub, 1_800_000_070, &|_: &Path,
+                                                   _: &Path|
+         -> io::Result<()> {
             Err(io::Error::other("forced install failure"))
         })
         .unwrap_err();
         assert_eq!(error.to_string(), "forced install failure");
         assert_eq!(fs::read(hub.join(LIVE_DB)).unwrap(), b"old db");
         assert_eq!(fs::read(hub.join("hub.sqlite-wal")).unwrap(), b"old wal");
-        assert_eq!(fs::read(hub.join(INCOMING_DB)).unwrap(), b"new db", "still staged");
+        assert_eq!(
+            fs::read(hub.join(INCOMING_DB)).unwrap(),
+            b"new db",
+            "still staged"
+        );
         assert!(!hub.join("hub.sqlite.pre-move-1800000070").exists());
         assert!(!hub.join("hub.sqlite.pre-move-1800000070-wal").exists());
         fs::remove_dir_all(&hub).unwrap();
@@ -1667,11 +1911,18 @@ mod tests {
         };
         let held_during_install = std::cell::Cell::new(None);
         let kept = swap_under_open_lock(&hub, 1_800_000_080, &|from: &Path, to: &Path| {
-            held_during_install.set(Some(matches!(try_lock(), Err(fs::TryLockError::WouldBlock))));
+            held_during_install.set(Some(matches!(
+                try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            )));
             fs::rename(from, to)
         })
         .unwrap();
-        assert_eq!(held_during_install.get(), Some(true), "the install ran under the open lock");
+        assert_eq!(
+            held_during_install.get(),
+            Some(true),
+            "the install ran under the open lock"
+        );
         assert!(try_lock().is_ok(), "the lock is released after the swap");
         assert_eq!(kept, Some(hub.join("hub.sqlite.pre-move-1800000080")));
         assert_eq!(fs::read(hub.join(LIVE_DB)).unwrap(), b"new db");
@@ -1685,7 +1936,8 @@ mod tests {
     async fn machine_local_env_keys_in_a_hand_built_archive_are_dropped() {
         let fx = fixture("hand-env", &[("lane-a", G1, "local")], false).await;
         let files = read_archive(&fs::read(&fx.archive).unwrap()).unwrap();
-        let mut manifest: CheckpointManifest = serde_json::from_slice(&files[ARCHIVE_MANIFEST]).unwrap();
+        let mut manifest: CheckpointManifest =
+            serde_json::from_slice(&files[ARCHIVE_MANIFEST]).unwrap();
         manifest.env_keys = vec![
             "FERRYX_HUB_DB".to_owned(),
             "FERRYX_HUB_WEB_ROOT".to_owned(),
@@ -1693,8 +1945,10 @@ mod tests {
         ];
         let manifest = serde_json::to_vec(&manifest).unwrap();
         let env = b"FERRYX_HUB_DB=/Users/a/.ferryx/hub/hub.sqlite\nFERRYX_HUB_WEB_ROOT=/Users/a/web\nSLACK_BOT_TOKEN=xoxb-hand\n";
-        let mut entries: Vec<(&str, &[u8])> =
-            vec![(ARCHIVE_MANIFEST, manifest.as_slice()), (ARCHIVE_ENV, env.as_slice())];
+        let mut entries: Vec<(&str, &[u8])> = vec![
+            (ARCHIVE_MANIFEST, manifest.as_slice()),
+            (ARCHIVE_ENV, env.as_slice()),
+        ];
         for (name, data) in &files {
             if name != ARCHIVE_MANIFEST && name != ARCHIVE_ENV {
                 entries.push((name.as_str(), data.as_slice()));
@@ -1703,11 +1957,20 @@ mod tests {
         let archive = fx.root.join("hand.tar.zst");
         fs::write(&archive, build_archive(&entries).unwrap()).unwrap();
         let hub = fx.root.join("hub");
-        import(&archive, &hub, "machine-a", &[], options(&fx.root, &hub, 1_800_000_000))
-            .await
-            .unwrap();
+        import(
+            &archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap();
         let env = crate::hub_env::parse_env_file(&fs::read_to_string(hub.join("env")).unwrap());
-        assert_eq!(env.keys().map(String::as_str).collect::<Vec<_>>(), ["SLACK_BOT_TOKEN"]);
+        assert_eq!(
+            env.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["SLACK_BOT_TOKEN"]
+        );
         assert_eq!(env["SLACK_BOT_TOKEN"], "xoxb-hand");
         fs::remove_dir_all(&fx.root).unwrap();
     }
@@ -1757,7 +2020,10 @@ mod tests {
         }
         // The two zero blocks that end a tar archive.
         bytes.extend_from_slice(&zeros(1024));
-        assert!((bytes.len() as u64) < CHECKPOINT_MAX_COMPRESSED_BYTES, "compresses small");
+        assert!(
+            (bytes.len() as u64) < CHECKPOINT_MAX_COMPRESSED_BYTES,
+            "compresses small"
+        );
         let archive = root.join("just-past.tar.zst");
         fs::write(&archive, bytes).unwrap();
         let staging = root.join("staging");
@@ -1780,9 +2046,15 @@ mod tests {
         create_private_dir(&staging).unwrap();
         let unpacked = unpack(&fx.archive, &staging).unwrap();
         let hub = fx.root.join("hub");
-        import(&fx.archive, &hub, "machine-a", &[], options(&fx.root, &hub, 1_800_000_000))
-            .await
-            .unwrap();
+        import(
+            &fx.archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap();
         for (path, expected) in [
             (staging.clone(), 0o700),
             (unpacked.hub_db.clone(), 0o600),
@@ -1798,9 +2070,15 @@ mod tests {
     async fn a_backfill_sweep_after_the_round_trip_posts_no_reply() {
         let fx = fixture("dedupe", &[("lane-a", G1, "local")], false).await;
         let hub = fx.root.join("hub");
-        import(&fx.archive, &hub, "machine-a", &[], options(&fx.root, &hub, 1_800_000_000))
-            .await
-            .unwrap();
+        import(
+            &fx.archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap();
         let pool = open_target(&hub).await;
         let cursor: String = sqlx::query_scalar(
             "SELECT last_ts FROM slack_cursors WHERE bot_id = 'B1' AND channel_id = 'C1'",
@@ -1808,22 +2086,26 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let wakes: i64 = sqlx::query_scalar("SELECT last_seq FROM supervisor_event_cursors WHERE consumer = 'wakes'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let wakes: i64 = sqlx::query_scalar(
+            "SELECT last_seq FROM supervisor_event_cursors WHERE consumer = 'wakes'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(wakes, 7);
         // The sweep replays every message the old machine answered. A reply goes out only for
         // a message past the cursor whose first-delivery insert wins (slack_turn's dedupe).
         let mut replies = 0;
         for ts in SEEN {
             if ts.parse::<f64>().unwrap() <= cursor.parse::<f64>().unwrap() {
-                let first = sqlx::query("INSERT OR IGNORE INTO slack_inbound_seen(id, seen_at) VALUES(?, ?)")
-                    .bind(format!("C1/{ts}"))
-                    .bind(NOW)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
+                let first = sqlx::query(
+                    "INSERT OR IGNORE INTO slack_inbound_seen(id, seen_at) VALUES(?, ?)",
+                )
+                .bind(format!("C1/{ts}"))
+                .bind(NOW)
+                .execute(&pool)
+                .await
+                .unwrap();
                 replies += first.rows_affected();
             } else {
                 replies += 1;
@@ -1852,11 +2134,21 @@ mod tests {
         };
         let manifest = serde_json::to_vec(&manifest).unwrap();
         let archive = root.join("checkpoint.tar.zst");
-        fs::write(&archive, build_archive(&[(ARCHIVE_MANIFEST, manifest.as_slice())]).unwrap()).unwrap();
+        fs::write(
+            &archive,
+            build_archive(&[(ARCHIVE_MANIFEST, manifest.as_slice())]).unwrap(),
+        )
+        .unwrap();
         let hub = root.join("hub");
-        let error = import(&archive, &hub, "machine-a", &[], options(&root, &hub, 1_800_000_000))
-            .await
-            .unwrap_err();
+        let error = import(
+            &archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code(), "CHECKPOINT_MANIFEST_INVALID");
         assert!(!hub.join(INCOMING_DB).exists());
         fs::remove_dir_all(&root).unwrap();
@@ -1879,8 +2171,9 @@ mod tests {
             "host_map": {},
             "has_profile": false,
         });
-        let manifest: CheckpointManifest = serde_json::from_slice(&serde_json::to_vec(&old).unwrap())
-            .expect("an archive written before `provider` existed must still deserialize");
+        let manifest: CheckpointManifest =
+            serde_json::from_slice(&serde_json::to_vec(&old).unwrap())
+                .expect("an archive written before `provider` existed must still deserialize");
         assert_eq!(manifest.format_version, CHECKPOINT_FORMAT_VERSION);
         assert_eq!(manifest.provider, None, "an old archive names no provider");
         // And the gate does not turn an old archive into a refusal: no provider named, nothing
@@ -1917,22 +2210,32 @@ mod tests {
         let hub = fx.root.join("hub");
         assert!(!hub.exists(), "the target starts absent");
 
-        let error = import(&archive, &hub, "machine-a", &[], options(&fx.root, &hub, 1_800_000_000))
-            .await
-            .unwrap_err();
+        let error = import(
+            &archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(error.code(), CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED);
-        assert!(error.to_string().contains("claude"), "the refusal names the provider");
-        assert!(!hub.exists(), "the gate ran before the staging directory was created");
+        assert!(
+            error.to_string().contains("claude"),
+            "the refusal names the provider"
+        );
+        assert!(
+            !hub.exists(),
+            "the gate ran before the staging directory was created"
+        );
         assert!(!hub.join(INCOMING_DB).exists(), "nothing staged");
         assert!(
-            !fs::read_dir(&fx.root)
+            !fs::read_dir(&fx.root).unwrap().any(|entry| entry
                 .unwrap()
-                .any(|entry| entry
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".checkpoint-staging-")),
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".checkpoint-staging-")),
             "no staging directory was ever created"
         );
         fs::remove_dir_all(&fx.root).unwrap();
@@ -1970,7 +2273,9 @@ mod tests {
             "the exported manifest names the provider that owned the conversation"
         );
         assert_eq!(
-            crate::checkpoint::peek_manifest(&fx.archive).unwrap().and_then(|m| m.provider),
+            crate::checkpoint::peek_manifest(&fx.archive)
+                .unwrap()
+                .and_then(|m| m.provider),
             written.provider,
             "the reader sees the same provider the writer recorded"
         );
@@ -1978,12 +2283,24 @@ mod tests {
         // Restoring it is refused before anything is written, and `claude` is what it names.
         let hub = fx.root.join("hub");
         assert!(!hub.exists(), "the target starts absent");
-        let error = import(&fx.archive, &hub, "machine-a", &[], options(&fx.root, &hub, 1_800_000_000))
-            .await
-            .unwrap_err();
+        let error = import(
+            &fx.archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code(), CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED);
-        assert!(error.to_string().contains("claude"), "the refusal names the provider");
-        assert!(!hub.exists(), "the gate ran before the staging directory was created");
+        assert!(
+            error.to_string().contains("claude"),
+            "the refusal names the provider"
+        );
+        assert!(
+            !hub.exists(),
+            "the gate ran before the staging directory was created"
+        );
         assert!(!hub.join(INCOMING_DB).exists(), "nothing staged");
 
         // And the other direction of the same fact: an archive of a provider that DID declare
@@ -2008,7 +2325,10 @@ mod tests {
         )
         .await
         .expect("an archive whose provider declared rollback imports");
-        assert!(permitted_hub.join(INCOMING_DB).exists(), "the permitted archive is staged");
+        assert!(
+            permitted_hub.join(INCOMING_DB).exists(),
+            "the permitted archive is staged"
+        );
 
         fs::remove_dir_all(&fx.root).unwrap();
         fs::remove_dir_all(&permitting.root).unwrap();
@@ -2018,13 +2338,17 @@ mod tests {
     /// the field is additive, so no provider named means nothing claimed and nothing refused.
     #[tokio::test]
     async fn a_legacy_archive_with_a_null_provider_still_imports() {
-        let fx = fixture_naming_provider("provider-null", &[("lane-a", G1, "local")], false, None).await;
+        let fx =
+            fixture_naming_provider("provider-null", &[("lane-a", G1, "local")], false, None).await;
 
         // The writer itself produced `null`, which is what every checkpoint before this change
         // carries.
         let files = read_archive(&fs::read(&fx.archive).unwrap()).unwrap();
         let written: CheckpointManifest = serde_json::from_slice(&files[ARCHIVE_MANIFEST]).unwrap();
-        assert_eq!(written.provider, None, "a caller with no provider knowledge records none");
+        assert_eq!(
+            written.provider, None,
+            "a caller with no provider knowledge records none"
+        );
         assert!(
             serde_json::from_slice::<serde_json::Value>(&files[ARCHIVE_MANIFEST])
                 .unwrap()
@@ -2034,11 +2358,20 @@ mod tests {
         );
 
         let hub = fx.root.join("hub");
-        let outcome = import(&fx.archive, &hub, "machine-a", &[], options(&fx.root, &hub, 1_800_000_000))
-            .await
-            .expect("a legacy archive naming no provider still imports");
+        let outcome = import(
+            &fx.archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .expect("a legacy archive naming no provider still imports");
         assert_eq!(outcome.supervisor_id.as_deref(), Some(SUP));
-        assert!(hub.join(INCOMING_DB).exists(), "the legacy archive is staged");
+        assert!(
+            hub.join(INCOMING_DB).exists(),
+            "the legacy archive is staged"
+        );
         fs::remove_dir_all(&fx.root).unwrap();
     }
 
@@ -2059,12 +2392,21 @@ mod tests {
         let hub = fx.root.join("hub");
         let target = || options(&fx.root, &hub, 1_800_000_000);
 
-        let refused = import(&fx.archive, &hub, "machine-a", &[], target()).await.unwrap_err();
+        let refused = import(&fx.archive, &hub, "machine-a", &[], target())
+            .await
+            .unwrap_err();
         assert_eq!(refused.code(), CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED);
 
-        let outcome = import_kind(&fx.archive, &hub, "machine-a", &[], target(), ImportKind::Handoff)
-            .await
-            .expect("a hand-off imports without conversation rollback");
+        let outcome = import_kind(
+            &fx.archive,
+            &hub,
+            "machine-a",
+            &[],
+            target(),
+            ImportKind::Handoff,
+        )
+        .await
+        .expect("a hand-off imports without conversation rollback");
         assert_eq!(outcome.supervisor_id.as_deref(), Some(SUP));
         assert!(hub.join(INCOMING_DB).exists(), "the hand-off is staged");
         fs::remove_dir_all(&fx.root).unwrap();
@@ -2086,7 +2428,9 @@ mod tests {
         .await;
         let fresh = fx.root.join("hub");
 
-        let error = preflight(&fx.archive, &fresh, ImportKind::Restore).await.unwrap_err();
+        let error = preflight(&fx.archive, &fresh, ImportKind::Restore)
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED);
         preflight(&fx.archive, &fresh, ImportKind::Handoff)
             .await
@@ -2098,13 +2442,17 @@ mod tests {
         let pool = crate::storage::connect(&other.join(LIVE_DB)).await.unwrap();
         seed_identity(&pool, OTHER_SUP).await;
         pool.close().await;
-        let error = preflight(&fx.archive, &other, ImportKind::Handoff).await.unwrap_err();
+        let error = preflight(&fx.archive, &other, ImportKind::Handoff)
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), SUPERVISOR_IDENTITY_MISMATCH);
         assert!(!other.join(INCOMING_DB).exists(), "nothing staged");
 
         let empty = fx.root.join("empty.tar.zst");
         fs::write(&empty, build_archive(&[]).unwrap()).unwrap();
-        let error = preflight(&empty, &fresh, ImportKind::Handoff).await.unwrap_err();
+        let error = preflight(&empty, &fresh, ImportKind::Handoff)
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), "CHECKPOINT_MANIFEST_INVALID");
         fs::remove_dir_all(&fx.root).unwrap();
     }

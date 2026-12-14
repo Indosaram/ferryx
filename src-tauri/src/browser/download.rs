@@ -184,7 +184,9 @@ impl DownloadRegistry {
             },
         );
         // A re-registered id is live again; it must not be evicted as a finished record.
-        self.finished_order.write().retain(|finished| finished != &id);
+        self.finished_order
+            .write()
+            .retain(|finished| finished != &id);
         let record = DownloadRecord {
             id: id.clone(),
             url,
@@ -231,7 +233,9 @@ impl DownloadRegistry {
         control: Option<(Arc<dyn DownloadControl>, bool)>,
     ) {
         let now = current_time_ms();
-        self.finished_order.write().retain(|finished| finished != &id);
+        self.finished_order
+            .write()
+            .retain(|finished| finished != &id);
         let can_cancel = control.is_some();
         let can_pause = control.as_ref().is_some_and(|(_, can_pause)| *can_pause);
         match control {
@@ -261,7 +265,13 @@ impl DownloadRegistry {
 
     /// Engine-reported progress: unlike [`Self::update_progress`] it also carries the total
     /// and the destination the engine settled on.
-    pub fn update_native(&self, id: &str, received_bytes: u64, total_bytes: Option<u64>, file_path: Option<&str>) {
+    pub fn update_native(
+        &self,
+        id: &str,
+        received_bytes: u64,
+        total_bytes: Option<u64>,
+        file_path: Option<&str>,
+    ) {
         {
             let mut records = self.records.write();
             if let Some(record) = records.get_mut(id).filter(|r| !r.status.is_terminal()) {
@@ -280,7 +290,12 @@ impl DownloadRegistry {
     /// (a system webview exposes its download object only once the download started). Cancel,
     /// and Pause/Resume when `can_pause`, then reach the engine. False when the record is gone
     /// or finished.
-    pub fn attach_control(&self, id: &str, control: Arc<dyn DownloadControl>, can_pause: bool) -> bool {
+    pub fn attach_control(
+        &self,
+        id: &str,
+        control: Arc<dyn DownloadControl>,
+        can_pause: bool,
+    ) -> bool {
         let updated = {
             let mut records = self.records.write();
             match records.get_mut(id) {
@@ -305,7 +320,11 @@ impl DownloadRegistry {
 
     /// Moves a live record between InProgress and Paused; emits only on a change.
     pub fn set_paused(&self, id: &str, paused: bool) {
-        let target = if paused { DownloadStatus::Paused } else { DownloadStatus::InProgress };
+        let target = if paused {
+            DownloadStatus::Paused
+        } else {
+            DownloadStatus::InProgress
+        };
         let updated = {
             let mut records = self.records.write();
             match records.get_mut(id) {
@@ -518,7 +537,11 @@ impl DownloadRegistry {
     /// The engine reports a native download as failed. Engines report the stop a pause causes
     /// as a failure, so a Paused record stays Paused; a cancelled one stays Cancelled.
     pub fn set_engine_failed(&self, id: &str, error: String) {
-        let paused = self.records.read().get(id).is_some_and(|record| record.status == DownloadStatus::Paused);
+        let paused = self
+            .records
+            .read()
+            .get(id)
+            .is_some_and(|record| record.status == DownloadStatus::Paused);
         if !paused {
             self.set_failed(id, error);
         }
@@ -721,8 +744,12 @@ pub async fn download_url_with_cookies(
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     let path_str = path.to_string_lossy().to_string();
-    let (cancel_flag, cancel_notify) =
-        DOWNLOAD_REGISTRY.register_cancellable(id.clone(), url.clone(), path_str, browser_id.map(str::to_string));
+    let (cancel_flag, cancel_notify) = DOWNLOAD_REGISTRY.register_cancellable(
+        id.clone(),
+        url.clone(),
+        path_str,
+        browser_id.map(str::to_string),
+    );
     let is_cancelled = || cancel_flag.load(Ordering::SeqCst);
 
     let client = match reqwest::Client::builder()
@@ -835,7 +862,9 @@ pub async fn download_url_with_cookies(
 }
 
 pub async fn download_url_to_path(url: &str, path: &Path) -> Result<(), BrowserError> {
-    download_url_with_cookies(url, path, None, None, None).await.map(|_| ())
+    download_url_with_cookies(url, path, None, None, None)
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -979,13 +1008,17 @@ mod tests {
         }
         for id in ["../escape", "a/b", "a\\b", "", "dl id"] {
             let result =
-                download_url_with_cookies(url, Path::new("/tmp/ok.bin"), None, Some(id), None).await;
+                download_url_with_cookies(url, Path::new("/tmp/ok.bin"), None, Some(id), None)
+                    .await;
             assert!(
                 matches!(&result, Err(BrowserError::DownloadFailed(m)) if m.contains("download id")),
                 "{id:?}: {result:?}"
             );
         }
-        assert!(get_download("../escape").is_none(), "no record for a refused id");
+        assert!(
+            get_download("../escape").is_none(),
+            "no record for a refused id"
+        );
     }
 
     #[tokio::test]
@@ -1142,7 +1175,11 @@ mod tests {
         let registry = DownloadRegistry::new();
         let mut rx = registry.subscribe();
 
-        let _flag = registry.register("dl-deadlock".into(), "https://a.com".into(), "/tmp/a".into());
+        let _flag = registry.register(
+            "dl-deadlock".into(),
+            "https://a.com".into(),
+            "/tmp/a".into(),
+        );
         registry.set_started("dl-deadlock", Some(100));
         registry.update_progress("dl-deadlock", 50);
         assert!(registry.cancel("dl-deadlock"));
@@ -1306,7 +1343,9 @@ mod tests {
         let rec = registry.get("dl-commit-race").expect("record");
         assert_eq!(rec.status, DownloadStatus::Completed);
         assert_eq!(rec.error, None);
-        let event = rx.try_recv().expect("the committed outcome must be published");
+        let event = rx
+            .try_recv()
+            .expect("the committed outcome must be published");
         assert_eq!(event.status, DownloadStatus::Completed);
         assert!(rx.try_recv().is_err(), "exactly one event");
         // A committed download is no longer cancellable.
@@ -1339,7 +1378,13 @@ mod tests {
         let (url, ready) = spawn_http_stub(StubBehavior::DropMidBody).await;
         let result = tokio::time::timeout(
             SIGNAL_TIMEOUT,
-            download_url_with_cookies(&url, &dest, None, Some("dl-acore4-drop"), Some("tab-acore4")),
+            download_url_with_cookies(
+                &url,
+                &dest,
+                None,
+                Some("dl-acore4-drop"),
+                Some("tab-acore4"),
+            ),
         )
         .await
         .expect("download must finish after the server drops the connection");
@@ -1353,10 +1398,17 @@ mod tests {
             std::fs::read(&dest).expect("destination still readable"),
             b"original contents"
         );
-        assert!(!part_path_of(&dest, "dl-acore4-drop").exists(), "no .part file may remain");
+        assert!(
+            !part_path_of(&dest, "dl-acore4-drop").exists(),
+            "no .part file may remain"
+        );
         let record = get_download("dl-acore4-drop").unwrap();
         assert_eq!(record.status, DownloadStatus::Failed);
-        assert_eq!(record.browser_id.as_deref(), Some("tab-acore4"), "the tab that started it owns it");
+        assert_eq!(
+            record.browser_id.as_deref(),
+            Some("tab-acore4"),
+            "the tab that started it owns it"
+        );
     }
 
     async fn assert_cancel_unblocks(behavior: StubBehavior, id: &'static str) {
@@ -1380,7 +1432,9 @@ mod tests {
             tokio::time::timeout(SIGNAL_TIMEOUT, async {
                 loop {
                     match updates.recv().await {
-                        Ok(rec) if rec.id == id && rec.status == DownloadStatus::InProgress => break,
+                        Ok(rec) if rec.id == id && rec.status == DownloadStatus::InProgress => {
+                            break
+                        }
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => panic!("updates closed"),
                     }
@@ -1390,18 +1444,24 @@ mod tests {
             .expect("download must reach InProgress");
         }
 
-        assert!(cancel_download(id), "download must be registered and cancellable");
+        assert!(
+            cancel_download(id),
+            "download must be registered and cancellable"
+        );
         let result = tokio::time::timeout(SIGNAL_TIMEOUT, task)
             .await
             .expect("cancel must wake a stalled download task")
             .expect("download task join");
-        assert_eq!(
-            result,
-            Err(BrowserError::DownloadCancelled)
-        );
+        assert_eq!(result, Err(BrowserError::DownloadCancelled));
         assert_eq!(get_download(id).unwrap().status, DownloadStatus::Cancelled);
-        assert!(!dest.exists(), "cancelled download must not create the destination");
-        assert!(!part_path_of(&dest, id).exists(), "no .part file may remain");
+        assert!(
+            !dest.exists(),
+            "cancelled download must not create the destination"
+        );
+        assert!(
+            !part_path_of(&dest, id).exists(),
+            "no .part file may remain"
+        );
     }
 
     /// A-CORE-5: cancel must wake a download stalled in send() (server never responds).
@@ -1420,7 +1480,11 @@ mod tests {
     #[test]
     fn test_download_registry_evicts_oldest_finished_beyond_cap() {
         let registry = DownloadRegistry::new();
-        registry.register("live".into(), "https://example.com/l".into(), "/tmp/l".into());
+        registry.register(
+            "live".into(),
+            "https://example.com/l".into(),
+            "/tmp/l".into(),
+        );
         registry.set_started("live", None);
 
         let total = FINISHED_RECORD_CAP + 25;
@@ -1441,7 +1505,10 @@ mod tests {
             .count();
         assert_eq!(finished, FINISHED_RECORD_CAP);
         assert!(registry.get("live").is_some(), "live record must survive");
-        assert!(registry.get("done-0").is_none(), "oldest finished must be evicted");
+        assert!(
+            registry.get("done-0").is_none(),
+            "oldest finished must be evicted"
+        );
         assert!(registry.get(&format!("done-{}", 24)).is_none());
         assert!(registry.get(&format!("done-{}", 25)).is_some());
         assert!(registry.get(&format!("done-{}", total - 1)).is_some());
@@ -1453,13 +1520,20 @@ mod tests {
         let registry = DownloadRegistry::new();
         let mut rx = registry.subscribe();
         let base = Instant::now();
-        registry.register("dl-clock".into(), "https://example.com/c".into(), "/tmp/c".into());
+        registry.register(
+            "dl-clock".into(),
+            "https://example.com/c".into(),
+            "/tmp/c".into(),
+        );
         registry.set_started_at("dl-clock", None, base);
         while rx.try_recv().is_ok() {}
 
         // Far in the "past" relative to any real clock skew: 249ms after start -> no emit.
         registry.update_progress_at("dl-clock", 10, base + Duration::from_millis(249));
-        assert!(rx.try_recv().is_err(), "below the time threshold must not emit");
+        assert!(
+            rx.try_recv().is_err(),
+            "below the time threshold must not emit"
+        );
 
         // Exactly at the threshold -> emit, regardless of how little real time has passed.
         registry.update_progress_at("dl-clock", 20, base + Duration::from_millis(250));
@@ -1509,22 +1583,43 @@ mod tests {
         assert!(record.can_cancel && record.can_pause);
 
         assert!(registry.request_pause("cef:1:7", true));
-        assert_eq!(registry.get("cef:1:7").unwrap().status, DownloadStatus::InProgress);
+        assert_eq!(
+            registry.get("cef:1:7").unwrap().status,
+            DownloadStatus::InProgress
+        );
         registry.set_paused("cef:1:7", true);
-        assert_eq!(registry.get("cef:1:7").unwrap().status, DownloadStatus::Paused);
+        assert_eq!(
+            registry.get("cef:1:7").unwrap().status,
+            DownloadStatus::Paused
+        );
         registry.update_native("cef:1:7", 500, Some(1000), Some("/tmp/big (1).iso"));
         let record = registry.get("cef:1:7").unwrap();
-        assert_eq!((record.received_bytes, record.file_path.as_str()), (500, "/tmp/big (1).iso"));
+        assert_eq!(
+            (record.received_bytes, record.file_path.as_str()),
+            (500, "/tmp/big (1).iso")
+        );
 
         assert!(registry.request_pause("cef:1:7", false));
         registry.set_paused("cef:1:7", false);
-        assert_eq!(registry.get("cef:1:7").unwrap().status, DownloadStatus::InProgress);
+        assert_eq!(
+            registry.get("cef:1:7").unwrap().status,
+            DownloadStatus::InProgress
+        );
 
         assert!(registry.cancel("cef:1:7"));
-        assert_eq!(registry.get("cef:1:7").unwrap().status, DownloadStatus::Cancelled);
-        assert!(!registry.request_pause("cef:1:7", true), "a finished download cannot pause");
+        assert_eq!(
+            registry.get("cef:1:7").unwrap().status,
+            DownloadStatus::Cancelled
+        );
+        assert!(
+            !registry.request_pause("cef:1:7", true),
+            "a finished download cannot pause"
+        );
         registry.set_paused("cef:1:7", true);
-        assert_eq!(registry.get("cef:1:7").unwrap().status, DownloadStatus::Cancelled);
+        assert_eq!(
+            registry.get("cef:1:7").unwrap().status,
+            DownloadStatus::Cancelled
+        );
         assert_eq!(*control.calls.lock(), vec!["pause", "resume", "cancel"]);
     }
 
@@ -1545,7 +1640,10 @@ mod tests {
         assert!(!registry.request_pause("wv:1", true));
         assert!(!registry.cancel("wv:1"));
         registry.set_committed("wv:1");
-        assert_eq!(registry.get("wv:1").unwrap().status, DownloadStatus::Completed);
+        assert_eq!(
+            registry.get("wv:1").unwrap().status,
+            DownloadStatus::Completed
+        );
     }
 
     /// A download remembers the tab that started it; a plain registration has no owner.
@@ -1560,15 +1658,33 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(registry.get("wv:own").unwrap().browser_id.as_deref(), Some("browser-7"));
-        registry.register("dl-unowned".into(), "https://a.test/g".into(), "/tmp/g".into());
+        assert_eq!(
+            registry.get("wv:own").unwrap().browser_id.as_deref(),
+            Some("browser-7")
+        );
+        registry.register(
+            "dl-unowned".into(),
+            "https://a.test/g".into(),
+            "/tmp/g".into(),
+        );
         assert_eq!(registry.get("dl-unowned").unwrap().browser_id, None);
     }
 
     /// Registers a system-webview download the way the webview hook does: first without a
     /// control, then with the one the engine hands over.
-    fn webview_download_with_control(registry: &DownloadRegistry, id: &str, can_pause: bool) -> Arc<RecordingControl> {
-        registry.register_native(id.into(), "https://a.test/f".into(), "/tmp/f".into(), None, None, None);
+    fn webview_download_with_control(
+        registry: &DownloadRegistry,
+        id: &str,
+        can_pause: bool,
+    ) -> Arc<RecordingControl> {
+        registry.register_native(
+            id.into(),
+            "https://a.test/f".into(),
+            "/tmp/f".into(),
+            None,
+            None,
+            None,
+        );
         let control = Arc::new(RecordingControl::default());
         assert!(registry.attach_control(id, control.clone(), can_pause));
         control
@@ -1585,13 +1701,19 @@ mod tests {
         while let Ok(update) = updates.try_recv() {
             last = Some(update);
         }
-        assert!(last.is_some_and(|update| update.can_cancel && update.can_pause), "the shelf learns about the controls");
+        assert!(
+            last.is_some_and(|update| update.can_cancel && update.can_pause),
+            "the shelf learns about the controls"
+        );
 
         assert!(registry.request_pause("wv:attach", true));
         assert!(registry.request_pause("wv:attach", false));
         assert!(registry.cancel("wv:attach"));
         assert_eq!(*control.calls.lock(), vec!["pause", "resume", "cancel"]);
-        assert!(!registry.attach_control("wv:attach", control, true), "a finished download takes no control");
+        assert!(
+            !registry.attach_control("wv:attach", control, true),
+            "a finished download takes no control"
+        );
     }
 
     #[test]
@@ -1613,10 +1735,17 @@ mod tests {
         registry.set_paused("wv:resume", true);
         assert!(registry.request_pause("wv:resume", false));
         registry.set_paused("wv:resume", false);
-        assert_eq!(registry.get("wv:resume").unwrap().status, DownloadStatus::InProgress);
+        assert_eq!(
+            registry.get("wv:resume").unwrap().status,
+            DownloadStatus::InProgress
+        );
         assert_eq!(*control.calls.lock(), vec!["resume"]);
         registry.set_engine_failed("wv:resume", "network".into());
-        assert_eq!(registry.get("wv:resume").unwrap().status, DownloadStatus::Failed, "a running download can fail");
+        assert_eq!(
+            registry.get("wv:resume").unwrap().status,
+            DownloadStatus::Failed,
+            "a running download can fail"
+        );
     }
 
     #[test]
@@ -1625,7 +1754,10 @@ mod tests {
         webview_download_with_control(&registry, "wv:cancel", true);
         assert!(registry.cancel("wv:cancel"));
         registry.set_engine_failed("wv:cancel", "download failed".into());
-        assert_eq!(registry.get("wv:cancel").unwrap().status, DownloadStatus::Cancelled);
+        assert_eq!(
+            registry.get("wv:cancel").unwrap().status,
+            DownloadStatus::Cancelled
+        );
     }
 
     #[test]
@@ -1645,7 +1777,11 @@ mod tests {
         let registry = DownloadRegistry::new();
         registry.register("dl-full".into(), "https://a.test/f".into(), "/tmp/f".into());
         let error = std::io::Error::from(std::io::ErrorKind::StorageFull);
-        registry.set_failed_kind("dl-full", DownloadFailureKind::of_io(&error), error.to_string());
+        registry.set_failed_kind(
+            "dl-full",
+            DownloadFailureKind::of_io(&error),
+            error.to_string(),
+        );
         let record = registry.get("dl-full").unwrap();
         assert_eq!(record.status, DownloadStatus::Failed);
         assert_eq!(record.failure, Some(DownloadFailureKind::DiskFull));

@@ -118,14 +118,31 @@ pub enum FdRole {
     CanonicalListener,
     LegacyDaemonLock,
     PersistentDaemonLock,
-    PtyMaster { session_id: String },
-    SshControlStdin { session_id: String },
-    SshControlStdout { session_id: String },
-    SshControlStderr { session_id: String },
-    SshReaderStdin { session_id: String },
-    SshReaderStdout { session_id: String },
-    SshReaderStderr { session_id: String },
-    Custom { name: String, session_id: Option<String> },
+    PtyMaster {
+        session_id: String,
+    },
+    SshControlStdin {
+        session_id: String,
+    },
+    SshControlStdout {
+        session_id: String,
+    },
+    SshControlStderr {
+        session_id: String,
+    },
+    SshReaderStdin {
+        session_id: String,
+    },
+    SshReaderStdout {
+        session_id: String,
+    },
+    SshReaderStderr {
+        session_id: String,
+    },
+    Custom {
+        name: String,
+        session_id: Option<String>,
+    },
 }
 
 impl FdRole {
@@ -548,9 +565,7 @@ impl DecisionAccounting {
         match self {
             Self::SuccessorIdentityUnused => "successor_identity_unused",
             Self::SessionInventoryUnused => "session_inventory_unused",
-            Self::SuccessorIdentityAndInventoryUnused => {
-                "successor_identity_and_inventory_unused"
-            }
+            Self::SuccessorIdentityAndInventoryUnused => "successor_identity_and_inventory_unused",
         }
     }
 }
@@ -1237,8 +1252,7 @@ mod tests {
         assert!(tx.state().is_pre_commit());
 
         // 3. Frozen -> Transferring
-        tx.start_transfer()
-            .expect("start_transfer should succeed");
+        tx.start_transfer().expect("start_transfer should succeed");
         assert_eq!(tx.state(), HandoverState::Transferring);
         assert!(tx.state().is_pre_commit());
 
@@ -1334,10 +1348,7 @@ mod tests {
             .rollback("failure during handshake")
             .expect("rollback");
         assert_eq!(tx_prep.state(), HandoverState::Active);
-        assert_eq!(
-            tx_prep.rollback_reason(),
-            Some("failure during handshake")
-        );
+        assert_eq!(tx_prep.rollback_reason(), Some("failure during handshake"));
 
         // Rollback from Frozen
         let mut tx_frozen = sample_transaction("req-rb-2", "fp-rb-2");
@@ -1348,10 +1359,7 @@ mod tests {
             .rollback("freeze timeout reached")
             .expect("rollback");
         assert_eq!(tx_frozen.state(), HandoverState::Active);
-        assert_eq!(
-            tx_frozen.rollback_reason(),
-            Some("freeze timeout reached")
-        );
+        assert_eq!(tx_frozen.rollback_reason(), Some("freeze timeout reached"));
 
         // Rollback from Transferring
         let mut tx_xfer = sample_transaction("req-rb-3", "fp-rb-3");
@@ -1496,7 +1504,10 @@ mod tests {
         let check_err = ledger
             .check_idempotency("req-conflict-1", "fp-DIFFERENT-hash")
             .expect_err("check_idempotency must fail on conflicting fingerprint");
-        assert!(matches!(check_err, HandoverError::FingerprintConflict { .. }));
+        assert!(matches!(
+            check_err,
+            HandoverError::FingerprintConflict { .. }
+        ));
     }
 
     #[test]
@@ -1539,13 +1550,19 @@ mod tests {
         tx.freeze(None).unwrap();
         tx.start_transfer().unwrap();
 
-        let original_frame =
-            sample_frame(0, vec![FdRole::canonical_listener()], "payload-digest-ORIGINAL");
+        let original_frame = sample_frame(
+            0,
+            vec![FdRole::canonical_listener()],
+            "payload-digest-ORIGINAL",
+        );
         tx.record_frame(original_frame.clone()).unwrap();
 
         // Conflict 1: Same sequence (0), but different payload digest
-        let tampered_digest =
-            sample_frame(0, vec![FdRole::canonical_listener()], "payload-digest-TAMPERED");
+        let tampered_digest = sample_frame(
+            0,
+            vec![FdRole::canonical_listener()],
+            "payload-digest-TAMPERED",
+        );
         let err1 = tx
             .record_frame(tampered_digest)
             .expect_err("tampered payload digest must be rejected");
@@ -1746,15 +1763,25 @@ mod tests {
     fn the_supervisor_lease_field_is_optional_for_older_peers() {
         let tx = sample_transaction("req-lease", "fp-lease");
         let mut json = serde_json::to_value(&tx).expect("serialize transaction");
-        assert!(json.get("supervisorLease").is_none(), "absent lease is not written");
-        let older: HandoverTransaction = serde_json::from_value(json.clone()).expect("older record parses");
+        assert!(
+            json.get("supervisorLease").is_none(),
+            "absent lease is not written"
+        );
+        let older: HandoverTransaction =
+            serde_json::from_value(json.clone()).expect("older record parses");
         assert_eq!(older.supervisor_lease, None);
 
-        json["supervisorLease"] = serde_json::json!({"machineId": "rec-a", "fence": 7, "deadlineUnixMs": 42});
-        let handed: HandoverTransaction = serde_json::from_value(json).expect("record with lease parses");
+        json["supervisorLease"] =
+            serde_json::json!({"machineId": "rec-a", "fence": 7, "deadlineUnixMs": 42});
+        let handed: HandoverTransaction =
+            serde_json::from_value(json).expect("record with lease parses");
         assert_eq!(
             handed.supervisor_lease,
-            Some(SupervisorLeaseTransfer { machine_id: "rec-a".into(), fence: 7, deadline_unix_ms: 42 })
+            Some(SupervisorLeaseTransfer {
+                machine_id: "rec-a".into(),
+                fence: 7,
+                deadline_unix_ms: 42
+            })
         );
     }
 }

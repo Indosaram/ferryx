@@ -94,15 +94,26 @@ pub struct KeeperError {
 
 impl KeeperError {
     pub fn new(code: KeeperErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), offset: None }
+        Self {
+            code,
+            message: message.into(),
+            offset: None,
+        }
     }
 
     pub fn at(code: KeeperErrorCode, message: impl Into<String>, offset: u64) -> Self {
-        Self { code, message: message.into(), offset: Some(offset) }
+        Self {
+            code,
+            message: message.into(),
+            offset: Some(offset),
+        }
     }
 
     pub fn unknown_session(id: &str) -> Self {
-        Self::new(KeeperErrorCode::UnknownSession, format!("session {id} is not owned by this keeper"))
+        Self::new(
+            KeeperErrorCode::UnknownSession,
+            format!("session {id} is not owned by this keeper"),
+        )
     }
 
     pub fn epoch_mismatch(id: &str, presented: u64, newest: u64) -> Self {

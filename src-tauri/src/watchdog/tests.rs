@@ -328,7 +328,10 @@ fn test_evidence_collector_isolated_seam() {
     let current_pid = std::process::id();
 
     let res = exercise_evidence_collector_seam(current_pid, temp_dir.path(), 6200);
-    assert!(res.is_ok(), "Collector seam must succeed without hanging: {res:?}");
+    assert!(
+        res.is_ok(),
+        "Collector seam must succeed without hanging: {res:?}"
+    );
     let evidence = res.unwrap();
 
     assert_eq!(evidence.pid, current_pid);
@@ -350,7 +353,9 @@ fn test_evidence_collector_isolated_seam() {
         env!("CARGO_PKG_VERSION")
     );
     assert_eq!(
-        parsed["metadataPath"].as_str().expect("metadataPath not null in on-disk json"),
+        parsed["metadataPath"]
+            .as_str()
+            .expect("metadataPath not null in on-disk json"),
         meta_path
     );
 
@@ -365,7 +370,10 @@ fn test_evidence_collector_fails_truthfully_on_invalid_dir() {
     let current_pid = std::process::id();
 
     let res = exercise_evidence_collector_seam(current_pid, &invalid_dir, 6200);
-    assert!(res.is_err(), "Collector seam must return Err when writing fails");
+    assert!(
+        res.is_err(),
+        "Collector seam must return Err when writing fails"
+    );
 }
 
 #[test]
@@ -401,13 +409,28 @@ fn test_heartbeat_cadence_follows_window_presence() {
     let active = Some(config.heartbeat_interval);
     let idle = Some(config.idle_heartbeat_interval);
 
-    assert_eq!(heartbeat_cadence(&config, &presence(true, true, None), now), active);
+    assert_eq!(
+        heartbeat_cadence(&config, &presence(true, true, None), now),
+        active
+    );
     let recent = now - Duration::from_secs(30);
-    assert_eq!(heartbeat_cadence(&config, &presence(true, false, Some(recent)), now), active);
+    assert_eq!(
+        heartbeat_cadence(&config, &presence(true, false, Some(recent)), now),
+        active
+    );
     let stale = now - Duration::from_secs(61);
-    assert_eq!(heartbeat_cadence(&config, &presence(true, false, Some(stale)), now), idle);
-    assert_eq!(heartbeat_cadence(&config, &presence(true, false, None), now), idle);
-    assert_eq!(heartbeat_cadence(&config, &presence(false, true, Some(now)), now), None);
+    assert_eq!(
+        heartbeat_cadence(&config, &presence(true, false, Some(stale)), now),
+        idle
+    );
+    assert_eq!(
+        heartbeat_cadence(&config, &presence(true, false, None), now),
+        idle
+    );
+    assert_eq!(
+        heartbeat_cadence(&config, &presence(false, true, Some(now)), now),
+        None
+    );
     assert_eq!(config.heartbeat_interval, Duration::from_secs(1));
     assert_eq!(config.idle_heartbeat_interval, Duration::from_secs(15));
     assert_eq!(config.hang_threshold, Duration::from_secs(5));

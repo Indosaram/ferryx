@@ -129,12 +129,18 @@ impl CodespacesProvider {
     }
 
     pub fn with_repo(repo: impl Into<String>) -> Self {
-        Self { repo: Some(repo.into()), machine: DEFAULT_MACHINE.to_string() }
+        Self {
+            repo: Some(repo.into()),
+            machine: DEFAULT_MACHINE.to_string(),
+        }
     }
 
     /// A provider instance that will refuse `create` because no repository is configured.
     pub fn without_repo() -> Self {
-        Self { repo: None, machine: DEFAULT_MACHINE.to_string() }
+        Self {
+            repo: None,
+            machine: DEFAULT_MACHINE.to_string(),
+        }
     }
 
     fn repo_or_config(&self) -> Result<&str, SandboxError> {
@@ -186,7 +192,10 @@ pub fn parse_view(stdout: &str) -> Result<SandboxInfo, SandboxError> {
             format!("gh codespace view did not return JSON: {error}"),
         )
     })?;
-    Ok(SandboxInfo { state: map_state(&view.state), error: None })
+    Ok(SandboxInfo {
+        state: map_state(&view.state),
+        error: None,
+    })
 }
 
 /// GitHub's lifecycle vocabulary (REST `Codespace.state`) onto the trait's six states.
@@ -269,7 +278,9 @@ pub fn parse_ssh_config(text: &str) -> Result<SshTarget, SandboxError> {
 
     // `HostName` wins when `gh` starts emitting one; today the box is only reachable through the
     // ProxyCommand and `Host` is the label ssh applies its per-host options to.
-    let host = hostname.or(host).ok_or_else(|| incomplete_ssh_config("no Host line"))?;
+    let host = hostname
+        .or(host)
+        .ok_or_else(|| incomplete_ssh_config("no Host line"))?;
     let user = user.ok_or_else(|| incomplete_ssh_config("no User line"))?;
     let identity = identity.ok_or_else(|| incomplete_ssh_config("no IdentityFile line"))?;
 
@@ -295,8 +306,9 @@ fn incomplete_ssh_config(what: &str) -> SandboxError {
 
 /// RFC3339 -> unix milliseconds, the unit `ListedSandbox.created_at` uses.
 fn epoch_ms(rfc3339: &str) -> Option<i64> {
-    let parsed = time::OffsetDateTime::parse(rfc3339, &time::format_description::well_known::Rfc3339)
-        .ok()?;
+    let parsed =
+        time::OffsetDateTime::parse(rfc3339, &time::format_description::well_known::Rfc3339)
+            .ok()?;
     i64::try_from(parsed.unix_timestamp_nanos() / 1_000_000).ok()
 }
 
@@ -393,13 +405,29 @@ impl SandboxProvider for CodespacesProvider {
 
         // No provider-side idempotency key exists, so a display name already in the account is
         // the machine this request means. `displayName` is what `--display-name` sets.
-        let listed = parse_list(&query(&["codespace", "list", "--json", "name,displayName,state,createdAt"]).await?)?;
-        if let Some(existing) = listed.iter().find(|row| row.name.as_deref() == Some(request.name.as_str())) {
+        let listed = parse_list(
+            &query(&[
+                "codespace",
+                "list",
+                "--json",
+                "name,displayName,state,createdAt",
+            ])
+            .await?,
+        )?;
+        if let Some(existing) = listed
+            .iter()
+            .find(|row| row.name.as_deref() == Some(request.name.as_str()))
+        {
             return Ok(existing.sandbox_id.clone());
         }
 
         let idle = idle_timeout_arg(request.ttl_seconds.unwrap_or(MAX_IDLE_MINUTES * 60));
-        let args = create_args(repo, self.machine.as_str(), request.name.as_str(), idle.as_str());
+        let args = create_args(
+            repo,
+            self.machine.as_str(),
+            request.name.as_str(),
+            idle.as_str(),
+        );
 
         let output = run(&args, CREATE_TIMEOUT).await?;
         if !cli_run::succeeded(&output) {
@@ -408,7 +436,15 @@ impl SandboxProvider for CodespacesProvider {
 
         // `gh codespace create` prints the new name on its last line, but that text is not a
         // documented contract. The display name is: read it back.
-        let listed = parse_list(&query(&["codespace", "list", "--json", "name,displayName,state,createdAt"]).await?)?;
+        let listed = parse_list(
+            &query(&[
+                "codespace",
+                "list",
+                "--json",
+                "name,displayName,state,createdAt",
+            ])
+            .await?,
+        )?;
         listed
             .into_iter()
             .find(|row| row.name.as_deref() == Some(request.name.as_str()))
@@ -445,7 +481,11 @@ impl SandboxProvider for CodespacesProvider {
         }
     }
 
-    async fn resume(&self, sandbox_id: &str, _ttl_seconds: Option<u64>) -> Result<(), SandboxError> {
+    async fn resume(
+        &self,
+        sandbox_id: &str,
+        _ttl_seconds: Option<u64>,
+    ) -> Result<(), SandboxError> {
         // `gh` exposes no `start`; `gh api` is the same CLI's documented REST surface, so the
         // call stays inside the official tool and no HTTP client of ours is involved.
         let path = format!("/user/codespaces/{sandbox_id}/start");
@@ -458,7 +498,11 @@ impl SandboxProvider for CodespacesProvider {
     }
 
     async fn delete(&self, sandbox_id: &str) -> Result<(), SandboxError> {
-        let output = run(&["codespace", "delete", "-c", sandbox_id, "--force"], QUERY_TIMEOUT).await?;
+        let output = run(
+            &["codespace", "delete", "-c", sandbox_id, "--force"],
+            QUERY_TIMEOUT,
+        )
+        .await?;
         if cli_run::succeeded(&output) {
             Ok(())
         } else {
@@ -466,7 +510,11 @@ impl SandboxProvider for CodespacesProvider {
         }
     }
 
-    async fn extend_ttl(&self, _sandbox_id: &str, _ttl_seconds: Option<u64>) -> Result<(), SandboxError> {
+    async fn extend_ttl(
+        &self,
+        _sandbox_id: &str,
+        _ttl_seconds: Option<u64>,
+    ) -> Result<(), SandboxError> {
         Err(SandboxError::new(
             ErrorKind::Config,
             PROVIDER,
@@ -513,7 +561,15 @@ impl SandboxProvider for CodespacesProvider {
     }
 
     async fn list(&self) -> Result<Vec<ListedSandbox>, SandboxError> {
-        parse_list(&query(&["codespace", "list", "--json", "name,displayName,state,createdAt"]).await?)
+        parse_list(
+            &query(&[
+                "codespace",
+                "list",
+                "--json",
+                "name,displayName,state,createdAt",
+            ])
+            .await?,
+        )
     }
 
     async fn ssh_target(&self, sandbox_id: &str) -> Result<SshTarget, SandboxError> {
@@ -541,8 +597,10 @@ impl SandboxProvider for CodespacesProvider {
 mod tests {
     use super::*;
 
-    const LIST_LIVE: &str = include_str!("../../../tests/fixtures/cloud_host/codespaces/list_live.json");
-    const VIEW_LIVE: &str = include_str!("../../../tests/fixtures/cloud_host/codespaces/view_live.json");
+    const LIST_LIVE: &str =
+        include_str!("../../../tests/fixtures/cloud_host/codespaces/list_live.json");
+    const VIEW_LIVE: &str =
+        include_str!("../../../tests/fixtures/cloud_host/codespaces/view_live.json");
     const SSH_CONFIG_LIVE: &str =
         include_str!("../../../tests/fixtures/cloud_host/codespaces/ssh_config_live.txt");
 
@@ -727,7 +785,11 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Config);
 
         // Silence still produces a message rather than an empty `[fatal] codespaces: `.
-        let silent = CliOutput { stdout: String::new(), stderr: String::new(), code: Some(1) };
+        let silent = CliOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            code: Some(1),
+        };
         assert_eq!(cli_failure(&silent).message, "no output");
     }
 
@@ -744,18 +806,29 @@ mod tests {
         };
         let error = cli_failure(&output);
         assert_eq!(error.kind, ErrorKind::Config);
-        assert!(error.message.contains("exceeded your spending limit"), "{}", error.message);
+        assert!(
+            error.message.contains("exceeded your spending limit"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
     fn create_args_always_passes_machine_for_non_tty_runs() {
-        let args = create_args("Indosaram/build-farm", DEFAULT_MACHINE, "fx-smoke-codespaces", "15m");
+        let args = create_args(
+            "Indosaram/build-farm",
+            DEFAULT_MACHINE,
+            "fx-smoke-codespaces",
+            "15m",
+        );
         assert!(args.windows(2).any(|w| w == ["-R", "Indosaram/build-farm"]));
         assert!(
             args.windows(2).any(|w| w == ["-m", "basicLinux32gb"]),
             "missing -m makes non-TTY gh fail with 'error getting machine: no terminal': {args:?}"
         );
-        assert!(args.windows(2).any(|w| w == ["--display-name", "fx-smoke-codespaces"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--display-name", "fx-smoke-codespaces"]));
         assert!(args.windows(2).any(|w| w == ["--idle-timeout", "15m"]));
         assert!(args.contains(&"--default-permissions"));
     }
@@ -781,7 +854,10 @@ mod tests {
     #[tokio::test]
     async fn extend_ttl_reports_that_github_fixes_it_at_create() {
         let provider = CodespacesProvider::with_repo("Indosaram/build-farm");
-        let error = provider.extend_ttl("cs", Some(1800)).await.expect_err("fixed at create");
+        let error = provider
+            .extend_ttl("cs", Some(1800))
+            .await
+            .expect_err("fixed at create");
         assert_eq!(error.kind, ErrorKind::Config);
         assert_eq!(error.provider_code, "ttl_fixed_at_create");
     }

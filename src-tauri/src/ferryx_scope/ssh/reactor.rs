@@ -15,15 +15,17 @@
 //! - Ending a connection never ends a PTY. Sessions belong to the runtime, not the connection.
 //! - Interest is one-shot: every source is re-armed after its event is handled.
 
-use super::agent_state::{AgentStateServer, MAX_CONCURRENT_HANDLERS, MAX_REPORT_BYTES, TOTAL_DEADLINE};
-#[cfg(unix)]
-use super::PtyIo;
-use super::{Handled, Runtime, StopReason, Wait, MAX_FRAME};
 use super::super::process::mux::{
     decode_mux_frame, write_mux_frame, Inbound, Kind, MuxFrame, Outbox, MUX_ATTACH_OP,
     MUX_MAX_CHANNELS, MUX_PROTOCOL,
 };
 use super::super::process::BRIDGE_OPS;
+use super::agent_state::{
+    AgentStateServer, MAX_CONCURRENT_HANDLERS, MAX_REPORT_BYTES, TOTAL_DEADLINE,
+};
+#[cfg(unix)]
+use super::PtyIo;
+use super::{Handled, Runtime, StopReason, Wait, MAX_FRAME};
 use polling::{Event, Events, Poller};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -274,13 +276,15 @@ impl Reactor {
         let (conn, channel, connection) = target;
         self.pool.submit(Box::new(move || {
             let handled = match runtime.upgrade() {
-                Some(runtime) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    match work {
+                Some(runtime) => {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match work {
                         Work::Request(request) => runtime.handle_parkable(request, connection),
                         Work::Resume(wait) => Handled::Done(runtime.resume(wait)),
-                    }
-                }))
-                .unwrap_or_else(|_| Handled::Done(Err("INTERNAL: request handler panicked".into()))),
+                    }))
+                    .unwrap_or_else(|_| {
+                        Handled::Done(Err("INTERNAL: request handler panicked".into()))
+                    })
+                }
                 None => Handled::Done(Err("REMOTE_UNAVAILABLE: helper runtime stopped".into())),
             };
             reactor.send(Command::Handled {
@@ -917,7 +921,9 @@ impl Loop {
                 } => match handled {
                     Handled::Done(result) => self.reply(conn, channel, connection, result),
                     #[cfg(unix)]
-                    Handled::Upgrade(request) => self.begin_upgrade(conn, channel, connection, request),
+                    Handled::Upgrade(request) => {
+                        self.begin_upgrade(conn, channel, connection, request)
+                    }
                     Handled::Park(wait, deadline) => {
                         if self.target_alive(conn, channel, connection) {
                             self.parked.push(Parked {
@@ -951,7 +957,13 @@ impl Loop {
     fn target_alive(&self, conn: usize, channel: Option<u32>, connection: u64) -> bool {
         match (self.sources.get(&conn), channel) {
             (Some(Source::Conn(c)), None) => c.connection == connection,
-            (Some(Source::Conn(Conn { mode: Mode::Mux(mux), .. })), Some(channel)) => mux
+            (
+                Some(Source::Conn(Conn {
+                    mode: Mode::Mux(mux),
+                    ..
+                })),
+                Some(channel),
+            ) => mux
                 .channels
                 .get(&channel)
                 .is_some_and(|c| c.connection == connection),
@@ -996,7 +1008,10 @@ impl Loop {
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                     Err(error) => {
-                        let delay = listening.acceptor.backoff.failed(&error, &*listening.journal);
+                        let delay = listening
+                            .acceptor
+                            .backoff
+                            .failed(&error, &*listening.journal);
                         listening.acceptor.resume_at = Some(Instant::now() + delay);
                         break;
                     }
@@ -1020,9 +1035,9 @@ impl Loop {
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                     Err(error) => {
-                        let delay = acceptor.backoff.failed(&error, &|line| {
-                            eprintln!("SSH_HELPER_AGENT_STATE: {line}")
-                        });
+                        let delay = acceptor
+                            .backoff
+                            .failed(&error, &|line| eprintln!("SSH_HELPER_AGENT_STATE: {line}"));
                         acceptor.resume_at = Some(Instant::now() + delay);
                         break;
                     }
@@ -1331,7 +1346,9 @@ impl Loop {
     }
 
     fn has_connections(&self) -> bool {
-        self.sources.values().any(|source| matches!(source, Source::Conn(_)))
+        self.sources
+            .values()
+            .any(|source| matches!(source, Source::Conn(_)))
     }
 
     /// Idle exit and `retire`: asks the runtime to exit once it owns no live PTY and, for idle
@@ -1517,8 +1534,13 @@ impl Loop {
         let Some(pending) = &self.upgrade else {
             return;
         };
-        let error =
-            super::upgrade::exec(&runtime, &pending.request, requester, agent_listener, clients);
+        let error = super::upgrade::exec(
+            &runtime,
+            &pending.request,
+            requester,
+            agent_listener,
+            clients,
+        );
         self.journal(&error);
         self.finish_upgrade(Some(error));
     }
@@ -1716,7 +1738,10 @@ mod tests {
         let mut backoff = AcceptBackoff::default();
         let error = std::io::Error::other("EMFILE");
         let delays: Vec<Duration> = (0..4).map(|_| backoff.failed(&error, &journal)).collect();
-        assert!(delays.windows(2).all(|pair| pair[0] < pair[1]), "{delays:?}");
+        assert!(
+            delays.windows(2).all(|pair| pair[0] < pair[1]),
+            "{delays:?}"
+        );
         let lines = lines.borrow().clone();
         assert_eq!(lines.len(), 3, "x1, x2 and x4 are journaled: {lines:?}");
         assert!(lines[0].contains("accept failed (x1), still serving"));
@@ -1725,9 +1750,14 @@ mod tests {
 
         backoff.succeeded();
         let after = std::cell::RefCell::new(Vec::new());
-        backoff.failed(&error, &|line: &str| after.borrow_mut().push(line.to_string()));
+        backoff.failed(&error, &|line: &str| {
+            after.borrow_mut().push(line.to_string())
+        });
         let after = after.into_inner();
-        assert!(after[0].contains("(x1)"), "a success resets the count: {after:?}");
+        assert!(
+            after[0].contains("(x1)"),
+            "a success resets the count: {after:?}"
+        );
     }
 
     #[test]
@@ -1737,7 +1767,10 @@ mod tests {
         assert!(take_frame(&frame[..3]).unwrap().is_none());
         assert!(take_frame(&frame[..frame.len() - 1]).unwrap().is_none());
         let (value, used) = take_frame(&frame).unwrap().unwrap();
-        assert_eq!((value["op"].clone(), used), (json!("handshake"), frame.len()));
+        assert_eq!(
+            (value["op"].clone(), used),
+            (json!("handshake"), frame.len())
+        );
 
         let oversized = ((MAX_FRAME + 1) as u32).to_be_bytes();
         assert!(take_frame(&oversized).is_err());

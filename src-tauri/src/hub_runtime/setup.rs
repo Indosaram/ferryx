@@ -13,7 +13,9 @@ use ferryx_hub::supervisor::SupervisorError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{start_generation, supervisor_launch, supervisor_view, Generation, HubStartError, HUB_TASKS};
+use super::{
+    start_generation, supervisor_launch, supervisor_view, Generation, HubStartError, HUB_TASKS,
+};
 use crate::remote::state::RemoteGatewayState;
 
 /// One project the owner asked setup to map: a display name and a local checkout path.
@@ -79,9 +81,13 @@ impl From<HubStartError> for SetupError {
             HubStartError::Unavailable => Self::Unavailable,
             HubStartError::HandedOver => Self::HandedOver,
             HubStartError::Storage(message) => Self::EnvFile(message),
-            HubStartError::Standby { holder_machine_id, holder_label } => Self::Standby(
-                ferryx_hub::holder::standby_failure(holder_machine_id.as_deref(), holder_label.as_deref()),
-            ),
+            HubStartError::Standby {
+                holder_machine_id,
+                holder_label,
+            } => Self::Standby(ferryx_hub::holder::standby_failure(
+                holder_machine_id.as_deref(),
+                holder_label.as_deref(),
+            )),
         }
     }
 }
@@ -97,7 +103,9 @@ pub(crate) struct SlackOwner {
 /// A standby is refused (SUPERVISOR_STANDBY naming the holder): its local hub is not the
 /// supervisor, so setup, adoption and memory seeding happen on the holder only. A
 /// parked hub is opened first.
-pub(super) async fn hub_pool(state: &RemoteGatewayState) -> Result<(ferryx_hub::goals::SqlitePool, bool), SetupError> {
+pub(super) async fn hub_pool(
+    state: &RemoteGatewayState,
+) -> Result<(ferryx_hub::goals::SqlitePool, bool), SetupError> {
     if let Some(refusal) = super::standby_refusal() {
         return Err(SetupError::Standby(refusal));
     }
@@ -113,7 +121,9 @@ pub(super) async fn hub_pool(state: &RemoteGatewayState) -> Result<(ferryx_hub::
 
 /// Runs blocking work (the env file reads and writes) on the blocking pool, never on an
 /// async runtime thread.
-async fn off_runtime<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, SetupError> {
+async fn off_runtime<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, SetupError> {
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|error| SetupError::EnvFile(format!("blocking task failed: {error}")))
@@ -125,7 +135,10 @@ async fn off_runtime<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'stati
 pub(crate) enum HubEnv {
     Live,
     #[cfg(test)]
-    At { file: PathBuf, process: Option<String> },
+    At {
+        file: PathBuf,
+        process: Option<String>,
+    },
 }
 
 impl HubEnv {
@@ -161,7 +174,9 @@ impl HubEnv {
             #[cfg(test)]
             Self::At { file, .. } => ferryx_hub::hub_env::write_merged(file, &entries),
         };
-        written.map(drop).map_err(|error| SetupError::EnvFile(error.to_string()))
+        written
+            .map(drop)
+            .map_err(|error| SetupError::EnvFile(error.to_string()))
     }
 }
 
@@ -218,7 +233,10 @@ async fn slack_owner(pool: &ferryx_hub::goals::SqlitePool) -> SlackOwner {
         Some(team) => Some(team),
         None => slack_auth_team().await,
     };
-    SlackOwner { team, user: Some(user) }
+    SlackOwner {
+        team,
+        user: Some(user),
+    }
 }
 
 /// Restarts this daemon's hub generation when one runs (see [`restart_if_running`]). Returns
@@ -261,13 +279,18 @@ async fn ensure_owner(
     slack: &SlackOwner,
     account: &str,
 ) -> Result<ferryx_hub::supervisor::SupervisorIdentity, SetupError> {
-    if let Some(existing) = ferryx_hub::supervisor::identities(pool).await?.into_iter().next() {
+    if let Some(existing) = ferryx_hub::supervisor::identities(pool)
+        .await?
+        .into_iter()
+        .next()
+    {
         return Ok(existing);
     }
     if let (Some(user), None) = (&slack.user, &slack.team) {
         return Err(SetupError::SlackTeamUnresolved(user.clone()));
     }
-    let principal = setup::default_owner_principal(slack.team.as_deref(), slack.user.as_deref(), account);
+    let principal =
+        setup::default_owner_principal(slack.team.as_deref(), slack.user.as_deref(), account);
     Ok(ferryx_hub::supervisor::provision_identity(pool, &principal).await?)
 }
 
@@ -282,13 +305,17 @@ async fn map_projects(
     let mut results = Vec::with_capacity(projects.len());
     for project in projects {
         let path = project.path.clone();
-        let resolved = tokio::task::spawn_blocking(move || crate::cli::supervisor_goal::local_project_mapping(&path))
-            .await
-            .unwrap_or_else(|error| Err(("INTERNAL", error.to_string())));
+        let resolved = tokio::task::spawn_blocking(move || {
+            crate::cli::supervisor_goal::local_project_mapping(&path)
+        })
+        .await
+        .unwrap_or_else(|error| Err(("INTERNAL", error.to_string())));
         let (repo_identity, git_common_dir) = match resolved {
             Ok(mapping) => mapping,
             Err((code, message)) => {
-                results.push(json!({ "path": project.path, "ok": false, "code": code, "message": message }));
+                results.push(
+                    json!({ "path": project.path, "ok": false, "code": code, "message": message }),
+                );
                 continue;
             }
         };
@@ -301,8 +328,16 @@ async fn map_projects(
             name => name.to_owned(),
         };
         let mapped = async {
-            let created = ferryx_hub::supervisor::create_project(pool, supervisor_id, &name, &repo_identity).await?;
-            ferryx_hub::supervisor::bind_project_host(pool, &created.project_id, host, &git_common_dir).await?;
+            let created =
+                ferryx_hub::supervisor::create_project(pool, supervisor_id, &name, &repo_identity)
+                    .await?;
+            ferryx_hub::supervisor::bind_project_host(
+                pool,
+                &created.project_id,
+                host,
+                &git_common_dir,
+            )
+            .await?;
             Ok::<_, SupervisorError>(created)
         }
         .await;
@@ -414,7 +449,8 @@ pub(super) async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool)
         }
     }
     let resolves = tokio::task::spawn_blocking(|| {
-        ferryx_hub::child_env::resolve_executable(&ferryx_hub::meta::supervisor::mhc_bin()).is_some()
+        ferryx_hub::child_env::resolve_executable(&ferryx_hub::meta::supervisor::mhc_bin())
+            .is_some()
     })
     .await
     .unwrap_or(true);
@@ -455,8 +491,10 @@ pub(super) async fn auto_setup(
 
 /// The loop of [`auto_setup`] over one engine health channel: runs on_ready on every
 /// transition to Ready. Returns when the channel closes.
-async fn on_each_ready<R, Fut>(mut health: tokio::sync::watch::Receiver<SupervisorHealth>, mut on_ready: R)
-where
+async fn on_each_ready<R, Fut>(
+    mut health: tokio::sync::watch::Receiver<SupervisorHealth>,
+    mut on_ready: R,
+) where
     R: FnMut() -> Fut,
     Fut: Future<Output = ()>,
 {
@@ -484,7 +522,10 @@ async fn seed_if_wanted(
     let status = match setup::setup_status(pool, EngineView::default()).await {
         Ok(status) => status,
         Err(error) => {
-            tracing::warn!(code = error.code(), "setup status was not read for memory seeding");
+            tracing::warn!(
+                code = error.code(),
+                "setup status was not read for memory seeding"
+            );
             return false;
         }
     };
@@ -492,7 +533,10 @@ async fn seed_if_wanted(
         Ok(true) => return true,
         Ok(false) => {}
         Err(error) => {
-            tracing::warn!(code = error.code(), "memory import state was not read for seeding");
+            tracing::warn!(
+                code = error.code(),
+                "memory import state was not read for seeding"
+            );
             return false;
         }
     }
@@ -533,10 +577,15 @@ pub async fn supervisor_adopt_all(
         });
         match super::supervisor_request(state, caller.clone(), envelope).await {
             Ok(_) => adopted.push(Value::String(lane)),
-            Err(failure) => refused.push(json!({ "lane": lane, "code": failure.code, "message": failure.message })),
+            Err(failure) => refused
+                .push(json!({ "lane": lane, "code": failure.code, "message": failure.message })),
         }
     }
-    tracing::info!(adopted = adopted.len(), refused = refused.len(), "legacy lanes adopted");
+    tracing::info!(
+        adopted = adopted.len(),
+        refused = refused.len(),
+        "legacy lanes adopted"
+    );
     Ok(json!({ "adopted": adopted, "refused": refused }))
 }
 
@@ -557,12 +606,25 @@ pub async fn supervisor_setup_local(
     use crate::daemon::protocol::SupervisorSetupAction;
     match request {
         SupervisorSetupAction::Status => supervisor_setup_status(state).await,
-        SupervisorSetupAction::Run { import_memory, projects } => {
-            supervisor_setup_run(state, SetupRunRequest { import_memory, projects }).await
+        SupervisorSetupAction::Run {
+            import_memory,
+            projects,
+        } => {
+            supervisor_setup_run(
+                state,
+                SetupRunRequest {
+                    import_memory,
+                    projects,
+                },
+            )
+            .await
         }
         SupervisorSetupAction::AdoptAll => supervisor_adopt_all(state, caller).await,
         SupervisorSetupAction::ProjectMemory => project_memory_switches(state).await,
-        SupervisorSetupAction::SetProjectMemory { repo_identity, enabled } => {
+        SupervisorSetupAction::SetProjectMemory {
+            repo_identity,
+            enabled,
+        } => {
             let (pool, _) = hub_pool(state).await?;
             let known = ferryx_hub::supervisor::project_memory::project_switches(&pool)
                 .await
@@ -612,7 +674,9 @@ fn repo_identity_of_dir(cwd: &str) -> Option<String> {
     }
     let top = String::from_utf8(output.stdout).ok()?;
     let top = top.trim_end_matches(['\r', '\n']);
-    crate::cli::supervisor_goal::local_project_mapping(top).ok().map(|(identity, _)| identity)
+    crate::cli::supervisor_goal::local_project_mapping(top)
+        .ok()
+        .map(|(identity, _)| identity)
 }
 
 /// The owner-notes block for a new agent session in `cwd`, or None: no hub open here (standby
@@ -632,10 +696,15 @@ pub async fn agent_memory_block(state: &RemoteGatewayState, cwd: String) -> Opti
 /// [`agent_memory_block`] read from `pool`.
 async fn memory_block_on(pool: &ferryx_hub::goals::SqlitePool, cwd: String) -> Option<String> {
     // Nothing is switched on (the default): no git call per session start.
-    if !ferryx_hub::supervisor::project_memory::any_injection_enabled(pool).await.unwrap_or(false) {
+    if !ferryx_hub::supervisor::project_memory::any_injection_enabled(pool)
+        .await
+        .unwrap_or(false)
+    {
         return None;
     }
-    let identity = crate::ipc::run_blocking(move || Ok(repo_identity_of_dir(&cwd))).await.ok()??;
+    let identity = crate::ipc::run_blocking(move || Ok(repo_identity_of_dir(&cwd)))
+        .await
+        .ok()??;
     match ferryx_hub::supervisor::project_memory::agent_memory_block(pool, &identity).await {
         Ok(block) => block,
         Err(error) => {
@@ -650,7 +719,10 @@ pub(super) async fn snapshot_setup(pool: &ferryx_hub::goals::SqlitePool) -> Valu
     let engine = match engine_view(&HubEnv::Live).await {
         Ok(engine) => engine,
         Err(error) => {
-            tracing::warn!(code = error.code(), "supervisor setup engine view was not read");
+            tracing::warn!(
+                code = error.code(),
+                "supervisor setup engine view was not read"
+            );
             return Value::Null;
         }
     };
@@ -677,10 +749,27 @@ pub async fn supervisor_setup_run(
     request: SetupRunRequest,
 ) -> Result<Value, SetupError> {
     let (pool, live) = hub_pool(state).await?;
-    let slack = if live { slack_owner(&pool).await } else { SlackOwner::default() };
-    let installed = if live { ferryx_hub::meta::mhc_supervisor::installed() } else { None };
+    let slack = if live {
+        slack_owner(&pool).await
+    } else {
+        SlackOwner::default()
+    };
+    let installed = if live {
+        ferryx_hub::meta::mhc_supervisor::installed()
+    } else {
+        None
+    };
     let health = installed.as_ref().map(|engine| engine.health());
-    let answer = run_setup_on(&pool, &HubEnv::Live, request, &slack, &local_account(), live, health).await?;
+    let answer = run_setup_on(
+        &pool,
+        &HubEnv::Live,
+        request,
+        &slack,
+        &local_account(),
+        live,
+        health,
+    )
+    .await?;
     if let (Some(_), true) = (installed, answer["seedDue"] == true) {
         // The engine was already Ready, so its generation's task saw no new Ready: seed here,
         // off the request path (once; a finished import makes this a no-op). It joins the
@@ -698,7 +787,10 @@ pub async fn supervisor_setup_run(
             }
         }
     }
-    crate::remote::server::agent_control_service::publish_supervisor_changed(state, json!({ "setup": "run" }));
+    crate::remote::server::agent_control_service::publish_supervisor_changed(
+        state,
+        json!({ "setup": "run" }),
+    );
     Ok(answer)
 }
 
@@ -713,39 +805,74 @@ struct HubSetupArgs {
 }
 
 fn parse_hub_setup(args: &[String]) -> Result<HubSetupArgs, String> {
-    let mut parsed = HubSetupArgs { status: false, json: false, request: SetupRunRequest::default() };
+    let mut parsed = HubSetupArgs {
+        status: false,
+        json: false,
+        request: SetupRunRequest::default(),
+    };
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--status" => parsed.status = true,
             "--json" => parsed.json = true,
             "--import-memory" => parsed.request.import_memory = true,
-            "--project" => match rest.next().filter(|path| !path.starts_with("--") && !path.trim().is_empty()) {
-                Some(path) => parsed.request.projects.push(SetupProject { name: String::new(), path: path.clone() }),
+            "--project" => match rest
+                .next()
+                .filter(|path| !path.starts_with("--") && !path.trim().is_empty())
+            {
+                Some(path) => parsed.request.projects.push(SetupProject {
+                    name: String::new(),
+                    path: path.clone(),
+                }),
                 None => return Err(format!("--project needs a path\nusage: {HUB_SETUP_USAGE}")),
             },
-            other => return Err(format!("unknown argument {other}\nusage: {HUB_SETUP_USAGE}")),
+            other => {
+                return Err(format!(
+                    "unknown argument {other}\nusage: {HUB_SETUP_USAGE}"
+                ))
+            }
         }
     }
     if parsed.status && (parsed.request.import_memory || !parsed.request.projects.is_empty()) {
-        return Err(format!("--status takes no setup choices\nusage: {HUB_SETUP_USAGE}"));
+        return Err(format!(
+            "--status takes no setup choices\nusage: {HUB_SETUP_USAGE}"
+        ));
     }
     Ok(parsed)
 }
 
 /// Through the running daemon when it serves setup; None when no daemon (or an older one)
 /// answers, so the caller sets up the hub database directly.
-async fn setup_via_daemon(action: crate::daemon::protocol::SupervisorSetupAction) -> Option<Result<Value, (String, String)>> {
+async fn setup_via_daemon(
+    action: crate::daemon::protocol::SupervisorSetupAction,
+) -> Option<Result<Value, (String, String)>> {
     use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
-    let mutates = !matches!(action, crate::daemon::protocol::SupervisorSetupAction::Status);
+    let mutates = !matches!(
+        action,
+        crate::daemon::protocol::SupervisorSetupAction::Status
+    );
     let request = DaemonRequest::SupervisorSetup { request: action };
-    match crate::cli::supervisor_goal::exchange_once(super::SUPERVISOR_SETUP_CAPABILITY, request, mutates).await {
+    match crate::cli::supervisor_goal::exchange_once(
+        super::SUPERVISOR_SETUP_CAPABILITY,
+        request,
+        mutates,
+    )
+    .await
+    {
         Ok(DaemonResponse::SupervisorSetupOk { value }) => Some(Ok(value)),
-        Ok(DaemonResponse::Error { message, code, .. }) => Some(Err((code.unwrap_or_else(|| "INTERNAL".into()), message))),
-        Ok(other) => Some(Err(("INTERNAL".into(), format!("unexpected daemon response: {other:?}")))),
+        Ok(DaemonResponse::Error { message, code, .. }) => {
+            Some(Err((code.unwrap_or_else(|| "INTERNAL".into()), message)))
+        }
+        Ok(other) => Some(Err((
+            "INTERNAL".into(),
+            format!("unexpected daemon response: {other:?}"),
+        ))),
         Err((value, _)) => match value["code"].as_str() {
             Some("NOT_FOUND" | "UNSUPPORTED") => None,
-            code => Some(Err((code.unwrap_or("INTERNAL").to_owned(), value["message"].as_str().unwrap_or_default().to_owned()))),
+            code => Some(Err((
+                code.unwrap_or("INTERNAL").to_owned(),
+                value["message"].as_str().unwrap_or_default().to_owned(),
+            ))),
         },
     }
 }
@@ -754,12 +881,23 @@ async fn setup_via_daemon(action: crate::daemon::protocol::SupervisorSetupAction
 /// owner, projects and choices are written; the engine starts with the next hub generation.
 async fn setup_locally(args: &HubSetupArgs) -> Result<Value, (String, String)> {
     let fail = |error: SetupError| (error.code().to_owned(), error.to_string());
-    let config = ferryx_hub::HubConfig::load().map_err(|error| ("INVALID_REQUEST".to_owned(), format!("hub config: {error}")))?;
-    let path = config.database_path.clone().unwrap_or_else(ferryx_hub::hub::default_database_path);
+    let config = ferryx_hub::HubConfig::load()
+        .map_err(|error| ("INVALID_REQUEST".to_owned(), format!("hub config: {error}")))?;
+    let path = config
+        .database_path
+        .clone()
+        .unwrap_or_else(ferryx_hub::hub::default_database_path);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| ("STORAGE".to_owned(), format!("cannot create {}: {error}", parent.display())))?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            (
+                "STORAGE".to_owned(),
+                format!("cannot create {}: {error}", parent.display()),
+            )
+        })?;
     }
-    let pool = ferryx_hub::storage::connect(&path).await.map_err(|error| ("STORAGE".to_owned(), error.to_string()))?;
+    let pool = ferryx_hub::storage::connect(&path)
+        .await
+        .map_err(|error| ("STORAGE".to_owned(), error.to_string()))?;
     let answer = if args.status {
         match engine_view(&HubEnv::Live).await {
             Ok(engine) => setup::setup_status(&pool, engine)
@@ -775,13 +913,24 @@ async fn setup_locally(args: &HubSetupArgs) -> Result<Value, (String, String)> {
                     Some(team) => Some(team),
                     None => slack_auth_team().await,
                 };
-                SlackOwner { team, user: Some(user) }
+                SlackOwner {
+                    team,
+                    user: Some(user),
+                }
             }
             None => SlackOwner::default(),
         };
-        run_setup_on(&pool, &HubEnv::Live, args.request.clone(), &slack, &local_account(), false, None)
-            .await
-            .map_err(fail)
+        run_setup_on(
+            &pool,
+            &HubEnv::Live,
+            args.request.clone(),
+            &slack,
+            &local_account(),
+            false,
+            None,
+        )
+        .await
+        .map_err(fail)
     };
     pool.close().await;
     answer
@@ -790,25 +939,61 @@ async fn setup_locally(args: &HubSetupArgs) -> Result<Value, (String, String)> {
 fn print_human(value: &Value) {
     let text = |key: &str| value[key].as_str().unwrap_or("-").to_owned();
     println!("next action      {}", text("nextAction"));
-    println!("engine           enabled={} installed={} state={}", value["engineEnabled"], value["engineInstalled"], text("engineState"));
+    println!(
+        "engine           enabled={} installed={} state={}",
+        value["engineEnabled"],
+        value["engineInstalled"],
+        text("engineState")
+    );
     if value["supervisorHealthy"] == false {
         println!("engine calls     failing: the supervisor answers nothing until they recover");
     }
     if let Some(fault) = value["engineFault"].as_object() {
-        println!("engine fault     {} {}", fault["code"].as_str().unwrap_or(""), fault["message"].as_str().unwrap_or(""));
+        println!(
+            "engine fault     {} {}",
+            fault["code"].as_str().unwrap_or(""),
+            fault["message"].as_str().unwrap_or("")
+        );
     }
     if let Some(fault) = value["mhcInstall"].as_object() {
-        println!("mhc install      {} {}", fault["code"].as_str().unwrap_or(""), fault["message"].as_str().unwrap_or(""));
+        println!(
+            "mhc install      {} {}",
+            fault["code"].as_str().unwrap_or(""),
+            fault["message"].as_str().unwrap_or("")
+        );
     }
-    println!("owner            {}", value["owner"]["ownerPrincipal"].as_str().unwrap_or("(none)"));
+    println!(
+        "owner            {}",
+        value["owner"]["ownerPrincipal"]
+            .as_str()
+            .unwrap_or("(none)")
+    );
     println!("projects         {}", value["projects"]);
-    println!("intake           unified={} legacy={}", value["intake"]["unifiedOpen"], value["intake"]["legacy"].as_str().unwrap_or("-"));
-    println!("memory import    enabled={} sessions={} turns={}", value["memoryImport"]["enabled"], value["memoryImport"]["sessions"], value["memoryImport"]["turns"]);
+    println!(
+        "intake           unified={} legacy={}",
+        value["intake"]["unifiedOpen"],
+        value["intake"]["legacy"].as_str().unwrap_or("-")
+    );
+    println!(
+        "memory import    enabled={} sessions={} turns={}",
+        value["memoryImport"]["enabled"],
+        value["memoryImport"]["sessions"],
+        value["memoryImport"]["turns"]
+    );
     println!("adoptable lanes  {}", value["adoptable"]);
     for result in value["projectResults"].as_array().into_iter().flatten() {
         match result["ok"].as_bool() {
-            Some(true) => println!("mapped           {} -> {}", result["path"].as_str().unwrap_or(""), result["repoIdentity"].as_str().unwrap_or("")),
-            _ => println!("refused          {} {}: {}", result["path"].as_str().unwrap_or(""), result["code"].as_str().unwrap_or(""), result["message"].as_str().unwrap_or("")),
+            Some(true) => println!(
+                "mapped           {} -> {}",
+                result["path"].as_str().unwrap_or(""),
+                result["repoIdentity"].as_str().unwrap_or("")
+            ),
+            _ => println!(
+                "refused          {} {}: {}",
+                result["path"].as_str().unwrap_or(""),
+                result["code"].as_str().unwrap_or(""),
+                result["message"].as_str().unwrap_or("")
+            ),
         }
     }
 }
@@ -827,7 +1012,10 @@ pub(super) fn hub_setup_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("runtime: {error}");
@@ -859,7 +1047,10 @@ pub(super) fn hub_setup_cli(args: &[String]) -> i32 {
         }
         Err((code, message)) => {
             if parsed.json {
-                println!("{}", json!({ "ok": false, "code": code, "message": message }));
+                println!(
+                    "{}",
+                    json!({ "ok": false, "code": code, "message": message })
+                );
             } else {
                 eprintln!("{code}: {message}");
             }
@@ -877,15 +1068,39 @@ mod tests {
     }
 
     fn env_at(file: &Path) -> HubEnv {
-        HubEnv::At { file: file.to_path_buf(), process: None }
+        HubEnv::At {
+            file: file.to_path_buf(),
+            process: None,
+        }
     }
 
     #[test]
     fn the_setup_cli_parses_status_run_and_refuses_the_rest() {
-        assert_eq!(parse_hub_setup(&words(&["--status", "--json"])), Ok(HubSetupArgs { status: true, json: true, request: SetupRunRequest::default() }));
-        let run = parse_hub_setup(&words(&["--import-memory", "--project", "/a", "--project", "/b"])).unwrap();
+        assert_eq!(
+            parse_hub_setup(&words(&["--status", "--json"])),
+            Ok(HubSetupArgs {
+                status: true,
+                json: true,
+                request: SetupRunRequest::default()
+            })
+        );
+        let run = parse_hub_setup(&words(&[
+            "--import-memory",
+            "--project",
+            "/a",
+            "--project",
+            "/b",
+        ]))
+        .unwrap();
         assert!(!run.status && !run.json && run.request.import_memory);
-        assert_eq!(run.request.projects.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), vec!["/a", "/b"]);
+        assert_eq!(
+            run.request
+                .projects
+                .iter()
+                .map(|p| p.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/a", "/b"]
+        );
         assert!(parse_hub_setup(&words(&["--project"])).is_err());
         assert!(parse_hub_setup(&words(&["--status", "--import-memory"])).is_err());
         assert!(parse_hub_setup(&words(&["--bogus"])).is_err());
@@ -916,16 +1131,33 @@ mod tests {
         let request = SetupRunRequest {
             import_memory: true,
             projects: vec![
-                SetupProject { name: "qa".into(), path: repo.to_string_lossy().into_owned() },
-                SetupProject { name: String::new(), path: not_git.to_string_lossy().into_owned() },
+                SetupProject {
+                    name: "qa".into(),
+                    path: repo.to_string_lossy().into_owned(),
+                },
+                SetupProject {
+                    name: String::new(),
+                    path: not_git.to_string_lossy().into_owned(),
+                },
             ],
         };
         let slack = SlackOwner::default();
 
-        let first = run_setup_on(&pool, &env_at(&env_file), request.clone(), &slack, "tester", false, None)
-            .await
-            .unwrap();
-        assert_eq!(read_env_at(&env_file).get(ENABLE_KEY).map(String::as_str), Some("1"));
+        let first = run_setup_on(
+            &pool,
+            &env_at(&env_file),
+            request.clone(),
+            &slack,
+            "tester",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_env_at(&env_file).get(ENABLE_KEY).map(String::as_str),
+            Some("1")
+        );
         assert_eq!(first["engineEnabled"], true);
         assert_eq!(first["autoCutover"], true);
         assert_eq!(first["memoryImport"]["enabled"], true);
@@ -939,23 +1171,45 @@ mod tests {
         assert_eq!(results[1]["code"], "NOT_A_GIT_DIR");
 
         let env_before = std::fs::read_to_string(&env_file).unwrap();
-        let second = run_setup_on(&pool, &env_at(&env_file), request, &slack, "someone-else", false, None)
-            .await
-            .unwrap();
+        let second = run_setup_on(
+            &pool,
+            &env_at(&env_file),
+            request,
+            &slack,
+            "someone-else",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&env_file).unwrap(), env_before);
         assert_eq!(second["owner"], first["owner"]);
         assert_eq!(second["projects"], 1);
-        assert_eq!(second["projectResults"][0]["projectId"], first["projectResults"][0]["projectId"]);
+        assert_eq!(
+            second["projectResults"][0]["projectId"],
+            first["projectResults"][0]["projectId"]
+        );
     }
 
     #[tokio::test]
     async fn the_slack_owner_is_the_principal_when_team_and_user_are_known() {
         let temp = tempfile::tempdir().unwrap();
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        let slack = SlackOwner { team: Some("T1".into()), user: Some("U9".into()) };
-        let answer = run_setup_on(&pool, &env_at(&temp.path().join("env")), SetupRunRequest::default(), &slack, "tester", false, None)
-            .await
-            .unwrap();
+        let slack = SlackOwner {
+            team: Some("T1".into()),
+            user: Some("U9".into()),
+        };
+        let answer = run_setup_on(
+            &pool,
+            &env_at(&temp.path().join("env")),
+            SetupRunRequest::default(),
+            &slack,
+            "tester",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(answer["owner"]["ownerPrincipal"], "slack:T1:U9");
         assert_eq!(answer["memoryImport"]["enabled"], false);
         assert_eq!(answer["nextAction"], "restart_required");
@@ -966,12 +1220,29 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let env_file = temp.path().join("env");
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        let slack = SlackOwner { team: None, user: Some("U9".into()) };
-        let error = run_setup_on(&pool, &env_at(&env_file), SetupRunRequest::default(), &slack, "tester", false, None)
-            .await
-            .unwrap_err();
+        let slack = SlackOwner {
+            team: None,
+            user: Some("U9".into()),
+        };
+        let error = run_setup_on(
+            &pool,
+            &env_at(&env_file),
+            SetupRunRequest::default(),
+            &slack,
+            "tester",
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code(), SLACK_TEAM_UNRESOLVED);
-        assert!(ferryx_hub::supervisor::identities(&pool).await.unwrap().is_empty(), "no local: fallback");
+        assert!(
+            ferryx_hub::supervisor::identities(&pool)
+                .await
+                .unwrap()
+                .is_empty(),
+            "no local: fallback"
+        );
         assert!(!env_file.exists(), "a refused run writes nothing");
     }
 
@@ -981,17 +1252,31 @@ mod tests {
         let file = temp.path().join("env");
         std::fs::write(&file, format!("{ENABLE_KEY}=1\n")).unwrap();
         assert!(engine_view(&env_at(&file)).await.unwrap().enabled);
-        let off = HubEnv::At { file: file.clone(), process: Some("0".into()) };
+        let off = HubEnv::At {
+            file: file.clone(),
+            process: Some("0".into()),
+        };
         assert!(!engine_view(&off).await.unwrap().enabled);
         // A process value never turns the engine on.
         let empty = temp.path().join("empty");
-        let on = HubEnv::At { file: empty, process: Some("1".into()) };
+        let on = HubEnv::At {
+            file: empty,
+            process: Some("1".into()),
+        };
         assert!(!engine_view(&on).await.unwrap().enabled);
         // Setup with the process override off answers enable_engine, never restart_required.
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        let answer = run_setup_on(&pool, &off, SetupRunRequest::default(), &SlackOwner::default(), "tester", true, None)
-            .await
-            .unwrap();
+        let answer = run_setup_on(
+            &pool,
+            &off,
+            SetupRunRequest::default(),
+            &SlackOwner::default(),
+            "tester",
+            true,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(answer["engineEnabled"], false);
         assert_eq!(answer["restarted"], false);
         assert_eq!(answer["nextAction"], "enable_engine");
@@ -1014,7 +1299,11 @@ mod tests {
         };
         let stopped = tokio::sync::Mutex::new(None);
         assert!(!restart_if_running(&stopped, start).await.unwrap());
-        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0, "a stopped hub is not started");
+        assert_eq!(
+            starts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a stopped hub is not started"
+        );
         assert!(stopped.lock().await.is_none());
 
         let task = tokio::spawn(std::future::pending::<()>());
@@ -1033,7 +1322,10 @@ mod tests {
             state: ferryx_hub::meta::mhc_supervisor::HealthState::Ready,
             generation: 1,
             pid: None,
-            capabilities: ferryx_hub::meta::mhc_profile::REQUIRED_CAPABILITIES.iter().map(|c| (*c).to_owned()).collect(),
+            capabilities: ferryx_hub::meta::mhc_profile::REQUIRED_CAPABILITIES
+                .iter()
+                .map(|c| (*c).to_owned())
+                .collect(),
             server_version: None,
             fault: None,
             detail: None,
@@ -1050,15 +1342,27 @@ mod tests {
         let env_file = temp.path().join("env");
         let pool = ferryx_hub::storage::memory().await.unwrap();
         // An upgraded installation: legacy history exists.
-        ferryx_hub::lanes::state::insert_lane(&pool, "nightly", "Nightly", "lead", "/repo", "file marker")
+        ferryx_hub::lanes::state::insert_lane(
+            &pool,
+            "nightly",
+            "Nightly",
+            "lead",
+            "/repo",
+            "file marker",
+        )
+        .await
+        .unwrap();
+        ferryx_hub::supervisor::cutover::note_import(&pool)
             .await
             .unwrap();
-        ferryx_hub::supervisor::cutover::note_import(&pool).await.unwrap();
 
         let answer = run_setup_on(
             &pool,
             &env_at(&env_file),
-            SetupRunRequest { import_memory: true, projects: Vec::new() },
+            SetupRunRequest {
+                import_memory: true,
+                projects: Vec::new(),
+            },
             &SlackOwner::default(),
             "tester",
             false,
@@ -1072,14 +1376,25 @@ mod tests {
         assert_eq!(answer["intake"]["unifiedOpen"], true, "{answer}");
         assert_ne!(answer["nextAction"], "cutover", "{answer}");
 
-        let again = run_setup_on(&pool, &env_at(&env_file), SetupRunRequest::default(), &SlackOwner::default(), "tester", false, Some(ready_health()))
-            .await
-            .unwrap();
+        let again = run_setup_on(
+            &pool,
+            &env_at(&env_file),
+            SetupRunRequest::default(),
+            &SlackOwner::default(),
+            "tester",
+            false,
+            Some(ready_health()),
+        )
+        .await
+        .unwrap();
         assert_eq!(again["seedDue"], false);
     }
 
     fn health_in(state: ferryx_hub::meta::mhc_supervisor::HealthState) -> SupervisorHealth {
-        SupervisorHealth { state, ..ready_health() }
+        SupervisorHealth {
+            state,
+            ..ready_health()
+        }
     }
 
     /// Criterion 1, the upgrade flow: setup ran while no engine was installed (restart
@@ -1090,13 +1405,30 @@ mod tests {
         use ferryx_hub::meta::mhc_supervisor::HealthState;
         let temp = tempfile::tempdir().unwrap();
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        ferryx_hub::lanes::state::insert_lane(&pool, "nightly", "Nightly", "lead", "/repo", "file marker")
+        ferryx_hub::lanes::state::insert_lane(
+            &pool,
+            "nightly",
+            "Nightly",
+            "lead",
+            "/repo",
+            "file marker",
+        )
+        .await
+        .unwrap();
+        ferryx_hub::supervisor::cutover::note_import(&pool)
             .await
             .unwrap();
-        ferryx_hub::supervisor::cutover::note_import(&pool).await.unwrap();
-        let answer = run_setup_on(&pool, &env_at(&temp.path().join("env")), SetupRunRequest::default(), &SlackOwner::default(), "tester", false, None)
-            .await
-            .unwrap();
+        let answer = run_setup_on(
+            &pool,
+            &env_at(&temp.path().join("env")),
+            SetupRunRequest::default(),
+            &SlackOwner::default(),
+            "tester",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(answer["nextAction"], "restart_required");
 
         let (sender, receiver) = tokio::sync::watch::channel(health_in(HealthState::Stopped));
@@ -1138,14 +1470,19 @@ mod tests {
             data: Value,
         ) -> Result<Value, ferryx_hub::meta::mhc_supervisor::MemoryRequestError> {
             let receipt = format!("rcpt-{}", data["sourceId"].as_str().unwrap_or_default());
-            Ok(json!({"changed": true, "receipt": {"receiptId": receipt, "state": "persisted", "applied": []}}))
+            Ok(
+                json!({"changed": true, "receipt": {"receiptId": receipt, "state": "persisted", "applied": []}}),
+            )
         }
 
         async fn ingest_owner_text(
             &self,
             _source_message_id: &str,
             _text: &str,
-        ) -> Result<ferryx_hub::meta::mhc_supervisor::IngestOutcome, ferryx_hub::meta::mhc_fault::SupervisorFault> {
+        ) -> Result<
+            ferryx_hub::meta::mhc_supervisor::IngestOutcome,
+            ferryx_hub::meta::mhc_fault::SupervisorFault,
+        > {
             Ok(ferryx_hub::meta::mhc_supervisor::IngestOutcome::Duplicate)
         }
     }
@@ -1177,12 +1514,22 @@ mod tests {
         let repo_y = git_repo_with_origin(temp.path(), "y", "https://github.com/example/y.git");
         let pool = ferryx_hub::storage::memory().await.unwrap();
         let (_, project_x, _) = ferryx_hub::supervisor::provision_owner(
-            &pool, "desktop:owner", "x", "https://github.com/example/x", "local", "/x/.git",
+            &pool,
+            "desktop:owner",
+            "x",
+            "https://github.com/example/x",
+            "local",
+            "/x/.git",
         )
         .await
         .unwrap();
         ferryx_hub::supervisor::provision_owner(
-            &pool, "desktop:owner", "y", "https://github.com/example/y", "local", "/y/.git",
+            &pool,
+            "desktop:owner",
+            "y",
+            "https://github.com/example/y",
+            "local",
+            "/y/.git",
         )
         .await
         .unwrap();
@@ -1191,7 +1538,8 @@ mod tests {
             adapter: ferryx_hub::supervisor::ChannelProvider::Desktop,
             channel_binding_id: None,
             control: None,
-            memory: Some(std::sync::Arc::new(PersistingMemory) as std::sync::Arc<dyn ferryx_hub::meta::mhc_supervisor::OwnerMemory>),
+            memory: Some(std::sync::Arc::new(PersistingMemory)
+                as std::sync::Arc<dyn ferryx_hub::meta::mhc_supervisor::OwnerMemory>),
             runtime: ferryx_hub::supervisor::SupervisorRuntime::new(),
         };
         handle(
@@ -1222,27 +1570,50 @@ mod tests {
         };
         *state.supervisor_test_hub.write() = Some((pool.clone(), "desktop:owner".into()));
         let dir = |path: &Path| path.to_string_lossy().into_owned();
-        assert_eq!(agent_memory_block(&state, dir(&repo_x)).await, None, "switch is off by default");
+        assert_eq!(
+            agent_memory_block(&state, dir(&repo_x)).await,
+            None,
+            "switch is off by default"
+        );
 
         let switches = switch("https://github.com/example/x", true).await.unwrap();
         let listed = switches["projects"].as_array().unwrap();
         assert_eq!(listed.len(), 2);
-        assert!(listed.iter().any(|p| p["repoIdentity"] == "https://github.com/example/x" && p["enabled"] == true && p["items"] == 1));
+        assert!(listed
+            .iter()
+            .any(|p| p["repoIdentity"] == "https://github.com/example/x"
+                && p["enabled"] == true
+                && p["items"] == 1));
 
-        let block = agent_memory_block(&state, dir(&repo_x)).await.expect("switch on in X");
-        assert!(block.contains("- In project https://github.com/example/x: use bun not npm"), "{block}");
+        let block = agent_memory_block(&state, dir(&repo_x))
+            .await
+            .expect("switch on in X");
+        assert!(
+            block.contains("- In project https://github.com/example/x: use bun not npm"),
+            "{block}"
+        );
         let nested = repo_x.join("src");
         std::fs::create_dir_all(&nested).unwrap();
         assert_eq!(agent_memory_block(&state, dir(&nested)).await, Some(block));
-        assert_eq!(agent_memory_block(&state, dir(&repo_y)).await, None, "absent in repo Y");
+        assert_eq!(
+            agent_memory_block(&state, dir(&repo_y)).await,
+            None,
+            "absent in repo Y"
+        );
         let outside = temp.path().join("plain");
         std::fs::create_dir_all(&outside).unwrap();
         assert_eq!(agent_memory_block(&state, dir(&outside)).await, None);
 
         switch("https://github.com/example/x", false).await.unwrap();
-        assert_eq!(agent_memory_block(&state, dir(&repo_x)).await, None, "switch off again");
+        assert_eq!(
+            agent_memory_block(&state, dir(&repo_x)).await,
+            None,
+            "switch off again"
+        );
         // An unknown repository is refused, never switched on.
-        let refused = switch("https://github.com/example/z", true).await.unwrap_err();
+        let refused = switch("https://github.com/example/z", true)
+            .await
+            .unwrap_err();
         assert_eq!(refused.code(), "NOT_FOUND");
     }
 }

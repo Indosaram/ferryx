@@ -78,8 +78,8 @@ use sha2::{Digest, Sha256};
 
 use crate::scoped_contracts::{DeliveryReceipt, DeliveryStage, ScopeError, ScopeErrorCode};
 
-pub use super::human_draft::{DraftDisposition, DraftUnknownReason};
 use super::human_draft::{split_canonical_paste_chunks, HumanDraft};
+pub use super::human_draft::{DraftDisposition, DraftUnknownReason};
 
 use super::types::{
     reference_draft_key, ReferenceStopCapability, ReferenceStopPayload, ReferenceSubmitOrigin,
@@ -125,10 +125,8 @@ pub const REFERENCE_SUBMIT_ENTER: &[u8] = b"\r";
 /// (`REFERENCE_SUBMIT_MAX_CHARS * 4`), the bracketed-paste framing when that mode is on, and the
 /// Enter byte ([REFERENCE_SUBMIT_ENTER]) written separately from the body. This corrects a wrong
 /// assumption; it does not relax a measured limit.
-pub const REFERENCE_SUBMIT_MAX_BYTES: usize = REFERENCE_SUBMIT_MAX_CHARS * 4
-    + REFERENCE_PASTE_START.len()
-    + REFERENCE_PASTE_END.len()
-    + 1; // the separately written Enter byte, [REFERENCE_SUBMIT_ENTER]
+pub const REFERENCE_SUBMIT_MAX_BYTES: usize =
+    REFERENCE_SUBMIT_MAX_CHARS * 4 + REFERENCE_PASTE_START.len() + REFERENCE_PASTE_END.len() + 1; // the separately written Enter byte, [REFERENCE_SUBMIT_ENTER]
 
 /// The gap the pane sees between a submit's text and its Enter (index.ts SUBMIT_DELAY_MS).
 ///
@@ -293,8 +291,11 @@ pub fn reference_submit_fingerprint(payload: &ReferenceSubmitPayload) -> String 
         ReferenceSubmitOrigin::Chat => "chat",
         ReferenceSubmitOrigin::Terminal => "terminal",
     };
-    let mut parts: Vec<&[u8]> =
-        vec![b"ferryx.reference-chat.submit.v1", payload.text.as_bytes(), origin.as_bytes()];
+    let mut parts: Vec<&[u8]> = vec![
+        b"ferryx.reference-chat.submit.v1",
+        payload.text.as_bytes(),
+        origin.as_bytes(),
+    ];
     for attachment in &payload.attachment_ids {
         parts.push(attachment.as_bytes());
     }
@@ -323,7 +324,11 @@ pub(super) fn reference_fingerprint(parts: &[&[u8]]) -> String {
 
 /// What happened to one ordered input transaction.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ReferenceInputOutcome {
     /// Every byte the transaction writes was accepted by the writer.
     ///
@@ -378,7 +383,9 @@ impl ReferenceInputOutcome {
     }
 
     fn not_typed(code: ScopeErrorCode, retryable: bool, message: impl Into<String>) -> Self {
-        Self::NotTyped { error: scope_error(code, retryable, message) }
+        Self::NotTyped {
+            error: scope_error(code, retryable, message),
+        }
     }
 
     fn outcome_unknown(message: impl Into<String>) -> Self {
@@ -400,7 +407,12 @@ impl ReferenceInputOutcome {
 }
 
 fn scope_error(code: ScopeErrorCode, retryable: bool, message: impl Into<String>) -> ScopeError {
-    ScopeError { code, message: message.into(), retryable, details: serde_json::Value::Null }
+    ScopeError {
+        code,
+        message: message.into(),
+        retryable,
+        details: serde_json::Value::Null,
+    }
 }
 
 /// The only side effect this lane has: bytes reaching the original pane.
@@ -413,7 +425,11 @@ pub trait ReferenceInputWriter: Send + Sync {
     ///
     /// Err means the write was dispatched and could not be confirmed - NOT that nothing reached
     /// the pane. The caller treats it as accept-then-unknown.
-    fn write<'a>(&'a self, session_id: &'a str, data: &'a [u8]) -> BoxFuture<'a, Result<(), String>>;
+    fn write<'a>(
+        &'a self,
+        session_id: &'a str,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), String>>;
 }
 
 /// [ReferenceInputWriter] over the existing remote session backend.
@@ -437,12 +453,20 @@ impl<'a> ReferenceSessionWriter<'a> {
         marks: &'a crate::agent_control::events::AgentEventBus,
         request_id: &'a str,
     ) -> Self {
-        Self { backend, marks, request_id }
+        Self {
+            backend,
+            marks,
+            request_id,
+        }
     }
 }
 
 impl<'b> ReferenceInputWriter for ReferenceSessionWriter<'b> {
-    fn write<'a>(&'a self, session_id: &'a str, data: &'a [u8]) -> BoxFuture<'a, Result<(), String>> {
+    fn write<'a>(
+        &'a self,
+        session_id: &'a str,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), String>> {
         self.marks.note_input(session_id, Some(self.request_id));
         self.backend.write_input(session_id, data)
     }
@@ -603,13 +627,18 @@ pub trait ReferenceDraftGateOutcome {
 
 impl ReferenceDraftGateOutcome for ReferenceInputOutcome {
     fn human_draft_refused(code: RefusalCode) -> Self {
-        Self::NotTyped { error: code.scope_error() }
+        Self::NotTyped {
+            error: code.scope_error(),
+        }
     }
 }
 
 impl ReferenceDraftGateOutcome for super::control::ControlDisposition {
     fn human_draft_refused(code: RefusalCode) -> Self {
-        Self::Rejected { code: code.wire_code().into(), message: code.wire_code().into() }
+        Self::Rejected {
+            code: code.wire_code().into(),
+            message: code.wire_code().into(),
+        }
     }
 }
 
@@ -619,7 +648,8 @@ impl ReferenceDraftGateOutcome for () {
 
 impl std::fmt::Debug for ReferenceInputQueue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReferenceInputQueue").finish_non_exhaustive()
+        f.debug_struct("ReferenceInputQueue")
+            .finish_non_exhaustive()
     }
 }
 
@@ -646,14 +676,20 @@ impl ReferenceInputQueue {
     }
 
     pub fn draft_disposition(&self, backend_session_id: &str) -> DraftDisposition {
-        self.drafts.lock().get(backend_session_id).map_or(DraftDisposition::Empty, HumanDraft::disposition)
+        self.drafts
+            .lock()
+            .get(backend_session_id)
+            .map_or(DraftDisposition::Empty, HumanDraft::disposition)
     }
 
     pub fn clear_draft_override(&self, backend_session_id: &str) {
         self.update_draft(backend_session_id, HumanDraft::clear);
     }
 
-    pub fn check_human_draft_before_write(&self, backend_session_id: &str) -> Result<(), RefusalCode> {
+    pub fn check_human_draft_before_write(
+        &self,
+        backend_session_id: &str,
+    ) -> Result<(), RefusalCode> {
         match self.draft_disposition(backend_session_id) {
             DraftDisposition::Empty => Ok(()),
             DraftDisposition::HasDraft { .. } => Err(RefusalCode::HumanDraftPresent),
@@ -674,7 +710,9 @@ impl ReferenceInputQueue {
         // and may read the queue again; they receive only the coarse held edge, never text.
         if let Some(held) = edge {
             let callback = self.draft_edge_cb.lock().clone();
-            if let Some(callback) = callback { callback(session_id, held); }
+            if let Some(callback) = callback {
+                callback(session_id, held);
+            }
         }
     }
 
@@ -709,8 +747,13 @@ impl ReferenceInputQueue {
         writer: &dyn ReferenceInputWriter,
         clock: &dyn ReferenceInputClock,
     ) -> ReferenceInputOutcome {
-        self.submit_with_probe(request, || std::future::ready(ReferencePromptProbe::Clear), writer, clock)
-            .await
+        self.submit_with_probe(
+            request,
+            || std::future::ready(ReferencePromptProbe::Clear),
+            writer,
+            clock,
+        )
+        .await
     }
 
     /// [Self::submit], with the pane's blocked-prompt state read by `probe`.
@@ -769,7 +812,9 @@ impl ReferenceInputQueue {
         // nothing did.
         let dispatched = AtomicBool::new(false);
         let guard = SettleOnDrop::new(&self.records, &key, &dispatched);
-        let outcome = self.run_submit(request, &probe, writer, clock, &dispatched).await;
+        let outcome = self
+            .run_submit(request, &probe, writer, clock, &dispatched)
+            .await;
         guard.settle(&outcome);
         outcome
     }
@@ -786,7 +831,11 @@ impl ReferenceInputQueue {
         let keys = match stop_keys_for(request.payload.capability) {
             Ok(keys) => keys,
             Err(code) => {
-                return ReferenceInputOutcome::not_typed(code, false, REFERENCE_STOP_REFUSED_MESSAGE);
+                return ReferenceInputOutcome::not_typed(
+                    code,
+                    false,
+                    REFERENCE_STOP_REFUSED_MESSAGE,
+                );
             }
         };
 
@@ -892,7 +941,11 @@ impl ReferenceInputQueue {
         let shaped = match shape_reference_submit(&request.payload.text, bracketed_paste) {
             Ok(shaped) => shaped,
             Err(code) => {
-                return ReferenceInputOutcome::not_typed(code, false, REFERENCE_SUBMIT_TOO_LARGE_MESSAGE);
+                return ReferenceInputOutcome::not_typed(
+                    code,
+                    false,
+                    REFERENCE_SUBMIT_TOO_LARGE_MESSAGE,
+                );
             }
         };
 
@@ -1017,7 +1070,9 @@ impl ReferenceInputQueue {
 
     /// Take this target's step. Only input for the SAME target waits here.
     async fn step(&self, target: &ReferenceTargetRef) -> tokio::sync::OwnedMutexGuard<()> {
-        self.lock_for(&reference_draft_key(target)).lock_owned().await
+        self.lock_for(&reference_draft_key(target))
+            .lock_owned()
+            .await
     }
 
     fn lock_for(&self, target_key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1050,7 +1105,12 @@ impl<'a> SettleOnDrop<'a> {
         key: &'a str,
         dispatched: &'a AtomicBool,
     ) -> Self {
-        Self { records, key, dispatched, armed: true }
+        Self {
+            records,
+            key,
+            dispatched,
+            armed: true,
+        }
     }
 
     pub(super) fn settle(mut self, outcome: &ReferenceInputOutcome) {
@@ -1095,7 +1155,10 @@ impl ReferenceInputRecords {
             None => {
                 self.entries.insert(
                     key.to_string(),
-                    ReferenceInputRecord { fingerprint: fingerprint.to_string(), settled: None },
+                    ReferenceInputRecord {
+                        fingerprint: fingerprint.to_string(),
+                        settled: None,
+                    },
                 );
                 self.order.push_back(key.to_string());
                 self.evict_settled();
@@ -1131,9 +1194,15 @@ impl ReferenceInputRecords {
     fn evict_settled(&mut self) {
         let mut inspected = 0usize;
         while self.entries.len() > REFERENCE_INPUT_RECORD_LIMIT && inspected < self.order.len() {
-            let Some(key) = self.order.pop_front() else { break };
+            let Some(key) = self.order.pop_front() else {
+                break;
+            };
             inspected += 1;
-            if self.entries.get(&key).is_some_and(|record| record.settled.is_some()) {
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|record| record.settled.is_some())
+            {
                 self.entries.remove(&key);
             } else {
                 // In flight: never dropped, because dropping it would let the same id be replayed.
@@ -1218,9 +1287,14 @@ mod tests {
         let payload = submit_payload("injected");
         let authorize = allow();
         let request = ReferenceSubmitRequest {
-            target: &target, request_id: "draft", payload: &payload,
-            bracketed_paste: &paste_on, blocked_prompt: None,
-            arrived_at_ms: clock.now_ms(), last_typed_at_ms: None, authorize: &authorize,
+            target: &target,
+            request_id: "draft",
+            payload: &payload,
+            bracketed_paste: &paste_on,
+            blocked_prompt: None,
+            arrived_at_ms: clock.now_ms(),
+            last_typed_at_ms: None,
+            authorize: &authorize,
         };
         let outcome = queue.submit(&request, writer.as_ref(), &clock).await;
         match outcome {
@@ -1230,7 +1304,10 @@ mod tests {
             other => panic!("expected draft refusal, got {other:?}"),
         }
         assert!(writer.writes().is_empty());
-        assert_eq!(queue.draft_disposition("sess-a"), DraftDisposition::HasDraft { non_ws_cells: 10 });
+        assert_eq!(
+            queue.draft_disposition("sess-a"),
+            DraftDisposition::HasDraft { non_ws_cells: 10 }
+        );
     }
 
     #[tokio::test]
@@ -1239,7 +1316,15 @@ mod tests {
         let writer = RecordingWriter::new();
         let clock = ManualClock::at(0);
         queue.observe_human_input("sess-a", b"x\x7f \t");
-        let outcome = submit_ok(&queue, writer.as_ref(), &clock, &target("sess-a"), "draft", &submit_payload("injected")).await;
+        let outcome = submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target("sess-a"),
+            "draft",
+            &submit_payload("injected"),
+        )
+        .await;
         assert!(outcome.is_typed());
         assert_eq!(queue.draft_disposition("sess-a"), DraftDisposition::Empty);
     }
@@ -1252,20 +1337,43 @@ mod tests {
         let weak = Arc::downgrade(&queue);
         queue.set_draft_edge_callback(Some(Arc::new(move |session, held| {
             let queue = weak.upgrade().expect("queue exists");
-            assert_eq!(queue.draft_disposition(session) != DraftDisposition::Empty, held);
+            assert_eq!(
+                queue.draft_disposition(session) != DraftDisposition::Empty,
+                held
+            );
             captured.lock().expect("edges").push(held);
         })));
         queue.observe_human_input("sess-a", b"\x1bOA");
         let writer = RecordingWriter::new();
         let clock = ManualClock::at(0);
-        let outcome = submit_ok(&queue, writer.as_ref(), &clock, &target("sess-a"), "draft", &submit_payload("injected")).await;
+        let outcome = submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target("sess-a"),
+            "draft",
+            &submit_payload("injected"),
+        )
+        .await;
         assert!(matches!(outcome, ReferenceInputOutcome::NotTyped { .. }));
-        assert_eq!(queue.check_human_draft_before_write("sess-a"), Err(RefusalCode::HumanDraftUnknown));
+        assert_eq!(
+            queue.check_human_draft_before_write("sess-a"),
+            Err(RefusalCode::HumanDraftUnknown)
+        );
         assert!(writer.writes().is_empty());
         queue.observe_human_input("sess-a", b"x\x7f");
         queue.clear_draft_override("sess-a");
         assert_eq!(*edges.lock().expect("edges"), vec![true, false]);
-        assert!(submit_ok(&queue, writer.as_ref(), &clock, &target("sess-a"), "draft", &submit_payload("injected")).await.is_typed());
+        assert!(submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target("sess-a"),
+            "draft",
+            &submit_payload("injected")
+        )
+        .await
+        .is_typed());
     }
 
     #[tokio::test]
@@ -1277,9 +1385,14 @@ mod tests {
         let payload = submit_payload("injected");
         let authorize = allow();
         let request = ReferenceSubmitRequest {
-            target: &target, request_id: "race", payload: &payload,
-            bracketed_paste: &paste_on, blocked_prompt: None,
-            arrived_at_ms: 0, last_typed_at_ms: None, authorize: &authorize,
+            target: &target,
+            request_id: "race",
+            payload: &payload,
+            bracketed_paste: &paste_on,
+            blocked_prompt: None,
+            arrived_at_ms: 0,
+            last_typed_at_ms: None,
+            authorize: &authorize,
         };
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
@@ -1323,7 +1436,10 @@ mod tests {
         }
         queue.observe_human_input("sess-a", b"human");
         drop(held);
-        assert!(matches!(operation.await, ReferenceInputOutcome::NotTyped { .. }));
+        assert!(matches!(
+            operation.await,
+            ReferenceInputOutcome::NotTyped { .. }
+        ));
         assert!(writer.writes().is_empty());
     }
 
@@ -1342,13 +1458,24 @@ mod tests {
             Ok(())
         };
         let request = ReferenceSubmitRequest {
-            target: &target, request_id: "race", payload: &payload,
-            bracketed_paste: &paste_on, blocked_prompt: None,
-            arrived_at_ms: 0, last_typed_at_ms: None, authorize: &authorize,
+            target: &target,
+            request_id: "race",
+            payload: &payload,
+            bracketed_paste: &paste_on,
+            blocked_prompt: None,
+            arrived_at_ms: 0,
+            last_typed_at_ms: None,
+            authorize: &authorize,
         };
-        assert!(queue.submit(&request, writer.as_ref(), &clock).await.is_outcome_unknown());
+        assert!(queue
+            .submit(&request, writer.as_ref(), &clock)
+            .await
+            .is_outcome_unknown());
         assert_eq!(writer.writes().len(), 1);
-        assert_eq!(queue.draft_disposition("sess-a"), DraftDisposition::HasDraft { non_ws_cells: 5 });
+        assert_eq!(
+            queue.draft_disposition("sess-a"),
+            DraftDisposition::HasDraft { non_ws_cells: 5 }
+        );
     }
 
     #[tokio::test]
@@ -1359,11 +1486,34 @@ mod tests {
         for byte in "\u{1b}[200~\u{d55c}\n\u{4e2d}\u{1b}[201~".as_bytes() {
             queue.observe_human_input("sess-a", &[*byte]);
         }
-        assert_eq!(queue.draft_disposition("sess-a"), DraftDisposition::HasDraft { non_ws_cells: 2 });
-        assert!(matches!(submit_ok(&queue, writer.as_ref(), &clock, &target("sess-a"), "paste", &submit_payload("injected")).await, ReferenceInputOutcome::NotTyped { .. }));
+        assert_eq!(
+            queue.draft_disposition("sess-a"),
+            DraftDisposition::HasDraft { non_ws_cells: 2 }
+        );
+        assert!(matches!(
+            submit_ok(
+                &queue,
+                writer.as_ref(),
+                &clock,
+                &target("sess-a"),
+                "paste",
+                &submit_payload("injected")
+            )
+            .await,
+            ReferenceInputOutcome::NotTyped { .. }
+        ));
         assert!(writer.writes().is_empty());
         queue.observe_human_input("sess-a", b"\r");
-        assert!(submit_ok(&queue, writer.as_ref(), &clock, &target("sess-a"), "paste", &submit_payload("injected")).await.is_typed());
+        assert!(submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target("sess-a"),
+            "paste",
+            &submit_payload("injected")
+        )
+        .await
+        .is_typed());
     }
 
     #[tokio::test]
@@ -1373,9 +1523,19 @@ mod tests {
         let clock = ManualClock::at(0);
         queue.observe_human_input("sess-a", b"\x1b]");
         queue.observe_human_input("sess-a", &vec![b'x'; 5 * 1024]);
-        let outcome = submit_ok(&queue, writer.as_ref(), &clock, &target("sess-a"), "osc", &submit_payload("injected")).await;
+        let outcome = submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target("sess-a"),
+            "osc",
+            &submit_payload("injected"),
+        )
+        .await;
         match outcome {
-            ReferenceInputOutcome::NotTyped { error } => assert_eq!(error.details["refusalCode"], "HUMAN_DRAFT_UNKNOWN"),
+            ReferenceInputOutcome::NotTyped { error } => {
+                assert_eq!(error.details["refusalCode"], "HUMAN_DRAFT_UNKNOWN")
+            }
             other => panic!("expected unknown refusal, got {other:?}"),
         }
         assert!(writer.writes().is_empty());
@@ -1391,13 +1551,24 @@ mod tests {
         let payload = submit_payload(&"x".repeat(600));
         let authorize = allow();
         let request = ReferenceSubmitRequest {
-            target: &target, request_id: "chunks", payload: &payload,
-            bracketed_paste: &|| false, blocked_prompt: None,
-            arrived_at_ms: 0, last_typed_at_ms: None, authorize: &authorize,
+            target: &target,
+            request_id: "chunks",
+            payload: &payload,
+            bracketed_paste: &|| false,
+            blocked_prompt: None,
+            arrived_at_ms: 0,
+            last_typed_at_ms: None,
+            authorize: &authorize,
         };
-        assert!(queue.submit(&request, writer.as_ref(), &clock).await.is_typed());
+        assert!(queue
+            .submit(&request, writer.as_ref(), &clock)
+            .await
+            .is_typed());
         let writes = writer.writes();
-        assert_eq!(writes.iter().map(Vec::len).collect::<Vec<_>>(), vec![240, 240, 120, 1]);
+        assert_eq!(
+            writes.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![240, 240, 120, 1]
+        );
         assert_eq!(writes.concat(), format!("{}\r", payload.text).as_bytes());
         assert_eq!(queue.draft_disposition("sess-a"), DraftDisposition::Empty);
     }
@@ -1410,11 +1581,16 @@ mod tests {
         for text in ["see log \u{1b}[31mERR", "stop\u{3}here", "a\u{4}b\u{1a}c"] {
             let shaped = shape_reference_submit(text, false).expect("a short message is shaped");
             assert!(
-                !shaped.chars().any(|ch| ch.is_ascii_control() && !matches!(ch, '\r' | '\t')),
+                !shaped
+                    .chars()
+                    .any(|ch| ch.is_ascii_control() && !matches!(ch, '\r' | '\t')),
                 "a plain submit must not write a control key from chat text: {shaped:?}"
             );
         }
-        assert_eq!(shape_reference_submit("one\ttwo\nthree", false).unwrap(), "one\ttwo\rthree");
+        assert_eq!(
+            shape_reference_submit("one\ttwo\nthree", false).unwrap(),
+            "one\ttwo\rthree"
+        );
     }
 
     #[test]
@@ -1427,8 +1603,14 @@ mod tests {
         );
         assert!(shaped.ends_with(REFERENCE_PASTE_END), "{shaped:?}");
         let body = &shaped[REFERENCE_PASTE_START.len()..shaped.len() - REFERENCE_PASTE_END.len()];
-        assert!(!body.contains('\u{1b}') && !body.contains('\u{3}'), "{body:?}");
-        assert!(body.contains('\t'), "a tab is text, not a control key: {body:?}");
+        assert!(
+            !body.contains('\u{1b}') && !body.contains('\u{3}'),
+            "{body:?}"
+        );
+        assert!(
+            body.contains('\t'),
+            "a tab is text, not a control key: {body:?}"
+        );
     }
 
     #[tokio::test]
@@ -1480,7 +1662,11 @@ mod tests {
         let (first, second) = tokio::join!(first, second);
 
         assert!(first.is_typed(), "{first:?}");
-        assert_eq!(second.wire_code().as_deref(), Some("CONTROL_CONFLICT"), "{second:?}");
+        assert_eq!(
+            second.wire_code().as_deref(),
+            Some("CONTROL_CONFLICT"),
+            "{second:?}"
+        );
         assert_eq!(
             writer.writes(),
             vec![
@@ -1609,10 +1795,21 @@ mod tests {
         // The caller disconnects: the handler future is dropped after the paste.
         drop(submit);
 
-        let again = queue.submit(&request, RecordingWriter::new().as_ref(), &clock).await;
-        assert_eq!(again.wire_code().as_deref(), Some(REFERENCE_OUTCOME_UNKNOWN_CODE), "{again:?}");
+        let again = queue
+            .submit(&request, RecordingWriter::new().as_ref(), &clock)
+            .await;
+        assert_eq!(
+            again.wire_code().as_deref(),
+            Some(REFERENCE_OUTCOME_UNKNOWN_CODE),
+            "{again:?}"
+        );
         assert!(
-            queue.records.lock().entries.values().all(|record| record.settled.is_some()),
+            queue
+                .records
+                .lock()
+                .entries
+                .values()
+                .all(|record| record.settled.is_some()),
             "a dropped submit left an unsettled record behind"
         );
     }
@@ -1655,7 +1852,11 @@ mod tests {
     }
 
     fn refusal() -> ScopeError {
-        scope_error(ScopeErrorCode::Unauthorized, false, "this device's access was revoked")
+        scope_error(
+            ScopeErrorCode::Unauthorized,
+            false,
+            "this device's access was revoked",
+        )
     }
 
     /// A clock the test drives: no wall time, so a gap and a deadline are observed values.
@@ -1667,7 +1868,10 @@ mod tests {
 
     impl ManualClock {
         fn at(now_ms: u64) -> Arc<Self> {
-            Arc::new(Self { now: AtomicU64::new(now_ms), sleeps: Mutex::new(Vec::new()) })
+            Arc::new(Self {
+                now: AtomicU64::new(now_ms),
+                sleeps: Mutex::new(Vec::new()),
+            })
         }
 
         fn advance(&self, ms: u64) {
@@ -1758,7 +1962,10 @@ mod tests {
                         let _ = release.await;
                     }
                 }
-                self.writes.lock().expect("writer writes").push(data.to_vec());
+                self.writes
+                    .lock()
+                    .expect("writer writes")
+                    .push(data.to_vec());
                 Ok(())
             })
         }
@@ -1809,7 +2016,10 @@ mod tests {
 
     #[test]
     fn the_body_keeps_inner_newlines_and_drops_the_composer_own_trailing_ones() {
-        assert_eq!(reference_composer_body("line one\r\nline two\n\n"), "line one\rline two");
+        assert_eq!(
+            reference_composer_body("line one\r\nline two\n\n"),
+            "line one\rline two"
+        );
         assert_eq!(reference_composer_body("a\rb\rc"), "a\rb\rc");
         assert_eq!(reference_composer_body("cmd\n"), "cmd");
         assert_eq!(reference_composer_body(""), "");
@@ -1817,12 +2027,18 @@ mod tests {
 
     #[test]
     fn bracketed_mode_wraps_the_body_as_one_paste_and_keeps_inner_newlines_literal() {
-        assert_eq!(shape_reference_submit("hello", true).unwrap(), "\u{1b}[200~hello\u{1b}[201~");
+        assert_eq!(
+            shape_reference_submit("hello", true).unwrap(),
+            "\u{1b}[200~hello\u{1b}[201~"
+        );
         assert_eq!(
             shape_reference_submit("line one\nline two", true).unwrap(),
             "\u{1b}[200~line one\rline two\u{1b}[201~"
         );
-        assert_eq!(shape_reference_submit("", true).unwrap(), "\u{1b}[200~\u{1b}[201~");
+        assert_eq!(
+            shape_reference_submit("", true).unwrap(),
+            "\u{1b}[200~\u{1b}[201~"
+        );
     }
 
     #[test]
@@ -1831,7 +2047,10 @@ mod tests {
             shape_reference_submit("git status\ngit diff", false).unwrap(),
             "git status\rgit diff"
         );
-        assert_eq!(shape_reference_submit("git status", false).unwrap(), "git status");
+        assert_eq!(
+            shape_reference_submit("git status", false).unwrap(),
+            "git status"
+        );
         assert_eq!(shape_reference_submit("cmd\n\n", false).unwrap(), "cmd");
         assert_eq!(shape_reference_submit("", false).unwrap(), "");
     }
@@ -1841,8 +2060,14 @@ mod tests {
         // Arriving in the paste's own chunk, the Enter is what a busy TUI takes for a newline.
         for bracketed in [true, false] {
             let shaped = shape_reference_submit("one", bracketed).unwrap();
-            assert!(!shaped.ends_with('\r'), "the submit key leaked into the payload: {shaped:?}");
-            assert!(!shaped.ends_with('\n'), "a newline would submit the message: {shaped:?}");
+            assert!(
+                !shaped.ends_with('\r'),
+                "the submit key leaked into the payload: {shaped:?}"
+            );
+            assert!(
+                !shaped.ends_with('\n'),
+                "a newline would submit the message: {shaped:?}"
+            );
         }
         assert_eq!(REFERENCE_SUBMIT_ENTER, b"\r");
     }
@@ -1889,9 +2114,14 @@ mod tests {
             shape_reference_submit(&four_byte, true).expect("a full cap of 4-byte chars fits");
         assert_eq!(
             shaped.len(),
-            REFERENCE_SUBMIT_MAX_CHARS * 4 + REFERENCE_PASTE_START.len() + REFERENCE_PASTE_END.len()
+            REFERENCE_SUBMIT_MAX_CHARS * 4
+                + REFERENCE_PASTE_START.len()
+                + REFERENCE_PASTE_END.len()
         );
-        assert_eq!(shaped.len() + REFERENCE_SUBMIT_ENTER.len(), REFERENCE_SUBMIT_MAX_BYTES);
+        assert_eq!(
+            shaped.len() + REFERENCE_SUBMIT_ENTER.len(),
+            REFERENCE_SUBMIT_MAX_BYTES
+        );
     }
 
     #[tokio::test]
@@ -1907,8 +2137,15 @@ mod tests {
         assert!(writer.writes().is_empty());
 
         // Nothing was typed, so the id is free for the message the user actually sends next.
-        let accepted =
-            submit_ok(&queue, writer.as_ref(), &clock, &target, "r1", &submit_payload("hello")).await;
+        let accepted = submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target,
+            "r1",
+            &submit_payload("hello"),
+        )
+        .await;
         assert!(accepted.is_typed());
     }
 
@@ -1927,7 +2164,8 @@ mod tests {
         assert_eq!(
             writer.writes(),
             vec![
-                format!("{REFERENCE_PASTE_START}line one\rline two{REFERENCE_PASTE_END}").into_bytes(),
+                format!("{REFERENCE_PASTE_START}line one\rline two{REFERENCE_PASTE_END}")
+                    .into_bytes(),
                 REFERENCE_SUBMIT_ENTER.to_vec(),
             ]
         );
@@ -1943,15 +2181,27 @@ mod tests {
         let clock = ManualClock::at(0);
         let target = target("sess-a");
 
-        let outcome =
-            submit_ok(&queue, writer.as_ref(), &clock, &target, "r1", &submit_payload("hello")).await;
+        let outcome = submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target,
+            "r1",
+            &submit_payload("hello"),
+        )
+        .await;
 
-        let receipt = outcome.receipt().expect("an accepted submit carries a receipt");
+        let receipt = outcome
+            .receipt()
+            .expect("an accepted submit carries a receipt");
         assert_eq!(receipt.stage, DeliveryStage::Accepted);
         assert_eq!(receipt.request_id, "r1");
         assert_eq!(receipt.target, target.target);
         // The ladder stops at accepted: the writer took the bytes, not the provider.
-        assert!(!reference_stage_at_least(receipt.stage, DeliveryStage::ProviderRead));
+        assert!(!reference_stage_at_least(
+            receipt.stage,
+            DeliveryStage::ProviderRead
+        ));
     }
 
     #[tokio::test]
@@ -1961,12 +2211,25 @@ mod tests {
         let clock = ManualClock::at(REFERENCE_SUBMIT_DEADLINE_MS + 1);
         let target = target("sess-a");
 
-        let outcome =
-            submit_ok(&queue, writer.as_ref(), &clock, &target, "r1", &submit_payload("late")).await;
+        let outcome = submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target,
+            "r1",
+            &submit_payload("late"),
+        )
+        .await;
 
         assert_eq!(outcome.wire_code().as_deref(), Some("TIMEOUT"));
-        assert_eq!(outcome.wire_message(), Some(REFERENCE_SUBMIT_DEADLINE_MESSAGE));
-        assert!(writer.writes().is_empty(), "a message past its deadline must type nothing");
+        assert_eq!(
+            outcome.wire_message(),
+            Some(REFERENCE_SUBMIT_DEADLINE_MESSAGE)
+        );
+        assert!(
+            writer.writes().is_empty(),
+            "a message past its deadline must type nothing"
+        );
     }
 
     #[tokio::test]
@@ -1982,7 +2245,8 @@ mod tests {
         let (release, release_rx) = oneshot::channel();
         let gate = Mutex::new(Some((started_tx, release_rx)));
         let probe = || {
-            let (started_tx, release_rx) = gate.lock().expect("probe gate").take().expect("one probe");
+            let (started_tx, release_rx) =
+                gate.lock().expect("probe gate").take().expect("one probe");
             async move {
                 started_tx.send(()).expect("probe observer");
                 release_rx.await.expect("probe released");
@@ -2014,20 +2278,29 @@ mod tests {
         .expect("controlled probe completes");
 
         // Then: a retryable refusal types nothing and releases the request record.
-        assert!(matches!(
-            &outcome,
-            ReferenceInputOutcome::NotTyped { error }
-                if error.code == ScopeErrorCode::Timeout && error.retryable
-        ), "{outcome:?}");
+        assert!(
+            matches!(
+                &outcome,
+                ReferenceInputOutcome::NotTyped { error }
+                    if error.code == ScopeErrorCode::Timeout && error.retryable
+            ),
+            "{outcome:?}"
+        );
         assert_eq!(outcome.wire_code().as_deref(), Some("TIMEOUT"));
-        assert_eq!(outcome.wire_message(), Some(REFERENCE_SUBMIT_DEADLINE_MESSAGE));
+        assert_eq!(
+            outcome.wire_message(),
+            Some(REFERENCE_SUBMIT_DEADLINE_MESSAGE)
+        );
         assert!(writer.writes().is_empty());
         assert!(queue.records.lock().entries.is_empty());
     }
 
     #[tokio::test]
     async fn a_submit_probed_within_or_at_its_deadline_still_sends_enter_after_expiry() {
-        for elapsed in [REFERENCE_SUBMIT_DEADLINE_MS - 1, REFERENCE_SUBMIT_DEADLINE_MS] {
+        for elapsed in [
+            REFERENCE_SUBMIT_DEADLINE_MS - 1,
+            REFERENCE_SUBMIT_DEADLINE_MS,
+        ] {
             // Given: a nonzero arrival timestamp and a probe that consumes the remaining budget.
             let queue = ReferenceInputQueue::new();
             let writer = RecordingWriter::new();
@@ -2052,7 +2325,9 @@ mod tests {
             };
 
             // When: dispatch is within budget, but the text-to-Enter gap crosses the deadline.
-            let outcome = queue.submit_with_probe(&request, probe, writer.as_ref(), &clock).await;
+            let outcome = queue
+                .submit_with_probe(&request, probe, writer.as_ref(), &clock)
+                .await;
 
             // Then: strict greater-than permits both dispatches, and Enter is not cancelled.
             assert!(outcome.is_typed(), "elapsed={elapsed}: {outcome:?}");
@@ -2063,13 +2338,17 @@ mod tests {
                     REFERENCE_SUBMIT_ENTER.to_vec(),
                 ]
             );
-            assert_eq!(clock.now_ms(), arrived_at_ms + elapsed + REFERENCE_SUBMIT_DELAY_MS);
+            assert_eq!(
+                clock.now_ms(),
+                arrived_at_ms + elapsed + REFERENCE_SUBMIT_DELAY_MS
+            );
             assert!(clock.now_ms() - arrived_at_ms > REFERENCE_SUBMIT_DEADLINE_MS);
         }
     }
 
     #[tokio::test]
-    async fn a_chat_message_is_refused_while_the_pane_holds_a_prompt_and_the_terminal_still_answers_it() {
+    async fn a_chat_message_is_refused_while_the_pane_holds_a_prompt_and_the_terminal_still_answers_it(
+    ) {
         let queue = ReferenceInputQueue::new();
         let writer = RecordingWriter::new();
         let clock = ManualClock::at(0);
@@ -2089,7 +2368,10 @@ mod tests {
         };
         let refused = queue.submit(&chat, writer.as_ref(), &clock).await;
         assert_eq!(refused.wire_code().as_deref(), Some("CONTROL_CONFLICT"));
-        assert!(writer.writes().is_empty(), "a chat message is not typed into a live menu");
+        assert!(
+            writer.writes().is_empty(),
+            "a chat message is not typed into a live menu"
+        );
 
         // The explicit terminal is how the user answers the menu: it is deliberately not refused.
         let mut terminal_payload = submit_payload("y");
@@ -2132,7 +2414,10 @@ mod tests {
 
         assert_eq!(outcome.wire_code().as_deref(), Some("UNAUTHORIZED"));
         assert!(writer.writes().is_empty());
-        assert!(clock.sleeps().is_empty(), "a refusal must not wait the submit gap");
+        assert!(
+            clock.sleeps().is_empty(),
+            "a refusal must not wait the submit gap"
+        );
     }
 
     #[tokio::test]
@@ -2154,9 +2439,15 @@ mod tests {
             last_typed_at_ms: Some(900),
             authorize: &authorize,
         };
-        assert!(queue.submit(&request, writer.as_ref(), &clock).await.is_typed());
+        assert!(queue
+            .submit(&request, writer.as_ref(), &clock)
+            .await
+            .is_typed());
 
-        assert_eq!(clock.sleeps(), vec![REFERENCE_TYPED_SETTLE_MS - 100, REFERENCE_SUBMIT_DELAY_MS]);
+        assert_eq!(
+            clock.sleeps(),
+            vec![REFERENCE_TYPED_SETTLE_MS - 100, REFERENCE_SUBMIT_DELAY_MS]
+        );
     }
 
     #[tokio::test]
@@ -2169,11 +2460,21 @@ mod tests {
         // Keys on another pane do not hold this one.
         queue.note_raw_input("sess-b", 1_000);
 
-        let outcome =
-            submit_ok(&queue, writer.as_ref(), &clock, &target, "r1", &submit_payload("hello")).await;
+        let outcome = submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target,
+            "r1",
+            &submit_payload("hello"),
+        )
+        .await;
 
         assert!(outcome.is_typed());
-        assert_eq!(clock.sleeps(), vec![REFERENCE_TYPED_SETTLE_MS - 100, REFERENCE_SUBMIT_DELAY_MS]);
+        assert_eq!(
+            clock.sleeps(),
+            vec![REFERENCE_TYPED_SETTLE_MS - 100, REFERENCE_SUBMIT_DELAY_MS]
+        );
     }
 
     #[test]
@@ -2206,7 +2507,10 @@ mod tests {
 
         queue.note_raw_input("sess-b", typed_at + retention_ms);
         assert_eq!(queue.last_raw_input_ms("sess-a"), None);
-        assert_eq!(queue.last_raw_input_ms("sess-b"), Some(typed_at + retention_ms));
+        assert_eq!(
+            queue.last_raw_input_ms("sess-b"),
+            Some(typed_at + retention_ms)
+        );
     }
 
     #[test]
@@ -2234,8 +2538,15 @@ mod tests {
         queue.note_raw_input("sess-b", 1_500);
         assert_eq!(queue.last_raw_input_ms("sess-a"), Some(1_000));
 
-        let outcome =
-            submit_ok(&queue, writer.as_ref(), &clock, &target, "r1", &submit_payload("hello")).await;
+        let outcome = submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target,
+            "r1",
+            &submit_payload("hello"),
+        )
+        .await;
 
         assert!(outcome.is_typed());
         assert_eq!(clock.sleeps(), vec![REFERENCE_SUBMIT_DELAY_MS]);
@@ -2271,8 +2582,13 @@ mod tests {
 
         // The text is already out: this is accept-then-unknown, never "nothing was typed".
         assert!(outcome.is_outcome_unknown());
-        assert_eq!(outcome.wire_code().as_deref(), Some(REFERENCE_OUTCOME_UNKNOWN_CODE));
-        assert!(reference_is_outcome_unknown(&outcome.wire_code().expect("a code")));
+        assert_eq!(
+            outcome.wire_code().as_deref(),
+            Some(REFERENCE_OUTCOME_UNKNOWN_CODE)
+        );
+        assert!(reference_is_outcome_unknown(
+            &outcome.wire_code().expect("a code")
+        ));
         assert_eq!(
             writer.writes(),
             vec![format!("{REFERENCE_PASTE_START}hello{REFERENCE_PASTE_END}").into_bytes()]
@@ -2287,7 +2603,13 @@ mod tests {
         let target = target("sess-a");
         let payload = submit_payload("hello");
         let revoked = AtomicBool::new(false);
-        let authorize = || if revoked.load(Ordering::SeqCst) { Err(refusal()) } else { Ok(()) };
+        let authorize = || {
+            if revoked.load(Ordering::SeqCst) {
+                Err(refusal())
+            } else {
+                Ok(())
+            }
+        };
         // The device is revoked while the (slow, real) screen probe reads the pane.
         let probe = || {
             revoked.store(true, Ordering::SeqCst);
@@ -2304,10 +2626,19 @@ mod tests {
             last_typed_at_ms: None,
             authorize: &authorize,
         };
-        let outcome = queue.submit_with_probe(&request, &probe, writer.as_ref(), &clock).await;
+        let outcome = queue
+            .submit_with_probe(&request, &probe, writer.as_ref(), &clock)
+            .await;
 
-        assert_eq!(outcome.wire_code().as_deref(), Some("UNAUTHORIZED"), "{outcome:?}");
-        assert!(writer.writes().is_empty(), "a revoke before the first byte must type nothing");
+        assert_eq!(
+            outcome.wire_code().as_deref(),
+            Some("UNAUTHORIZED"),
+            "{outcome:?}"
+        );
+        assert!(
+            writer.writes().is_empty(),
+            "a revoke before the first byte must type nothing"
+        );
     }
 
     #[tokio::test]
@@ -2359,11 +2690,21 @@ mod tests {
         let clock = ManualClock::at(0);
         let target = target("sess-a");
 
-        let outcome =
-            submit_ok(&queue, writer.as_ref(), &clock, &target, "r1", &submit_payload("hello")).await;
+        let outcome = submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target,
+            "r1",
+            &submit_payload("hello"),
+        )
+        .await;
 
         assert!(outcome.is_outcome_unknown());
-        assert_eq!(outcome.wire_code().as_deref(), Some(REFERENCE_OUTCOME_UNKNOWN_CODE));
+        assert_eq!(
+            outcome.wire_code().as_deref(),
+            Some(REFERENCE_OUTCOME_UNKNOWN_CODE)
+        );
         assert!(outcome.receipt().is_none());
         // No Enter was attempted: the transaction stopped where its confirmation was lost.
         assert!(writer.writes().is_empty());
@@ -2419,7 +2760,10 @@ mod tests {
 
         assert!(outcome.is_typed());
         assert_eq!(writer.writes(), vec![REFERENCE_ESCAPE_KEY.to_vec()]);
-        assert_eq!(outcome.receipt().expect("a receipt").stage, DeliveryStage::Accepted);
+        assert_eq!(
+            outcome.receipt().expect("a receipt").stage,
+            DeliveryStage::Accepted
+        );
     }
 
     #[tokio::test]
@@ -2456,7 +2800,10 @@ mod tests {
         let outcome = stop_ok(&queue, writer.as_ref(), &target, "r1", &payload).await;
 
         assert!(outcome.is_outcome_unknown());
-        assert_eq!(outcome.wire_code().as_deref(), Some(REFERENCE_OUTCOME_UNKNOWN_CODE));
+        assert_eq!(
+            outcome.wire_code().as_deref(),
+            Some(REFERENCE_OUTCOME_UNKNOWN_CODE)
+        );
     }
 
     // ---- one step per target, and only per target ---------------------------------------------
@@ -2548,14 +2895,25 @@ mod tests {
         };
         let held_submit = queue.submit(&held_request, writer.as_ref(), &clock);
         let other_submit = async {
-            started.await.expect("the held target's paste write started");
+            started
+                .await
+                .expect("the held target's paste write started");
             let outcome = tokio::time::timeout(
                 Duration::from_secs(2),
-                submit_ok(&queue, writer.as_ref(), &clock, &other, "r2", &other_payload),
+                submit_ok(
+                    &queue,
+                    writer.as_ref(),
+                    &clock,
+                    &other,
+                    "r2",
+                    &other_payload,
+                ),
             )
             .await
             .expect("input for another target must not wait on this target's step");
-            release.send(()).expect("the held target's paste is released");
+            release
+                .send(())
+                .expect("the held target's paste is released");
             outcome
         };
 
@@ -2563,13 +2921,18 @@ mod tests {
 
         assert!(first.is_typed());
         assert!(second.is_typed());
-        assert_eq!(writer.writes().len(), 4, "two messages, each with its own Enter");
+        assert_eq!(
+            writer.writes().len(),
+            4,
+            "two messages, each with its own Enter"
+        );
     }
 
     // ---- request ids: dedupe, conflict, and no replay -------------------------------------------
 
     #[tokio::test]
-    async fn the_same_request_id_with_the_same_payload_returns_its_recorded_state_without_retyping() {
+    async fn the_same_request_id_with_the_same_payload_returns_its_recorded_state_without_retyping()
+    {
         let queue = ReferenceInputQueue::new();
         let writer = RecordingWriter::new();
         let clock = ManualClock::at(0);
@@ -2580,7 +2943,11 @@ mod tests {
         let second = submit_ok(&queue, writer.as_ref(), &clock, &target, "r1", &payload).await;
 
         assert_eq!(first, second);
-        assert_eq!(writer.writes().len(), 2, "a duplicate must not type the message twice");
+        assert_eq!(
+            writer.writes().len(),
+            2,
+            "a duplicate must not type the message twice"
+        );
     }
 
     #[tokio::test]
@@ -2590,14 +2957,31 @@ mod tests {
         let clock = ManualClock::at(0);
         let target = target("sess-a");
 
-        assert!(submit_ok(&queue, writer.as_ref(), &clock, &target, "r1", &submit_payload("one"))
-            .await
-            .is_typed());
-        let conflict =
-            submit_ok(&queue, writer.as_ref(), &clock, &target, "r1", &submit_payload("two")).await;
+        assert!(submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target,
+            "r1",
+            &submit_payload("one")
+        )
+        .await
+        .is_typed());
+        let conflict = submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target,
+            "r1",
+            &submit_payload("two"),
+        )
+        .await;
 
         assert_eq!(conflict.wire_code().as_deref(), Some("REQUEST_CONFLICT"));
-        assert_eq!(conflict.wire_message(), Some(REFERENCE_REQUEST_CONFLICT_MESSAGE));
+        assert_eq!(
+            conflict.wire_message(),
+            Some(REFERENCE_REQUEST_CONFLICT_MESSAGE)
+        );
         assert_eq!(writer.writes().len(), 2);
     }
 
@@ -2639,10 +3023,17 @@ mod tests {
             last_typed_at_ms: None,
             authorize: &authorize,
         };
-        assert!(!queue.submit(&blocked, writer.as_ref(), &clock).await.is_typed());
+        assert!(!queue
+            .submit(&blocked, writer.as_ref(), &clock)
+            .await
+            .is_typed());
 
         // Nothing was typed, so the same id is usable for the retry the user actually makes.
-        assert!(submit_ok(&queue, writer.as_ref(), &clock, &target, "r1", &payload).await.is_typed());
+        assert!(
+            submit_ok(&queue, writer.as_ref(), &clock, &target, "r1", &payload)
+                .await
+                .is_typed()
+        );
         assert_eq!(writer.writes().len(), 2);
     }
 
@@ -2653,11 +3044,30 @@ mod tests {
         let clock = ManualClock::at(0);
         let payload = submit_payload("hello");
 
-        let first = submit_ok(&queue, writer.as_ref(), &clock, &target("sess-a"), "r1", &payload).await;
-        let second = submit_ok(&queue, writer.as_ref(), &clock, &target("sess-b"), "r1", &payload).await;
+        let first = submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target("sess-a"),
+            "r1",
+            &payload,
+        )
+        .await;
+        let second = submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target("sess-b"),
+            "r1",
+            &payload,
+        )
+        .await;
 
         assert!(first.is_typed());
-        assert!(second.is_typed(), "the record is keyed on the owning target, not the id alone");
+        assert!(
+            second.is_typed(),
+            "the record is keyed on the owning target, not the id alone"
+        );
         assert_eq!(writer.writes().len(), 4);
     }
 
@@ -2668,9 +3078,16 @@ mod tests {
         let clock = ManualClock::at(0);
         let target = target("sess-a");
 
-        assert!(submit_ok(&queue, writer.as_ref(), &clock, &target, "r1", &submit_payload("one"))
-            .await
-            .is_typed());
+        assert!(submit_ok(
+            &queue,
+            writer.as_ref(),
+            &clock,
+            &target,
+            "r1",
+            &submit_payload("one")
+        )
+        .await
+        .is_typed());
         let stopped = stop_ok(
             &queue,
             writer.as_ref(),
@@ -2680,7 +3097,10 @@ mod tests {
         )
         .await;
 
-        assert!(stopped.is_typed(), "a stop is a different mutation than a submit");
+        assert!(
+            stopped.is_typed(),
+            "a stop is a different mutation than a submit"
+        );
         assert_eq!(writer.writes().len(), 3);
     }
 
@@ -2688,12 +3108,27 @@ mod tests {
 
     #[test]
     fn refusals_are_named_by_the_frozen_scope_error_codes() {
-        assert_eq!(scope_error_code_wire(ScopeErrorCode::RequestConflict), "REQUEST_CONFLICT");
-        assert_eq!(scope_error_code_wire(ScopeErrorCode::Unsupported), "UNSUPPORTED");
-        assert_eq!(scope_error_code_wire(ScopeErrorCode::PayloadTooLarge), "PAYLOAD_TOO_LARGE");
+        assert_eq!(
+            scope_error_code_wire(ScopeErrorCode::RequestConflict),
+            "REQUEST_CONFLICT"
+        );
+        assert_eq!(
+            scope_error_code_wire(ScopeErrorCode::Unsupported),
+            "UNSUPPORTED"
+        );
+        assert_eq!(
+            scope_error_code_wire(ScopeErrorCode::PayloadTooLarge),
+            "PAYLOAD_TOO_LARGE"
+        );
         assert_eq!(scope_error_code_wire(ScopeErrorCode::Timeout), "TIMEOUT");
-        assert_eq!(scope_error_code_wire(ScopeErrorCode::ControlConflict), "CONTROL_CONFLICT");
-        assert_eq!(scope_error_code_wire(ScopeErrorCode::Unauthorized), "UNAUTHORIZED");
+        assert_eq!(
+            scope_error_code_wire(ScopeErrorCode::ControlConflict),
+            "CONTROL_CONFLICT"
+        );
+        assert_eq!(
+            scope_error_code_wire(ScopeErrorCode::Unauthorized),
+            "UNAUTHORIZED"
+        );
     }
 
     #[test]
@@ -2751,9 +3186,18 @@ mod tests {
         let mut with_attachment = submit_payload("one");
         with_attachment.attachment_ids = vec!["a1".into()];
 
-        assert_ne!(reference_submit_fingerprint(&base), reference_submit_fingerprint(&other_text));
-        assert_ne!(reference_submit_fingerprint(&base), reference_submit_fingerprint(&other_origin));
-        assert_ne!(reference_submit_fingerprint(&base), reference_submit_fingerprint(&with_attachment));
+        assert_ne!(
+            reference_submit_fingerprint(&base),
+            reference_submit_fingerprint(&other_text)
+        );
+        assert_ne!(
+            reference_submit_fingerprint(&base),
+            reference_submit_fingerprint(&other_origin)
+        );
+        assert_ne!(
+            reference_submit_fingerprint(&base),
+            reference_submit_fingerprint(&with_attachment)
+        );
         assert_eq!(
             reference_submit_fingerprint(&base),
             reference_submit_fingerprint(&submit_payload("one"))
@@ -2762,7 +3206,10 @@ mod tests {
         // Length-prefixed parts: a shifted boundary cannot collide two different payloads.
         let mut split = submit_payload("one");
         split.attachment_ids = vec!["two".into()];
-        assert_ne!(reference_submit_fingerprint(&other_text), reference_submit_fingerprint(&split));
+        assert_ne!(
+            reference_submit_fingerprint(&other_text),
+            reference_submit_fingerprint(&split)
+        );
 
         assert_ne!(
             reference_stop_fingerprint(&stop_payload(ReferenceStopCapability::ProviderInterrupt)),

@@ -4,11 +4,17 @@
 mod observed;
 #[path = "support/private_supervisor.rs"]
 mod supervisor;
-use ferryx_lib::{daemon::server::DaemonServer, remote::{server::create_remote_router, terminal_wire::decode_frame}};
+use ferryx_lib::{
+    daemon::server::DaemonServer,
+    remote::{server::create_remote_router, terminal_wire::decode_frame},
+};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{panic::AssertUnwindSafe, time::Duration};
-use tokio_tungstenite::{client_async, tungstenite::{client::IntoClientRequest, Message, Error, error::ProtocolError}};
+use tokio_tungstenite::{
+    client_async,
+    tungstenite::{client::IntoClientRequest, error::ProtocolError, Error, Message},
+};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const DRAIN_BUDGET: Duration = Duration::from_secs(15);
@@ -23,9 +29,16 @@ async fn json_reply(request: reqwest::RequestBuilder) -> Value {
 }
 
 async fn attach(base: &str, target: &Value) -> Socket {
-    let url = format!("{}/api/v1/terminal/{}?daemonEpoch={}&afterSequence=0", base.replace("http:", "ws:"), target["sessionId"].as_str().unwrap(), target["daemonEpoch"].as_str().unwrap());
+    let url = format!(
+        "{}/api/v1/terminal/{}?daemonEpoch={}&afterSequence=0",
+        base.replace("http:", "ws:"),
+        target["sessionId"].as_str().unwrap(),
+        target["daemonEpoch"].as_str().unwrap()
+    );
     let mut request = url.into_client_request().unwrap();
-    request.headers_mut().insert("authorization", "Bearer owner-token".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("authorization", "Bearer owner-token".parse().unwrap());
     let dial = tokio::net::TcpSocket::new_v4().unwrap();
     dial.set_recv_buffer_size(4096).unwrap();
     dial.set_send_buffer_size(4096).unwrap();
@@ -34,18 +47,30 @@ async fn attach(base: &str, target: &Value) -> Socket {
     stream.set_nodelay(true).expect("set client TCP_NODELAY");
     observed::set_small_buffers(&stream);
     let (mut socket, _) = client_async(request, stream).await.unwrap();
-    let Message::Text(text) = timeout_message(&mut socket).await.unwrap() else { panic!("attached first") };
-    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["type"], "attached");
+    let Message::Text(text) = timeout_message(&mut socket).await.unwrap() else {
+        panic!("attached first")
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["type"],
+        "attached"
+    );
     socket
 }
 
 async fn timeout_message(socket: &mut Socket) -> Option<Message> {
-    tokio::time::timeout(DEADLINE, socket.next()).await.unwrap().map(|result| result.expect("valid live WebSocket message"))
+    tokio::time::timeout(DEADLINE, socket.next())
+        .await
+        .unwrap()
+        .map(|result| result.expect("valid live WebSocket message"))
 }
 
 #[tokio::test]
 async fn continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects() {
-    if supervisor::run("continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects").await { return; }
+    if supervisor::run("continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects")
+        .await
+    {
+        return;
+    }
     // Given an actual authenticated gateway, owned PTYs and attached sockets.
     let (root, owner) = tokio::task::spawn_blocking(|| {
         let root = tempfile::tempdir().unwrap();
@@ -62,7 +87,14 @@ async fn continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects(
     let listener = observed::ObservedListener { listener, accepted };
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let router = create_remote_router(state.clone());
-    let task = tokio::spawn(async move { axum::serve(listener, router).with_graceful_shutdown(async { stopped.await.unwrap(); }).await.unwrap(); });
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                stopped.await.unwrap();
+            })
+            .await
+            .unwrap();
+    });
     let result = AssertUnwindSafe(async {
         let base = format!("http://{addr}");
         let client = reqwest::Client::builder().no_proxy().timeout(DEADLINE).build().unwrap();
@@ -201,13 +233,19 @@ async fn continuous_pty_overflow_cancels_pending_upgraded_socket_and_reconnects(
     }
     stop.send(()).unwrap();
     tokio::time::timeout(DEADLINE, task).await.unwrap().unwrap();
-    drop(backend); drop(owner); drop(state);
+    drop(backend);
+    drop(owner);
+    drop(state);
     let root_close_res = tokio::task::spawn_blocking(move || root.close()).await;
     for (pid, closed, reaped, reader_finished) in cleanup {
         closed.unwrap();
         assert!(reaped && reader_finished);
         eprintln!("A10_OUTPUT_SOCKET_CLEANUP pid={pid:?} reaped={reaped} reader_finished={reader_finished} listener_joined=true root_removed=true");
     }
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
-    if let Ok(Err(e)) = root_close_res { panic!("failed removing test root directory: {e}"); }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    if let Ok(Err(e)) = root_close_res {
+        panic!("failed removing test root directory: {e}");
+    }
 }

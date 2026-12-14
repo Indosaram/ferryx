@@ -271,7 +271,10 @@ pub const AGENT_CONTROL_REFUSAL: &str = "agentControl";
 
 /// True when a machine error's `details` mark it as the agent-control access refusal.
 pub fn is_agent_control_refusal(details: &serde_json::Map<String, serde_json::Value>) -> bool {
-    details.get(REFUSAL_DETAIL).and_then(serde_json::Value::as_str) == Some(AGENT_CONTROL_REFUSAL)
+    details
+        .get(REFUSAL_DETAIL)
+        .and_then(serde_json::Value::as_str)
+        == Some(AGENT_CONTROL_REFUSAL)
 }
 
 pub fn refusal(code: ScopeErrorCode, message: impl Into<String>) -> ScopeError {
@@ -373,7 +376,10 @@ impl AuditRecord {
 
     /// Send, answer, stop, spawn and a scheduled send change a pane; the rest only look at it.
     pub fn is_input(&self) -> bool {
-        matches!(self.op.as_str(), "send" | "answer" | "stop" | "spawn" | "scheduledSend")
+        matches!(
+            self.op.as_str(),
+            "send" | "answer" | "stop" | "spawn" | "scheduledSend"
+        )
     }
 }
 
@@ -397,7 +403,13 @@ impl AgentControlAudit {
 
     /// The newest `limit` records, newest first.
     pub fn latest(&self, limit: usize) -> Vec<AuditRecord> {
-        self.records.lock().iter().rev().take(limit).cloned().collect()
+        self.records
+            .lock()
+            .iter()
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect()
     }
 }
 
@@ -432,13 +444,17 @@ pub fn audit_session(op: &AgentControlOp) -> Option<String> {
         | AgentControlOp::Stop { session_id, .. }
         | AgentControlOp::Wait { session_id, .. }
         | AgentControlOp::Acknowledge { session_id, .. } => Some(session_id.clone()),
-        AgentControlOp::Spawn { parent_session_id, .. } => parent_session_id.clone(),
+        AgentControlOp::Spawn {
+            parent_session_id, ..
+        } => parent_session_id.clone(),
         AgentControlOp::Ask(_)
         | AgentControlOp::Triage(_)
         | AgentControlOp::ScheduledSend(_)
         | AgentControlOp::ClearUnknownDraft(_) => op.team_session_id().map(str::to_string),
         AgentControlOp::InboxAnswer(_) | AgentControlOp::InboxCancel(_) => None,
-        AgentControlOp::List | AgentControlOp::Events { .. } | AgentControlOp::HostResources(_) => None,
+        AgentControlOp::List | AgentControlOp::Events { .. } | AgentControlOp::HostResources(_) => {
+            None
+        }
     }
 }
 
@@ -479,19 +495,33 @@ pub fn authorize_agent_control_op(
     agent_control_allowed: bool,
 ) -> Result<(), ScopeError> {
     let mutation = op.is_input_mutation()
-        || op.team_machine_op().is_some_and(TeamMachineOp::is_state_mutation);
-    authorize_agent_control(device, mutation, agent_control_allowed || !governed_by_switch(op))
+        || op
+            .team_machine_op()
+            .is_some_and(TeamMachineOp::is_state_mutation);
+    authorize_agent_control(
+        device,
+        mutation,
+        agent_control_allowed || !governed_by_switch(op),
+    )
 }
 
 /// The input an operation types, shortened to one line of at most AUDIT_TEXT_MAX_CHARS.
 pub fn audit_text(op: &AgentControlOp) -> Option<String> {
     let raw = match op {
         AgentControlOp::Send { text, .. } | AgentControlOp::Deliver { text, .. } => text.clone(),
-        AgentControlOp::Answer { answer, .. } => match (&answer.custom_text, &answer.option_indices, answer.option_index) {
+        AgentControlOp::Answer { answer, .. } => match (
+            &answer.custom_text,
+            &answer.option_indices,
+            answer.option_index,
+        ) {
             (Some(custom), _, _) if !custom.trim().is_empty() => custom.clone(),
             (_, Some(indices), _) if !indices.is_empty() => format!(
                 "options {}",
-                indices.iter().map(|index| (index + 1).to_string()).collect::<Vec<_>>().join(", ")
+                indices
+                    .iter()
+                    .map(|index| (index + 1).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             (_, _, Some(index)) => format!("option {}", index + 1),
             _ => return None,
@@ -589,7 +619,10 @@ mod tests {
     #[test]
     fn the_policy_can_exclude_one_device_and_timeouts_clamp_at_five_minutes() {
         let policy = AgentControlPolicy::default();
-        assert!(!policy.permits("dev-1"), "agent control is off until enabled");
+        assert!(
+            !policy.permits("dev-1"),
+            "agent control is off until enabled"
+        );
         policy.set_enabled(true);
         assert!(policy.permits("dev-1"));
         policy.exclude(["dev-1"]);
@@ -631,11 +664,20 @@ mod tests {
         );
         policy.apply(&next);
         assert!(policy.permits("owner-phone"));
-        assert!(!policy.permits("owner-tablet"), "a hand exclusion survives enablement");
-        assert!(!policy.permits("someone-else"), "a non-owner device stays refused");
+        assert!(
+            !policy.permits("owner-tablet"),
+            "a hand exclusion survives enablement"
+        );
+        assert!(
+            !policy.permits("someone-else"),
+            "a non-owner device stays refused"
+        );
         let none = before.enabled_for_owner_devices(&[]);
         policy.apply(&none);
-        assert!(!policy.permits("owner-phone"), "no owner device means nobody is admitted");
+        assert!(
+            !policy.permits("owner-phone"),
+            "no owner device means nobody is admitted"
+        );
     }
 
     #[test]
@@ -645,7 +687,10 @@ mod tests {
         let fresh = AgentControlPolicy::load(Some(&path), || false);
         assert!(!fresh.enabled());
         assert!(!fresh.permits("dev-1"));
-        assert!(!path.exists(), "a fresh install writes nothing until the owner chooses");
+        assert!(
+            !path.exists(),
+            "a fresh install writes nothing until the owner chooses"
+        );
         assert!(!AgentControlPolicy::load(None, || true).permits("dev-1"));
         fresh.set_enabled(true);
         assert!(fresh.permits("dev-1"));
@@ -657,8 +702,15 @@ mod tests {
         let path = dir.path().join(AGENT_CONTROL_FILE);
         std::fs::write(&path, b"{\"enabled\": tru").expect("write corrupt file");
         let policy = AgentControlPolicy::load(Some(&path), || true);
-        assert!(!policy.permits("dev-1"), "an unreadable file never turns control on");
-        assert_eq!(std::fs::read(&path).unwrap(), b"{\"enabled\": tru", "the file is left for the owner");
+        assert!(
+            !policy.permits("dev-1"),
+            "an unreadable file never turns control on"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{\"enabled\": tru",
+            "the file is left for the owner"
+        );
         std::fs::write(&path, b"{\"excludedDeviceIds\": []}").expect("write file without enabled");
         assert!(!AgentControlPolicy::load(Some(&path), || true).permits("dev-1"));
     }
@@ -671,7 +723,10 @@ mod tests {
             let error = authorize_provider_rollback(adapter)
                 .expect_err("a provider that declares no rollback must be refused");
             assert_eq!(error.code, ScopeErrorCode::Unsupported);
-            assert!(!error.retryable, "waiting does not make a conversation rewindable");
+            assert!(
+                !error.retryable,
+                "waiting does not make a conversation rewindable"
+            );
             assert!(
                 error.message.contains(&adapter.id),
                 "the refusal names the provider: {}",
@@ -679,8 +734,8 @@ mod tests {
             );
         }
         // By id, through the same shipped-manifest lookup a restore would use.
-        let by_id = authorize_provider_rollback_by_id("claude")
-            .expect_err("claude declares no rollback");
+        let by_id =
+            authorize_provider_rollback_by_id("claude").expect_err("claude declares no rollback");
         assert_eq!(by_id.code, ScopeErrorCode::Unsupported);
         // An id no manifest answers to is refused as unknown rather than assumed capable.
         let unknown = authorize_provider_rollback_by_id("no-such-agent")
@@ -710,30 +765,42 @@ mod tests {
         assert_eq!(excerpt.chars().count(), AUDIT_TEXT_MAX_CHARS);
         assert!(excerpt.ends_with('…'));
 
-        let answer = |answer: crate::remote::reference_chat::types::ReferencePromptAnswer| AgentControlOp::Answer {
-            session_id: "s".into(),
-            prompt_id: "p".into(),
-            screen_revision: "r".into(),
-            answer,
-            request_id: None,
+        let answer = |answer: crate::remote::reference_chat::types::ReferencePromptAnswer| {
+            AgentControlOp::Answer {
+                session_id: "s".into(),
+                prompt_id: "p".into(),
+                screen_revision: "r".into(),
+                answer,
+                request_id: None,
+            }
         };
         assert_eq!(
-            audit_text(&answer(crate::remote::reference_chat::types::ReferencePromptAnswer {
-                option_index: Some(0),
-                ..Default::default()
-            }))
+            audit_text(&answer(
+                crate::remote::reference_chat::types::ReferencePromptAnswer {
+                    option_index: Some(0),
+                    ..Default::default()
+                }
+            ))
             .as_deref(),
             Some("option 1")
         );
         assert_eq!(
-            audit_text(&answer(crate::remote::reference_chat::types::ReferencePromptAnswer {
-                custom_text: Some("use the cache".into()),
-                ..Default::default()
-            }))
+            audit_text(&answer(
+                crate::remote::reference_chat::types::ReferencePromptAnswer {
+                    custom_text: Some("use the cache".into()),
+                    ..Default::default()
+                }
+            ))
             .as_deref(),
             Some("use the cache")
         );
-        let read = AuditRecord::for_op("hub", &AgentControlOp::Read { session_id: "s".into() }, "OK");
+        let read = AuditRecord::for_op(
+            "hub",
+            &AgentControlOp::Read {
+                session_id: "s".into(),
+            },
+            "OK",
+        );
         assert_eq!(read.text, None);
         assert!(!read.is_input());
     }

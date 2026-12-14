@@ -1348,7 +1348,10 @@ mod tests {
             Err(DecodeError::MissingParameterSets)
         ));
 
-        assert_eq!(detect_codec(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap(), CodecKind::Mjpeg);
+        assert_eq!(
+            detect_codec(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap(),
+            CodecKind::Mjpeg
+        );
     }
 }
 

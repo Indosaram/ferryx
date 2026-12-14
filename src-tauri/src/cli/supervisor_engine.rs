@@ -7,7 +7,9 @@
 use serde_json::Value;
 
 use crate::agent_control::{failure, UsageError, EXIT_INVALID, EXIT_OK};
-use crate::daemon::protocol::{DaemonRequest, DaemonResponse, SupervisorEngineAction, DAEMON_PROTOCOL_VERSION};
+use crate::daemon::protocol::{
+    DaemonRequest, DaemonResponse, SupervisorEngineAction, DAEMON_PROTOCOL_VERSION,
+};
 
 pub const SUPERVISOR_ENGINE_USAGE: &str = "usage: ferryx-cli supervisor engine status [--json]\n       ferryx-cli supervisor engine assess (--prompt <text> | --goal <goalId>) [--json]";
 
@@ -17,10 +19,14 @@ const ENGINE_CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6
 
 /// Parse `ferryx-cli supervisor engine ...` (`args[0]` is the binary).
 pub fn parse_supervisor_engine_cli(args: &[String]) -> Result<SupervisorEngineAction, UsageError> {
-    if args.get(1).map(String::as_str) != Some("supervisor") || args.get(2).map(String::as_str) != Some("engine") {
+    if args.get(1).map(String::as_str) != Some("supervisor")
+        || args.get(2).map(String::as_str) != Some("engine")
+    {
         return Err(UsageError(SUPERVISOR_ENGINE_USAGE.into()));
     }
-    let command = args.get(3).ok_or_else(|| UsageError(SUPERVISOR_ENGINE_USAGE.into()))?;
+    let command = args
+        .get(3)
+        .ok_or_else(|| UsageError(SUPERVISOR_ENGINE_USAGE.into()))?;
     // JSON is the only output format; --json is accepted so callers can state it explicitly.
     let rest: Vec<&String> = args.iter().skip(4).filter(|arg| *arg != "--json").collect();
     match command.as_str() {
@@ -53,7 +59,10 @@ pub fn engine_outcome_of(response: DaemonResponse) -> (Value, i32) {
             let code = code.unwrap_or_default();
             failure(if code.is_empty() { "INTERNAL" } else { &code }, &message)
         }
-        other => failure("INTERNAL", &format!("unexpected daemon response: {other:?}")),
+        other => failure(
+            "INTERNAL",
+            &format!("unexpected daemon response: {other:?}"),
+        ),
     }
 }
 
@@ -67,20 +76,33 @@ pub async fn request_engine(action: SupervisorEngineAction) -> (Value, i32) {
     };
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
-    async fn exchange<R, W>(reader: &mut BufReader<R>, writer: &mut W, request: &DaemonRequest) -> Result<DaemonResponse, String>
+    async fn exchange<R, W>(
+        reader: &mut BufReader<R>,
+        writer: &mut W,
+        request: &DaemonRequest,
+    ) -> Result<DaemonResponse, String>
     where
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         let mut line = serde_json::to_string(request).map_err(|error| error.to_string())?;
         line.push('\n');
-        writer.write_all(line.as_bytes()).await.map_err(|error| error.to_string())?;
+        writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
         writer.flush().await.map_err(|error| error.to_string())?;
         let mut response = String::new();
-        if reader.read_line(&mut response).await.map_err(|error| error.to_string())? == 0 {
+        if reader
+            .read_line(&mut response)
+            .await
+            .map_err(|error| error.to_string())?
+            == 0
+        {
             return Err("the daemon closed the connection".into());
         }
-        serde_json::from_str(response.trim()).map_err(|error| format!("unreadable daemon response: {error}"))
+        serde_json::from_str(response.trim())
+            .map_err(|error| format!("unreadable daemon response: {error}"))
     }
     let handshake = DaemonRequest::Handshake {
         version: DAEMON_PROTOCOL_VERSION,
@@ -88,20 +110,48 @@ pub async fn request_engine(action: SupervisorEngineAction) -> (Value, i32) {
     };
     match exchange(&mut reader, &mut write_half, &handshake).await {
         Ok(DaemonResponse::HandshakeOk { .. }) => {}
-        Ok(DaemonResponse::ProtocolMismatch { .. }) => return failure("UNSUPPORTED", "the daemon speaks another protocol version"),
-        Ok(other) => return failure("UNSUPPORTED", &format!("unexpected handshake response: {other:?}")),
+        Ok(DaemonResponse::ProtocolMismatch { .. }) => {
+            return failure("UNSUPPORTED", "the daemon speaks another protocol version")
+        }
+        Ok(other) => {
+            return failure(
+                "UNSUPPORTED",
+                &format!("unexpected handshake response: {other:?}"),
+            )
+        }
         Err(message) => return failure("INTERNAL", &message),
     }
     let required = crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY;
-    match exchange(&mut reader, &mut write_half, &DaemonRequest::GetCapabilities).await {
-        Ok(DaemonResponse::CapabilitiesOk { capabilities }) if capabilities.iter().any(|known| known == required) => {}
+    match exchange(
+        &mut reader,
+        &mut write_half,
+        &DaemonRequest::GetCapabilities,
+    )
+    .await
+    {
+        Ok(DaemonResponse::CapabilitiesOk { capabilities })
+            if capabilities.iter().any(|known| known == required) => {}
         Ok(DaemonResponse::CapabilitiesOk { .. }) => {
-            return failure("UNSUPPORTED", &format!("this daemon does not advertise {required}"))
+            return failure(
+                "UNSUPPORTED",
+                &format!("this daemon does not advertise {required}"),
+            )
         }
-        Ok(other) => return failure("INTERNAL", &format!("unexpected capabilities response: {other:?}")),
+        Ok(other) => {
+            return failure(
+                "INTERNAL",
+                &format!("unexpected capabilities response: {other:?}"),
+            )
+        }
         Err(message) => return failure("INTERNAL", &message),
     }
-    match exchange(&mut reader, &mut write_half, &DaemonRequest::SupervisorEngine { request: action }).await {
+    match exchange(
+        &mut reader,
+        &mut write_half,
+        &DaemonRequest::SupervisorEngine { request: action },
+    )
+    .await
+    {
         Ok(response) => engine_outcome_of(response),
         Err(message) => failure("INTERNAL", &message),
     }
@@ -114,11 +164,17 @@ pub fn run_supervisor_engine_cli(args: &[String]) -> i32 {
             let (value, _) = failure("INVALID_REQUEST", &message);
             (value, EXIT_INVALID)
         }
-        Ok(action) => match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(action) => match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
             Ok(runtime) => runtime.block_on(async {
                 match tokio::time::timeout(ENGINE_CLI_TIMEOUT, request_engine(action)).await {
                     Ok(result) => result,
-                    Err(_) => failure("TIMEOUT", "the daemon did not answer before the wait budget elapsed"),
+                    Err(_) => failure(
+                        "TIMEOUT",
+                        "the daemon did not answer before the wait budget elapsed",
+                    ),
                 }
             }),
             Err(error) => failure("INTERNAL", &error.to_string()),
@@ -140,17 +196,44 @@ mod tests {
     #[test]
     fn the_cli_parses_every_engine_command() {
         assert_eq!(
-            parse_supervisor_engine_cli(&argv(&["ferryx-cli", "supervisor", "engine", "status", "--json"])).unwrap(),
+            parse_supervisor_engine_cli(&argv(&[
+                "ferryx-cli",
+                "supervisor",
+                "engine",
+                "status",
+                "--json"
+            ]))
+            .unwrap(),
             SupervisorEngineAction::Status
         );
         assert_eq!(
-            parse_supervisor_engine_cli(&argv(&["ferryx-cli", "supervisor", "engine", "assess", "--prompt", "grade it", "--json"]))
-                .unwrap(),
-            SupervisorEngineAction::Assess { prompt: "grade it".into() }
+            parse_supervisor_engine_cli(&argv(&[
+                "ferryx-cli",
+                "supervisor",
+                "engine",
+                "assess",
+                "--prompt",
+                "grade it",
+                "--json"
+            ]))
+            .unwrap(),
+            SupervisorEngineAction::Assess {
+                prompt: "grade it".into()
+            }
         );
         assert_eq!(
-            parse_supervisor_engine_cli(&argv(&["ferryx-cli", "supervisor", "engine", "assess", "--goal", "g-1"])).unwrap(),
-            SupervisorEngineAction::AssessGoal { goal_id: "g-1".into() }
+            parse_supervisor_engine_cli(&argv(&[
+                "ferryx-cli",
+                "supervisor",
+                "engine",
+                "assess",
+                "--goal",
+                "g-1"
+            ]))
+            .unwrap(),
+            SupervisorEngineAction::AssessGoal {
+                goal_id: "g-1".into()
+            }
         );
     }
 
@@ -162,11 +245,28 @@ mod tests {
             &["ferryx-cli", "supervisor", "engine", "status", "extra"],
             &["ferryx-cli", "supervisor", "engine", "assess"],
             &["ferryx-cli", "supervisor", "engine", "assess", "--prompt"],
-            &["ferryx-cli", "supervisor", "engine", "assess", "--prompt", "  "],
-            &["ferryx-cli", "supervisor", "engine", "assess", "--goal", " "],
+            &[
+                "ferryx-cli",
+                "supervisor",
+                "engine",
+                "assess",
+                "--prompt",
+                "  ",
+            ],
+            &[
+                "ferryx-cli",
+                "supervisor",
+                "engine",
+                "assess",
+                "--goal",
+                " ",
+            ],
             &["ferryx-cli", "supervisor", "goal", "show", "ledger"],
         ] {
-            assert!(parse_supervisor_engine_cli(&argv(words)).is_err(), "{words:?} should be refused");
+            assert!(
+                parse_supervisor_engine_cli(&argv(words)).is_err(),
+                "{words:?} should be refused"
+            );
         }
     }
 
@@ -186,7 +286,11 @@ mod tests {
         assert_eq!(code, EXIT_OTHER);
         assert_eq!(value["code"], "MHC_NOT_RUNNING");
         assert_eq!(value["ok"], false);
-        let (_, code) = engine_outcome_of(DaemonResponse::Error { message: "x".into(), code: Some("NOT_FOUND".into()), details: None });
+        let (_, code) = engine_outcome_of(DaemonResponse::Error {
+            message: "x".into(),
+            code: Some("NOT_FOUND".into()),
+            details: None,
+        });
         assert_eq!(code, EXIT_NOT_FOUND);
     }
 }

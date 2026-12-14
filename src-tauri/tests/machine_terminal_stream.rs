@@ -6,7 +6,8 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 #[path = "support/private_supervisor.rs"]
 mod supervisor;
 
-type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 const DEADLINE: Duration = Duration::from_secs(10);
 
 async fn reply(request: reqwest::RequestBuilder, status: u16) -> Value {
@@ -14,48 +15,103 @@ async fn reply(request: reqwest::RequestBuilder, status: u16) -> Value {
     let actual = response.status().as_u16();
     let text = response.text().await.unwrap();
     assert_eq!(actual, status, "{text}");
-    if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap() }
+    if text.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&text).unwrap()
+    }
 }
 
 async fn ticket(client: &reqwest::Client, base: &str, token: &str, id: &str) -> String {
-    reply(client.post(format!("{base}/api/v1/socket-ticket")).bearer_auth(token)
-        .header("content-type", "application/json").body(json!({"target":format!("/api/v1/terminal/{id}")}).to_string()), 200).await["ticket"].as_str().unwrap().into()
+    reply(
+        client
+            .post(format!("{base}/api/v1/socket-ticket"))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(json!({"target":format!("/api/v1/terminal/{id}")}).to_string()),
+        200,
+    )
+    .await["ticket"]
+        .as_str()
+        .unwrap()
+        .into()
 }
 
 async fn message(socket: &mut Socket) -> Message {
-    tokio::time::timeout(DEADLINE, socket.next()).await.unwrap().unwrap().unwrap()
+    tokio::time::timeout(DEADLINE, socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
 }
 
 async fn closed(socket: &mut Socket) {
     tokio::time::timeout(DEADLINE, async {
-        loop { match socket.next().await { None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return, _ => {} } }
-    }).await.unwrap();
+        loop {
+            match socket.next().await {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
 }
 
 async fn control(socket: &mut Socket, value: Value, expected: &str) -> Value {
-    socket.send(Message::Text(value.to_string().into())).await.unwrap();
+    socket
+        .send(Message::Text(value.to_string().into()))
+        .await
+        .unwrap();
     tokio::time::timeout(DEADLINE, async {
         loop {
             if let Message::Text(text) = message(socket).await {
                 let value: Value = serde_json::from_str(&text).unwrap();
-                if value["type"] == expected { return value; }
+                if value["type"] == expected {
+                    return value;
+                }
             }
         }
-    }).await.unwrap()
+    })
+    .await
+    .unwrap()
 }
 
 async fn denied(url: String, status: u16) {
-    let error = tokio::time::timeout(DEADLINE, connect_async(url)).await.unwrap().unwrap_err();
-    assert!(matches!(error, tokio_tungstenite::tungstenite::Error::Http(ref r) if r.status().as_u16() == status), "{error}");
+    let error = tokio::time::timeout(DEADLINE, connect_async(url))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error, tokio_tungstenite::tungstenite::Error::Http(ref r) if r.status().as_u16() == status),
+        "{error}"
+    );
 }
 
-async fn attach(client: &reqwest::Client, base: &str, token: &str, target: &Value, after: Option<&str>) -> (Socket, Value) {
+async fn attach(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    target: &Value,
+    after: Option<&str>,
+) -> (Socket, Value) {
     let id = target["sessionId"].as_str().unwrap();
     let ticket = ticket(client, base, token, id).await;
-    let mut url = format!("{}/api/v1/terminal/{id}?ticket={ticket}&daemonEpoch={}", base.replacen("http", "ws", 1), target["daemonEpoch"].as_str().unwrap());
-    if let Some(after) = after { url.push_str(&format!("&afterSequence={after}")); }
-    let (mut socket, _) = tokio::time::timeout(DEADLINE, connect_async(url)).await.unwrap().expect("machine socket must attach independently of mirror selection");
-    let Message::Text(text) = message(&mut socket).await else { panic!("attached boundary must precede bytes") };
+    let mut url = format!(
+        "{}/api/v1/terminal/{id}?ticket={ticket}&daemonEpoch={}",
+        base.replacen("http", "ws", 1),
+        target["daemonEpoch"].as_str().unwrap()
+    );
+    if let Some(after) = after {
+        url.push_str(&format!("&afterSequence={after}"));
+    }
+    let (mut socket, _) = tokio::time::timeout(DEADLINE, connect_async(url))
+        .await
+        .unwrap()
+        .expect("machine socket must attach independently of mirror selection");
+    let Message::Text(text) = message(&mut socket).await else {
+        panic!("attached boundary must precede bytes")
+    };
     let boundary: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(boundary["type"], "attached");
     assert_eq!(boundary["target"], *target);
@@ -64,7 +120,9 @@ async fn attach(client: &reqwest::Client, base: &str, token: &str, target: &Valu
 
 #[tokio::test]
 async fn machine_streams_use_original_owner_and_ignore_mirror_focus() {
-    if supervisor::run("machine_streams_use_original_owner_and_ignore_mirror_focus").await { return; }
+    if supervisor::run("machine_streams_use_original_owner_and_ignore_mirror_focus").await {
+        return;
+    }
     let (root, owner) = tokio::task::spawn_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         for name in ["one", "two"] { std::fs::create_dir(root.path().join(name)).unwrap(); }
@@ -83,7 +141,14 @@ async fn machine_streams_use_original_owner_and_ignore_mirror_focus() {
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let router = create_remote_router(state.clone());
-    let task = tokio::spawn(async move { axum::serve(listener, router).with_graceful_shutdown(async { let _ = stopped.await; }).await.unwrap(); });
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
     let result = std::panic::AssertUnwindSafe(async {
         let base = format!("http://{addr}");
         let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(40)).build().unwrap();
@@ -204,7 +269,10 @@ async fn machine_streams_use_original_owner_and_ignore_mirror_focus() {
     }).catch_unwind().await;
     // Revocation cancels every upgrade before joining the listener, including on assertion failure.
     for id in ["owner", "other", "mirror", "view"] {
-        state.auth_manager.revoke_device(id).expect("revoke fixture device");
+        state
+            .auth_manager
+            .revoke_device(id)
+            .expect("revoke fixture device");
     }
     for id in backend.list_sessions() {
         let pty = backend.get_session(&id);
@@ -223,8 +291,14 @@ async fn machine_streams_use_original_owner_and_ignore_mirror_focus() {
     stop.send(()).unwrap();
     tokio::time::timeout(DEADLINE, task).await.unwrap().unwrap();
     assert!(tokio::net::TcpStream::connect(addr).await.is_err());
-    drop(backend); drop(owner); drop(state);
-    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+    drop(backend);
+    drop(owner);
+    drop(state);
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
     eprintln!("A10 cleanup listener joined/refused; original PTYs reaped; private root removed");
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }

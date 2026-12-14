@@ -526,7 +526,12 @@ const MAX_DECODE_DEPTH: usize = 6;
 fn classify_command_inner(command: &str, cwd: Option<&str>, depth: usize) -> Classification {
     let trimmed = command.trim();
     if depth > MAX_DECODE_DEPTH {
-        return Classification::new(Effect::Unknown, "shell", resolve_target_scope(None, cwd), trimmed);
+        return Classification::new(
+            Effect::Unknown,
+            "shell",
+            resolve_target_scope(None, cwd),
+            trimmed,
+        );
     }
     if trimmed.is_empty() {
         return Classification::new(Effect::Unknown, "empty", "", "empty command");
@@ -599,15 +604,21 @@ fn classify_command_inner(command: &str, cwd: Option<&str>, depth: usize) -> Cla
 
     let prog0 = basename(&tokens[0]);
     let nested = match prog0 {
-        "sh" | "bash" | "zsh" | "dash" => tokens.iter()
+        "sh" | "bash" | "zsh" | "dash" => tokens
+            .iter()
             .position(|t| t == "-c" || t == "-lc")
-            .and_then(|i| tokens.get(i + 1)).cloned(),
+            .and_then(|i| tokens.get(i + 1))
+            .cloned(),
         "eval" => Some(tokens[1..].join(" ")),
         "ssh" => ssh_command_body(&tokens[1..]),
         _ => None,
     };
     if let Some(nested) = nested {
-        let mut classified = classify_command_inner(&nested, if prog0 == "ssh" { None } else { cwd_ref }, depth + 1);
+        let mut classified = classify_command_inner(
+            &nested,
+            if prog0 == "ssh" { None } else { cwd_ref },
+            depth + 1,
+        );
         classified.summary = trimmed.to_string();
         // Bind a precedent to the transport/host and every wrapper as well as its decoded body.
         classified.signature = format!("{}|{:016x}", classified.signature, code_hash(trimmed));
@@ -821,8 +832,14 @@ fn classify_tokens(tokens: &[String], cwd: Option<&str>, summary: &str) -> Class
             Classification::new(Effect::ExternalSend, prog, recipient, summary)
         }
         "zele" => {
-            let words: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
-            let sends = words.iter().any(|a| matches!(*a, "send" | "reply" | "forward" | "unsubscribe"));
+            let words: Vec<&str> = args
+                .iter()
+                .map(String::as_str)
+                .filter(|a| !a.starts_with('-'))
+                .collect();
+            let sends = words
+                .iter()
+                .any(|a| matches!(*a, "send" | "reply" | "forward" | "unsubscribe"));
             // Only listing and reading leave the mailbox as it was. Everything else (trash, archive,
             // spam, labels, read marks, draft deletion, logins, calendar writes) changes the
             // owner's mail or account and needs approval.
@@ -833,7 +850,11 @@ fn classify_tokens(tokens: &[String], cwd: Option<&str>, summary: &str) -> Class
                     | ["mail", "filter", "list", ..]
                     | ["draft", "list" | "get" | "create" | "update", ..]
                     | ["label", "list", ..]
-                    | ["cal" | "calendar", "list" | "events" | "get" | "free" | "freebusy", ..]
+                    | [
+                        "cal" | "calendar",
+                        "list" | "events" | "get" | "free" | "freebusy",
+                        ..
+                    ]
             );
             if sends {
                 let recipient = extract_recipient(args).unwrap_or_else(|| "mail".to_string());
@@ -1771,13 +1792,17 @@ fn shell_join(argv: &[String]) -> String {
 /// Pure lexical scope proof; physical symlink facts belong to the pre-exec guard.
 /// Mirrors ssh/agent_guard_core.rs without importing the desktop dependency.
 pub fn rm_targets_confined(tokens: &[String], cwd: Option<&str>) -> bool {
-    let Some(cwd) = cwd.filter(|p| Path::new(p).is_absolute()) else { return false; };
+    let Some(cwd) = cwd.filter(|p| Path::new(p).is_absolute()) else {
+        return false;
+    };
     let normalize = |path: &Path| {
         let mut out = std::path::PathBuf::new();
         for component in path.components() {
             match component {
-                std::path::Component::CurDir => {},
-                std::path::Component::ParentDir => { out.pop(); },
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
                 part => out.push(part.as_os_str()),
             }
         }
@@ -1787,11 +1812,19 @@ pub fn rm_targets_confined(tokens: &[String], cwd: Option<&str>) -> bool {
     let mut positional = false;
     let mut found = false;
     for word in tokens.iter().skip(1) {
-        if !positional && word == "--" { positional = true; continue; }
-        if !positional && word.starts_with('-') { continue; }
+        if !positional && word == "--" {
+            positional = true;
+            continue;
+        }
+        if !positional && word.starts_with('-') {
+            continue;
+        }
         found = true;
         if word.contains(['$', '~', '*', '?', '[', '{', '`', '%'])
-            || !normalize(&root.join(word)).starts_with(&root) { return false; }
+            || !normalize(&root.join(word)).starts_with(&root)
+        {
+            return false;
+        }
     }
     found
 }
@@ -1799,14 +1832,47 @@ pub fn rm_targets_confined(tokens: &[String], cwd: Option<&str>) -> bool {
 fn ssh_command_body(args: &[String]) -> Option<String> {
     let mut i = 0;
     while let Some(arg) = args.get(i) {
-        if arg == "--" { i += 1; break; }
-        if !arg.starts_with('-') { break; }
-        if matches!(arg.as_str(), "-B" | "-b" | "-c" | "-D" | "-E" | "-e" | "-F" | "-I" | "-i" | "-J" | "-L" | "-l" | "-m" | "-O" | "-o" | "-p" | "-Q" | "-R" | "-S" | "-W" | "-w") { i += 1; }
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if !arg.starts_with('-') {
+            break;
+        }
+        if matches!(
+            arg.as_str(),
+            "-B" | "-b"
+                | "-c"
+                | "-D"
+                | "-E"
+                | "-e"
+                | "-F"
+                | "-I"
+                | "-i"
+                | "-J"
+                | "-L"
+                | "-l"
+                | "-m"
+                | "-O"
+                | "-o"
+                | "-p"
+                | "-Q"
+                | "-R"
+                | "-S"
+                | "-W"
+                | "-w"
+        ) {
+            i += 1;
+        }
         i += 1;
     }
     args.get(i)?;
     let body = args.get(i + 1..)?;
-    if body.is_empty() { None } else { Some(body.join(" ")) }
+    if body.is_empty() {
+        None
+    } else {
+        Some(body.join(" "))
+    }
 }
 
 /// Blank quoted data while preserving byte offsets; see ssh/agent_guard_core.rs.
@@ -1829,7 +1895,9 @@ pub fn blank_shell_quotes(input: &str) -> String {
             quote = Some(c);
         } else if quote.is_some() {
             out.extend(std::iter::repeat_n(' ', c.len_utf8()));
-        } else { out.push(c); }
+        } else {
+            out.push(c);
+        }
     }
     out
 }
@@ -1975,7 +2043,10 @@ mod tests {
 
     #[test]
     fn guard_recursive_wrappers_preserve_delete_effect() {
-        for command in ["dash -c \"eval 'rm -rf /tmp/other'\"", "ssh -p 22 host \"eval 'rm -rf /tmp/other'\""] {
+        for command in [
+            "dash -c \"eval 'rm -rf /tmp/other'\"",
+            "ssh -p 22 host \"eval 'rm -rf /tmp/other'\"",
+        ] {
             assert_eq!(effect(command), Effect::Delete, "{command}");
         }
         let a = classify_command("ssh first 'rm -rf /tmp/x'", REPO);
@@ -1985,16 +2056,34 @@ mod tests {
 
     #[test]
     fn guard_decode_limit_requires_review() {
-        assert_eq!(effect(&format!("{}rm -rf /", "eval ".repeat(7))), Effect::Unknown);
-        assert_eq!(effect(&format!("{}rm -rf /", "eval ".repeat(6))), Effect::Delete);
+        assert_eq!(
+            effect(&format!("{}rm -rf /", "eval ".repeat(7))),
+            Effect::Unknown
+        );
+        assert_eq!(
+            effect(&format!("{}rm -rf /", "eval ".repeat(6))),
+            Effect::Delete
+        );
     }
 
     #[test]
     fn guard_removal_scope_checks_all_operands() {
         let root = if cfg!(windows) { "C:\\repo" } else { "/repo" };
-        assert!(rm_targets_confined(&tokenize_shell("rm -rf build ./out"), Some(root)));
-        for command in ["rm -rf build ../sibling", "rm -rf $UNKNOWN_VAR", "rm -rf /", "rm -- ../sibling", "rm -rf"] {
-            assert!(!rm_targets_confined(&tokenize_shell(command), Some(root)), "{command}");
+        assert!(rm_targets_confined(
+            &tokenize_shell("rm -rf build ./out"),
+            Some(root)
+        ));
+        for command in [
+            "rm -rf build ../sibling",
+            "rm -rf $UNKNOWN_VAR",
+            "rm -rf /",
+            "rm -- ../sibling",
+            "rm -rf",
+        ] {
+            assert!(
+                !rm_targets_confined(&tokenize_shell(command), Some(root)),
+                "{command}"
+            );
         }
     }
 
@@ -2007,11 +2096,27 @@ mod tests {
     #[test]
     fn zele_runs_only_reads_without_approval() {
         assert_eq!(effect("zele mail list --folder inbox"), Effect::Read);
-        assert_eq!(effect("zele mail read t1 --account a@example.com"), Effect::Read);
-        assert_eq!(effect("zele draft create --to a@b.c --subject s --body b"), Effect::Read);
-        assert_eq!(effect("zele mail send --to a@b.c --subject s --body b"), Effect::ExternalSend);
+        assert_eq!(
+            effect("zele mail read t1 --account a@example.com"),
+            Effect::Read
+        );
+        assert_eq!(
+            effect("zele draft create --to a@b.c --subject s --body b"),
+            Effect::Read
+        );
+        assert_eq!(
+            effect("zele mail send --to a@b.c --subject s --body b"),
+            Effect::ExternalSend
+        );
         assert_eq!(effect("zele mail unsubscribe t1"), Effect::ExternalSend);
-        for change in ["zele mail trash t1", "zele mail trash-spam", "zele mail archive t1", "zele mail label t1 --add x", "zele draft delete d1", "zele logout a@b.c --force"] {
+        for change in [
+            "zele mail trash t1",
+            "zele mail trash-spam",
+            "zele mail archive t1",
+            "zele mail label t1 --add x",
+            "zele draft delete d1",
+            "zele logout a@b.c --force",
+        ] {
             assert_eq!(effect(change), Effect::Unknown, "{change}");
         }
     }

@@ -94,7 +94,8 @@ pub enum AttemptOutcome {
 
 /// True when a failure's outcome is unknown (`OPERATION_OUTCOME_UNKNOWN` or an ACK timeout).
 pub fn is_ambiguous_failure(error: &str) -> bool {
-    error.contains(crate::agent_control::OPERATION_OUTCOME_UNKNOWN) || error.contains(TURN_START_ACK_TIMEOUT)
+    error.contains(crate::agent_control::OPERATION_OUTCOME_UNKNOWN)
+        || error.contains(TURN_START_ACK_TIMEOUT)
 }
 
 /// The total-timeout error of a turn.
@@ -108,7 +109,10 @@ pub const TURN_TIMED_OUT: &str = "timed out waiting for the turn to finish";
 pub fn transport_failure(engaged: bool, error: impl Into<String>) -> HubError {
     let error = error.into();
     if engaged && !is_ambiguous_failure(&error) {
-        HubError::message(format!("{}: {error}", crate::agent_control::OPERATION_OUTCOME_UNKNOWN))
+        HubError::message(format!(
+            "{}: {error}",
+            crate::agent_control::OPERATION_OUTCOME_UNKNOWN
+        ))
     } else {
         HubError::message(error)
     }
@@ -186,7 +190,11 @@ impl OmoClientConfig {
         if let Some(v) = secs("OMON_OMO_BACKGROUND_MAX_SECS") {
             self.background_max = v;
         }
-        self.ack_window = parse_ack_window_ms(crate::hub_env::var("FERRYX_HUB_ACK_WINDOW_MS").ok().as_deref());
+        self.ack_window = parse_ack_window_ms(
+            crate::hub_env::var("FERRYX_HUB_ACK_WINDOW_MS")
+                .ok()
+                .as_deref(),
+        );
         self
     }
 }
@@ -363,9 +371,8 @@ pub fn fallback_models(primary: &str) -> Vec<String> {
 pub fn fallback_model_for(primary: Option<&str>) -> Option<String> {
     let primary = primary.unwrap_or("");
     fallback_models(primary).into_iter().next().or_else(|| {
-        fallback_model().filter(|model| {
-            !same_model(model, primary) && crate::model_health::is_available(model)
-        })
+        fallback_model()
+            .filter(|model| !same_model(model, primary) && crate::model_health::is_available(model))
     })
 }
 
@@ -374,10 +381,18 @@ pub fn fallback_model_for(primary: Option<&str>) -> Option<String> {
 /// takes up; an owner turn's error is fallback eligible, so its chain moves on at once. Either
 /// way no request is sent.
 fn unavailable_model_error(request: &TurnRequest) -> Option<HubError> {
-    let model = request.model.as_deref().map(str::trim).filter(|m| !m.is_empty())?;
+    let model = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())?;
     let unavailable = crate::model_health::unavailable(model)?;
     let message = unavailable.message();
-    tracing::debug!(model, background = request.pin_model, "turn skipped: model is marked unavailable");
+    tracing::debug!(
+        model,
+        background = request.pin_model,
+        "turn skipped: model is marked unavailable"
+    );
     Some(HubError::message(if request.pin_model {
         message
     } else {
@@ -529,7 +544,10 @@ fn owner_failure_reason(error: &str) -> &'static str {
     {
         locale.pick("모델이 응답하지 않았어요", "the model did not respond")
     } else if lower.contains("timed out waiting for the turn to finish") {
-        locale.pick("작업이 턴 시간 제한을 넘겨 중단됐어요", "the work hit the turn time limit")
+        locale.pick(
+            "작업이 턴 시간 제한을 넘겨 중단됐어요",
+            "the work hit the turn time limit",
+        )
     } else if [
         "quota",
         "429",
@@ -543,9 +561,15 @@ fn owner_failure_reason(error: &str) -> &'static str {
     .iter()
     .any(|needle| lower.contains(needle))
     {
-        locale.pick("모델 사용량 한도에 걸렸어요", "the model usage limit was reached")
+        locale.pick(
+            "모델 사용량 한도에 걸렸어요",
+            "the model usage limit was reached",
+        )
     } else {
-        locale.pick("처리 중 오류가 났어요", "an error occurred while processing")
+        locale.pick(
+            "처리 중 오류가 났어요",
+            "an error occurred while processing",
+        )
     }
 }
 
@@ -711,8 +735,14 @@ impl Rpc {
         let mut bytes = serde_json::to_vec(&value).map_err(|e| HubError::message(e.to_string()))?;
         bytes.push(b'\n');
         let engaged = self.engaged;
-        self.input.write_all(&bytes).await.map_err(|e| transport_failure(engaged, e.to_string()))?;
-        self.input.flush().await.map_err(|e| transport_failure(engaged, e.to_string()))?;
+        self.input
+            .write_all(&bytes)
+            .await
+            .map_err(|e| transport_failure(engaged, e.to_string()))?;
+        self.input
+            .flush()
+            .await
+            .map_err(|e| transport_failure(engaged, e.to_string()))?;
         Ok(())
     }
     async fn read(&mut self) -> Result<Value> {
@@ -732,8 +762,9 @@ impl Rpc {
                 });
             };
             if !line.trim().is_empty() {
-                return serde_json::from_str(&line)
-                    .map_err(|e| transport_failure(engaged, format!("invalid mhc RPC JSONL: {e}")));
+                return serde_json::from_str(&line).map_err(|e| {
+                    transport_failure(engaged, format!("invalid mhc RPC JSONL: {e}"))
+                });
             }
         }
     }
@@ -962,24 +993,29 @@ impl Drop for GroupKill {
     }
 }
 
-async fn spawn_engine(config: &OmoClientConfig, request: &TurnRequest) -> Result<(Engine, Option<String>)> {
+async fn spawn_engine(
+    config: &OmoClientConfig,
+    request: &TurnRequest,
+) -> Result<(Engine, Option<String>)> {
     let stored_id = request.thread_id.clone();
     let configured = config.binary.clone();
-    let (binary, child_path, guard, session_path) = tokio::task::spawn_blocking(move || -> Result<_> {
-        // Resolved per turn: an mhc hub setup installed after this config was built is used.
-        let binary = PathBuf::from(super::supervisor::current_mhc_bin(&configured));
-        let path = crate::child_env::child_path().to_owned();
-        // A private guard must never write into the running user's ~/.ferryx/hub.
-        let dir = std::env::temp_dir().join(format!("ferryx-mhc-guard-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir)?;
-        let guard = GuardDirectory(dir);
-        let bin = super::supervisor::install_launchctl_guard(&guard.0)?;
-        let path = super::supervisor::mhc_child_path(&binary, vec![bin], &path)
-            .map_err(|e| HubError::message(e.to_string()))?;
-        Ok((binary, path, guard, resume_path(stored_id.as_deref())))
-    })
-    .await
-    .map_err(|e| HubError::message(format!("mhc launch preparation failed: {e}")))??;
+    let (binary, child_path, guard, session_path) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            // Resolved per turn: an mhc hub setup installed after this config was built is used.
+            let binary = PathBuf::from(super::supervisor::current_mhc_bin(&configured));
+            let path = crate::child_env::child_path().to_owned();
+            // A private guard must never write into the running user's ~/.ferryx/hub.
+            let dir =
+                std::env::temp_dir().join(format!("ferryx-mhc-guard-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir)?;
+            let guard = GuardDirectory(dir);
+            let bin = super::supervisor::install_launchctl_guard(&guard.0)?;
+            let path = super::supervisor::mhc_child_path(&binary, vec![bin], &path)
+                .map_err(|e| HubError::message(e.to_string()))?;
+            Ok((binary, path, guard, resume_path(stored_id.as_deref())))
+        })
+        .await
+        .map_err(|e| HubError::message(format!("mhc launch preparation failed: {e}")))??;
     let mut cmd = crate::child_env::command(&binary);
     cmd.env("PATH", child_path);
     cmd.args(["--mode", "rpc", "--no-model-fallback"])
@@ -1002,7 +1038,12 @@ async fn spawn_engine(config: &OmoClientConfig, request: &TurnRequest) -> Result
     }
     // Launch flags select model and thinking for this process only; the matching RPC
     // commands persist into the global agent settings and hot-reload mhc mid-turn.
-    if let Some(model) = request.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(model) = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         cmd.arg("--model").arg(model);
     }
     cmd.arg("--thinking").arg(protocol::default_effort());
@@ -1193,13 +1234,18 @@ pub(crate) struct Lifecycle {
 }
 impl Lifecycle {
     pub(crate) fn unsettled(&self) -> bool {
-        self.waiting_on_human_kinds.iter().any(|kind| kind == "interrupted_run")
+        self.waiting_on_human_kinds
+            .iter()
+            .any(|kind| kind == "interrupted_run")
             || (self.state == "running" && !self.waiting())
     }
 
     fn waiting(&self) -> bool {
         self.pending_work
-            || matches!(self.state.as_str(), "waiting_background" | "waiting_children")
+            || matches!(
+                self.state.as_str(),
+                "waiting_background" | "waiting_children"
+            )
     }
 }
 pub(crate) async fn latest_lifecycle(path: &str) -> Option<Lifecycle> {
@@ -1443,7 +1489,8 @@ enum HoldEnd {
     Exited,
     Failed,
 }
-pub const BACKGROUND_EXPIRED: &str = "⚠️ 백그라운드 작업이 최대 대기 시간을 넘겨 중단됐어요. 필요하면 다시 시켜 주세요.";
+pub const BACKGROUND_EXPIRED: &str =
+    "⚠️ 백그라운드 작업이 최대 대기 시간을 넘겨 중단됐어요. 필요하면 다시 시켜 주세요.";
 pub const BACKGROUND_LOST: &str = "⚠️ 백그라운드 작업을 실행하던 엔진이 끝나 버려 결과를 받지 못했어요. 필요하면 다시 시켜 주세요.";
 
 /// A registered holder: the session's next turn asks it for the engine.
@@ -1471,7 +1518,11 @@ fn register_held(thread: &str) -> HeldSlot {
 }
 impl HeldSlot {
     /// Gives the engine to a waiting turn; hands it back when that turn is gone.
-    fn hand_over(&self, reply: Handover, engine: Box<Engine>) -> std::result::Result<(), Box<Engine>> {
+    fn hand_over(
+        &self,
+        reply: Handover,
+        engine: Box<Engine>,
+    ) -> std::result::Result<(), Box<Engine>> {
         unregister_held(&self.guard.thread, &self.guard.id);
         reply.send(engine).inspect_err(|_| {
             if !*self.evicted.borrow() {
@@ -1726,7 +1777,8 @@ async fn run_owned(
     rpc.send(prompt.clone()).await?;
     let mut acked = false;
     let mut started = false;
-    let mut ack_until = tokio::time::Instant::now() + initial_ack_wait(config.ack_window, config.idle_timeout);
+    let mut ack_until =
+        tokio::time::Instant::now() + initial_ack_wait(config.ack_window, config.idle_timeout);
     let mut idle_until = tokio::time::Instant::now() + config.idle_timeout;
     // A compaction rejected the prompt: resubmit once it ends (or after a bounded wait).
     let mut compaction_resubmits = 0u32;
@@ -1954,7 +2006,12 @@ fn relay(pending: &mut String, progress: &Option<UnboundedSender<String>>, deliv
 pub fn slack_workspace() -> Option<protocol::Workspace> {
     let home = crate::hub_env::home();
     let root = workspace_root(home.as_deref())?;
-    workspace_in(&root, crate::hub_env::var("OMON_SLACK_PERSONA_FROM").ok().as_deref())
+    workspace_in(
+        &root,
+        crate::hub_env::var("OMON_SLACK_PERSONA_FROM")
+            .ok()
+            .as_deref(),
+    )
 }
 
 /// The hub workspace root Slack turns run under: `OMON_WORKSPACE_ROOT` from hub config, else
@@ -2250,7 +2307,10 @@ for line in sys.stdin:
             (result, replies)
         }
         pub(crate) fn session(&self) -> String {
-            self.dir.join("session.jsonl").to_string_lossy().into_owned()
+            self.dir
+                .join("session.jsonl")
+                .to_string_lossy()
+                .into_owned()
         }
         fn pids(&self) -> Vec<i32> {
             std::fs::read_to_string(self.dir.join("pids"))
@@ -2431,7 +2491,10 @@ for line in sys.stdin:
     #[async_trait::async_trait]
     impl Approver for Deny {
         async fn ask(&self, frame: &Value, _: Option<&str>, _: &str) -> OwnerAnswer {
-            assert!(!matches!(frame["method"].as_str(), Some("select" | "input")));
+            assert!(!matches!(
+                frame["method"].as_str(),
+                Some("select" | "input")
+            ));
             OwnerAnswer::Deny
         }
     }
@@ -2583,7 +2646,12 @@ for line in sys.stdin:
     #[test]
     fn opus_and_background_models_fall_back_to_gemini_4_neon_xhigh() {
         assert_eq!(
-            build_fallback_models("mahoquot/claude-opus-5-5", Some("mahoquot/gpt-6-luna".into()), vec![], None),
+            build_fallback_models(
+                "mahoquot/claude-opus-5-5",
+                Some("mahoquot/gpt-6-luna".into()),
+                vec![],
+                None
+            ),
             vec![
                 "mahoquot/gpt-6-astra",
                 "mahoquot/gemini-4-neon-xhigh",
@@ -2602,14 +2670,26 @@ for line in sys.stdin:
             vec!["mahoquot/gemini-4-neon-xhigh"]
         );
         assert_eq!(
-            build_fallback_models("mahoquot/gpt-6-astra", Some("mahoquot/gpt-6-luna".into()), vec![], None),
+            build_fallback_models(
+                "mahoquot/gpt-6-astra",
+                Some("mahoquot/gpt-6-luna".into()),
+                vec![],
+                None
+            ),
             vec!["mahoquot/gpt-6-luna", "mahoquot/gemini-4-neon-xhigh"]
         );
         assert_eq!(
-            build_fallback_models("mahoquot/gemini-4-neon-xhigh", Some("mahoquot/gpt-6-luna".into()), vec![], None),
+            build_fallback_models(
+                "mahoquot/gemini-4-neon-xhigh",
+                Some("mahoquot/gpt-6-luna".into()),
+                vec![],
+                None
+            ),
             vec!["mahoquot/gpt-6-luna"]
         );
-        assert!(build_fallback_models("mahoquot/gemini-4-neon-xhigh", None, vec![], None).is_empty());
+        assert!(
+            build_fallback_models("mahoquot/gemini-4-neon-xhigh", None, vec![], None).is_empty()
+        );
     }
 
     #[test]
@@ -2658,9 +2738,17 @@ for line in sys.stdin:
             ),
             vec!["mahoquot/gemini-4-neon-xhigh"]
         );
-        for chain in [live("mahoquot/gpt-6-luna"), live("mahoquot/claude-opus-5-5")] {
+        for chain in [
+            live("mahoquot/gpt-6-luna"),
+            live("mahoquot/claude-opus-5-5"),
+        ] {
             let mut seen = std::collections::HashSet::new();
-            assert!(chain.iter().all(|model| seen.insert(model.to_ascii_lowercase())), "{chain:?}");
+            assert!(
+                chain
+                    .iter()
+                    .all(|model| seen.insert(model.to_ascii_lowercase())),
+                "{chain:?}"
+            );
         }
     }
 
@@ -2669,10 +2757,20 @@ for line in sys.stdin:
         let (registry, clock) = crate::model_health::testing::ManualClock::registry(0);
         crate::model_health::TEST_REGISTRY
             .scope(registry.clone(), async {
-                registry.mark(DEFAULT_QUOTA_FALLBACK_MODEL, Duration::from_secs(600), "test");
+                registry.mark(
+                    DEFAULT_QUOTA_FALLBACK_MODEL,
+                    Duration::from_secs(600),
+                    "test",
+                );
                 let chain = fallback_models("mahoquot/claude-opus-5-5");
-                assert!(!chain.iter().any(|m| m == DEFAULT_QUOTA_FALLBACK_MODEL), "{chain:?}");
-                assert_eq!(chain.first().map(String::as_str), Some("mahoquot/gpt-6-astra"));
+                assert!(
+                    !chain.iter().any(|m| m == DEFAULT_QUOTA_FALLBACK_MODEL),
+                    "{chain:?}"
+                );
+                assert_eq!(
+                    chain.first().map(String::as_str),
+                    Some("mahoquot/gpt-6-astra")
+                );
                 registry.mark("mahoquot/gpt-6-astra", Duration::from_secs(600), "test");
                 assert_eq!(
                     fallback_model_for(Some("mahoquot/claude-opus-5-5")).as_deref(),
@@ -2691,7 +2789,11 @@ for line in sys.stdin:
         if !script.dir.join("commands.jsonl").exists() {
             return 0;
         }
-        script.commands().iter().filter(|c| c["type"] == "prompt").count()
+        script
+            .commands()
+            .iter()
+            .filter(|c| c["type"] == "prompt")
+            .count()
     }
 
     #[tokio::test]
@@ -2714,20 +2816,41 @@ for line in sys.stdin:
                 };
                 let skipped = run_turn(&script.config, &background, None).await;
                 let error = skipped.as_ref().unwrap_err().to_string();
-                assert!(error.starts_with("MODEL_UNAVAILABLE: model 'test/model-a'"), "{error}");
+                assert!(
+                    error.starts_with("MODEL_UNAVAILABLE: model 'test/model-a'"),
+                    "{error}"
+                );
                 assert_eq!(fallback_retry(&skipped), None);
-                assert!(owner_failure_text(&error).contains("모델 사용량 한도")
-                    || owner_failure_text(&error).contains("usage limit"));
+                assert!(
+                    owner_failure_text(&error).contains("모델 사용량 한도")
+                        || owner_failure_text(&error).contains("usage limit")
+                );
 
                 // An owner turn's skip is fallback eligible: its chain moves on at once.
-                let owner = TurnRequest { pin_model: false, ..background.clone() };
+                let owner = TurnRequest {
+                    pin_model: false,
+                    ..background.clone()
+                };
                 let skipped = run_turn(&script.config, &owner, None).await;
                 assert_eq!(fallback_retry(&skipped), Some(FallbackRetry::Resend));
-                assert!(skipped.unwrap_err().to_string().contains("MODEL_UNAVAILABLE"));
-                assert_eq!(prompt_count(&script), sent, "a skipped model sends no prompt");
+                assert!(skipped
+                    .unwrap_err()
+                    .to_string()
+                    .contains("MODEL_UNAVAILABLE"));
+                assert_eq!(
+                    prompt_count(&script),
+                    sent,
+                    "a skipped model sends no prompt"
+                );
 
                 clock.advance(Duration::from_secs(165));
-                assert_eq!(run_turn(&script.config, &background, None).await.unwrap().text, "final");
+                assert_eq!(
+                    run_turn(&script.config, &background, None)
+                        .await
+                        .unwrap()
+                        .text,
+                    "final"
+                );
                 assert_eq!(prompt_count(&script), sent + 1);
             })
             .await;
@@ -2755,8 +2878,14 @@ for line in sys.stdin:
         let script = Script::new();
         let result = script.run("exit", None, None).await;
         let error = result.as_ref().unwrap_err().to_string();
-        assert!(error.contains(crate::agent_control::OPERATION_OUTCOME_UNKNOWN), "{error}");
-        assert!(matches!(classify_attempt(&result), AttemptOutcome::Ambiguous(_)));
+        assert!(
+            error.contains(crate::agent_control::OPERATION_OUTCOME_UNKNOWN),
+            "{error}"
+        );
+        assert!(matches!(
+            classify_attempt(&result),
+            AttemptOutcome::Ambiguous(_)
+        ));
         assert!(!retry_eligible(&result));
     }
     #[tokio::test]
@@ -2992,7 +3121,9 @@ mod lifecycle_tests {
         assert!(attempt_failure(&Ok(outcome("", 3, 0))).is_some());
         assert!(attempt_failure(&Err(HubError::message("mhc turn failed: boom"))).is_some());
         assert_eq!(attempt_failure(&Err(HubError::message(STOPPED))), None);
-        assert!(retry_eligible(&Err(HubError::message("mhc turn failed: boom"))));
+        assert!(retry_eligible(&Err(HubError::message(
+            "mhc turn failed: boom"
+        ))));
         assert!(!retry_eligible(&Err(HubError::message(DENIAL_LIMIT))));
         assert!(!retry_eligible(&Ok(outcome("done", 0, 0))));
     }
@@ -3001,10 +3132,19 @@ mod lifecycle_tests {
     fn ack_window_env_parses_with_default_floor_and_cap() {
         assert_eq!(parse_ack_window_ms(None), Duration::from_millis(30_000));
         for raw in ["0", "-5", "garbage", ""] {
-            assert_eq!(parse_ack_window_ms(Some(raw)), Duration::from_millis(30_000));
+            assert_eq!(
+                parse_ack_window_ms(Some(raw)),
+                Duration::from_millis(30_000)
+            );
         }
-        assert_eq!(parse_ack_window_ms(Some("179999")), Duration::from_millis(179_999));
-        assert_eq!(parse_ack_window_ms(Some("999999")), Duration::from_millis(180_000));
+        assert_eq!(
+            parse_ack_window_ms(Some("179999")),
+            Duration::from_millis(179_999)
+        );
+        assert_eq!(
+            parse_ack_window_ms(Some("999999")),
+            Duration::from_millis(180_000)
+        );
     }
 
     #[test]
@@ -3022,17 +3162,30 @@ mod lifecycle_tests {
     #[test]
     fn an_ambiguous_outcome_is_not_retried_automatically() {
         let lost = Err(HubError::message(TRANSPORT_LOST_MID_TURN));
-        assert!(matches!(classify_attempt(&lost), AttemptOutcome::Ambiguous(_)));
+        assert!(matches!(
+            classify_attempt(&lost),
+            AttemptOutcome::Ambiguous(_)
+        ));
         assert!(!retry_eligible(&lost));
-        let unknown = Err(HubError::message("OPERATION_OUTCOME_UNKNOWN the writer did not answer"));
-        assert!(matches!(classify_attempt(&unknown), AttemptOutcome::Ambiguous(_)));
+        let unknown = Err(HubError::message(
+            "OPERATION_OUTCOME_UNKNOWN the writer did not answer",
+        ));
+        assert!(matches!(
+            classify_attempt(&unknown),
+            AttemptOutcome::Ambiguous(_)
+        ));
         assert!(!retry_eligible(&unknown));
     }
 
     #[test]
     fn a_definite_failure_is_still_retried() {
-        let failed = Err(HubError::message("mhc turn failed: model rejected the request"));
-        assert!(matches!(classify_attempt(&failed), AttemptOutcome::Failed(_)));
+        let failed = Err(HubError::message(
+            "mhc turn failed: model rejected the request",
+        ));
+        assert!(matches!(
+            classify_attempt(&failed),
+            AttemptOutcome::Failed(_)
+        ));
         assert!(retry_eligible(&failed));
     }
 
@@ -3047,31 +3200,51 @@ mod lifecycle_tests {
     #[test]
     fn an_idle_timeout_after_ack_is_ambiguous() {
         let idle = Err(transport_failure(true, "mhc no output within idle timeout"));
-        assert!(matches!(classify_attempt(&idle), AttemptOutcome::Ambiguous(_)));
+        assert!(matches!(
+            classify_attempt(&idle),
+            AttemptOutcome::Ambiguous(_)
+        ));
         assert!(!retry_eligible(&idle));
         let total = Err(transport_failure(true, TURN_TIMED_OUT));
-        assert!(matches!(classify_attempt(&total), AttemptOutcome::Ambiguous(_)));
+        assert!(matches!(
+            classify_attempt(&total),
+            AttemptOutcome::Ambiguous(_)
+        ));
     }
 
     #[test]
     fn a_pre_acceptance_write_error_stays_failed_and_retryable() {
         let broken = Err(transport_failure(false, "Broken pipe (os error 32)"));
-        assert!(matches!(classify_attempt(&broken), AttemptOutcome::Failed(_)));
+        assert!(matches!(
+            classify_attempt(&broken),
+            AttemptOutcome::Failed(_)
+        ));
         assert!(retry_eligible(&broken));
         let partial = Err(transport_failure(true, "Broken pipe (os error 32)"));
-        assert!(matches!(classify_attempt(&partial), AttemptOutcome::Ambiguous(_)));
+        assert!(matches!(
+            classify_attempt(&partial),
+            AttemptOutcome::Ambiguous(_)
+        ));
     }
 
     #[test]
     fn a_jsonl_parse_failure_after_output_is_ambiguous() {
-        let parse = Err(transport_failure(true, "invalid mhc RPC JSONL: expected value at line 1 column 1"));
-        assert!(matches!(classify_attempt(&parse), AttemptOutcome::Ambiguous(_)));
+        let parse = Err(transport_failure(
+            true,
+            "invalid mhc RPC JSONL: expected value at line 1 column 1",
+        ));
+        assert!(matches!(
+            classify_attempt(&parse),
+            AttemptOutcome::Ambiguous(_)
+        ));
         assert!(!retry_eligible(&parse));
     }
 
     #[test]
     fn an_ack_timeout_is_not_retry_eligible() {
-        assert!(!retry_eligible(&Err(HubError::message(TURN_START_ACK_TIMEOUT))));
+        assert!(!retry_eligible(&Err(HubError::message(
+            TURN_START_ACK_TIMEOUT
+        ))));
     }
 
     #[test]
@@ -3083,10 +3256,16 @@ mod lifecycle_tests {
         assert_eq!(retry.thread_id.as_deref(), Some("/sessions/s1.jsonl"));
         assert_eq!(retry.model.as_deref(), Some("test/background"));
         // No background model: the retry still runs, on the turn's own model.
-        assert_eq!(retry_request(&request(), &clean, None).model.as_deref(), Some("test/session-model"));
+        assert_eq!(
+            retry_request(&request(), &clean, None).model.as_deref(),
+            Some("test/session-model")
+        );
         // Tools ran but nothing was written: ask for the final answer only.
         let silent = Ok(outcome("", 2, 0));
-        assert_eq!(retry_request(&request(), &silent, None).text, FINAL_ANSWER_PROMPT);
+        assert_eq!(
+            retry_request(&request(), &silent, None).text,
+            FINAL_ANSWER_PROMPT
+        );
         // A failure after side effects continues instead of replaying blindly.
         let failed = Err(HubError::message("mhc turn failed: socket closed"));
         let retry = retry_request(&request(), &failed, None);
@@ -3103,7 +3282,9 @@ mod lifecycle_tests {
         assert!(!korean.contains("다시 보내 주시면"), "{korean}");
         assert!(!owner_failure_text("boom").contains("다시 보내 주시면"));
         assert_eq!(
-            owner_failure_text("MHC_ENGINE_EXITED: 엔진이 재시작되어 작업이 중단됐습니다: engine exited"),
+            owner_failure_text(
+                "MHC_ENGINE_EXITED: 엔진이 재시작되어 작업이 중단됐습니다: engine exited"
+            ),
             "엔진이 재시작되어 작업이 중단됐습니다: engine exited"
         );
         crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
@@ -3123,7 +3304,11 @@ mod lifecycle_tests {
         let root = std::env::temp_dir().join(format!("ferryx-ws-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("agents/bot-P1")).unwrap();
         let workspace = workspace_in(&root, Some("P1")).unwrap();
-        assert!(workspace.cwd.ends_with("agents/bot-P1"), "{}", workspace.cwd);
+        assert!(
+            workspace.cwd.ends_with("agents/bot-P1"),
+            "{}",
+            workspace.cwd
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -3142,7 +3327,10 @@ mod lifecycle_tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                assert_eq!(std::fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+                assert_eq!(
+                    std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
             }
         }
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();

@@ -9,9 +9,7 @@ use uuid::Uuid;
 
 use crate::account::{resolve_microsoft_graph_token_pooled, CALENDAR_REAUTH_REQUIRED};
 use crate::error::{MailFfiError, Result};
-use crate::ffi::calendar_api::{
-    CreateEventRequest, GoogleCalendarSyncResult, UpdateEventRequest,
-};
+use crate::ffi::calendar_api::{CreateEventRequest, GoogleCalendarSyncResult, UpdateEventRequest};
 use crate::state::AppCtx;
 
 const GRAPH_API: &str = "https://graph.microsoft.com/v1.0";
@@ -200,7 +198,9 @@ async fn get_graph_client_and_token(
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string())))?;
+        .map_err(|e| {
+            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
+        })?;
     Ok((client, token))
 }
 
@@ -379,7 +379,9 @@ pub async fn sync_microsoft_calendar(
         .header("Accept", "application/json")
         .send()
         .await
-        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string())))?;
+        .map_err(|e| {
+            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
+        })?;
 
     if cal_resp.status().as_u16() == 401 || cal_resp.status().as_u16() == 403 {
         return Ok(GoogleCalendarSyncResult {
@@ -392,9 +394,11 @@ pub async fn sync_microsoft_calendar(
     if !cal_resp.status().is_success() {
         let status = cal_resp.status();
         let body = cal_resp.text().await.unwrap_or_default();
-        return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(
-            format!("Microsoft Graph calendars HTTP {status}: {body}"),
-        )));
+        return Err(MailFfiError::Core(
+            ferryx_mail_core::error::AppError::Network(format!(
+                "Microsoft Graph calendars HTTP {status}: {body}"
+            )),
+        ));
     }
     let cal_list: GraphCalendarList = cal_resp.json().await.map_err(|e| {
         MailFfiError::Core(ferryx_mail_core::error::AppError::Network(format!(
@@ -483,9 +487,11 @@ pub async fn sync_microsoft_calendar(
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
-                return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(
-                    format!("Microsoft Graph calendarView HTTP {status}: {body}"),
-                )));
+                return Err(MailFfiError::Core(
+                    ferryx_mail_core::error::AppError::Network(format!(
+                        "Microsoft Graph calendarView HTTP {status}: {body}"
+                    )),
+                ));
             }
             let page: GraphEventPage = resp.json().await.map_err(|e| {
                 MailFfiError::Core(ferryx_mail_core::error::AppError::Network(format!(
@@ -618,20 +624,27 @@ pub async fn create_microsoft_event(
         req.time_zone.as_deref(),
         req.attendees.as_deref(),
     );
-    let url = format!("{GRAPH_API}/me/calendars/{}/events", encode_segment(calendar_id));
+    let url = format!(
+        "{GRAPH_API}/me/calendars/{}/events",
+        encode_segment(calendar_id)
+    );
     let resp = client
         .post(url)
         .bearer_auth(&token)
         .json(&body)
         .send()
         .await
-        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string())))?;
+        .map_err(|e| {
+            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
+        })?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(
-            format!("Microsoft Graph create event HTTP {status}: {text}"),
-        )));
+        return Err(MailFfiError::Core(
+            ferryx_mail_core::error::AppError::Network(format!(
+                "Microsoft Graph create event HTTP {status}: {text}"
+            )),
+        ));
     }
     resp.json().await.map_err(|e| {
         MailFfiError::Core(ferryx_mail_core::error::AppError::Network(format!(
@@ -664,13 +677,17 @@ pub async fn update_microsoft_event(
         .json(&body)
         .send()
         .await
-        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string())))?;
+        .map_err(|e| {
+            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
+        })?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(
-            format!("Microsoft Graph update event HTTP {status}: {text}"),
-        )));
+        return Err(MailFfiError::Core(
+            ferryx_mail_core::error::AppError::Network(format!(
+                "Microsoft Graph update event HTTP {status}: {text}"
+            )),
+        ));
     }
     resp.json().await.map_err(|e| {
         MailFfiError::Core(ferryx_mail_core::error::AppError::Network(format!(
@@ -691,13 +708,17 @@ pub async fn delete_microsoft_event(
         .bearer_auth(&token)
         .send()
         .await
-        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string())))?;
+        .map_err(|e| {
+            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
+        })?;
     if !resp.status().is_success() && resp.status().as_u16() != 404 {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(
-            format!("Microsoft Graph delete event HTTP {status}: {text}"),
-        )));
+        return Err(MailFfiError::Core(
+            ferryx_mail_core::error::AppError::Network(format!(
+                "Microsoft Graph delete event HTTP {status}: {text}"
+            )),
+        ));
     }
     Ok(())
 }
@@ -729,13 +750,17 @@ pub async fn rsvp_microsoft_event(
         .json(&serde_json::json!({ "sendResponse": true }))
         .send()
         .await
-        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string())))?;
+        .map_err(|e| {
+            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
+        })?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(
-            format!("Microsoft Graph RSVP HTTP {status}: {text}"),
-        )));
+        return Err(MailFfiError::Core(
+            ferryx_mail_core::error::AppError::Network(format!(
+                "Microsoft Graph RSVP HTTP {status}: {text}"
+            )),
+        ));
     }
     Ok(())
 }

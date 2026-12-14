@@ -5,11 +5,11 @@
 //! All handlers here run on the CEF UI thread, like the commands, so the pending callbacks live
 //! in thread-locals.
 
-use super::{browser_of, emit, key_of, Key};
+use super::{Key, browser_of, emit, key_of};
 use cef::*;
 use ferryx_browser_engine_protocol::{
-    notification_permission_script, notification_shim, DownloadAction, DownloadFailure, DownloadState, Event,
-    FileDialogMode as PaneFileDialogMode, PagePermission, PAGE_MESSAGE_CONSOLE_PREFIX,
+    DownloadAction, DownloadFailure, DownloadState, Event, FileDialogMode as PaneFileDialogMode,
+    PAGE_MESSAGE_CONSOLE_PREFIX, PagePermission, notification_permission_script, notification_shim,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -57,7 +57,9 @@ fn user_text(value: CefStringUserfree) -> String {
 }
 
 fn list(value: Option<&mut CefStringList>) -> Vec<String> {
-    let Some(value) = value else { return Vec::new() };
+    let Some(value) = value else {
+        return Vec::new();
+    };
     let raw: *mut sys::_cef_string_list_t = value.into();
     // A borrowed view: dropping it does not free CEF's list.
     CefStringList::from(raw).into_iter().collect()
@@ -70,7 +72,9 @@ fn bytes(value: i64) -> Option<u64> {
 fn failure(reason: DownloadInterruptReason) -> DownloadFailure {
     if reason == DownloadInterruptReason::FILE_NO_SPACE {
         DownloadFailure::DiskFull
-    } else if reason == DownloadInterruptReason::FILE_ACCESS_DENIED || reason == DownloadInterruptReason::FILE_BLOCKED {
+    } else if reason == DownloadInterruptReason::FILE_ACCESS_DENIED
+        || reason == DownloadInterruptReason::FILE_BLOCKED
+    {
         DownloadFailure::AccessDenied
     } else if [
         DownloadInterruptReason::NETWORK_FAILED,
@@ -111,7 +115,10 @@ fn state_of(item: &DownloadItem) -> DownloadState {
 }
 
 fn finished(state: DownloadState) -> bool {
-    matches!(state, DownloadState::Complete | DownloadState::Cancelled | DownloadState::Failed(_))
+    matches!(
+        state,
+        DownloadState::Complete | DownloadState::Cancelled | DownloadState::Failed(_)
+    )
 }
 
 /// Answers [`Event::DownloadBegin`]: an empty path cancels the download. CEF cancels a
@@ -139,7 +146,10 @@ pub(super) fn download_path(download: u32, path: &str) {
 
 pub(super) fn download_control(download: u32, action: DownloadAction) {
     DOWNLOADS.with_borrow(|downloads| {
-        let Some(control) = downloads.get(&download).and_then(|entry| entry.control.as_ref()) else {
+        let Some(control) = downloads
+            .get(&download)
+            .and_then(|entry| entry.control.as_ref())
+        else {
             return;
         };
         match action {
@@ -167,7 +177,12 @@ pub(super) fn file_chosen(request: u32, paths: &[String]) {
 
 pub(super) fn find(tab: &str, query: &str, forward: bool, match_case: bool, find_next: bool) {
     if let Some(host) = host_of(tab) {
-        host.find(Some(&CefString::from(query)), forward as _, match_case as _, find_next as _);
+        host.find(
+            Some(&CefString::from(query)),
+            forward as _,
+            match_case as _,
+            find_next as _,
+        );
     }
 }
 
@@ -193,12 +208,23 @@ pub(super) fn print(tab: &str) {
 
 pub(super) fn print_pdf(tab: &str, path: &str) {
     let Some(host) = host_of(tab) else {
-        emit(Event::PdfDone { tab: tab.to_string(), ok: false, path: path.to_string() });
+        emit(Event::PdfDone {
+            tab: tab.to_string(),
+            ok: false,
+            path: path.to_string(),
+        });
         return;
     };
-    let settings = PdfPrintSettings { print_background: 1, ..Default::default() };
+    let settings = PdfPrintSettings {
+        print_background: 1,
+        ..Default::default()
+    };
     let mut callback = PdfDone::new(tab.to_string());
-    host.print_to_pdf(Some(&CefString::from(path)), Some(&settings), Some(&mut callback));
+    host.print_to_pdf(
+        Some(&CefString::from(path)),
+        Some(&settings),
+        Some(&mut callback),
+    );
 }
 
 pub(super) fn notification_permission(tab: &str, state: PagePermission) {
@@ -230,20 +256,28 @@ fn page_message_body<'a>(line: &'a str, nonce: &str) -> Option<&'a str> {
     if nonce.is_empty() {
         return None;
     }
-    line.strip_prefix(PAGE_MESSAGE_CONSOLE_PREFIX)?.strip_prefix(nonce)?.strip_prefix(':')
+    line.strip_prefix(PAGE_MESSAGE_CONSOLE_PREFIX)?
+        .strip_prefix(nonce)?
+        .strip_prefix(':')
 }
 
 /// Installs the Notification shim, with a fresh nonce, when a tab's main frame starts loading
 /// a document.
 pub(super) fn on_load_start(browser: Option<&mut Browser>, frame: Option<&mut Frame>) {
-    let (Some(browser), Some(frame)) = (browser, frame) else { return };
+    let (Some(browser), Some(frame)) = (browser, frame) else {
+        return;
+    };
     if frame.is_main() == 0 {
         return;
     }
-    let Some(Key::Tab(tab)) = key_of(browser) else { return };
+    let Some(Key::Tab(tab)) = key_of(browser) else {
+        return;
+    };
     let Some(nonce) = new_nonce() else {
         SHIM_NONCES.with_borrow_mut(|nonces| nonces.remove(&tab));
-        eprintln!("ferryx-engine: no randomness for the notification shim nonce; shim not installed");
+        eprintln!(
+            "ferryx-engine: no randomness for the notification shim nonce; shim not installed"
+        );
         return;
     };
     let source = shim_source(&nonce);
@@ -258,19 +292,34 @@ pub(super) fn forget_tab(tab: &str) {
 
 /// Turns a Notification shim console line into [`Event::PageMessage`]; true when it was one.
 /// Prefixed lines without the tab's current nonce are swallowed and dropped.
-pub(super) fn on_console_message(browser: Option<&mut Browser>, message: Option<&CefString>) -> bool {
+pub(super) fn on_console_message(
+    browser: Option<&mut Browser>,
+    message: Option<&CefString>,
+) -> bool {
     let message = text(message);
     if !message.starts_with(PAGE_MESSAGE_CONSOLE_PREFIX) {
         return false;
     }
     let Some(browser) = browser else { return true };
-    let Some(Key::Tab(tab)) = key_of(browser) else { return true };
+    let Some(Key::Tab(tab)) = key_of(browser) else {
+        return true;
+    };
     let body = SHIM_NONCES.with_borrow(|nonces| {
-        nonces.get(&tab).and_then(|nonce| page_message_body(&message, nonce)).map(str::to_string)
+        nonces
+            .get(&tab)
+            .and_then(|nonce| page_message_body(&message, nonce))
+            .map(str::to_string)
     });
     let Some(body) = body else { return true };
-    let url = browser.main_frame().map(|frame| user_text(frame.url())).unwrap_or_default();
-    emit(Event::PageMessage { tab, url, message: body });
+    let url = browser
+        .main_frame()
+        .map(|frame| user_text(frame.url()))
+        .unwrap_or_default();
+    emit(Event::PageMessage {
+        tab,
+        url,
+        message: body,
+    });
     true
 }
 
@@ -453,13 +502,40 @@ mod tests {
         assert_eq!(nonce.len(), 32);
         assert_ne!(new_nonce().unwrap(), nonce);
         let line = format!("{PAGE_MESSAGE_CONSOLE_PREFIX}{nonce}:{{\"op\":\"request\"}}");
-        assert_eq!(page_message_body(&line, &nonce), Some("{\"op\":\"request\"}"));
+        assert_eq!(
+            page_message_body(&line, &nonce),
+            Some("{\"op\":\"request\"}")
+        );
         assert!(shim_source(&nonce).contains(&format!("{PAGE_MESSAGE_CONSOLE_PREFIX}{nonce}:")));
 
-        assert_eq!(page_message_body(&format!("{PAGE_MESSAGE_CONSOLE_PREFIX}{{\"op\":\"request\"}}"), &nonce), None);
-        assert_eq!(page_message_body(&format!("{PAGE_MESSAGE_CONSOLE_PREFIX}{}:{{}}", "0".repeat(32)), &nonce), None);
-        assert_eq!(page_message_body(&format!("{PAGE_MESSAGE_CONSOLE_PREFIX}{nonce}{{}}"), &nonce), None);
-        assert_eq!(page_message_body(&format!("{PAGE_MESSAGE_CONSOLE_PREFIX}:{{}}"), ""), None);
-        assert_eq!(page_message_body(&format!("x{PAGE_MESSAGE_CONSOLE_PREFIX}{nonce}:{{}}"), &nonce), None);
+        assert_eq!(
+            page_message_body(
+                &format!("{PAGE_MESSAGE_CONSOLE_PREFIX}{{\"op\":\"request\"}}"),
+                &nonce
+            ),
+            None
+        );
+        assert_eq!(
+            page_message_body(
+                &format!("{PAGE_MESSAGE_CONSOLE_PREFIX}{}:{{}}", "0".repeat(32)),
+                &nonce
+            ),
+            None
+        );
+        assert_eq!(
+            page_message_body(&format!("{PAGE_MESSAGE_CONSOLE_PREFIX}{nonce}{{}}"), &nonce),
+            None
+        );
+        assert_eq!(
+            page_message_body(&format!("{PAGE_MESSAGE_CONSOLE_PREFIX}:{{}}"), ""),
+            None
+        );
+        assert_eq!(
+            page_message_body(
+                &format!("x{PAGE_MESSAGE_CONSOLE_PREFIX}{nonce}:{{}}"),
+                &nonce
+            ),
+            None
+        );
     }
 }

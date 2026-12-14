@@ -37,7 +37,11 @@ fn state_from(response: DaemonResponse) -> Result<RdHostState, IpcError> {
 pub async fn cmd_rd_host_state(
     daemon: State<'_, Arc<DaemonClient>>,
 ) -> Result<RdHostState, IpcError> {
-    state_from(daemon.send_request(DaemonRequest::RemoteDesktopHostGet).await?)
+    state_from(
+        daemon
+            .send_request(DaemonRequest::RemoteDesktopHostGet)
+            .await?,
+    )
 }
 
 #[tauri::command]
@@ -90,7 +94,9 @@ mod tests {
             pending: Vec::new(),
             error: None,
         };
-        let ok = DaemonResponse::RemoteDesktopHostState { state: state.clone() };
+        let ok = DaemonResponse::RemoteDesktopHostState {
+            state: state.clone(),
+        };
         assert_eq!(state_from(ok).unwrap(), state);
         let typed = DaemonResponse::Error {
             message: "off".into(),

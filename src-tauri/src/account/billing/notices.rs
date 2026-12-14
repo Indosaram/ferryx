@@ -332,7 +332,9 @@ pub fn decide_notice_from_state(
         .then_some(NoticeKind::DayBefore);
     }
 
-    same_cycle_kind.is_none().then_some(NoticeKind::GraceStarted)
+    same_cycle_kind
+        .is_none()
+        .then_some(NoticeKind::GraceStarted)
 }
 
 pub fn resolve_owner_email(store: &AccountStore, owner_key: &str) -> Option<String> {
@@ -656,10 +658,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
+    use crate::account::mailer::{Mailer, MailerError};
     use crate::account::origin::DeploymentMode;
     use crate::account::service::AccountState;
     use crate::account::store::{BillingStateRecord, MachineRecord, UserRecord};
-    use crate::account::mailer::{Mailer, MailerError};
 
     #[derive(Default)]
     struct TestMailer {
@@ -726,7 +728,10 @@ mod tests {
 
         let day_before = NoticeMarker::new(1700000000, NoticeKind::DayBefore);
         assert_eq!(day_before.encode(), "1700000000:day_before");
-        assert_eq!(NoticeMarker::parse("1700000000:day_before"), Some(day_before));
+        assert_eq!(
+            NoticeMarker::parse("1700000000:day_before"),
+            Some(day_before)
+        );
 
         let stopped = NoticeMarker::new(1700000000, NoticeKind::Stopped);
         assert_eq!(stopped.encode(), "1700000000:stopped");
@@ -747,7 +752,13 @@ mod tests {
         let portal = "https://billing.ferryx.dev/p/123";
         let deadline = 1700604800;
 
-        let grace_msg = render_notice(NoticeKind::GraceStarted, email, Some(portal), Some(deadline), 1700000000);
+        let grace_msg = render_notice(
+            NoticeKind::GraceStarted,
+            email,
+            Some(portal),
+            Some(deadline),
+            1700000000,
+        );
         assert_eq!(grace_msg.to, email);
         assert_eq!(grace_msg.notice_type, BillingNoticeType::GraceStarted);
         assert!(grace_msg.subject.contains("Grace Period Started"));
@@ -756,7 +767,13 @@ mod tests {
         assert_eq!(grace_msg.deadline, Some(deadline));
         assert_eq!(grace_msg.portal_url.as_deref(), Some(portal));
 
-        let day_before_msg = render_notice(NoticeKind::DayBefore, email, Some(portal), Some(deadline), 1700518400);
+        let day_before_msg = render_notice(
+            NoticeKind::DayBefore,
+            email,
+            Some(portal),
+            Some(deadline),
+            1700518400,
+        );
         assert_eq!(day_before_msg.to, email);
         assert_eq!(day_before_msg.notice_type, BillingNoticeType::DayBefore);
         assert!(day_before_msg.subject.contains("24 Hours Remaining"));
@@ -770,7 +787,8 @@ mod tests {
         assert!(stopped_msg.body_text.contains("suspended"));
         assert_eq!(stopped_msg.deadline, None);
 
-        let recovered_msg = render_notice(NoticeKind::Recovered, email, Some(portal), None, 1700700000);
+        let recovered_msg =
+            render_notice(NoticeKind::Recovered, email, Some(portal), None, 1700700000);
         assert_eq!(recovered_msg.to, email);
         assert_eq!(recovered_msg.notice_type, BillingNoticeType::Recovered);
         assert!(recovered_msg.subject.contains("Restored"));
@@ -780,7 +798,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_virtual_clock_lifecycle_transition_and_dedup() {
-        let temp_dir = std::env::temp_dir().join(format!("notices-test-cycle-{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("notices-test-cycle-{}", uuid::Uuid::new_v4()));
         let mailer = Arc::new(TestMailer::new());
         let state = create_test_state(&temp_dir, mailer.clone());
 
@@ -933,7 +952,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_new_grace_cycle_after_recovery() {
-        let temp_dir = std::env::temp_dir().join(format!("notices-test-cycle2-{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("notices-test-cycle2-{}", uuid::Uuid::new_v4()));
         let mailer = Arc::new(TestMailer::new());
         let state = create_test_state(&temp_dir, mailer.clone());
 
@@ -1068,7 +1088,10 @@ mod tests {
             &candidate
         ));
         assert!(
-            !marker_is_superseded(&NoticeMarker::new(1700000000, NoticeKind::Stopped), &candidate),
+            !marker_is_superseded(
+                &NoticeMarker::new(1700000000, NoticeKind::Stopped),
+                &candidate
+            ),
             "a later transition inside the same cycle still wins"
         );
         assert!(
@@ -1196,13 +1219,14 @@ mod tests {
             Ok(Some(NoticeKind::Recovered)),
             "the second cycle sends its own recovered notice"
         );
-        assert_eq!(marker_of(&state, &owner_key), Some(format!("{t1}:recovered")));
+        assert_eq!(
+            marker_of(&state, &owner_key),
+            Some(format!("{t1}:recovered"))
+        );
 
         let messages = mailer.messages();
-        let kinds: Vec<BillingNoticeType> = messages
-            .iter()
-            .map(|message| message.notice_type)
-            .collect();
+        let kinds: Vec<BillingNoticeType> =
+            messages.iter().map(|message| message.notice_type).collect();
         assert_eq!(
             kinds,
             vec![
@@ -1228,7 +1252,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_mail_failure_leaves_marker_unset_and_retries_successfully() {
-        let temp_dir = std::env::temp_dir().join(format!("notices-test-retry-{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("notices-test-retry-{}", uuid::Uuid::new_v4()));
         let mailer = Arc::new(TestMailer::new());
         let state = create_test_state(&temp_dir, mailer.clone());
 
@@ -1266,7 +1291,10 @@ mod tests {
         assert!(fail_res.is_err(), "Must report delivery error");
 
         let store = state.load().unwrap();
-        let bstate = store.billing_states.get(&format!("user:{user_id}")).unwrap();
+        let bstate = store
+            .billing_states
+            .get(&format!("user:{user_id}"))
+            .unwrap();
         assert_eq!(
             bstate.last_notice, None,
             "Marker must NOT be committed when delivery fails"
@@ -1285,7 +1313,10 @@ mod tests {
         assert_eq!(retry_res, Ok(Some(NoticeKind::GraceStarted)));
 
         let store_after = state.load().unwrap();
-        let bstate_after = store_after.billing_states.get(&format!("user:{user_id}")).unwrap();
+        let bstate_after = store_after
+            .billing_states
+            .get(&format!("user:{user_id}"))
+            .unwrap();
         assert_eq!(
             bstate_after.last_notice,
             Some(format!("{t0}:grace_started")),
@@ -1300,7 +1331,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_state_sweep_sends_day_before_without_state_change() {
-        let temp_dir = std::env::temp_dir().join(format!("notices-test-sweeper-{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("notices-test-sweeper-{}", uuid::Uuid::new_v4()));
         let mailer = Arc::new(TestMailer::new());
         let state = create_test_state(&temp_dir, mailer.clone());
 
@@ -1433,7 +1465,9 @@ mod tests {
         assert_eq!(messages[0].notice_type, BillingNoticeType::Stopped);
         assert_eq!(marker_of(&state, user_id), Some(format!("{t0}:stopped")));
 
-        let swept_again = sweep_billing_notices(&state, t_stopped + 600).await.unwrap();
+        let swept_again = sweep_billing_notices(&state, t_stopped + 600)
+            .await
+            .unwrap();
         assert!(
             swept_again.is_empty(),
             "a stopped notice is sent exactly once per cycle"
@@ -1445,7 +1479,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_concurrent_evaluation_deduplication() {
-        let temp_dir = std::env::temp_dir().join(format!("notices-test-concurrent-{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("notices-test-concurrent-{}", uuid::Uuid::new_v4()));
         let mailer = Arc::new(TestMailer::new());
         let state = create_test_state(&temp_dir, mailer.clone());
 
@@ -1494,7 +1529,10 @@ mod tests {
             }
         }
 
-        assert_eq!(sent_count, 1, "Only one notice should be dispatched across concurrent triggers");
+        assert_eq!(
+            sent_count, 1,
+            "Only one notice should be dispatched across concurrent triggers"
+        );
         assert_eq!(mailer.messages().len(), 1);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -1533,7 +1571,9 @@ mod tests {
                 .create(true)
                 .truncate(false)
                 .open(&lock_path)
-                .map_err(|error| MailerError::mail_failed(format!("failed to open lock file: {error}")))?;
+                .map_err(|error| {
+                    MailerError::mail_failed(format!("failed to open lock file: {error}"))
+                })?;
 
             // When production code holds NoticeFileLock across send_billing_notice,
             // an external try_lock on the same file MUST fail with WouldBlock.
@@ -1561,7 +1601,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_notice_lock_spans_send_and_reloads_shared_store() {
-        let temp_dir = std::env::temp_dir().join(format!("notices-test-lock-reload-{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("notices-test-lock-reload-{}", uuid::Uuid::new_v4()));
         let mailer1 = Arc::new(LockCheckingMailer::new(&temp_dir));
         let mailer2 = Arc::new(LockCheckingMailer::new(&temp_dir));
         let state1 = create_test_state(&temp_dir, mailer1.clone() as Arc<dyn Mailer>);
@@ -1602,8 +1643,16 @@ mod tests {
         .unwrap();
 
         assert_eq!(res1, Some(NoticeKind::GraceStarted));
-        assert_eq!(mailer1.lock_observed_held.load(Ordering::SeqCst), 1, "File lock must be held during send");
-        assert_eq!(mailer1.messages().len(), 1, "Exactly one email sent by state1");
+        assert_eq!(
+            mailer1.lock_observed_held.load(Ordering::SeqCst),
+            1,
+            "File lock must be held during send"
+        );
+        assert_eq!(
+            mailer1.messages().len(),
+            1,
+            "Exactly one email sent by state1"
+        );
 
         // External proof that lock is released once notify_from_store returns:
         // try_lock must now succeed cleanly on the lock file.
@@ -1613,7 +1662,9 @@ mod tests {
             .write(true)
             .open(&lock_path)
             .expect("open lock file after release");
-        external_file.try_lock().expect("file lock must be released after notify_from_store returns");
+        external_file
+            .try_lock()
+            .expect("file lock must be released after notify_from_store returns");
 
         // Crucial: immediately drop external_file before state2 attempts to acquire the lock to avoid deadlock!
         drop(external_file);
@@ -1631,7 +1682,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(res2, None, "Second instance must not send duplicate notice");
-        assert_eq!(mailer2.messages().len(), 0, "Second instance mailer sent zero emails");
+        assert_eq!(
+            mailer2.messages().len(),
+            0,
+            "Second instance mailer sent zero emails"
+        );
 
         // Verify that the final persisted state in the shared DB records the marker
         let marker = marker_of(&state1, user_id);
@@ -1678,7 +1733,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_parent_cancellation_during_send_commits_marker_and_prevents_duplicate() {
-        let temp_dir = std::env::temp_dir().join(format!("notices-test-cancel-{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("notices-test-cancel-{}", uuid::Uuid::new_v4()));
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
 
@@ -1754,8 +1810,16 @@ mod tests {
         .expect("state2 notification evaluation failed");
 
         assert_eq!(res2, None, "Subsequent call must not send duplicate email");
-        assert_eq!(mailer.send_count.load(Ordering::SeqCst), 1, "Exactly one email sent in total");
-        assert_eq!(marker_of(&state1, user_id), Some(format!("{t0}:grace_started")), "Marker must be committed");
+        assert_eq!(
+            mailer.send_count.load(Ordering::SeqCst),
+            1,
+            "Exactly one email sent in total"
+        );
+        assert_eq!(
+            marker_of(&state1, user_id),
+            Some(format!("{t0}:grace_started")),
+            "Marker must be committed"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

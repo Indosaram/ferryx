@@ -102,9 +102,15 @@ mod tests {
 
     #[test]
     fn lowercases_and_keeps_only_the_first_label() {
-        assert_eq!(label("Indos-MacBook-Pro").as_deref(), Some("indos-macbook-pro"));
+        assert_eq!(
+            label("Indos-MacBook-Pro").as_deref(),
+            Some("indos-macbook-pro")
+        );
         assert_eq!(label("build01.local").as_deref(), Some("build01"));
-        assert_eq!(label("  omarchy.corp.example \n").as_deref(), Some("omarchy"));
+        assert_eq!(
+            label("  omarchy.corp.example \n").as_deref(),
+            Some("omarchy")
+        );
     }
 
     #[test]
@@ -141,7 +147,10 @@ mod tests {
 
     #[test]
     fn builds_the_mdns_name_only_from_a_valid_label() {
-        assert_eq!(mdns_host_name("maho-mac").as_deref(), Some("maho-mac.local"));
+        assert_eq!(
+            mdns_host_name("maho-mac").as_deref(),
+            Some("maho-mac.local")
+        );
         assert_eq!(mdns_host_name("Maho-Mac"), None);
         assert_eq!(mdns_host_name("maho.local"), None);
         assert_eq!(mdns_host_name(""), None);

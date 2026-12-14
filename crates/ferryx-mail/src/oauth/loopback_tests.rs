@@ -144,11 +144,18 @@ thread_local! {
 }
 
 pub(super) fn complete_callback(state: &str, code: &str) -> Option<crate::error::Result<String>> {
-    CALLBACK_COMPLETION.with(|enabled| enabled.get().then(|| {
-        assert_eq!(state, EXPECTED_CALLBACK_STATE.with(|slot| slot.borrow().clone()).as_str());
-        assert_eq!(code, "browser-code");
-        Ok("loopback@example.com".to_string())
-    }))
+    CALLBACK_COMPLETION.with(|enabled| {
+        enabled.get().then(|| {
+            assert_eq!(
+                state,
+                EXPECTED_CALLBACK_STATE
+                    .with(|slot| slot.borrow().clone())
+                    .as_str()
+            );
+            assert_eq!(code, "browser-code");
+            Ok("loopback@example.com".to_string())
+        })
+    })
 }
 
 fn completes_after_unrelated_connection(first_request: Option<&str>) {
@@ -176,7 +183,9 @@ fn completes_after_unrelated_connection(first_request: Option<&str>) {
     });
 
     let mut stray = TcpStream::connect(address).unwrap();
-    stray.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stray
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     if let Some(request) = first_request {
         stray.write_all(request.as_bytes()).unwrap();
     }
@@ -191,15 +200,21 @@ fn completes_after_unrelated_connection(first_request: Option<&str>) {
         let mut browser = TcpStream::connect(address)?;
         browser.set_read_timeout(Some(Duration::from_secs(10)))?;
         browser.write_all(
-            format!("GET /?code=browser-code&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+            format!("GET /?code=browser-code&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .as_bytes(),
         )?;
         let mut response = String::new();
         browser.read_to_string(&mut response)?;
         Ok(response)
     })();
-    let result = done_rx.recv_timeout(Duration::from_secs(10)).expect("completion signal");
+    let result = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("completion signal");
     worker.join().unwrap();
-    assert_eq!(result.expect("stray connection must not end sign-in"), "loopback@example.com");
+    assert_eq!(
+        result.expect("stray connection must not end sign-in"),
+        "loopback@example.com"
+    );
     assert!(rejected.starts_with("HTTP/1.1 400"), "{rejected}");
     assert!(browser_response.unwrap().starts_with("HTTP/1.1 200"));
 }
@@ -306,7 +321,9 @@ fn owned_loopback_listener_completes_without_an_inherited_descriptor() {
         super::accept_and_complete_owned(&handle, &state_for_worker)
     });
     let mut browser = TcpStream::connect(address).unwrap();
-    browser.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    browser
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     browser
         .write_all(
             format!("GET /?code=browser-code&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n")

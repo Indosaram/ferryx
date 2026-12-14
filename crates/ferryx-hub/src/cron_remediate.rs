@@ -34,13 +34,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use crate::error::{HubError, Result};
 use crate::cron_exec::EnvironmentFault;
+use crate::error::{HubError, Result};
 use crate::judge::{Judge, Purpose};
 use crate::lanes::signals::SignalResult;
+use crate::locale::text;
 use crate::schedule::{publishing, RunReceipt};
 use crate::storage::now_rfc3339;
-use crate::locale::text;
 
 pub const MAX_RERUNS: u64 = 3;
 pub const STALE_REMEDIATING_SECS: i64 = 3600;
@@ -110,7 +110,13 @@ pub struct Detail {
 /// Spends a rerun and claims the attempt with one compare-and-swap on the detail the verifier
 /// decided from (`prior`, which carries the previous attempt token). False when another verifier
 /// changed the row first: this verifier lost and must run nothing.
-async fn spend_attempt(pool: &SqlitePool, id: i64, status: &str, prior: &str, next: &str) -> Result<bool> {
+async fn spend_attempt(
+    pool: &SqlitePool,
+    id: i64,
+    status: &str,
+    prior: &str,
+    next: &str,
+) -> Result<bool> {
     let mut tx = pool.begin_write().await?;
     let stored: Option<String> = sqlx::query_scalar(
         "SELECT detail FROM cron_problems WHERE CAST(id AS INTEGER) = ? AND status = ?",
@@ -248,8 +254,10 @@ impl Outcome {
 pub fn strip_ansi(text: &str) -> String {
     static ANSI: OnceLock<regex::Regex> = OnceLock::new();
     let pattern = ANSI.get_or_init(|| {
-        regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
-            .expect("ansi pattern compiles")
+        regex::Regex::new(
+            r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]",
+        )
+        .expect("ansi pattern compiles")
     });
     pattern.replace_all(text, "").into_owned()
 }
@@ -315,7 +323,12 @@ pub fn assess(job: &str, receipt: &RunReceipt, payload: &Value) -> Result<Outcom
             .error
             .clone()
             .filter(|error| !error.trim().is_empty())
-            .unwrap_or_else(|| text(&format!("실행 상태 {}", receipt.status), &format!("run status {}", receipt.status)));
+            .unwrap_or_else(|| {
+                text(
+                    &format!("실행 상태 {}", receipt.status),
+                    &format!("run status {}", receipt.status),
+                )
+            });
         return Ok(Outcome::Failed(scrub(&cause)));
     }
     if let Some(error) = &receipt.last_delivery_error {
@@ -367,7 +380,12 @@ pub fn verified(receipt: &RunReceipt, payload: &Value) -> Result<bool> {
 /// What a rerun proved: [`assess`] from its own output, and for an apparently clean run the
 /// judge's reading of whether the output shows the task's work done. Only a non-fallback
 /// "completed" keeps it verified; anything else is never reported as a success.
-pub async fn rerun_outcome(judge: &Judge, job: &str, receipt: &RunReceipt, payload: &Value) -> Result<Outcome> {
+pub async fn rerun_outcome(
+    judge: &Judge,
+    job: &str,
+    receipt: &RunReceipt,
+    payload: &Value,
+) -> Result<Outcome> {
     let outcome = assess(job, receipt, payload)?;
     if !matches!(outcome, Outcome::Verified(_)) {
         return Ok(outcome);
@@ -380,7 +398,11 @@ pub async fn rerun_outcome(judge: &Judge, job: &str, receipt: &RunReceipt, paylo
         &["completed", "unverified", "failed"],
     ).await;
     Ok(match decision {
-        Ok(choice) if choice.as_str() == "completed" && !choice.is_fallback && !choice.is_capped => outcome,
+        Ok(choice)
+            if choice.as_str() == "completed" && !choice.is_fallback && !choice.is_capped =>
+        {
+            outcome
+        }
         Ok(choice) if choice.as_str() == "failed" => Outcome::Failed(text(
             "재실행 출력에 작업 실패가 남아 있습니다",
             "the rerun output still reports a failure",
@@ -462,7 +484,8 @@ async fn episode_jobs(
     let mut jobs: Vec<String> = rows
         .into_iter()
         .filter(|(_, detail)| {
-            problem_environment(&Detail::parse(detail)).is_some_and(|found| found.path == fault.path)
+            problem_environment(&Detail::parse(detail))
+                .is_some_and(|found| found.path == fault.path)
         })
         .map(|(job, _)| job)
         .collect();
@@ -552,7 +575,8 @@ pub(crate) async fn settle_environment_faults(pool: &SqlitePool, job: &str) -> R
     .await?;
     let mut settled = false;
     for (reason, since) in items {
-        let Some(fault) = EnvironmentFault::parse(&reason).filter(EnvironmentFault::resolved) else {
+        let Some(fault) = EnvironmentFault::parse(&reason).filter(EnvironmentFault::resolved)
+        else {
             continue;
         };
         let mut conn = pool.acquire().await?;
@@ -596,7 +620,12 @@ pub(crate) async fn settle_environment_faults(pool: &SqlitePool, job: &str) -> R
 
 /// Without a remediator, an environment recovery goes to the imported Slack home channel, as
 /// the scheduler's own failure notices do.
-async fn announce_environment_result(pool: &SqlitePool, fault: &EnvironmentFault, incident: &str, message: &str) {
+async fn announce_environment_result(
+    pool: &SqlitePool,
+    fault: &EnvironmentFault,
+    incident: &str,
+    message: &str,
+) {
     if let Err(error) = crate::http::record_log(pool, "info", message).await {
         tracing::warn!(%error, "cron environment recovery was not written to the activity log");
     }
@@ -608,7 +637,13 @@ async fn announce_environment_result(pool: &SqlitePool, fault: &EnvironmentFault
             return;
         }
     };
-    let session = crate::chat::session::SessionKey::new("slack", None::<String>, channel, None::<String>, "owner");
+    let session = crate::chat::session::SessionKey::new(
+        "slack",
+        None::<String>,
+        channel,
+        None::<String>,
+        "owner",
+    );
     let report = crate::report_gate::Report::new(
         uuid::Uuid::new_v4().to_string(),
         "cron",
@@ -618,7 +653,9 @@ async fn announce_environment_result(pool: &SqlitePool, fault: &EnvironmentFault
     )
     .with_state(&format!("recovered:{incident}"))
     .with_incident(Some(incident.to_owned()));
-    if let Err(error) = crate::owner_alert::notify_report(pool, &session.storage_key(), &report).await {
+    if let Err(error) =
+        crate::owner_alert::notify_report(pool, &session.storage_key(), &report).await
+    {
         tracing::warn!(%error, "cron environment recovery was logged but not posted");
     }
 }
@@ -626,7 +663,10 @@ async fn announce_environment_result(pool: &SqlitePool, fault: &EnvironmentFault
 /// The environment fault episode a notice about this problem reports: set only on the fault's
 /// own notice and recovery. A job that fails otherwise after the path is back is its own topic.
 fn environment_episode(detail: &Detail) -> Option<EnvironmentFault> {
-    detail.incident.as_ref().and_then(|_| problem_environment(detail))
+    detail
+        .incident
+        .as_ref()
+        .and_then(|_| problem_environment(detail))
 }
 
 /// The owner item a problem's notices belong to: its environment fault episode's, else its job's.
@@ -795,7 +835,12 @@ pub trait Runtime: Send + Sync {
         false
     }
     /// The owner notice that settles the owner-alert `obligation`.
-    async fn owner_notice_obligated(&self, problem: &Problem, message: &str, obligation: &str) -> Result<()> {
+    async fn owner_notice_obligated(
+        &self,
+        problem: &Problem,
+        message: &str,
+        obligation: &str,
+    ) -> Result<()> {
         let _ = obligation;
         self.owner_notice(problem, message).await
     }
@@ -879,8 +924,17 @@ pub async fn settle_lane(pool: &SqlitePool, key: &str) -> Result<Option<Vec<Sign
         return Ok(Some(vec![SignalResult {
             signal: "cron goal run".into(),
             passed: fixed
-                || publishing(&problem.job_id, &job_payload(pool, &problem.job_id).await.unwrap_or(Value::Null)),
-            detail: if fixed { "the job's run succeeded".into() } else { format!("cron problem {} is {}", problem.id, problem.status) },
+                || publishing(
+                    &problem.job_id,
+                    &job_payload(pool, &problem.job_id)
+                        .await
+                        .unwrap_or(Value::Null),
+                ),
+            detail: if fixed {
+                "the job's run succeeded".into()
+            } else {
+                format!("cron problem {} is {}", problem.id, problem.status)
+            },
         }]));
     }
     if problem.status == "fixed" {
@@ -916,7 +970,15 @@ pub async fn settle_lane(pool: &SqlitePool, key: &str) -> Result<Option<Vec<Sign
 const PROBLEM_COLUMNS: &str =
     "CAST(id AS INTEGER), job_id, kind, detail, status, lane_key, run_id FROM cron_problems";
 
-type ProblemRow = (i64, String, String, String, String, Option<String>, Option<String>);
+type ProblemRow = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
 
 fn problem_from(row: ProblemRow) -> Problem {
     let (id, job_id, kind, detail, status, lane_key, run_id) = row;
@@ -1012,7 +1074,12 @@ fn update_stamp() -> String {
 }
 
 /// Claim and persist the remediation state under the same per-job write lock.
-async fn claim_problem(pool: &SqlitePool, id: i64, detail: &str, lane: Option<&str>) -> Result<u64> {
+async fn claim_problem(
+    pool: &SqlitePool,
+    id: i64,
+    detail: &str,
+    lane: Option<&str>,
+) -> Result<u64> {
     let mut tx = pool.begin_write().await?;
     // A claim that opens or joins a lane may sit beside a sibling of the same job: the lane is
     // shared, so a repeated failure updates it instead of waiting for it to settle. A claim that
@@ -1204,7 +1271,8 @@ impl Remediator {
         let reuse_active_lane = active_lane.is_some();
         let key = active_lane.unwrap_or_else(|| lane_key(&problem.job_id));
         let lane = (choice.selected == "script_bug_needs_fix" || publishes).then_some(&key);
-        let claimed = claim_problem(&self.pool, id, &detail.encode()?, lane.map(String::as_str)).await?;
+        let claimed =
+            claim_problem(&self.pool, id, &detail.encode()?, lane.map(String::as_str)).await?;
         if claimed == 0 {
             return Ok(());
         }
@@ -1225,42 +1293,50 @@ impl Remediator {
                 self.needs_owner(
                     &problem,
                     &Outcome::Unverified(reason),
-                    Some(&text(&format!("실행 오류: {}", detail.cause), &format!("run error: {}", detail.cause))),
+                    Some(&text(
+                        &format!("실행 오류: {}", detail.cause),
+                        &format!("run error: {}", detail.cause),
+                    )),
                 )
                 .await?;
             }
             "needs_owner_login_or_quota" => {
                 let cause = &detail.cause;
-                let (todo, evidence) = if state.to_ascii_lowercase().contains("quota")
-                    || state.contains("429")
-                {
-                    let todo = text(
-                        "모델 제공자 할당량·결제나 인증 정보를 확인",
-                        "check the model provider quota, billing or credentials",
-                    );
-                    match self.runtime.quota_check().await {
-                        Ok(quota) => {
-                            let quota = quota_summary(&quota);
-                            (todo, text(
-                                &format!("할당량 직접 확인 결과: {quota}; 오류: {cause}"),
-                                &format!("direct quota check: {quota}; error: {cause}"),
-                            ))
+                let (todo, evidence) =
+                    if state.to_ascii_lowercase().contains("quota") || state.contains("429") {
+                        let todo = text(
+                            "모델 제공자 할당량·결제나 인증 정보를 확인",
+                            "check the model provider quota, billing or credentials",
+                        );
+                        match self.runtime.quota_check().await {
+                            Ok(quota) => {
+                                let quota = quota_summary(&quota);
+                                (
+                                    todo,
+                                    text(
+                                        &format!("할당량 직접 확인 결과: {quota}; 오류: {cause}"),
+                                        &format!("direct quota check: {quota}; error: {cause}"),
+                                    ),
+                                )
+                            }
+                            // No quota endpoint is configured, or it did not answer.
+                            Err(error) => {
+                                tracing::info!(%error, "cron quota probe unavailable");
+                                (
+                                    todo,
+                                    text(&format!("오류: {cause}"), &format!("error: {cause}")),
+                                )
+                            }
                         }
-                        // No quota endpoint is configured, or it did not answer.
-                        Err(error) => {
-                            tracing::info!(%error, "cron quota probe unavailable");
-                            (todo, text(&format!("오류: {cause}"), &format!("error: {cause}")))
-                        }
-                    }
-                } else {
-                    (
-                        text(
-                            "Aside(u0)에서 이 작업의 로그인·인증 정보나 결제를 복구",
-                            "restore this job's login via Aside (u0), credentials or billing",
-                        ),
-                        text(&format!("오류: {cause}"), &format!("error: {cause}")),
-                    )
-                };
+                    } else {
+                        (
+                            text(
+                                "Aside(u0)에서 이 작업의 로그인·인증 정보나 결제를 복구",
+                                "restore this job's login via Aside (u0), credentials or billing",
+                            ),
+                            text(&format!("오류: {cause}"), &format!("error: {cause}")),
+                        )
+                    };
                 self.needs_owner(&problem, &Outcome::NeedsOwner(todo), Some(&evidence))
                     .await?;
             }
@@ -1306,11 +1382,13 @@ impl Remediator {
                     Opened::Goal { lane_key, .. } => {
                         // The goal's verifier, not an immediate owner ask, decides a publishing
                         // fix: its goal waits for the owner once the fix is staged.
-                        sqlx::query("UPDATE cron_problems SET lane_key = ? WHERE CAST(id AS INTEGER) = ?")
-                            .bind(&lane_key)
-                            .bind(id)
-                            .execute(&self.pool)
-                            .await?;
+                        sqlx::query(
+                            "UPDATE cron_problems SET lane_key = ? WHERE CAST(id AS INTEGER) = ?",
+                        )
+                        .bind(&lane_key)
+                        .bind(id)
+                        .execute(&self.pool)
+                        .await?;
                         return Ok(());
                     }
                     Opened::NeedsOwner { code, detail } => {
@@ -1353,7 +1431,11 @@ impl Remediator {
     /// lane, and the fault's one owner item (`cron:env:<path>`) names every job it fails. Only
     /// the job that opens the item posts a notice; later jobs refresh its list. The notice's
     /// incident is the fault episode, so any other producer's report about it is a duplicate.
-    async fn escalate_environment(&self, mut problem: Problem, fault: &EnvironmentFault) -> Result<()> {
+    async fn escalate_environment(
+        &self,
+        mut problem: Problem,
+        fault: &EnvironmentFault,
+    ) -> Result<()> {
         let now = update_stamp();
         let mut detail = Detail::parse(&problem.detail);
         detail.environment = Some(fault.message());
@@ -1374,7 +1456,11 @@ impl Remediator {
         detail.incident = Some(item.incident.clone());
         problem.detail = detail.encode()?;
         problem.status = "needs_owner".into();
-        let obligation = format!("{}{}", crate::owner_alert::OBLIGATION_PREFIX, environment_item_id(fault));
+        let obligation = format!(
+            "{}{}",
+            crate::owner_alert::OBLIGATION_PREFIX,
+            environment_item_id(fault)
+        );
         // A gated runtime writes the obligation with its gate decision and outbox row, so a
         // 'pending' obligation never commits without the notice it waits on.
         if item.opened && !self.runtime.records_obligations() {
@@ -1382,7 +1468,9 @@ impl Remediator {
         }
         tx.commit().await?;
         if item.opened {
-            self.runtime.owner_notice_obligated(&problem, &item.notice, &obligation).await?;
+            self.runtime
+                .owner_notice_obligated(&problem, &item.notice, &obligation)
+                .await?;
         }
         Ok(())
     }
@@ -1397,7 +1485,9 @@ impl Remediator {
         outcome: &Outcome,
         evidence: Option<&str>,
     ) -> Result<()> {
-        self.escalate(problem, outcome, evidence, None).await.map(|_| ())
+        self.escalate(problem, outcome, evidence, None)
+            .await
+            .map(|_| ())
     }
 
     /// `needs_owner` with an optional failure write `(detail, attempt)`: the detail, the
@@ -1481,7 +1571,10 @@ impl Remediator {
             "정기 실행은 계속되고, 다음 실행이 성공하면 이 건은 자동으로 닫힙니다.",
             "Scheduled runs continue; this closes by itself when a run succeeds.",
         );
-        let notice = redact_token(&format!("{action}\n{next}\n{}", approval_instruction(problem.id)));
+        let notice = redact_token(&format!(
+            "{action}\n{next}\n{}",
+            approval_instruction(problem.id)
+        ));
         // The owner item's alert is this notice: the alert sweep sees the obligation and does
         // not post the item a second time, and reconcile marks it delivered once it is posted.
         // A gated runtime records the obligation in the gate's own transaction (pending with an
@@ -1495,7 +1588,9 @@ impl Remediator {
             write_pending_obligation(&mut tx, &obligation, &notice, &now).await?;
         }
         tx.commit().await?;
-        self.runtime.owner_notice_obligated(problem, &notice, &obligation).await?;
+        self.runtime
+            .owner_notice_obligated(problem, &notice, &obligation)
+            .await?;
         Ok(true)
     }
 
@@ -1589,7 +1684,10 @@ impl Remediator {
         let mut attempt = None;
         let result = self.verify_once_inner(id, &mut attempt).await;
         if let Err(error) = &result {
-            if !self.record_failure(id, "verification", error, attempt.as_deref()).await? {
+            if !self
+                .record_failure(id, "verification", error, attempt.as_deref())
+                .await?
+            {
                 tracing::warn!(problem = id, %error, "superseded cron verification attempt failed; error discarded");
                 return Ok(None);
             }
@@ -1612,7 +1710,9 @@ impl Remediator {
         // A paused job is rerun only on the owner's approval: an automatic rerun of an uncertain
         // publish could publish twice, and a repeated failure already failed the same way.
         if !detail.owner_approved
-            && crate::schedule::job_paused(&self.pool, &problem.job_id).await?.is_some()
+            && crate::schedule::job_paused(&self.pool, &problem.job_id)
+                .await?
+                .is_some()
         {
             return Ok(None);
         }
@@ -1647,7 +1747,14 @@ impl Remediator {
         let attempt = uuid::Uuid::new_v4().to_string();
         detail.attempt = Some(attempt.clone());
         // The budget is spent before the rerun, so a crash mid-run cannot rerun forever.
-        let spent = spend_attempt(&self.pool, id, &problem.status, &problem.detail, &detail.encode()?).await?;
+        let spent = spend_attempt(
+            &self.pool,
+            id,
+            &problem.status,
+            &problem.detail,
+            &detail.encode()?,
+        )
+        .await?;
         if spent {
             *claim = Some(attempt.clone());
         } else {
@@ -1840,7 +1947,14 @@ pub fn make_lane(
     let done = if publishing(job, payload) {
         format!("file \".omo/cron-fix/{key}.ready\"")
     } else {
-        let argv = ["ferryx-cli", "hub", "cron", "run-now", job.as_str(), "--json"];
+        let argv = [
+            "ferryx-cli",
+            "hub",
+            "cron",
+            "run-now",
+            job.as_str(),
+            "--json",
+        ];
         format!(
             "command {}",
             serde_json::to_string(&argv).map_err(|error| HubError::message(error.to_string()))?
@@ -1873,7 +1987,11 @@ pub fn make_lane(
     Ok(LaneRequest {
         problem: problem.id,
         job: job.clone(),
-        job_name: payload.get("name").and_then(Value::as_str).unwrap_or(job).to_owned(),
+        job_name: payload
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(job)
+            .to_owned(),
         publishes: publishing(job, payload),
         key: key.into(),
         title: format!("Cron fix: {job}"),
@@ -1958,7 +2076,8 @@ impl Runtime for HubRuntime {
         // restart): the slot is reserved in the same transaction that inserts the lane, so two
         // callers never both launch. A second problem waits for the live lane to settle.
         let done_signals = match crate::lanes::signals::parse_signals(&request.done) {
-            Ok(signals) => serde_json::to_string(&signals).map_err(|error| HubError::message(error.to_string()))?,
+            Ok(signals) => serde_json::to_string(&signals)
+                .map_err(|error| HubError::message(error.to_string()))?,
             Err(error) => return Err(HubError::message(error.to_string())),
         };
         let reserved = crate::lanes::state::insert_lane_sole_live(
@@ -1988,7 +2107,8 @@ impl Runtime for HubRuntime {
             &request.key,
             &request.lead,
             "question",
-            &json!({"lane": request.key, "brief": brief, "action": "cron remediation lane queued"}).to_string(),
+            &json!({"lane": request.key, "brief": brief, "action": "cron remediation lane queued"})
+                .to_string(),
         )
         .await?;
         Ok(())
@@ -2032,7 +2152,9 @@ impl Runtime for HubRuntime {
 
     async fn quota_check(&self) -> Result<Value> {
         let Some(url) = self.quota_url.as_deref() else {
-            return Err(HubError::message(format!("no quota endpoint configured ({QUOTA_URL_ENV})")));
+            return Err(HubError::message(format!(
+                "no quota endpoint configured ({QUOTA_URL_ENV})"
+            )));
         };
         #[cfg(any(feature = "hub-slack", feature = "hub-voice"))]
         {
@@ -2041,9 +2163,7 @@ impl Runtime for HubRuntime {
                 .timeout(std::time::Duration::from_secs(10))
                 .send()
                 .await
-                .map_err(|error| {
-                    HubError::message(format!("quota check failed: {error}"))
-                })?;
+                .map_err(|error| HubError::message(format!("quota check failed: {error}")))?;
             let status = response.status().as_u16();
             let body = response
                 .text()
@@ -2088,11 +2208,15 @@ impl Runtime for HubRuntime {
     async fn outcome(&self, problem: &Problem, message: &str) -> Result<()> {
         // Told when the owner was asked about this problem: its job's item, or its environment
         // fault's item.
-        let notified: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM delivery_obligations WHERE id = ?)",
-        ).bind(format!("{}{}", crate::owner_alert::OBLIGATION_PREFIX,
-            owner_item_id(problem)))
-            .fetch_one(&self.pool).await?;
+        let notified: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM delivery_obligations WHERE id = ?)")
+                .bind(format!(
+                    "{}{}",
+                    crate::owner_alert::OBLIGATION_PREFIX,
+                    owner_item_id(problem)
+                ))
+                .fetch_one(&self.pool)
+                .await?;
         if !notified && !Detail::parse(&problem.detail).owner_approved {
             // A verified automatic repair is evidence, not a new demand for owner attention.
             return queue_outcome(&self.pool, problem.id, &problem.job_id, message).await;
@@ -2113,9 +2237,20 @@ impl Runtime for HubRuntime {
         true
     }
 
-    async fn owner_notice_obligated(&self, problem: &Problem, message: &str, obligation: &str) -> Result<()> {
-        self.post(problem, message, self.owner_session.as_deref(), false, Some(obligation))
-            .await
+    async fn owner_notice_obligated(
+        &self,
+        problem: &Problem,
+        message: &str,
+        obligation: &str,
+    ) -> Result<()> {
+        self.post(
+            problem,
+            message,
+            self.owner_session.as_deref(),
+            false,
+            Some(obligation),
+        )
+        .await
     }
 }
 
@@ -2126,10 +2261,16 @@ async fn write_pending_obligation(
     _notice: &str,
     _now: &str,
 ) -> Result<()> {
-    Err(HubError::message("owner-alert obligations require a report-gated runtime"))
+    Err(HubError::message(
+        "owner-alert obligations require a report-gated runtime",
+    ))
 }
 
-pub fn remediation_report(problem: &Problem, message: &str, recovered: bool) -> crate::report_gate::Report {
+pub fn remediation_report(
+    problem: &Problem,
+    message: &str,
+    recovered: bool,
+) -> crate::report_gate::Report {
     let detail = Detail::parse(&problem.detail);
     // An environment fault episode is one topic and one incident for every job it fails; any
     // other notice is its job's topic and its failing run's incident.
@@ -2149,27 +2290,53 @@ pub fn remediation_report(problem: &Problem, message: &str, recovered: bool) -> 
     let state = match (&environment, recovered) {
         (Some(_), _) => format!(
             "{}:{}",
-            if recovered { "recovered" } else { "needs_owner" },
+            if recovered {
+                "recovered"
+            } else {
+                "needs_owner"
+            },
             incident.as_deref().unwrap_or_default()
         ),
-        (None, true) => format!("recovered:{}", crate::schedule::problem_signature(&problem.kind, &detail.cause)),
+        (None, true) => format!(
+            "recovered:{}",
+            crate::schedule::problem_signature(&problem.kind, &detail.cause)
+        ),
         (None, false) => {
-            let ask: Vec<&str> = message.lines().next().unwrap_or_default().splitn(3, ": ").take(2).collect();
+            let ask: Vec<&str> = message
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .splitn(3, ": ")
+                .take(2)
+                .collect();
             format!("needs_owner:{}", ask.join(": ").trim())
         }
     };
     let body = if recovered {
-        text("요청한 크론 복구 결과를 확인했습니다.", "The cron recovery result is confirmed.")
+        text(
+            "요청한 크론 복구 결과를 확인했습니다.",
+            "The cron recovery result is confirmed.",
+        )
     } else {
-        text("크론을 재개하려면 확인이 필요합니다.", "A cron job needs you before it can resume.")
+        text(
+            "크론을 재개하려면 확인이 필요합니다.",
+            "A cron job needs you before it can resume.",
+        )
     };
     crate::report_gate::Report::new(
-        uuid::Uuid::new_v4().to_string(), "cron", topic,
-        if recovered { crate::report_gate::Salience::Result } else { crate::report_gate::Salience::Action },
+        uuid::Uuid::new_v4().to_string(),
+        "cron",
+        topic,
+        if recovered {
+            crate::report_gate::Salience::Result
+        } else {
+            crate::report_gate::Salience::Action
+        },
         body,
-    ).with_state(&state)
-        .with_quote(redact_token(&scrub(message)))
-        .with_incident(incident)
+    )
+    .with_state(&state)
+    .with_quote(redact_token(&scrub(message)))
+    .with_incident(incident)
 }
 
 /// A verified recovery ends the job's open ask: its next failure is news again even when it asks
@@ -2186,22 +2353,30 @@ impl HubRuntime {
     /// Queues `message` through the report gate. `obligation` is written in the gate's transaction:
     /// 'pending' with the report bound when sent, 'suppressed' when the gate drops it. With no
     /// owner session nothing is written, so the owner-alert sweep still owns the item.
-    async fn post(&self, problem: &Problem, message: &str, target: Option<&str>, recovered: bool, obligation: Option<&str>) -> Result<()> {
+    async fn post(
+        &self,
+        problem: &Problem,
+        message: &str,
+        target: Option<&str>,
+        recovered: bool,
+        obligation: Option<&str>,
+    ) -> Result<()> {
         queue_outcome(&self.pool, problem.id, &problem.job_id, message).await?;
         let Some(owner) = target else {
             return Ok(());
         };
         let message = redact_token(&scrub(message));
         let report = remediation_report(problem, &message, recovered);
-        let (_, queued) = crate::report_gate::queue_delivery(&self.pool, owner, &report, false, &message, obligation).await?;
-        let Some(outbox_id) = queued.filter(|_| self.transport) else { return Ok(()); };
-        let posted = crate::chat::reply::deliver_stored_posted(
-            &self.pool,
-            outbox_id,
-            owner,
-            &message,
+        let (_, queued) = crate::report_gate::queue_delivery(
+            &self.pool, owner, &report, false, &message, obligation,
         )
         .await?;
+        let Some(outbox_id) = queued.filter(|_| self.transport) else {
+            return Ok(());
+        };
+        let posted =
+            crate::chat::reply::deliver_stored_posted(&self.pool, outbox_id, owner, &message)
+                .await?;
         if let Some(posted) = posted {
             crate::report_feedback::posted_from_outbox(&self.pool, outbox_id, &posted).await?;
             sqlx::query("UPDATE cron_remediation_outcomes SET delivered_at = ? WHERE problem_id = ? AND message = ?")
@@ -2285,14 +2460,19 @@ pub async fn acknowledge_digest(pool: &SqlitePool) -> Result<()> {
 /// True when a script bug's fix becomes a supervisor goal: the installation has its one owner
 /// to admit it for. Otherwise the remediation lane path runs.
 pub async fn goal_intake(pool: &SqlitePool) -> Result<bool> {
-    Ok(crate::supervisor::admission::installation_owner(pool).await.is_ok())
+    Ok(crate::supervisor::admission::installation_owner(pool)
+        .await
+        .is_ok())
 }
 
 /// True when `cwd` is inside a git checkout: it or an ancestor holds `.git` (a directory, or
 /// the file of a linked worktree).
 async fn is_git_checkout(cwd: &Path) -> bool {
     for dir in cwd.ancestors() {
-        if tokio::fs::try_exists(dir.join(".git")).await.unwrap_or(false) {
+        if tokio::fs::try_exists(dir.join(".git"))
+            .await
+            .unwrap_or(false)
+        {
             return true;
         }
     }
@@ -2363,7 +2543,9 @@ pub async fn open_goal(
     };
     let mut holds = Vec::new();
     if !is_git_checkout(&request.cwd).await {
-        holds.push(format!("{CRON_CWD_NOT_GIT}: the job's working directory {cwd} is not a git checkout"));
+        holds.push(format!(
+            "{CRON_CWD_NOT_GIT}: the job's working directory {cwd} is not a git checkout"
+        ));
     }
     if let Some(median) = median_run_secs(pool, &request.job).await? {
         if median > VERIFY_MAX_MEDIAN_SECS {
@@ -2461,7 +2643,9 @@ pub async fn publish_hold(pool: &SqlitePool, lane_key: &str) -> Result<Option<St
         return Ok(None);
     };
     // A job deleted since keeps no publishing flag of its own; its id may still name one.
-    let payload = job_payload(pool, &problem.job_id).await.unwrap_or(Value::Null);
+    let payload = job_payload(pool, &problem.job_id)
+        .await
+        .unwrap_or(Value::Null);
     if !publishing(&problem.job_id, &payload) || problem.status == "fixed" {
         return Ok(None);
     }
@@ -2484,10 +2668,17 @@ async fn release_publish_hold(
     let Some((goal_id, _, state, detail)) = goal_of_lane(pool, lane).await? else {
         return Ok(());
     };
-    if state != "awaiting_owner" || !detail.as_deref().is_some_and(|detail| detail.starts_with(CRON_PUBLISH_APPROVAL)) {
+    if state != "awaiting_owner"
+        || !detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with(CRON_PUBLISH_APPROVAL))
+    {
         return Ok(());
     }
-    let Some(goal) = crate::supervisor::goal_of(pool, &goal_id).await.map_err(supervisor_error)? else {
+    let Some(goal) = crate::supervisor::goal_of(pool, &goal_id)
+        .await
+        .map_err(supervisor_error)?
+    else {
         return Ok(());
     };
     crate::supervisor::request::approve_goal(pool, rt, &goal, "ferryx hub cron approve-rerun")
@@ -2516,7 +2707,13 @@ pub async fn follow_goals(pool: &SqlitePool) -> Result<usize> {
         let mut detail = Detail::parse(&stored);
         let next = match state.as_str() {
             "completed" => "fixed",
-            "cancelled" if goal_detail.as_deref().is_some_and(|d| d.starts_with(crate::supervisor::request::OWNER_CANCELLED)) => "ignored",
+            "cancelled"
+                if goal_detail.as_deref().is_some_and(|d| {
+                    d.starts_with(crate::supervisor::request::OWNER_CANCELLED)
+                }) =>
+            {
+                "ignored"
+            }
             "cancelled" => continue,
             "awaiting_owner" | "degraded" => {
                 if detail.owner_approved {
@@ -2527,7 +2724,9 @@ pub async fn follow_goals(pool: &SqlitePool) -> Result<usize> {
             _ => "remediating",
         };
         let goal_note = format!("goal {state}: {}", goal_detail.as_deref().unwrap_or(""));
-        if next == status && (next != "needs_owner" || detail.evidence.as_deref() == Some(goal_note.as_str())) {
+        if next == status
+            && (next != "needs_owner" || detail.evidence.as_deref() == Some(goal_note.as_str()))
+        {
             continue;
         }
         if next == "needs_owner" {
@@ -2566,11 +2765,24 @@ async fn cancel_recovered(
     if matches!(state.as_str(), "completed" | "cancelled") {
         return Ok(());
     }
-    let Some(goal) = crate::supervisor::goal_of(pool, &goal_id).await.map_err(supervisor_error)? else {
+    let Some(goal) = crate::supervisor::goal_of(pool, &goal_id)
+        .await
+        .map_err(supervisor_error)?
+    else {
         return Ok(());
     };
-    let detail = format!("{CRON_RECOVERED}: job {job} succeeded on its own (run started by {started_by})");
-    match crate::supervisor::request::cancel_goal(pool, rt, &goal, revision, &detail, crate::sessions::live::control()).await {
+    let detail =
+        format!("{CRON_RECOVERED}: job {job} succeeded on its own (run started by {started_by})");
+    match crate::supervisor::request::cancel_goal(
+        pool,
+        rt,
+        &goal,
+        revision,
+        &detail,
+        crate::sessions::live::control(),
+    )
+    .await
+    {
         Ok(stop) => {
             tracing::info!(goal = %goal_id, job, %stop, "cron goal cancelled: the job recovered on its own");
             Ok(())
@@ -2585,19 +2797,27 @@ async fn cancel_recovered(
 
 /// Who started the clean run that settled `job`: run `run_id`, else the job's latest succeeded
 /// run. `None` when the row records no caller (a run from before migration 0074).
-async fn clean_run_starter(pool: &SqlitePool, job: &str, run_id: Option<&str>) -> Result<Option<String>> {
+async fn clean_run_starter(
+    pool: &SqlitePool,
+    job: &str,
+    run_id: Option<&str>,
+) -> Result<Option<String>> {
     let starter: Option<Option<String>> = match run_id {
-        Some(run) => sqlx::query_scalar("SELECT started_by FROM cron_runs WHERE id = ?")
-            .bind(run)
-            .fetch_optional(pool)
-            .await?,
-        None => sqlx::query_scalar(
-            "SELECT started_by FROM cron_runs WHERE job_id = ? AND status = 'succeeded'
+        Some(run) => {
+            sqlx::query_scalar("SELECT started_by FROM cron_runs WHERE id = ?")
+                .bind(run)
+                .fetch_optional(pool)
+                .await?
+        }
+        None => {
+            sqlx::query_scalar(
+                "SELECT started_by FROM cron_runs WHERE job_id = ? AND status = 'succeeded'
               ORDER BY julianday(finished_at) DESC, rowid DESC LIMIT 1",
-        )
-        .bind(job)
-        .fetch_optional(pool)
-        .await?,
+            )
+            .bind(job)
+            .fetch_optional(pool)
+            .await?
+        }
     };
     Ok(starter.flatten())
 }
@@ -2627,7 +2847,8 @@ pub async fn reconcile_fixed(
         let starter = clean_run_starter(pool, job, run_id).await?;
         for (lane, goal_id) in owned {
             let own_verifier = format!("{}{goal_id}", crate::schedule::STARTED_BY_VERIFIER_PREFIX);
-            if matches!(starter.as_deref(), Some(by) if by == own_verifier || by == crate::schedule::STARTED_BY_REMEDIATION) {
+            if matches!(starter.as_deref(), Some(by) if by == own_verifier || by == crate::schedule::STARTED_BY_REMEDIATION)
+            {
                 continue;
             }
             let verified: bool = sqlx::query_scalar(
@@ -2638,7 +2859,14 @@ pub async fn reconcile_fixed(
             .fetch_one(pool)
             .await?;
             if !verified {
-                cancel_recovered(pool, rt, &lane, job, starter.as_deref().unwrap_or("an unrecorded caller")).await?;
+                cancel_recovered(
+                    pool,
+                    rt,
+                    &lane,
+                    job,
+                    starter.as_deref().unwrap_or("an unrecorded caller"),
+                )
+                .await?;
             }
         }
     }
@@ -2709,8 +2937,8 @@ pub async fn dispatch_once(pool: &SqlitePool, remediator: &Remediator) -> Result
             }
             Err(error) => {
                 if sibling_claim_busy(&error) {
-                    let release_at = (chrono::Utc::now() + chrono::TimeDelta::seconds(30))
-                        .to_rfc3339();
+                    let release_at =
+                        (chrono::Utc::now() + chrono::TimeDelta::seconds(30)).to_rfc3339();
                     sqlx::query("UPDATE lane_events SET release_at = ? WHERE id = ? AND delivered_at IS NULL")
                         .bind(release_at)
                         .bind(id)
@@ -2784,17 +3012,34 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_nonrecording_runtime_cannot_commit_a_bare_pending_obligation() {
-        let (pool, id) = seeded("collect", json!({"command":"collect-projects"}), "LOGIN_FAILED").await;
+        let (pool, id) = seeded(
+            "collect",
+            json!({"command":"collect-projects"}),
+            "LOGIN_FAILED",
+        )
+        .await;
         let runtime = Arc::new(Fake::default());
         assert!(!runtime.records_obligations());
-        let r = Remediator { pool: pool.clone(), judge: Judge::forced("unused"), runtime: runtime.clone() };
+        let r = Remediator {
+            pool: pool.clone(),
+            judge: Judge::forced("unused"),
+            runtime: runtime.clone(),
+        };
         let problem = problem(&pool, id).await.unwrap().unwrap();
         assert!(matches!(
-            r.needs_owner(&problem, &Outcome::Unverified("no collection result".into()), None).await,
+            r.needs_owner(
+                &problem,
+                &Outcome::Unverified("no collection result".into()),
+                None
+            )
+            .await,
             Err(HubError::Message(_))
         ));
-        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM delivery_obligations WHERE state = 'pending'")
-            .fetch_one(&pool).await.unwrap();
+        let pending: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM delivery_obligations WHERE state = 'pending'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(pending, 0);
         assert!(runtime.outcomes.lock().unwrap().is_empty());
     }

@@ -35,18 +35,41 @@ pub const COMPRESS_STEP_INTERVAL: Duration = Duration::from_millis(1);
 pub const EXIT_DRAIN: Duration = Duration::from_millis(250);
 
 pub enum Event {
-    Request { conn: ConnHandle, request_id: u64, message: Message },
-    ConnClosed { conn_id: u64 },
+    Request {
+        conn: ConnHandle,
+        request_id: u64,
+        message: Message,
+    },
+    ConnClosed {
+        conn_id: u64,
+    },
     PtyOutput(Vec<u8>),
     PtyEof,
     Written(usize),
     WriteFailed,
     ChildExited(ExitInfo),
     DrainDone,
-    BudgetAvailable { subscription_id: u64, request_seq: u64, reservation_id: u64 },
-    FrameWritten { subscription_id: u64, reservation_id: u64, snapshot_id: u64, last: bool },
-    Released { subscription_id: u64, reservation_id: u64, snapshot_id: u64 },
-    Deadline { subscription_id: u64, reservation_id: u64, snapshot_id: u64 },
+    BudgetAvailable {
+        subscription_id: u64,
+        request_seq: u64,
+        reservation_id: u64,
+    },
+    FrameWritten {
+        subscription_id: u64,
+        reservation_id: u64,
+        snapshot_id: u64,
+        last: bool,
+    },
+    Released {
+        subscription_id: u64,
+        reservation_id: u64,
+        snapshot_id: u64,
+    },
+    Deadline {
+        subscription_id: u64,
+        reservation_id: u64,
+        snapshot_id: u64,
+    },
     Flush,
     /// The session's single idle compression timer fired.
     Compress,
@@ -101,7 +124,9 @@ impl CompressTimer {
         if !self.stepping {
             let due = last_output + COMPRESS_IDLE_DELAY;
             if now < due {
-                return self.start(due - now).map_or(CompressFire::Idle, CompressFire::Wait);
+                return self
+                    .start(due - now)
+                    .map_or(CompressFire::Idle, CompressFire::Wait);
             }
         }
         CompressFire::Step
@@ -212,7 +237,20 @@ pub struct Session {
 }
 
 pub fn start(parts: SessionParts) {
-    let SessionParts { id, incarnation, creation_op, cols, rows, master, reader, writer, tx, rx, gate, host } = parts;
+    let SessionParts {
+        id,
+        incarnation,
+        creation_op,
+        cols,
+        rows,
+        master,
+        reader,
+        writer,
+        tx,
+        rx,
+        gate,
+        host,
+    } = parts;
     let (cols, rows) = normalize_size(cols, rows);
 
     let (writer_tx, writer_rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -245,7 +283,10 @@ pub fn start(parts: SessionParts) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     read_gate.acquire(n);
-                    if read_events.send(Event::PtyOutput(buf[..n].to_vec())).is_err() {
+                    if read_events
+                        .send(Event::PtyOutput(buf[..n].to_vec()))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -291,7 +332,10 @@ pub fn exit_info_from(status: &portable_pty::ExitStatus) -> ExitInfo {
     });
     #[cfg(not(unix))]
     let posix_signal = None;
-    ExitInfo { exit_code: Some(status.exit_code() as i32), posix_signal }
+    ExitInfo {
+        exit_code: Some(status.exit_code() as i32),
+        posix_signal,
+    }
 }
 
 fn empty_delta() -> Delta {
@@ -360,7 +404,11 @@ impl Session {
 
     fn on_event(&mut self, ev: Event) {
         match ev {
-            Event::Request { conn, request_id, message } => self.on_request(conn, request_id, message),
+            Event::Request {
+                conn,
+                request_id,
+                message,
+            } => self.on_request(conn, request_id, message),
             Event::ConnClosed { conn_id } => self.on_conn_closed(conn_id),
             Event::PtyOutput(bytes) => {
                 self.gate.release(bytes.len());
@@ -373,7 +421,15 @@ impl Session {
             Event::Written(n) => {
                 self.write_inflight = false;
                 if let Some(ack) = self.ledger.on_written(n) {
-                    self.send_holder(ack.holder, Message::InputAck(InputAck { client_instance_id: Uuid(ack.holder), epoch: ack.epoch, accepted: ack.accepted, committed: ack.committed }));
+                    self.send_holder(
+                        ack.holder,
+                        Message::InputAck(InputAck {
+                            client_instance_id: Uuid(ack.holder),
+                            epoch: ack.epoch,
+                            accepted: ack.accepted,
+                            committed: ack.committed,
+                        }),
+                    );
                 }
                 self.pump_write();
             }
@@ -390,36 +446,63 @@ impl Session {
                 });
             }
             Event::DrainDone => self.finish_child(None),
-            Event::BudgetAvailable { subscription_id, request_seq, reservation_id } => {
+            Event::BudgetAvailable {
+                subscription_id,
+                request_seq,
+                reservation_id,
+            } => {
                 let now = self.host.now_ms();
                 let mut fx = Vec::new();
                 match self.subs.get_mut(&subscription_id) {
-                    Some(sub) => sub.s.on_budget_available(request_seq, reservation_id, self.revision, now, &mut fx),
+                    Some(sub) => sub.s.on_budget_available(
+                        request_seq,
+                        reservation_id,
+                        self.revision,
+                        now,
+                        &mut fx,
+                    ),
                     None => self.host.return_reservation(reservation_id),
                 }
                 self.apply(subscription_id, fx, None);
             }
-            Event::FrameWritten { subscription_id, reservation_id, snapshot_id, last } => {
+            Event::FrameWritten {
+                subscription_id,
+                reservation_id,
+                snapshot_id,
+                last,
+            } => {
                 let mut fx = Vec::new();
                 if let Some(sub) = self.subs.get_mut(&subscription_id) {
-                    sub.s.on_frame_written(reservation_id, snapshot_id, last, &mut fx);
+                    sub.s
+                        .on_frame_written(reservation_id, snapshot_id, last, &mut fx);
                 }
                 self.apply(subscription_id, fx, None);
             }
-            Event::Released { subscription_id, reservation_id, snapshot_id } => {
+            Event::Released {
+                subscription_id,
+                reservation_id,
+                snapshot_id,
+            } => {
                 let mut fx = Vec::new();
                 if let Some(sub) = self.subs.get_mut(&subscription_id) {
-                    sub.s.on_buffer_released(reservation_id, snapshot_id, &mut fx);
+                    sub.s
+                        .on_buffer_released(reservation_id, snapshot_id, &mut fx);
                 }
                 self.apply(subscription_id, fx, None);
             }
-            Event::Deadline { subscription_id, reservation_id, snapshot_id } => {
+            Event::Deadline {
+                subscription_id,
+                reservation_id,
+                snapshot_id,
+            } => {
                 let mut fx = Vec::new();
                 let conn = self.subs.get(&subscription_id).map(|s| s.conn.clone());
                 if let Some(sub) = self.subs.get_mut(&subscription_id) {
                     sub.s.on_deadline(reservation_id, snapshot_id, &mut fx);
                 }
-                let slow = fx.iter().any(|e| matches!(e, Effect::CloseSlowConsumer { .. }));
+                let slow = fx
+                    .iter()
+                    .any(|e| matches!(e, Effect::CloseSlowConsumer { .. }));
                 self.apply(subscription_id, fx, None);
                 if let (true, Some(conn)) = (slow, conn) {
                     conn.outbox.close();
@@ -466,15 +549,26 @@ impl Session {
     }
 
     fn frame(&self, request_id: u64, flags: u16, message: Message) -> Vec<u8> {
-        Frame { session_id: self.id, request_id, flags, message }.encode()
+        Frame {
+            session_id: self.id,
+            request_id,
+            flags,
+            message,
+        }
+        .encode()
     }
 
     fn reply(&self, conn: &ConnHandle, request_id: u64, m: Message) {
-        conn.outbox.push_frame(self.frame(request_id, FLAG_RESPONSE, m));
+        conn.outbox
+            .push_frame(self.frame(request_id, FLAG_RESPONSE, m));
     }
 
     fn reply_err(&self, conn: &ConnHandle, request_id: u64, d: ErrorDetail, text: &str) {
-        conn.outbox.push_frame(self.frame(request_id, FLAG_RESPONSE | FLAG_ERROR, Message::Error(d.to_frame(text))));
+        conn.outbox.push_frame(self.frame(
+            request_id,
+            FLAG_RESPONSE | FLAG_ERROR,
+            Message::Error(d.to_frame(text)),
+        ));
     }
 
     fn event_to(&self, conn: &ConnHandle, m: Message) {
@@ -489,7 +583,12 @@ impl Session {
 
     fn on_conn_closed(&mut self, conn_id: u64) {
         self.holders.retain(|_, c| c.id != conn_id);
-        let ids: Vec<u64> = self.subs.iter().filter(|(_, s)| s.conn.id == conn_id).map(|(id, _)| *id).collect();
+        let ids: Vec<u64> = self
+            .subs
+            .iter()
+            .filter(|(_, s)| s.conn.id == conn_id)
+            .map(|(id, _)| *id)
+            .collect();
         for id in ids {
             let mut fx = Vec::new();
             if let Some(sub) = self.subs.get_mut(&id) {
@@ -583,7 +682,9 @@ impl Session {
         if self.exit.is_some() {
             return;
         }
-        let Some(info) = info.or_else(|| self.pending_exit.clone()) else { return };
+        let Some(info) = info.or_else(|| self.pending_exit.clone()) else {
+            return;
+        };
         self.exit = Some(info.clone());
         self.term.set_exit(info.clone());
         self.ledger.on_dead();
@@ -599,7 +700,12 @@ impl Session {
             exit_code: info.exit_code,
             posix_signal: info.posix_signal,
             table_revision,
-            pending_dropped_by_epoch: self.ledger.pending_dropped_by_epoch().into_iter().take(128).collect(),
+            pending_dropped_by_epoch: self
+                .ledger
+                .pending_dropped_by_epoch()
+                .into_iter()
+                .take(128)
+                .collect(),
         });
         for conn in self.host.connections() {
             self.event_to(&conn, msg.clone());
@@ -625,25 +731,57 @@ impl Session {
                         self.event_to(&sub.conn, Message::Delta(d));
                     }
                 }
-                Effect::RequestReservation { subscription_id, request_seq } => {
-                    self.host.request_reservation(RequestKey { session: self.id.0, subscription_id, request_seq });
+                Effect::RequestReservation {
+                    subscription_id,
+                    request_seq,
+                } => {
+                    self.host.request_reservation(RequestKey {
+                        session: self.id.0,
+                        subscription_id,
+                        request_seq,
+                    });
                 }
-                Effect::CancelRequest { subscription_id, request_seq } => {
-                    self.host.cancel_reservation(RequestKey { session: self.id.0, subscription_id, request_seq });
+                Effect::CancelRequest {
+                    subscription_id,
+                    request_seq,
+                } => {
+                    self.host.cancel_reservation(RequestKey {
+                        session: self.id.0,
+                        subscription_id,
+                        request_seq,
+                    });
                 }
-                Effect::ReturnReservation { reservation_id } => self.host.return_reservation(reservation_id),
-                Effect::BuildSnapshot { subscription_id, snapshot_id, reservation_id } => self.build_snapshot(subscription_id, snapshot_id, reservation_id),
-                Effect::DropPending { subscription_id, snapshot_id } => {
+                Effect::ReturnReservation { reservation_id } => {
+                    self.host.return_reservation(reservation_id)
+                }
+                Effect::BuildSnapshot {
+                    subscription_id,
+                    snapshot_id,
+                    reservation_id,
+                } => self.build_snapshot(subscription_id, snapshot_id, reservation_id),
+                Effect::DropPending {
+                    subscription_id,
+                    snapshot_id,
+                } => {
                     if let Some(sub) = self.subs.get(&sub_id) {
                         sub.conn.outbox.drop_pending(subscription_id, snapshot_id);
                     }
                 }
-                Effect::ArmDeadline { subscription_id, reservation_id, snapshot_id, at_ms } => {
+                Effect::ArmDeadline {
+                    subscription_id,
+                    reservation_id,
+                    snapshot_id,
+                    at_ms,
+                } => {
                     let wait = Duration::from_millis(at_ms.saturating_sub(self.host.now_ms()));
                     let tx = self.tx.clone();
                     let handle = tokio::spawn(async move {
                         tokio::time::sleep(wait).await;
-                        let _ = tx.send(Event::Deadline { subscription_id, reservation_id, snapshot_id });
+                        let _ = tx.send(Event::Deadline {
+                            subscription_id,
+                            reservation_id,
+                            snapshot_id,
+                        });
                     });
                     if let Some(sub) = self.subs.get_mut(&sub_id) {
                         if let Some(old) = sub.deadline.replace(handle) {
@@ -660,13 +798,21 @@ impl Session {
                 }
                 Effect::CloseSlowConsumer { subscription_id } => {
                     if let Some(sub) = self.subs.get(&sub_id) {
-                        let frame = ErrorDetail::SlowConsumer { subscription_id }.to_frame("subscription closed: slow consumer");
-                        sub.conn.outbox.push_frame(self.frame(0, FLAG_EVENT | FLAG_ERROR, Message::Error(frame)));
+                        let frame = ErrorDetail::SlowConsumer { subscription_id }
+                            .to_frame("subscription closed: slow consumer");
+                        sub.conn.outbox.push_frame(self.frame(
+                            0,
+                            FLAG_EVENT | FLAG_ERROR,
+                            Message::Error(frame),
+                        ));
                     }
                 }
             }
         }
-        let reap = self.subs.get(&sub_id).is_some_and(|s| s.s.is_closed() && s.s.unreturned.is_empty());
+        let reap = self
+            .subs
+            .get(&sub_id)
+            .is_some_and(|s| s.s.is_closed() && s.s.unreturned.is_empty());
         if reap {
             if let Some(sub) = self.subs.remove(&sub_id) {
                 if let Some(h) = sub.deadline {
@@ -682,11 +828,19 @@ impl Session {
         let next = self.term.next_ui_event_id();
         let revision = self.revision;
         let incarnation = self.incarnation;
-        let Some(sub) = self.subs.get_mut(&sub_id) else { return };
+        let Some(sub) = self.subs.get_mut(&sub_id) else {
+            return;
+        };
         let gap = sub.snapshots_built > 0 && next.saturating_sub(1) > sub.last_sent_event;
         sub.snapshots_built += 1;
         sub.last_sent_event = next.saturating_sub(1);
-        let body = Body { revision, state_digest: digest, next_ui_event_id: next, ui_event_gap: gap, state };
+        let body = Body {
+            revision,
+            state_digest: digest,
+            next_ui_event_id: next,
+            ui_event_gap: gap,
+            state,
+        };
         let mut enc = Vec::new();
         body.enc(&mut enc);
         let payloads: Vec<SnapshotPayload> = if enc.len() <= SNAPSHOT_CHUNK {
@@ -695,7 +849,12 @@ impl Session {
             let total = enc.len().div_ceil(SNAPSHOT_CHUNK) as u32;
             enc.chunks(SNAPSHOT_CHUNK)
                 .enumerate()
-                .map(|(i, c)| SnapshotPayload::Chunk { index: i as u32, total, total_len: enc.len() as u32, bytes: fxsh::Bytes(c.to_vec()) })
+                .map(|(i, c)| SnapshotPayload::Chunk {
+                    index: i as u32,
+                    total,
+                    total_len: enc.len() as u32,
+                    bytes: fxsh::Bytes(c.to_vec()),
+                })
                 .collect()
         };
         let n = payloads.len();
@@ -706,9 +865,21 @@ impl Session {
                 session_id: session,
                 request_id: 0,
                 flags: FLAG_EVENT,
-                message: Message::SnapshotFrame(SnapshotFrame { subscription_id: sub_id, session_incarnation: incarnation, snapshot_id, payload }),
+                message: Message::SnapshotFrame(SnapshotFrame {
+                    subscription_id: sub_id,
+                    session_incarnation: incarnation,
+                    snapshot_id,
+                    payload,
+                }),
             };
-            sub_conn.outbox.push_snap(SnapItem { subscription_id: sub_id, reservation_id, snapshot_id, session: self.tx.clone(), bytes: frame.encode(), last: i + 1 == n });
+            sub_conn.outbox.push_snap(SnapItem {
+                subscription_id: sub_id,
+                reservation_id,
+                snapshot_id,
+                session: self.tx.clone(),
+                bytes: frame.encode(),
+                last: i + 1 == n,
+            });
         }
     }
 
@@ -719,8 +890,23 @@ impl Session {
             Message::Reclaim(r) => self.reclaim(conn, rid, r),
             Message::WriteInput(w) => self.write_input(conn, rid, w),
             Message::GetEpochState(g) => match self.ledger.epoch_state(g.epoch) {
-                Some((fa, c, pd, fenced)) => self.reply(&conn, rid, Message::EpochState(EpochState { epoch: g.epoch, final_accepted: fa, committed: c, pending_dropped: pd, fenced })),
-                None => self.reply_err(&conn, rid, ErrorDetail::EpochUnknown { epoch: g.epoch }, "epoch unknown"),
+                Some((fa, c, pd, fenced)) => self.reply(
+                    &conn,
+                    rid,
+                    Message::EpochState(EpochState {
+                        epoch: g.epoch,
+                        final_accepted: fa,
+                        committed: c,
+                        pending_dropped: pd,
+                        fenced,
+                    }),
+                ),
+                None => self.reply_err(
+                    &conn,
+                    rid,
+                    ErrorDetail::EpochUnknown { epoch: g.epoch },
+                    "epoch unknown",
+                ),
             },
             Message::Resize(r) => self.do_resize(conn, rid, r),
             Message::Subscribe(s) => self.subscribe(conn, rid, s),
@@ -758,13 +944,25 @@ impl Session {
                     rows: self.term.replica.rows,
                     child_running: self.exit.is_none(),
                     exit_info: self.exit.clone(),
-                    pending_dropped_by_epoch: self.ledger.pending_dropped_by_epoch().into_iter().take(128).collect(),
+                    pending_dropped_by_epoch: self
+                        .ledger
+                        .pending_dropped_by_epoch()
+                        .into_iter()
+                        .take(128)
+                        .collect(),
                     vt_replies_dropped: self.ledger.vt_replies_dropped,
                     creation_operation_id: self.creation_op.clone(),
                 };
                 self.reply(&conn, rid, Message::SessionState(state));
             }
-            other => self.reply_err(&conn, rid, ErrorDetail::UnknownCommand { command: other.command() }, "not a session command"),
+            other => self.reply_err(
+                &conn,
+                rid,
+                ErrorDetail::UnknownCommand {
+                    command: other.command(),
+                },
+                "not a session command",
+            ),
         }
     }
 
@@ -778,13 +976,46 @@ impl Session {
                 }
                 match self.ledger.acquire(who) {
                     Ok(g) => {
-                        let prior = g.prior.map(|(epoch, final_accepted, committed)| PriorEpoch { epoch, final_accepted, committed });
-                        self.reply(&conn, rid, Message::LeaseGranted(LeaseGranted { client_instance_id: a.client_instance_id, lease_request_id: a.lease_request_id, scope: Scope::Input, epoch: g.epoch, prior, resize_applied: None }));
+                        let prior = g
+                            .prior
+                            .map(|(epoch, final_accepted, committed)| PriorEpoch {
+                                epoch,
+                                final_accepted,
+                                committed,
+                            });
+                        self.reply(
+                            &conn,
+                            rid,
+                            Message::LeaseGranted(LeaseGranted {
+                                client_instance_id: a.client_instance_id,
+                                lease_request_id: a.lease_request_id,
+                                scope: Scope::Input,
+                                epoch: g.epoch,
+                                prior,
+                                resize_applied: None,
+                            }),
+                        );
                         if let Some(r) = g.revoked {
-                            self.send_holder(r.holder, Message::LeaseRevoked(LeaseRevoked { holder_instance_id: Uuid(r.holder), scope: Scope::Input, revoked_epoch: r.revoked_epoch, new_epoch: r.new_epoch }));
+                            self.send_holder(
+                                r.holder,
+                                Message::LeaseRevoked(LeaseRevoked {
+                                    holder_instance_id: Uuid(r.holder),
+                                    scope: Scope::Input,
+                                    revoked_epoch: r.revoked_epoch,
+                                    new_epoch: r.new_epoch,
+                                }),
+                            );
                         }
                     }
-                    Err(_) => self.reply_err(&conn, rid, ErrorDetail::LimitExceeded { limit_kind: 8, limit: MAX_UNWRITTEN_EPOCHS as u64 }, "too many epochs with unwritten input"),
+                    Err(_) => self.reply_err(
+                        &conn,
+                        rid,
+                        ErrorDetail::LimitExceeded {
+                            limit_kind: 8,
+                            limit: MAX_UNWRITTEN_EPOCHS as u64,
+                        },
+                        "too many epochs with unwritten input",
+                    ),
                 }
             }
             Scope::Resize => {
@@ -792,9 +1023,33 @@ impl Session {
                     return;
                 }
                 let (epoch, applied, revoked) = self.resize.acquire(who);
-                self.reply(&conn, rid, Message::LeaseGranted(LeaseGranted { client_instance_id: a.client_instance_id, lease_request_id: a.lease_request_id, scope: Scope::Resize, epoch, prior: None, resize_applied: Some(ResizeApplied { epoch: applied.epoch, seq: applied.seq, cols: applied.cols, rows: applied.rows }) }));
+                self.reply(
+                    &conn,
+                    rid,
+                    Message::LeaseGranted(LeaseGranted {
+                        client_instance_id: a.client_instance_id,
+                        lease_request_id: a.lease_request_id,
+                        scope: Scope::Resize,
+                        epoch,
+                        prior: None,
+                        resize_applied: Some(ResizeApplied {
+                            epoch: applied.epoch,
+                            seq: applied.seq,
+                            cols: applied.cols,
+                            rows: applied.rows,
+                        }),
+                    }),
+                );
                 if let Some((holder, prev_epoch)) = revoked {
-                    self.send_holder(holder, Message::LeaseRevoked(LeaseRevoked { holder_instance_id: Uuid(holder), scope: Scope::Resize, revoked_epoch: prev_epoch, new_epoch: epoch }));
+                    self.send_holder(
+                        holder,
+                        Message::LeaseRevoked(LeaseRevoked {
+                            holder_instance_id: Uuid(holder),
+                            scope: Scope::Resize,
+                            revoked_epoch: prev_epoch,
+                            new_epoch: epoch,
+                        }),
+                    );
                 }
             }
         }
@@ -812,20 +1067,45 @@ impl Session {
         }
         let (epoch, released, revokees) = match r.scope {
             Scope::Input => {
-                let epoch = if r.epoch == 0 { self.ledger.current_epoch() } else { r.epoch };
+                let epoch = if r.epoch == 0 {
+                    self.ledger.current_epoch()
+                } else {
+                    r.epoch
+                };
                 let (ok, rv) = self.ledger.release(who, r.epoch);
                 (epoch, ok, rv)
             }
             Scope::Resize => {
-                let epoch = if r.epoch == 0 { self.resize.current().0 } else { r.epoch };
+                let epoch = if r.epoch == 0 {
+                    self.resize.current().0
+                } else {
+                    r.epoch
+                };
                 let (ok, rv) = self.resize.release(who, r.epoch);
                 (epoch, ok, rv)
             }
         };
-        self.reply(&conn, rid, Message::LeaseReleased(LeaseReleased { client_instance_id: r.client_instance_id, lease_request_id: r.lease_request_id, scope: r.scope, epoch, released }));
+        self.reply(
+            &conn,
+            rid,
+            Message::LeaseReleased(LeaseReleased {
+                client_instance_id: r.client_instance_id,
+                lease_request_id: r.lease_request_id,
+                scope: r.scope,
+                epoch,
+                released,
+            }),
+        );
         if released {
             for h in revokees {
-                self.send_holder(h, Message::LeaseVacated(LeaseVacated { holder_instance_id: Uuid(h), scope: r.scope, epoch }));
+                self.send_holder(
+                    h,
+                    Message::LeaseVacated(LeaseVacated {
+                        holder_instance_id: Uuid(h),
+                        scope: r.scope,
+                        epoch,
+                    }),
+                );
             }
         }
     }
@@ -842,13 +1122,62 @@ impl Session {
         }
         let result = match r.scope {
             Scope::Input => match self.ledger.reclaim(who, r.epoch) {
-                Err(()) => return self.reply_err(&conn, rid, ErrorDetail::EpochUnknown { epoch: r.epoch }, "epoch unknown"),
-                Ok(Ok((accepted, committed))) => ReclaimResult { client_instance_id: r.client_instance_id, lease_request_id: r.lease_request_id, scope: r.scope, requested_epoch: r.epoch, ok: true, current_epoch: r.epoch, input: Some(InputProgress { accepted, committed }), input_final: None, resize: None },
-                Ok(Err((current, final_accepted, committed, pending_dropped))) => ReclaimResult { client_instance_id: r.client_instance_id, lease_request_id: r.lease_request_id, scope: r.scope, requested_epoch: r.epoch, ok: false, current_epoch: current, input: None, input_final: Some(InputFinal { final_accepted, committed, pending_dropped }), resize: None },
+                Err(()) => {
+                    return self.reply_err(
+                        &conn,
+                        rid,
+                        ErrorDetail::EpochUnknown { epoch: r.epoch },
+                        "epoch unknown",
+                    )
+                }
+                Ok(Ok((accepted, committed))) => ReclaimResult {
+                    client_instance_id: r.client_instance_id,
+                    lease_request_id: r.lease_request_id,
+                    scope: r.scope,
+                    requested_epoch: r.epoch,
+                    ok: true,
+                    current_epoch: r.epoch,
+                    input: Some(InputProgress {
+                        accepted,
+                        committed,
+                    }),
+                    input_final: None,
+                    resize: None,
+                },
+                Ok(Err((current, final_accepted, committed, pending_dropped))) => ReclaimResult {
+                    client_instance_id: r.client_instance_id,
+                    lease_request_id: r.lease_request_id,
+                    scope: r.scope,
+                    requested_epoch: r.epoch,
+                    ok: false,
+                    current_epoch: current,
+                    input: None,
+                    input_final: Some(InputFinal {
+                        final_accepted,
+                        committed,
+                        pending_dropped,
+                    }),
+                    resize: None,
+                },
             },
             Scope::Resize => {
                 let (ok, current, applied) = self.resize.reclaim(who, r.epoch);
-                ReclaimResult { client_instance_id: r.client_instance_id, lease_request_id: r.lease_request_id, scope: r.scope, requested_epoch: r.epoch, ok, current_epoch: current, input: None, input_final: None, resize: Some(ResizeApplied { epoch: applied.epoch, seq: applied.seq, cols: applied.cols, rows: applied.rows }) }
+                ReclaimResult {
+                    client_instance_id: r.client_instance_id,
+                    lease_request_id: r.lease_request_id,
+                    scope: r.scope,
+                    requested_epoch: r.epoch,
+                    ok,
+                    current_epoch: current,
+                    input: None,
+                    input_final: None,
+                    resize: Some(ResizeApplied {
+                        epoch: applied.epoch,
+                        seq: applied.seq,
+                        cols: applied.cols,
+                        rows: applied.rows,
+                    }),
+                }
             }
         };
         self.reply(&conn, rid, Message::ReclaimResult(result));
@@ -857,27 +1186,107 @@ impl Session {
     fn write_input(&mut self, conn: ConnHandle, rid: u64, w: WriteInput) {
         let who = w.client_instance_id.0;
         self.holders.insert(who, conn.clone());
-        match self.ledger.write(who, w.epoch, w.start, &w.bytes.0, w.crc32c) {
+        match self
+            .ledger
+            .write(who, w.epoch, w.start, &w.bytes.0, w.crc32c)
+        {
             Ok(ack) => {
-                self.reply(&conn, rid, Message::InputAck(InputAck { client_instance_id: w.client_instance_id, epoch: ack.epoch, accepted: ack.accepted, committed: ack.committed }));
+                self.reply(
+                    &conn,
+                    rid,
+                    Message::InputAck(InputAck {
+                        client_instance_id: w.client_instance_id,
+                        epoch: ack.epoch,
+                        accepted: ack.accepted,
+                        committed: ack.committed,
+                    }),
+                );
                 self.pump_write();
             }
             Err((err, revoke)) => {
                 let (detail, text) = match err {
-                    WriteError::StaleLease { current_epoch, epoch_final_accepted } => (ErrorDetail::StaleLease { scope: Scope::Input, current_epoch, epoch_final_accepted }, "stale input lease"),
-                    WriteError::TooLarge => (ErrorDetail::LimitExceeded { limit_kind: 7, limit: MAX_CHUNK as u64 }, "input chunk too large"),
-                    WriteError::CorruptFrame => (ErrorDetail::CorruptFrame, "input checksum mismatch"),
-                    WriteError::OffsetOverflow => (ErrorDetail::LimitExceeded { limit_kind: 6, limit: u64::MAX }, "input offset overflow"),
-                    WriteError::Gap { accepted } => (ErrorDetail::InputGap { accepted }, "input gap"),
-                    WriteError::Diverged { epoch, accepted, committed } => (ErrorDetail::InputDiverged { epoch, accepted, committed }, "retransmitted input differs"),
-                    WriteError::Unverifiable { epoch, accepted, committed, retained_start } => (ErrorDetail::InputUnverifiable { epoch, accepted, committed, retained_start }, "retransmitted input cannot be verified"),
-                    WriteError::Backpressure { accepted } => (ErrorDetail::InputBackpressure { accepted }, "input queue full"),
+                    WriteError::StaleLease {
+                        current_epoch,
+                        epoch_final_accepted,
+                    } => (
+                        ErrorDetail::StaleLease {
+                            scope: Scope::Input,
+                            current_epoch,
+                            epoch_final_accepted,
+                        },
+                        "stale input lease",
+                    ),
+                    WriteError::TooLarge => (
+                        ErrorDetail::LimitExceeded {
+                            limit_kind: 7,
+                            limit: MAX_CHUNK as u64,
+                        },
+                        "input chunk too large",
+                    ),
+                    WriteError::CorruptFrame => {
+                        (ErrorDetail::CorruptFrame, "input checksum mismatch")
+                    }
+                    WriteError::OffsetOverflow => (
+                        ErrorDetail::LimitExceeded {
+                            limit_kind: 6,
+                            limit: u64::MAX,
+                        },
+                        "input offset overflow",
+                    ),
+                    WriteError::Gap { accepted } => {
+                        (ErrorDetail::InputGap { accepted }, "input gap")
+                    }
+                    WriteError::Diverged {
+                        epoch,
+                        accepted,
+                        committed,
+                    } => (
+                        ErrorDetail::InputDiverged {
+                            epoch,
+                            accepted,
+                            committed,
+                        },
+                        "retransmitted input differs",
+                    ),
+                    WriteError::Unverifiable {
+                        epoch,
+                        accepted,
+                        committed,
+                        retained_start,
+                    } => (
+                        ErrorDetail::InputUnverifiable {
+                            epoch,
+                            accepted,
+                            committed,
+                            retained_start,
+                        },
+                        "retransmitted input cannot be verified",
+                    ),
+                    WriteError::Backpressure { accepted } => (
+                        ErrorDetail::InputBackpressure { accepted },
+                        "input queue full",
+                    ),
                 };
                 self.reply_err(&conn, rid, detail, text);
                 if let Some((rv, revokees)) = revoke {
-                    self.send_holder(rv.holder, Message::LeaseRevoked(LeaseRevoked { holder_instance_id: Uuid(rv.holder), scope: Scope::Input, revoked_epoch: rv.revoked_epoch, new_epoch: rv.new_epoch }));
+                    self.send_holder(
+                        rv.holder,
+                        Message::LeaseRevoked(LeaseRevoked {
+                            holder_instance_id: Uuid(rv.holder),
+                            scope: Scope::Input,
+                            revoked_epoch: rv.revoked_epoch,
+                            new_epoch: rv.new_epoch,
+                        }),
+                    );
                     for h in revokees {
-                        self.send_holder(h, Message::LeaseVacated(LeaseVacated { holder_instance_id: Uuid(h), scope: Scope::Input, epoch: rv.revoked_epoch }));
+                        self.send_holder(
+                            h,
+                            Message::LeaseVacated(LeaseVacated {
+                                holder_instance_id: Uuid(h),
+                                scope: Scope::Input,
+                                epoch: rv.revoked_epoch,
+                            }),
+                        );
                     }
                 }
             }
@@ -886,26 +1295,73 @@ impl Session {
 
     fn do_resize(&mut self, conn: ConnHandle, rid: u64, r: Resize) {
         let who = self.resize.current().1.unwrap_or([0; 16]);
-        match self.resize.resize(who, r.resize_epoch, r.resize_seq, r.cols, r.rows) {
+        match self
+            .resize
+            .resize(who, r.resize_epoch, r.resize_seq, r.cols, r.rows)
+        {
             Ok(applied) => {
-                let _ = self.master.resize(PtySize { rows: applied.rows, cols: applied.cols, pixel_width: 0, pixel_height: 0 });
+                let _ = self.master.resize(PtySize {
+                    rows: applied.rows,
+                    cols: applied.cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                });
                 let adv = self.term.resize(applied.cols, applied.rows);
                 self.publish(adv);
                 // A reflow may re-read all scrollback, restoring compressed pages.
                 let next = self.compress.on_output(Instant::now());
                 self.start_compress_timer(next);
-                self.reply(&conn, rid, Message::ResizeAck(ResizeAck { epoch: applied.epoch, seq: applied.seq, cols: applied.cols, rows: applied.rows }));
+                self.reply(
+                    &conn,
+                    rid,
+                    Message::ResizeAck(ResizeAck {
+                        epoch: applied.epoch,
+                        seq: applied.seq,
+                        cols: applied.cols,
+                        rows: applied.rows,
+                    }),
+                );
             }
-            Err(ResizeError::StaleLease { current_epoch }) => self.reply_err(&conn, rid, ErrorDetail::StaleLease { scope: Scope::Resize, current_epoch, epoch_final_accepted: 0 }, "stale resize lease"),
-            Err(ResizeError::StaleResize(a)) => self.reply_err(&conn, rid, ErrorDetail::StaleResize { applied_epoch: a.epoch, applied_seq: a.seq, cols: a.cols, rows: a.rows }, "stale resize"),
+            Err(ResizeError::StaleLease { current_epoch }) => self.reply_err(
+                &conn,
+                rid,
+                ErrorDetail::StaleLease {
+                    scope: Scope::Resize,
+                    current_epoch,
+                    epoch_final_accepted: 0,
+                },
+                "stale resize lease",
+            ),
+            Err(ResizeError::StaleResize(a)) => self.reply_err(
+                &conn,
+                rid,
+                ErrorDetail::StaleResize {
+                    applied_epoch: a.epoch,
+                    applied_seq: a.seq,
+                    cols: a.cols,
+                    rows: a.rows,
+                },
+                "stale resize",
+            ),
         }
     }
 
     fn subscribe(&mut self, conn: ConnHandle, rid: u64, s: Subscribe) {
-        let existing = self.subs.iter().find(|(_, x)| x.s.subscriber_id == s.subscriber_id && !x.s.is_closed()).map(|(id, x)| (*id, x.s.attach_seq));
+        let existing = self
+            .subs
+            .iter()
+            .find(|(_, x)| x.s.subscriber_id == s.subscriber_id && !x.s.is_closed())
+            .map(|(id, x)| (*id, x.s.attach_seq));
         if let Some((old_id, old_attach)) = existing {
             if old_attach >= s.attach_seq {
-                return self.reply_err(&conn, rid, ErrorDetail::StaleSubscribe { current_attach_seq: old_attach }, "stale attach_seq");
+                return self.reply_err(
+                    &conn,
+                    rid,
+                    ErrorDetail::StaleSubscribe {
+                        current_attach_seq: old_attach,
+                    },
+                    "stale attach_seq",
+                );
             }
             let mut fx = Vec::new();
             if let Some(sub) = self.subs.get_mut(&old_id) {
@@ -914,7 +1370,15 @@ impl Session {
             self.apply(old_id, fx, None);
         }
         if self.subs.values().filter(|x| !x.s.is_closed()).count() >= MAX_SUBSCRIBERS {
-            return self.reply_err(&conn, rid, ErrorDetail::LimitExceeded { limit_kind: 4, limit: MAX_SUBSCRIBERS as u64 }, "too many subscribers");
+            return self.reply_err(
+                &conn,
+                rid,
+                ErrorDetail::LimitExceeded {
+                    limit_kind: 4,
+                    limit: MAX_SUBSCRIBERS as u64,
+                },
+                "too many subscribers",
+            );
         }
         let id = self.next_sub_id;
         self.next_sub_id += 1;
@@ -922,7 +1386,16 @@ impl Session {
             (Some(r), Some(i)) => Some((r, i)),
             _ => None,
         };
-        self.subs.insert(id, Sub { s: Subscription::new(id, s.subscriber_id, s.attach_seq), conn, deadline: None, last_sent_event: 0, snapshots_built: 0 });
+        self.subs.insert(
+            id,
+            Sub {
+                s: Subscription::new(id, s.subscriber_id, s.attach_seq),
+                conn,
+                deadline: None,
+                last_sent_event: 0,
+                snapshots_built: 0,
+            },
+        );
         let mut fx = Vec::new();
         let revision = self.revision;
         let incarnation = self.incarnation;
@@ -941,10 +1414,18 @@ mod compress_timer_tests {
     fn compress_timer_rearms_for_the_remainder_after_later_output() {
         let mut timer = CompressTimer::default();
         let start = Instant::now();
-        assert_eq!(timer.fire(start), CompressFire::Idle, "nothing steps before any output");
+        assert_eq!(
+            timer.fire(start),
+            CompressFire::Idle,
+            "nothing steps before any output"
+        );
         assert_eq!(timer.on_output(start), Some(COMPRESS_IDLE_DELAY));
         let later = start + Duration::from_millis(500);
-        assert_eq!(timer.on_output(later), None, "the running timer covers later output");
+        assert_eq!(
+            timer.on_output(later),
+            None,
+            "the running timer covers later output"
+        );
         assert_eq!(
             timer.fire(start + COMPRESS_IDLE_DELAY),
             CompressFire::Wait(Duration::from_millis(500)),
@@ -970,7 +1451,10 @@ mod compress_timer_tests {
         let due = start + COMPRESS_IDLE_DELAY;
         timer.on_output(start).unwrap();
         assert_eq!(timer.fire(due), CompressFire::Step);
-        assert_eq!(timer.after_step(CompressStep::Pending), Some(COMPRESS_STEP_INTERVAL));
+        assert_eq!(
+            timer.after_step(CompressStep::Pending),
+            Some(COMPRESS_STEP_INTERVAL)
+        );
         assert_eq!(timer.fire(due + COMPRESS_STEP_INTERVAL), CompressFire::Step);
         assert_eq!(timer.after_step(CompressStep::Complete), None);
         assert_eq!(timer.fire(due + COMPRESS_IDLE_DELAY), CompressFire::Idle);
@@ -979,6 +1463,10 @@ mod compress_timer_tests {
         timer.on_output(again).unwrap();
         assert_eq!(timer.fire(again + COMPRESS_IDLE_DELAY), CompressFire::Step);
         assert_eq!(timer.after_step(CompressStep::Unsupported), None);
-        assert_eq!(timer.on_output(again), None, "unsupported platforms never re-arm");
+        assert_eq!(
+            timer.on_output(again),
+            None,
+            "unsupported platforms never re-arm"
+        );
     }
 }

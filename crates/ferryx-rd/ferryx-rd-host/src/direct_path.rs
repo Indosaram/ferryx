@@ -288,7 +288,10 @@ mod tests {
             {
                 return answer;
             }
-            assert!(started.elapsed() < Duration::from_secs(5), "answer is bounded");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "answer is bounded"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -334,7 +337,11 @@ mod tests {
         let mut buffer = [0; 64];
         let (length, _) = client.recv_from(&mut buffer).unwrap();
         assert_eq!(&buffer[..length], DIRECT_PATH_PUNCH);
-        assert_eq!(direct.client_ips(), &[IpAddr::V4(ip)], "loopback offers are dropped");
+        assert_eq!(
+            direct.client_ips(),
+            &[IpAddr::V4(ip)],
+            "loopback offers are dropped"
+        );
         assert!(direct.pending(now));
         assert!(!direct.pending(now + DIRECT_PATH_WINDOW));
 
@@ -393,7 +400,10 @@ mod tests {
             answer.candidates.iter().filter(|c| **c == public).count(),
             1
         );
-        assert_eq!(direct.client_ips(), &["203.0.113.50".parse::<IpAddr>().unwrap()]);
+        assert_eq!(
+            direct.client_ips(),
+            &["203.0.113.50".parse::<IpAddr>().unwrap()]
+        );
         assert_eq!(routes.admission.len(), 1);
         assert_eq!(routes.admission[0], (foreign, vec![1, 2, 3]));
     }
@@ -431,10 +441,13 @@ mod tests {
             .poll_answer(&host, &mut routes, || None, late)
             .unwrap()
             .is_some());
-        assert!(direct
-            .poll_answer(&host, &mut routes, || None, late)
-            .unwrap()
-            .is_none(), "answered once");
+        assert!(
+            direct
+                .poll_answer(&host, &mut routes, || None, late)
+                .unwrap()
+                .is_none(),
+            "answered once"
+        );
     }
 
     #[test]

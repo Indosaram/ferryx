@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use super::mhc_supervisor::pending::PendingTurn;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
-use super::mhc_supervisor::pending::PendingTurn;
 
 struct Outbound {
     text: String,
@@ -136,10 +136,15 @@ impl Shared {
         });
         let mut line = command.to_string();
         line.push('\n');
-        let sent = self
-            .outbound
-            .upgrade()
-            .is_some_and(|sender| sender.send(Outbound { text: line, pending: None, delivered: oneshot::channel().0 }).is_ok());
+        let sent = self.outbound.upgrade().is_some_and(|sender| {
+            sender
+                .send(Outbound {
+                    text: line,
+                    pending: None,
+                    delivered: oneshot::channel().0,
+                })
+                .is_ok()
+        });
         tracing::warn!(
             sent,
             "a supervisor work request was refused: the work queue is full"
@@ -404,7 +409,11 @@ impl StdioClient {
         self.send_tracked(command, None).map(|_| ())
     }
 
-    fn send_tracked(&self, command: &Value, pending: Option<Arc<PendingTurn>>) -> Result<oneshot::Receiver<()>, RequestError> {
+    fn send_tracked(
+        &self,
+        command: &Value,
+        pending: Option<Arc<PendingTurn>>,
+    ) -> Result<oneshot::Receiver<()>, RequestError> {
         let (delivered, receiver) = oneshot::channel();
         if self.is_gone() {
             return Err(self.gone_error());
@@ -413,10 +422,18 @@ impl StdioClient {
         line.push('\n');
         let outbound = self.outbound.lock().unwrap_or_else(PoisonError::into_inner);
         match outbound.as_ref() {
-            Some(sender) => sender.send(Outbound { text: line, pending, delivered }).map_err(|_| self.gone_error())?,
-            None => return Err(RequestError::Gone(
-                "the supervisor closed the engine transport".to_owned(),
-            )),
+            Some(sender) => sender
+                .send(Outbound {
+                    text: line,
+                    pending,
+                    delivered,
+                })
+                .map_err(|_| self.gone_error())?,
+            None => {
+                return Err(RequestError::Gone(
+                    "the supervisor closed the engine transport".to_owned(),
+                ))
+            }
         }
         Ok(receiver)
     }

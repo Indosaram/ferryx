@@ -31,16 +31,29 @@ fn main() {
     for background in [[0.125, 0.25, 0.5, 1.0], [0.75, 0.5, 0.25, 0.0]] {
         configure_window_background(&window, background);
         child.setHidden(true);
-        child.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0)));
+        child.setFrame(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(100.0, 100.0),
+        ));
         child.removeFromSuperview();
 
-        assert!(window.isOpaque(), "the window must remain opaque without a terminal drawable");
+        assert!(
+            window.isOpaque(),
+            "the window must remain opaque without a terminal drawable"
+        );
         let color = window.backgroundColor();
-        assert_eq!(color.alphaComponent(), 1.0, "terminal alpha must not punch through the desktop");
+        assert_eq!(
+            color.alphaComponent(),
+            1.0,
+            "terminal alpha must not punch through the desktop"
+        );
         assert!((color.redComponent() - background[0] as f64).abs() < 0.00001);
         assert!((color.greenComponent() - background[1] as f64).abs() < 0.00001);
         assert!((color.blueComponent() - background[2] as f64).abs() < 0.00001);
-        assert!(!window.isVisible(), "the contract must not interact with the user's desktop");
+        assert!(
+            !window.isVisible(),
+            "the contract must not interact with the user's desktop"
+        );
     }
     println!("test native_window_background_survives_resize_hide_detach_and_theme ... ok");
 }

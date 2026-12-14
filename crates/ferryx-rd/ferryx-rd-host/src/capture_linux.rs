@@ -337,7 +337,9 @@ impl CaptureState {
             .map
             .bytes()
             .get(..stride * description.height as usize)
-            .ok_or(CaptureError::InvalidBuffer("shm mapping is smaller than frame"))?;
+            .ok_or(CaptureError::InvalidBuffer(
+                "shm mapping is smaller than frame",
+            ))?;
         let mut bgra = Vec::with_capacity(total_bytes);
 
         if !active.y_inverted && stride == row_bytes {

@@ -125,7 +125,8 @@ pub const BASE_AGENT_ID: &str = "omo";
 /// its machine-admission list and its history reader on it. The bundled body ships declaring
 /// [`BASE_AGENT_ID`], so installing those bytes unchanged into `.pi` would have a pi pane report
 /// itself as omo - a mislabelled identity no report can correct afterwards.
-pub const EXTENSION_AGENTS: [(&str, &str); 3] = [("\u{2e}omo", "omo"), (".pi", "pi"), (".omp", "omp")];
+pub const EXTENSION_AGENTS: [(&str, &str); 3] =
+    [("\u{2e}omo", "omo"), (".pi", "pi"), (".omp", "omp")];
 
 /// The variable naming senpi's agent directory. senpi is the engine the measured `pi` command runs,
 /// and it autoloads `<agentDir>/extensions/*.ts` with agentDir `$SENPI_CODING_AGENT_DIR`, else
@@ -150,8 +151,14 @@ fn rewrite_identity(source: &str, agent: &str) -> Option<String> {
     }
     Some(
         source
-            .replace(&integration_line, &format!("{INTEGRATION_ID_PREFIX}{agent}"))
-            .replace(&declaration, &format!("{AGENT_ID_DECLARATION} \"{agent}\";")),
+            .replace(
+                &integration_line,
+                &format!("{INTEGRATION_ID_PREFIX}{agent}"),
+            )
+            .replace(
+                &declaration,
+                &format!("{AGENT_ID_DECLARATION} \"{agent}\";"),
+            ),
     )
 }
 
@@ -240,17 +247,23 @@ fn extension_dirs_with_env(
     EXTENSION_AGENTS
         .iter()
         .map(|(dir, agent)| (*agent, home.join(dir).join("agent").join("extensions")))
-        .chain(std::iter::once(("pi", senpi_extension_dir(&home, &get_env))))
+        .chain(std::iter::once((
+            "pi",
+            senpi_extension_dir(&home, &get_env),
+        )))
         // omo's launcher points SENPI_CODING_AGENT_DIR at ~/.omo/agent, so senpi's directory can
         // be one already listed. A directory is installed once: the payload tells omo from pi at
         // runtime (`reportedAgentId` in the extension), and two declared identities for one file
         // would rewrite it on every boot.
-        .fold(Vec::new(), |mut dirs: Vec<(&'static str, PathBuf)>, (agent, dir)| {
-            if !dirs.iter().any(|(_, listed)| same_dir(listed, &dir)) {
-                dirs.push((agent, dir));
-            }
-            dirs
-        })
+        .fold(
+            Vec::new(),
+            |mut dirs: Vec<(&'static str, PathBuf)>, (agent, dir)| {
+                if !dirs.iter().any(|(_, listed)| same_dir(listed, &dir)) {
+                    dirs.push((agent, dir));
+                }
+                dirs
+            },
+        )
 }
 
 fn senpi_extension_dir(home: &Path, get_env: &impl Fn(&str) -> Option<OsString>) -> PathBuf {
@@ -317,7 +330,13 @@ pub fn install_agent_state_extension_if_enabled(setting: &AgentIntegration) -> b
         );
         return install_targets_if_enabled(setting, Vec::new(), Vec::new(), &[], None);
     }
-    install_targets_if_enabled(setting, extension_dirs(), plugin_dirs(), &hooks, exe.as_deref())
+    install_targets_if_enabled(
+        setting,
+        extension_dirs(),
+        plugin_dirs(),
+        &hooks,
+        exe.as_deref(),
+    )
 }
 
 /// The host-wide agent guard snapshot a pane's PreToolUse hook reads through
@@ -342,7 +361,10 @@ pub struct GitGuardStaging {
 
 impl GitGuardStaging {
     /// The pane environment inputs these staged paths produce.
-    pub fn pane_env_inputs(&self, agent_integration_enabled: bool) -> crate::terminal::spawn_env::PaneEnvInputs {
+    pub fn pane_env_inputs(
+        &self,
+        agent_integration_enabled: bool,
+    ) -> crate::terminal::spawn_env::PaneEnvInputs {
         crate::terminal::spawn_env::PaneEnvInputs {
             agent_integration_enabled,
             resolved_account_home: None,
@@ -373,7 +395,9 @@ fn stage_git_hooks_and_snapshot(data_dir: &Path, exe: Option<&Path>) -> GitGuard
                 staged.git_hooks_dir = Some(hooks);
                 staged.attribution_bin = Some(exe.to_path_buf());
             }
-            Err(error) => tracing::warn!(dir = %hooks.display(), %error, "Failed to stage Ferryx git hook wrappers"),
+            Err(error) => {
+                tracing::warn!(dir = %hooks.display(), %error, "Failed to stage Ferryx git hook wrappers")
+            }
         }
     }
     let snapshot = agent_guard_snapshot_path(data_dir);
@@ -386,7 +410,9 @@ fn stage_git_hooks_and_snapshot(data_dir: &Path, exe: Option<&Path>) -> GitGuard
         .and_then(|initial| initial.write_atomic(&snapshot))
     {
         Ok(()) => staged.guard_snapshot_path = Some(snapshot),
-        Err(error) => tracing::warn!(path = %snapshot.display(), %error, "Failed to write the initial agent guard snapshot"),
+        Err(error) => {
+            tracing::warn!(path = %snapshot.display(), %error, "Failed to write the initial agent guard snapshot")
+        }
     }
     staged
 }
@@ -394,7 +420,11 @@ fn stage_git_hooks_and_snapshot(data_dir: &Path, exe: Option<&Path>) -> GitGuard
 /// The daemon's boot staging of the git guard: hook wrappers, the `git` PATH shim, the initial
 /// guard snapshot, and a login-shell self-check that runs in the background and only reports.
 /// Skipped entirely while the agent integration is turned off.
-pub async fn stage_git_guard(setting: &AgentIntegration, data_dir: PathBuf, runtime_dir: PathBuf) -> GitGuardStaging {
+pub async fn stage_git_guard(
+    setting: &AgentIntegration,
+    data_dir: PathBuf,
+    runtime_dir: PathBuf,
+) -> GitGuardStaging {
     if !setting.enabled() {
         tracing::info!("Agent state integration is turned off; skipping the git guard staging");
         return GitGuardStaging::default();
@@ -411,20 +441,29 @@ pub async fn stage_git_guard(setting: &AgentIntegration, data_dir: PathBuf, runt
     }
     let exe = std::env::current_exe().ok();
     let hooks_data_dir = data_dir.clone();
-    let mut staged =
-        match crate::ipc::run_blocking(move || Ok(stage_git_hooks_and_snapshot(&hooks_data_dir, exe.as_deref()))).await {
-            Ok(staged) => staged,
-            Err(error) => {
-                tracing::warn!(error = %error.message, "Git hook staging did not finish");
-                GitGuardStaging::default()
-            }
-        };
+    let mut staged = match crate::ipc::run_blocking(move || {
+        Ok(stage_git_hooks_and_snapshot(
+            &hooks_data_dir,
+            exe.as_deref(),
+        ))
+    })
+    .await
+    {
+        Ok(staged) => staged,
+        Err(error) => {
+            tracing::warn!(error = %error.message, "Git hook staging did not finish");
+            GitGuardStaging::default()
+        }
+    };
     match crate::daemon::git_shim_install::stage_git_shims(data_dir, runtime_dir).await {
         Ok(shim_dir) => {
             let path_var = std::env::var_os("PATH").unwrap_or_default();
             let lookup_dir = shim_dir.clone();
             staged.real_git_path = match crate::ipc::run_blocking(move || {
-                Ok(crate::daemon::git_shim_install::resolve_real_git(&path_var, &lookup_dir))
+                Ok(crate::daemon::git_shim_install::resolve_real_git(
+                    &path_var,
+                    &lookup_dir,
+                ))
             })
             .await
             {
@@ -449,11 +488,15 @@ fn spawn_login_shell_path_check(inputs: crate::terminal::spawn_env::PaneEnvInput
     if inputs.git_shim_dir.is_none() {
         return;
     }
-    let shell = std::env::var_os("SHELL").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/bin/sh"));
+    let shell = std::env::var_os("SHELL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/bin/sh"));
     let inherited: Vec<(String, String)> = std::env::vars().collect();
     drop(tokio::spawn(async move {
         match check_login_shell_path_order(shell, inherited, inputs).await {
-            ShimPathStatus::InOrder { .. } => tracing::debug!("Login shell resolves git to the Ferryx shim"),
+            ShimPathStatus::InOrder { .. } => {
+                tracing::debug!("Login shell resolves git to the Ferryx shim")
+            }
             ShimPathStatus::Reordered { expected, actual } => tracing::warn!(
                 expected = %expected.display(),
                 actual = %actual.display(),
@@ -470,9 +513,13 @@ fn spawn_login_shell_path_check(inputs: crate::terminal::spawn_env::PaneEnvInput
 /// Whether this runtime was started with a runtime-dir override, the mark of a QA or test fixture
 /// (the same signals `launchd::agent_management_supported` uses).
 fn isolated_runtime_from_env() -> bool {
-    ["FERRYX_DATA_DIR", "FERRYX_RUNTIME_DIR", "FERRYX_SESSION_DIR"]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+    [
+        "FERRYX_DATA_DIR",
+        "FERRYX_RUNTIME_DIR",
+        "FERRYX_SESSION_DIR",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
 }
 
 /// The HOME the install targets resolve against, as `hook_targets` reads it.
@@ -494,7 +541,13 @@ fn account_home() -> Option<PathBuf> {
             let mut pwd: libc::passwd = std::mem::zeroed();
             let mut buf = vec![0 as libc::c_char; 16 * 1024];
             let mut result: *mut libc::passwd = std::ptr::null_mut();
-            let rc = libc::getpwuid_r(libc::getuid(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result);
+            let rc = libc::getpwuid_r(
+                libc::getuid(),
+                &mut pwd,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut result,
+            );
             if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
                 return None;
             }
@@ -599,12 +652,23 @@ pub fn remove_agent_state_extension() -> RemovalReport {
     let mut report = remove_payload_files(
         extension_dirs()
             .into_iter()
-            .map(|(_, dir)| (dir.join(EXTENSION_FILE_NAME), is_ferryx_payload as fn(&[u8]) -> bool))
+            .map(|(_, dir)| {
+                (
+                    dir.join(EXTENSION_FILE_NAME),
+                    is_ferryx_payload as fn(&[u8]) -> bool,
+                )
+            })
             .chain(plugin_dirs().into_iter().map(|(_, _, dir)| {
-                (dir.join(PLUGIN_FILE_NAME), is_ferryx_plugin as fn(&[u8]) -> bool)
+                (
+                    dir.join(PLUGIN_FILE_NAME),
+                    is_ferryx_plugin as fn(&[u8]) -> bool,
+                )
             })),
     );
-    remove_hooks_into_report(&crate::daemon::agent_hook_install::hook_targets(), &mut report);
+    remove_hooks_into_report(
+        &crate::daemon::agent_hook_install::hook_targets(),
+        &mut report,
+    );
     report
 }
 
@@ -619,14 +683,20 @@ fn remove_hooks_into_report(
         match crate::daemon::agent_hook_install::remove_hooks_from(target) {
             Ok(0) => {}
             Ok(_) => report.removed.push(display),
-            Err(error) => report.failed.push(RemovalFailure { path: display, error: error.to_string() }),
+            Err(error) => report.failed.push(RemovalFailure {
+                path: display,
+                error: error.to_string(),
+            }),
         }
         let Some(skill) = &target.skill else { continue };
         let display = skill.to_string_lossy().into_owned();
         match crate::daemon::agent_hook_install::remove_skill_from(target) {
             Ok(false) => {}
             Ok(true) => report.removed.push(display),
-            Err(error) => report.failed.push(RemovalFailure { path: display, error: error.to_string() }),
+            Err(error) => report.failed.push(RemovalFailure {
+                path: display,
+                error: error.to_string(),
+            }),
         }
     }
 }
@@ -645,10 +715,12 @@ fn is_ferryx_plugin(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 fn remove_from_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> RemovalReport {
-    remove_payload_files(
-        dirs.into_iter()
-            .map(|dir| (dir.join(EXTENSION_FILE_NAME), is_ferryx_payload as fn(&[u8]) -> bool)),
-    )
+    remove_payload_files(dirs.into_iter().map(|dir| {
+        (
+            dir.join(EXTENSION_FILE_NAME),
+            is_ferryx_payload as fn(&[u8]) -> bool,
+        )
+    }))
 }
 
 /// Deletes each path whose bytes are exactly a payload Ferryx writes, and reports the rest.
@@ -662,7 +734,10 @@ fn remove_payload_files(
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
-                report.failed.push(RemovalFailure { path: display, error: error.to_string() });
+                report.failed.push(RemovalFailure {
+                    path: display,
+                    error: error.to_string(),
+                });
                 continue;
             }
         };
@@ -673,14 +748,16 @@ fn remove_payload_files(
         match std::fs::read(&target) {
             Ok(bytes) if is_payload(&bytes) => match std::fs::remove_file(&target) {
                 Ok(()) => report.removed.push(display),
-                Err(error) => {
-                    report.failed.push(RemovalFailure { path: display, error: error.to_string() })
-                }
+                Err(error) => report.failed.push(RemovalFailure {
+                    path: display,
+                    error: error.to_string(),
+                }),
             },
             Ok(_) => report.kept_modified.push(display),
-            Err(error) => {
-                report.failed.push(RemovalFailure { path: display, error: error.to_string() })
-            }
+            Err(error) => report.failed.push(RemovalFailure {
+                path: display,
+                error: error.to_string(),
+            }),
         }
     }
     report
@@ -736,8 +813,12 @@ mod tests {
     #[test]
     fn each_agent_gets_a_payload_declaring_its_own_identity() {
         for (dir, agent) in EXTENSION_AGENTS {
-            assert!(dir.starts_with('.'), "extension directories are dot directories");
-            let source = extension_source_for(agent).expect("the bundled body declares its identity");
+            assert!(
+                dir.starts_with('.'),
+                "extension directories are dot directories"
+            );
+            let source =
+                extension_source_for(agent).expect("the bundled body declares its identity");
             assert!(
                 source.contains(&format!("{AGENT_ID_DECLARATION} \"{agent}\";")),
                 "the {agent} payload must declare {agent} as its own agent id"
@@ -800,8 +881,7 @@ mod tests {
             let target_dir = root.join(dir).join("agent").join("extensions");
             std::fs::create_dir_all(&target_dir).unwrap();
             assert!(install_into(&target_dir, agent).unwrap());
-            let written =
-                std::fs::read_to_string(target_dir.join(EXTENSION_FILE_NAME)).unwrap();
+            let written = std::fs::read_to_string(target_dir.join(EXTENSION_FILE_NAME)).unwrap();
             assert_eq!(
                 written,
                 extension_source_for(agent).unwrap(),
@@ -949,16 +1029,33 @@ mod p09_tests {
         let exe = root.path().join("bin").join("ferryx");
         let staged = stage_git_hooks_and_snapshot(&data, Some(&exe));
         let snapshot = agent_guard_snapshot_path(&data);
-        assert_eq!(staged.guard_snapshot_path.as_deref(), Some(snapshot.as_path()));
-        assert_eq!(staged.git_hooks_dir, Some(crate::daemon::git_hook_install::git_hooks_dir(&data)));
+        assert_eq!(
+            staged.guard_snapshot_path.as_deref(),
+            Some(snapshot.as_path())
+        );
+        assert_eq!(
+            staged.git_hooks_dir,
+            Some(crate::daemon::git_hook_install::git_hooks_dir(&data))
+        );
         assert_eq!(staged.attribution_bin.as_deref(), Some(exe.as_path()));
         let loaded = read_snapshot(&snapshot, 0);
         assert_eq!((loaded.revision, loaded.policy_degraded), (Some(1), None));
 
-        GuardRuleSnapshot::new(7, None, Vec::new()).unwrap().write_atomic(&snapshot).unwrap();
+        GuardRuleSnapshot::new(7, None, Vec::new())
+            .unwrap()
+            .write_atomic(&snapshot)
+            .unwrap();
         let again = stage_git_hooks_and_snapshot(&data, None);
-        assert_eq!(read_snapshot(&snapshot, 0).revision, Some(7), "the owner's snapshot is kept");
-        assert_eq!((again.git_hooks_dir, again.attribution_bin), (None, None), "no exe, no hooks");
+        assert_eq!(
+            read_snapshot(&snapshot, 0).revision,
+            Some(7),
+            "the owner's snapshot is kept"
+        );
+        assert_eq!(
+            (again.git_hooks_dir, again.attribution_bin),
+            (None, None),
+            "no exe, no hooks"
+        );
         let inputs = staged.pane_env_inputs(true);
         assert_eq!(inputs.guard_snapshot_path, Some(snapshot));
         assert!(inputs.agent_integration_enabled);
@@ -998,7 +1095,10 @@ mod p09_tests {
         }
         let report = remove_from_dirs(dirs.clone());
         assert_eq!(report.removed.len(), 3, "{report:?}");
-        assert!(report.kept_modified.is_empty() && report.failed.is_empty(), "{report:?}");
+        assert!(
+            report.kept_modified.is_empty() && report.failed.is_empty(),
+            "{report:?}"
+        );
         for dir in &dirs {
             assert!(!dir.join(EXTENSION_FILE_NAME).exists());
             assert!(dir.is_dir(), "the extension directory itself must stay");
@@ -1014,13 +1114,29 @@ mod p09_tests {
         let edited = format!("{}\n// user edit\n", extension_source_for("omo").unwrap());
         let target = dirs[0].join(EXTENSION_FILE_NAME);
         std::fs::write(&target, &edited).unwrap();
-        std::fs::write(dirs[1].join(EXTENSION_FILE_NAME), extension_source_for("pi").unwrap())
-            .unwrap();
+        std::fs::write(
+            dirs[1].join(EXTENSION_FILE_NAME),
+            extension_source_for("pi").unwrap(),
+        )
+        .unwrap();
 
         let report = remove_from_dirs(dirs.clone());
-        assert_eq!(report.kept_modified, vec![target.to_string_lossy().into_owned()]);
-        assert_eq!(report.removed, vec![dirs[1].join(EXTENSION_FILE_NAME).to_string_lossy().into_owned()]);
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), edited, "a user file is never touched");
+        assert_eq!(
+            report.kept_modified,
+            vec![target.to_string_lossy().into_owned()]
+        );
+        assert_eq!(
+            report.removed,
+            vec![dirs[1]
+                .join(EXTENSION_FILE_NAME)
+                .to_string_lossy()
+                .into_owned()]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            edited,
+            "a user file is never touched"
+        );
     }
 
     #[test]
@@ -1030,12 +1146,22 @@ mod p09_tests {
         // A directory occupying the file name is kept and reported, with its contents intact.
         let squatter = dirs[0].join(EXTENSION_FILE_NAME);
         std::fs::create_dir(&squatter).unwrap();
-        std::fs::write(squatter.join("inner.ts"), extension_source_for("omo").unwrap()).unwrap();
+        std::fs::write(
+            squatter.join("inner.ts"),
+            extension_source_for("omo").unwrap(),
+        )
+        .unwrap();
         // A missing extension directory is a no-op, not an error and not a creation.
         let absent = root.path().join("absent").join("extensions");
         let report = remove_from_dirs(vec![dirs[0].clone(), dirs[1].clone(), absent.clone()]);
-        assert_eq!(report.kept_modified, vec![squatter.to_string_lossy().into_owned()]);
-        assert!(report.removed.is_empty() && report.failed.is_empty(), "{report:?}");
+        assert_eq!(
+            report.kept_modified,
+            vec![squatter.to_string_lossy().into_owned()]
+        );
+        assert!(
+            report.removed.is_empty() && report.failed.is_empty(),
+            "{report:?}"
+        );
         assert!(squatter.join("inner.ts").is_file());
         assert!(dirs.iter().all(|dir| dir.is_dir()));
         assert!(!absent.exists());
@@ -1051,7 +1177,9 @@ mod p09_tests {
             .collect();
         let off = AgentIntegration::in_memory(false);
         assert!(!install_into_dirs_if_enabled(&off, dirs.clone()));
-        assert!(dirs.iter().all(|(_, dir)| !dir.join(EXTENSION_FILE_NAME).exists()));
+        assert!(dirs
+            .iter()
+            .all(|(_, dir)| !dir.join(EXTENSION_FILE_NAME).exists()));
 
         let on = AgentIntegration::in_memory(true);
         assert!(install_into_dirs_if_enabled(&on, dirs.clone()));
@@ -1135,10 +1263,18 @@ mod p09_tests {
             Some(&exe)
         ));
         assert!(hooks.iter().all(|target| !target.file.exists()));
-        assert!(plugins.iter().all(|(_, _, dir)| !dir.join(PLUGIN_FILE_NAME).exists()));
+        assert!(plugins
+            .iter()
+            .all(|(_, _, dir)| !dir.join(PLUGIN_FILE_NAME).exists()));
 
         let on = AgentIntegration::in_memory(true);
-        assert!(install_targets_if_enabled(&on, Vec::new(), plugins.clone(), &hooks, Some(&exe)));
+        assert!(install_targets_if_enabled(
+            &on,
+            Vec::new(),
+            plugins.clone(),
+            &hooks,
+            Some(&exe)
+        ));
         // Every agent's install, in whatever shape, has to end up naming the reporter command for
         // each of that agent's events.
         for target in &hooks {
@@ -1182,11 +1318,20 @@ mod p09_tests {
             .flat_map(|target| std::iter::once(&target.file).chain(target.skill.as_ref()))
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(report.removed, files, "every target and skill is cleaned: {report:?}");
-        assert!(report.failed.is_empty() && report.kept_modified.is_empty(), "{report:?}");
+        assert_eq!(
+            report.removed, files,
+            "every target and skill is cleaned: {report:?}"
+        );
+        assert!(
+            report.failed.is_empty() && report.kept_modified.is_empty(),
+            "{report:?}"
+        );
         let kept: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&hooks[0].file).unwrap()).unwrap();
-        assert_eq!(kept, serde_json::from_str::<serde_json::Value>(user).unwrap());
+        assert_eq!(
+            kept,
+            serde_json::from_str::<serde_json::Value>(user).unwrap()
+        );
 
         let mut again = RemovalReport::default();
         remove_hooks_into_report(&hooks, &mut again);
@@ -1207,17 +1352,41 @@ mod p09_tests {
         assert!(!plugin_dir.exists());
         assert!(install_plugin_into(&agent_dir, &plugin_dir).unwrap());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), PLUGIN_SOURCE);
-        assert!(!install_plugin_into(&agent_dir, &plugin_dir).unwrap(), "a reinstall is a no-op");
-        assert_eq!(std::fs::read_dir(&plugin_dir).unwrap().count(), 1, "no temp file is left");
+        assert!(
+            !install_plugin_into(&agent_dir, &plugin_dir).unwrap(),
+            "a reinstall is a no-op"
+        );
+        assert_eq!(
+            std::fs::read_dir(&plugin_dir).unwrap().count(),
+            1,
+            "no temp file is left"
+        );
 
         // Only the exact bytes Ferryx wrote are deleted.
-        let report = remove_payload_files(vec![(target.clone(), is_ferryx_plugin as fn(&[u8]) -> bool)]);
-        assert_eq!(report.removed, vec![target.to_string_lossy().into_owned()], "{report:?}");
-        assert!(!target.exists() && plugin_dir.is_dir(), "the directory itself stays");
+        let report = remove_payload_files(vec![(
+            target.clone(),
+            is_ferryx_plugin as fn(&[u8]) -> bool,
+        )]);
+        assert_eq!(
+            report.removed,
+            vec![target.to_string_lossy().into_owned()],
+            "{report:?}"
+        );
+        assert!(
+            !target.exists() && plugin_dir.is_dir(),
+            "the directory itself stays"
+        );
 
         std::fs::write(&target, format!("{PLUGIN_SOURCE}// mine\n")).unwrap();
-        let report = remove_payload_files(vec![(target.clone(), is_ferryx_plugin as fn(&[u8]) -> bool)]);
-        assert_eq!(report.kept_modified, vec![target.to_string_lossy().into_owned()], "{report:?}");
+        let report = remove_payload_files(vec![(
+            target.clone(),
+            is_ferryx_plugin as fn(&[u8]) -> bool,
+        )]);
+        assert_eq!(
+            report.kept_modified,
+            vec![target.to_string_lossy().into_owned()],
+            "{report:?}"
+        );
         assert!(target.exists());
     }
 
@@ -1236,8 +1405,10 @@ mod p09_tests {
     fn the_opencode_plugin_follows_the_xdg_config_home() {
         let root = temp_root("opencode-xdg");
         let xdg = root.path().join("elsewhere");
-        let (home, config) =
-            (root.path().as_os_str().to_os_string(), xdg.as_os_str().to_os_string());
+        let (home, config) = (
+            root.path().as_os_str().to_os_string(),
+            xdg.as_os_str().to_os_string(),
+        );
         let dirs = plugin_dirs_with_env(move |key| match key {
             "HOME" => Some(home.clone()),
             "XDG_CONFIG_HOME" => Some(config.clone()),
@@ -1257,10 +1428,16 @@ mod p09_tests {
             "permission.asked",
             "permission.replied",
         ] {
-            assert!(PLUGIN_SOURCE.contains(event), "the plugin must handle {event}");
+            assert!(
+                PLUGIN_SOURCE.contains(event),
+                "the plugin must handle {event}"
+            );
         }
         for state in ["idle", "working", "blocked"] {
-            assert!(PLUGIN_SOURCE.contains(state), "the plugin must report {state}");
+            assert!(
+                PLUGIN_SOURCE.contains(state),
+                "the plugin must report {state}"
+            );
         }
         // It talks the same wire as the extension and the reporter.
         for marker in [
@@ -1270,7 +1447,11 @@ mod p09_tests {
             "FERRYX_AGENT_STATE_TOKEN",
             "FERRYX_SESSION_ID",
         ] {
-            assert!(PLUGIN_SOURCE.contains(marker), "the plugin must use {}", marker);
+            assert!(
+                PLUGIN_SOURCE.contains(marker),
+                "the plugin must use {}",
+                marker
+            );
         }
         // It captures the session a fresh opencode pane opens with, under the key the resume plan
         // requires, and it ignores child sessions.
@@ -1293,7 +1474,12 @@ mod p09_tests {
         let plan = crate::terminal::shell::resolve_agent_resume_plan("opencode", &provider)
             .expect("opencode resumes by session id");
         assert_eq!(plan.program, "opencode");
-        assert!(plan.args.iter().any(|arg| arg == "ses_e9d886f2bffeJp9DsEMPfnB25I"), "{plan:?}");
+        assert!(
+            plan.args
+                .iter()
+                .any(|arg| arg == "ses_e9d886f2bffeJp9DsEMPfnB25I"),
+            "{plan:?}"
+        );
     }
 
     /// Runs \`env\` in a pane spawned by \`manager\` and returns everything it printed.
@@ -1302,7 +1488,10 @@ mod p09_tests {
         let mut cmd = portable_pty::CommandBuilder::new("/usr/bin/env");
         // The variable must be absent because Ferryx withheld it, not because the test process
         // happened not to have it: seed it as an inherited value first.
-        cmd.env("FERRYX_AGENT_STATE_SOCKET", "/inherited/should-not-survive.sock");
+        cmd.env(
+            "FERRYX_AGENT_STATE_SOCKET",
+            "/inherited/should-not-survive.sock",
+        );
         let (_id, mut rx) = manager.spawn(cmd, 200, 50).expect("spawn env pane");
         let mut out = Vec::new();
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
@@ -1322,7 +1511,10 @@ mod p09_tests {
         let manager = crate::terminal::pty::PtyManager::new()
             .with_agent_integration(std::sync::Arc::clone(&setting));
         let env = pane_env(&manager).await;
-        assert!(env.contains("FERRYX_SESSION_ID="), "the pane ran env: {env}");
+        assert!(
+            env.contains("FERRYX_SESSION_ID="),
+            "the pane ran env: {env}"
+        );
         assert!(!env.contains("FERRYX_AGENT_STATE_SOCKET"), "{env}");
 
         setting.set(true).unwrap();
@@ -1360,7 +1552,10 @@ mod p09_tests {
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved, serde_json::json!({ "enabled": false }));
-        assert!(!AgentIntegration::load(Some(path)).enabled(), "the opt-out survives a restart");
+        assert!(
+            !AgentIntegration::load(Some(path)).enabled(),
+            "the opt-out survives a restart"
+        );
     }
 
     #[test]
@@ -1369,7 +1564,10 @@ mod p09_tests {
         for body in ["", "{", "not json", "{\"enabled\":\"no\"}", "[]"] {
             let path = root.path().join("agent-integration.json");
             std::fs::write(&path, body).unwrap();
-            assert!(AgentIntegration::load(Some(path)).enabled(), "{body:?} must read as enabled");
+            assert!(
+                AgentIntegration::load(Some(path)).enabled(),
+                "{body:?} must read as enabled"
+            );
         }
     }
 
@@ -1381,7 +1579,10 @@ mod p09_tests {
             let expected: Vec<(&str, PathBuf)> = EXTENSION_AGENTS
                 .iter()
                 .map(|(dir, agent)| (*agent, root.join(dir).join("agent/extensions")))
-                .chain(std::iter::once(("pi", root.join(".senpi/agent/extensions"))))
+                .chain(std::iter::once((
+                    "pi",
+                    root.join(".senpi/agent/extensions"),
+                )))
                 .collect();
             for (_, dir) in &expected {
                 std::fs::create_dir_all(dir).unwrap();
@@ -1445,7 +1646,10 @@ mod p09_tests {
         std::fs::create_dir_all(&default_dir).unwrap();
         let dirs = extension_dirs_with_env(senpi_env(root.path(), Some(&custom)));
         assert!(dirs.contains(&("pi", target.clone())), "{dirs:?}");
-        assert!(!dirs.iter().any(|(_, dir)| *dir == default_dir), "the override replaces ~/.senpi/agent");
+        assert!(
+            !dirs.iter().any(|(_, dir)| *dir == default_dir),
+            "the override replaces ~/.senpi/agent"
+        );
         install_into_dirs(dirs);
         assert_eq!(
             std::fs::read_to_string(target.join(EXTENSION_FILE_NAME)).unwrap(),
@@ -1466,7 +1670,10 @@ mod p09_tests {
             std::fs::create_dir_all(dir).unwrap();
         }
         let dirs = extension_dirs_with_env(senpi_env(root.path(), None));
-        assert!(dirs.contains(&("pi", upstream.clone())) && dirs.contains(&("pi", senpi.clone())), "{dirs:?}");
+        assert!(
+            dirs.contains(&("pi", upstream.clone())) && dirs.contains(&("pi", senpi.clone())),
+            "{dirs:?}"
+        );
         install_into_dirs(dirs);
         for dir in [&upstream, &senpi] {
             assert_eq!(
@@ -1489,14 +1696,21 @@ mod p09_tests {
         // omo's launcher exports SENPI_CODING_AGENT_DIR=~/.omo/agent, so a pi started there loads
         // omo's directory: it is listed once, under omo, and never rewritten per boot.
         let shared = extension_dirs_with_env(senpi_env(root.path(), Some(&omo)));
-        let hits: Vec<_> = shared.iter().filter(|(_, dir)| same_dir(dir, &omo.join("extensions"))).collect();
+        let hits: Vec<_> = shared
+            .iter()
+            .filter(|(_, dir)| same_dir(dir, &omo.join("extensions")))
+            .collect();
         assert_eq!(hits, vec![&("omo", omo.join("extensions"))], "{shared:?}");
         assert_eq!(shared.len(), EXTENSION_AGENTS.len(), "{shared:?}");
         install_into_dirs(shared.clone());
         let target = omo.join("extensions").join(EXTENSION_FILE_NAME);
         let written = std::fs::read(&target).unwrap();
         install_into_dirs(shared);
-        assert_eq!(std::fs::read(&target).unwrap(), written, "a second boot leaves the file alone");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            written,
+            "a second boot leaves the file alone"
+        );
         // The file in the shared directory decides omo versus pi from its own process, so either
         // declared payload reports the pane's real agent (ui/src/lib/agentStateExtension.test.ts).
         for agent in ["omo", "pi"] {
@@ -1517,13 +1731,33 @@ mod p09_tests {
         let dirs = extension_dirs_with_env(senpi_env(root.path(), None));
         install_into_dirs(dirs.clone());
         // A stale omo-identity file in the senpi dir is still Ferryx's; a user edit is not.
-        std::fs::write(senpi.join(EXTENSION_FILE_NAME), extension_source_for("omo").unwrap()).unwrap();
+        std::fs::write(
+            senpi.join(EXTENSION_FILE_NAME),
+            extension_source_for("omo").unwrap(),
+        )
+        .unwrap();
         let edited = format!("{}// mine\n", extension_source_for("pi").unwrap());
         std::fs::write(upstream.join(EXTENSION_FILE_NAME), &edited).unwrap();
         let report = remove_from_dirs(dirs.into_iter().map(|(_, dir)| dir));
-        assert_eq!(report.removed, vec![senpi.join(EXTENSION_FILE_NAME).to_string_lossy().into_owned()], "{report:?}");
-        assert_eq!(report.kept_modified, vec![upstream.join(EXTENSION_FILE_NAME).to_string_lossy().into_owned()]);
+        assert_eq!(
+            report.removed,
+            vec![senpi
+                .join(EXTENSION_FILE_NAME)
+                .to_string_lossy()
+                .into_owned()],
+            "{report:?}"
+        );
+        assert_eq!(
+            report.kept_modified,
+            vec![upstream
+                .join(EXTENSION_FILE_NAME)
+                .to_string_lossy()
+                .into_owned()]
+        );
         assert!(senpi.is_dir());
-        assert_eq!(std::fs::read_to_string(upstream.join(EXTENSION_FILE_NAME)).unwrap(), edited);
+        assert_eq!(
+            std::fs::read_to_string(upstream.join(EXTENSION_FILE_NAME)).unwrap(),
+            edited
+        );
     }
 }

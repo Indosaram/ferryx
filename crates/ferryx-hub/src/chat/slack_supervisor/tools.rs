@@ -26,17 +26,30 @@ impl SlackWorkTools {
             "project" => {
                 draft.work.project_id = Some(selected.clone());
                 if draft.work.host_id.is_none() {
-                    if let Ok(Some(host_id)) = crate::supervisor::app_work::single_host(&self.pool, &selected).await {
+                    if let Ok(Some(host_id)) =
+                        crate::supervisor::app_work::single_host(&self.pool, &selected).await
+                    {
                         draft.work.host_id = Some(host_id);
                     }
                 }
             }
             "host" => draft.work.host_id = Some(selected),
-            _ => return Err(WorkToolRejection::new("SUPERVISOR_QUESTION_INVALID", "Unsupported clarification.")),
+            _ => {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_QUESTION_INVALID",
+                    "Unsupported clarification.",
+                ))
+            }
         }
-        admission::handle_message(&self.pool, &self.runtime, actor, Some(&draft.work), engine_corrects)
-            .await
-            .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))
+        admission::handle_message(
+            &self.pool,
+            &self.runtime,
+            actor,
+            Some(&draft.work),
+            engine_corrects,
+        )
+        .await
+        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))
     }
 
     pub fn new(pool: SqlitePool, runtime: Arc<crate::supervisor::SupervisorRuntime>) -> Self {
@@ -76,7 +89,10 @@ impl WorkToolHandler for SlackWorkTools {
                                 record.outcomes.push(outcome.clone());
                             });
                             return serde_json::to_value(&outcome).map_err(|error| {
-                                WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
+                                WorkToolRejection::new(
+                                    "SUPERVISOR_WORK_INVALID",
+                                    &error.to_string(),
+                                )
                             });
                         }
                         Err(rejection) => {
@@ -125,17 +141,23 @@ impl WorkToolHandler for SlackWorkTools {
                         work.cwd = cwd;
                     }
                     if let Some(project_id) = &actor.choices.project_id {
-                        if let Some(hint) = work.project_id.as_ref().filter(|hint| *hint != project_id) {
+                        if let Some(hint) =
+                            work.project_id.as_ref().filter(|hint| *hint != project_id)
+                        {
                             tracing::info!(%hint, %project_id, "ignored model project hint conflicting with authenticated owner binding");
                         }
                         work.project_id = Some(project_id.clone());
                         if actor.choices.host_id.is_some() {
                             work.host_id = actor.choices.host_id.clone();
-                        } else if let Ok(Some(host_id)) = crate::supervisor::app_work::single_host(&self.pool, project_id).await {
+                        } else if let Ok(Some(host_id)) =
+                            crate::supervisor::app_work::single_host(&self.pool, project_id).await
+                        {
                             work.host_id = Some(host_id);
                         }
                     } else if let Some(project_id) = work.project_id.clone() {
-                        if let Ok(Some(host_id)) = crate::supervisor::app_work::single_host(&self.pool, &project_id).await {
+                        if let Ok(Some(host_id)) =
+                            crate::supervisor::app_work::single_host(&self.pool, &project_id).await
+                        {
                             work.host_id = Some(host_id);
                         }
                     } else if let Some(resolved) = crate::supervisor::app_work::resolve_project(
@@ -156,8 +178,12 @@ impl WorkToolHandler for SlackWorkTools {
                         }
                     }
                 }
-                if let (Some(project_id), Some(cwd)) = (work.project_id.as_deref(), work.cwd.take()) {
-                    work.cwd = crate::supervisor::app_work::validate_cwd_hint(&self.pool, project_id, &cwd).await;
+                if let (Some(project_id), Some(cwd)) = (work.project_id.as_deref(), work.cwd.take())
+                {
+                    work.cwd = crate::supervisor::app_work::validate_cwd_hint(
+                        &self.pool, project_id, &cwd,
+                    )
+                    .await;
                 }
                 let outcome = match admission::handle_message(
                     &self.pool,
@@ -173,8 +199,15 @@ impl WorkToolHandler for SlackWorkTools {
                     {
                         let identity = crate::supervisor::identity_of(&self.pool, &actor.principal)
                             .await
-                            .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
-                            .ok_or_else(|| WorkToolRejection::new("SUPERVISOR_IDENTITY_MISSING", "no supervisor identity for this owner"))?;
+                            .map_err(|error| {
+                                WorkToolRejection::new(error.code(), &error.to_string())
+                            })?
+                            .ok_or_else(|| {
+                                WorkToolRejection::new(
+                                    "SUPERVISOR_IDENTITY_MISSING",
+                                    "no supervisor identity for this owner",
+                                )
+                            })?;
                         let options = if missing == "project" {
                             crate::supervisor::app_work::project_options(
                                 &self.pool,
@@ -184,21 +217,45 @@ impl WorkToolHandler for SlackWorkTools {
                             )
                             .await
                         } else {
-                            crate::supervisor::app_work::host_options(&self.pool, work.project_id.as_deref().unwrap_or_default()).await
+                            crate::supervisor::app_work::host_options(
+                                &self.pool,
+                                work.project_id.as_deref().unwrap_or_default(),
+                            )
+                            .await
                         }
-                        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
-                        let channel_id = request.scope.channel_key.split(':').nth(3).unwrap_or_default();
-                        let thread_id = request.scope.channel_key.split(':').nth(4).unwrap_or_default();
+                        .map_err(|error| {
+                            WorkToolRejection::new(error.code(), &error.to_string())
+                        })?;
+                        let channel_id = request
+                            .scope
+                            .channel_key
+                            .split(':')
+                            .nth(3)
+                            .unwrap_or_default();
+                        let thread_id = request
+                            .scope
+                            .channel_key
+                            .split(':')
+                            .nth(4)
+                            .unwrap_or_default();
                         let (question_id, question) = crate::supervisor::questions::ask(
                             &self.pool,
                             &crate::supervisor::questions::QuestionDraft {
-                                work: work.clone(), supervisor_id: identity.supervisor_id,
-                                owner_principal: actor.principal.clone(), adapter: ChannelProvider::Slack,
-                                conversation_id: request.scope.key(), channel_id: channel_id.to_owned(),
-                                thread_id: thread_id.to_owned(), missing: missing.clone(),
+                                work: work.clone(),
+                                supervisor_id: identity.supervisor_id,
+                                owner_principal: actor.principal.clone(),
+                                adapter: ChannelProvider::Slack,
+                                conversation_id: request.scope.key(),
+                                channel_id: channel_id.to_owned(),
+                                thread_id: thread_id.to_owned(),
+                                missing: missing.clone(),
                             },
                             &options,
-                        ).await.map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                        )
+                        .await
+                        .map_err(|error| {
+                            WorkToolRejection::new(error.code(), &error.to_string())
+                        })?;
                         SubmitOutcome::NeedsChoice { missing, detail: format!("{detail}\n{question}\nReply in this thread with the question id and an option number or name: {question_id}") }
                     }
                     Ok(outcome) => outcome,
@@ -248,7 +305,11 @@ impl WorkToolHandler for SlackWorkTools {
             }
             WorkToolCall::Correct { goal_id, text } => {
                 let corrected = match crate::supervisor::app_work::correct_for_actor(
-                    &self.pool, &self.runtime, &actor, &goal_id, &text,
+                    &self.pool,
+                    &self.runtime,
+                    &actor,
+                    &goal_id,
+                    &text,
                 )
                 .await
                 {
@@ -290,7 +351,9 @@ impl WorkToolHandler for SlackWorkTools {
                         &now,
                     );
                 });
-                Ok(json!({ "questionId": question_id, "recommended": option_index, "question": now }))
+                Ok(
+                    json!({ "questionId": question_id, "recommended": option_index, "question": now }),
+                )
             }
             WorkToolCall::Secretary(call) => {
                 crate::secretary::handle_installed(&self.pool, &actor, call).await

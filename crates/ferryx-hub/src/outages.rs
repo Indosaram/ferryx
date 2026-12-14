@@ -38,8 +38,12 @@ fn stamp(at: DateTime<Utc>) -> String {
 
 fn active_body(subject: &str, cause: &str) -> String {
     crate::locale::text(
-        &format!("{subject}이(가) 실패하고 있습니다. 원인: {cause}. 복구되면 한 번 더 알려드리겠습니다."),
-        &format!("{subject} is failing. Cause: {cause}. I will tell you once more when it recovers."),
+        &format!(
+            "{subject}이(가) 실패하고 있습니다. 원인: {cause}. 복구되면 한 번 더 알려드리겠습니다."
+        ),
+        &format!(
+            "{subject} is failing. Cause: {cause}. I will tell you once more when it recovers."
+        ),
     )
 }
 
@@ -180,7 +184,11 @@ mod tests {
         assert!(first.body.contains("로그인"));
         // The notice states the cause and the recovery promise; it gives the owner no order.
         assert!(!first.body.contains("처리해 주세요"), "{}", first.body);
-        assert!(first.body.contains("복구되면 한 번 더 알려드리겠습니다"), "{}", first.body);
+        assert!(
+            first.body.contains("복구되면 한 번 더 알려드리겠습니다"),
+            "{}",
+            first.body
+        );
 
         for hour in 1..5 {
             let repeated = observe(
@@ -203,10 +211,16 @@ mod tests {
                 .expect("last_seen");
         assert_eq!(last_seen, "2026-10-28T04:00:00Z");
 
-        let other = observe(&pool, subject, "2FA 코드 필요", true, at("2026-10-28T05:00:00Z"))
-            .await
-            .expect("new cause")
-            .expect("a new cause is reported");
+        let other = observe(
+            &pool,
+            subject,
+            "2FA 코드 필요",
+            true,
+            at("2026-10-28T05:00:00Z"),
+        )
+        .await
+        .expect("new cause")
+        .expect("a new cause is reported");
         assert_eq!(other.state, OutageState::Active);
 
         let recovered = observe(&pool, subject, "", false, at("2026-10-29T00:00:00Z"))
@@ -240,10 +254,16 @@ mod tests {
     async fn an_english_owner_reads_outage_notices_in_english() {
         crate::locale::scope(crate::locale::OwnerLocale::english_utc(), async {
             let pool = crate::storage::memory().await.expect("memory pool");
-            let first = observe(&pool, "nightly", "disk full", true, at("2026-10-28T00:00:00Z"))
-                .await
-                .expect("failure")
-                .expect("reported");
+            let first = observe(
+                &pool,
+                "nightly",
+                "disk full",
+                true,
+                at("2026-10-28T00:00:00Z"),
+            )
+            .await
+            .expect("failure")
+            .expect("reported");
             assert_eq!(
                 first.body,
                 "nightly is failing. Cause: disk full. I will tell you once more when it recovers."
@@ -252,7 +272,10 @@ mod tests {
                 .await
                 .expect("recovery")
                 .expect("reported");
-            assert_eq!(recovered.body, "nightly has recovered. (Previous cause: disk full)");
+            assert_eq!(
+                recovered.body,
+                "nightly has recovered. (Previous cause: disk full)"
+            );
             assert!(!recovered.body.chars().any(crate::locale::is_hangul));
         })
         .await;

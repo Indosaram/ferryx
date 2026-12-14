@@ -42,14 +42,14 @@ use super::sys::ffi::{
 use super::sys::kitty::{ghostty_kitty_graphics_animation_tick, Graphics, GRAPHICS};
 use super::sys::types::{
     GhosttyColorRgb, GhosttyString, GhosttyTerminalImpl, GhosttyTerminalMemoryUsage,
-    GhosttyTerminalModeConfig, GHOSTTY_MODE_SYNCHRONIZED_OUTPUT,
+    GhosttyTerminalModeConfig, GHOSTTY_MODE_SYNCHRONIZED_OUTPUT, GHOSTTY_NO_VALUE,
     GHOSTTY_TERMINAL_COMPRESSION_MODE_INCREMENTAL, GHOSTTY_TERMINAL_COMPRESSION_RESULT_COMPLETE,
     GHOSTTY_TERMINAL_COMPRESSION_RESULT_PENDING, GHOSTTY_TERMINAL_COMPRESSION_RESULT_UNSUPPORTED,
     GHOSTTY_TERMINAL_DATA_MEMORY_USAGE, GHOSTTY_TERMINAL_DATA_MODE,
     GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR,
     GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE,
     GHOSTTY_TERMINAL_OPT_MODE, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
-    GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, GHOSTTY_TERMINAL_OPT_TITLE, GHOSTTY_NO_VALUE,
+    GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, GHOSTTY_TERMINAL_OPT_TITLE,
 };
 use super::viewport::{query_scrollbar, scroll_viewport, ScrollViewport, ScrollbarState};
 use crate::terminal::TerminalThemeColors;
@@ -187,7 +187,11 @@ impl NativeTerminal {
         previous: Option<&[std::sync::Arc<Vec<super::snapshot::CellSnapshot>>]>,
     ) -> Result<super::render_pass::SharedRenderSnapshot, NativeTerminalError> {
         let mut handles = self.render_handles.lock();
-        super::render_pass::capture_shared_render_snapshot(self.handle.as_ptr(), &mut handles, previous)
+        super::render_pass::capture_shared_render_snapshot(
+            self.handle.as_ptr(),
+            &mut handles,
+            previous,
+        )
     }
 
     /// Creates a new native virtual terminal with the specified cell dimensions.
@@ -389,7 +393,11 @@ impl NativeTerminal {
     /// Forgets a deadline that is due at `now`, so a wakeup that cannot redraw (no layout yet)
     /// does not fire again immediately. The next tick arms a fresh one.
     pub(crate) fn clear_due_animation_deadline(&self, now: tokio::time::Instant) {
-        if self.animation_deadline.get().is_some_and(|deadline| deadline <= now) {
+        if self
+            .animation_deadline
+            .get()
+            .is_some_and(|deadline| deadline <= now)
+        {
             self.animation_deadline.set(None);
         }
     }
@@ -929,9 +937,8 @@ impl TerminalEngine for NativeTerminal {
     fn compression_activity(&self) -> Result<u64, NativeTerminalError> {
         let mut activity: u64 = 0;
         // SAFETY: The owned terminal is live and `activity` is a valid writable u64.
-        let result = unsafe {
-            ghostty_terminal_compression_activity(self.handle.as_ptr(), &mut activity)
-        };
+        let result =
+            unsafe { ghostty_terminal_compression_activity(self.handle.as_ptr(), &mut activity) };
         NativeTerminalError::from_c_result(result, "ghostty_terminal_compression_activity")?;
         Ok(activity)
     }
@@ -1012,7 +1019,11 @@ mod tests {
         terminal.feed(KITTY_TWO_FRAME_ANIMATION).unwrap();
         let image = |terminal: &NativeTerminal| {
             let snapshot = terminal.render_snapshot().unwrap();
-            assert_eq!(snapshot.images.len(), 1, "the animated image is placed once");
+            assert_eq!(
+                snapshot.images.len(),
+                1,
+                "the animated image is placed once"
+            );
             std::sync::Arc::clone(&snapshot.images[0].image)
         };
 
@@ -1027,7 +1038,10 @@ mod tests {
             first.generation, second.generation,
             "a new animation frame must change the image generation the texture cache keys on"
         );
-        assert_ne!(first.rgba, second.rgba, "the captured pixels follow the current frame");
+        assert_ne!(
+            first.rgba, second.rgba,
+            "the captured pixels follow the current frame"
+        );
 
         terminal.feed(b"\x1b_Ga=a,i=7,s=1,q=2\x1b\\").unwrap();
         assert_eq!(
@@ -1041,7 +1055,9 @@ mod tests {
     fn kitty_animation_deadline_is_never_sooner_than_one_frame_interval() {
         let epoch = std::time::Instant::now();
         let at = |ms: u64| {
-            Some(tokio::time::Instant::from_std(epoch + std::time::Duration::from_millis(ms)))
+            Some(tokio::time::Instant::from_std(
+                epoch + std::time::Duration::from_millis(ms),
+            ))
         };
         assert_eq!(clamp_animation_deadline(epoch, 100, 250), at(250));
         assert_eq!(clamp_animation_deadline(epoch, 100, 103), at(108));
@@ -1699,7 +1715,9 @@ mod tests {
     fn selection_survives_a_heavy_output_burst() {
         let mut terminal = NativeTerminal::new(80, 24).expect("create native terminal");
         for i in 0..200 {
-            terminal.feed(format!("prelude line {}\r\n", i).as_bytes()).unwrap();
+            terminal
+                .feed(format!("prelude line {}\r\n", i).as_bytes())
+                .unwrap();
         }
         // Same viewport geometry and gesture shape as the drag-selection test above.
         let size = MouseRendererSize {
@@ -1722,16 +1740,42 @@ mod tests {
         };
 
         // Drag from column 0 to column 12 on viewport row 10 to install a selection.
-        terminal.handle_mouse_gesture(&event(MouseAction::Press, 0.0, 10.0 * 20.0 + 10.0, 1_000_000_000)).unwrap();
-        terminal.handle_mouse_gesture(&event(MouseAction::Motion, 12.0 * 10.0, 10.0 * 20.0 + 10.0, 1_050_000_000)).unwrap();
-        terminal.handle_mouse_gesture(&event(MouseAction::Release, 12.0 * 10.0, 10.0 * 20.0 + 10.0, 1_060_000_000)).unwrap();
+        terminal
+            .handle_mouse_gesture(&event(
+                MouseAction::Press,
+                0.0,
+                10.0 * 20.0 + 10.0,
+                1_000_000_000,
+            ))
+            .unwrap();
+        terminal
+            .handle_mouse_gesture(&event(
+                MouseAction::Motion,
+                12.0 * 10.0,
+                10.0 * 20.0 + 10.0,
+                1_050_000_000,
+            ))
+            .unwrap();
+        terminal
+            .handle_mouse_gesture(&event(
+                MouseAction::Release,
+                12.0 * 10.0,
+                10.0 * 20.0 + 10.0,
+                1_060_000_000,
+            ))
+            .unwrap();
 
         let before = terminal.selection_text().expect("query selection text");
-        assert!(before.is_some(), "the drag gesture must install a selection before the burst");
+        assert!(
+            before.is_some(),
+            "the drag gesture must install a selection before the burst"
+        );
 
         // Heavy output burst: thousands of lines arrive while the selection is active.
         for i in 0..5_000 {
-            terminal.feed(format!("burst line {}\r\n", i).as_bytes()).unwrap();
+            terminal
+                .feed(format!("burst line {}\r\n", i).as_bytes())
+                .unwrap();
         }
 
         assert_eq!(
@@ -1809,8 +1853,12 @@ mod tests {
             .expect("feed wrapped path and final-column marker");
         let selection_before = terminal.selection_text().expect("read selection before");
 
-        let first = terminal.line_text_at(4, 1).expect("read first physical row");
-        let second = terminal.line_text_at(4, 2).expect("read second physical row");
+        let first = terminal
+            .line_text_at(4, 1)
+            .expect("read first physical row");
+        let second = terminal
+            .line_text_at(4, 2)
+            .expect("read second physical row");
 
         assert_eq!(first, "abcdefghijklmnopqrsZ");
         assert_eq!(first.chars().nth(19), Some('Z'));
@@ -1943,14 +1991,22 @@ mod tests {
     fn select_range_reaches_into_scrollback() {
         let mut terminal = NativeTerminal::new(20, 5).expect("create native terminal");
         for i in 0..20 {
-            terminal.feed(format!("line {i:02}\r\n").as_bytes()).unwrap();
+            terminal
+                .feed(format!("line {i:02}\r\n").as_bytes())
+                .unwrap();
         }
         assert!(terminal.scrollback_rows().unwrap() > 1);
-        assert!(terminal.scrollbar().unwrap().offset > 1, "row 1 must be above the viewport");
+        assert!(
+            terminal.scrollbar().unwrap().offset > 1,
+            "row 1 must be above the viewport"
+        );
 
         terminal.select_range((0, 1), (6, 1), false).unwrap();
 
-        assert_eq!(terminal.selection_text().unwrap(), Some("line 01".to_string()));
+        assert_eq!(
+            terminal.selection_text().unwrap(),
+            Some("line 01".to_string())
+        );
     }
 
     #[test]
@@ -1962,7 +2018,9 @@ mod tests {
         let mut next = 0u64;
         let mut emit = |terminal: &mut NativeTerminal, count: u64| {
             for _ in 0..count {
-                terminal.feed(format!("row {next:06}\r\n").as_bytes()).unwrap();
+                terminal
+                    .feed(format!("row {next:06}\r\n").as_bytes())
+                    .unwrap();
                 next += 1;
             }
         };
@@ -1972,7 +2030,10 @@ mod tests {
         let pruned_before = terminal.scrollback_pruned_rows();
         assert!(pruned_before > 0, "scrollback must be full and pruning");
         // Every emitted line plus the trailing empty cursor row is either retained or pruned.
-        assert_eq!(pruned_before + terminal.total_rows().unwrap() as u64, 40_001);
+        assert_eq!(
+            pruned_before + terminal.total_rows().unwrap() as u64,
+            40_001
+        );
 
         // Line i was born at screen row i, so it now sits at i - pruned.
         let target_line = 39_990u64;
@@ -1997,7 +2058,9 @@ mod tests {
         assert!(u64::from(row) >= delta, "target line was itself pruned");
 
         let shifted = row - u32::try_from(delta).unwrap();
-        terminal.select_range((0, shifted), (9, shifted), false).unwrap();
+        terminal
+            .select_range((0, shifted), (9, shifted), false)
+            .unwrap();
         assert_eq!(terminal.selection_text().unwrap(), expected);
     }
 
@@ -2006,7 +2069,9 @@ mod tests {
         terminal.set_scrollback_limit_lines(Some(50_000)).unwrap();
         let mut input = String::with_capacity(lines * 48);
         for i in 0..lines {
-            input.push_str(&format!("line {i:06} repeated and compressible terminal history\r\n"));
+            input.push_str(&format!(
+                "line {i:06} repeated and compressible terminal history\r\n"
+            ));
         }
         terminal.feed_str(&input).unwrap();
         // Each step inspects a bounded number of pages, so a pass over 20,000 rows ends well
@@ -2041,7 +2106,10 @@ mod tests {
             assert_eq!(step, CompressionStep::Complete);
             assert!(usage.primary_compressed_pages > 0, "{usage:?}");
             assert!(usage.primary_compressed_bytes > 0, "{usage:?}");
-            assert!(usage.primary_resident_bytes <= usage.primary_virtual_bytes, "{usage:?}");
+            assert!(
+                usage.primary_resident_bytes <= usage.primary_virtual_bytes,
+                "{usage:?}"
+            );
         } else {
             assert_eq!(step, CompressionStep::Unsupported);
             assert_eq!(usage.primary_compressed_pages, 0);
@@ -2055,7 +2123,10 @@ mod tests {
         fill_and_compress(&mut terminal, 20_000);
 
         // Line 0 lives on the oldest page, the first one compressed.
-        assert_eq!(terminal.search_grid("line 000000 ", true).unwrap(), vec![(0, 0, 11)]);
+        assert_eq!(
+            terminal.search_grid("line 000000 ", true).unwrap(),
+            vec![(0, 0, 11)]
+        );
         assert_eq!(
             terminal.screen_row_text(1).unwrap().trim_end(),
             "line 000001 repeated and compressible terminal history"
@@ -2068,7 +2139,11 @@ mod tests {
         let mut terminal = NativeTerminal::new(10, 5).expect("create native terminal");
         let total = terminal.total_rows().unwrap() as u32;
 
-        for (start, end) in [((10, 0), (0, 0)), ((0, 0), (0, total)), ((0, u32::MAX), (0, 0))] {
+        for (start, end) in [
+            ((10, 0), (0, 0)),
+            ((0, 0), (0, total)),
+            ((0, u32::MAX), (0, 0)),
+        ] {
             assert!(
                 matches!(
                     terminal.select_range(start, end, false),
@@ -2091,7 +2166,9 @@ mod tests {
 
         let ptrs_after_first = {
             let guard = terminal.render_handles.lock();
-            let h = guard.as_ref().expect("handles must be cached after first snapshot");
+            let h = guard
+                .as_ref()
+                .expect("handles must be cached after first snapshot");
             (
                 h.render_state.0.as_ptr() as usize,
                 h.row_iterator.0.as_ptr() as usize,
@@ -2160,7 +2237,9 @@ mod tests {
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack.windows(needle.len()).any(|window| window == needle)
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
     }
 
     /// No clipboard contents and no successful clipboard reply reached the PTY.
@@ -2196,7 +2275,11 @@ mod tests {
             String::from_utf8_lossy(&pty_reply_bytes(&terminal))
         );
         assert_eq!(terminal.context.clipboard_write_denied_count(), 0);
-        assert_eq!(terminal.take_bell_count(), 0, "BEL terminating an OSC is not a bell");
+        assert_eq!(
+            terminal.take_bell_count(),
+            0,
+            "BEL terminating an OSC is not a bell"
+        );
     }
 
     #[test]
@@ -2248,7 +2331,9 @@ mod tests {
         copy_to_clipboard.extend_from_slice(b"\x1b]1337;EndCopy\x1b\\");
 
         terminal.feed(&copy).expect("feed OSC 1337 Copy");
-        terminal.feed(&copy_to_clipboard).expect("feed OSC 1337 CopyToClipboard");
+        terminal
+            .feed(&copy_to_clipboard)
+            .expect("feed OSC 1337 CopyToClipboard");
         feed_one_byte_at_a_time(&mut terminal, &copy);
 
         assert_no_clipboard_reply(&terminal, "OSC 1337");
@@ -2290,7 +2375,10 @@ mod tests {
 
         feed_one_byte_at_a_time(&mut terminal, b"\x1b[?5522h");
 
-        assert_eq!(terminal.encode_paste("Hello").expect("encode paste"), before);
+        assert_eq!(
+            terminal.encode_paste("Hello").expect("encode paste"),
+            before
+        );
         assert_eq!(
             terminal.encode_paste("a\nb").expect("encode multiline"),
             before_multiline
@@ -2317,7 +2405,10 @@ mod tests {
         assert!(terminal.render_handles.lock().is_some());
 
         terminal.release_render_caches();
-        assert!(terminal.render_handles.lock().is_none(), "render handles are freed");
+        assert!(
+            terminal.render_handles.lock().is_none(),
+            "render handles are freed"
+        );
 
         assert_eq!(terminal.selection_range().unwrap(), selection_before);
         assert!(
@@ -2325,10 +2416,17 @@ mod tests {
             "the earliest scrollback line survives the release"
         );
         let after = terminal.render_snapshot().unwrap();
-        assert!(terminal.render_handles.lock().is_some(), "the next snapshot rebuilds the handles");
+        assert!(
+            terminal.render_handles.lock().is_some(),
+            "the next snapshot rebuilds the handles"
+        );
         assert_eq!(
-            (0..after.rows as usize).map(|row| after.row_text(row)).collect::<Vec<_>>(),
-            (0..before.rows as usize).map(|row| before.row_text(row)).collect::<Vec<_>>(),
+            (0..after.rows as usize)
+                .map(|row| after.row_text(row))
+                .collect::<Vec<_>>(),
+            (0..before.rows as usize)
+                .map(|row| before.row_text(row))
+                .collect::<Vec<_>>(),
         );
     }
 }

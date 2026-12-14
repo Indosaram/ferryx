@@ -1613,7 +1613,11 @@ mod tests {
 
         let reused = pool.checkout(4096);
         assert!(reused.is_empty());
-        assert_eq!(reused.as_ptr(), ptr, "pooled buffer should be reused without reallocating");
+        assert_eq!(
+            reused.as_ptr(),
+            ptr,
+            "pooled buffer should be reused without reallocating"
+        );
         pool.recycle(reused);
 
         // Exceeding the slot cap keeps at most BGRA_BUFFER_POOL_SLOTS buffers.
@@ -1647,7 +1651,11 @@ mod tests {
         drop(frame);
 
         let reused = bgra_buffer_pool().checkout(byte_len);
-        assert_eq!(reused.as_ptr(), ptr, "dropped CaptureFrame buffer should be recycled");
+        assert_eq!(
+            reused.as_ptr(),
+            ptr,
+            "dropped CaptureFrame buffer should be recycled"
+        );
     }
 }
 

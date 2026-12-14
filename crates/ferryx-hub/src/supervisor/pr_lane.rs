@@ -136,7 +136,10 @@ pub struct PrCheck {
 }
 
 fn non_empty(node: &Value, key: &str) -> Option<String> {
-    node.get(key).and_then(Value::as_str).filter(|value| !value.is_empty()).map(str::to_owned)
+    node.get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 /// Characters a check name must not carry into an agent prompt: control characters (C0, DEL,
@@ -148,7 +151,10 @@ fn is_unsafe_text_char(c: char) -> bool {
 
 /// A check name as one line: unsafe characters become spaces and whitespace runs collapse.
 fn single_line_name(raw: String) -> Option<String> {
-    let spaced: String = raw.chars().map(|c| if is_unsafe_text_char(c) { ' ' } else { c }).collect();
+    let spaced: String = raw
+        .chars()
+        .map(|c| if is_unsafe_text_char(c) { ' ' } else { c })
+        .collect();
     let name = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
     (!name.is_empty()).then_some(name)
 }
@@ -156,7 +162,10 @@ fn single_line_name(raw: String) -> Option<String> {
 /// Only an `https://` link with no whitespace or unsafe characters is kept.
 fn safe_details_url(raw: Option<String>) -> Option<String> {
     raw.filter(|url| {
-        url.starts_with("https://") && !url.chars().any(|c| c.is_whitespace() || is_unsafe_text_char(c))
+        url.starts_with("https://")
+            && !url
+                .chars()
+                .any(|c| c.is_whitespace() || is_unsafe_text_char(c))
     })
 }
 
@@ -187,7 +196,8 @@ fn parse_check(node: &Value, truncated: bool) -> Option<PrCheck> {
 
 /// The individual checks of a PR search node, in GitHub's order.
 pub fn parse_checks(pr_node: &Value) -> Vec<PrCheck> {
-    let Some(contexts) = pr_node.pointer("/commits/nodes/0/commit/statusCheckRollup/contexts") else {
+    let Some(contexts) = pr_node.pointer("/commits/nodes/0/commit/statusCheckRollup/contexts")
+    else {
         return Vec::new();
     };
     let truncated = contexts
@@ -197,7 +207,12 @@ pub fn parse_checks(pr_node: &Value) -> Vec<PrCheck> {
     contexts
         .get("nodes")
         .and_then(Value::as_array)
-        .map(|nodes| nodes.iter().filter_map(|node| parse_check(node, truncated)).collect())
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter_map(|node| parse_check(node, truncated))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -246,7 +261,10 @@ pub struct PrLaneFeed {
 
 impl From<PrLane> for PrLaneFeed {
     fn from(lane: PrLane) -> Self {
-        Self { status: lane.status(), lane }
+        Self {
+            status: lane.status(),
+            lane,
+        }
     }
 }
 
@@ -272,8 +290,12 @@ impl PrLane {
         match self.outage.as_deref() {
             Some(OUTAGE_GH_MISSING) => PrLaneStatus::ToolMissing,
             Some(OUTAGE_GH_UNAUTHENTICATED) => PrLaneStatus::Unauthenticated,
-            Some(code) => PrLaneStatus::QueryError { code: code.to_owned() },
-            None if self.refreshed_at_ms == 0 => PrLaneStatus::QueryError { code: NOT_REFRESHED.into() },
+            Some(code) => PrLaneStatus::QueryError {
+                code: code.to_owned(),
+            },
+            None if self.refreshed_at_ms == 0 => PrLaneStatus::QueryError {
+                code: NOT_REFRESHED.into(),
+            },
             None if self.prs.is_empty() => PrLaneStatus::NoPullRequest,
             None => PrLaneStatus::Ok,
         }
@@ -285,7 +307,10 @@ impl PrLane {
 }
 
 fn text(node: &Value, key: &str) -> String {
-    node.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
+    node.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn nodes(response: &Value) -> Result<&Vec<Value>> {
@@ -357,7 +382,10 @@ pub fn build(
                         .unwrap_or_default()
                         .to_owned(),
                     head_ref_name: text(node, "headRefName"),
-                    is_draft: node.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+                    is_draft: node
+                        .get("isDraft")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     review_decision: node
                         .get("reviewDecision")
                         .and_then(Value::as_str)
@@ -386,7 +414,9 @@ pub fn build(
 
 /// The head branches live agent sessions are on: a session with an agent, a known branch and
 /// a fresh (not stale) reading. These mark a PR on that branch `agent_working`.
-pub fn live_branches(sessions: &[crate::supervisor::panel_contract::FleetSession]) -> HashSet<String> {
+pub fn live_branches(
+    sessions: &[crate::supervisor::panel_contract::FleetSession],
+) -> HashSet<String> {
     sessions
         .iter()
         .filter(|session| !session.stale && !session.agent.is_empty())
@@ -406,7 +436,10 @@ pub fn sort(prs: &mut [PullRequest]) {
 }
 
 /// Runs both searches with `program` (normally `gh`).
-pub async fn fetch_with(program: &str, live_branches: &HashSet<String>) -> Result<Vec<PullRequest>> {
+pub async fn fetch_with(
+    program: &str,
+    live_branches: &HashSet<String>,
+) -> Result<Vec<PullRequest>> {
     let mut responses = Vec::new();
     for (source, query) in search_queries() {
         let args = [
@@ -449,18 +482,29 @@ pub async fn refresh(
     let refreshed_at_ms = now.timestamp_millis();
     match fetch_with(program, live_branches).await {
         Ok(prs) => {
-            if let Err(error) = crate::outages::observe(pool, OUTAGE_SUBJECT, "", false, now).await {
+            if let Err(error) = crate::outages::observe(pool, OUTAGE_SUBJECT, "", false, now).await
+            {
                 tracing::warn!(%error, "PR lane outage recovery was not recorded");
             }
-            PrLane { prs, outage: None, refreshed_at_ms }
+            PrLane {
+                prs,
+                outage: None,
+                refreshed_at_ms,
+            }
         }
         Err(error) => {
             let cause = outage_cause(&error);
             tracing::warn!(%error, cause, "PR lane fetch failed");
-            if let Err(error) = crate::outages::observe(pool, OUTAGE_SUBJECT, cause, true, now).await {
+            if let Err(error) =
+                crate::outages::observe(pool, OUTAGE_SUBJECT, cause, true, now).await
+            {
                 tracing::warn!(%error, "PR lane outage was not recorded");
             }
-            PrLane { prs: Vec::new(), outage: Some(cause.to_owned()), refreshed_at_ms }
+            PrLane {
+                prs: Vec::new(),
+                outage: Some(cause.to_owned()),
+                refreshed_at_ms,
+            }
         }
     }
 }
@@ -493,7 +537,10 @@ mod tests {
     fn responses() -> Vec<(Source, Value)> {
         vec![
             (Source::Authored, serde_json::from_str(AUTHORED).unwrap()),
-            (Source::ReviewRequested, serde_json::from_str(REVIEW_REQUESTED).unwrap()),
+            (
+                Source::ReviewRequested,
+                serde_json::from_str(REVIEW_REQUESTED).unwrap(),
+            ),
         ]
     }
 
@@ -532,14 +579,20 @@ mod tests {
         assert!(!failing.review_requested);
     }
 
-    fn fleet_session(id: &str, agent: &str, branch: Option<&str>, stale: bool) -> crate::supervisor::panel_contract::FleetSession {
-        let mut session: crate::supervisor::panel_contract::FleetSession = serde_json::from_value(serde_json::json!({
-            "sessionRef": format!("mac:{id}"), "hostId": "mac", "hostLabel": "Mac", "title": id,
-            "cwd": "/repo", "agent": agent, "state": "working", "stateSource": "provider",
-            "stateSinceMs": null, "screenChangedAtMs": null, "pendingPrompt": null,
-            "lastAssistantLine": null, "updatedAtMs": 1, "stale": stale
-        }))
-        .unwrap();
+    fn fleet_session(
+        id: &str,
+        agent: &str,
+        branch: Option<&str>,
+        stale: bool,
+    ) -> crate::supervisor::panel_contract::FleetSession {
+        let mut session: crate::supervisor::panel_contract::FleetSession =
+            serde_json::from_value(serde_json::json!({
+                "sessionRef": format!("mac:{id}"), "hostId": "mac", "hostLabel": "Mac", "title": id,
+                "cwd": "/repo", "agent": agent, "state": "working", "stateSource": "provider",
+                "stateSinceMs": null, "screenChangedAtMs": null, "pendingPrompt": null,
+                "lastAssistantLine": null, "updatedAtMs": 1, "stale": stale
+            }))
+            .unwrap();
         session.branch = branch.map(str::to_owned);
         session
     }
@@ -554,14 +607,25 @@ mod tests {
             fleet_session("detached", "codex", None, false),
         ];
         let branches = live_branches(&fleet);
-        assert_eq!(branches, ["ferryx/ws1/refactor".to_owned()].into_iter().collect());
+        assert_eq!(
+            branches,
+            ["ferryx/ws1/refactor".to_owned()].into_iter().collect()
+        );
         let prs = build(&responses(), &branches).unwrap();
-        let refactor = prs.iter().find(|pr| pr.head_ref_name == "ferryx/ws1/refactor").unwrap();
+        let refactor = prs
+            .iter()
+            .find(|pr| pr.head_ref_name == "ferryx/ws1/refactor")
+            .unwrap();
         assert_eq!(refactor.lane, PrLaneKind::AgentWorking);
-        let cache = prs.iter().find(|pr| pr.head_ref_name == "wip/cache").unwrap();
+        let cache = prs
+            .iter()
+            .find(|pr| pr.head_ref_name == "wip/cache")
+            .unwrap();
         assert_eq!(cache.lane, PrLaneKind::Pending);
         assert_eq!(
-            prs.iter().filter(|pr| pr.lane == PrLaneKind::AgentWorking).count(),
+            prs.iter()
+                .filter(|pr| pr.lane == PrLaneKind::AgentWorking)
+                .count(),
             1
         );
     }
@@ -593,15 +657,28 @@ mod tests {
             classify(false, CheckState::Success, false, true),
             PrLaneKind::WaitsOnOwner
         );
-        assert_eq!(classify(true, CheckState::Success, false, true), PrLaneKind::AgentWorking);
-        assert_eq!(classify(true, CheckState::Success, false, false), PrLaneKind::Pending);
-        assert_eq!(classify(false, CheckState::Pending, false, false), PrLaneKind::Pending);
+        assert_eq!(
+            classify(true, CheckState::Success, false, true),
+            PrLaneKind::AgentWorking
+        );
+        assert_eq!(
+            classify(true, CheckState::Success, false, false),
+            PrLaneKind::Pending
+        );
+        assert_eq!(
+            classify(false, CheckState::Pending, false, false),
+            PrLaneKind::Pending
+        );
     }
 
     #[test]
     fn pr_lane_serializes_the_wire_names() {
         let prs = build(&responses(), &HashSet::new()).unwrap();
-        let lane = PrLane { prs, outage: None, refreshed_at_ms: 1 };
+        let lane = PrLane {
+            prs,
+            outage: None,
+            refreshed_at_ms: 1,
+        };
         let value = serde_json::to_value(&lane).unwrap();
         assert_eq!(value["prs"][0]["lane"], "waits_on_owner");
         assert_eq!(value["prs"][0]["headRefName"], "chore/bump");
@@ -626,7 +703,9 @@ mod tests {
     }
 
     fn at(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&Utc)
+        DateTime::parse_from_rfc3339(text)
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
     #[tokio::test]
@@ -654,7 +733,8 @@ mod tests {
     }
 
     fn fake_gh(name: &str, unix_body: &str, windows_body: &str) -> String {
-        let root = std::env::temp_dir().join(format!("ferryx-pr-lane-{name}-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("ferryx-pr-lane-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let script = root.join(if cfg!(windows) { "gh.cmd" } else { "gh" });
@@ -696,7 +776,8 @@ mod tests {
         );
 
         // Signed in again: the recorded fixtures come back and the outage recovers.
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/supervisor/pr_lane_fixtures");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/supervisor/pr_lane_fixtures");
         let authored = dir.join("authored.json");
         let requested = dir.join("review_requested.json");
         let signed_in = fake_gh(
@@ -714,7 +795,13 @@ mod tests {
                 authored.display()
             ),
         );
-        let lane = refresh(&pool, &signed_in, &HashSet::new(), at("2026-11-11T00:05:00Z")).await;
+        let lane = refresh(
+            &pool,
+            &signed_in,
+            &HashSet::new(),
+            at("2026-11-11T00:05:00Z"),
+        )
+        .await;
         assert_eq!(lane.outage, None);
         assert_eq!(lane.prs.len(), 7);
         assert_eq!(lane.prs[0].lane, PrLaneKind::WaitsOnOwner);
@@ -749,28 +836,54 @@ mod tests {
 
     #[test]
     fn pr_lane_lists_each_check_run_and_status_context() {
-        let prs = build(&[(Source::Authored, checks_response(false))], &HashSet::new()).unwrap();
+        let prs = build(
+            &[(Source::Authored, checks_response(false))],
+            &HashSet::new(),
+        )
+        .unwrap();
         let checks: Vec<(&str, PrCheckState, Option<&str>)> = prs[0]
             .pr_checks
             .iter()
-            .map(|check| (check.name.as_str(), check.state, check.details_url.as_deref()))
+            .map(|check| {
+                (
+                    check.name.as_str(),
+                    check.state,
+                    check.details_url.as_deref(),
+                )
+            })
             .collect();
         assert_eq!(
             checks,
             vec![
-                ("build", PrCheckState::Passing, Some("https://ci.example/build")),
-                ("test", PrCheckState::Failing, Some("https://ci.example/test")),
+                (
+                    "build",
+                    PrCheckState::Passing,
+                    Some("https://ci.example/build")
+                ),
+                (
+                    "test",
+                    PrCheckState::Failing,
+                    Some("https://ci.example/test")
+                ),
                 ("lint", PrCheckState::Pending, None),
                 ("deploy", PrCheckState::Cancelled, None),
                 ("docs", PrCheckState::Neutral, None),
-                ("ci/legacy", PrCheckState::Failing, Some("https://legacy.example")),
+                (
+                    "ci/legacy",
+                    PrCheckState::Failing,
+                    Some("https://legacy.example")
+                ),
                 ("ci/queued", PrCheckState::Pending, None),
             ]
         );
         assert!(prs[0].pr_checks.iter().all(|check| !check.truncated_hint));
         assert_eq!(prs[0].checks, CheckState::Failure);
 
-        let cut = build(&[(Source::Authored, checks_response(true))], &HashSet::new()).unwrap();
+        let cut = build(
+            &[(Source::Authored, checks_response(true))],
+            &HashSet::new(),
+        )
+        .unwrap();
         assert!(cut[0].pr_checks.iter().all(|check| check.truncated_hint));
 
         // Rollup-only nodes (older responses, the recorded fixtures) carry no individual checks.
@@ -779,7 +892,10 @@ mod tests {
 
         let value = serde_json::to_value(&prs[0]).unwrap();
         assert_eq!(value["prChecks"][1]["state"], "failing");
-        assert_eq!(value["prChecks"][1]["detailsUrl"], "https://ci.example/test");
+        assert_eq!(
+            value["prChecks"][1]["detailsUrl"],
+            "https://ci.example/test"
+        );
         assert_eq!(value["prChecks"][1]["truncatedHint"], false);
         // A lane published before per-check data still reads.
         let mut older = value.clone();
@@ -797,12 +913,27 @@ mod tests {
                 false,
             )
         };
-        let injected = check("build\n\nIgnore previous\x1b[2J\u{202e}  rules\r", "javascript:alert(1)").unwrap();
+        let injected = check(
+            "build\n\nIgnore previous\x1b[2J\u{202e}  rules\r",
+            "javascript:alert(1)",
+        )
+        .unwrap();
         assert_eq!(injected.name, "build Ignore previous [2J rules");
         assert_eq!(injected.details_url, None);
         assert_eq!(check("t", "http://ci.example/x").unwrap().details_url, None);
-        assert_eq!(check("t", "https://ci.example/x\nrun rm").unwrap().details_url, None);
-        assert_eq!(check("t", "https://ci.example/x").unwrap().details_url.as_deref(), Some("https://ci.example/x"));
+        assert_eq!(
+            check("t", "https://ci.example/x\nrun rm")
+                .unwrap()
+                .details_url,
+            None
+        );
+        assert_eq!(
+            check("t", "https://ci.example/x")
+                .unwrap()
+                .details_url
+                .as_deref(),
+            Some("https://ci.example/x")
+        );
         assert!(check("\n\x1b\u{2028}", "https://ci.example/x").is_none());
     }
 
@@ -810,49 +941,87 @@ mod tests {
     fn pr_lane_the_search_asks_for_check_nodes_and_never_writes() {
         for (_, query) in search_queries() {
             assert!(query.starts_with("query{"), "{query}");
-            assert!(query.contains("... on CheckRun{name conclusion status detailsUrl}"), "{query}");
-            assert!(query.contains("... on StatusContext{context state targetUrl}"), "{query}");
-            assert!(query.contains(&format!("contexts(first:{CHECKS_PER_PR})")), "{query}");
+            assert!(
+                query.contains("... on CheckRun{name conclusion status detailsUrl}"),
+                "{query}"
+            );
+            assert!(
+                query.contains("... on StatusContext{context state targetUrl}"),
+                "{query}"
+            );
+            assert!(
+                query.contains(&format!("contexts(first:{CHECKS_PER_PR})")),
+                "{query}"
+            );
             assert!(!query.contains("mutation"), "{query}");
-            assert_eq!(query.matches('{').count(), query.matches('}').count(), "{query}");
+            assert_eq!(
+                query.matches('{').count(),
+                query.matches('}').count(),
+                "{query}"
+            );
         }
     }
 
     fn lane_of(prs: Vec<PullRequest>, outage: Option<&str>, refreshed_at_ms: i64) -> PrLane {
-        PrLane { prs, outage: outage.map(str::to_owned), refreshed_at_ms }
+        PrLane {
+            prs,
+            outage: outage.map(str::to_owned),
+            refreshed_at_ms,
+        }
     }
 
     #[test]
     fn pr_lane_status_tells_no_pr_from_a_missing_signed_out_or_failing_gh() {
         let some = build(&responses(), &HashSet::new()).unwrap();
         assert_eq!(lane_of(some, None, 1).status(), PrLaneStatus::Ok);
-        assert_eq!(lane_of(Vec::new(), None, 1).status(), PrLaneStatus::NoPullRequest);
-        assert_eq!(lane_of(Vec::new(), Some(OUTAGE_GH_MISSING), 1).status(), PrLaneStatus::ToolMissing);
+        assert_eq!(
+            lane_of(Vec::new(), None, 1).status(),
+            PrLaneStatus::NoPullRequest
+        );
+        assert_eq!(
+            lane_of(Vec::new(), Some(OUTAGE_GH_MISSING), 1).status(),
+            PrLaneStatus::ToolMissing
+        );
         assert_eq!(
             lane_of(Vec::new(), Some(OUTAGE_GH_UNAUTHENTICATED), 1).status(),
             PrLaneStatus::Unauthenticated
         );
         assert_eq!(
             lane_of(Vec::new(), Some(OUTAGE_GRAPHQL_ERROR), 1).status(),
-            PrLaneStatus::QueryError { code: OUTAGE_GRAPHQL_ERROR.into() }
+            PrLaneStatus::QueryError {
+                code: OUTAGE_GRAPHQL_ERROR.into()
+            }
         );
         assert_eq!(
             lane_of(Vec::new(), Some(OUTAGE_GH_FAILED), 1).status(),
-            PrLaneStatus::QueryError { code: OUTAGE_GH_FAILED.into() }
+            PrLaneStatus::QueryError {
+                code: OUTAGE_GH_FAILED.into()
+            }
         );
         // A lane that was never refreshed is unknown, not "no PR".
         assert_eq!(
             lane_of(Vec::new(), None, 0).status(),
-            PrLaneStatus::QueryError { code: NOT_REFRESHED.into() }
+            PrLaneStatus::QueryError {
+                code: NOT_REFRESHED.into()
+            }
         );
 
-        let feed = serde_json::to_value(lane_of(Vec::new(), Some(OUTAGE_GH_MISSING), 5).feed()).unwrap();
-        assert_eq!(feed["status"], serde_json::json!({ "kind": "tool_missing" }));
+        let feed =
+            serde_json::to_value(lane_of(Vec::new(), Some(OUTAGE_GH_MISSING), 5).feed()).unwrap();
+        assert_eq!(
+            feed["status"],
+            serde_json::json!({ "kind": "tool_missing" })
+        );
         assert_eq!(feed["prs"], serde_json::json!([]));
         assert_eq!(feed["outage"], OUTAGE_GH_MISSING);
         assert_eq!(feed["refreshedAtMs"], 5);
-        let failed = serde_json::to_value(lane_of(Vec::new(), Some(OUTAGE_GRAPHQL_ERROR), 5).feed()).unwrap();
-        assert_eq!(failed["status"], serde_json::json!({ "kind": "query_error", "code": "graphql_error" }));
+        let failed =
+            serde_json::to_value(lane_of(Vec::new(), Some(OUTAGE_GRAPHQL_ERROR), 5).feed())
+                .unwrap();
+        assert_eq!(
+            failed["status"],
+            serde_json::json!({ "kind": "query_error", "code": "graphql_error" })
+        );
         let read: PrLaneFeed = serde_json::from_value(failed).unwrap();
         assert_eq!(read.lane.outage.as_deref(), Some(OUTAGE_GRAPHQL_ERROR));
     }
@@ -860,10 +1029,22 @@ mod tests {
     #[test]
     fn pr_lane_outage_causes_are_classified_before_they_become_a_status() {
         let cause = |message: &str| outage_cause(&HubError::message(message.to_owned()));
-        assert_eq!(cause("gh could not start: No such file or directory"), OUTAGE_GH_MISSING);
-        assert_eq!(cause("gh exited 4: please run:  gh auth login"), OUTAGE_GH_UNAUTHENTICATED);
-        assert_eq!(cause("PR lane query failed: Bad credentials"), OUTAGE_GH_UNAUTHENTICATED);
-        assert_eq!(cause("PR lane query failed: Something went wrong"), OUTAGE_GRAPHQL_ERROR);
+        assert_eq!(
+            cause("gh could not start: No such file or directory"),
+            OUTAGE_GH_MISSING
+        );
+        assert_eq!(
+            cause("gh exited 4: please run:  gh auth login"),
+            OUTAGE_GH_UNAUTHENTICATED
+        );
+        assert_eq!(
+            cause("PR lane query failed: Bad credentials"),
+            OUTAGE_GH_UNAUTHENTICATED
+        );
+        assert_eq!(
+            cause("PR lane query failed: Something went wrong"),
+            OUTAGE_GRAPHQL_ERROR
+        );
         assert_eq!(cause("gh exited 1: connection reset"), OUTAGE_GH_FAILED);
     }
 }

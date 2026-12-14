@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::os::raw::c_char;
 
-use serde_json::json;
 use rusqlite::OptionalExtension;
+use serde_json::json;
 
 use crate::account::{connect_imap, safe_logout};
 use crate::error::{MailFfiError, Result};
@@ -41,7 +41,9 @@ fn no_trash_error() -> MailFfiError {
 }
 
 fn lease(ctx: &crate::state::AppCtx) -> Result<ferryx_mail_core::db::DbConnection<'_>> {
-    ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))
+    ctx.pool
+        .get()
+        .map_err(|e| MailFfiError::Pool(e.to_string()))
 }
 
 /// Flag operations that cancel each other: queueing one drops a still-pending
@@ -77,7 +79,13 @@ fn queue_intent(
     }
     Ok(
         ferryx_mail_core::services::offline_queue::queue_mutation_with_payload_returning(
-            conn, account_id, uid, folder_path, kind, target_path, extra,
+            conn,
+            account_id,
+            uid,
+            folder_path,
+            kind,
+            target_path,
+            extra,
         )?,
     )
 }
@@ -111,9 +119,7 @@ fn deliver_queued(
             }
         }
         Err(error) => {
-            log::warn!(
-                "batched mail delivery store error; mutations retained for retry: {error}"
-            );
+            log::warn!("batched mail delivery store error; mutations retained for retry: {error}");
             for pending in queued {
                 retained.insert(pending.account_id.as_str());
             }
@@ -138,8 +144,18 @@ fn apply_flag_change(
         for email_id in email_ids {
             let tx: &rusqlite::Connection = &transaction;
             let kind = change(tx, email_id)?;
-            if let Some((account_id, folder_path, uid)) = get_email_imap_info(&transaction, email_id)? {
-                queued.push(queue_intent(&transaction, &account_id, i64::from(uid), &folder_path, kind, None, None)?);
+            if let Some((account_id, folder_path, uid)) =
+                get_email_imap_info(&transaction, email_id)?
+            {
+                queued.push(queue_intent(
+                    &transaction,
+                    &account_id,
+                    i64::from(uid),
+                    &folder_path,
+                    kind,
+                    None,
+                    None,
+                )?);
             }
         }
         transaction.commit()?;
@@ -163,7 +179,11 @@ fn mark_unread_change(conn: &rusqlite::Connection, email_id: &str) -> Result<&'s
 fn toggle_star_change(conn: &rusqlite::Connection, email_id: &str) -> Result<&'static str> {
     ferryx_mail_core::services::email::toggle_star(conn, email_id)?;
     let is_starred: bool = conn
-        .query_row("SELECT is_starred FROM emails WHERE id = ?1", [email_id], |row| row.get(0))
+        .query_row(
+            "SELECT is_starred FROM emails WHERE id = ?1",
+            [email_id],
+            |row| row.get(0),
+        )
         .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
     Ok(if is_starred { "star" } else { "unstar" })
 }
@@ -306,13 +326,24 @@ fn batch_mark_read_impl(
         let mut planned: Vec<PlannedEmail> = Vec::with_capacity(email_ids.len());
         for email_id in &email_ids {
             let Some((account_id, folder_path, uid)) = get_email_imap_info(&conn, email_id)? else {
-                return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::NotFound(
-                    format!("Email {email_id} not found"),
-                )));
+                return Err(MailFfiError::Core(
+                    ferryx_mail_core::error::AppError::NotFound(format!(
+                        "Email {email_id} not found"
+                    )),
+                ));
             };
-            let (epoch, folder_id) = conn.query_row("SELECT uid_validity, id FROM folders WHERE account_id=?1 AND path=?2",
-                rusqlite::params![account_id, folder_path], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            planned.push(PlannedEmail { account_id, folder_path, uid, epoch, folder_id });
+            let (epoch, folder_id) = conn.query_row(
+                "SELECT uid_validity, id FROM folders WHERE account_id=?1 AND path=?2",
+                rusqlite::params![account_id, folder_path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            planned.push(PlannedEmail {
+                account_id,
+                folder_path,
+                uid,
+                epoch,
+                folder_id,
+            });
         }
 
         let transaction = conn.unchecked_transaction()?;
@@ -321,10 +352,13 @@ fn batch_mark_read_impl(
         // Bound SQLite parameters as well as the later UID STORE command.
         for chunk in email_ids.chunks(MAIL_BATCH_STORE_CHUNK) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
-            conn.execute(&format!("UPDATE emails SET is_read=1 WHERE id IN ({placeholders})"),
-                rusqlite::params_from_iter(chunk.iter()))?;
+            conn.execute(
+                &format!("UPDATE emails SET is_read=1 WHERE id IN ({placeholders})"),
+                rusqlite::params_from_iter(chunk.iter()),
+            )?;
         }
-        let folders: std::collections::BTreeSet<_> = planned.iter().map(|email| &email.folder_id).collect();
+        let folders: std::collections::BTreeSet<_> =
+            planned.iter().map(|email| &email.folder_id).collect();
         for folder in folders {
             conn.execute("UPDATE folders SET unread_count=(SELECT COUNT(*) FROM emails WHERE folder_id=?1 AND is_read=0),
                 reconciliation_version=reconciliation_version+1 WHERE id=?1", [folder])?;
@@ -366,7 +400,10 @@ fn batch_mark_read_impl(
                 .entry(email.account_id.clone())
                 .or_default()
                 .entry(email.folder_path.clone())
-                .or_insert_with(|| BatchFolderGroup { uids: Vec::new(), epoch: email.epoch })
+                .or_insert_with(|| BatchFolderGroup {
+                    uids: Vec::new(),
+                    epoch: email.epoch,
+                })
                 .uids
                 .push(email.uid);
         }
@@ -379,7 +416,11 @@ fn batch_mark_read_impl(
     // takes its own short leases only to read and to store the rotated token.
     let mut resolved_by_account = BTreeMap::new();
     for account_id in groups.keys() {
-        match crate::account::resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, account_id) {
+        match crate::account::resolve_account_auth_pooled(
+            &ctx.pool,
+            &ctx.credential_key,
+            account_id,
+        ) {
             Ok(resolved) => {
                 resolved_by_account.insert(account_id.clone(), resolved);
             }
@@ -399,7 +440,10 @@ fn batch_mark_read_impl(
         match connect_imap(resolved) {
             Ok(mut client) => {
                 'folders: for (folder_path, group) in folders {
-                    if client.validate_uid_validity(folder_path, group.epoch).is_err() {
+                    if client
+                        .validate_uid_validity(folder_path, group.epoch)
+                        .is_err()
+                    {
                         group_ok = false;
                         break;
                     }
@@ -409,7 +453,10 @@ fn batch_mark_read_impl(
                             .map(u32::to_string)
                             .collect::<Vec<_>>()
                             .join(",");
-                        if client.set_flags_bulk(folder_path, &uid_set, "\\Seen").is_err() {
+                        if client
+                            .set_flags_bulk(folder_path, &uid_set, "\\Seen")
+                            .is_err()
+                        {
                             group_ok = false;
                             break 'folders;
                         }
@@ -426,7 +473,10 @@ fn batch_mark_read_impl(
         }
     }
 
-    for account_id in groups.keys().filter(|account_id| !succeeded_accounts.contains(account_id)) {
+    for account_id in groups
+        .keys()
+        .filter(|account_id| !succeeded_accounts.contains(account_id))
+    {
         crate::ffi::emit_pending_mutations_event(account_id, "queued");
     }
 
@@ -839,7 +889,11 @@ pub extern "C" fn MahoMailBatchMove(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                mutate_locations(&ctx, &req.email_ids, Relocation::MoveTo(&req.target_folder_id))?;
+                mutate_locations(
+                    &ctx,
+                    &req.email_ids,
+                    Relocation::MoveTo(&req.target_folder_id),
+                )?;
                 Ok("{}".to_string())
             })
         })
@@ -906,10 +960,17 @@ pub extern "C" fn MahoMailSyncFolder(
 fn remote_folder_op(
     ctx: &crate::state::AppCtx,
     account_id: &str,
-    op: impl FnOnce(&mut ferryx_mail_core::imap_client::ImapClient) -> std::result::Result<(), ferryx_mail_core::error::AppError>,
+    op: impl FnOnce(
+        &mut ferryx_mail_core::imap_client::ImapClient,
+    ) -> std::result::Result<(), ferryx_mail_core::error::AppError>,
 ) -> Result<()> {
-    let mut resolved = crate::account::resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, account_id)?;
-    let mut client = crate::account::connect_imap_with_retry_pooled(&ctx.pool, &ctx.credential_key, &mut resolved)?;
+    let mut resolved =
+        crate::account::resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, account_id)?;
+    let mut client = crate::account::connect_imap_with_retry_pooled(
+        &ctx.pool,
+        &ctx.credential_key,
+        &mut resolved,
+    )?;
     let outcome = op(&mut client).map_err(MailFfiError::Core);
     safe_logout(client);
     outcome
@@ -931,7 +992,9 @@ pub extern "C" fn MahoMailCreateFolder(
         };
         accept_read(callback, user_data, move |ctx| {
             blocking_json(move || {
-                remote_folder_op(&ctx, &account_id, |client| client.create_folder(&folder_name))?;
+                remote_folder_op(&ctx, &account_id, |client| {
+                    client.create_folder(&folder_name)
+                })?;
                 let conn = lease(&ctx)?;
                 let id = uuid::Uuid::new_v4().to_string();
                 let display_name = folder_name
@@ -980,12 +1043,16 @@ pub extern "C" fn MahoMailRenameFolder(
                         rusqlite::params![folder_id, account_id],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
-                    .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
+                    .map_err(|e| {
+                        MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e))
+                    })?;
 
                 if folder_type != "custom" {
-                    return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
-                        "Cannot rename system folders".to_string(),
-                    )));
+                    return Err(MailFfiError::Core(
+                        ferryx_mail_core::error::AppError::Validation(
+                            "Cannot rename system folders".to_string(),
+                        ),
+                    ));
                 }
 
                 let new_path = if let Some((parent, _)) = old_path.rsplit_once('/') {
@@ -997,7 +1064,9 @@ pub extern "C" fn MahoMailRenameFolder(
                 };
 
                 drop(conn);
-                remote_folder_op(&ctx, &account_id, |client| client.rename_folder(&old_path, &new_path))?;
+                remote_folder_op(&ctx, &account_id, |client| {
+                    client.rename_folder(&old_path, &new_path)
+                })?;
                 let conn = lease(&ctx)?;
                 conn.execute(
                     "UPDATE folders SET name = ?1, path = ?2 WHERE id = ?3 AND account_id = ?4",
@@ -1039,16 +1108,22 @@ pub extern "C" fn MahoMailDeleteFolder(
                         rusqlite::params![folder_id, account_id],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
-                    .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
+                    .map_err(|e| {
+                        MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e))
+                    })?;
 
                 if folder_type != "custom" {
-                    return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
-                        "Cannot delete system folders".to_string(),
-                    )));
+                    return Err(MailFfiError::Core(
+                        ferryx_mail_core::error::AppError::Validation(
+                            "Cannot delete system folders".to_string(),
+                        ),
+                    ));
                 }
 
                 drop(conn);
-                remote_folder_op(&ctx, &account_id, |client| client.delete_folder(&folder_path))?;
+                remote_folder_op(&ctx, &account_id, |client| {
+                    client.delete_folder(&folder_path)
+                })?;
                 let conn = lease(&ctx)?;
                 conn.execute(
                     "DELETE FROM folders WHERE id = ?1 AND account_id = ?2",
@@ -1084,7 +1159,8 @@ pub extern "C" fn MahoMailGetFolderCounts(
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                let counts = ferryx_mail_core::services::folder::get_folder_counts(&conn, &account_id)?;
+                let counts =
+                    ferryx_mail_core::services::folder::get_folder_counts(&conn, &account_id)?;
                 Ok(counts)
             })
         })
@@ -1093,7 +1169,10 @@ pub extern "C" fn MahoMailGetFolderCounts(
 
 /// Delivers queued mail intents of `account_id` (the sync pass runs this
 /// before fetching). Dead-lettered intents are skipped and reported by event.
-pub(crate) async fn flush_pending_mail(ctx: &crate::state::AppCtx, account_id: &str) -> Result<usize> {
+pub(crate) async fn flush_pending_mail(
+    ctx: &crate::state::AppCtx,
+    account_id: &str,
+) -> Result<usize> {
     mail_replay::flush(ctx, account_id).await
 }
 
@@ -1111,7 +1190,8 @@ pub extern "C" fn MahoMailFlushPendingMutations(
             Box::pin(async move {
                 let mail = mail_replay::flush(&ctx, &account_id).await;
                 // Attempt both domains even if one is offline; neither can starve the other.
-                let calendar = crate::ffi::calendar_api::calendar_replay::flush(&ctx, &account_id).await;
+                let calendar =
+                    crate::ffi::calendar_api::calendar_replay::flush(&ctx, &account_id).await;
                 Ok((mail? + calendar?).to_string())
             })
         })
@@ -1130,7 +1210,8 @@ pub extern "C" fn MahoMailGetPendingMutationCount(
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                let count = ferryx_mail_core::services::offline_queue::count_pending_mutations(&conn)?;
+                let count =
+                    ferryx_mail_core::services::offline_queue::count_pending_mutations(&conn)?;
                 Ok(count)
             })
         })
@@ -1153,8 +1234,10 @@ pub extern "C" fn MahoMailListPendingMutations(
                     .pool
                     .get()
                     .map_err(|e| MailFfiError::Pool(e.to_string()))?;
-                let mutations =
-                    ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, &account_id)?;
+                let mutations = ferryx_mail_core::services::offline_queue::list_pending_mutations(
+                    &conn,
+                    &account_id,
+                )?;
                 Ok(mutations)
             })
         })
@@ -1371,7 +1454,8 @@ mod batch_delivery_tests {
                 [server.port],
             )
             .unwrap();
-            conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+            conn.execute("UPDATE folders SET uid_validity=1234", [])
+                .unwrap();
             conn.execute("UPDATE emails SET is_starred=0", []).unwrap();
         }
 
@@ -1379,7 +1463,10 @@ mod batch_delivery_tests {
         apply_flag_change(&ctx, &ids, toggle_star_change).expect("batch star succeeds");
 
         let stats = server.stats.lock().unwrap();
-        assert_eq!(stats.connections, 1, "must reuse one IMAP connection for the whole batch");
+        assert_eq!(
+            stats.connections, 1,
+            "must reuse one IMAP connection for the whole batch"
+        );
         assert_eq!(stats.logouts, 1, "must log out once per account");
         assert_eq!(
             stats.store_commands.len(),
@@ -1416,14 +1503,18 @@ mod batch_delivery_tests {
                 [server.port],
             )
             .unwrap();
-            conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+            conn.execute("UPDATE folders SET uid_validity=1234", [])
+                .unwrap();
         }
 
         let ids = vec!["em1".to_string(), "em2".to_string(), "em3".to_string()];
         mutate_locations(&ctx, &ids, Relocation::MoveTo("fold2")).expect("batch move succeeds");
 
         let stats = server.stats.lock().unwrap();
-        assert_eq!(stats.connections, 1, "batch move must open only one IMAP connection");
+        assert_eq!(
+            stats.connections, 1,
+            "batch move must open only one IMAP connection"
+        );
         assert_eq!(stats.logouts, 1, "batch move must log out once");
         assert_eq!(
             stats.capability_commands, 1,
@@ -1474,7 +1565,8 @@ mod batch_delivery_tests {
                 [server.port],
             )
             .unwrap();
-            conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+            conn.execute("UPDATE folders SET uid_validity=1234", [])
+                .unwrap();
             conn.execute("UPDATE emails SET is_read=1", []).unwrap();
         }
 
@@ -1482,7 +1574,10 @@ mod batch_delivery_tests {
         apply_flag_change(&ctx, &ids, mark_unread_change).expect("local update succeeds");
 
         let stats = server.stats.lock().unwrap();
-        assert_eq!(stats.connections, 1, "partial failure batch must still use one IMAP session");
+        assert_eq!(
+            stats.connections, 1,
+            "partial failure batch must still use one IMAP session"
+        );
         assert_eq!(stats.logouts, 1);
         drop(stats);
 
@@ -1507,9 +1602,11 @@ mod batch_delivery_tests {
 
         let conn = ctx.pool.get().unwrap();
         let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM emails WHERE folder_id='fold1'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(*) FROM emails WHERE folder_id='fold1'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(count, 3, "no email may be modified when preflight fails");
         assert!(
@@ -1537,7 +1634,8 @@ mod batch_delivery_tests {
                 [],
             )
             .unwrap();
-            conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+            conn.execute("UPDATE folders SET uid_validity=1234", [])
+                .unwrap();
             // Simulate local move parking a negative placeholder UID in Archive.
             ferryx_mail_core::services::email::move_email(&conn, "em1", "fold-archive").unwrap();
 
@@ -1568,8 +1666,7 @@ mod batch_delivery_tests {
             vec![m_move, m_star]
         };
 
-        let outcomes =
-            mail_replay::deliver_batch(&ctx.pool, &ctx.credential_key, &batch).unwrap();
+        let outcomes = mail_replay::deliver_batch(&ctx.pool, &ctx.credential_key, &batch).unwrap();
         assert_eq!(outcomes.len(), 2);
         assert!(matches!(outcomes[0], mail_replay::Outcome::Delivered));
         assert!(matches!(outcomes[1], mail_replay::Outcome::Delivered));
@@ -1618,35 +1715,36 @@ mod batch_delivery_tests {
         let server = BatchImapFixture::new_with_drop(None, Some(drop_on));
         let ctx = ctx(pool_with_seeded_data());
         seed_third_email(&ctx);
-        let batch = {
-            let conn = ctx.pool.get().unwrap();
-            conn.execute(
-                "UPDATE accounts SET imap_host='localhost', imap_port=?1 WHERE id='acc1'",
-                [server.port],
-            )
-            .unwrap();
-            conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+        let batch =
+            {
+                let conn = ctx.pool.get().unwrap();
+                conn.execute(
+                    "UPDATE accounts SET imap_host='localhost', imap_port=?1 WHERE id='acc1'",
+                    [server.port],
+                )
+                .unwrap();
+                conn.execute("UPDATE folders SET uid_validity=1234", [])
+                    .unwrap();
 
-            let m1 =
+                let m1 =
                 ferryx_mail_core::services::offline_queue::queue_mutation_with_payload_returning(
                     &conn, "acc1", 1, "INBOX", "mark_read", None, None,
                 )
                 .unwrap();
-            let m2 =
+                let m2 =
                 ferryx_mail_core::services::offline_queue::queue_mutation_with_payload_returning(
                     &conn, "acc1", 2, "INBOX", "star", None, None,
                 )
                 .unwrap();
-            let m3 =
+                let m3 =
                 ferryx_mail_core::services::offline_queue::queue_mutation_with_payload_returning(
                     &conn, "acc1", 3, "INBOX", "mark_unread", None, None,
                 )
                 .unwrap();
-            vec![m1, m2, m3]
-        };
+                vec![m1, m2, m3]
+            };
 
-        let outcomes =
-            mail_replay::deliver_batch(&ctx.pool, &ctx.credential_key, &batch).unwrap();
+        let outcomes = mail_replay::deliver_batch(&ctx.pool, &ctx.credential_key, &batch).unwrap();
         assert_eq!(outcomes.len(), 3);
         assert!(
             matches!(outcomes[0], mail_replay::Outcome::Delivered),
@@ -1666,7 +1764,10 @@ mod batch_delivery_tests {
 
         let stats = server.stats.lock().unwrap();
         assert!(
-            !stats.all_commands.iter().any(|c| c.starts_with("UID STORE 3 ")),
+            !stats
+                .all_commands
+                .iter()
+                .any(|c| c.starts_with("UID STORE 3 ")),
             "mutation #3 must not be sent onto a dead socket: {:?}",
             stats.all_commands
         );
@@ -1676,7 +1777,11 @@ mod batch_delivery_tests {
         let remaining =
             ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1")
                 .unwrap();
-        assert_eq!(remaining.len(), 2, "only mutations #2 and #3 must remain queued");
+        assert_eq!(
+            remaining.len(),
+            2,
+            "only mutations #2 and #3 must remain queued"
+        );
         assert_eq!(remaining[0].email_uid, Some(2));
         assert_eq!(remaining[0].attempts(), 0);
         assert!(!remaining[0].is_dead_letter());
@@ -1704,7 +1809,8 @@ mod batch_delivery_tests {
                 [server.port],
             )
             .unwrap();
-            conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+            conn.execute("UPDATE folders SET uid_validity=1234", [])
+                .unwrap();
 
             let mut rows = Vec::new();
             for uid in [1, 2] {
@@ -1742,8 +1848,7 @@ mod batch_delivery_tests {
             rows
         };
 
-        let outcomes =
-            mail_replay::deliver_batch(&ctx.pool, &ctx.credential_key, &batch).unwrap();
+        let outcomes = mail_replay::deliver_batch(&ctx.pool, &ctx.credential_key, &batch).unwrap();
         assert_eq!(outcomes.len(), 8);
         assert!(outcomes
             .iter()

@@ -15,10 +15,9 @@ fn shell_program_and_args() -> (Option<String>, Vec<String>) {
 /// implicit cmd.exe default gets upgraded to PowerShell.
 #[test]
 fn windows_default_shell_prefers_pwsh_over_implicit_cmd() {
-    let resolved =
-        resolve_windows_default_shell(Some(r"C:\Windows\system32\cmd.exe"), |name| {
-            name == "pwsh.exe"
-        });
+    let resolved = resolve_windows_default_shell(Some(r"C:\Windows\system32\cmd.exe"), |name| {
+        name == "pwsh.exe"
+    });
     assert_eq!(resolved.0, "pwsh.exe");
     assert!(resolved.1.is_empty());
 }
@@ -58,7 +57,10 @@ fn windows_default_shell_keeps_explicit_powershell_comspec() {
 fn windows_default_shell_treats_bare_cmd_as_the_implicit_default() {
     for comspec in ["cmd", "cmd.exe", "CMD.EXE"] {
         let resolved = resolve_windows_default_shell(Some(comspec), |name| name == "pwsh.exe");
-        assert_eq!(resolved.0, "pwsh.exe", "comspec {comspec} must not veto the upgrade");
+        assert_eq!(
+            resolved.0, "pwsh.exe",
+            "comspec {comspec} must not veto the upgrade"
+        );
     }
 }
 
@@ -1677,8 +1679,15 @@ fn conpty_writer_thread_runs_only_while_input_is_pending() {
         write_text(&runtime, token, &target, &env_set("WRITER_MARK", &marker));
         write_text(&runtime, token, &target, &env_echo("WRITER_MARK"));
         let expected = format!("WRITER_MARK={marker}");
-        read_until(&runtime, token, &target, &mut cursor, &expected, Duration::from_secs(10))
-            .unwrap_or_else(|error| panic!("round {round}: input never reached the shell: {error}"));
+        read_until(
+            &runtime,
+            token,
+            &target,
+            &mut cursor,
+            &expected,
+            Duration::from_secs(10),
+        )
+        .unwrap_or_else(|error| panic!("round {round}: input never reached the shell: {error}"));
         assert!(
             runtime.input_writer_idle_for_test(&session_id, Duration::from_secs(10)),
             "round {round}: the writer thread must exit once input is idle"
@@ -2013,7 +2022,8 @@ fn ssh_agent_state_auth_and_limits_rejected() {
         "agent": "omo",
         "token": "wrong-token-value",
     });
-    s1.write_all(bad_token_payload.to_string().as_bytes()).unwrap();
+    s1.write_all(bad_token_payload.to_string().as_bytes())
+        .unwrap();
     s1.write_all(b"\n").unwrap();
     drop(s1);
 
@@ -2025,7 +2035,8 @@ fn ssh_agent_state_auth_and_limits_rejected() {
         "agent": "omo",
         "token": token,
     });
-    s2.write_all(wrong_session_payload.to_string().as_bytes()).unwrap();
+    s2.write_all(wrong_session_payload.to_string().as_bytes())
+        .unwrap();
     s2.write_all(b"\n").unwrap();
     drop(s2);
 
@@ -2037,7 +2048,8 @@ fn ssh_agent_state_auth_and_limits_rejected() {
         "agent": "omo",
         "token": token,
     });
-    s3.write_all(invalid_state_payload.to_string().as_bytes()).unwrap();
+    s3.write_all(invalid_state_payload.to_string().as_bytes())
+        .unwrap();
     s3.write_all(b"\n").unwrap();
     drop(s3);
 
@@ -2049,7 +2061,8 @@ fn ssh_agent_state_auth_and_limits_rejected() {
         "agent": "omo",
         "token": token,
     });
-    s4.write_all(wrong_type_payload.to_string().as_bytes()).unwrap();
+    s4.write_all(wrong_type_payload.to_string().as_bytes())
+        .unwrap();
     s4.write_all(b"\n").unwrap();
     drop(s4);
 
@@ -2066,7 +2079,8 @@ fn ssh_agent_state_auth_and_limits_rejected() {
         "agent": "omo",
         "token": token,
     });
-    s6.write_all(no_newline_payload.to_string().as_bytes()).unwrap();
+    s6.write_all(no_newline_payload.to_string().as_bytes())
+        .unwrap();
     drop(s6);
 
     let res = runtime
@@ -2250,9 +2264,9 @@ fn ssh_agent_state_idle_read_wake_wakes_blocked_reader() {
         drop(stream);
 
         let (elapsed, res) = reader_handle.join().unwrap();
-        let state_obj = res.get("agentState").expect(
-            "blocking pty.read on a quiet PTY must be released by the agent-state report",
-        );
+        let state_obj = res
+            .get("agentState")
+            .expect("blocking pty.read on a quiet PTY must be released by the agent-state report");
         assert!(
             elapsed < Duration::from_secs(3),
             "Idle reader should wake via condvar well before 5s timeout, took: {elapsed:?}"
@@ -2550,7 +2564,10 @@ fn ssh_agent_state_revoked_on_stop_and_rollback_on_failed_spawn() {
     let port = runtime.agent_state_server().unwrap().port();
     let token = runtime.session_token(&session_id).unwrap();
 
-    assert!(runtime.agent_state_server().unwrap().is_registered(&session_id));
+    assert!(runtime
+        .agent_state_server()
+        .unwrap()
+        .is_registered(&session_id));
 
     let _ = runtime.handle(Request {
         protocol: 1,
@@ -2559,7 +2576,10 @@ fn ssh_agent_state_revoked_on_stop_and_rollback_on_failed_spawn() {
         params: json!({ "target": target }),
     });
 
-    assert!(!runtime.agent_state_server().unwrap().is_registered(&session_id));
+    assert!(!runtime
+        .agent_state_server()
+        .unwrap()
+        .is_registered(&session_id));
 
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let payload = json!({
@@ -2685,7 +2705,10 @@ fn helper_spawn_omits_agent_state_env_when_integration_disabled() {
         runtime.agent_state_server().is_some(),
         "the listener must be up so the omission is the gate, not a missing server"
     );
-    assert_eq!(registered, None, "a disabled integration must not register the pane");
+    assert_eq!(
+        registered, None,
+        "a disabled integration must not register the pane"
+    );
     if let Some(seen) = seen {
         assert_eq!(seen, "|", "no port or token may reach the pane: {seen:?}");
     }
@@ -2708,9 +2731,24 @@ fn helper_worktree_create_uses_the_shared_layout_and_accepts_old_requests() {
     let repo = project_dir.path();
     for args in [
         vec!["init", "--quiet"],
-        vec!["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", "i"],
+        vec![
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "i",
+        ],
     ] {
-        assert!(std::process::Command::new("git").arg("-C").arg(repo).args(&args).status().unwrap().success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
     }
     let runtime = make_runtime(&runtime_dir, "tok-wt");
     register_project(&runtime, "tok-wt", "proj", repo).unwrap();
@@ -2725,10 +2763,19 @@ fn helper_worktree_create_uses_the_shared_layout_and_accepts_old_requests() {
 
     // A current request names its workspace: `<dir>/<ws>/<slug>` on `<prefix>/<ws>/<slug>`.
     let created = create(json!({"projectId": "proj", "wsId": "ssh-ab", "slug": "feat"})).unwrap();
-    let dir = created["worktree"].as_str().unwrap().split('/').next().unwrap().to_string();
+    let dir = created["worktree"]
+        .as_str()
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
     assert!(worktree_naming::is_worktree_dir(&dir));
     assert_eq!(created["worktree"], format!("{dir}/ssh-ab/feat"));
-    assert!(created["branch"].as_str().unwrap().ends_with("/ssh-ab/feat"));
+    assert!(created["branch"]
+        .as_str()
+        .unwrap()
+        .ends_with("/ssh-ab/feat"));
     assert!(repo.join(&dir).join("ssh-ab/feat").is_dir());
 
     // An old request (projectId + slug only) is still accepted.
@@ -2736,9 +2783,14 @@ fn helper_worktree_create_uses_the_shared_layout_and_accepts_old_requests() {
     assert_eq!(old["worktree"], format!("{dir}/remote/old"));
 
     // Legacy input: a spawn path in the new layout reaches an existing `wt-<slug>` checkout.
-    let legacy = repo.join(worktree_naming::LEGACY_WORKTREE_DIRS[0]).join("wt-legacy");
+    let legacy = repo
+        .join(worktree_naming::LEGACY_WORKTREE_DIRS[0])
+        .join("wt-legacy");
     std::fs::create_dir_all(legacy.join("sub")).unwrap();
-    let resolved = resolve_managed_worktree_rel(repo, &format!("{}/ssh-ab/legacy/sub", worktree_naming::WORKTREE_DIR));
+    let resolved = resolve_managed_worktree_rel(
+        repo,
+        &format!("{}/ssh-ab/legacy/sub", worktree_naming::WORKTREE_DIR),
+    );
     assert_eq!(resolved, legacy.join("sub"));
     // Anything else resolves exactly as requested.
     assert_eq!(resolve_managed_worktree_rel(repo, "src"), repo.join("src"));
@@ -2753,16 +2805,31 @@ fn remote_pane_env_advertises_terminal_capabilities() {
     cmd.env_remove("TERM_PROGRAM");
     cmd.env_remove("PI_IMAGE_PROTOCOL");
     apply_terminal_capability_env(&mut cmd);
-    assert_eq!(cmd.get_env("TERM_PROGRAM").and_then(|v| v.to_str()), Some("ghostty"));
-    assert_eq!(cmd.get_env("PI_IMAGE_PROTOCOL").and_then(|v| v.to_str()), Some("kitty"));
-    assert_eq!(cmd.get_env("COLORTERM").and_then(|v| v.to_str()), Some("truecolor"));
+    assert_eq!(
+        cmd.get_env("TERM_PROGRAM").and_then(|v| v.to_str()),
+        Some("ghostty")
+    );
+    assert_eq!(
+        cmd.get_env("PI_IMAGE_PROTOCOL").and_then(|v| v.to_str()),
+        Some("kitty")
+    );
+    assert_eq!(
+        cmd.get_env("COLORTERM").and_then(|v| v.to_str()),
+        Some("truecolor")
+    );
 
     let mut cmd = CommandBuilder::new("/bin/sh");
     cmd.env("TERM_PROGRAM", "my-terminal");
     cmd.env("PI_IMAGE_PROTOCOL", "none");
     apply_terminal_capability_env(&mut cmd);
-    assert_eq!(cmd.get_env("TERM_PROGRAM").and_then(|v| v.to_str()), Some("my-terminal"));
-    assert_eq!(cmd.get_env("PI_IMAGE_PROTOCOL").and_then(|v| v.to_str()), Some("none"));
+    assert_eq!(
+        cmd.get_env("TERM_PROGRAM").and_then(|v| v.to_str()),
+        Some("my-terminal")
+    );
+    assert_eq!(
+        cmd.get_env("PI_IMAGE_PROTOCOL").and_then(|v| v.to_str()),
+        Some("none")
+    );
 }
 
 /// End to end through `pty.spawn`: the shell of a remote pane sees the image/color
@@ -2776,7 +2843,10 @@ fn ssh_pane_shell_sees_terminal_capabilities() {
 
     for (client_env, want_program) in [
         (json!({}), None),
-        (json!({ "TERM_PROGRAM": "my-terminal" }), Some("my-terminal")),
+        (
+            json!({ "TERM_PROGRAM": "my-terminal" }),
+            Some("my-terminal"),
+        ),
     ] {
         let (prog, args) = shell_program_and_args();
         let spawn = runtime
@@ -2815,8 +2885,15 @@ fn ssh_pane_shell_sees_terminal_capabilities() {
             std::env::var("TERM_PROGRAM").unwrap_or_else(|_| "ghostty".to_owned())
         });
         let needle = format!("CAPS:kitty:truecolor:{program}:END");
-        read_until(&runtime, "tok-caps", &target, &mut cursor, &needle, Duration::from_secs(5))
-            .unwrap();
+        read_until(
+            &runtime,
+            "tok-caps",
+            &target,
+            &mut cursor,
+            &needle,
+            Duration::from_secs(5),
+        )
+        .unwrap();
 
         runtime
             .handle(Request {

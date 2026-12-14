@@ -176,7 +176,9 @@ fn tui_body_region_image_keeps_body_and_scrollback_consistent() {
     );
     for row in 20..24 {
         assert!(
-            snapshot.row_text(row).contains(&format!("status {}", row + 1)),
+            snapshot
+                .row_text(row)
+                .contains(&format!("status {}", row + 1)),
             "footer row {} below the inset region must remain intact",
             row + 1
         );
@@ -226,7 +228,9 @@ fn top_anchored_body_region_image_pushes_rows_to_scrollback() {
     let snapshot = terminal.render_snapshot().expect("snapshot");
     for row in 20..24 {
         assert!(
-            snapshot.row_text(row).contains(&format!("status {}", row + 1)),
+            snapshot
+                .row_text(row)
+                .contains(&format!("status {}", row + 1)),
             "footer row {} below the region must remain intact",
             row + 1
         );
@@ -259,7 +263,9 @@ fn inline_image_pushed_into_scrollback_still_tracks_its_text_row() {
     println!("placed {:?}", describe_placements(&terminal));
     assert_image_present(&terminal, "placement at the live edge");
     save_frame(&render(&mut renderer, &terminal), "push-00-placed");
-    terminal.feed(b"\x1b[10;1H").expect("cursor below the image");
+    terminal
+        .feed(b"\x1b[10;1H")
+        .expect("cursor below the image");
 
     for index in 5..25 {
         terminal
@@ -267,7 +273,10 @@ fn inline_image_pushed_into_scrollback_still_tracks_its_text_row() {
             .expect("line");
     }
     println!("after push {}", describe_scrollbar(&terminal));
-    println!("at live edge placements {:?}", describe_placements(&terminal));
+    println!(
+        "at live edge placements {:?}",
+        describe_placements(&terminal)
+    );
     save_frame(&render(&mut renderer, &terminal), "push-01-live-edge");
 
     terminal

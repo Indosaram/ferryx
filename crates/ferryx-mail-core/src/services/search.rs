@@ -446,7 +446,11 @@ mod tests {
 
         let result = search_emails(&conn, &query).unwrap();
 
-        let ids: Vec<&str> = result.emails.iter().map(|email| email.id.as_str()).collect();
+        let ids: Vec<&str> = result
+            .emails
+            .iter()
+            .map(|email| email.id.as_str())
+            .collect();
         assert_eq!(ids, vec!["em1"]);
         assert_eq!(result.total_count, 1);
     }

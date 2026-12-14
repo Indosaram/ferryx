@@ -10,12 +10,10 @@ use axum::{
     routing::get,
     Router,
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use futures_util::{Sink as _, Stream as _};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::remote::session_transport::{
-    establish_session, serve_secure_gateway, SessionTransport,
-};
+use crate::remote::session_transport::{establish_session, serve_secure_gateway, SessionTransport};
 
 pub type AttachAuthorizer = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
@@ -34,12 +32,8 @@ async fn attach_ws(ws: WebSocketUpgrade, State(deps): State<Arc<AttachRouterDeps
     ws.on_upgrade(move |socket| serve_direct_attach(socket, deps))
 }
 
-async fn serve_direct_attach(
-    socket: axum::extract::ws::WebSocket,
-    deps: Arc<AttachRouterDeps>,
-) {
-    let Ok(attach) =
-        crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
+async fn serve_direct_attach(socket: axum::extract::ws::WebSocket, deps: Arc<AttachRouterDeps>) {
+    let Ok(attach) = crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
     else {
         return;
     };
@@ -159,21 +153,14 @@ impl AsyncWrite for AxumWebSocketStream {
         }
     }
 
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.socket)
             .poll_flush(cx)
             .map_err(std::io::Error::other)
     }
 
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let _ = Pin::new(&mut self.socket)
-            .start_send(axum::extract::ws::Message::Close(None));
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let _ = Pin::new(&mut self.socket).start_send(axum::extract::ws::Message::Close(None));
         Pin::new(&mut self.socket)
             .poll_flush(cx)
             .map_err(std::io::Error::other)

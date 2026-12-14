@@ -5,11 +5,13 @@ use std::time::Duration;
 use keyferryx_core::identity::{DeviceId, IdentityError, IdentityStore, MemoryStore, Secret};
 use keyferryx_core::presence::{PresenceMethod, ScriptedPresence};
 use keyferryx_core::service::owner::ItemInput;
-use keyferryx_core::service::{agent, Broker, BrokerConfig, BrowserFillFuture, BrowserFillHandler, BrowserFillOutcome, BrowserFillRequest};
+use keyferryx_core::service::{
+    agent, Broker, BrokerConfig, BrowserFillFuture, BrowserFillHandler, BrowserFillOutcome,
+    BrowserFillRequest,
+};
 use keyferryx_core::store::{ItemId, ItemKind};
 use serde_json::{json, Value};
 use tempfile::TempDir;
-
 
 use super::eval_blocks_vault_for_origin;
 
@@ -41,7 +43,10 @@ struct RecordingHandler {
 
 impl RecordingHandler {
     fn with_origin(origin: &str) -> Arc<Self> {
-        Arc::new(Self { resolve_origin: origin.to_owned(), ..Self::default() })
+        Arc::new(Self {
+            resolve_origin: origin.to_owned(),
+            ..Self::default()
+        })
     }
 }
 
@@ -116,7 +121,9 @@ async fn approve_next(broker: &Arc<Broker>) {
     }
 }
 
-async fn start_broker(handler: Option<Arc<dyn BrowserFillHandler>>) -> (Arc<Broker>, TempDir, ItemId) {
+async fn start_broker(
+    handler: Option<Arc<dyn BrowserFillHandler>>,
+) -> (Arc<Broker>, TempDir, ItemId) {
     let root = TempDir::new().expect("tempdir");
     let home = root.path().join("vault");
     std::fs::create_dir_all(&home).expect("home");
@@ -127,11 +134,14 @@ async fn start_broker(handler: Option<Arc<dyn BrowserFillHandler>>) -> (Arc<Brok
     if let Some(handler) = handler {
         config = config.with_browser_fill_handler(handler);
     }
-    let broker = Broker::start(config, Arc::new(ScriptedPresence::new(vec![
-        Ok(PresenceMethod::Scripted),
-        Ok(PresenceMethod::Scripted),
-        Ok(PresenceMethod::Scripted),
-    ])))
+    let broker = Broker::start(
+        config,
+        Arc::new(ScriptedPresence::new(vec![
+            Ok(PresenceMethod::Scripted),
+            Ok(PresenceMethod::Scripted),
+            Ok(PresenceMethod::Scripted),
+        ])),
+    )
     .expect("broker");
     let item = broker
         .owner_item_add(&ItemInput {
@@ -173,7 +183,13 @@ async fn browser_fill_succeeds_for_exact_origin_and_returns_no_secret() {
         let broker = Arc::clone(&broker);
         let item = item.to_string();
         async move {
-            call(&broker, "agent-a", "browser_fill", json!({"item": item, "tab": "tab-1", "reason": "fill"})).await
+            call(
+                &broker,
+                "agent-a",
+                "browser_fill",
+                json!({"item": item, "tab": "tab-1", "reason": "fill"}),
+            )
+            .await
         }
     });
     approve_next(&broker).await;
@@ -195,7 +211,13 @@ async fn browser_fill_denies_origin_mismatch() {
         let broker = Arc::clone(&broker);
         let item = item.to_string();
         async move {
-            call(&broker, "agent-a", "browser_fill", json!({"item": item, "tab": "tab-1", "reason": "fill"})).await
+            call(
+                &broker,
+                "agent-a",
+                "browser_fill",
+                json!({"item": item, "tab": "tab-1", "reason": "fill"}),
+            )
+            .await
         }
     });
     // The broker compares the live tab origin with the item before it asks the owner, so a

@@ -8,7 +8,9 @@ use super::CookieEntry;
 use crate::browser::cookies::{
     is_google_cookie, resolve_installed_browser_profile_dir, ImportedCookie, InstalledBrowserKind,
 };
-use ferryx_browser_import::orchestrator::{ImportDestination, ImportProgress, ImportType, Orchestrator};
+use ferryx_browser_import::orchestrator::{
+    ImportDestination, ImportProgress, ImportType, Orchestrator,
+};
 use ferryx_browser_import::{BrowserType, DetectedBrowser, ImportError, ImportServices};
 use parking_lot::Mutex;
 use std::path::Path;
@@ -66,8 +68,16 @@ impl InstalledCookieImportError {
     }
 }
 
-fn failure(reason: InstalledCookieImportFailureReason, message: impl Into<String>) -> InstalledCookieImportError {
-    InstalledCookieImportError { reason, message: message.into(), hresult: None, rows: None }
+fn failure(
+    reason: InstalledCookieImportFailureReason,
+    message: impl Into<String>,
+) -> InstalledCookieImportError {
+    InstalledCookieImportError {
+        reason,
+        message: message.into(),
+        hresult: None,
+        rows: None,
+    }
 }
 
 /// The cookies read from one installed profile.
@@ -139,19 +149,24 @@ impl ImportDestination for Collector {
 
 fn read_failure(error: &ImportError) -> InstalledCookieImportError {
     match error {
-        ImportError::FileNotFound(_) => {
-            failure(InstalledCookieImportFailureReason::NoProfile, error.to_string())
-        }
-        ImportError::KeyUnavailable(_) => {
-            failure(InstalledCookieImportFailureReason::KeychainDenied, error.to_string())
-        }
+        ImportError::FileNotFound(_) => failure(
+            InstalledCookieImportFailureReason::NoProfile,
+            error.to_string(),
+        ),
+        ImportError::KeyUnavailable(_) => failure(
+            InstalledCookieImportFailureReason::KeychainDenied,
+            error.to_string(),
+        ),
         ImportError::AppBoundKeyRefused { hresult } => InstalledCookieImportError {
             reason: InstalledCookieImportFailureReason::AppBoundKeyRefused,
             message: error.to_string(),
             hresult: Some(*hresult),
             rows: None,
         },
-        _ => failure(InstalledCookieImportFailureReason::CookieImportFailed, error.to_string()),
+        _ => failure(
+            InstalledCookieImportFailureReason::CookieImportFailed,
+            error.to_string(),
+        ),
     }
 }
 
@@ -168,7 +183,10 @@ pub fn read_installed_browser_cookies(
     if !profile_dir.is_dir() {
         return Err(failure(
             Reason::NoProfile,
-            format!("profile directory does not exist at {}", profile_dir.display()),
+            format!(
+                "profile directory does not exist at {}",
+                profile_dir.display()
+            ),
         ));
     }
     let (browser_type, display_name) = match kind {
@@ -186,7 +204,10 @@ pub fn read_installed_browser_cookies(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or_default();
-    let collector = Arc::new(Collector { now_unix, read: Mutex::new(InstalledCookies::default()) });
+    let collector = Arc::new(Collector {
+        now_unix,
+        read: Mutex::new(InstalledCookies::default()),
+    });
     let orchestrator = Orchestrator::new(Arc::clone(&collector) as Arc<dyn ImportDestination>);
     let (progress, events) = std::sync::mpsc::channel();
     let outcome = orchestrator.run_type(ImportType::Cookies, &browser, &progress);
@@ -199,7 +220,13 @@ pub fn read_installed_browser_cookies(
             ImportProgress::Summary { count, .. } => needs_sign_in += count as usize,
             // The worker names the reason its rows were dropped (`app-bound-key-refused` with the
             // measured HRESULT) before the count; keep it so the shell sees why, not just how many.
-            ImportProgress::Blocked { code, message, hresult, rows, .. } => {
+            ImportProgress::Blocked {
+                code,
+                message,
+                hresult,
+                rows,
+                ..
+            } => {
                 blocked = Some(InstalledCookieImportError {
                     reason: match code.as_str() {
                         "app-bound-key-refused" => {
@@ -231,7 +258,10 @@ pub fn read_installed_browser_cookies(
                 format!("{needs_sign_in} cookies could not be decrypted: the browser's encryption key was not available"),
             ));
         }
-        return Err(failure(Reason::NoCookies, "no valid non-Google cookies found in profile database"));
+        return Err(failure(
+            Reason::NoCookies,
+            "no valid non-Google cookies found in profile database",
+        ));
     }
     Ok(read)
 }
@@ -241,8 +271,12 @@ mod tests {
     use super::*;
 
     fn chrome_profile(home: &Path) -> std::path::PathBuf {
-        let dir = resolve_installed_browser_profile_dir(InstalledBrowserKind::Chrome, Some("Default"), Some(home))
-            .expect("home directory is provided");
+        let dir = resolve_installed_browser_profile_dir(
+            InstalledBrowserKind::Chrome,
+            Some("Default"),
+            Some(home),
+        )
+        .expect("home directory is provided");
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -272,35 +306,73 @@ mod tests {
         }
     }
 
-    fn reason(result: Result<InstalledCookies, InstalledCookieImportError>) -> InstalledCookieImportFailureReason {
+    fn reason(
+        result: Result<InstalledCookies, InstalledCookieImportError>,
+    ) -> InstalledCookieImportFailureReason {
         result.expect_err("the read must fail").reason
     }
 
     #[test]
     fn a_missing_profile_or_home_or_cookie_database_is_no_profile() {
         let home = tempfile::tempdir().unwrap();
-        let missing = read_installed_browser_cookies(InstalledBrowserKind::Chrome, Some("Nope"), Some(home.path()));
-        assert_eq!(reason(missing), InstalledCookieImportFailureReason::NoProfile);
+        let missing = read_installed_browser_cookies(
+            InstalledBrowserKind::Chrome,
+            Some("Nope"),
+            Some(home.path()),
+        );
+        assert_eq!(
+            reason(missing),
+            InstalledCookieImportFailureReason::NoProfile
+        );
         let no_home = read_installed_browser_cookies(InstalledBrowserKind::Chrome, None, None);
-        assert_eq!(reason(no_home), InstalledCookieImportFailureReason::NoProfile);
+        assert_eq!(
+            reason(no_home),
+            InstalledCookieImportFailureReason::NoProfile
+        );
         chrome_profile(home.path());
-        let no_db = read_installed_browser_cookies(InstalledBrowserKind::Chrome, Some("Default"), Some(home.path()));
+        let no_db = read_installed_browser_cookies(
+            InstalledBrowserKind::Chrome,
+            Some("Default"),
+            Some(home.path()),
+        );
         assert_eq!(reason(no_db), InstalledCookieImportFailureReason::NoProfile);
-        let traversal = read_installed_browser_cookies(InstalledBrowserKind::Edge, Some("../x"), Some(home.path()));
-        assert_eq!(reason(traversal), InstalledCookieImportFailureReason::NoProfile);
+        let traversal = read_installed_browser_cookies(
+            InstalledBrowserKind::Edge,
+            Some("../x"),
+            Some(home.path()),
+        );
+        assert_eq!(
+            reason(traversal),
+            InstalledCookieImportFailureReason::NoProfile
+        );
     }
 
     #[test]
     fn reasons_are_the_wire_strings_the_settings_ui_maps() {
         let error = failure(InstalledCookieImportFailureReason::KeychainDenied, "denied");
         assert_eq!(error.to_string(), "keychain-denied: denied");
-        assert_eq!(InstalledCookieImportFailureReason::NoProfile.as_str(), "no-profile");
-        assert_eq!(InstalledCookieImportFailureReason::NoCookies.as_str(), "no-cookies");
-        assert_eq!(InstalledCookieImportFailureReason::CookieImportFailed.as_str(), "cookie-import-failed");
+        assert_eq!(
+            InstalledCookieImportFailureReason::NoProfile.as_str(),
+            "no-profile"
+        );
+        assert_eq!(
+            InstalledCookieImportFailureReason::NoCookies.as_str(),
+            "no-cookies"
+        );
+        assert_eq!(
+            InstalledCookieImportFailureReason::CookieImportFailed.as_str(),
+            "cookie-import-failed"
+        );
         let unreadable = read_failure(&ImportError::Parse("cookies table not found".into()));
-        assert_eq!(unreadable.reason, InstalledCookieImportFailureReason::CookieImportFailed);
+        assert_eq!(
+            unreadable.reason,
+            InstalledCookieImportFailureReason::CookieImportFailed
+        );
         let locked_key = read_failure(&ImportError::KeyUnavailable("no keychain".into()));
-        assert_eq!(locked_key.reason, InstalledCookieImportFailureReason::KeychainDenied);
+        assert_eq!(
+            locked_key.reason,
+            InstalledCookieImportFailureReason::KeychainDenied
+        );
     }
 
     /// An app-bound refusal keeps its own reason and carries the measured HRESULT into the
@@ -308,15 +380,23 @@ mod tests {
     /// was found" and from a generic failure.
     #[test]
     fn an_app_bound_refusal_is_its_own_reason_and_carries_its_hresult() {
-        let refused = ImportError::AppBoundKeyRefused { hresult: 0x8004_A007 };
+        let refused = ImportError::AppBoundKeyRefused {
+            hresult: 0x8004_A007,
+        };
         let mapped = read_failure(&refused);
-        assert_eq!(mapped.reason, InstalledCookieImportFailureReason::AppBoundKeyRefused);
+        assert_eq!(
+            mapped.reason,
+            InstalledCookieImportFailureReason::AppBoundKeyRefused
+        );
         assert_eq!(mapped.reason.as_str(), "app-bound-key-refused");
         assert_eq!(mapped.hresult, Some(0x8004_A007));
         let details = mapped.details();
         assert_eq!(details["reason"], "app-bound-key-refused");
         assert_eq!(details["hresult"], "0x8004A007");
-        assert!(mapped.to_string().starts_with("app-bound-key-refused: "), "{mapped}");
+        assert!(
+            mapped.to_string().starts_with("app-bound-key-refused: "),
+            "{mapped}"
+        );
         assert!(mapped.to_string().contains("0x8004A007"), "{mapped}");
 
         // Every other failure keeps one reason string and no HRESULT.
@@ -332,7 +412,9 @@ mod tests {
     #[test]
     fn a_refused_app_bound_key_reports_the_reason_and_still_imports_v10_cookies() {
         use base64::Engine as _;
-        use ferryx_browser_import::decrypt::win_app_bound::{COM_DECRYPT_LOCK, COM_DECRYPT_OVERRIDE};
+        use ferryx_browser_import::decrypt::win_app_bound::{
+            COM_DECRYPT_LOCK, COM_DECRYPT_OVERRIDE,
+        };
         use windows::Win32::Foundation::{LocalFree, HLOCAL};
         use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
 
@@ -341,7 +423,10 @@ mod tests {
                 cbData: plain.len() as u32,
                 pbData: plain.as_ptr() as *mut u8,
             };
-            let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+            let mut out = CRYPT_INTEGER_BLOB {
+                cbData: 0,
+                pbData: std::ptr::null_mut(),
+            };
             unsafe {
                 CryptProtectData(&input, None, None, None, None, 0, &mut out).unwrap();
                 let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
@@ -360,7 +445,11 @@ mod tests {
             let cipher = Aes256Gcm::new_from_slice(key).unwrap();
             let mut blob = b"v10".to_vec();
             blob.extend_from_slice(&iv);
-            blob.extend(cipher.encrypt(Nonce::from_slice(&iv), plain.as_slice()).unwrap());
+            blob.extend(
+                cipher
+                    .encrypt(Nonce::from_slice(&iv), plain.as_slice())
+                    .unwrap(),
+            );
             blob
         }
 
@@ -380,7 +469,11 @@ mod tests {
                 "app_bound_encrypted_key": base64::engine::general_purpose::STANDARD.encode(&app_bound),
             }
         });
-        std::fs::write(profile.parent().unwrap().join("Local State"), local_state.to_string()).unwrap();
+        std::fs::write(
+            profile.parent().unwrap().join("Local State"),
+            local_state.to_string(),
+        )
+        .unwrap();
 
         let network = profile.join("Network");
         std::fs::create_dir_all(&network).unwrap();
@@ -396,7 +489,11 @@ mod tests {
         .unwrap();
         let expires = (4_000_000_000i64 + 11_644_473_600) * 1_000_000;
         for (host, name, encrypted) in [
-            (".v10.test", "v10", v10_cookie(&key, ".v10.test", "v10-value")),
+            (
+                ".v10.test",
+                "v10",
+                v10_cookie(&key, ".v10.test", "v10-value"),
+            ),
             (".v20.test", "v20", b"v20sealed-ciphertext".to_vec()),
         ] {
             conn.execute(
@@ -409,20 +506,39 @@ mod tests {
         drop(conn);
 
         *COM_DECRYPT_OVERRIDE.lock().unwrap() = Some(|_browser, _payload| {
-            Err(ferryx_browser_import::decrypt::win_app_bound::AppBoundKeyError::Refused {
-                hresult: 0x8004_A007,
-            })
+            Err(
+                ferryx_browser_import::decrypt::win_app_bound::AppBoundKeyError::Refused {
+                    hresult: 0x8004_A007,
+                },
+            )
         });
-        let read = read_installed_browser_cookies(InstalledBrowserKind::Chrome, Some("Default"), Some(home.path()));
+        let read = read_installed_browser_cookies(
+            InstalledBrowserKind::Chrome,
+            Some("Default"),
+            Some(home.path()),
+        );
         *COM_DECRYPT_OVERRIDE.lock().unwrap() = None;
 
         let read = read.expect("the v10 cookie still imports despite the refusal");
-        assert_eq!(read.cookies.len(), 1, "{:?}", read.cookies.iter().map(|c| c.domain.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            read.cookies.len(),
+            1,
+            "{:?}",
+            read.cookies
+                .iter()
+                .map(|c| c.domain.clone())
+                .collect::<Vec<_>>()
+        );
         assert_eq!(read.cookies[0].domain.as_deref(), Some(".v10.test"));
         assert_eq!(read.cookies[0].value, "v10-value");
-        assert_eq!(read.skipped, 1, "the refused v20 row is counted, not applied");
+        assert_eq!(
+            read.skipped, 1,
+            "the refused v20 row is counted, not applied"
+        );
 
-        let blocked = read.blocked.expect("the refusal is reported alongside the imported rows");
+        let blocked = read
+            .blocked
+            .expect("the refusal is reported alongside the imported rows");
         assert_eq!(blocked.reason.as_str(), "app-bound-key-refused");
         assert_eq!(blocked.hresult, Some(0x8004_A007));
         assert_eq!(blocked.rows, Some(1), "the block names the row it cost");
@@ -446,8 +562,12 @@ mod tests {
                 (".old.example", "gone", "1", 1_000_000),
             ],
         );
-        let read = read_installed_browser_cookies(InstalledBrowserKind::Chrome, Some("Default"), Some(home.path()))
-            .expect("plaintext cookies import");
+        let read = read_installed_browser_cookies(
+            InstalledBrowserKind::Chrome,
+            Some("Default"),
+            Some(home.path()),
+        )
+        .expect("plaintext cookies import");
         assert_eq!(read.cookies.len(), 1);
         assert_eq!(read.cookies[0].domain.as_deref(), Some(".github.com"));
         assert_eq!(read.cookies[0].value, "abc");
@@ -463,7 +583,14 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let profile = chrome_profile(home.path());
         write_cookies(&profile, &[(".google.com", "SID", "xyz", 4_000_000_000)]);
-        let result = read_installed_browser_cookies(InstalledBrowserKind::Chrome, Some("Default"), Some(home.path()));
-        assert_eq!(reason(result), InstalledCookieImportFailureReason::NoCookies);
+        let result = read_installed_browser_cookies(
+            InstalledBrowserKind::Chrome,
+            Some("Default"),
+            Some(home.path()),
+        );
+        assert_eq!(
+            reason(result),
+            InstalledCookieImportFailureReason::NoCookies
+        );
     }
 }

@@ -18,13 +18,46 @@ pub const BROWSER_OSR_CARET_EVENT: &str = "browser_osr_caret";
 
 /// One input event from the pane, tagged by `kind`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum OffscreenInput {
-    Mouse { action: MouseActionInput, x: f64, y: f64, button: MouseButtonInput, clicks: u32, modifiers: u32 },
-    Wheel { x: f64, y: f64, delta_x: f64, delta_y: f64, modifiers: u32 },
-    Key { action: KeyActionInput, key_code: i32, native_code: i32, character: u32, modifiers: u32 },
-    Ime { action: ImeActionInput, #[serde(default)] text: String, #[serde(default)] start: u32, #[serde(default)] end: u32 },
-    Focus { focused: bool },
+    Mouse {
+        action: MouseActionInput,
+        x: f64,
+        y: f64,
+        button: MouseButtonInput,
+        clicks: u32,
+        modifiers: u32,
+    },
+    Wheel {
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+        modifiers: u32,
+    },
+    Key {
+        action: KeyActionInput,
+        key_code: i32,
+        native_code: i32,
+        character: u32,
+        modifiers: u32,
+    },
+    Ime {
+        action: ImeActionInput,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        start: u32,
+        #[serde(default)]
+        end: u32,
+    },
+    Focus {
+        focused: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -75,7 +108,14 @@ impl OffscreenInput {
     /// The engine command for this input to tab `tab`.
     pub fn command(self, tab: String) -> Command {
         match self {
-            Self::Mouse { action, x, y, button, clicks, modifiers } => Command::OsrMouse {
+            Self::Mouse {
+                action,
+                x,
+                y,
+                button,
+                clicks,
+                modifiers,
+            } => Command::OsrMouse {
                 tab,
                 action: match action {
                     MouseActionInput::Move => MouseAction::Move,
@@ -94,7 +134,13 @@ impl OffscreenInput {
                 clicks: clicks.min(3),
                 modifiers,
             },
-            Self::Wheel { x, y, delta_x, delta_y, modifiers } => Command::OsrWheel {
+            Self::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                modifiers,
+            } => Command::OsrWheel {
                 tab,
                 x: pixel(x),
                 y: pixel(y),
@@ -102,7 +148,13 @@ impl OffscreenInput {
                 delta_y: pixel(delta_y),
                 modifiers,
             },
-            Self::Key { action, key_code, native_code, character, modifiers } => Command::OsrKey {
+            Self::Key {
+                action,
+                key_code,
+                native_code,
+                character,
+                modifiers,
+            } => Command::OsrKey {
                 tab,
                 action: match action {
                     KeyActionInput::Down => KeyAction::Down,
@@ -114,7 +166,12 @@ impl OffscreenInput {
                 character: character.min(0xFFFF),
                 modifiers,
             },
-            Self::Ime { action, text, start, end } => Command::OsrIme {
+            Self::Ime {
+                action,
+                text,
+                start,
+                end,
+            } => Command::OsrIme {
                 tab,
                 action: match action {
                     ImeActionInput::Set => ImeAction::Set { text, start, end },
@@ -130,7 +187,10 @@ impl OffscreenInput {
 
 /// Sends one input event to an off-screen Chromium tab.
 #[tauri::command]
-pub async fn cmd_browser_osr_input(browser_id: String, input: OffscreenInput) -> Result<(), IpcError> {
+pub async fn cmd_browser_osr_input(
+    browser_id: String,
+    input: OffscreenInput,
+) -> Result<(), IpcError> {
     crate::browser::cef_engine::offscreen_input(input.command(browser_id)).map_err(IpcError::from)
 }
 
@@ -149,29 +209,74 @@ mod tests {
         }));
         assert_eq!(
             mouse.command("t".into()),
-            Command::OsrMouse { tab: "t".into(), action: MouseAction::Down, x: 11, y: -2, button: MouseButton::Right, clicks: 3, modifiers: 2 }
+            Command::OsrMouse {
+                tab: "t".into(),
+                action: MouseAction::Down,
+                x: 11,
+                y: -2,
+                button: MouseButton::Right,
+                clicks: 3,
+                modifiers: 2
+            }
         );
-        let wheel = parse(serde_json::json!({ "kind": "wheel", "x": 1, "y": 2, "deltaX": 0, "deltaY": -53.4, "modifiers": 0 }));
+        let wheel = parse(
+            serde_json::json!({ "kind": "wheel", "x": 1, "y": 2, "deltaX": 0, "deltaY": -53.4, "modifiers": 0 }),
+        );
         assert_eq!(
             wheel.command("t".into()),
-            Command::OsrWheel { tab: "t".into(), x: 1, y: 2, delta_x: 0, delta_y: -53, modifiers: 0 }
+            Command::OsrWheel {
+                tab: "t".into(),
+                x: 1,
+                y: 2,
+                delta_x: 0,
+                delta_y: -53,
+                modifiers: 0
+            }
         );
         let key = parse(serde_json::json!({
             "kind": "key", "action": "char", "keyCode": 65, "nativeCode": 0, "character": 97, "modifiers": 0
         }));
         assert_eq!(
             key.command("t".into()),
-            Command::OsrKey { tab: "t".into(), action: KeyAction::Char, key_code: 65, native_code: 0, character: 97, modifiers: 0 }
+            Command::OsrKey {
+                tab: "t".into(),
+                action: KeyAction::Char,
+                key_code: 65,
+                native_code: 0,
+                character: 97,
+                modifiers: 0
+            }
         );
-        let ime = parse(serde_json::json!({ "kind": "ime", "action": "set", "text": "한", "start": 1, "end": 1 }));
+        let ime = parse(
+            serde_json::json!({ "kind": "ime", "action": "set", "text": "한", "start": 1, "end": 1 }),
+        );
         assert_eq!(
             ime.command("t".into()),
-            Command::OsrIme { tab: "t".into(), action: ImeAction::Set { text: "한".into(), start: 1, end: 1 } }
+            Command::OsrIme {
+                tab: "t".into(),
+                action: ImeAction::Set {
+                    text: "한".into(),
+                    start: 1,
+                    end: 1
+                }
+            }
         );
         let cancel = parse(serde_json::json!({ "kind": "ime", "action": "cancel" }));
-        assert_eq!(cancel.command("t".into()), Command::OsrIme { tab: "t".into(), action: ImeAction::Cancel });
+        assert_eq!(
+            cancel.command("t".into()),
+            Command::OsrIme {
+                tab: "t".into(),
+                action: ImeAction::Cancel
+            }
+        );
         let focus = parse(serde_json::json!({ "kind": "focus", "focused": true }));
-        assert_eq!(focus.command("t".into()), Command::OsrFocus { tab: "t".into(), focused: true });
+        assert_eq!(
+            focus.command("t".into()),
+            Command::OsrFocus {
+                tab: "t".into(),
+                focused: true
+            }
+        );
     }
 
     #[test]
@@ -183,7 +288,10 @@ mod tests {
 
     #[test]
     fn unknown_input_kinds_are_refused() {
-        assert!(serde_json::from_value::<OffscreenInput>(serde_json::json!({ "kind": "touch" })).is_err());
+        assert!(
+            serde_json::from_value::<OffscreenInput>(serde_json::json!({ "kind": "touch" }))
+                .is_err()
+        );
         assert!(serde_json::from_value::<OffscreenInput>(serde_json::json!({
             "kind": "mouse", "action": "hover", "x": 0, "y": 0, "button": "left", "clicks": 1, "modifiers": 0
         }))

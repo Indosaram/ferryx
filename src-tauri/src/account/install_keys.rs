@@ -11,8 +11,8 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use super::service::{
-    authenticate_user, machines_used_for_user, parse_json, plan_key_str,
-    run_account_blocking, AccountState, ApiError,
+    authenticate_user, machines_used_for_user, parse_json, plan_key_str, run_account_blocking,
+    AccountState, ApiError,
 };
 use super::store::{now_secs, random_token, EnrollmentCodeRecord, ENROLLMENT_KIND_INSTALL_KEY};
 
@@ -95,7 +95,13 @@ pub async fn issue_install_key(
     };
     let label = request
         .label
-        .map(|label| label.trim().chars().take(INSTALL_KEY_LABEL_MAX_CHARS).collect::<String>())
+        .map(|label| {
+            label
+                .trim()
+                .chars()
+                .take(INSTALL_KEY_LABEL_MAX_CHARS)
+                .collect::<String>()
+        })
         .filter(|label| !label.is_empty());
     let ttl = clamp_install_key_ttl(request.ttl_secs);
     let key = new_install_key();
@@ -271,7 +277,10 @@ mod tests {
         assert_eq!(key.len(), 4 + 64);
         assert!(key[4..].chars().all(|c| c.is_ascii_hexdigit()));
         let command = install_command("https://relay.test/", "fxk_abc");
-        assert_eq!(command.sh, "curl -fsSL https://relay.test/install.sh | sh -s -- --key fxk_abc");
+        assert_eq!(
+            command.sh,
+            "curl -fsSL https://relay.test/install.sh | sh -s -- --key fxk_abc"
+        );
         assert_eq!(
             command.ps1,
             "& ([scriptblock]::Create((irm https://relay.test/install.ps1))) -Key fxk_abc"

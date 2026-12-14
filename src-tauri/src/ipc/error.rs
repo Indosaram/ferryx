@@ -496,7 +496,11 @@ impl From<WorktreeError> for IpcError {
 
 impl From<PtyError> for IpcError {
     fn from(error: PtyError) -> Self {
-        if let PtyError::InputError { bytes_written, message } = error {
+        if let PtyError::InputError {
+            bytes_written,
+            message,
+        } = error
+        {
             return Self::new(IpcErrorCode::PtyIoError, message).with_details(json!({
                 "inputWritten": bytes_written > 0,
                 "bytesWritten": bytes_written,
@@ -506,7 +510,12 @@ impl From<PtyError> for IpcError {
         // The pane the user asked for was refused, not a transport failure: it keeps its own code
         // so the UI can say why, with the limit in details. The message is the PTY error's own, so
         // the code and the sentence a log reader greps for cannot drift apart.
-        if let PtyError::SessionCapacityExhausted { limit, budget_bytes, min_session_bytes } = &error {
+        if let PtyError::SessionCapacityExhausted {
+            limit,
+            budget_bytes,
+            min_session_bytes,
+        } = &error
+        {
             return Self::new(IpcErrorCode::SessionCapacityExhausted, error.to_string())
                 .with_details(json!({
                     "limit": limit,
@@ -547,9 +556,8 @@ impl From<crate::native_terminal::NativeTerminalError> for IpcError {
             crate::native_terminal::NativeTerminalError::GpuAdapterUnavailable(_)
             | crate::native_terminal::NativeTerminalError::GpuDeviceUnavailable(_)
             | crate::native_terminal::NativeTerminalError::GpuSurfaceUnsupported(_) => {
-                return Self::new(IpcErrorCode::NativeRendererUnavailable, message).with_details(
-                    json!({ "source": "wgpu", "kind": "renderer_unavailable" }),
-                );
+                return Self::new(IpcErrorCode::NativeRendererUnavailable, message)
+                    .with_details(json!({ "source": "wgpu", "kind": "renderer_unavailable" }));
             }
             _ => IpcErrorCode::InternalError,
         };
@@ -581,9 +589,7 @@ impl From<crate::browser::BrowserError> for IpcError {
                 IpcErrorCode::BrowserCookieImportFailed
             }
             crate::browser::BrowserError::CloseFailed(_) => IpcErrorCode::BrowserCloseFailed,
-            crate::browser::BrowserError::AutomationSnapshotStale => {
-                IpcErrorCode::BrowserStaleRef
-            }
+            crate::browser::BrowserError::AutomationSnapshotStale => IpcErrorCode::BrowserStaleRef,
             crate::browser::BrowserError::AutomationTargetNotFound(_) => {
                 IpcErrorCode::BrowserInvalidReference
             }
@@ -592,7 +598,10 @@ impl From<crate::browser::BrowserError> for IpcError {
             }
             crate::browser::BrowserError::CliUnavailable(_) => IpcErrorCode::BrowserCliUnavailable,
             // The dialog's type and text, so the caller can answer it or set a policy.
-            crate::browser::BrowserError::DialogBlocking { kind, message: text } => {
+            crate::browser::BrowserError::DialogBlocking {
+                kind,
+                message: text,
+            } => {
                 return Self::new(IpcErrorCode::BrowserDialogBlocking, message)
                     .with_details(json!({ "type": kind, "message": text }));
             }
@@ -662,24 +671,39 @@ mod tests {
     #[test]
     fn local_split_reliability_typed_error_codes_roundtrip() {
         let cases = [
-            (IpcErrorCode::UnsupportedCapability, "UNSUPPORTED_CAPABILITY"),
+            (
+                IpcErrorCode::UnsupportedCapability,
+                "UNSUPPORTED_CAPABILITY",
+            ),
             (IpcErrorCode::SpawnRequestConflict, "SPAWN_REQUEST_CONFLICT"),
             (IpcErrorCode::SpawnRequestExpired, "SPAWN_REQUEST_EXPIRED"),
             (IpcErrorCode::SpawnEpochChanged, "SPAWN_EPOCH_CHANGED"),
             (IpcErrorCode::SpawnAttemptTimeout, "SPAWN_ATTEMPT_TIMEOUT"),
             (IpcErrorCode::SpawnCancelled, "SPAWN_CANCELLED"),
             (IpcErrorCode::SessionIdConflict, "SESSION_ID_CONFLICT"),
-            (IpcErrorCode::SessionCapacityExhausted, "SESSION_CAPACITY_EXHAUSTED"),
-            (IpcErrorCode::AdmissionStoreUnusable, "ADMISSION_STORE_UNUSABLE"),
+            (
+                IpcErrorCode::SessionCapacityExhausted,
+                "SESSION_CAPACITY_EXHAUSTED",
+            ),
+            (
+                IpcErrorCode::AdmissionStoreUnusable,
+                "ADMISSION_STORE_UNUSABLE",
+            ),
             (IpcErrorCode::DaemonRetiring, "DAEMON_RETIRING"),
             (IpcErrorCode::DaemonUpdatePending, "DAEMON_UPDATE_PENDING"),
             (IpcErrorCode::DaemonBusy, "DAEMON_BUSY"),
-            (IpcErrorCode::DaemonDetachUnavailable, "DAEMON_DETACH_UNAVAILABLE"),
+            (
+                IpcErrorCode::DaemonDetachUnavailable,
+                "DAEMON_DETACH_UNAVAILABLE",
+            ),
         ];
         for (code, wire) in cases {
             let encoded = serde_json::to_value(&code).expect("encode typed error");
             assert_eq!(encoded, json!(wire));
-            assert_eq!(serde_json::from_value::<IpcErrorCode>(encoded).expect("decode typed error"), code);
+            assert_eq!(
+                serde_json::from_value::<IpcErrorCode>(encoded).expect("decode typed error"),
+                code
+            );
             assert_eq!(IpcErrorCode::from_code_str(wire), code);
         }
     }
@@ -708,14 +732,46 @@ mod tests {
     #[test]
     fn test_browser_structured_recovery_error_codes() {
         let cases = vec![
-            (IpcErrorCode::BrowserStaleRef, "\"BROWSER_STALE_REF\"", "BROWSER_STALE_REF"),
-            (IpcErrorCode::BrowserInvalidReference, "\"BROWSER_INVALID_REFERENCE\"", "BROWSER_INVALID_REFERENCE"),
-            (IpcErrorCode::BrowserNoTab, "\"BROWSER_NO_TAB\"", "BROWSER_NO_TAB"),
-            (IpcErrorCode::BrowserTabNotFound, "\"BROWSER_TAB_NOT_FOUND\"", "BROWSER_TAB_NOT_FOUND"),
-            (IpcErrorCode::BrowserHostUnavailable, "\"BROWSER_HOST_UNAVAILABLE\"", "BROWSER_HOST_UNAVAILABLE"),
-            (IpcErrorCode::BrowserDialogNotFound, "\"BROWSER_DIALOG_NOT_FOUND\"", "BROWSER_DIALOG_NOT_FOUND"),
-            (IpcErrorCode::BrowserDialogBlocking, "\"BROWSER_DIALOG_BLOCKING\"", "BROWSER_DIALOG_BLOCKING"),
-            (IpcErrorCode::BrowserDownloadCancelled, "\"BROWSER_DOWNLOAD_CANCELLED\"", "BROWSER_DOWNLOAD_CANCELLED"),
+            (
+                IpcErrorCode::BrowserStaleRef,
+                "\"BROWSER_STALE_REF\"",
+                "BROWSER_STALE_REF",
+            ),
+            (
+                IpcErrorCode::BrowserInvalidReference,
+                "\"BROWSER_INVALID_REFERENCE\"",
+                "BROWSER_INVALID_REFERENCE",
+            ),
+            (
+                IpcErrorCode::BrowserNoTab,
+                "\"BROWSER_NO_TAB\"",
+                "BROWSER_NO_TAB",
+            ),
+            (
+                IpcErrorCode::BrowserTabNotFound,
+                "\"BROWSER_TAB_NOT_FOUND\"",
+                "BROWSER_TAB_NOT_FOUND",
+            ),
+            (
+                IpcErrorCode::BrowserHostUnavailable,
+                "\"BROWSER_HOST_UNAVAILABLE\"",
+                "BROWSER_HOST_UNAVAILABLE",
+            ),
+            (
+                IpcErrorCode::BrowserDialogNotFound,
+                "\"BROWSER_DIALOG_NOT_FOUND\"",
+                "BROWSER_DIALOG_NOT_FOUND",
+            ),
+            (
+                IpcErrorCode::BrowserDialogBlocking,
+                "\"BROWSER_DIALOG_BLOCKING\"",
+                "BROWSER_DIALOG_BLOCKING",
+            ),
+            (
+                IpcErrorCode::BrowserDownloadCancelled,
+                "\"BROWSER_DOWNLOAD_CANCELLED\"",
+                "BROWSER_DOWNLOAD_CANCELLED",
+            ),
         ];
 
         for (code, expected_json, code_str) in cases {
@@ -742,11 +798,17 @@ mod tests {
 
         let stale_err = IpcError::from(BrowserError::AutomationSnapshotStale);
         assert_eq!(stale_err.code, IpcErrorCode::BrowserStaleRef);
-        assert_eq!(serde_json::to_string(&stale_err.code).unwrap(), "\"BROWSER_STALE_REF\"");
+        assert_eq!(
+            serde_json::to_string(&stale_err.code).unwrap(),
+            "\"BROWSER_STALE_REF\""
+        );
 
         let not_found_ref = IpcError::from(BrowserError::AutomationTargetNotFound("e-1".into()));
         assert_eq!(not_found_ref.code, IpcErrorCode::BrowserInvalidReference);
-        assert_eq!(serde_json::to_string(&not_found_ref.code).unwrap(), "\"BROWSER_INVALID_REFERENCE\"");
+        assert_eq!(
+            serde_json::to_string(&not_found_ref.code).unwrap(),
+            "\"BROWSER_INVALID_REFERENCE\""
+        );
 
         let not_found_browser = IpcError::from(BrowserError::NotFound("b-1".into()));
         assert_eq!(not_found_browser.code, IpcErrorCode::BrowserNotFound);
@@ -782,7 +844,10 @@ mod tests {
 
         let err = IpcError::from(BrowserError::UnsupportedProfile("profile-x".into()));
         assert_eq!(err.code, IpcErrorCode::InvalidArgument);
-        assert_eq!(serde_json::to_string(&err.code).unwrap(), "\"INVALID_ARGUMENT\"");
+        assert_eq!(
+            serde_json::to_string(&err.code).unwrap(),
+            "\"INVALID_ARGUMENT\""
+        );
         assert!(err.message.contains("profile-x"));
     }
 
@@ -792,7 +857,9 @@ mod tests {
         use crate::browser::BrowserError;
 
         let controller = ControllerId::generate();
-        let err = IpcError::from(BrowserError::Authority(AuthorityError::Revoked { controller }));
+        let err = IpcError::from(BrowserError::Authority(AuthorityError::Revoked {
+            controller,
+        }));
         let value = serde_json::to_value(&err).unwrap();
         assert_eq!(value["code"], BROWSER_CONTROLLER_REVOKED);
         assert_eq!(value["details"]["controllerId"], controller.to_string());

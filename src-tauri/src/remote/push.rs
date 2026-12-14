@@ -72,7 +72,8 @@ impl AgentStateNotification {
 
     /// How loud this alert is for a subscription with `overrides`. The test alert is `Active`.
     pub fn loudness(&self, overrides: &LoudnessOverrides) -> AlertLoudness {
-        self.kind().map_or(AlertLoudness::Active, |kind| overrides.resolve(kind))
+        self.kind()
+            .map_or(AlertLoudness::Active, |kind| overrides.resolve(kind))
     }
 
     /// The payload allowlist, applied at every send: free text is scrubbed of host paths, URL
@@ -80,9 +81,17 @@ impl AgentStateNotification {
     /// and bounded; a tap target that is not one of our own panel paths is dropped.
     pub fn public(&self) -> Self {
         Self {
-            agent_id: self.agent_id.chars().filter(|c| !is_hidden_char(*c)).collect(),
+            agent_id: self
+                .agent_id
+                .chars()
+                .filter(|c| !is_hidden_char(*c))
+                .collect(),
             agent_name: scrub_push_text(&self.agent_name),
-            worktree: self.worktree.as_deref().map(scrub_push_text).filter(|label| !label.is_empty()),
+            worktree: self
+                .worktree
+                .as_deref()
+                .map(scrub_push_text)
+                .filter(|label| !label.is_empty()),
             state: self.state.clone(),
             title: scrub_push_text(&self.title),
             body: scrub_push_text(&self.body),
@@ -93,7 +102,9 @@ impl AgentStateNotification {
 
 /// A tap target we issued: a same-origin `/?panel=` path with no control characters.
 fn is_panel_link(url: &str) -> bool {
-    url.starts_with("/?panel=") && url.len() <= 2048 && !url.chars().any(|c| c.is_control() || c == '\\')
+    url.starts_with("/?panel=")
+        && url.len() <= 2048
+        && !url.chars().any(|c| c.is_control() || c == '\\')
 }
 
 fn is_hidden_char(c: char) -> bool {
@@ -125,7 +136,10 @@ fn scrub_token(token: &str) -> String {
 
 /// The free-text scrub every push field goes through (see [`AgentStateNotification::public`]).
 pub fn scrub_push_text(raw: &str) -> String {
-    let visible: String = raw.chars().map(|c| if is_hidden_char(c) { ' ' } else { c }).collect();
+    let visible: String = raw
+        .chars()
+        .map(|c| if is_hidden_char(c) { ' ' } else { c })
+        .collect();
     let without_paths = crate::remote::browser_security::sanitize_public_string(&visible);
     let mut out: Vec<String> = Vec::new();
     let mut redact_next = false;
@@ -334,8 +348,14 @@ impl PushStore {
         let (stored, apns, muted) = persisted
             .map(|store| (store.subscriptions, store.apns, store.muted_sessions))
             .unwrap_or_default();
-        let subscriptions = stored.into_iter().map(|sub| (sub.endpoint.clone(), sub)).collect();
-        let apns = apns.into_iter().map(|sub| (sub.token.clone(), sub)).collect();
+        let subscriptions = stored
+            .into_iter()
+            .map(|sub| (sub.endpoint.clone(), sub))
+            .collect();
+        let apns = apns
+            .into_iter()
+            .map(|sub| (sub.token.clone(), sub))
+            .collect();
         Self {
             subscriptions: Mutex::new(subscriptions),
             apns: Mutex::new(apns),
@@ -367,7 +387,11 @@ impl PushStore {
         apns.sort_by(|a, b| a.token.cmp(&b.token));
         crate::remote::auth::write_private_json(
             path,
-            &PersistedPushStore { subscriptions, apns, muted_sessions: muted.clone() },
+            &PersistedPushStore {
+                subscriptions,
+                apns,
+                muted_sessions: muted.clone(),
+            },
         )
     }
 
@@ -390,10 +414,18 @@ impl PushStore {
 
     /// Mutes or unmutes one session and persists; a failed write rolls the change back.
     /// Returns whether the set changed.
-    pub fn set_session_muted(&self, session_ref: &str, muted: bool) -> Result<bool, PushStoreError> {
+    pub fn set_session_muted(
+        &self,
+        session_ref: &str,
+        muted: bool,
+    ) -> Result<bool, PushStoreError> {
         let subs = self.subscriptions.lock();
         let mut set = self.muted.lock();
-        let changed = if muted { set.insert(session_ref.to_string()) } else { set.remove(session_ref) };
+        let changed = if muted {
+            set.insert(session_ref.to_string())
+        } else {
+            set.remove(session_ref)
+        };
         if changed {
             if let Err(error) = self.persist(&subs, &self.apns.lock(), &set) {
                 if muted {
@@ -411,10 +443,15 @@ impl PushStore {
         self.muted.lock().contains(session_ref)
     }
 
-    pub fn subscribe(&self, device_id: &str, request: PushSubscribeRequest) -> Result<(), PushStoreError> {
+    pub fn subscribe(
+        &self,
+        device_id: &str,
+        request: PushSubscribeRequest,
+    ) -> Result<(), PushStoreError> {
         validate_endpoint(
             &request.endpoint,
-            self.allow_loopback.load(std::sync::atomic::Ordering::SeqCst),
+            self.allow_loopback
+                .load(std::sync::atomic::Ordering::SeqCst),
         )?;
         self.mutate(|subs| {
             if subs
@@ -443,7 +480,10 @@ impl PushStore {
 
     pub fn unsubscribe(&self, device_id: &str, endpoint: &str) -> Result<(), PushStoreError> {
         self.mutate(|subs| {
-            if subs.get(endpoint).is_some_and(|stored| stored.device_id != device_id) {
+            if subs
+                .get(endpoint)
+                .is_some_and(|stored| stored.device_id != device_id)
+            {
                 return Err(PushStoreError::ForeignEndpoint);
             }
             subs.remove(endpoint);
@@ -453,10 +493,17 @@ impl PushStore {
 
     /// Applies preferences to every subscription the device owns, Web Push and APNs; returns how
     /// many it has. One write: the two maps are what one owner action changes.
-    pub fn set_preferences(&self, device_id: &str, prefs: &PushPreferences) -> Result<usize, PushStoreError> {
+    pub fn set_preferences(
+        &self,
+        device_id: &str,
+        prefs: &PushPreferences,
+    ) -> Result<usize, PushStoreError> {
         self.mutate_both(|subs, apns| {
             let mut count = 0;
-            for stored in subs.values_mut().filter(|stored| stored.device_id == device_id) {
+            for stored in subs
+                .values_mut()
+                .filter(|stored| stored.device_id == device_id)
+            {
                 if let Some(needs_input) = prefs.phone_needs_input {
                     stored.needs_input = needs_input;
                 }
@@ -473,7 +520,10 @@ impl PushStore {
             }
             // An iOS install has no Web Push subscription, so its only row is the APNs token,
             // and the same preferences apply to it.
-            for stored in apns.values_mut().filter(|stored| stored.device_id == device_id) {
+            for stored in apns
+                .values_mut()
+                .filter(|stored| stored.device_id == device_id)
+            {
                 if let Some(needs_input) = prefs.phone_needs_input {
                     stored.needs_input = needs_input;
                 }
@@ -548,7 +598,9 @@ impl PushStore {
     /// the order in one place so a new caller cannot pick a different one.
     fn mutate_apns<T>(
         &self,
-        change: impl FnOnce(&mut HashMap<String, crate::remote::apns::ApnsSubscription>) -> Result<T, PushStoreError>,
+        change: impl FnOnce(
+            &mut HashMap<String, crate::remote::apns::ApnsSubscription>,
+        ) -> Result<T, PushStoreError>,
     ) -> Result<T, PushStoreError> {
         self.mutate_both(|_, apns| change(apns))
     }
@@ -589,7 +641,10 @@ impl PushStore {
             return Err(PushStoreError::InvalidEndpoint);
         }
         self.mutate_apns(|apns| {
-            if apns.get(token).is_some_and(|stored| stored.device_id != device_id) {
+            if apns
+                .get(token)
+                .is_some_and(|stored| stored.device_id != device_id)
+            {
                 return Err(PushStoreError::ForeignEndpoint);
             }
             let previous = apns.get(token).cloned();
@@ -600,7 +655,10 @@ impl PushStore {
                     token: token.to_string(),
                     environment,
                     needs_input,
-                    finished_mode: previous.as_ref().map(|stored| stored.finished_mode).unwrap_or_default(),
+                    finished_mode: previous
+                        .as_ref()
+                        .map(|stored| stored.finished_mode)
+                        .unwrap_or_default(),
                     error_enabled: previous.as_ref().is_none_or(|stored| stored.error_enabled),
                     loudness: previous.map(|stored| stored.loudness).unwrap_or_default(),
                 },
@@ -612,7 +670,10 @@ impl PushStore {
     /// Drops an APNs token. Only its owner may remove it.
     pub fn unsubscribe_apns(&self, device_id: &str, token: &str) -> Result<(), PushStoreError> {
         self.mutate_apns(|apns| {
-            if apns.get(token).is_some_and(|stored| stored.device_id != device_id) {
+            if apns
+                .get(token)
+                .is_some_and(|stored| stored.device_id != device_id)
+            {
                 return Err(PushStoreError::ForeignEndpoint);
             }
             apns.remove(token);
@@ -642,7 +703,10 @@ impl PushStore {
     }
 
     /// Drops every APNs token whose device `is_live` rejects.
-    pub fn retain_apns_devices(&self, is_live: impl Fn(&str) -> bool) -> Result<(), PushStoreError> {
+    pub fn retain_apns_devices(
+        &self,
+        is_live: impl Fn(&str) -> bool,
+    ) -> Result<(), PushStoreError> {
         self.mutate_apns(|apns| {
             apns.retain(|_, stored| is_live(&stored.device_id));
             Ok(())
@@ -661,7 +725,11 @@ fn loopback_endpoints_allowed() -> bool {
 /// fragment or custom port, so a paired device cannot point the daemon at internal services.
 pub fn validate_endpoint(endpoint: &str, allow_loopback: bool) -> Result<url::Url, PushStoreError> {
     let url = url::Url::parse(endpoint).map_err(|_| PushStoreError::InvalidEndpoint)?;
-    if endpoint.len() > 2048 || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+    if endpoint.len() > 2048
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
         return Err(PushStoreError::InvalidEndpoint);
     }
     let loopback_mock = allow_loopback
@@ -774,7 +842,13 @@ impl PushService {
                 tracing::warn!("push client builder failed, using defaults: {error}");
                 reqwest::Client::new()
             });
-        Self { store, vapid_path, vapid: OnceLock::new(), apns: OnceLock::new(), client }
+        Self {
+            store,
+            vapid_path,
+            vapid: OnceLock::new(),
+            apns: OnceLock::new(),
+            client,
+        }
     }
 
     /// The key pair, created on first use. Call from a blocking worker: it may touch disk.
@@ -792,9 +866,9 @@ impl PushService {
         }
         let service = Arc::clone(self);
         crate::ipc::run_blocking(move || {
-            service
-                .vapid_blocking()
-                .map_err(|error| crate::ipc::IpcError::internal(format!("VAPID key unavailable: {error}")))
+            service.vapid_blocking().map_err(|error| {
+                crate::ipc::IpcError::internal(format!("VAPID key unavailable: {error}"))
+            })
         })
         .await
         .map_err(|error| error.message)
@@ -802,7 +876,11 @@ impl PushService {
 
     /// Encrypts and posts one message, deleting the subscription on 404/410. The payload passes
     /// the allowlist ([`AgentStateNotification::public`]) and carries the subscription's loudness.
-    pub async fn send(self: &Arc<Self>, sub: &StoredSubscription, notif: &AgentStateNotification) -> SendOutcome {
+    pub async fn send(
+        self: &Arc<Self>,
+        sub: &StoredSubscription,
+        notif: &AgentStateNotification,
+    ) -> SendOutcome {
         let notif = notif.public();
         let loudness = notif.loudness(&sub.loudness);
         let outcome = match self.vapid().await {
@@ -823,7 +901,10 @@ impl PushService {
             })
             .await;
             if let Err(error) = removed {
-                tracing::warn!("dropping a gone push subscription failed: {}", error.message);
+                tracing::warn!(
+                    "dropping a gone push subscription failed: {}",
+                    error.message
+                );
             }
         }
         outcome
@@ -902,7 +983,10 @@ impl PushService {
             let service = Arc::clone(self);
             let token = sub.token.clone();
             let removed = crate::ipc::run_blocking(move || {
-                service.store.remove_gone_apns(&token).map_err(crate::ipc::IpcError::internal)
+                service
+                    .store
+                    .remove_gone_apns(&token)
+                    .map_err(crate::ipc::IpcError::internal)
             })
             .await;
             if let Err(error) = removed {
@@ -1009,15 +1093,35 @@ impl PushKind {
     /// Whether a Web Push subscription wants this kind. `turn_duration_ms` is the daemon-measured
     /// length of the turn a `Finished` alert is for; an unknown length is not a long turn.
     pub fn wanted_by(self, sub: &StoredSubscription, turn_duration_ms: Option<u64>) -> bool {
-        self.wanted(sub.needs_input, sub.finished_mode, sub.error_enabled, turn_duration_ms)
+        self.wanted(
+            sub.needs_input,
+            sub.finished_mode,
+            sub.error_enabled,
+            turn_duration_ms,
+        )
     }
 
     /// [`Self::wanted_by`] for an APNs registration.
-    pub fn wanted_by_apns(self, sub: &crate::remote::apns::ApnsSubscription, turn_duration_ms: Option<u64>) -> bool {
-        self.wanted(sub.needs_input, sub.finished_mode, sub.error_enabled, turn_duration_ms)
+    pub fn wanted_by_apns(
+        self,
+        sub: &crate::remote::apns::ApnsSubscription,
+        turn_duration_ms: Option<u64>,
+    ) -> bool {
+        self.wanted(
+            sub.needs_input,
+            sub.finished_mode,
+            sub.error_enabled,
+            turn_duration_ms,
+        )
     }
 
-    fn wanted(self, needs_input: bool, finished_mode: FinishedMode, error_enabled: bool, turn_duration_ms: Option<u64>) -> bool {
+    fn wanted(
+        self,
+        needs_input: bool,
+        finished_mode: FinishedMode,
+        error_enabled: bool,
+        turn_duration_ms: Option<u64>,
+    ) -> bool {
         match self {
             PushKind::Decision => needs_input,
             PushKind::Finished => match turn_duration_ms {
@@ -1092,7 +1196,12 @@ pub fn attention_notification(
             only.clone(),
             agent.to_string(),
             worktree.map(str::to_string),
-            if failed { "Agent stopped with an error" } else { "Turn finished" }.to_string(),
+            if failed {
+                "Agent stopped with an error"
+            } else {
+                "Turn finished"
+            }
+            .to_string(),
             match worktree {
                 Some(worktree) => format!("{agent} in {worktree}"),
                 None => agent.to_string(),
@@ -1103,7 +1212,12 @@ pub fn attention_notification(
             String::new(),
             "Ferryx".to_string(),
             None,
-            if failed { "Agents stopped with errors" } else { "Turns finished" }.to_string(),
+            if failed {
+                "Agents stopped with errors"
+            } else {
+                "Turns finished"
+            }
+            .to_string(),
             if failed {
                 format!("{} sessions stopped with an error", refs.len())
             } else {
@@ -1125,7 +1239,11 @@ pub fn attention_notification(
 
 /// The notification for decision cards: one names its agent and worktree and opens its card;
 /// several held back by the batch window collapse into one that opens the panel.
-pub fn decision_notification(refs: &[String], agent: &str, worktree: Option<&str>) -> AgentStateNotification {
+pub fn decision_notification(
+    refs: &[String],
+    agent: &str,
+    worktree: Option<&str>,
+) -> AgentStateNotification {
     let (agent_id, agent_name, worktree, title, body, url) = match refs {
         [only] => (
             only.clone(),
@@ -1163,8 +1281,13 @@ pub fn decision_notification(refs: &[String], agent: &str, worktree: Option<&str
 pub const DESKTOP_FOCUS_STALE: Duration = ferryx_hub::supervisor::push_policy::DESKTOP_FOCUS_STALE;
 
 /// Whether the last desktop window-focus report still suppresses phone pushes at `now`.
-pub fn desktop_focus_suppresses(report: Option<(bool, std::time::Instant)>, now: std::time::Instant) -> bool {
-    report.is_some_and(|(focused, at)| focused && now.saturating_duration_since(at) < DESKTOP_FOCUS_STALE)
+pub fn desktop_focus_suppresses(
+    report: Option<(bool, std::time::Instant)>,
+    now: std::time::Instant,
+) -> bool {
+    report.is_some_and(|(focused, at)| {
+        focused && now.saturating_duration_since(at) < DESKTOP_FOCUS_STALE
+    })
 }
 
 #[cfg(test)]

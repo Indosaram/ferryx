@@ -49,7 +49,9 @@ impl Listener {
 async fn bind_control(dir: &Path) -> Listener {
     #[cfg(unix)]
     {
-        Listener::Unix(tokio::net::UnixListener::bind(dir.join(control::CONTROL_SOCKET_FILE)).unwrap())
+        Listener::Unix(
+            tokio::net::UnixListener::bind(dir.join(control::CONTROL_SOCKET_FILE)).unwrap(),
+        )
     }
     #[cfg(not(unix))]
     {
@@ -66,7 +68,10 @@ async fn bind_data(dir: &Path) -> (Listener, PathBuf) {
     #[cfg(unix)]
     {
         let path = dir.join("daemon.sock");
-        (Listener::Unix(tokio::net::UnixListener::bind(&path).unwrap()), path)
+        (
+            Listener::Unix(tokio::net::UnixListener::bind(&path).unwrap()),
+            path,
+        )
     }
     #[cfg(not(unix))]
     {
@@ -119,7 +124,10 @@ fn standard_answer(live: u32) -> impl Fn(&ControlRequest) -> ControlReply + Send
             start_time: 1,
             generation_key: None,
             epoch: 1,
-            ops: control::FROZEN_OPS.iter().map(|op| op.to_string()).collect(),
+            ops: control::FROZEN_OPS
+                .iter()
+                .map(|op| op.to_string())
+                .collect(),
         }),
         ControlRequest::Inventory => ControlReply::Inventory(InventoryReply {
             live_local: live,
@@ -139,14 +147,21 @@ fn standard_answer(live: u32) -> impl Fn(&ControlRequest) -> ControlReply + Send
 }
 
 fn op_names(ops: &Ops) -> Vec<String> {
-    ops.lock().unwrap().iter().map(|op| op.op().to_string()).collect()
+    ops.lock()
+        .unwrap()
+        .iter()
+        .map(|op| op.op().to_string())
+        .collect()
 }
 
 #[tokio::test]
 async fn update_pending_without_control_endpoint_is_unknown_and_sends_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let pending = enter(dir.path(), Some("2026.1013.2".into())).await;
-    assert_eq!(pending.live_sessions, None, "no control endpoint: unknown, never zero");
+    assert_eq!(
+        pending.live_sessions, None,
+        "no control endpoint: unknown, never zero"
+    );
     assert!(!pending.retire_requested);
     assert_eq!(
         pending.log_line(),
@@ -175,10 +190,17 @@ async fn update_pending_reads_inventory_and_sends_retire_when_idle_once() {
     assert_eq!(pending.live_sessions, Some(3));
     assert!(pending.retire_requested);
     let line = pending.log_line();
-    assert_eq!(line, "code=DAEMON_UPDATE_PENDING liveSessions=3 retireRequested=true");
+    assert_eq!(
+        line,
+        "code=DAEMON_UPDATE_PENDING liveSessions=3 retireRequested=true"
+    );
     // The QA harness (q07-q09.mjs Q09) reads the count after the code on the same line.
-    assert!(regex::Regex::new(r"DAEMON_UPDATE_PENDING[^\n]*\b3\b").unwrap().is_match(&line));
-    assert!(!regex::Regex::new(r"DAEMON_UPDATE_PENDING[^\n]*\b4\b").unwrap().is_match(&line));
+    assert!(regex::Regex::new(r"DAEMON_UPDATE_PENDING[^\n]*\b3\b")
+        .unwrap()
+        .is_match(&line));
+    assert!(!regex::Regex::new(r"DAEMON_UPDATE_PENDING[^\n]*\b4\b")
+        .unwrap()
+        .is_match(&line));
     assert_eq!(op_names(&ops), vec![OP_INVENTORY, OP_RETIRE_WHEN_IDLE]);
     let (again, again_log) = enter_and_decide_log(dir.path(), Some("v".into())).await;
     assert!(again.retire_requested);
@@ -191,7 +213,10 @@ async fn update_pending_reads_inventory_and_sends_retire_when_idle_once() {
     let logged: Vec<&str> = [log, again_log].into_iter().flatten().collect();
     assert_eq!(logged, vec![RETIRE_SENT_LOG]);
     assert_eq!(logged.concat().matches("RetireWhenIdle").count(), 1);
-    assert!(!line.contains("RetireWhenIdle"), "the pending line never names the op");
+    assert!(
+        !line.contains("RetireWhenIdle"),
+        "the pending line never names the op"
+    );
 }
 
 #[tokio::test]
@@ -231,7 +256,11 @@ async fn changed_count_answers_count_changed_and_is_not_retried() {
         restart_terminals(dir.path(), 2).await.unwrap(),
         RestartOutcome::CountChanged { live: Some(3) }
     );
-    assert_eq!(op_names(&ops), vec![OP_SHUTDOWN], "one Shutdown, no automatic retry with the new count");
+    assert_eq!(
+        op_names(&ops),
+        vec![OP_SHUTDOWN],
+        "one Shutdown, no automatic retry with the new count"
+    );
 }
 
 /// Serves exactly one data connection: answers the handshake with reply, then records every
@@ -266,47 +295,73 @@ async fn assert_mismatch_only_reports_pending(reply: DaemonResponse, expected_op
         .unwrap_err();
     assert_eq!(error.code, IpcErrorCode::DaemonUpdatePending, "{error:?}");
     assert_eq!(error.details.as_ref().unwrap()["liveSessions"], 4);
-    assert_eq!(error.details.as_ref().unwrap()["runningVersion"], "2099.101.1");
+    assert_eq!(
+        error.details.as_ref().unwrap()["runningVersion"],
+        "2099.101.1"
+    );
     drop(client);
     let lines = tokio::time::timeout(Duration::from_secs(5), data_lines)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(lines.len(), 1, "only the handshake reaches the old owner: {lines:?}");
+    assert_eq!(
+        lines.len(),
+        1,
+        "only the handshake reaches the old owner: {lines:?}"
+    );
     assert!(lines[0].contains("\"handshake\""), "{lines:?}");
-    assert!(!lines.iter().any(|line| line.contains("shutdown")), "zero Shutdown");
+    assert!(
+        !lines.iter().any(|line| line.contains("shutdown")),
+        "zero Shutdown"
+    );
     assert_eq!(
         op_names(&control_ops),
         expected_ops,
         "the control channel gets (Hello,) Inventory and one RetireWhenIdle, never Shutdown"
     );
-    assert!(endpoint.exists(), "the live owner's endpoint file is never deleted");
+    assert!(
+        endpoint.exists(),
+        "the live owner's endpoint file is never deleted"
+    );
     // Zero spawn and zero terminate: no successor process exists to hold the endpoint, and the
     // fake owner's listener kept serving until the client left (no kill reached it).
-    assert!(!dir.path().join("starting.json").exists(), "no start was admitted over a live owner");
+    assert!(
+        !dir.path().join("starting.json").exists(),
+        "no start was admitted over a live owner"
+    );
 }
 
 #[tokio::test]
 async fn protocol_mismatch_reply_with_live_sessions_never_shuts_down_terminates_or_spawns() {
-    assert_mismatch_only_reports_pending(DaemonResponse::ProtocolMismatch {
-        expected_version: DAEMON_PROTOCOL_VERSION + 1,
-        received_version: DAEMON_PROTOCOL_VERSION,
-    }, &[UPGRADE_PROBE, &[control::OP_HELLO, OP_INVENTORY, OP_RETIRE_WHEN_IDLE]].concat())
+    assert_mismatch_only_reports_pending(
+        DaemonResponse::ProtocolMismatch {
+            expected_version: DAEMON_PROTOCOL_VERSION + 1,
+            received_version: DAEMON_PROTOCOL_VERSION,
+        },
+        &[
+            UPGRADE_PROBE,
+            &[control::OP_HELLO, OP_INVENTORY, OP_RETIRE_WHEN_IDLE],
+        ]
+        .concat(),
+    )
     .await;
 }
 
 #[tokio::test]
 async fn handshake_ok_of_another_version_never_shuts_down_terminates_or_spawns() {
-    assert_mismatch_only_reports_pending(DaemonResponse::HandshakeOk {
-        version: DAEMON_PROTOCOL_VERSION + 1,
-        pid: std::process::id(),
-        epoch: 9,
-        binary_path: None,
-        binary_mtime_ms: None,
-        daemon_version: Some("2099.101.1".into()),
-        capabilities: vec![control::CONTROL_CAPABILITY.to_string()],
-        admission_time_unix_ms: None,
-    }, &[UPGRADE_PROBE, &[OP_INVENTORY, OP_RETIRE_WHEN_IDLE]].concat())
+    assert_mismatch_only_reports_pending(
+        DaemonResponse::HandshakeOk {
+            version: DAEMON_PROTOCOL_VERSION + 1,
+            pid: std::process::id(),
+            epoch: 9,
+            binary_path: None,
+            binary_mtime_ms: None,
+            daemon_version: Some("2099.101.1".into()),
+            capabilities: vec![control::CONTROL_CAPABILITY.to_string()],
+            admission_time_unix_ms: None,
+        },
+        &[UPGRADE_PROBE, &[OP_INVENTORY, OP_RETIRE_WHEN_IDLE]].concat(),
+    )
     .await;
 }
 
@@ -360,25 +415,43 @@ async fn accepted_control_upgrade_means_no_pending_and_no_retire() {
         bind_control(dir.path()).await,
         upgrade_answer(2, ControlReply::UpgradeAccepted),
     );
-    let resolution =
-        resolve_mismatch(dir.path(), None, Some(request_upgrade_via_control(dir.path(), fake_stage))).await;
+    let resolution = resolve_mismatch(
+        dir.path(),
+        None,
+        Some(request_upgrade_via_control(dir.path(), fake_stage)),
+    )
+    .await;
     assert_eq!(resolution, MismatchResolution::UpgradeAccepted);
     let error = resolution.into_error();
     assert_eq!(error.code, IpcErrorCode::DaemonRetiring);
     assert_eq!(error.details.unwrap()["type"], "daemonUpgradeAccepted");
-    assert_eq!(op_names(&ops), vec![control::OP_HELLO, control::OP_REQUEST_UPGRADE]);
+    assert_eq!(
+        op_names(&ops),
+        vec![control::OP_HELLO, control::OP_REQUEST_UPGRADE]
+    );
     match &ops.lock().unwrap()[1] {
-        ControlRequest::RequestUpgrade { staged_executable, generation_key } => {
+        ControlRequest::RequestUpgrade {
+            staged_executable,
+            generation_key,
+        } => {
             assert_eq!(generation_key.as_deref(), Some("gen-new"));
             assert!(staged_executable.ends_with("ferryx"), "{staged_executable}");
         }
         other => panic!("expected RequestUpgrade, got {other:?}"),
     }
 
-    let again =
-        resolve_mismatch(dir.path(), None, Some(request_upgrade_via_control(dir.path(), fake_stage))).await;
+    let again = resolve_mismatch(
+        dir.path(),
+        None,
+        Some(request_upgrade_via_control(dir.path(), fake_stage)),
+    )
+    .await;
     assert_eq!(again, MismatchResolution::UpgradeAccepted);
-    assert_eq!(op_names(&ops).len(), 2, "no second RequestUpgrade, no RetireWhenIdle, no Shutdown");
+    assert_eq!(
+        op_names(&ops).len(),
+        2,
+        "no second RequestUpgrade, no RetireWhenIdle, no Shutdown"
+    );
 }
 
 /// Refused upgrade: the pending state is entered (Inventory, RetireWhenIdle once), never Shutdown.
@@ -388,10 +461,17 @@ async fn refused_control_upgrade_enters_pending_and_retires_when_idle() {
     let dir = tempfile::tempdir().unwrap();
     let ops = serve_control(
         bind_control(dir.path()).await,
-        upgrade_answer(3, ControlReply::Failed(ControlFailure::code("UPGRADE_REFUSED"))),
+        upgrade_answer(
+            3,
+            ControlReply::Failed(ControlFailure::code("UPGRADE_REFUSED")),
+        ),
     );
-    let resolution =
-        resolve_mismatch(dir.path(), None, Some(request_upgrade_via_control(dir.path(), fake_stage))).await;
+    let resolution = resolve_mismatch(
+        dir.path(),
+        None,
+        Some(request_upgrade_via_control(dir.path(), fake_stage)),
+    )
+    .await;
     let MismatchResolution::Pending(pending) = &resolution else {
         panic!("a refused upgrade must enter pending: {resolution:?}");
     };
@@ -424,10 +504,21 @@ async fn unavailable_or_failed_upgrade_and_windows_path_enter_pending() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let ops = serve_control(bind_control(dir.path()).await, standard_answer(1));
-        let resolution =
-            resolve_mismatch(dir.path(), Some("v".into()), Some(std::future::ready(outcome.clone()))).await;
-        assert!(matches!(resolution, MismatchResolution::Pending(_)), "{outcome:?}: {resolution:?}");
-        assert_eq!(op_names(&ops), vec![OP_INVENTORY, OP_RETIRE_WHEN_IDLE], "{outcome:?}");
+        let resolution = resolve_mismatch(
+            dir.path(),
+            Some("v".into()),
+            Some(std::future::ready(outcome.clone())),
+        )
+        .await;
+        assert!(
+            matches!(resolution, MismatchResolution::Pending(_)),
+            "{outcome:?}: {resolution:?}"
+        );
+        assert_eq!(
+            op_names(&ops),
+            vec![OP_INVENTORY, OP_RETIRE_WHEN_IDLE],
+            "{outcome:?}"
+        );
     }
     let dir = tempfile::tempdir().unwrap();
     let ops = serve_control(bind_control(dir.path()).await, standard_answer(1));
@@ -469,7 +560,9 @@ impl crate::daemon::owner_admission::OwnerProbe for GoneOwnerProbe {
     fn endpoint(&self) -> Result<crate::daemon::owner_admission::Endpoint, String> {
         Ok(crate::daemon::owner_admission::Endpoint::Missing)
     }
-    fn read_starting(&self) -> Result<Option<crate::daemon::owner_admission::StartingRecord>, String> {
+    fn read_starting(
+        &self,
+    ) -> Result<Option<crate::daemon::owner_admission::StartingRecord>, String> {
         Ok(None)
     }
     fn now_unix_ms(&self) -> u64 {
@@ -498,20 +591,54 @@ fn newest_generation_starts_once_only_after_old_owner_and_watchdog_are_gone() {
     let runner = CountingStart(std::cell::Cell::new(0));
 
     // Old owner still running (it kept its terminals): Unknown, nothing started.
-    let alive = GoneOwnerProbe { owner_alive: true, watchdog_alive: true };
-    assert!(matches!(classify_owner_with(&alive, true), OwnerState::Unknown { .. }));
+    let alive = GoneOwnerProbe {
+        owner_alive: true,
+        watchdog_alive: true,
+    };
+    assert!(matches!(
+        classify_owner_with(&alive, true),
+        OwnerState::Unknown { .. }
+    ));
     // Owner exited but its Windows watchdog has not yet stopped: still Unknown (row 5c).
-    let watchdog = GoneOwnerProbe { owner_alive: false, watchdog_alive: true };
-    assert!(matches!(classify_owner_with(&watchdog, true), OwnerState::Unknown { .. }));
-    let result = admit_and_start(&paths, &alive, &runner, "newest", Duration::ZERO, Duration::ZERO).unwrap();
+    let watchdog = GoneOwnerProbe {
+        owner_alive: false,
+        watchdog_alive: true,
+    };
+    assert!(matches!(
+        classify_owner_with(&watchdog, true),
+        OwnerState::Unknown { .. }
+    ));
+    let result = admit_and_start(
+        &paths,
+        &alive,
+        &runner,
+        "newest",
+        Duration::ZERO,
+        Duration::ZERO,
+    )
+    .unwrap();
     assert!(matches!(result, Admission::NotStarted(_)));
     assert_eq!(runner.0.get(), 0, "no start while the old owner lives");
 
     // Both gone: Absent, exactly one newest-generation start.
-    let gone = GoneOwnerProbe { owner_alive: false, watchdog_alive: false };
+    let gone = GoneOwnerProbe {
+        owner_alive: false,
+        watchdog_alive: false,
+    };
     assert_eq!(classify_owner_with(&gone, true), OwnerState::Absent);
-    let result = admit_and_start(&paths, &gone, &runner, "newest", Duration::ZERO, Duration::ZERO).unwrap();
+    let result = admit_and_start(
+        &paths,
+        &gone,
+        &runner,
+        "newest",
+        Duration::ZERO,
+        Duration::ZERO,
+    )
+    .unwrap();
     assert!(matches!(result, Admission::Started { .. }));
     assert_eq!(runner.0.get(), 1);
-    assert!(paths.starting.exists(), "the start is recorded so concurrent callers see row 5b");
+    assert!(
+        paths.starting.exists(),
+        "the start is recorded so concurrent callers see row 5b"
+    );
 }

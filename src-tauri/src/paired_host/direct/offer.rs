@@ -41,9 +41,22 @@ impl DirectConnectionOffer {
         role: DirectRole,
         signing_key: &SigningKey,
     ) -> Self {
-        let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        let now_ms = d.as_secs().saturating_mul(1000).saturating_add(u64::from(d.subsec_millis()));
-        Self::new_at(session_id, public_endpoint, cert_der, punch_nonce, role, now_ms, signing_key)
+        let d = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let now_ms = d
+            .as_secs()
+            .saturating_mul(1000)
+            .saturating_add(u64::from(d.subsec_millis()));
+        Self::new_at(
+            session_id,
+            public_endpoint,
+            cert_der,
+            punch_nonce,
+            role,
+            now_ms,
+            signing_key,
+        )
     }
 
     pub fn new_at(
@@ -55,15 +68,42 @@ impl DirectConnectionOffer {
         issued_at_ms: u64,
         signing_key: &SigningKey,
     ) -> Self {
-        let transcript = compute_offer_transcript(&session_id, public_endpoint, &cert_der, &punch_nonce, role, issued_at_ms);
+        let transcript = compute_offer_transcript(
+            &session_id,
+            public_endpoint,
+            &cert_der,
+            &punch_nonce,
+            role,
+            issued_at_ms,
+        );
         let sig = signing_key.sign(&transcript);
-        Self { session_id, public_endpoint, cert_der, punch_nonce, role, issued_at_ms, signature: sig.to_bytes() }
+        Self {
+            session_id,
+            public_endpoint,
+            cert_der,
+            punch_nonce,
+            role,
+            issued_at_ms,
+            signature: sig.to_bytes(),
+        }
     }
 
-    pub fn verify(&self, trusted_verifying_key: &VerifyingKey) -> Result<(), IdentityVerificationError> {
-        let transcript = compute_offer_transcript(&self.session_id, self.public_endpoint, &self.cert_der, &self.punch_nonce, self.role, self.issued_at_ms);
+    pub fn verify(
+        &self,
+        trusted_verifying_key: &VerifyingKey,
+    ) -> Result<(), IdentityVerificationError> {
+        let transcript = compute_offer_transcript(
+            &self.session_id,
+            self.public_endpoint,
+            &self.cert_der,
+            &self.punch_nonce,
+            self.role,
+            self.issued_at_ms,
+        );
         let sig = Signature::from_bytes(&self.signature);
-        trusted_verifying_key.verify_strict(&transcript, &sig).map_err(|_| IdentityVerificationError::InvalidSignature)
+        trusted_verifying_key
+            .verify_strict(&transcript, &sig)
+            .map_err(|_| IdentityVerificationError::InvalidSignature)
     }
 }
 
@@ -87,15 +127,32 @@ impl DirectConnectionAnswer {
         punch_nonce: [u8; 32],
         signing_key: &SigningKey,
     ) -> Self {
-        let transcript = compute_answer_transcript(&session_id, public_endpoint, &cert_der, &punch_nonce);
+        let transcript =
+            compute_answer_transcript(&session_id, public_endpoint, &cert_der, &punch_nonce);
         let sig = signing_key.sign(&transcript);
-        Self { session_id, public_endpoint, cert_der, punch_nonce, signature: sig.to_bytes() }
+        Self {
+            session_id,
+            public_endpoint,
+            cert_der,
+            punch_nonce,
+            signature: sig.to_bytes(),
+        }
     }
 
-    pub fn verify(&self, trusted_verifying_key: &VerifyingKey) -> Result<(), IdentityVerificationError> {
-        let transcript = compute_answer_transcript(&self.session_id, self.public_endpoint, &self.cert_der, &self.punch_nonce);
+    pub fn verify(
+        &self,
+        trusted_verifying_key: &VerifyingKey,
+    ) -> Result<(), IdentityVerificationError> {
+        let transcript = compute_answer_transcript(
+            &self.session_id,
+            self.public_endpoint,
+            &self.cert_der,
+            &self.punch_nonce,
+        );
         let sig = Signature::from_bytes(&self.signature);
-        trusted_verifying_key.verify_strict(&transcript, &sig).map_err(|_| IdentityVerificationError::InvalidSignature)
+        trusted_verifying_key
+            .verify_strict(&transcript, &sig)
+            .map_err(|_| IdentityVerificationError::InvalidSignature)
     }
 }
 
@@ -148,19 +205,51 @@ pub fn compute_answer_transcript(
     buf
 }
 
-pub fn sign_offer(session_id: String, public_endpoint: SocketAddrV4, cert_der: Vec<u8>, punch_nonce: [u8; 32], role: DirectRole, signing_key: &SigningKey) -> DirectConnectionOffer {
-    DirectConnectionOffer::new(session_id, public_endpoint, cert_der, punch_nonce, role, signing_key)
+pub fn sign_offer(
+    session_id: String,
+    public_endpoint: SocketAddrV4,
+    cert_der: Vec<u8>,
+    punch_nonce: [u8; 32],
+    role: DirectRole,
+    signing_key: &SigningKey,
+) -> DirectConnectionOffer {
+    DirectConnectionOffer::new(
+        session_id,
+        public_endpoint,
+        cert_der,
+        punch_nonce,
+        role,
+        signing_key,
+    )
 }
 
-pub fn verify_offer(offer: &DirectConnectionOffer, key: &VerifyingKey) -> Result<(), IdentityVerificationError> {
+pub fn verify_offer(
+    offer: &DirectConnectionOffer,
+    key: &VerifyingKey,
+) -> Result<(), IdentityVerificationError> {
     offer.verify(key)
 }
 
-pub fn sign_answer(session_id: String, public_endpoint: SocketAddrV4, cert_der: Vec<u8>, punch_nonce: [u8; 32], signing_key: &SigningKey) -> DirectConnectionAnswer {
-    DirectConnectionAnswer::new(session_id, public_endpoint, cert_der, punch_nonce, signing_key)
+pub fn sign_answer(
+    session_id: String,
+    public_endpoint: SocketAddrV4,
+    cert_der: Vec<u8>,
+    punch_nonce: [u8; 32],
+    signing_key: &SigningKey,
+) -> DirectConnectionAnswer {
+    DirectConnectionAnswer::new(
+        session_id,
+        public_endpoint,
+        cert_der,
+        punch_nonce,
+        signing_key,
+    )
 }
 
-pub fn verify_answer(answer: &DirectConnectionAnswer, key: &VerifyingKey) -> Result<(), IdentityVerificationError> {
+pub fn verify_answer(
+    answer: &DirectConnectionAnswer,
+    key: &VerifyingKey,
+) -> Result<(), IdentityVerificationError> {
     answer.verify(key)
 }
 
@@ -168,14 +257,21 @@ mod base64_bytes_32 {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<S>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
+    pub fn serialize<S>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
         serializer.serialize_str(&STANDARD.encode(bytes))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 32], D::Error> where D: Deserializer<'de> {
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 32], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
         let s = String::deserialize(deserializer)?;
         let vec = STANDARD.decode(s.as_bytes()).map_err(D::Error::custom)?;
-        vec.try_into().map_err(|_| D::Error::custom("expected 32 decoded bytes"))
+        vec.try_into()
+            .map_err(|_| D::Error::custom("expected 32 decoded bytes"))
     }
 }
 
@@ -183,13 +279,20 @@ mod base64_bytes_64 {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<S>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
+    pub fn serialize<S>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
         serializer.serialize_str(&STANDARD.encode(bytes))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error> where D: Deserializer<'de> {
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
         let s = String::deserialize(deserializer)?;
         let vec = STANDARD.decode(s.as_bytes()).map_err(D::Error::custom)?;
-        vec.try_into().map_err(|_| D::Error::custom("expected 64 decoded bytes"))
+        vec.try_into()
+            .map_err(|_| D::Error::custom("expected 64 decoded bytes"))
     }
 }

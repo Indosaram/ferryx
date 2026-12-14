@@ -350,7 +350,10 @@ async fn auth_boundary_fixture(revoke: bool, inject: bool) {
         .await
         .unwrap()
         .unwrap();
-    assert!(!stopped_gateway_answers(addr).await, "the stopped gateway still serves");
+    assert!(
+        !stopped_gateway_answers(addr).await,
+        "the stopped gateway still serves"
+    );
     limits.4.lock().take();
     tokio::time::timeout(Duration::from_secs(5), async {
         while done_rx.recv().await.is_some() {
@@ -944,7 +947,10 @@ async fn r6_http_disconnect_retains_worker_slot() {
         .await
         .unwrap()
         .unwrap();
-    assert!(!stopped_gateway_answers(addr).await, "the stopped gateway still serves");
+    assert!(
+        !stopped_gateway_answers(addr).await,
+        "the stopped gateway still serves"
+    );
     drop(state);
     drop(daemon);
     fixture.close().unwrap();
@@ -1054,7 +1060,10 @@ async fn service_less_fixture(inject_failure: bool) {
         .await
         .unwrap()
         .unwrap();
-    assert!(!stopped_gateway_answers(addr).await, "the stopped gateway still serves");
+    assert!(
+        !stopped_gateway_answers(addr).await,
+        "the stopped gateway still serves"
+    );
     println!(
         "R6 service-less cleanup: listener joined, connection refused, injected={inject_failure}"
     );

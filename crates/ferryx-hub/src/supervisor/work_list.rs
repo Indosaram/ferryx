@@ -18,8 +18,7 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// Goals whose lane is open (the lane's status is the lifecycle authority), or that were updated
 /// on or after a coarse day bound: the exact `since_ms` cut is applied after the timestamps are
 /// parsed, so any UTC offset passes.
-const LISTED: &str =
-    "l.status NOT IN ('verified_done','closed','failed') OR g.updated_at >= ?";
+const LISTED: &str = "l.status NOT IN ('verified_done','closed','failed') OR g.updated_at >= ?";
 
 /// [`WorkSource`] over the hub's SQLite pool.
 #[derive(Clone)]
@@ -43,7 +42,15 @@ pub fn origin_of(source_adapter: Option<&str>, title: &str) -> WorkOrigin {
     }
 }
 
-type GoalRow = (String, String, String, String, Option<String>, String, Option<String>);
+type GoalRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+);
 
 #[async_trait]
 impl WorkSource for SqliteWorkList {

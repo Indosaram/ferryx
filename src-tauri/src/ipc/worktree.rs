@@ -7,14 +7,14 @@ use crate::remote::companion_state::CompanionStateStore;
 use crate::remote::machine_protocol::GitWriteReceipt;
 #[cfg(feature = "desktop")]
 use crate::remote::machine_protocol::GitWriteStatus;
-use crate::worktree::changes::{
-    git_commit_with_receipt, git_push_with_receipt, CommitOptions, GitChangeError, GitDiffScope,
-    GitWriteLedger, PushOptions,
-};
 #[cfg(feature = "desktop")]
 use crate::worktree::changes::{
     git_changes_status, git_commit, git_diff, git_push, git_stage, git_unstage, GitPushOutcome,
     GitPushResult,
+};
+use crate::worktree::changes::{
+    git_commit_with_receipt, git_push_with_receipt, CommitOptions, GitChangeError, GitDiffScope,
+    GitWriteLedger, PushOptions,
 };
 use crate::worktree::{
     BranchDeletionPreview, DirtyState, ExternalWorktree, WorkspaceRegistry, Worktree,
@@ -257,7 +257,9 @@ pub fn worktree_settings_set(
         })?;
     }
     let path = manager.settings_path().ok_or_else(|| {
-        IpcError::internal("No Ferryx data directory; set FERRYX_DATA_DIR to store worktree settings")
+        IpcError::internal(
+            "No Ferryx data directory; set FERRYX_DATA_DIR to store worktree settings",
+        )
     })?;
     crate::worktree::naming::write_repo_settings(
         path,
@@ -491,8 +493,7 @@ pub async fn cmd_worktree_status<R: Runtime>(
         let canonical = manager
             .canonical_allowed_path(&worktree.path)
             .map_err(IpcError::from)?;
-        let status =
-            crate::worktree::git_status_porcelain(&canonical).map_err(IpcError::from)?;
+        let status = crate::worktree::git_status_porcelain(&canonical).map_err(IpcError::from)?;
         let changed = record_dirty_snapshot(canonical, status.is_dirty);
         Ok((status, changed))
     })
@@ -699,7 +700,11 @@ fn write_target_id(
         (Some(identity), _) => format!("{workspace_id}/{}/{}", identity.ws_id, identity.slug),
         (None, Some(path)) => {
             let digest = Sha256::digest(path.to_string_lossy().as_bytes());
-            let hex: String = digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+            let hex: String = digest
+                .iter()
+                .take(8)
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
             format!("{workspace_id}/path-{hex}")
         }
         (None, None) => workspace_id.to_string(),
@@ -717,7 +722,11 @@ fn attribution_trailers(
         return Err(GitChangeError::InvalidAttribution);
     }
     store
-        .update(now_ms, |state| Ok(crate::attribution::attribution_token_for(state, session_id, now_ms)))
+        .update(now_ms, |state| {
+            Ok(crate::attribution::attribution_token_for(
+                state, session_id, now_ms,
+            ))
+        })
         .map(|token| (token, None))
         .map_err(|error| GitChangeError::ReceiptStore(error.to_string()))
 }
@@ -744,10 +753,16 @@ fn remote_worktree_path(
     workspace_id: &str,
     slug: &str,
 ) -> Result<std::path::PathBuf, IpcError> {
-    let identity = WorktreeIdentity { ws_id: workspace_id.to_string(), slug: slug.to_string() };
-    let (manager, worktree) =
-        registry.resolve_worktree(workspace_id, &identity).map_err(IpcError::from)?;
-    manager.canonical_allowed_path(&worktree.path).map_err(IpcError::from)
+    let identity = WorktreeIdentity {
+        ws_id: workspace_id.to_string(),
+        slug: slug.to_string(),
+    };
+    let (manager, worktree) = registry
+        .resolve_worktree(workspace_id, &identity)
+        .map_err(IpcError::from)?;
+    manager
+        .canonical_allowed_path(&worktree.path)
+        .map_err(IpcError::from)
 }
 
 /// Remote commit with a durable receipt (mounted by todo 39). Never takes a path.
@@ -778,12 +793,16 @@ pub(crate) async fn commit_for_remote(
             store: &store,
             repo_id: write_target_id(
                 &workspace_id,
-                Some(&WorktreeIdentity { ws_id: workspace_id.clone(), slug: slug.clone() }),
+                Some(&WorktreeIdentity {
+                    ws_id: workspace_id.clone(),
+                    slug: slug.clone(),
+                }),
                 None,
             ),
             now_ms: now,
         };
-        with_write_budget(|| git_commit_with_receipt(&path, &options, &ledger)).map_err(IpcError::from)
+        with_write_budget(|| git_commit_with_receipt(&path, &options, &ledger))
+            .map_err(IpcError::from)
     })
     .await
 }
@@ -809,7 +828,10 @@ pub(crate) async fn push_for_remote(
             store: &store,
             repo_id: write_target_id(
                 &workspace_id,
-                Some(&WorktreeIdentity { ws_id: workspace_id.clone(), slug: slug.clone() }),
+                Some(&WorktreeIdentity {
+                    ws_id: workspace_id.clone(),
+                    slug: slug.clone(),
+                }),
                 None,
             ),
             now_ms: now_ms(),
@@ -840,8 +862,9 @@ impl From<GitChangeError> for IpcError {
                     .with_details(serde_json::json!({ "reason": "invalid_commit", "sha": sha }))
             }
             GitChangeError::InvalidRevision { value } => {
-                Self::new(IpcErrorCode::InvalidArgument, message)
-                    .with_details(serde_json::json!({ "reason": "invalid_revision", "value": value }))
+                Self::new(IpcErrorCode::InvalidArgument, message).with_details(
+                    serde_json::json!({ "reason": "invalid_revision", "value": value }),
+                )
             }
             GitChangeError::HeadMoved { expected, actual } => {
                 Self::new(IpcErrorCode::Custom(GIT_HEAD_MOVED.into()), message)
@@ -886,7 +909,11 @@ fn notify_worktree_changed<R: Runtime>(
     // Callers run this only after the jailed resolve and the Git operation succeeded, so a
     // path outside the project root never reaches it. Path targets carry no identity.
     if let Err(error) = emit_change_payload(app, workspace_id, worktree, kind) {
-        tracing::warn!(?error, ?kind, "worktree_changed emit failed after a successful git operation");
+        tracing::warn!(
+            ?error,
+            ?kind,
+            "worktree_changed emit failed after a successful git operation"
+        );
     }
 }
 
@@ -931,10 +958,20 @@ pub async fn cmd_worktree_diff(
     registry: State<'_, WorkspaceRegistry>,
     request: WorktreeDiffRequest,
 ) -> Result<String, IpcError> {
-    let WorktreeDiffRequest { workspace_id, worktree, worktree_path, scope, file } = request;
-    with_worktree_path((*registry).clone(), workspace_id, worktree, worktree_path, move |path| {
-        git_diff(path, &scope, file.as_deref())
-    })
+    let WorktreeDiffRequest {
+        workspace_id,
+        worktree,
+        worktree_path,
+        scope,
+        file,
+    } = request;
+    with_worktree_path(
+        (*registry).clone(),
+        workspace_id,
+        worktree,
+        worktree_path,
+        move |path| git_diff(path, &scope, file.as_deref()),
+    )
     .await
 }
 
@@ -945,11 +982,20 @@ pub async fn cmd_worktree_stage<R: Runtime>(
     registry: State<'_, WorkspaceRegistry>,
     request: WorktreePathsRequest,
 ) -> Result<(), IpcError> {
-    let WorktreePathsRequest { workspace_id, worktree, worktree_path, paths } = request;
+    let WorktreePathsRequest {
+        workspace_id,
+        worktree,
+        worktree_path,
+        paths,
+    } = request;
     let event = (workspace_id.clone(), worktree.clone());
-    with_worktree_path((*registry).clone(), workspace_id, worktree, worktree_path, move |path| {
-        git_stage(path, &paths)
-    })
+    with_worktree_path(
+        (*registry).clone(),
+        workspace_id,
+        worktree,
+        worktree_path,
+        move |path| git_stage(path, &paths),
+    )
     .await?;
     notify_worktree_changed(&app, event.0, event.1, WorktreeChangeKind::DirtyChanged);
     Ok(())
@@ -962,11 +1008,20 @@ pub async fn cmd_worktree_unstage<R: Runtime>(
     registry: State<'_, WorkspaceRegistry>,
     request: WorktreePathsRequest,
 ) -> Result<(), IpcError> {
-    let WorktreePathsRequest { workspace_id, worktree, worktree_path, paths } = request;
+    let WorktreePathsRequest {
+        workspace_id,
+        worktree,
+        worktree_path,
+        paths,
+    } = request;
     let event = (workspace_id.clone(), worktree.clone());
-    with_worktree_path((*registry).clone(), workspace_id, worktree, worktree_path, move |path| {
-        git_unstage(path, &paths)
-    })
+    with_worktree_path(
+        (*registry).clone(),
+        workspace_id,
+        worktree,
+        worktree_path,
+        move |path| git_unstage(path, &paths),
+    )
     .await?;
     notify_worktree_changed(&app, event.0, event.1, WorktreeChangeKind::DirtyChanged);
     Ok(())
@@ -994,35 +1049,47 @@ pub async fn cmd_worktree_commit<R: Runtime>(
     } = request;
     let event = (workspace_id.clone(), worktree.clone());
     let repo_id = write_target_id(&workspace_id, worktree.as_ref(), worktree_path.as_deref());
-    let sha = with_worktree_path((*registry).clone(), workspace_id, worktree, worktree_path, move |path| {
-        let now = now_ms();
-        let store = if request_id.is_some() || attribute_session_id.is_some() {
-            Some(open_companion_store()?)
-        } else {
-            None
-        };
-        let attribution = match (attribute_session_id.as_deref(), store.as_ref()) {
-            (Some(session), Some(store)) => Some(attribution_trailers(store, session, now)?),
-            _ => None,
-        };
-        let options = CommitOptions {
-            message,
-            request_id,
-            expected_head,
-            expected_branch,
-            attribution_trailers: attribution,
-        };
-        with_write_budget(|| match (&options.request_id, store.as_ref()) {
-            (Some(request_id), Some(store)) => {
-                let ledger = GitWriteLedger { store, repo_id, now_ms: now };
-                let receipt = git_commit_with_receipt(path, &options, &ledger)?;
-                receipt
-                    .resulting_head
-                    .ok_or_else(|| GitChangeError::OutcomeUnknown { request_id: request_id.clone() })
-            }
-            _ => git_commit(path, &options),
-        })
-    })
+    let sha = with_worktree_path(
+        (*registry).clone(),
+        workspace_id,
+        worktree,
+        worktree_path,
+        move |path| {
+            let now = now_ms();
+            let store = if request_id.is_some() || attribute_session_id.is_some() {
+                Some(open_companion_store()?)
+            } else {
+                None
+            };
+            let attribution = match (attribute_session_id.as_deref(), store.as_ref()) {
+                (Some(session), Some(store)) => Some(attribution_trailers(store, session, now)?),
+                _ => None,
+            };
+            let options = CommitOptions {
+                message,
+                request_id,
+                expected_head,
+                expected_branch,
+                attribution_trailers: attribution,
+            };
+            with_write_budget(|| match (&options.request_id, store.as_ref()) {
+                (Some(request_id), Some(store)) => {
+                    let ledger = GitWriteLedger {
+                        store,
+                        repo_id,
+                        now_ms: now,
+                    };
+                    let receipt = git_commit_with_receipt(path, &options, &ledger)?;
+                    receipt
+                        .resulting_head
+                        .ok_or_else(|| GitChangeError::OutcomeUnknown {
+                            request_id: request_id.clone(),
+                        })
+                }
+                _ => git_commit(path, &options),
+            })
+        },
+    )
     .await?;
     notify_worktree_changed(&app, event.0, event.1, WorktreeChangeKind::Updated);
     Ok(sha)
@@ -1048,16 +1115,31 @@ pub async fn cmd_worktree_push<R: Runtime>(
     } = request;
     let event = (workspace_id.clone(), worktree.clone());
     let repo_id = write_target_id(&workspace_id, worktree.as_ref(), worktree_path.as_deref());
-    let result = with_worktree_path((*registry).clone(), workspace_id, worktree, worktree_path, move |path| {
-        let options = PushOptions { request_id, expected_head, expected_branch, remote: None };
-        if options.request_id.is_none() {
-            return with_write_budget(|| git_push(path, &options));
-        }
-        let store = open_companion_store()?;
-        let ledger = GitWriteLedger { store: &store, repo_id, now_ms: now_ms() };
-        let outcome = with_write_budget(|| git_push_with_receipt(path, &options, &ledger))?;
-        push_result_from_receipt(outcome)
-    })
+    let result = with_worktree_path(
+        (*registry).clone(),
+        workspace_id,
+        worktree,
+        worktree_path,
+        move |path| {
+            let options = PushOptions {
+                request_id,
+                expected_head,
+                expected_branch,
+                remote: None,
+            };
+            if options.request_id.is_none() {
+                return with_write_budget(|| git_push(path, &options));
+            }
+            let store = open_companion_store()?;
+            let ledger = GitWriteLedger {
+                store: &store,
+                repo_id,
+                now_ms: now_ms(),
+            };
+            let outcome = with_write_budget(|| git_push_with_receipt(path, &options, &ledger))?;
+            push_result_from_receipt(outcome)
+        },
+    )
     .await?;
     notify_worktree_changed(&app, event.0, event.1, WorktreeChangeKind::Updated);
     Ok(result)
@@ -1067,7 +1149,10 @@ pub async fn cmd_worktree_push<R: Runtime>(
 /// unknown outcome is never reported as a success.
 #[cfg(feature = "desktop")]
 fn push_result_from_receipt(outcome: GitPushOutcome) -> Result<GitPushResult, GitChangeError> {
-    let GitPushOutcome { receipt, set_upstream } = outcome;
+    let GitPushOutcome {
+        receipt,
+        set_upstream,
+    } = outcome;
     match receipt.status {
         GitWriteStatus::Applied => Ok(GitPushResult {
             remote: receipt
@@ -1082,7 +1167,9 @@ fn push_result_from_receipt(outcome: GitPushOutcome) -> Result<GitPushResult, Gi
         GitWriteStatus::Rejected => Err(GitChangeError::PushRejected {
             stderr: "the remote rejected this push when it first ran".into(),
         }),
-        GitWriteStatus::Unknown => Err(GitChangeError::OutcomeUnknown { request_id: receipt.request_id }),
+        GitWriteStatus::Unknown => Err(GitChangeError::OutcomeUnknown {
+            request_id: receipt.request_id,
+        }),
     }
 }
 
@@ -1092,10 +1179,15 @@ fn push_result_from_receipt(outcome: GitPushOutcome) -> Result<GitPushResult, Gi
 fn turn_sources_or_unavailable(
     answer: Option<Vec<crate::worktree::turn_snapshots::TurnDiffSourceDto>>,
 ) -> Vec<crate::worktree::turn_snapshots::TurnDiffSourceDto> {
-    use crate::worktree::turn_snapshots::{TurnDiffAvailability, TurnDiffSourceDto, TERMINAL_TURN_SOURCE_LABEL};
+    use crate::worktree::turn_snapshots::{
+        TurnDiffAvailability, TurnDiffSourceDto, TERMINAL_TURN_SOURCE_LABEL,
+    };
     match answer {
         Some(sources) if !sources.is_empty() => sources,
-        _ => vec![TurnDiffSourceDto::new(TERMINAL_TURN_SOURCE_LABEL, TurnDiffAvailability::no_boundary_signal())],
+        _ => vec![TurnDiffSourceDto::new(
+            TERMINAL_TURN_SOURCE_LABEL,
+            TurnDiffAvailability::no_boundary_signal(),
+        )],
     }
 }
 
@@ -1112,8 +1204,12 @@ pub(crate) async fn worktree_turn_sources(
         return Err("worktreePath is required".into());
     }
     let canonical = run_blocking(move || {
-        std::fs::canonicalize(&worktree_path)
-            .map_err(|error| IpcError::new(IpcErrorCode::InvalidArgument, format!("worktreePath is not readable: {error}")))
+        std::fs::canonicalize(&worktree_path).map_err(|error| {
+            IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                format!("worktreePath is not readable: {error}"),
+            )
+        })
     })
     .await
     .map_err(|error| error.message)?;
@@ -1145,8 +1241,14 @@ mod turn_sources_tests {
         let unavailable = serde_json::json!([
             { "label": "Terminal", "availability": { "state": "unavailable", "reason": "NO_TURN_BOUNDARY_SIGNAL" } }
         ]);
-        assert_eq!(serde_json::to_value(turn_sources_or_unavailable(None)).unwrap(), unavailable);
-        assert_eq!(serde_json::to_value(turn_sources_or_unavailable(Some(Vec::new()))).unwrap(), unavailable);
+        assert_eq!(
+            serde_json::to_value(turn_sources_or_unavailable(None)).unwrap(),
+            unavailable
+        );
+        assert_eq!(
+            serde_json::to_value(turn_sources_or_unavailable(Some(Vec::new()))).unwrap(),
+            unavailable
+        );
         let recorded = vec![TurnDiffSourceDto::new(
             "Terminal",
             TurnDiffAvailability::Available {
@@ -1158,12 +1260,18 @@ mod turn_sources_tests {
                 }],
             },
         )];
-        assert_eq!(turn_sources_or_unavailable(Some(recorded.clone())), recorded);
+        assert_eq!(
+            turn_sources_or_unavailable(Some(recorded.clone())),
+            recorded
+        );
     }
 
     #[test]
     fn the_turn_sources_request_names_its_fields_in_camel_case() {
-        let request = DaemonRequest::TurnSources { worktree_path: "/repo/wt".into(), session_id: Some("pty-1".into()) };
+        let request = DaemonRequest::TurnSources {
+            worktree_path: "/repo/wt".into(),
+            session_id: Some("pty-1".into()),
+        };
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
             serde_json::json!({ "type": "turnSources", "worktreePath": "/repo/wt", "sessionId": "pty-1" })
@@ -1177,11 +1285,20 @@ mod git_change_error_tests {
 
     #[test]
     fn git_change_errors_map_to_structured_codes() {
-        let code = |error: GitChangeError| serde_json::to_value(IpcError::from(error).code).unwrap();
-        assert_eq!(code(GitChangeError::NothingToCommit), "GIT_NOTHING_TO_COMMIT");
+        let code =
+            |error: GitChangeError| serde_json::to_value(IpcError::from(error).code).unwrap();
+        assert_eq!(
+            code(GitChangeError::NothingToCommit),
+            "GIT_NOTHING_TO_COMMIT"
+        );
         assert_eq!(code(GitChangeError::NoRemote), "GIT_NO_REMOTE");
-        let rejected = IpcError::from(GitChangeError::PushRejected { stderr: "! [rejected]".into() });
-        assert_eq!(serde_json::to_value(&rejected.code).unwrap(), "GIT_PUSH_REJECTED");
+        let rejected = IpcError::from(GitChangeError::PushRejected {
+            stderr: "! [rejected]".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(&rejected.code).unwrap(),
+            "GIT_PUSH_REJECTED"
+        );
         assert_eq!(rejected.details.unwrap()["stderr"], "! [rejected]");
         assert_eq!(code(GitChangeError::EmptyMessage), "INVALID_ARGUMENT");
         let outside = GitChangeError::Worktree(crate::worktree::WorktreeError::InvalidPath {
@@ -1189,47 +1306,92 @@ mod git_change_error_tests {
             reason: "parent traversal".into(),
         });
         assert_eq!(code(outside), "INVALID_PATH");
-        for wire in ["GIT_NOTHING_TO_COMMIT", "GIT_PUSH_REJECTED", "GIT_NO_REMOTE"] {
-            assert_eq!(serde_json::to_value(IpcErrorCode::from_code_str(wire)).unwrap(), wire);
+        for wire in [
+            "GIT_NOTHING_TO_COMMIT",
+            "GIT_PUSH_REJECTED",
+            "GIT_NO_REMOTE",
+        ] {
+            assert_eq!(
+                serde_json::to_value(IpcErrorCode::from_code_str(wire)).unwrap(),
+                wire
+            );
         }
     }
 
     #[test]
     fn diff_scope_wire_shape() {
         let scope: GitDiffScope =
-            serde_json::from_value(serde_json::json!({ "kind": "commit", "sha": "abc1234" })).unwrap();
-        assert_eq!(scope, GitDiffScope::Commit { sha: "abc1234".into() });
-        let staged: GitDiffScope = serde_json::from_value(serde_json::json!({ "kind": "staged" })).unwrap();
+            serde_json::from_value(serde_json::json!({ "kind": "commit", "sha": "abc1234" }))
+                .unwrap();
+        assert_eq!(
+            scope,
+            GitDiffScope::Commit {
+                sha: "abc1234".into()
+            }
+        );
+        let staged: GitDiffScope =
+            serde_json::from_value(serde_json::json!({ "kind": "staged" })).unwrap();
         assert_eq!(staged, GitDiffScope::Staged);
         let working: GitDiffScope =
             serde_json::from_value(serde_json::json!({ "kind": "workingTree" })).unwrap();
         assert_eq!(working, GitDiffScope::WorkingTree);
         let branch: GitDiffScope =
-            serde_json::from_value(serde_json::json!({ "kind": "branch", "base": "main" })).unwrap();
-        assert_eq!(branch, GitDiffScope::Branch { base: "main".into() });
+            serde_json::from_value(serde_json::json!({ "kind": "branch", "base": "main" }))
+                .unwrap();
+        assert_eq!(
+            branch,
+            GitDiffScope::Branch {
+                base: "main".into()
+            }
+        );
         let tree: GitDiffScope = serde_json::from_value(
             serde_json::json!({ "kind": "tree", "from": "a".repeat(40), "to": "b".repeat(40) }),
         )
         .unwrap();
-        assert_eq!(tree, GitDiffScope::Tree { from: "a".repeat(40), to: Some("b".repeat(40)) });
+        assert_eq!(
+            tree,
+            GitDiffScope::Tree {
+                from: "a".repeat(40),
+                to: Some("b".repeat(40))
+            }
+        );
     }
 
     #[test]
     fn git_write_fence_errors_map_to_structured_codes() {
-        let code = |error: GitChangeError| serde_json::to_value(IpcError::from(error).code).unwrap();
-        let moved = IpcError::from(GitChangeError::HeadMoved { expected: "a".into(), actual: "b".into() });
+        let code =
+            |error: GitChangeError| serde_json::to_value(IpcError::from(error).code).unwrap();
+        let moved = IpcError::from(GitChangeError::HeadMoved {
+            expected: "a".into(),
+            actual: "b".into(),
+        });
         assert_eq!(serde_json::to_value(&moved.code).unwrap(), "GIT_HEAD_MOVED");
         assert_eq!(moved.details.unwrap()["actual"], "b");
         assert_eq!(
-            code(GitChangeError::BranchMoved { expected: "main".into(), actual: "other".into() }),
+            code(GitChangeError::BranchMoved {
+                expected: "main".into(),
+                actual: "other".into()
+            }),
             "GIT_BRANCH_MOVED"
         );
-        assert_eq!(code(GitChangeError::RequestConflict { request_id: "r".into() }), "REQUEST_CONFLICT");
         assert_eq!(
-            code(GitChangeError::OutcomeUnknown { request_id: "r".into() }),
+            code(GitChangeError::RequestConflict {
+                request_id: "r".into()
+            }),
+            "REQUEST_CONFLICT"
+        );
+        assert_eq!(
+            code(GitChangeError::OutcomeUnknown {
+                request_id: "r".into()
+            }),
             "OPERATION_OUTCOME_UNKNOWN"
         );
-        assert_eq!(code(GitChangeError::InvalidRevision { value: "--exec=x".into() }), "INVALID_ARGUMENT");
+        assert_eq!(
+            code(GitChangeError::InvalidRevision {
+                value: "--exec=x".into()
+            }),
+            "INVALID_ARGUMENT"
+        );
         assert_eq!(code(GitChangeError::InvalidRequestId), "INVALID_ARGUMENT");
         assert_eq!(code(GitChangeError::InvalidAttribution), "INVALID_ARGUMENT");
     }
@@ -1240,7 +1402,14 @@ mod git_change_error_tests {
             "workspaceId": "ws", "worktreePath": "/repo", "message": "m",
         }))
         .unwrap();
-        assert_eq!((commit.request_id, commit.expected_head, commit.expected_branch), (None, None, None));
+        assert_eq!(
+            (
+                commit.request_id,
+                commit.expected_head,
+                commit.expected_branch
+            ),
+            (None, None, None)
+        );
         let fenced: WorktreeCommitRequest = serde_json::from_value(serde_json::json!({
             "workspaceId": "ws", "worktreePath": "/repo", "message": "m", "requestId": "r",
             "expectedHead": "h", "expectedBranch": "main", "attributeSessionId": "s",
@@ -1268,10 +1437,20 @@ mod git_change_error_tests {
 
     #[test]
     fn write_target_ids_never_carry_a_path() {
-        let identity = WorktreeIdentity { ws_id: "ws".into(), slug: "feat".into() };
+        let identity = WorktreeIdentity {
+            ws_id: "ws".into(),
+            slug: "feat".into(),
+        };
         assert_eq!(write_target_id("ws", Some(&identity), None), "ws/ws/feat");
-        let by_path = write_target_id("ws", None, Some(std::path::Path::new("/home/me/secret repo")));
-        assert!(by_path.starts_with("ws/path-") && !by_path.contains("secret"), "{by_path}");
+        let by_path = write_target_id(
+            "ws",
+            None,
+            Some(std::path::Path::new("/home/me/secret repo")),
+        );
+        assert!(
+            by_path.starts_with("ws/path-") && !by_path.contains("secret"),
+            "{by_path}"
+        );
     }
 }
 
@@ -1299,23 +1478,43 @@ mod remote_git_write_tests {
         std::fs::write(repo.join("a.txt"), "base\n").unwrap();
         run_git(&repo, &["add", "a.txt"]).unwrap();
         run_git(&repo, &["commit", "-q", "-m", "base"]).unwrap();
-        run_git(dir.path(), &["init", "-q", "--bare", "-b", "main", "remote.git"]).unwrap();
+        run_git(
+            dir.path(),
+            &["init", "-q", "--bare", "-b", "main", "remote.git"],
+        )
+        .unwrap();
         let bare = dir.path().join("remote.git");
         run_git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
         let registry = WorkspaceRegistry::new();
         registry.register("ws1", &repo).unwrap();
         let manager = registry.manager("ws1").unwrap();
         let path = manager.worktree_path_for("ws1", "feat").unwrap();
-        let worktree = manager.create_worktree(CreateWorktreeOptions::new("ws1", "feat", &path)).unwrap().path;
-        let branch = run_git(&worktree, &["symbolic-ref", "--short", "HEAD"]).unwrap().trim().to_string();
+        let worktree = manager
+            .create_worktree(CreateWorktreeOptions::new("ws1", "feat", &path))
+            .unwrap()
+            .path;
+        let branch = run_git(&worktree, &["symbolic-ref", "--short", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
         let store = Arc::new(
-            CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json")).unwrap(),
+            CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json"))
+                .unwrap(),
         );
-        Fixture { dir, registry, store, worktree, branch }
+        Fixture {
+            dir,
+            registry,
+            store,
+            worktree,
+            branch,
+        }
     }
 
     fn head(path: &std::path::Path) -> String {
-        run_git(path, &["rev-parse", "HEAD"]).unwrap().trim().to_string()
+        run_git(path, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string()
     }
 
     #[tokio::test]
@@ -1332,26 +1531,57 @@ mod remote_git_write_tests {
             attribute_session_id: Some("backend-session-1".into()),
         };
         let run_commit = |request: RemoteCommitRequest| {
-            commit_for_remote(fx.registry.clone(), Arc::clone(&fx.store), "ws1".into(), "feat".into(), request)
+            commit_for_remote(
+                fx.registry.clone(),
+                Arc::clone(&fx.store),
+                "ws1".into(),
+                "feat".into(),
+                request,
+            )
         };
         let first = run_commit(commit()).await.unwrap();
         let second = run_commit(commit()).await.unwrap();
         assert_eq!(first, second);
-        assert_eq!(first.status, crate::remote::machine_protocol::GitWriteStatus::Applied);
+        assert_eq!(
+            first.status,
+            crate::remote::machine_protocol::GitWriteStatus::Applied
+        );
         assert_eq!(first.repo_id, "ws1/ws1/feat");
-        assert_eq!(first.resulting_head.as_deref(), Some(head(&fx.worktree).as_str()));
-        assert_eq!(run_git(&fx.worktree, &["rev-list", "--count", "HEAD"]).unwrap().trim(), "2");
+        assert_eq!(
+            first.resulting_head.as_deref(),
+            Some(head(&fx.worktree).as_str())
+        );
+        assert_eq!(
+            run_git(&fx.worktree, &["rev-list", "--count", "HEAD"])
+                .unwrap()
+                .trim(),
+            "2"
+        );
         let body = run_git(&fx.worktree, &["log", "-1", "--format=%B"]).unwrap();
         assert!(body.contains("Ferryx-Attribution: "), "{body}");
-        assert!(!body.contains("backend-session-1"), "the session id never reaches the commit: {body}");
+        assert!(
+            !body.contains("backend-session-1"),
+            "the session id never reaches the commit: {body}"
+        );
 
         // A stale head is refused before anything is written.
         std::fs::write(fx.worktree.join("b.txt"), "b\n").unwrap();
         run_git(&fx.worktree, &["add", "b.txt"]).unwrap();
-        let stale = RemoteCommitRequest { request_id: "remote-commit-2".into(), ..commit() };
+        let stale = RemoteCommitRequest {
+            request_id: "remote-commit-2".into(),
+            ..commit()
+        };
         let refused = run_commit(stale).await.unwrap_err();
-        assert_eq!(serde_json::to_value(&refused.code).unwrap(), "GIT_HEAD_MOVED");
-        assert_eq!(run_git(&fx.worktree, &["rev-list", "--count", "HEAD"]).unwrap().trim(), "2");
+        assert_eq!(
+            serde_json::to_value(&refused.code).unwrap(),
+            "GIT_HEAD_MOVED"
+        );
+        assert_eq!(
+            run_git(&fx.worktree, &["rev-list", "--count", "HEAD"])
+                .unwrap()
+                .trim(),
+            "2"
+        );
 
         let pushed_head = head(&fx.worktree);
         let push = || RemotePushRequest {
@@ -1361,14 +1591,28 @@ mod remote_git_write_tests {
             remote: None,
         };
         let run_push = |request: RemotePushRequest| {
-            push_for_remote(fx.registry.clone(), Arc::clone(&fx.store), "ws1".into(), "feat".into(), request)
+            push_for_remote(
+                fx.registry.clone(),
+                Arc::clone(&fx.store),
+                "ws1".into(),
+                "feat".into(),
+                request,
+            )
         };
         let pushed = run_push(push()).await.unwrap();
         assert_eq!(run_push(push()).await.unwrap(), pushed);
         let bare = fx.dir.path().join("remote.git");
         let remote_head = format!("refs/heads/{}", fx.branch);
-        assert_eq!(run_git(&bare, &["rev-parse", remote_head.as_str()]).unwrap().trim(), pushed_head);
-        assert!(run_git(&bare, &["for-each-ref", "refs/notes"]).unwrap().trim().is_empty());
+        assert_eq!(
+            run_git(&bare, &["rev-parse", remote_head.as_str()])
+                .unwrap()
+                .trim(),
+            pushed_head
+        );
+        assert!(run_git(&bare, &["for-each-ref", "refs/notes"])
+            .unwrap()
+            .trim()
+            .is_empty());
 
         // An unknown worktree slug is refused; a path never addresses a remote write.
         let missing = push_for_remote(
@@ -1376,7 +1620,10 @@ mod remote_git_write_tests {
             Arc::clone(&fx.store),
             "ws1".into(),
             "nope".into(),
-            RemotePushRequest { request_id: "remote-push-2".into(), ..push() },
+            RemotePushRequest {
+                request_id: "remote-push-2".into(),
+                ..push()
+            },
         )
         .await;
         assert!(missing.is_err(), "{missing:?}");
@@ -1432,12 +1679,16 @@ mod worktree_settings_tests {
 
     #[test]
     fn a_request_without_the_setup_command_field_still_parses() {
-        let request: WorktreeSettingsSetRequest =
-            serde_json::from_value(serde_json::json!({ "workspaceId": "ws1", "branchPrefix": null }))
-                .unwrap();
+        let request: WorktreeSettingsSetRequest = serde_json::from_value(
+            serde_json::json!({ "workspaceId": "ws1", "branchPrefix": null }),
+        )
+        .unwrap();
         assert_eq!(request.setup_command, None);
         assert_eq!(
-            serde_json::to_value(IpcErrorCode::from_code_str("WORKTREE_SETUP_COMMAND_INVALID")).unwrap(),
+            serde_json::to_value(IpcErrorCode::from_code_str(
+                "WORKTREE_SETUP_COMMAND_INVALID"
+            ))
+            .unwrap(),
             "WORKTREE_SETUP_COMMAND_INVALID"
         );
     }
@@ -1747,21 +1998,50 @@ mod change_event_tests {
             let registry = WorkspaceRegistry::new();
             registry.register("changes-status", &repo).unwrap();
             let manager = registry.manager("changes-status").unwrap();
-            let identity = WorktreeIdentity { ws_id: "status".into(), slug: "files".into() };
-            let path = manager.worktree_path_for(&identity.ws_id, &identity.slug).unwrap();
-            let wt = manager.create_worktree(CreateWorktreeOptions::new(
-                &identity.ws_id, &identity.slug, &path,
-            )).unwrap();
+            let identity = WorktreeIdentity {
+                ws_id: "status".into(),
+                slug: "files".into(),
+            };
+            let path = manager
+                .worktree_path_for(&identity.ws_id, &identity.slug)
+                .unwrap();
+            let wt = manager
+                .create_worktree(CreateWorktreeOptions::new(
+                    &identity.ws_id,
+                    &identity.slug,
+                    &path,
+                ))
+                .unwrap();
             let outside = dir.path().join("outside");
-            run_git(&repo, &["worktree", "add", "-q", "--detach", outside.to_str().unwrap()]).unwrap();
+            run_git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    outside.to_str().unwrap(),
+                ],
+            )
+            .unwrap();
             let plain = repo.join("plain");
             std::fs::create_dir(&plain).unwrap();
             assert!(!manager.observe_dirty_state(&wt.path).unwrap().0.is_dirty);
-            run_git(&wt.path, &["mv", "old file.txt", "\u{d55c}\u{ae00} \u{d30c}\u{c77c}.txt"]).unwrap();
+            run_git(
+                &wt.path,
+                &[
+                    "mv",
+                    "old file.txt",
+                    "\u{d55c}\u{ae00} \u{d30c}\u{c77c}.txt",
+                ],
+            )
+            .unwrap();
             std::fs::create_dir(wt.path.join("dir")).unwrap();
             std::fs::write(wt.path.join("dir/new file.txt"), "new\n").unwrap();
             Ok((dir, registry, identity, wt, outside, plain))
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let app = tauri::test::mock_builder()
             .manage(registry)
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -1784,15 +2064,17 @@ mod change_event_tests {
         };
         for request in [managed.clone(), by_path.clone()] {
             let state = cmd_worktree_changes_status(app.handle().clone(), app.state(), request)
-                .await.unwrap();
+                .await
+                .unwrap();
             assert!(state.is_dirty);
             assert_eq!(state.files.len(), 2);
             assert!(state.files.iter().any(|file| {
                 file.path == "\u{d55c}\u{ae00} \u{d30c}\u{c77c}.txt" && file.status_code == "R "
             }));
-            assert!(state.files.iter().any(|file| {
-                file.path == "dir/new file.txt" && file.status_code == "??"
-            }));
+            assert!(state
+                .files
+                .iter()
+                .any(|file| { file.path == "dir/new file.txt" && file.status_code == "??" }));
         }
         let mut both = managed.clone();
         both.worktree_path = by_path.worktree_path.clone();
@@ -1800,30 +2082,42 @@ mod change_event_tests {
         neither.worktree_path = None;
         for request in [both, neither] {
             let error = cmd_worktree_changes_status(app.handle().clone(), app.state(), request)
-                .await.unwrap_err();
+                .await
+                .unwrap_err();
             assert_eq!(error.code, IpcErrorCode::InvalidArgument);
         }
         for path in [outside, plain] {
             let mut request = by_path.clone();
             request.worktree_path = Some(path);
-            assert!(cmd_worktree_changes_status(app.handle().clone(), app.state(), request)
-                .await.is_err());
+            assert!(
+                cmd_worktree_changes_status(app.handle().clone(), app.state(), request)
+                    .await
+                    .is_err()
+            );
         }
         let mut missing_workspace = managed.clone();
         missing_workspace.workspace_id = "missing".into();
         let mut missing_identity = managed;
         missing_identity.worktree.as_mut().unwrap().slug = "missing".into();
         for request in [missing_workspace, missing_identity] {
-            assert!(cmd_worktree_changes_status(app.handle().clone(), app.state(), request)
-                .await.is_err());
+            assert!(
+                cmd_worktree_changes_status(app.handle().clone(), app.state(), request)
+                    .await
+                    .is_err()
+            );
         }
         // The command is read-only: it must not run the sidebar's dirty observation first.
-        assert!(rx.try_recv().is_err(), "Changes status must not emit sidebar dirty events");
+        assert!(
+            rx.try_recv().is_err(),
+            "Changes status must not emit sidebar dirty events"
+        );
         drop(app);
         run_blocking(move || {
             dir.close().unwrap();
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1842,7 +2136,10 @@ mod change_event_tests {
         let registry = WorkspaceRegistry::new();
         registry.register("events", &repo).unwrap();
         let manager = registry.manager("events").unwrap();
-        let identity = WorktreeIdentity { ws_id: "events".into(), slug: "wt".into() };
+        let identity = WorktreeIdentity {
+            ws_id: "events".into(),
+            slug: "wt".into(),
+        };
         let path = manager.worktree_path_for("events", "wt").unwrap();
         let wt = manager
             .create_worktree(CreateWorktreeOptions::new("events", "wt", path))
@@ -1859,7 +2156,8 @@ mod change_event_tests {
             tx.send(payload).unwrap();
         });
         let mut next = || {
-            rx.try_recv().expect("command must emit worktree_changed before returning")
+            rx.try_recv()
+                .expect("command must emit worktree_changed before returning")
         };
         let paths = WorktreePathsRequest {
             workspace_id: "events".into(),
@@ -1868,16 +2166,22 @@ mod change_event_tests {
             paths: vec!["a.txt".into()],
         };
 
-        cmd_worktree_stage(app.handle().clone(), app.state(), paths.clone()).await.unwrap();
+        cmd_worktree_stage(app.handle().clone(), app.state(), paths.clone())
+            .await
+            .unwrap();
         let staged = next();
         assert_eq!(staged.kind, WorktreeChangeKind::DirtyChanged);
         assert_eq!(staged.workspace_id, "events");
         assert_eq!(staged.worktree, Some(identity.clone()));
 
-        cmd_worktree_unstage(app.handle().clone(), app.state(), paths.clone()).await.unwrap();
+        cmd_worktree_unstage(app.handle().clone(), app.state(), paths.clone())
+            .await
+            .unwrap();
         assert_eq!(next().kind, WorktreeChangeKind::DirtyChanged);
 
-        cmd_worktree_stage(app.handle().clone(), app.state(), paths).await.unwrap();
+        cmd_worktree_stage(app.handle().clone(), app.state(), paths)
+            .await
+            .unwrap();
         next();
         cmd_worktree_commit(
             app.handle().clone(),
@@ -1923,10 +2227,30 @@ mod change_event_tests {
         run_git(&repo, &["commit", "-q", "-m", "base"]).unwrap();
         // A worktree Git records outside the project root stays out of reach.
         let outside = dir.path().join("outside");
-        run_git(&repo, &["worktree", "add", "-q", "--detach", outside.to_str().unwrap()]).unwrap();
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                outside.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
         // An unmanaged worktree inside the root, not created through naming.rs, is reachable.
         let unmanaged = repo.join("hand-made");
-        run_git(&repo, &["worktree", "add", "-q", "--detach", unmanaged.to_str().unwrap()]).unwrap();
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                unmanaged.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
         let registry = WorkspaceRegistry::new();
         registry.register("paths", &repo).unwrap();
         let app = tauri::test::mock_builder()
@@ -1946,8 +2270,12 @@ mod change_event_tests {
             worktree_path: Some(path.to_path_buf()),
             paths: vec!["main.txt".into()],
         };
-        cmd_worktree_stage(app.handle().clone(), app.state(), by_path(&repo)).await.unwrap();
-        let staged_event = rx.try_recv().expect("a path-addressed stage emits worktree_changed");
+        cmd_worktree_stage(app.handle().clone(), app.state(), by_path(&repo))
+            .await
+            .unwrap();
+        let staged_event = rx
+            .try_recv()
+            .expect("a path-addressed stage emits worktree_changed");
         assert_eq!(staged_event.kind, WorktreeChangeKind::DirtyChanged);
         assert_eq!(staged_event.worktree, None);
         let staged = cmd_worktree_diff(
@@ -1977,26 +2305,42 @@ mod change_event_tests {
         .await
         .unwrap();
         assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]).unwrap().trim(), sha);
-        let committed = rx.try_recv().expect("a path-addressed commit emits worktree_changed");
+        let committed = rx
+            .try_recv()
+            .expect("a path-addressed commit emits worktree_changed");
         assert_eq!(committed.workspace_id, "paths");
         assert_eq!(committed.worktree, None);
         assert_eq!(committed.kind, WorktreeChangeKind::Updated);
 
         std::fs::write(unmanaged.join("main.txt"), b"changed\n").unwrap();
-        cmd_worktree_stage(app.handle().clone(), app.state(), by_path(&unmanaged)).await.unwrap();
-        assert!(!run_git(&unmanaged, &["diff", "--cached", "--name-only"]).unwrap().is_empty());
-        rx.try_recv().expect("an unmanaged worktree stage emits worktree_changed");
+        cmd_worktree_stage(app.handle().clone(), app.state(), by_path(&unmanaged))
+            .await
+            .unwrap();
+        assert!(!run_git(&unmanaged, &["diff", "--cached", "--name-only"])
+            .unwrap()
+            .is_empty());
+        rx.try_recv()
+            .expect("an unmanaged worktree stage emits worktree_changed");
 
         // Outside the jail, a directory that is not a checkout, and an escaping file path.
-        let refused = cmd_worktree_stage(app.handle().clone(), app.state(), by_path(&outside)).await;
+        let refused =
+            cmd_worktree_stage(app.handle().clone(), app.state(), by_path(&outside)).await;
         assert!(refused.is_err(), "{refused:?}");
         std::fs::create_dir(repo.join("plain")).unwrap();
-        let not_checkout =
-            cmd_worktree_stage(app.handle().clone(), app.state(), by_path(&repo.join("plain"))).await;
+        let not_checkout = cmd_worktree_stage(
+            app.handle().clone(),
+            app.state(),
+            by_path(&repo.join("plain")),
+        )
+        .await;
         assert!(not_checkout.is_err(), "{not_checkout:?}");
         let mut escape = by_path(&repo);
         escape.paths = vec!["../outside/x".into()];
-        assert!(cmd_worktree_stage(app.handle().clone(), app.state(), escape).await.is_err());
+        assert!(
+            cmd_worktree_stage(app.handle().clone(), app.state(), escape)
+                .await
+                .is_err()
+        );
         std::fs::write(repo.join("main.txt"), b"three\n").unwrap();
         let status = cmd_worktree_changes_status(
             app.handle().clone(),
@@ -2010,12 +2354,23 @@ mod change_event_tests {
         )
         .await
         .unwrap();
-        assert!(status.files.iter().any(|file| file.path == "main.txt"), "{status:?}");
+        assert!(
+            status.files.iter().any(|file| file.path == "main.txt"),
+            "{status:?}"
+        );
         let mut both = by_path(&repo);
-        both.worktree = Some(WorktreeIdentity { ws_id: "paths".into(), slug: "x".into() });
-        assert!(cmd_worktree_stage(app.handle().clone(), app.state(), both).await.is_err());
+        both.worktree = Some(WorktreeIdentity {
+            ws_id: "paths".into(),
+            slug: "x".into(),
+        });
+        assert!(cmd_worktree_stage(app.handle().clone(), app.state(), both)
+            .await
+            .is_err());
         // Nothing outside the jail, nor any refused request, emitted an event.
-        assert!(rx.try_recv().is_err(), "refused targets must not emit worktree_changed");
+        assert!(
+            rx.try_recv().is_err(),
+            "refused targets must not emit worktree_changed"
+        );
     }
 
     #[tokio::test]
@@ -2073,7 +2428,9 @@ mod change_event_tests {
             .unwrap();
         assert!(dirty.is_dirty);
         assert!(dirty.files.iter().any(|f| f.path == "nested/a.txt"));
-        let toggled = rx.try_recv().expect("clean -> dirty must emit DirtyChanged");
+        let toggled = rx
+            .try_recv()
+            .expect("clean -> dirty must emit DirtyChanged");
         assert_eq!(toggled.kind, WorktreeChangeKind::DirtyChanged);
         assert_eq!(toggled.worktree, Some(identity.clone()));
 
@@ -2090,7 +2447,9 @@ mod change_event_tests {
             .await
             .unwrap();
         assert!(!clean_again.is_dirty);
-        let toggled_back = rx.try_recv().expect("dirty -> clean must emit DirtyChanged");
+        let toggled_back = rx
+            .try_recv()
+            .expect("dirty -> clean must emit DirtyChanged");
         assert_eq!(toggled_back.kind, WorktreeChangeKind::DirtyChanged);
     }
 }

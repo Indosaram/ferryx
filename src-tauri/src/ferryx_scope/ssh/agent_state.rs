@@ -79,8 +79,8 @@ pub struct AgentStateServer {
 
 impl AgentStateServer {
     pub fn bind() -> Result<Self, String> {
-        let listener =
-            TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Failed to bind TCP listener: {e}"))?;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("Failed to bind TCP listener: {e}"))?;
         let port = listener
             .local_addr()
             .map_err(|e| format!("Failed to read local port: {e}"))?
@@ -132,7 +132,10 @@ impl AgentStateServer {
 
     /// The non-blocking report listener, for the event loop that serves it.
     pub(crate) fn take_listener(&self) -> Option<TcpListener> {
-        self.listener.lock().ok().and_then(|mut listener| listener.take())
+        self.listener
+            .lock()
+            .ok()
+            .and_then(|mut listener| listener.take())
     }
 
     /// Registers the report endpoint for one PTY session.

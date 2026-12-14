@@ -39,7 +39,9 @@ where
     F: Fn(&SwitchDebugEntry) + Send + Sync + 'static,
 {
     let token = SCOPED_SINK_TOKEN_GEN.fetch_add(1, Ordering::Relaxed);
-    let mut guard = SCOPED_SINK_REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = SCOPED_SINK_REGISTRY
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     map.insert(operation_id.to_string(), (token, Arc::new(sink)));
 
@@ -49,7 +51,9 @@ where
     }
     impl Drop for ScopedOpSinkGuard {
         fn drop(&mut self) {
-            let mut guard = SCOPED_SINK_REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = SCOPED_SINK_REGISTRY
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             if let Some(map) = guard.as_mut() {
                 if let Some((existing_token, _)) = map.get(&self.key) {
                     if *existing_token == self.token {
@@ -66,7 +70,9 @@ where
 }
 
 pub fn native_debug_run_id() -> String {
-    let mut guard = NATIVE_DEBUG_RUN_ID.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = NATIVE_DEBUG_RUN_ID
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     if let Some(id) = guard.as_ref() {
         id.clone()
     } else {
@@ -511,7 +517,11 @@ pub fn sanitize_switch_debug_details(_event: &str, details: &Value) -> Value {
 }
 
 pub(crate) fn log_native_switch_debug(entry: Value) {
-    let event = entry.get("event").and_then(Value::as_str).unwrap_or("").to_string();
+    let event = entry
+        .get("event")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     if !should_persist_to_disk(&event) {
         return;
     }
@@ -553,8 +563,12 @@ pub(crate) fn log_native_switch_debug(entry: Value) {
 
     if let Some(k) = op_key {
         let hook = {
-            let guard = SCOPED_SINK_REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
-            guard.as_ref().and_then(|map| map.get(k).map(|(_, h)| Arc::clone(h)))
+            let guard = SCOPED_SINK_REGISTRY
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .and_then(|map| map.get(k).map(|(_, h)| Arc::clone(h)))
         };
         if let Some(hook) = hook {
             hook(&full_entry);
@@ -564,7 +578,8 @@ pub(crate) fn log_native_switch_debug(entry: Value) {
     let persist = move || {
         let _guard = _guard;
         let file_name = switch_debug_file_for_event(&full_entry.event);
-        if let Err(error) = append_switch_debug_entry(&std::env::temp_dir(), file_name, &full_entry) {
+        if let Err(error) = append_switch_debug_entry(&std::env::temp_dir(), file_name, &full_entry)
+        {
             tracing::warn!(?error, "Could not persist native switch debug entry");
         }
     };
@@ -801,7 +816,10 @@ fn append_switch_debug_entry(
         let opened = open(&path)?;
         files.insert(path.clone(), opened);
     }
-    if files.get(&path).is_some_and(|(_, len)| *len >= MAX_LOG_FILE_BYTES) {
+    if files
+        .get(&path)
+        .is_some_and(|(_, len)| *len >= MAX_LOG_FILE_BYTES)
+    {
         files.remove(&path);
         let rotated_path = root.join(format!("{file_name}.1"));
         let _ = std::fs::rename(&path, &rotated_path);
@@ -820,7 +838,9 @@ fn append_switch_debug_entry(
         Err(error) => {
             // Drop the handle so the next entry reopens the log.
             files.remove(&path);
-            Err(IpcError::internal(format!("write switch debug log: {error}")))
+            Err(IpcError::internal(format!(
+                "write switch debug log: {error}"
+            )))
         }
     }
 }
@@ -896,8 +916,12 @@ async fn log_switch_debug_entry(
 
     if let Some(k) = op_key {
         let hook = {
-            let guard = SCOPED_SINK_REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
-            guard.as_ref().and_then(|map| map.get(k).map(|(_, h)| Arc::clone(h)))
+            let guard = SCOPED_SINK_REGISTRY
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .and_then(|map| map.get(k).map(|(_, h)| Arc::clone(h)))
         };
         if let Some(hook) = hook {
             hook(&entry);
@@ -998,7 +1022,9 @@ pub fn classify_pane_liveness(snapshot: &PaneLivenessSnapshot) -> PaneLivenessVe
         return PaneLivenessVerdict::Unknown;
     }
 
-    let is_slow_execution = snapshot.executing_running_age_ms.is_some_and(|age| age > 250)
+    let is_slow_execution = snapshot
+        .executing_running_age_ms
+        .is_some_and(|age| age > 250)
         || snapshot.write_pending_ms.is_some_and(|ms| ms > 250);
 
     if is_slow_execution {
@@ -1014,9 +1040,12 @@ pub fn classify_pane_liveness(snapshot: &PaneLivenessSnapshot) -> PaneLivenessVe
         .vt_session_id
         .as_deref()
         .or(snapshot.session_id.as_deref());
-    if let (Some(daemon_epoch), Some(vt_epoch), Some(h_sess), Some(v_sess)) =
-        (snapshot.daemon_epoch.as_deref(), snapshot.vt_epoch.as_deref(), hub_session, vt_session)
-    {
+    if let (Some(daemon_epoch), Some(vt_epoch), Some(h_sess), Some(v_sess)) = (
+        snapshot.daemon_epoch.as_deref(),
+        snapshot.vt_epoch.as_deref(),
+        hub_session,
+        vt_session,
+    ) {
         if daemon_epoch == vt_epoch && h_sess == v_sess && !h_sess.is_empty() {
             if let (Some(hub_end), Some(vt_consumed)) =
                 (snapshot.hub_end_sequence, snapshot.vt_consumed_sequence)
@@ -1040,10 +1069,14 @@ pub fn classify_pane_liveness(snapshot: &PaneLivenessSnapshot) -> PaneLivenessVe
         return PaneLivenessVerdict::Unknown;
     }
 
-    if snapshot.write_success == Some(true) && snapshot.presentation_receipt_received != Some(true) {
-        if let (Some(daemon_epoch), Some(vt_epoch), Some(h_sess), Some(v_sess)) =
-            (snapshot.daemon_epoch.as_deref(), snapshot.vt_epoch.as_deref(), hub_session, vt_session)
-        {
+    if snapshot.write_success == Some(true) && snapshot.presentation_receipt_received != Some(true)
+    {
+        if let (Some(daemon_epoch), Some(vt_epoch), Some(h_sess), Some(v_sess)) = (
+            snapshot.daemon_epoch.as_deref(),
+            snapshot.vt_epoch.as_deref(),
+            hub_session,
+            vt_session,
+        ) {
             if daemon_epoch == vt_epoch && h_sess == v_sess && !h_sess.is_empty() {
                 if let (Some(hub_end), Some(vt_consumed)) =
                     (snapshot.hub_end_sequence, snapshot.vt_consumed_sequence)
@@ -1061,10 +1094,12 @@ pub fn classify_pane_liveness(snapshot: &PaneLivenessSnapshot) -> PaneLivenessVe
         .session_id
         .as_ref()
         .is_some_and(|id| !id.trim().is_empty());
-    let no_queued = snapshot.queued_head_age_ms.is_none() && snapshot.queued_count.unwrap_or(0) == 0;
+    let no_queued =
+        snapshot.queued_head_age_ms.is_none() && snapshot.queued_count.unwrap_or(0) == 0;
     let no_executing = snapshot.executing_running_age_ms.is_none();
     let no_write_pending = snapshot.write_pending_ms.is_none();
-    let is_not_stopped = snapshot.suspended == Some(false) && snapshot.kernel_stopped == Some(false);
+    let is_not_stopped =
+        snapshot.suspended == Some(false) && snapshot.kernel_stopped == Some(false);
     let is_not_paused = snapshot.reader_paused == Some(false);
     let is_not_lagged = snapshot.has_unpresented_frames == Some(false);
 
@@ -1099,8 +1134,16 @@ mod tests {
 
     #[test]
     fn traffic_window_writes_one_summary_per_interval_and_only_when_nonzero() {
-        let mut window = TrafficWindow { started_ms: 1_000, ..TrafficWindow::default() };
-        assert!(window.take_summary_if_due(1_000 + TRAFFIC_SUMMARY_INTERVAL_MS).is_none(), "nothing counted");
+        let mut window = TrafficWindow {
+            started_ms: 1_000,
+            ..TrafficWindow::default()
+        };
+        assert!(
+            window
+                .take_summary_if_due(1_000 + TRAFFIC_SUMMARY_INTERVAL_MS)
+                .is_none(),
+            "nothing counted"
+        );
         window.started_ms = 1_000;
         for _ in 0..3 {
             window.add(TrafficKind::Emit, "supervisor_panel_event", 40);
@@ -1108,7 +1151,9 @@ mod tests {
         window.add(TrafficKind::Emit, "terminal_remote_status", 10);
         window.add(TrafficKind::Invoke, "cmd_supervisor_panel", 0);
         window.add(TrafficKind::Invoke, "cmd_supervisor_panel", 0);
-        assert!(window.take_summary_if_due(1_000 + TRAFFIC_SUMMARY_INTERVAL_MS - 1).is_none());
+        assert!(window
+            .take_summary_if_due(1_000 + TRAFFIC_SUMMARY_INTERVAL_MS - 1)
+            .is_none());
         let due = 1_000 + TRAFFIC_SUMMARY_INTERVAL_MS;
         let summary = window.take_summary_if_due(due).expect("a due summary");
         assert_eq!(
@@ -1131,7 +1176,10 @@ mod tests {
                 },
             })
         );
-        assert_eq!(window.started_ms, due, "the next window starts at the flush");
+        assert_eq!(
+            window.started_ms, due,
+            "the next window starts at the flush"
+        );
         assert!(window.emits.is_empty() && window.invokes.is_empty());
     }
 
@@ -1328,10 +1376,12 @@ mod tests {
             Some(invalid.as_path())
         );
         std::fs::write(&invalid, b"sentinel").expect("create non-directory");
-        assert!(
-            append_switch_debug_entry(&invalid, SWITCH_DEBUG_FILE, &serde_json::json!({"event": "test"}))
-                .is_err()
-        );
+        assert!(append_switch_debug_entry(
+            &invalid,
+            SWITCH_DEBUG_FILE,
+            &serde_json::json!({"event": "test"})
+        )
+        .is_err());
         assert_eq!(std::fs::read(&invalid).expect("read sentinel"), b"sentinel");
         root.close().expect("remove owned sink");
     }
@@ -1357,10 +1407,7 @@ mod tests {
             false,
             "terminal.surface.input.gate.unclaimed"
         ));
-        assert!(should_persist_entry(
-            false,
-            "terminal.surface.input.slow"
-        ));
+        assert!(should_persist_entry(false, "terminal.surface.input.slow"));
         assert!(should_persist_entry(
             false,
             "terminal.surface.input.in_flight_slow"
@@ -1377,14 +1424,8 @@ mod tests {
             false,
             "terminal.surface.input.stall.resolved"
         ));
-        assert!(should_persist_entry(
-            false,
-            "app.watchdog.hang_detected"
-        ));
-        assert!(should_persist_entry(
-            false,
-            "app.watchdog.recovered"
-        ));
+        assert!(should_persist_entry(false, "app.watchdog.hang_detected"));
+        assert!(should_persist_entry(false, "app.watchdog.recovered"));
         assert!(should_persist_entry(false, "terminal.render.attach"));
         assert!(should_persist_entry(false, "terminal.render.reattach"));
         assert!(should_persist_entry(false, "terminal.render.redraw"));
@@ -1393,7 +1434,10 @@ mod tests {
         assert!(should_persist_entry(false, "terminal.surface.attach.error"));
         assert!(should_persist_entry(false, "terminal.surface.bounds.error"));
         assert!(should_persist_entry(false, "terminal.surface.bounds.start"));
-        assert!(should_persist_entry(false, "terminal.surface.detach.complete"));
+        assert!(should_persist_entry(
+            false,
+            "terminal.surface.detach.complete"
+        ));
         assert!(should_persist_entry(false, "terminal.surface.cover"));
         assert!(!should_persist_entry(false, "terminal.lifecycle.present"));
     }
@@ -1401,7 +1445,10 @@ mod tests {
     #[test]
     fn release_builds_persist_worktree_and_workspace_navigation() {
         assert!(should_persist_entry(false, "worktree.select.requested"));
-        assert!(should_persist_entry(false, "worktree.ensure.restore-parked"));
+        assert!(should_persist_entry(
+            false,
+            "worktree.ensure.restore-parked"
+        ));
         assert!(should_persist_entry(false, "worktree.refresh.listed"));
         assert!(should_persist_entry(false, "workspace.store.swap"));
         assert!(should_persist_entry(false, "workspace.restore.complete"));
@@ -1419,10 +1466,22 @@ mod tests {
             "message": "free-form error text",
         });
         let sanitized = sanitize_switch_debug_details("worktree.select.requested", &raw);
-        assert_eq!(sanitized.get("currentWorkspaceId").and_then(Value::as_str), Some("lectures"));
-        assert_eq!(sanitized.get("ownerWorkspaceId").and_then(Value::as_str), Some("mahoquot"));
-        assert_eq!(sanitized.get("worktreePath").and_then(Value::as_str), Some("/repo/mahoquot"));
-        assert_eq!(sanitized.get("listedPaths"), Some(&serde_json::json!(["/repo/lectures"])));
+        assert_eq!(
+            sanitized.get("currentWorkspaceId").and_then(Value::as_str),
+            Some("lectures")
+        );
+        assert_eq!(
+            sanitized.get("ownerWorkspaceId").and_then(Value::as_str),
+            Some("mahoquot")
+        );
+        assert_eq!(
+            sanitized.get("worktreePath").and_then(Value::as_str),
+            Some("/repo/mahoquot")
+        );
+        assert_eq!(
+            sanitized.get("listedPaths"),
+            Some(&serde_json::json!(["/repo/lectures"]))
+        );
         assert_eq!(sanitized.get("tabCount").and_then(Value::as_u64), Some(2));
         assert_eq!(sanitized.get("message"), None);
     }
@@ -1442,12 +1501,16 @@ mod tests {
             ..render.clone()
         };
         for entry in [&render, &lifecycle] {
-            append_switch_debug_entry(root.path(), switch_debug_file_for_event(&entry.event), entry)
-                .expect("append");
+            append_switch_debug_entry(
+                root.path(),
+                switch_debug_file_for_event(&entry.event),
+                entry,
+            )
+            .expect("append");
         }
         let main = std::fs::read_to_string(root.path().join(SWITCH_DEBUG_FILE)).expect("main log");
-        let render_log =
-            std::fs::read_to_string(root.path().join(SWITCH_DEBUG_RENDER_FILE)).expect("render log");
+        let render_log = std::fs::read_to_string(root.path().join(SWITCH_DEBUG_RENDER_FILE))
+            .expect("render log");
         assert!(main.contains("worktree.select.requested") && !main.contains("vt_consumed"));
         assert!(render_log.contains("vt_consumed") && !render_log.contains("worktree.select"));
 
@@ -1458,9 +1521,16 @@ mod tests {
         )
         .expect("fill render log");
         append_switch_debug_entry(root.path(), SWITCH_DEBUG_RENDER_FILE, &render).expect("rotate");
-        assert!(root.path().join(format!("{SWITCH_DEBUG_RENDER_FILE}.1")).exists());
-        let main_after = std::fs::read_to_string(root.path().join(SWITCH_DEBUG_FILE)).expect("main log");
-        assert_eq!(main_after, main, "render rotation must not touch the lifecycle log");
+        assert!(root
+            .path()
+            .join(format!("{SWITCH_DEBUG_RENDER_FILE}.1"))
+            .exists());
+        let main_after =
+            std::fs::read_to_string(root.path().join(SWITCH_DEBUG_FILE)).expect("main log");
+        assert_eq!(
+            main_after, main,
+            "render rotation must not touch the lifecycle log"
+        );
         close_cached_switch_debug_files();
         root.close().expect("remove owned sink");
     }
@@ -1542,16 +1612,26 @@ mod pane_liveness_diagnostics_tests {
 
     #[test]
     fn pane_liveness_diagnostics_release_allowlist_filtering() {
-        assert!(is_release_persisted_event("terminal.surface.input.accepted"));
-        assert!(is_release_persisted_event("terminal.surface.input.dispatch"));
-        assert!(is_release_persisted_event("terminal.surface.input.stage.backend_write_start"));
-        assert!(is_release_persisted_event("terminal.surface.input.stage.backend_write"));
+        assert!(is_release_persisted_event(
+            "terminal.surface.input.accepted"
+        ));
+        assert!(is_release_persisted_event(
+            "terminal.surface.input.dispatch"
+        ));
+        assert!(is_release_persisted_event(
+            "terminal.surface.input.stage.backend_write_start"
+        ));
+        assert!(is_release_persisted_event(
+            "terminal.surface.input.stage.backend_write"
+        ));
         assert!(!is_release_persisted_event("terminal.render.vt_consumed"));
         // Per-chunk render receipts are debug-only: a release build must not write one per
         // output chunk, through the allowlist or the terminal.render.* prefix.
         assert!(!should_persist_entry(false, "terminal.render.vt_consumed"));
         assert!(should_persist_entry(true, "terminal.render.vt_consumed"));
-        assert!(is_release_persisted_event("terminal.surface.presentation.receipt"));
+        assert!(is_release_persisted_event(
+            "terminal.surface.presentation.receipt"
+        ));
         assert!(is_release_persisted_event("terminal.surface.presented"));
         assert!(!is_release_persisted_event("project.select"));
         assert!(!is_release_persisted_event("workspace.swap"));
@@ -1602,7 +1682,8 @@ mod pane_liveness_diagnostics_tests {
             wall_time_ms: 1000.0,
             details: serde_json::json!({"operationId": "req-1"}),
         };
-        append_switch_debug_entry(root.path(), SWITCH_DEBUG_FILE, &valid_entry).expect("append within bound");
+        append_switch_debug_entry(root.path(), SWITCH_DEBUG_FILE, &valid_entry)
+            .expect("append within bound");
 
         let oversized_text = "x".repeat(MAX_ENTRY_BYTES + 100);
         let oversized_entry = SwitchDebugEntry {
@@ -1715,23 +1796,53 @@ mod pane_liveness_diagnostics_tests {
             "backendSessionId": "sess-uuid-1",
         });
         let sanitized = sanitize_switch_debug_details("terminal.surface.input.accepted", &raw);
-        assert_eq!(sanitized.get("operationId").and_then(Value::as_str), Some("req-42"));
-        assert_eq!(sanitized.get("backendSessionId").and_then(Value::as_str), Some("sess-uuid-1"));
+        assert_eq!(
+            sanitized.get("operationId").and_then(Value::as_str),
+            Some("req-42")
+        );
+        assert_eq!(
+            sanitized.get("backendSessionId").and_then(Value::as_str),
+            Some("sess-uuid-1")
+        );
         assert_eq!(sanitized.get("text"), None);
-        assert_eq!(sanitized.get("textLength").and_then(Value::as_u64), Some(18));
+        assert_eq!(
+            sanitized.get("textLength").and_then(Value::as_u64),
+            Some(18)
+        );
         assert_eq!(sanitized.get("keyEvent"), None);
-        assert_eq!(sanitized.get("keyEventPresent").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            sanitized.get("keyEventPresent").and_then(Value::as_bool),
+            Some(true)
+        );
         assert_eq!(sanitized.get("clipboard"), None);
-        assert_eq!(sanitized.get("clipboardLength").and_then(Value::as_u64), Some(27));
+        assert_eq!(
+            sanitized.get("clipboardLength").and_then(Value::as_u64),
+            Some(27)
+        );
         assert_eq!(sanitized.get("command"), None);
-        assert_eq!(sanitized.get("commandLength").and_then(Value::as_u64), Some(8));
+        assert_eq!(
+            sanitized.get("commandLength").and_then(Value::as_u64),
+            Some(8)
+        );
         assert_eq!(sanitized.get("preedit"), None);
-        assert_eq!(sanitized.get("preeditLength").and_then(Value::as_u64), Some(11));
-        assert_eq!(sanitized.get("errorCode").and_then(Value::as_str), Some("UNKNOWN_ERROR"));
+        assert_eq!(
+            sanitized.get("preeditLength").and_then(Value::as_u64),
+            Some(11)
+        );
+        assert_eq!(
+            sanitized.get("errorCode").and_then(Value::as_str),
+            Some("UNKNOWN_ERROR")
+        );
         let nested = sanitized.get("nested").and_then(Value::as_object).unwrap();
         assert_eq!(nested.get("command"), None);
-        assert_eq!(nested.get("commandLength").and_then(Value::as_u64), Some(10));
-        assert_eq!(nested.get("operationId").and_then(Value::as_str), Some("nested-req"));
+        assert_eq!(
+            nested.get("commandLength").and_then(Value::as_u64),
+            Some(10)
+        );
+        assert_eq!(
+            nested.get("operationId").and_then(Value::as_str),
+            Some("nested-req")
+        );
     }
 
     #[test]
@@ -1795,7 +1906,6 @@ mod pane_liveness_diagnostics_tests {
         );
     }
 
-
     #[test]
     fn pane_liveness_diagnostics_full_wire_envelope_codec() {
         let legacy_wire = r#"{
@@ -1835,8 +1945,8 @@ mod pane_liveness_diagnostics_tests {
                 "suspensionSource": "unknown"
             }
         }"#;
-        let decoded_new: DaemonResponse =
-            serde_json::from_str(new_wire).expect("decode new DaemonResponse envelope with diagnostics");
+        let decoded_new: DaemonResponse = serde_json::from_str(new_wire)
+            .expect("decode new DaemonResponse envelope with diagnostics");
         match decoded_new {
             DaemonResponse::DescribeSessionOk { session, .. } => {
                 assert_eq!(session.session_id, "new-session-1");
@@ -1848,21 +1958,26 @@ mod pane_liveness_diagnostics_tests {
             _ => panic!("expected DescribeSessionOk"),
         }
 
-        let details = DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
-            session_id: "sess-compat".into(),
-            workspace_id: Some("ws-1".into()),
-            worktree: None,
-            cwd: Some("/path".into()),
-            cols: 80,
-            rows: 24,
-            running: true,
-            start_sequence: Some(1),
-            end_sequence: Some(10),
-            last_output_age_ms: None,
-            suspended: false,
-        });
-        let resp = DaemonResponse::DescribeSessionOk { session: details, daemon_epoch: None };
-        let serialized_wire = serde_json::to_string(&resp).expect("serialize DaemonResponse envelope");
+        let details =
+            DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
+                session_id: "sess-compat".into(),
+                workspace_id: Some("ws-1".into()),
+                worktree: None,
+                cwd: Some("/path".into()),
+                cols: 80,
+                rows: 24,
+                running: true,
+                start_sequence: Some(1),
+                end_sequence: Some(10),
+                last_output_age_ms: None,
+                suspended: false,
+            });
+        let resp = DaemonResponse::DescribeSessionOk {
+            session: details,
+            daemon_epoch: None,
+        };
+        let serialized_wire =
+            serde_json::to_string(&resp).expect("serialize DaemonResponse envelope");
         assert!(!serialized_wire.contains("readerPaused"));
         assert!(!serialized_wire.contains("kernelStopped"));
         assert!(!serialized_wire.contains("registrySuspended"));

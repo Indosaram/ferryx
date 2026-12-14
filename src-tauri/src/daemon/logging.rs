@@ -495,7 +495,10 @@ mod tests {
 
     #[test]
     fn signal_record_names_the_signal() {
-        assert_eq!(signal_record(15), "daemon_signal signal=15 action=shutdown\n");
+        assert_eq!(
+            signal_record(15),
+            "daemon_signal signal=15 action=shutdown\n"
+        );
     }
 
     #[test]

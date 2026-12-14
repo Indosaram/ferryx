@@ -91,7 +91,12 @@ fn ipc_refusal(error: crate::ipc::IpcError) -> Response {
         Some(serde_json::Value::Object(details)) => details,
         _ => serde_json::Map::new(),
     };
-    super::server::machine_error_with_details(status, &error.code.to_string(), &error.message, details)
+    super::server::machine_error_with_details(
+        status,
+        &error.code.to_string(),
+        &error.message,
+        details,
+    )
 }
 
 /// Methods that touch the host's local filesystem or desktop OS shell and must never run remotely.
@@ -291,8 +296,9 @@ pub(super) async fn http_download_attachment(
     let token = query.token;
     let resolved = match crate::ipc::run_blocking(move || {
         let file = crate::daemon::mail_service::cached_attachment(&token)?;
-        let meta = std::fs::metadata(&file)
-            .map_err(|error| crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, error.to_string()))?;
+        let meta = std::fs::metadata(&file).map_err(|error| {
+            crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, error.to_string())
+        })?;
         if meta.len() > MAX_DOWNLOAD_ATTACHMENT_BYTES {
             return Err(crate::ipc::IpcError::new(
                 crate::ipc::IpcErrorCode::InvalidArgument,
@@ -303,8 +309,9 @@ pub(super) async fn http_download_attachment(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "attachment".into());
-        let bytes = std::fs::read(&file)
-            .map_err(|error| crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, error.to_string()))?;
+        let bytes = std::fs::read(&file).map_err(|error| {
+            crate::ipc::IpcError::new(crate::ipc::IpcErrorCode::IoError, error.to_string())
+        })?;
         Ok((bytes, fallback_name))
     })
     .await
@@ -327,10 +334,7 @@ pub(super) async fn http_download_attachment(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    resp_headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Ok(value) = HeaderValue::from_str(&disposition) {
         resp_headers.insert(header::CONTENT_DISPOSITION, value);
     }

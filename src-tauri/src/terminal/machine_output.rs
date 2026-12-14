@@ -184,19 +184,20 @@ impl TerminalOutputHub {
                 // output still uses only the charged receiver installed above.
                 receiver: hub.sender.subscribe(),
             };
-            let history_ranges = super::super::remote::clean_replay(
-                &mut replay,
-                history_ranges,
-                after_sequence,
-            );
+            let history_ranges =
+                super::super::remote::clean_replay(&mut replay, history_ranges, after_sequence);
             // Charge the actual outgoing history, including retained prelude bytes,
             // after cleanup has remapped the ranges. Never estimate from raw ring chunks.
             let range_count = hub.resize_ledger.len().saturating_add(1);
             let range_capacity = range_count.next_power_of_two().max(4);
-            let max_range_bytes = range_capacity.saturating_mul(std::mem::size_of::<HistoryRange>());
+            let max_range_bytes =
+                range_capacity.saturating_mul(std::mem::size_of::<HistoryRange>());
             let permit = charge(
                 &budget,
-                replay.snapshot.history.len()
+                replay
+                    .snapshot
+                    .history
+                    .len()
                     .saturating_add(8 + MACHINE_FRAME_OVERHEAD + max_range_bytes),
             )?;
             Ok(MachineAttachment {
@@ -238,15 +239,23 @@ mod tests {
         hub.publish("full", b"first\x1b[5n\x1b]11;?\x07".to_vec());
         hub.record_resize("full", 120, 40);
         hub.publish("full", b"second\x1b[c\x1b[6n\x1b[?6n\x1b[1;1R".to_vec());
-        let attachment = hub.subscribe_machine("full", None)
-            .expect("session exists").expect("attach admitted");
-        assert_eq!(attachment.snapshot.value.history, b"firstsecond\x1b[6n\x1b[?6n\x1b[1;1R");
+        let attachment = hub
+            .subscribe_machine("full", None)
+            .expect("session exists")
+            .expect("attach admitted");
+        assert_eq!(
+            attachment.snapshot.value.history,
+            b"firstsecond\x1b[6n\x1b[?6n\x1b[1;1R"
+        );
         assert_eq!(attachment.history_ranges.len(), 2);
         let history = &attachment.snapshot.value.history;
         let first = &attachment.history_ranges[0];
         let second = &attachment.history_ranges[1];
         assert_eq!(&history[first.start..first.end], b"first");
-        assert_eq!(&history[second.start..second.end], b"second\x1b[6n\x1b[?6n\x1b[1;1R");
+        assert_eq!(
+            &history[second.start..second.end],
+            b"second\x1b[6n\x1b[?6n\x1b[1;1R"
+        );
         assert_eq!((second.cols, second.rows), (Some(120), Some(40)));
     }
 
@@ -254,20 +263,30 @@ mod tests {
     fn machine_delta_replay_preserves_utf8_boundary_even_with_gap() {
         let hub = TerminalOutputHub::new(4096);
         hub.register_session("delta");
-        let lead = hub.publish("delta", vec![0xe2]).expect("publish lead").sequence;
+        let lead = hub
+            .publish("delta", vec![0xe2])
+            .expect("publish lead")
+            .sequence;
         let tail = b"\x82\xac\x1b[5n";
         hub.publish("delta", tail.to_vec());
         // A cursor older than the retained head still classifies as a delta.
         for after in [lead, 0] {
             if after == 0 {
-                let session = hub.sessions.read().get("delta").cloned().expect("session exists");
+                let session = hub
+                    .sessions
+                    .read()
+                    .get("delta")
+                    .cloned()
+                    .expect("session exists");
                 session.write().replay_gap = Some(super::super::ReplayGap {
                     requested_after_sequence: 0,
                     available_from_sequence: 2,
                 });
             }
-            let attachment = hub.subscribe_machine("delta", Some(after))
-                .expect("session exists").expect("attach admitted");
+            let attachment = hub
+                .subscribe_machine("delta", Some(after))
+                .expect("session exists")
+                .expect("attach admitted");
             if after == lead {
                 assert_eq!(attachment.snapshot.value.history, tail);
                 let mut joined = vec![0xe2];
@@ -282,7 +301,9 @@ mod tests {
 
     #[test]
     fn machine_replay_admission_uses_post_clean_size_at_the_byte_cap() {
-        let overhead = MACHINE_CONTROL_BYTES + 8 + MACHINE_FRAME_OVERHEAD
+        let overhead = MACHINE_CONTROL_BYTES
+            + 8
+            + MACHINE_FRAME_OVERHEAD
             + 4 * std::mem::size_of::<HistoryRange>();
         let payload_limit = MACHINE_OUTPUT_BYTES - overhead;
         let hub = TerminalOutputHub::new(2 * MACHINE_OUTPUT_BYTES);
@@ -291,11 +312,19 @@ mod tests {
         raw.extend_from_slice(&b"\x1b[5n".repeat(8192));
         assert!(raw.len() > MACHINE_OUTPUT_BYTES);
         hub.publish("fits", raw);
-        let attachment = hub.subscribe_machine("fits", None)
-            .expect("session exists").expect("cleaned replay fits exactly");
+        let attachment = hub
+            .subscribe_machine("fits", None)
+            .expect("session exists")
+            .expect("cleaned replay fits exactly");
         assert_eq!(attachment.snapshot.value.history, vec![b'x'; payload_limit]);
         assert_eq!(attachment.receiver.pending_bytes(), MACHINE_OUTPUT_BYTES);
-        assert_eq!(attachment.receiver.try_charge(1).expect_err("cap exhausted"), MachineOutputError::Overflow);
+        assert_eq!(
+            attachment
+                .receiver
+                .try_charge(1)
+                .expect_err("cap exhausted"),
+            MachineOutputError::Overflow
+        );
         drop(attachment.snapshot);
         assert_eq!(attachment.receiver.pending_bytes(), MACHINE_CONTROL_BYTES);
 
@@ -303,22 +332,40 @@ mod tests {
         let mut raw = vec![b'x'; payload_limit + 1];
         raw.extend_from_slice(b"\x1b[5n");
         hub.publish("oversize", raw);
-        assert_eq!(hub.subscribe_machine("oversize", None)
-            .expect("session exists").expect_err("cleaned replay exceeds cap"), MachineOutputError::Overflow);
-        let session = hub.sessions.read().get("oversize").cloned().expect("session exists");
-        assert!(session.read().machine_senders.is_empty(), "refused subscription is removed");
+        assert_eq!(
+            hub.subscribe_machine("oversize", None)
+                .expect("session exists")
+                .expect_err("cleaned replay exceeds cap"),
+            MachineOutputError::Overflow
+        );
+        let session = hub
+            .sessions
+            .read()
+            .get("oversize")
+            .cloned()
+            .expect("session exists");
+        assert!(
+            session.read().machine_senders.is_empty(),
+            "refused subscription is removed"
+        );
     }
 
     #[test]
     fn machine_replay_cap_cannot_be_bypassed_by_a_smaller_recovery_ring() {
         let hub = TerminalOutputHub::new_with_retention(
             1024,
-            super::super::retained_history::RetentionBudget::from_text_capacity(2 * MACHINE_OUTPUT_BYTES),
+            super::super::retained_history::RetentionBudget::from_text_capacity(
+                2 * MACHINE_OUTPUT_BYTES,
+            ),
         );
         hub.register_session("retained");
         hub.publish("retained", vec![b'x'; MACHINE_OUTPUT_BYTES]);
         hub.publish("retained", b"tail\x1b[5n".to_vec());
-        assert_eq!(hub.subscribe_machine("retained", None)
-            .expect("session exists").expect_err("retained replay exceeds cap after cleaning"), MachineOutputError::Overflow);
+        assert_eq!(
+            hub.subscribe_machine("retained", None)
+                .expect("session exists")
+                .expect_err("retained replay exceeds cap after cleaning"),
+            MachineOutputError::Overflow
+        );
     }
 }

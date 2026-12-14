@@ -319,7 +319,10 @@ fn test_s1_dedup_cache_evicts_oldest_and_keeps_newest() {
         "the newest result must be cached"
     );
     assert!(
-        matches!(dedup.check_or_record(1, now), Err(SecurityError::OutcomeUnknown)),
+        matches!(
+            dedup.check_or_record(1, now),
+            Err(SecurityError::OutcomeUnknown)
+        ),
         "the oldest entry is the one evicted"
     );
 }
@@ -336,7 +339,10 @@ fn test_s1_dedup_tracks_in_flight_sequences() {
         Err(SecurityError::RequestInFlight)
     ));
     dedup.record_result(1, b"done".to_vec(), now);
-    assert_eq!(dedup.check_or_record(1, now).unwrap(), Some(b"done".to_vec()));
+    assert_eq!(
+        dedup.check_or_record(1, now).unwrap(),
+        Some(b"done".to_vec())
+    );
 
     assert_eq!(dedup.check_or_record(2, now).unwrap(), None);
     dedup.finish(2);

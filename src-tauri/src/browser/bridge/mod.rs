@@ -57,19 +57,25 @@
 pub mod cdp_order;
 #[cfg(all(
     feature = "desktop",
-    any(test, not(any(target_os = "macos", target_os = "linux", target_os = "windows")))
+    any(
+        test,
+        not(any(target_os = "macos", target_os = "linux", target_os = "windows"))
+    )
 ))]
 pub mod fallback;
 pub mod keys;
-pub mod menu_table;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod macos;
+pub mod menu_table;
 #[cfg(all(feature = "desktop", target_os = "windows"))]
 pub mod windows;
 
-#[cfg(all(feature = "desktop", not(any(target_os = "macos", target_os = "linux", target_os = "windows"))))]
+#[cfg(all(
+    feature = "desktop",
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows"))
+))]
 use fallback as platform;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 use linux as platform;
@@ -99,21 +105,39 @@ pub enum TrustedBridgeKind {
 /// A class (a) request, as parsed from a broker envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustedAction {
-    Download { url: String },
+    Download {
+        url: String,
+    },
     /// `blank` is the anchor's `target="_blank"`; `background` is a middle-click.
-    Link { url: String, modifier: bool, blank: bool, background: bool },
+    Link {
+        url: String,
+        modifier: bool,
+        blank: bool,
+        background: bool,
+    },
     /// A click on a non-web link (mailto:, tel:, an app scheme) for the OS handler.
-    ExternalScheme { url: String },
-    PopupOpen { url: String, handle: String },
+    ExternalScheme {
+        url: String,
+    },
+    PopupOpen {
+        url: String,
+        handle: String,
+    },
     /// The page-world shim is about to call the engine's own window.open for `url` (Windows),
     /// so the native new-window request that follows is a scripted open. Host bookkeeping
     /// only: it opens nothing.
-    ScriptedOpen { url: String },
-    PickReady { token: String },
+    ScriptedOpen {
+        url: String,
+    },
+    PickReady {
+        token: String,
+    },
     PopupSelfClose,
     /// The page's geolocation request failed with PERMISSION_DENIED. `origin` is the requesting
     /// frame's, read by the broker from its own `location` (page script cannot set it).
-    GeolocationDenied { origin: String },
+    GeolocationDenied {
+        origin: String,
+    },
 }
 
 /// Who vouches for a request.
@@ -217,12 +241,50 @@ pub fn normalize_user_initiated_uri(uri: &str) -> Option<String> {
 /// URL outside Ferryx (`microsoft-edge:`), reach system settings (`ms-settings:`) or open
 /// WebView2's internal pages (`edge:`). Mirrored in broker.js `NATIVE_SCHEMES`.
 const DENIED_EXTERNAL_SCHEMES: &[&str] = &[
-    "http", "https", "javascript", "data", "file", "vbscript", "blob", "about", "filesystem",
-    "view-source", "chrome", "chrome-extension", "devtools", "ws", "wss", "ferryx", "tauri",
-    "asset", "ipc", "shell", "ms-msdt", "search-ms", "search", "ms-officecmd", "edge",
-    "ms-appinstaller", "microsoft-edge", "ms-word", "ms-excel", "ms-powerpoint", "hcp", "ms-its",
-    "its", "mk", "ms-cxh", "ms-cxh-full", "ms-settings", "ms-visio", "ms-access", "ms-project",
-    "ms-publisher", "ms-spd", "ms-infopath", "onenote",
+    "http",
+    "https",
+    "javascript",
+    "data",
+    "file",
+    "vbscript",
+    "blob",
+    "about",
+    "filesystem",
+    "view-source",
+    "chrome",
+    "chrome-extension",
+    "devtools",
+    "ws",
+    "wss",
+    "ferryx",
+    "tauri",
+    "asset",
+    "ipc",
+    "shell",
+    "ms-msdt",
+    "search-ms",
+    "search",
+    "ms-officecmd",
+    "edge",
+    "ms-appinstaller",
+    "microsoft-edge",
+    "ms-word",
+    "ms-excel",
+    "ms-powerpoint",
+    "hcp",
+    "ms-its",
+    "its",
+    "mk",
+    "ms-cxh",
+    "ms-cxh-full",
+    "ms-settings",
+    "ms-visio",
+    "ms-access",
+    "ms-project",
+    "ms-publisher",
+    "ms-spd",
+    "ms-infopath",
+    "onenote",
 ];
 
 /// Validates a link meant for the OS scheme handler (mailto:, tel:, sms:, slack://, ...).
@@ -273,7 +335,10 @@ pub fn parse_envelope(raw: &str) -> Result<TrustedAction, EnvelopeError> {
         }),
         "externalScheme" => Ok(TrustedAction::ExternalScheme {
             url: validate_external_scheme_url(
-                envelope.url.as_deref().ok_or(EnvelopeError::Missing("url"))?,
+                envelope
+                    .url
+                    .as_deref()
+                    .ok_or(EnvelopeError::Missing("url"))?,
             )?,
         }),
         "popupOpen" => {
@@ -304,17 +369,35 @@ pub fn parse_envelope(raw: &str) -> Result<TrustedAction, EnvelopeError> {
 /// What the host does once a request is admitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeEmit {
-    Download { url: String },
-    Link { url: String, modifier: bool, blank: bool, background: bool },
+    Download {
+        url: String,
+    },
+    Link {
+        url: String,
+        modifier: bool,
+        blank: bool,
+        background: bool,
+    },
     /// Offer `url` to the OS scheme handler; only ever sent as NeedsConfirmation.
-    ExternalScheme { url: String },
+    ExternalScheme {
+        url: String,
+    },
     /// Navigate the sending tab itself; the page could already do that on its own.
-    NavigateInTab { url: String },
-    PopupOpen { url: String, handle: String },
-    ElementPicked { token: String },
+    NavigateInTab {
+        url: String,
+    },
+    PopupOpen {
+        url: String,
+        handle: String,
+    },
+    ElementPicked {
+        token: String,
+    },
     CloseSelf,
     /// Tell the user the OS refused location to `origin` (macOS: no location delegate).
-    GeolocationRefused { origin: String },
+    GeolocationRefused {
+        origin: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,8 +478,7 @@ pub enum NewWindowDecision {
 /// broker intent; the caller drops whichever of the two arrives second (see
 /// `BrowserManager::claim_native_popup`), so one click opens one tab.
 pub fn new_window_policy(kind: TrustedBridgeKind, url: &str, attested: bool) -> NewWindowDecision {
-    let http = url::Url::parse(url)
-        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
+    let http = url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
     match kind {
         _ if attested && http => NewWindowDecision::OfferTab,
         TrustedBridgeKind::Isolated => NewWindowDecision::Deny,
@@ -432,9 +514,9 @@ pub fn admit(
     kind: TrustedBridgeKind,
     ctx: &AdmitCtx<'_>,
 ) -> Decision {
-    let isolated =
-        kind == TrustedBridgeKind::Isolated && attestation == Attestation::IsolatedWorld;
-    let native = |url: &str| attestation == Attestation::NativeUserInitiated && ctx.natively_attested(url);
+    let isolated = kind == TrustedBridgeKind::Isolated && attestation == Attestation::IsolatedWorld;
+    let native =
+        |url: &str| attestation == Attestation::NativeUserInitiated && ctx.natively_attested(url);
     match action {
         TrustedAction::Download { url } => {
             if isolated || native(&url) {
@@ -443,9 +525,19 @@ pub fn admit(
                 Decision::NeedsConfirmation(BridgeEmit::Download { url })
             }
         }
-        TrustedAction::Link { url, modifier, blank, background } => {
+        TrustedAction::Link {
+            url,
+            modifier,
+            blank,
+            background,
+        } => {
             if isolated || native(&url) {
-                Decision::Emit(BridgeEmit::Link { url, modifier, blank, background })
+                Decision::Emit(BridgeEmit::Link {
+                    url,
+                    modifier,
+                    blank,
+                    background,
+                })
             } else {
                 Decision::Downgrade(BridgeEmit::NavigateInTab { url })
             }

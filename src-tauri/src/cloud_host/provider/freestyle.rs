@@ -137,9 +137,9 @@ impl FreestyleProvider {
     }
 
     fn token(&self) -> Result<&str, SandboxError> {
-        self.token.as_deref().ok_or_else(|| {
-            config("missing_token", "no Freestyle key: set FREESTYLE_API_KEY")
-        })
+        self.token
+            .as_deref()
+            .ok_or_else(|| config("missing_token", "no Freestyle key: set FREESTYLE_API_KEY"))
     }
 
     async fn send(
@@ -149,14 +149,23 @@ impl FreestyleProvider {
         body: Option<Value>,
     ) -> Result<(u16, String), SandboxError> {
         let token = self.token()?;
-        let mut request =
-            self.client.request(method, url).bearer_auth(token).timeout(CONTROL_TIMEOUT);
+        let mut request = self
+            .client
+            .request(method, url)
+            .bearer_auth(token)
+            .timeout(CONTROL_TIMEOUT);
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request.send().await.map_err(|error| transport_error(&error))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| transport_error(&error))?;
         let status = response.status().as_u16();
-        let text = response.text().await.map_err(|error| transport_error(&error))?;
+        let text = response
+            .text()
+            .await
+            .map_err(|error| transport_error(&error))?;
         Ok((status, text))
     }
 
@@ -189,8 +198,7 @@ impl FreestyleProvider {
             .vms
             .into_iter()
             .find(|vm| {
-                vm.metadata.get(METADATA_IDEMPOTENCY).map(String::as_str)
-                    == Some(metadata_key(key))
+                vm.metadata.get(METADATA_IDEMPOTENCY).map(String::as_str) == Some(metadata_key(key))
             })
             .map(|vm| vm.id))
     }
@@ -235,7 +243,9 @@ impl SandboxProvider for FreestyleProvider {
             return Ok(sandbox_id);
         }
         let url = format!("{API_BASE}/v5/vms");
-        let (status, text) = self.send(reqwest::Method::POST, &url, Some(create_body(&request))).await?;
+        let (status, text) = self
+            .send(reqwest::Method::POST, &url, Some(create_body(&request)))
+            .await?;
         match status {
             200 | 201 => {
                 let created: VmBody = parse_json(&text, "create")?;
@@ -256,7 +266,10 @@ impl SandboxProvider for FreestyleProvider {
 
     async fn get(&self, sandbox_id: &str) -> Result<SandboxInfo, SandboxError> {
         let vm = self.vm(sandbox_id).await?;
-        Ok(SandboxInfo { state: map_state(vm.state.as_deref()), error: None })
+        Ok(SandboxInfo {
+            state: map_state(vm.state.as_deref()),
+            error: None,
+        })
     }
 
     async fn stop(&self, sandbox_id: &str) -> Result<(), SandboxError> {
@@ -269,7 +282,10 @@ impl SandboxProvider for FreestyleProvider {
         // Pausing a VM that is already not running is what the caller asked for.
         if status == 409 {
             let info = self.get(sandbox_id).await?;
-            if matches!(info.state, SandboxState::Stopped | SandboxState::Provisioning) {
+            if matches!(
+                info.state,
+                SandboxState::Stopped | SandboxState::Provisioning
+            ) {
                 return Ok(());
             }
         }
@@ -383,7 +399,10 @@ impl SandboxProvider for FreestyleProvider {
                 ErrorKind::Conflict,
                 PROVIDER,
                 "ssh_needs_running",
-                format!("VM {sandbox_id} is {}; start it before asking for an ssh target", info.state),
+                format!(
+                    "VM {sandbox_id} is {}; start it before asking for an ssh target",
+                    info.state
+                ),
             ));
         }
         let vm = self.vm(sandbox_id).await?;
@@ -396,8 +415,9 @@ impl SandboxProvider for FreestyleProvider {
         let mut offset = 0usize;
         // The orphan scan walks the whole account, bounded so a mover cannot loop forever.
         for _ in 0..MAX_LIST_PAGES {
-            let mut url = url::Url::parse(&format!("{API_BASE}/v5/vms"))
-                .map_err(|error| config("bad_url", format!("could not build the list URL: {error}")))?;
+            let mut url = url::Url::parse(&format!("{API_BASE}/v5/vms")).map_err(|error| {
+                config("bad_url", format!("could not build the list URL: {error}"))
+            })?;
             {
                 let mut query = url.query_pairs_mut();
                 query.append_pair("limit", &LIST_PAGE.to_string());
@@ -447,23 +467,41 @@ impl FreestyleProvider {
     /// A short-lived identity that may exec on this one VM, and a token for it. The SDK deletes
     /// the identity to revoke both, which is what [`FreestyleProvider::revoke_ssh_access`] does.
     async fn mint_ssh_token(&self, vm_id: &str) -> Result<String, SandboxError> {
-        let (status, body) =
-            self.send(reqwest::Method::POST, &format!("{API_BASE}/v5/identities"), Some(json!({})))
-                .await?;
+        let (status, body) = self
+            .send(
+                reqwest::Method::POST,
+                &format!("{API_BASE}/v5/identities"),
+                Some(json!({})),
+            )
+            .await?;
         if status != 200 {
             return Err(status_error(status, &body, "ssh_target"));
         }
         let identity: IdentityBody = parse_json(&body, "ssh_target")?;
-        let grant = format!("{API_BASE}/v5/identities/{}/permissions/vm", encode_path(&identity.id));
-        let (status, body) = self.send(reqwest::Method::POST, &grant, Some(json!({ "vmId": vm_id }))).await?;
+        let grant = format!(
+            "{API_BASE}/v5/identities/{}/permissions/vm",
+            encode_path(&identity.id)
+        );
+        let (status, body) = self
+            .send(
+                reqwest::Method::POST,
+                &grant,
+                Some(json!({ "vmId": vm_id })),
+            )
+            .await?;
         if status != 200 {
             return Err(status_error(status, &body, "ssh_target"));
         }
-        let tokens = format!("{API_BASE}/v5/identities/{}/tokens", encode_path(&identity.id));
+        let tokens = format!(
+            "{API_BASE}/v5/identities/{}/tokens",
+            encode_path(&identity.id)
+        );
         // The OpenAPI says `null` is accepted here, but the service answers
         // `422 invalid type: null, expected struct CreateAccessTokenOptions` (measured live
         // 2026-11-21), so the empty options table is what it actually takes.
-        let (status, body) = self.send(reqwest::Method::POST, &tokens, Some(json!({}))).await?;
+        let (status, body) = self
+            .send(reqwest::Method::POST, &tokens, Some(json!({})))
+            .await?;
         if status != 200 {
             return Err(status_error(status, &body, "ssh_target"));
         }
@@ -533,7 +571,10 @@ impl EnvStore {
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
         Self {
             root: home.map(|home| {
-                PathBuf::from(home).join(STATE_DIR).join(ENV_DIR).join(ENV_SUBDIR)
+                PathBuf::from(home)
+                    .join(STATE_DIR)
+                    .join(ENV_DIR)
+                    .join(ENV_SUBDIR)
             }),
         }
     }
@@ -590,11 +631,7 @@ impl EnvStore {
     /// Record the env this create asked for, replacing what an earlier create of the same sandbox
     /// wrote. An empty env still writes a record: "created with no env" is a known answer, and
     /// `load` must not confuse it with "never created here".
-    fn save(
-        &self,
-        sandbox_id: &str,
-        env: &BTreeMap<String, String>,
-    ) -> Result<(), SandboxError> {
+    fn save(&self, sandbox_id: &str, env: &BTreeMap<String, String>) -> Result<(), SandboxError> {
         let path = self.path(sandbox_id)?;
         let record = EnvRecord {
             version: ENV_VERSION,
@@ -609,12 +646,15 @@ impl EnvStore {
                 format!("cannot serialize the create env for {sandbox_id}: {error}"),
             )
         })?;
-        write_private_atomically(&path, &bytes).map_err(|error| self.io_error("write", &path, &error))
+        write_private_atomically(&path, &bytes)
+            .map_err(|error| self.io_error("write", &path, &error))
     }
 
     /// Forget a sandbox's env, e.g. once the VM is deleted. Absent is fine.
     fn remove(&self, sandbox_id: &str) {
-        let Ok(path) = self.path(sandbox_id) else { return };
+        let Ok(path) = self.path(sandbox_id) else {
+            return;
+        };
         let _ = std::fs::remove_file(path);
     }
 
@@ -639,7 +679,10 @@ impl EnvStore {
             ErrorKind::Fatal,
             PROVIDER,
             "env_record_io",
-            format!("cannot {verb} the create env record {}: {error}", path.display()),
+            format!(
+                "cannot {verb} the create env record {}: {error}",
+                path.display()
+            ),
         )
     }
 }
@@ -649,9 +692,15 @@ impl EnvStore {
 fn write_private_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the env record has no parent directory")
-    })?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the env record has no parent directory",
+            )
+        })?;
     std::fs::create_dir_all(parent)?;
     // `~/.ferryx` holds the daemon's secrets, and `env` may hold a slot token: owner-only.
     let _ = restrict(parent, 0o700);
@@ -693,11 +742,7 @@ fn restrict(_path: &Path, _mode: u32) -> std::io::Result<()> {
 }
 
 /// The `exec-await` body: the command, its deadline, and the create env it must run with.
-fn exec_body(
-    command: &str,
-    timeout_seconds: u64,
-    env: &BTreeMap<String, String>,
-) -> Value {
+fn exec_body(command: &str, timeout_seconds: u64, env: &BTreeMap<String, String>) -> Value {
     let mut body = json!({
         "command": command,
         "timeoutMs": timeout_seconds.saturating_mul(1000),
@@ -886,7 +931,12 @@ fn rfc3339_millis(text: &str) -> Option<i64> {
 }
 
 fn timed_out() -> ExecResult {
-    ExecResult { exit_code: None, stdout: String::new(), stderr: String::new(), timed_out: true }
+    ExecResult {
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        timed_out: true,
+    }
 }
 
 fn config(code: impl Into<String>, message: impl Into<String>) -> SandboxError {
@@ -913,7 +963,12 @@ fn status_error(status: u16, body: &str, call: &str) -> SandboxError {
         429 | 500..=599 => ErrorKind::Retryable,
         _ => ErrorKind::Fatal,
     };
-    SandboxError::new(kind, PROVIDER, code, format!("{call}: HTTP {status}: {detail}"))
+    SandboxError::new(
+        kind,
+        PROVIDER,
+        code,
+        format!("{call}: HTTP {status}: {detail}"),
+    )
 }
 
 fn transport_error(error: &reqwest::Error) -> SandboxError {
@@ -923,14 +978,20 @@ fn transport_error(error: &reqwest::Error) -> SandboxError {
         ErrorKind::Fatal
     };
     // Never include the request: the header carries the key and the URL names the VM.
-    SandboxError::new(kind, PROVIDER, "transport", format!("request failed: {error}"))
+    SandboxError::new(
+        kind,
+        PROVIDER,
+        "transport",
+        format!("request failed: {error}"),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const CREATE: &str = include_str!("../../../tests/fixtures/cloud_host/freestyle/create_201.json");
+    const CREATE: &str =
+        include_str!("../../../tests/fixtures/cloud_host/freestyle/create_201.json");
     const GET_RUNNING: &str =
         include_str!("../../../tests/fixtures/cloud_host/freestyle/get_running.json");
     const GET_PAUSED: &str =
@@ -952,8 +1013,14 @@ mod tests {
         let created: VmBody = parse_json(CREATE, "create").unwrap();
         assert_eq!(created.id, "vm-fixture-0001");
         assert_eq!(created.slug.as_deref(), Some("fx-t8-fixture"));
-        assert_eq!(created.metadata.get("fx").map(String::as_str), Some("t8-fixture"));
-        assert_eq!(map_state(created.state.as_deref()), SandboxState::Provisioning);
+        assert_eq!(
+            created.metadata.get("fx").map(String::as_str),
+            Some("t8-fixture")
+        );
+        assert_eq!(
+            map_state(created.state.as_deref()),
+            SandboxState::Provisioning
+        );
     }
 
     #[test]
@@ -1002,7 +1069,10 @@ mod tests {
     #[test]
     fn a_live_running_vm_carries_its_creation_time() {
         let vm: VmBody = parse_json(GET_RUNNING, "get").unwrap();
-        assert_eq!(vm.created_at.as_deref().and_then(rfc3339_millis), Some(1_767_225_600_000));
+        assert_eq!(
+            vm.created_at.as_deref().and_then(rfc3339_millis),
+            Some(1_767_225_600_000)
+        );
     }
 
     #[test]
@@ -1017,7 +1087,10 @@ mod tests {
     fn a_timeout_killed_command_has_no_exit_code() {
         let parsed: ExecResponse = parse_json(EXEC_TIMEOUT, "exec").unwrap();
         assert_eq!(parsed.status_code, None);
-        assert!(parsed.status_code.is_none(), "statusCode null is the guest's kill at the deadline");
+        assert!(
+            parsed.status_code.is_none(),
+            "statusCode null is the guest's kill at the deadline"
+        );
     }
 
     #[test]
@@ -1035,10 +1108,19 @@ mod tests {
         assert_eq!(gone.kind, ErrorKind::NotFound);
         assert_eq!(gone.provider_code, "NOT_FOUND");
         assert!(gone.message.contains("not found"));
-        assert_eq!(status_error(409, r#"{"code":"CONFLICT"}"#, "create").kind, ErrorKind::Conflict);
-        assert_eq!(status_error(429, r#"{"code":"LIMIT_EXCEEDED"}"#, "create").kind, ErrorKind::Retryable);
+        assert_eq!(
+            status_error(409, r#"{"code":"CONFLICT"}"#, "create").kind,
+            ErrorKind::Conflict
+        );
+        assert_eq!(
+            status_error(429, r#"{"code":"LIMIT_EXCEEDED"}"#, "create").kind,
+            ErrorKind::Retryable
+        );
         assert_eq!(status_error(503, "{}", "list").kind, ErrorKind::Retryable);
-        assert_eq!(status_error(400, r#"{"code":"BAD_REQUEST"}"#, "create").kind, ErrorKind::Fatal);
+        assert_eq!(
+            status_error(400, r#"{"code":"BAD_REQUEST"}"#, "create").kind,
+            ErrorKind::Fatal
+        );
     }
 
     #[test]
@@ -1079,7 +1161,10 @@ mod tests {
         assert_eq!(truncated, format!("{}é", "a".repeat(60)));
         assert_eq!(truncated.len(), 62);
         assert!(truncated.len() <= METADATA_KEY_MAX);
-        assert!(key.starts_with(truncated), "the marker is a prefix of the key");
+        assert!(
+            key.starts_with(truncated),
+            "the marker is a prefix of the key"
+        );
         // Truncation is deterministic, so a retry finds the same VM.
         assert_eq!(metadata_key(&key), metadata_key(&key));
 
@@ -1119,7 +1204,10 @@ mod tests {
         };
         let body = create_body(&request);
         // 60 ASCII + one `é` is the longest char-boundary cut under the 63-byte cap.
-        assert_eq!(body["metadata"]["fx"], json!(format!("{}é", "a".repeat(60))));
+        assert_eq!(
+            body["metadata"]["fx"],
+            json!(format!("{}é", "a".repeat(60)))
+        );
         assert!(body["metadata"]["fx"].as_str().unwrap().len() <= METADATA_KEY_MAX);
     }
 
@@ -1130,25 +1218,41 @@ mod tests {
         env.insert("FX_TOKEN".to_string(), "redacted".to_string());
 
         {
-            let first_run = FreestyleProvider::with_env_store(None, EnvStore {
-                root: Some(root.path().join(ENV_SUBDIR)),
-            });
-            first_run.env.save("vm-fixture-0001", &env).expect("record the create env");
+            let first_run = FreestyleProvider::with_env_store(
+                None,
+                EnvStore {
+                    root: Some(root.path().join(ENV_SUBDIR)),
+                },
+            );
+            first_run
+                .env
+                .save("vm-fixture-0001", &env)
+                .expect("record the create env");
         }
 
         // A second provider instance stands in for the control plane after a restart: the new
         // process never ran this create, and must still find the env on disk.
-        let after_restart = FreestyleProvider::with_env_store(None, EnvStore {
-            root: Some(root.path().join(ENV_SUBDIR)),
-        });
-        let read_back = after_restart.create_env("vm-fixture-0001").expect("env survived");
-        assert_eq!(read_back.get("FX_TOKEN").map(String::as_str), Some("redacted"));
+        let after_restart = FreestyleProvider::with_env_store(
+            None,
+            EnvStore {
+                root: Some(root.path().join(ENV_SUBDIR)),
+            },
+        );
+        let read_back = after_restart
+            .create_env("vm-fixture-0001")
+            .expect("env survived");
+        assert_eq!(
+            read_back.get("FX_TOKEN").map(String::as_str),
+            Some("redacted")
+        );
         let body = exec_body("omo host ensure", 30, &read_back);
         assert_eq!(body["env"]["FX_TOKEN"], json!("redacted"));
         assert_eq!(body["timeoutMs"], json!(30_000));
 
         // A sandbox this Mac has no record for is refused, never exec'd with an empty env.
-        let error = after_restart.create_env("vm-unknown").expect_err("no record");
+        let error = after_restart
+            .create_env("vm-unknown")
+            .expect_err("no record");
         assert_eq!(error.kind, ErrorKind::Config);
         assert_eq!(error.provider_code, "env_unavailable");
 
@@ -1160,11 +1264,19 @@ mod tests {
     #[test]
     fn a_create_that_asks_for_no_env_still_records_one() {
         let root = tempfile::tempdir().expect("a temp env root");
-        let store = EnvStore { root: Some(root.path().join(ENV_SUBDIR)) };
+        let store = EnvStore {
+            root: Some(root.path().join(ENV_SUBDIR)),
+        };
         let provider = FreestyleProvider::with_env_store(None, store.clone());
-        provider.env.save("vm-fixture-0002", &BTreeMap::new()).expect("record empty env");
+        provider
+            .env
+            .save("vm-fixture-0002", &BTreeMap::new())
+            .expect("record empty env");
         // "Created with no env" is a known answer, not a missing record.
-        assert_eq!(provider.create_env("vm-fixture-0002").expect("known").len(), 0);
+        assert_eq!(
+            provider.create_env("vm-fixture-0002").expect("known").len(),
+            0
+        );
         assert_eq!(exec_body("true", 5, &BTreeMap::new()).get("env"), None);
     }
 
@@ -1172,7 +1284,9 @@ mod tests {
     fn an_env_record_is_owner_only() {
         let root = tempfile::tempdir().expect("a temp env root");
         let dir = root.path().join(ENV_SUBDIR);
-        let store = EnvStore { root: Some(dir.clone()) };
+        let store = EnvStore {
+            root: Some(dir.clone()),
+        };
         let mut env = BTreeMap::new();
         env.insert("FX_TOKEN".to_string(), "redacted".to_string());
         store.save("vm-fixture-0003", &env).expect("save");
@@ -1180,12 +1294,23 @@ mod tests {
         // Hex names: nothing outside `[0-9a-f]` can appear, so a sandbox id cannot walk out.
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         assert!(name.ends_with(".json"), "{name}");
-        assert!(name[..name.len() - 5].bytes().all(|byte| byte.is_ascii_hexdigit()), "{name}");
+        assert!(
+            name[..name.len() - 5]
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit()),
+            "{name}"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
         }
     }
 
@@ -1194,7 +1319,9 @@ mod tests {
         let root = tempfile::tempdir().expect("a temp env root");
         let dir = root.path().join(ENV_SUBDIR);
         std::fs::create_dir_all(&dir).unwrap();
-        let store = EnvStore { root: Some(dir.clone()) };
+        let store = EnvStore {
+            root: Some(dir.clone()),
+        };
         let path = store.path("vm-fixture-0004").expect("a path");
         std::fs::write(
             &path,

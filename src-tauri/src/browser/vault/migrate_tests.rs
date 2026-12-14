@@ -78,7 +78,12 @@ fn migrated_backups(dir: &Path) -> Vec<std::path::PathBuf> {
     std::fs::read_dir(dir)
         .unwrap()
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("vault.json.migrated-"))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("vault.json.migrated-")
+        })
         .map(|entry| entry.path())
         .collect()
 }
@@ -96,13 +101,19 @@ fn fifty_item_legacy_vault_migrates_through_the_broker_with_one_presence_and_rea
     let broker = TestBroker::start_with(home.path(), vec![Ok(PresenceMethod::Scripted); 51]);
 
     // When: first-open migration runs
-    let outcome =
-        open_or_migrate_with_owner(legacy_dir.path(), Box::new(broker.clone()), &legacy_keystore)
-            .expect("migration succeeds");
+    let outcome = open_or_migrate_with_owner(
+        legacy_dir.path(),
+        Box::new(broker.clone()),
+        &legacy_keystore,
+    )
+    .expect("migration succeeds");
 
     // Then: one owner import stored all 50, vault.json is backed up 0400, the key is kept
     let backup_path = match outcome.status {
-        MigrationStatus::Migrated { migrated_count, backup_path } => {
+        MigrationStatus::Migrated {
+            migrated_count,
+            backup_path,
+        } => {
             assert_eq!(migrated_count, 50);
             backup_path
         }
@@ -113,20 +124,33 @@ fn fifty_item_legacy_vault_migrates_through_the_broker_with_one_presence_and_rea
     assert_eq!(listed.len(), 50);
     for item in &expected {
         assert!(
-            listed.iter().any(|l| l.origin == item.origin && l.username == item.username),
+            listed
+                .iter()
+                .any(|l| l.origin == item.origin && l.username == item.username),
             "{} is missing after migration",
             item.id
         );
     }
-    assert!(!legacy_path.exists(), "vault.json must be renamed after verification");
+    assert!(
+        !legacy_path.exists(),
+        "vault.json must be renamed after verification"
+    );
     assert_eq!(std::fs::read(&backup_path).unwrap(), original_bytes);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&backup_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o400, "renamed backup must be mode 0400 on unix");
     }
-    assert_eq!(legacy_keystore.slots.lock().len(), 1, "legacy keystore key must never be deleted");
+    assert_eq!(
+        legacy_keystore.slots.lock().len(),
+        1,
+        "legacy keystore key must never be deleted"
+    );
 
     // Passwords round-trip through the broker's presence-gated reveal, using the 50 approvals
     // the import did not spend.
@@ -144,9 +168,12 @@ fn fifty_item_legacy_vault_migrates_through_the_broker_with_one_presence_and_rea
     }
 
     // Reopening finds no legacy file and imports nothing again
-    let second =
-        open_or_migrate_with_owner(legacy_dir.path(), Box::new(broker.clone()), &legacy_keystore)
-            .expect("reopen succeeds");
+    let second = open_or_migrate_with_owner(
+        legacy_dir.path(),
+        Box::new(broker.clone()),
+        &legacy_keystore,
+    )
+    .expect("reopen succeeds");
     assert_eq!(second.status, MigrationStatus::NoLegacyStore);
     assert_eq!(second.store.list(None).len(), 50);
 }
@@ -161,29 +188,43 @@ fn corrupted_record_in_legacy_vault_sends_nothing_to_the_broker_and_keeps_legacy
     let mut json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&legacy_path).unwrap()).unwrap();
     let corrupted_id = json["items"][24]["id"].as_str().unwrap().to_owned();
-    let byte = json["items"][24]["record"]["ciphertext"][0].as_u64().unwrap();
+    let byte = json["items"][24]["record"]["ciphertext"][0]
+        .as_u64()
+        .unwrap();
     json["items"][24]["record"]["ciphertext"][0] = serde_json::json!((byte + 1) % 256);
     let corrupted_bytes = serde_json::to_vec_pretty(&json).unwrap();
     std::fs::write(&legacy_path, &corrupted_bytes).unwrap();
     let broker = TestBroker::start(home.path());
 
-    let outcome =
-        open_or_migrate_with_owner(legacy_dir.path(), Box::new(broker.clone()), &legacy_keystore)
-            .expect("aborts into legacy fallback");
+    let outcome = open_or_migrate_with_owner(
+        legacy_dir.path(),
+        Box::new(broker.clone()),
+        &legacy_keystore,
+    )
+    .expect("aborts into legacy fallback");
 
     match &outcome.status {
         MigrationStatus::Failed { code, .. } => assert_eq!(*code, MIGRATION_FAILED),
         other => panic!("expected MigrationStatus::Failed, got {other:?}"),
     }
-    assert!(!outcome.store.is_unified(), "legacy fallback store must stay active");
+    assert!(
+        !outcome.store.is_unified(),
+        "legacy fallback store must stay active"
+    );
     assert_eq!(std::fs::read(&legacy_path).unwrap(), corrupted_bytes);
     assert!(migrated_backups(legacy_dir.path()).is_empty());
-    assert!(broker.store().list(None).is_empty(), "nothing may reach the broker");
+    assert!(
+        broker.store().list(None).is_empty(),
+        "nothing may reach the broker"
+    );
 
     assert_eq!(outcome.store.list(None).len(), 49);
     for item in &expected {
         if item.id == corrupted_id {
-            assert!(matches!(outcome.store.credential(&item.id), Err(VaultError::Corrupted(_))));
+            assert!(matches!(
+                outcome.store.credential(&item.id),
+                Err(VaultError::Corrupted(_))
+            ));
         } else {
             let cred = outcome.store.credential(&item.id).unwrap();
             assert_eq!(cred.username.as_str(), item.username);
@@ -204,22 +245,37 @@ fn denied_presence_keeps_the_legacy_store_and_a_retry_imports_without_duplicates
         vec![Err(PresenceError::Denied), Ok(PresenceMethod::Scripted)],
     );
 
-    let first =
-        open_or_migrate_with_owner(legacy_dir.path(), Box::new(broker.clone()), &legacy_keystore)
-            .expect("denial falls back");
+    let first = open_or_migrate_with_owner(
+        legacy_dir.path(),
+        Box::new(broker.clone()),
+        &legacy_keystore,
+    )
+    .expect("denial falls back");
     match &first.status {
         MigrationStatus::Failed { code, .. } => assert_eq!(*code, MIGRATION_FAILED),
         other => panic!("expected Failed, got {other:?}"),
     }
     assert!(!first.store.is_unified());
     assert!(legacy_dir.path().join(STORE_FILE).exists());
-    assert!(broker.store().list(None).is_empty(), "a refused import writes nothing");
+    assert!(
+        broker.store().list(None).is_empty(),
+        "a refused import writes nothing"
+    );
 
     // The retry migrates every login exactly once.
-    let second =
-        open_or_migrate_with_owner(legacy_dir.path(), Box::new(broker.clone()), &legacy_keystore)
-            .expect("retry migrates");
-    assert!(matches!(second.status, MigrationStatus::Migrated { migrated_count: 50, .. }));
+    let second = open_or_migrate_with_owner(
+        legacy_dir.path(),
+        Box::new(broker.clone()),
+        &legacy_keystore,
+    )
+    .expect("retry migrates");
+    assert!(matches!(
+        second.status,
+        MigrationStatus::Migrated {
+            migrated_count: 50,
+            ..
+        }
+    ));
     assert_eq!(second.store.list(None).len(), 50);
 }
 
@@ -230,13 +286,18 @@ fn broker_store_supports_crud_exact_origin_matching_and_needs_no_key_in_this_pro
     let store = broker.store();
     assert!(store.is_unified());
     let origin = canonicalize_origin("https://example.com").unwrap();
-    assert_eq!(store.classify(&origin, "alice", "pw-1").unwrap(), SaveKind::New);
+    assert_eq!(
+        store.classify(&origin, "alice", "pw-1").unwrap(),
+        SaveKind::New
+    );
 
     let saved = store.save("https://example.com", "alice", "pw-1").unwrap();
     // Metadata alone cannot tell an unchanged password: classification never reveals.
     assert_eq!(
         store.classify(&origin, "alice", "pw-2").unwrap(),
-        SaveKind::Update { id: saved.id.clone() }
+        SaveKind::Update {
+            id: saved.id.clone()
+        }
     );
     assert_eq!(store.matches("https://example.com/login?next=/").len(), 1);
     assert!(store.matches("http://example.com/login").is_empty());
@@ -244,16 +305,28 @@ fn broker_store_supports_crud_exact_origin_matching_and_needs_no_key_in_this_pro
 
     let renamed = store.update(&saved.id, "alice2", None).unwrap();
     assert_eq!(renamed.username, "alice2");
-    assert_eq!(store.credential(&saved.id).unwrap().password.as_str(), "pw-1");
+    assert_eq!(
+        store.credential(&saved.id).unwrap().password.as_str(),
+        "pw-1"
+    );
 
     let updated = store.save("https://example.com", "alice2", "pw-2").unwrap();
     assert_eq!(updated.id, saved.id);
-    assert!(updated.updated_at > saved.updated_at, "newer writes sort first");
-    assert_eq!(store.credential(&saved.id).unwrap().password.as_str(), "pw-2");
+    assert!(
+        updated.updated_at > saved.updated_at,
+        "newer writes sort first"
+    );
+    assert_eq!(
+        store.credential(&saved.id).unwrap().password.as_str(),
+        "pw-2"
+    );
 
     assert_eq!(store.list(Some("alice2")).len(), 1);
     store.delete(&saved.id).unwrap();
-    assert!(matches!(store.credential(&saved.id), Err(VaultError::NotFound(_))));
+    assert!(matches!(
+        store.credential(&saved.id),
+        Err(VaultError::NotFound(_))
+    ));
     assert!(store.list(None).is_empty());
 }
 
@@ -264,17 +337,37 @@ fn broker_store_rejects_unknown_ids_invalid_origins_and_refused_presence() {
     let store = broker.store();
     let missing_uuid = uuid::Uuid::new_v4().to_string();
     for unknown_id in [missing_uuid.as_str(), "not-a-valid-uuid"] {
-        assert!(matches!(store.credential(unknown_id), Err(VaultError::NotFound(_))));
-        assert!(matches!(store.update(unknown_id, "bob", None), Err(VaultError::NotFound(_))));
-        assert!(matches!(store.delete(unknown_id), Err(VaultError::NotFound(_))));
+        assert!(matches!(
+            store.credential(unknown_id),
+            Err(VaultError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.update(unknown_id, "bob", None),
+            Err(VaultError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.delete(unknown_id),
+            Err(VaultError::NotFound(_))
+        ));
     }
-    for bad_origin in ["ftp://example.com", "https://example.com/login", "not a url", ""] {
+    for bad_origin in [
+        "ftp://example.com",
+        "https://example.com/login",
+        "not a url",
+        "",
+    ] {
         assert!(
-            matches!(store.save(bad_origin, "alice", "pw-123456"), Err(VaultError::InvalidArgument(_))),
+            matches!(
+                store.save(bad_origin, "alice", "pw-123456"),
+                Err(VaultError::InvalidArgument(_))
+            ),
             "expected InvalidArgument for origin {bad_origin:?}"
         );
     }
-    assert!(matches!(store.save("https://example.com", "alice", ""), Err(VaultError::InvalidArgument(_))));
+    assert!(matches!(
+        store.save("https://example.com", "alice", ""),
+        Err(VaultError::InvalidArgument(_))
+    ));
     assert!(store.list(None).is_empty());
 
     // A declined broker presence check surfaces as PresenceRefused and writes nothing.
@@ -446,10 +539,18 @@ fn verified_lease_binds_strictly_to_signed_token_payload_and_blocks_substitution
     let dir = tempfile::tempdir().unwrap();
     let (mem_store, device_id) = test_identity();
     let item_a = store
-        .save("https://alpha.example.com", "alice@alpha.test", "ALPHA-SECRET-PW")
+        .save(
+            "https://alpha.example.com",
+            "alice@alpha.test",
+            "ALPHA-SECRET-PW",
+        )
         .unwrap();
     let item_b = store
-        .save("https://beta.example.com", "bob@beta.test", "BETA-SECRET-PW")
+        .save(
+            "https://beta.example.com",
+            "bob@beta.test",
+            "BETA-SECRET-PW",
+        )
         .unwrap();
 
     let identity = load_identity(&mem_store, device_id);
@@ -514,7 +615,10 @@ fn verified_lease_binds_strictly_to_signed_token_payload_and_blocks_substitution
         },
     )
     .unwrap_err();
-    assert!(matches!(cross_origin_err, AgentFillError::OriginMismatch { .. }));
+    assert!(matches!(
+        cross_origin_err,
+        AgentFillError::OriginMismatch { .. }
+    ));
 
     // Replaying the single-use token A fails with MaxUsesExceeded
     let replay_err = VerifiedLease::verify(
@@ -527,7 +631,10 @@ fn verified_lease_binds_strictly_to_signed_token_payload_and_blocks_substitution
         &mut lease_state,
     )
     .unwrap_err();
-    assert!(matches!(replay_err, AgentFillError::Lease(LeaseError::MaxUsesExceeded)));
+    assert!(matches!(
+        replay_err,
+        AgentFillError::Lease(LeaseError::MaxUsesExceeded)
+    ));
 
     // Swapping payload to item B / origin B while keeping token A's signature fails BadSignature
     let forged_b = Lease::new(LeaseInput {
@@ -557,7 +664,10 @@ fn verified_lease_binds_strictly_to_signed_token_payload_and_blocks_substitution
         &mut lease_state,
     )
     .unwrap_err();
-    assert!(matches!(forged_err, AgentFillError::Lease(LeaseError::BadSignature)));
+    assert!(matches!(
+        forged_err,
+        AgentFillError::Lease(LeaseError::BadSignature)
+    ));
 
     // Cross-bound token (item A bound to origin B) fails OriginMismatch against item A's origin
     let mismatched_item_lease = Lease::new(LeaseInput {
@@ -596,5 +706,8 @@ fn verified_lease_binds_strictly_to_signed_token_payload_and_blocks_substitution
         },
     )
     .unwrap_err();
-    assert!(matches!(item_origin_err, AgentFillError::OriginMismatch { .. }));
+    assert!(matches!(
+        item_origin_err,
+        AgentFillError::OriginMismatch { .. }
+    ));
 }

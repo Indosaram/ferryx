@@ -245,7 +245,8 @@ impl ApplicationHandler for WindowApp {
                         }
                         return;
                     }
-                    wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    wgpu::CurrentSurfaceTexture::Timeout
+                    | wgpu::CurrentSurfaceTexture::Occluded => {
                         return;
                     }
                     wgpu::CurrentSurfaceTexture::Validation => {

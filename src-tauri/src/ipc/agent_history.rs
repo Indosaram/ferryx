@@ -1,11 +1,11 @@
-use crate::agent_history::history::{History, HistoryError};
-#[cfg(any(feature = "desktop", test))]
-use crate::agent_history::history::{Message, Page};
 #[cfg(feature = "desktop")]
 use crate::agent_history::history::index::IndexStatus;
 use crate::agent_history::history::index::{
     HistoryIndex, HistoryRootSet, IndexConfig, IndexedSearchPage, IndexedSearchQuery, SearchError,
 };
+use crate::agent_history::history::{History, HistoryError};
+#[cfg(any(feature = "desktop", test))]
+use crate::agent_history::history::{Message, Page};
 #[cfg(feature = "desktop")]
 use crate::ipc::run_blocking;
 use crate::ipc::{IpcError, IpcErrorCode};
@@ -66,13 +66,17 @@ fn provider_history_roots_for(
         // Claude Code config directory ($CLAUDE_CONFIG_DIR or ~/.claude)".
         (
             CanonicalProvider::Claude,
-            env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")).join("projects"),
+            env_dir("CLAUDE_CONFIG_DIR")
+                .unwrap_or_else(|| home.join(".claude"))
+                .join("projects"),
         ),
         // CODEX_HOME replaces ~/.codex: installed codex-cli 0.160.0 binary strings
         // "`$CODEX_HOME/config.toml` (normally `~/.codex/config.toml`)" and "CODEX_HOME sessions".
         (
             CanonicalProvider::Codex,
-            env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex")).join("sessions"),
+            env_dir("CODEX_HOME")
+                .unwrap_or_else(|| home.join(".codex"))
+                .join("sessions"),
         ),
         // OMO_CODING_AGENT_DIR is the omo agent dir; same precedent as dag/paths.rs:36 and
         // terminal/resume_cwd.rs:35.
@@ -109,16 +113,30 @@ fn provider_history_roots_for(
                 .unwrap_or_else(|| home.join(".gjc").join("agent"))
                 .join("sessions"),
         ),
-        (CanonicalProvider::Antigravity, home.join(".gemini").join("antigravity-cli")),
+        (
+            CanonicalProvider::Antigravity,
+            home.join(".gemini").join("antigravity-cli"),
+        ),
         (CanonicalProvider::Opencode, data_home.join("opencode")),
-        (CanonicalProvider::Copilot, home.join(".copilot").join("session-state")),
-        (CanonicalProvider::Cursor, home.join(".cursor").join("chats")),
+        (
+            CanonicalProvider::Copilot,
+            home.join(".copilot").join("session-state"),
+        ),
+        (
+            CanonicalProvider::Cursor,
+            home.join(".cursor").join("chats"),
+        ),
         (CanonicalProvider::Kimi, home.join(".kimi").join("sessions")),
-        (CanonicalProvider::Cline, home.join(".cline").join("data").join("sessions")),
+        (
+            CanonicalProvider::Cline,
+            home.join(".cline").join("data").join("sessions"),
+        ),
         // GROK_HOME replaces ~/.grok; sessions = $GROK_HOME/sessions (facts/remote-grok.md:154).
         (
             CanonicalProvider::Grok,
-            env_dir("GROK_HOME").unwrap_or_else(|| home.join(".grok")).join("sessions"),
+            env_dir("GROK_HOME")
+                .unwrap_or_else(|| home.join(".grok"))
+                .join("sessions"),
         ),
         // FACTORY_HOME_OVERRIDE replaces the home directory, and .factory/sessions is still
         // appended under it (explore/resume.md:130, the cited entire.io commit).
@@ -154,33 +172,32 @@ pub fn map_history_error(error: HistoryError) -> IpcError {
         HistoryError::InvalidRequest => {
             IpcError::new(IpcErrorCode::InvalidRequest, "invalid history request")
         }
-        HistoryError::NotFound => {
-            IpcError::new(IpcErrorCode::NotFound, "history entry not found")
-        }
-        HistoryError::SourceChanged => {
-            IpcError::new(IpcErrorCode::InternalError, "history source modified during scan")
-        }
-        HistoryError::OutsideRoot => {
-            IpcError::new(IpcErrorCode::InternalError, "history path escapes root directory")
-        }
-        HistoryError::Io => {
-            IpcError::new(IpcErrorCode::IoError, "history i/o error")
-        }
-        HistoryError::ProviderOwned => {
-            IpcError::new(IpcErrorCode::InternalError, "history conversation already owned")
-        }
-        HistoryError::InvalidIdentity => {
-            IpcError::new(IpcErrorCode::InternalError, "invalid history session identity")
-        }
+        HistoryError::NotFound => IpcError::new(IpcErrorCode::NotFound, "history entry not found"),
+        HistoryError::SourceChanged => IpcError::new(
+            IpcErrorCode::InternalError,
+            "history source modified during scan",
+        ),
+        HistoryError::OutsideRoot => IpcError::new(
+            IpcErrorCode::InternalError,
+            "history path escapes root directory",
+        ),
+        HistoryError::Io => IpcError::new(IpcErrorCode::IoError, "history i/o error"),
+        HistoryError::ProviderOwned => IpcError::new(
+            IpcErrorCode::InternalError,
+            "history conversation already owned",
+        ),
+        HistoryError::InvalidIdentity => IpcError::new(
+            IpcErrorCode::InternalError,
+            "invalid history session identity",
+        ),
     }
 }
 
 fn history_store() -> Result<&'static Mutex<History>, IpcError> {
     static STORE: OnceLock<Option<Mutex<History>>> = OnceLock::new();
     let store_opt = STORE.get_or_init(|| {
-        crate::ipc::file_link::home_dir().map(|home| {
-            Mutex::new(History::new(provider_history_roots(&home)))
-        })
+        crate::ipc::file_link::home_dir()
+            .map(|home| Mutex::new(History::new(provider_history_roots(&home))))
     });
     store_opt.as_ref().ok_or_else(|| {
         IpcError::new(
@@ -210,9 +227,14 @@ pub async fn cmd_agent_history_search(
     }
     run_blocking(move || {
         search_local(IndexedSearchQuery {
-            provider: provider.as_deref(), account_id: account_id.as_deref(), cwd: cwd.as_deref(),
-            query: &query, cursor: cursor.as_deref(), limit: limit.unwrap_or(20),
-            human_only: human_only.unwrap_or(false), tags: tags.as_deref().unwrap_or(&[]),
+            provider: provider.as_deref(),
+            account_id: account_id.as_deref(),
+            cwd: cwd.as_deref(),
+            query: &query,
+            cursor: cursor.as_deref(),
+            limit: limit.unwrap_or(20),
+            human_only: human_only.unwrap_or(false),
+            tags: tags.as_deref().unwrap_or(&[]),
         })
     })
     .await
@@ -220,26 +242,43 @@ pub async fn cmd_agent_history_search(
 
 fn map_search_error(error: SearchError) -> IpcError {
     match error {
-        SearchError::InvalidRequest => IpcError::new(IpcErrorCode::InvalidRequest, "invalid history search request"),
-        SearchError::DeadlineExceeded => IpcError::new(IpcErrorCode::InternalError, "DEADLINE_EXCEEDED: history search exceeded 1000 ms"),
+        SearchError::InvalidRequest => IpcError::new(
+            IpcErrorCode::InvalidRequest,
+            "invalid history search request",
+        ),
+        SearchError::DeadlineExceeded => IpcError::new(
+            IpcErrorCode::InternalError,
+            "DEADLINE_EXCEEDED: history search exceeded 1000 ms",
+        ),
         SearchError::Io => IpcError::new(IpcErrorCode::IoError, "history index i/o error"),
-        SearchError::SourceChanged => IpcError::new(IpcErrorCode::InternalError, "history source changed"),
+        SearchError::SourceChanged => {
+            IpcError::new(IpcErrorCode::InternalError, "history source changed")
+        }
     }
 }
 
 fn index_roots() -> Result<HistoryRootSet, IpcError> {
-    let home = crate::ipc::file_link::home_dir().ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "history home unavailable"))?;
-    Ok(HistoryRootSet::resolve(&[("default".into(), home)], provider_history_roots))
+    let home = crate::ipc::file_link::home_dir()
+        .ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "history home unavailable"))?;
+    Ok(HistoryRootSet::resolve(
+        &[("default".into(), home)],
+        provider_history_roots,
+    ))
 }
 
 fn open_index() -> Result<HistoryIndex, IpcError> {
-    let data = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
-        .ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "history data directory unavailable"))?;
+    let data = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key)).ok_or_else(
+        || IpcError::new(IpcErrorCode::IoError, "history data directory unavailable"),
+    )?;
     HistoryIndex::open(&data, IndexConfig::default()).map_err(map_search_error)
 }
 
 fn history_now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(i64::MAX as u128) as i64
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
 }
 
 fn search_local(query: IndexedSearchQuery<'_>) -> Result<IndexedSearchPage, IpcError> {
@@ -247,14 +286,20 @@ fn search_local(query: IndexedSearchQuery<'_>) -> Result<IndexedSearchPage, IpcE
         return Err(map_search_error(SearchError::InvalidRequest));
     }
     let store = history_store()?;
-    let mut history = store.lock().map_err(|_| IpcError::new(IpcErrorCode::InternalError, "history store mutex poisoned"))?;
+    let mut history = store
+        .lock()
+        .map_err(|_| IpcError::new(IpcErrorCode::InternalError, "history store mutex poisoned"))?;
     let mut index = open_index()?;
-    index.refresh(&index_roots()?, &mut history, history_now_ms()).map_err(map_search_error)?;
+    index
+        .refresh(&index_roots()?, &mut history, history_now_ms())
+        .map_err(map_search_error)?;
     index.search_indexed(query).map_err(map_search_error)
 }
 
 /// Blocking adapter used by remote routes, which must invoke it through `run_blocking`.
-pub(crate) fn search_for_remote(query: IndexedSearchQuery<'_>) -> Result<IndexedSearchPage, IpcError> {
+pub(crate) fn search_for_remote(
+    query: IndexedSearchQuery<'_>,
+) -> Result<IndexedSearchPage, IpcError> {
     let terms = query.query.to_owned();
     let mut page = search_local(query)?;
     sanitize_remote_page(&mut page, &terms);
@@ -276,8 +321,12 @@ fn sanitize_remote_page(page: &mut IndexedSearchPage, query: &str) {
         let text = sanitize_public_string(&hit.snippet.text);
         hit.snippet = crate::agent_history::history::index::make_snippet(&text, query);
     }
-    for warning in &mut page.warnings { *warning = sanitize_public_string(warning); }
-    for root in &mut page.coverage.excluded_roots { *root = sanitize_public_string(root); }
+    for warning in &mut page.warnings {
+        *warning = sanitize_public_string(warning);
+    }
+    for root in &mut page.coverage.excluded_roots {
+        *root = sanitize_public_string(root);
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -291,9 +340,14 @@ pub async fn cmd_agent_history_index_status() -> Result<IndexStatus, IpcError> {
 pub async fn cmd_agent_history_index_rebuild() -> Result<IndexStatus, IpcError> {
     run_blocking(|| {
         let store = history_store()?;
-        let mut history = store.lock().map_err(|_| IpcError::new(IpcErrorCode::InternalError, "history store mutex poisoned"))?;
-        open_index()?.purge_and_rebuild(&index_roots()?, &mut history, history_now_ms()).map_err(map_search_error)
-    }).await
+        let mut history = store.lock().map_err(|_| {
+            IpcError::new(IpcErrorCode::InternalError, "history store mutex poisoned")
+        })?;
+        open_index()?
+            .purge_and_rebuild(&index_roots()?, &mut history, history_now_ms())
+            .map_err(map_search_error)
+    })
+    .await
 }
 
 #[cfg(feature = "desktop")]
@@ -314,7 +368,10 @@ pub async fn cmd_agent_history_read(
     run_blocking(move || {
         let store = history_store()?;
         let guard = store.lock().map_err(|e| {
-            IpcError::new(IpcErrorCode::InternalError, format!("history store mutex poisoned: {e}"))
+            IpcError::new(
+                IpcErrorCode::InternalError,
+                format!("history store mutex poisoned: {e}"),
+            )
         })?;
         guard
             .read(&entry_key, cursor.as_deref(), limit)
@@ -330,21 +387,29 @@ mod tests {
 
     /// An absolute override base on every target (`/o` is not absolute on Windows).
     fn abs(rel: &str) -> PathBuf {
-        let base = if cfg!(windows) { PathBuf::from(r"C:\o") } else { PathBuf::from("/o") };
+        let base = if cfg!(windows) {
+            PathBuf::from(r"C:\o")
+        } else {
+            PathBuf::from("/o")
+        };
         rel.split('/').fold(base, |path, part| path.join(part))
     }
 
     /// Roots for a fake environment; never reads or writes this process's environment.
     fn roots_with(vars: &[(&str, PathBuf)], windows: bool) -> HashMap<CanonicalProvider, PathBuf> {
-        let env: HashMap<String, OsString> =
-            vars.iter().map(|(key, value)| (key.to_string(), value.clone().into_os_string())).collect();
+        let env: HashMap<String, OsString> = vars
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone().into_os_string()))
+            .collect();
         provider_history_roots_for(Path::new("/home/dev"), |key| env.get(key).cloned(), windows)
             .into_iter()
             .collect()
     }
 
     fn root_for(vars: &[(&str, PathBuf)], provider: CanonicalProvider) -> PathBuf {
-        roots_with(vars, false).remove(&provider).expect("every provider has a root")
+        roots_with(vars, false)
+            .remove(&provider)
+            .expect("every provider has a root")
     }
 
     #[test]
@@ -354,21 +419,66 @@ mod tests {
         assert_eq!(
             roots,
             vec![
-                (CanonicalProvider::Claude, PathBuf::from("/home/dev/.claude/projects")),
-                (CanonicalProvider::Codex, PathBuf::from("/home/dev/.codex/sessions")),
-                (CanonicalProvider::Omo, PathBuf::from("/home/dev/.omo/agent/sessions")),
-                (CanonicalProvider::Pi, PathBuf::from("/home/dev/.senpi/agent/sessions")),
-                (CanonicalProvider::Omp, PathBuf::from("/home/dev/.omp/agent/sessions")),
-                (CanonicalProvider::Gjc, PathBuf::from("/home/dev/.gjc/agent/sessions")),
-                (CanonicalProvider::Antigravity, PathBuf::from("/home/dev/.gemini/antigravity-cli")),
-                (CanonicalProvider::Opencode, PathBuf::from("/home/dev/.local/share/opencode")),
-                (CanonicalProvider::Copilot, PathBuf::from("/home/dev/.copilot/session-state")),
-                (CanonicalProvider::Cursor, PathBuf::from("/home/dev/.cursor/chats")),
-                (CanonicalProvider::Kimi, PathBuf::from("/home/dev/.kimi/sessions")),
-                (CanonicalProvider::Cline, PathBuf::from("/home/dev/.cline/data/sessions")),
-                (CanonicalProvider::Grok, PathBuf::from("/home/dev/.grok/sessions")),
-                (CanonicalProvider::Droid, PathBuf::from("/home/dev/.factory/sessions")),
-                (CanonicalProvider::Crush, PathBuf::from("/home/dev/.local/share/crush")),
+                (
+                    CanonicalProvider::Claude,
+                    PathBuf::from("/home/dev/.claude/projects")
+                ),
+                (
+                    CanonicalProvider::Codex,
+                    PathBuf::from("/home/dev/.codex/sessions")
+                ),
+                (
+                    CanonicalProvider::Omo,
+                    PathBuf::from("/home/dev/.omo/agent/sessions")
+                ),
+                (
+                    CanonicalProvider::Pi,
+                    PathBuf::from("/home/dev/.senpi/agent/sessions")
+                ),
+                (
+                    CanonicalProvider::Omp,
+                    PathBuf::from("/home/dev/.omp/agent/sessions")
+                ),
+                (
+                    CanonicalProvider::Gjc,
+                    PathBuf::from("/home/dev/.gjc/agent/sessions")
+                ),
+                (
+                    CanonicalProvider::Antigravity,
+                    PathBuf::from("/home/dev/.gemini/antigravity-cli")
+                ),
+                (
+                    CanonicalProvider::Opencode,
+                    PathBuf::from("/home/dev/.local/share/opencode")
+                ),
+                (
+                    CanonicalProvider::Copilot,
+                    PathBuf::from("/home/dev/.copilot/session-state")
+                ),
+                (
+                    CanonicalProvider::Cursor,
+                    PathBuf::from("/home/dev/.cursor/chats")
+                ),
+                (
+                    CanonicalProvider::Kimi,
+                    PathBuf::from("/home/dev/.kimi/sessions")
+                ),
+                (
+                    CanonicalProvider::Cline,
+                    PathBuf::from("/home/dev/.cline/data/sessions")
+                ),
+                (
+                    CanonicalProvider::Grok,
+                    PathBuf::from("/home/dev/.grok/sessions")
+                ),
+                (
+                    CanonicalProvider::Droid,
+                    PathBuf::from("/home/dev/.factory/sessions")
+                ),
+                (
+                    CanonicalProvider::Crush,
+                    PathBuf::from("/home/dev/.local/share/crush")
+                ),
             ]
         );
     }
@@ -378,7 +488,10 @@ mod tests {
         let roots = provider_history_roots_with_env(Path::new("/home/dev"), |_| None);
         for provider in crate::agent_history::history::PROVIDERS {
             assert_eq!(
-                roots.iter().filter(|(candidate, _)| *candidate == provider).count(),
+                roots
+                    .iter()
+                    .filter(|(candidate, _)| *candidate == provider)
+                    .count(),
                 1,
                 "{provider:?} must have exactly one configured history root",
             );
@@ -388,57 +501,99 @@ mod tests {
     #[test]
     fn history_root_honours_claude_config_dir() {
         let dir = abs("claude");
-        assert_eq!(root_for(&[("CLAUDE_CONFIG_DIR", dir.clone())], CanonicalProvider::Claude), dir.join("projects"));
+        assert_eq!(
+            root_for(
+                &[("CLAUDE_CONFIG_DIR", dir.clone())],
+                CanonicalProvider::Claude
+            ),
+            dir.join("projects")
+        );
     }
 
     #[test]
     fn history_root_honours_codex_home() {
         let dir = abs("codex");
-        assert_eq!(root_for(&[("CODEX_HOME", dir.clone())], CanonicalProvider::Codex), dir.join("sessions"));
+        assert_eq!(
+            root_for(&[("CODEX_HOME", dir.clone())], CanonicalProvider::Codex),
+            dir.join("sessions")
+        );
     }
 
     #[test]
     fn history_root_honours_omo_coding_agent_dir() {
         let dir = abs("omo-agent");
-        assert_eq!(root_for(&[("OMO_CODING_AGENT_DIR", dir.clone())], CanonicalProvider::Omo), dir.join("sessions"));
+        assert_eq!(
+            root_for(
+                &[("OMO_CODING_AGENT_DIR", dir.clone())],
+                CanonicalProvider::Omo
+            ),
+            dir.join("sessions")
+        );
     }
 
     #[test]
     fn history_root_honours_senpi_coding_agent_dir_for_pi() {
         let dir = abs("senpi-agent");
-        assert_eq!(root_for(&[("SENPI_CODING_AGENT_DIR", dir.clone())], CanonicalProvider::Pi), dir.join("sessions"));
+        assert_eq!(
+            root_for(
+                &[("SENPI_CODING_AGENT_DIR", dir.clone())],
+                CanonicalProvider::Pi
+            ),
+            dir.join("sessions")
+        );
     }
 
     #[test]
     fn history_root_prefers_senpi_session_dir_over_agent_dir_for_pi() {
         let sessions = abs("pi-sessions");
-        let vars = [("SENPI_CODING_AGENT_DIR", abs("senpi-agent")), ("SENPI_CODING_AGENT_SESSION_DIR", sessions.clone())];
+        let vars = [
+            ("SENPI_CODING_AGENT_DIR", abs("senpi-agent")),
+            ("SENPI_CODING_AGENT_SESSION_DIR", sessions.clone()),
+        ];
         assert_eq!(root_for(&vars, CanonicalProvider::Pi), sessions);
     }
 
     #[test]
     fn history_root_honours_pi_coding_agent_dir_for_omp() {
         let dir = abs("omp-agent");
-        assert_eq!(root_for(&[("PI_CODING_AGENT_DIR", dir.clone())], CanonicalProvider::Omp), dir.join("sessions"));
+        assert_eq!(
+            root_for(
+                &[("PI_CODING_AGENT_DIR", dir.clone())],
+                CanonicalProvider::Omp
+            ),
+            dir.join("sessions")
+        );
     }
 
     #[test]
     fn history_root_honours_gjc_coding_agent_dir() {
         let dir = abs("gjc-agent");
-        assert_eq!(root_for(&[("GJC_CODING_AGENT_DIR", dir.clone())], CanonicalProvider::Gjc), dir.join("sessions"));
+        assert_eq!(
+            root_for(
+                &[("GJC_CODING_AGENT_DIR", dir.clone())],
+                CanonicalProvider::Gjc
+            ),
+            dir.join("sessions")
+        );
     }
 
     #[test]
     fn history_root_honours_grok_home() {
         let dir = abs("grok");
-        assert_eq!(root_for(&[("GROK_HOME", dir.clone())], CanonicalProvider::Grok), dir.join("sessions"));
+        assert_eq!(
+            root_for(&[("GROK_HOME", dir.clone())], CanonicalProvider::Grok),
+            dir.join("sessions")
+        );
     }
 
     #[test]
     fn history_root_honours_factory_home_override_as_a_home() {
         let dir = abs("factory-home");
         assert_eq!(
-            root_for(&[("FACTORY_HOME_OVERRIDE", dir.clone())], CanonicalProvider::Droid),
+            root_for(
+                &[("FACTORY_HOME_OVERRIDE", dir.clone())],
+                CanonicalProvider::Droid
+            ),
             dir.join(".factory").join("sessions"),
         );
     }
@@ -454,7 +609,10 @@ mod tests {
     #[test]
     fn history_root_prefers_crush_global_data_over_xdg_data_home() {
         let global = abs("crush-global");
-        let vars = [("XDG_DATA_HOME", abs("xdg-data")), ("CRUSH_GLOBAL_DATA", global.clone())];
+        let vars = [
+            ("XDG_DATA_HOME", abs("xdg-data")),
+            ("CRUSH_GLOBAL_DATA", global.clone()),
+        ];
         assert_eq!(root_for(&vars, CanonicalProvider::Crush), global);
     }
 
@@ -462,7 +620,10 @@ mod tests {
     fn history_root_uses_localappdata_for_crush_on_windows_only() {
         let local = abs("localappdata");
         let vars = [("LOCALAPPDATA", local.clone())];
-        assert_eq!(roots_with(&vars, true)[&CanonicalProvider::Crush], local.join("crush"));
+        assert_eq!(
+            roots_with(&vars, true)[&CanonicalProvider::Crush],
+            local.join("crush")
+        );
         assert_eq!(
             roots_with(&vars, false)[&CanonicalProvider::Crush],
             PathBuf::from("/home/dev/.local/share/crush"),
@@ -470,15 +631,27 @@ mod tests {
         // XDG_DATA_HOME still wins over LOCALAPPDATA (facts/remote-crush.md:110 order).
         let xdg = abs("xdg-data");
         let both = [("LOCALAPPDATA", local), ("XDG_DATA_HOME", xdg.clone())];
-        assert_eq!(roots_with(&both, true)[&CanonicalProvider::Crush], xdg.join("crush"));
+        assert_eq!(
+            roots_with(&both, true)[&CanonicalProvider::Crush],
+            xdg.join("crush")
+        );
     }
 
     #[test]
     fn history_root_ignores_empty_and_relative_overrides() {
-        let vars = [("GROK_HOME", PathBuf::from("relative/grok")), ("CODEX_HOME", PathBuf::new())];
+        let vars = [
+            ("GROK_HOME", PathBuf::from("relative/grok")),
+            ("CODEX_HOME", PathBuf::new()),
+        ];
         let roots = roots_with(&vars, false);
-        assert_eq!(roots[&CanonicalProvider::Grok], PathBuf::from("/home/dev/.grok/sessions"));
-        assert_eq!(roots[&CanonicalProvider::Codex], PathBuf::from("/home/dev/.codex/sessions"));
+        assert_eq!(
+            roots[&CanonicalProvider::Grok],
+            PathBuf::from("/home/dev/.grok/sessions")
+        );
+        assert_eq!(
+            roots[&CanonicalProvider::Codex],
+            PathBuf::from("/home/dev/.codex/sessions")
+        );
     }
 
     #[test]
@@ -521,10 +694,22 @@ mod tests {
         let obj = val.as_object().expect("Page serializes to JSON object");
 
         assert!(obj.contains_key("items"), "must contain camelCase 'items'");
-        assert!(obj.contains_key("nextCursor"), "must contain camelCase 'nextCursor'");
-        assert!(obj.contains_key("partial"), "must contain camelCase 'partial'");
-        assert!(obj.contains_key("warnings"), "must contain camelCase 'warnings'");
-        assert!(!obj.contains_key("next_cursor"), "must NOT contain snake_case 'next_cursor'");
+        assert!(
+            obj.contains_key("nextCursor"),
+            "must contain camelCase 'nextCursor'"
+        );
+        assert!(
+            obj.contains_key("partial"),
+            "must contain camelCase 'partial'"
+        );
+        assert!(
+            obj.contains_key("warnings"),
+            "must contain camelCase 'warnings'"
+        );
+        assert!(
+            !obj.contains_key("next_cursor"),
+            "must NOT contain snake_case 'next_cursor'"
+        );
     }
 
     #[test]
@@ -534,22 +719,50 @@ mod tests {
         let mut page = IndexedSearchPage {
             items: vec![IndexedHit {
                 entry: crate::agent_history::history::Entry {
-                    entry_key: "opaque-key".into(), provider: CanonicalProvider::Codex,
-                    provider_session: AgentProviderSession { key: AgentProviderSessionKey::SessionId, id: "session".into(), transcript_path: Some("/Users/private/transcript.jsonl".into()), launcher: None },
-                    cwd: "/Users/private/project".into(), version: None, parent_id: None, modified_ms: None,
+                    entry_key: "opaque-key".into(),
+                    provider: CanonicalProvider::Codex,
+                    provider_session: AgentProviderSession {
+                        key: AgentProviderSessionKey::SessionId,
+                        id: "session".into(),
+                        transcript_path: Some("/Users/private/transcript.jsonl".into()),
+                        launcher: None,
+                    },
+                    cwd: "/Users/private/project".into(),
+                    version: None,
+                    parent_id: None,
+                    modified_ms: None,
                 },
-                account_id: "default".into(), message_id: "/Users/private/message".into(), ordinal: 1,
-                role: "user".into(), snippet: Snippet { text: "read /Users/private/secret.txt hello".into(), matches: vec![(0,4)] },
-                score: 2.0, timestamp_ms: 1, rank_bucket: 2_000_000, rowid: 1,
+                account_id: "default".into(),
+                message_id: "/Users/private/message".into(),
+                ordinal: 1,
+                role: "user".into(),
+                snippet: Snippet {
+                    text: "read /Users/private/secret.txt hello".into(),
+                    matches: vec![(0, 4)],
+                },
+                score: 2.0,
+                timestamp_ms: 1,
+                rank_bucket: 2_000_000,
+                rowid: 1,
             }],
-            next_cursor: None, partial: false, warnings: vec!["read /Users/private/log".into()], coverage: Coverage::default(),
+            next_cursor: None,
+            partial: false,
+            warnings: vec!["read /Users/private/log".into()],
+            coverage: Coverage::default(),
         };
         sanitize_remote_page(&mut page, "hello");
         let wire = serde_json::to_string(&page).unwrap();
         assert!(!wire.contains("/Users/private"));
         assert!(page.items[0].entry.cwd.is_empty());
-        assert!(page.items[0].entry.provider_session.transcript_path.is_none());
+        assert!(page.items[0]
+            .entry
+            .provider_session
+            .transcript_path
+            .is_none());
         let snippet = &page.items[0].snippet;
-        assert!(snippet.matches.iter().any(|&(a,b)| &snippet.text[a..b] == "hello"));
+        assert!(snippet
+            .matches
+            .iter()
+            .any(|&(a, b)| &snippet.text[a..b] == "hello"));
     }
 }

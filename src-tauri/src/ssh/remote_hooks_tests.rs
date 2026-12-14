@@ -3,11 +3,17 @@ use super::*;
 const HELPER: &str = "/home/u/.ferryx/versions/2026.1017.1/bin/ferryx-remote-helper";
 
 fn reporter() -> Reporter {
-    Reporter { exe: HELPER.into(), windows: false }
+    Reporter {
+        exe: HELPER.into(),
+        windows: false,
+    }
 }
 
 fn windows_reporter() -> Reporter {
-    Reporter { exe: r"C:\Users\u\.ferryx\bin\ferryx-remote-helper.exe".into(), windows: true }
+    Reporter {
+        exe: r"C:\Users\u\.ferryx\bin\ferryx-remote-helper.exe".into(),
+        windows: true,
+    }
 }
 
 #[cfg(unix)]
@@ -20,7 +26,11 @@ mod posix {
 
     /// Each agent's directory on a POSIX host, relative to HOME (crush under the default XDG root).
     fn agent_dir(agent: &str) -> &'static str {
-        HOOK_FILES.iter().find(|(name, ..)| *name == agent).map(|(_, dir, ..)| *dir).unwrap()
+        HOOK_FILES
+            .iter()
+            .find(|(name, ..)| *name == agent)
+            .map(|(_, dir, ..)| *dir)
+            .unwrap()
     }
 
     fn file_of(home: &Path, agent: &str) -> std::path::PathBuf {
@@ -47,22 +57,33 @@ mod posix {
             .unwrap();
         child.stdin.take().unwrap().write_all(&input).unwrap();
         let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "{script}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{script}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(output.stdout)
     }
 
     async fn install(home: &Path) -> usize {
-        install_with(RemotePlatform::Posix, &reporter(), |step| run(home, step)).await.unwrap()
+        install_with(RemotePlatform::Posix, &reporter(), |step| run(home, step))
+            .await
+            .unwrap()
     }
 
     async fn remove(home: &Path) -> RemoteRemovalReport {
         let mut report = RemoteRemovalReport::default();
-        remove_with(RemotePlatform::Posix, &mut report, |step| run(home, step)).await.unwrap();
+        remove_with(RemotePlatform::Posix, &mut report, |step| run(home, step))
+            .await
+            .unwrap();
         report
     }
 
     fn home() -> tempfile::TempDir {
-        tempfile::Builder::new().prefix("ferryx-remote-hooks-").tempdir().unwrap()
+        tempfile::Builder::new()
+            .prefix("ferryx-remote-hooks-")
+            .tempdir()
+            .unwrap()
     }
 
     fn make_all_agent_dirs(home: &Path) {
@@ -74,7 +95,10 @@ mod posix {
     fn assert_no_staging_left(home: &Path) {
         for entry in walk(home) {
             let name = entry.file_name().unwrap().to_string_lossy().into_owned();
-            assert!(!name.starts_with(".ferryx-hook") && !name.contains(".ferryx.tmp"), "leftover {name}");
+            assert!(
+                !name.starts_with(".ferryx-hook") && !name.contains(".ferryx.tmp"),
+                "leftover {name}"
+            );
         }
     }
 
@@ -101,7 +125,9 @@ mod posix {
                     "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./guard.sh"}]}]
                 }
             }),
-            "grok" => json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}),
+            "grok" => {
+                json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}})
+            }
             "antigravity" => json!({
                 "user-group": {"enabled": true, "Stop": [{"type": "command", "command": "notify.sh", "timeout": 5}]}
             }),
@@ -129,7 +155,10 @@ mod posix {
             let target = file_of(home.path(), agent);
             for event in events.iter() {
                 let command = reporter().command(agent, event);
-                assert!(command.starts_with(&format!("'{HELPER}' agent-hook {agent} ")), "{command}");
+                assert!(
+                    command.starts_with(&format!("'{HELPER}' agent-hook {agent} ")),
+                    "{command}"
+                );
                 let text = if agent == "cline" {
                     let script = target.join(format!("{event}.sh"));
                     let mode = std::os::unix::fs::PermissionsExt::mode(
@@ -171,7 +200,9 @@ mod posix {
         make_all_agent_dirs(home.path());
         let mut originals = Vec::new();
         for (agent, _) in HOOK_AGENTS {
-            let Some(value) = foreign(agent) else { continue };
+            let Some(value) = foreign(agent) else {
+                continue;
+            };
             let file = file_of(home.path(), agent);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, rendered(&value)).unwrap();
@@ -189,25 +220,46 @@ mod posix {
                 "antigravity" => assert_eq!(installed["user-group"], value["user-group"]),
                 "crush" => {
                     assert_eq!(installed["options"], value["options"]);
-                    assert_eq!(installed["hooks"]["PreToolUse"][0], value["hooks"]["PreToolUse"][0]);
+                    assert_eq!(
+                        installed["hooks"]["PreToolUse"][0],
+                        value["hooks"]["PreToolUse"][0]
+                    );
                 }
                 _ => {
                     for (event, groups) in value["hooks"].as_object().unwrap() {
-                        assert_eq!(installed["hooks"][event][0], groups[0], "{agent} {event} stays first");
+                        assert_eq!(
+                            installed["hooks"][event][0], groups[0],
+                            "{agent} {event} stays first"
+                        );
                     }
                 }
             }
         }
-        assert_eq!(std::fs::read_to_string(&user_script).unwrap(), "#!/bin/sh\necho mine\n");
+        assert_eq!(
+            std::fs::read_to_string(&user_script).unwrap(),
+            "#!/bin/sh\necho mine\n"
+        );
 
         let report = remove(home.path()).await;
         for (agent, file, value) in &originals {
-            assert_eq!(std::fs::read_to_string(file).unwrap(), rendered(value), "{agent}");
-            assert!(report.removed.contains(&removal_label(agent)), "{agent}: {report:?}");
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                rendered(value),
+                "{agent}"
+            );
+            assert!(
+                report.removed.contains(&removal_label(agent)),
+                "{agent}: {report:?}"
+            );
         }
         // Ferryx's own cline scripts go; the user's script for TaskStart stays.
-        assert_eq!(std::fs::read_to_string(&user_script).unwrap(), "#!/bin/sh\necho mine\n");
-        let left: Vec<_> = std::fs::read_dir(user_script.parent().unwrap()).unwrap().collect();
+        assert_eq!(
+            std::fs::read_to_string(&user_script).unwrap(),
+            "#!/bin/sh\necho mine\n"
+        );
+        let left: Vec<_> = std::fs::read_dir(user_script.parent().unwrap())
+            .unwrap()
+            .collect();
         assert_eq!(left.len(), 1);
         assert!(report.removed.contains(&removal_label("cline")));
         assert_no_staging_left(home.path());
@@ -220,12 +272,24 @@ mod posix {
         let file = home.path().join(".claude/settings.json");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "{}\n").unwrap();
-        let target = hook_files(RemotePlatform::Posix).into_iter().find(|f| f.agent == "claude").unwrap();
-        let (expect, change) = install_change(&target, &reporter(), Found::File(b"{}\n".to_vec())).unwrap();
+        let target = hook_files(RemotePlatform::Posix)
+            .into_iter()
+            .find(|f| f.agent == "claude")
+            .unwrap();
+        let (expect, change) =
+            install_change(&target, &reporter(), Found::File(b"{}\n".to_vec())).unwrap();
         std::fs::write(&file, "{\"model\": \"edited\"}\n").unwrap();
-        let output = run(home.path(), write_step(RemotePlatform::Posix, &target, expect, change)).await.unwrap();
+        let output = run(
+            home.path(),
+            write_step(RemotePlatform::Posix, &target, expect, change),
+        )
+        .await
+        .unwrap();
         assert_eq!(write_result(&output).unwrap(), "changed");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"model\": \"edited\"}\n");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "{\"model\": \"edited\"}\n"
+        );
     }
 
     #[tokio::test]
@@ -237,11 +301,19 @@ mod posix {
         std::fs::write(&real, rendered(&json!({"model": "o3", "hooks": {}}))).unwrap();
         std::os::unix::fs::symlink(&real, home.path().join(".codex/hooks.json")).unwrap();
         install(home.path()).await;
-        assert!(std::fs::symlink_metadata(home.path().join(".codex/hooks.json")).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(home.path().join(".codex/hooks.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let installed: Value = serde_json::from_slice(&std::fs::read(&real).unwrap()).unwrap();
         assert!(installed["hooks"]["Stop"].is_array());
         remove(home.path()).await;
-        assert_eq!(std::fs::read_to_string(&real).unwrap(), rendered(&json!({"model": "o3", "hooks": {}})));
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            rendered(&json!({"model": "o3", "hooks": {}}))
+        );
     }
 
     #[tokio::test]
@@ -249,9 +321,19 @@ mod posix {
         let home = home();
         let xdg = home.path().join("xdg");
         std::fs::create_dir_all(xdg.join("crush")).unwrap();
-        let file = hook_files(RemotePlatform::Posix).into_iter().find(|f| f.agent == "crush").unwrap();
-        let script = format!("XDG_CONFIG_HOME={}; {}", direct::quote_posix(&xdg.to_string_lossy()), read_script(RemotePlatform::Posix, &file));
-        assert_eq!(parse_found(&run(home.path(), Step::Read(script)).await.unwrap()).unwrap(), Found::Absent);
+        let file = hook_files(RemotePlatform::Posix)
+            .into_iter()
+            .find(|f| f.agent == "crush")
+            .unwrap();
+        let script = format!(
+            "XDG_CONFIG_HOME={}; {}",
+            direct::quote_posix(&xdg.to_string_lossy()),
+            read_script(RemotePlatform::Posix, &file)
+        );
+        assert_eq!(
+            parse_found(&run(home.path(), Step::Read(script)).await.unwrap()).unwrap(),
+            Found::Absent
+        );
     }
 
     /// The skill goes to `~/.claude/skills` and `~/.agents/skills` on the host; a removal deletes
@@ -300,13 +382,27 @@ mod posix {
         std::os::unix::fs::symlink(home.path().join("missing.md"), &dangling).unwrap();
 
         for agent in ["claude", "codex"] {
-            let read = run(home.path(), Step::Read(read_script(RemotePlatform::Posix, &skill_file(agent)))).await;
-            assert_eq!(parse_found(&read.unwrap()).unwrap(), Found::NotFile, "{agent}");
+            let read = run(
+                home.path(),
+                Step::Read(read_script(RemotePlatform::Posix, &skill_file(agent))),
+            )
+            .await;
+            assert_eq!(
+                parse_found(&read.unwrap()).unwrap(),
+                Found::NotFile,
+                "{agent}"
+            );
         }
         install(home.path()).await;
         remove(home.path()).await;
-        assert!(std::fs::symlink_metadata(&skill).unwrap().file_type().is_symlink());
-        assert!(std::fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&skill)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), OLD_MANAGED);
         assert!(!home.path().join("missing.md").exists());
     }
@@ -329,9 +425,17 @@ mod posix {
             removal_change(&file, found).unwrap().unwrap(),
         ];
         for (expect, change) in steps {
-            let output = run(home.path(), write_step(RemotePlatform::Posix, &file, expect, change)).await.unwrap();
+            let output = run(
+                home.path(),
+                write_step(RemotePlatform::Posix, &file, expect, change),
+            )
+            .await
+            .unwrap();
             assert_eq!(write_result(&output).unwrap(), "changed");
-            assert!(std::fs::symlink_metadata(&skill).unwrap().file_type().is_symlink());
+            assert!(std::fs::symlink_metadata(&skill)
+                .unwrap()
+                .file_type()
+                .is_symlink());
             assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), OLD_MANAGED);
         }
     }
@@ -345,15 +449,27 @@ mod posix {
         install(home.path()).await;
         let claude = home.path().join(".claude/skills/ferryx");
         let codex = home.path().join(".agents/skills/ferryx");
-        assert_eq!(std::fs::read_to_string(claude.join("SKILL.md")).unwrap(), SKILL_SOURCE);
-        assert_eq!(std::fs::read_to_string(codex.join("SKILL.md")).unwrap(), SKILL_SOURCE);
+        assert_eq!(
+            std::fs::read_to_string(claude.join("SKILL.md")).unwrap(),
+            SKILL_SOURCE
+        );
+        assert_eq!(
+            std::fs::read_to_string(codex.join("SKILL.md")).unwrap(),
+            SKILL_SOURCE
+        );
         std::fs::write(codex.join("notes.md"), "mine\n").unwrap();
 
         remove(home.path()).await;
         assert!(!claude.exists(), "the emptied ferryx directory goes");
-        assert!(home.path().join(".claude/skills").is_dir(), "the skills directory stays");
+        assert!(
+            home.path().join(".claude/skills").is_dir(),
+            "the skills directory stays"
+        );
         assert!(!codex.join("SKILL.md").exists());
-        assert_eq!(std::fs::read_to_string(codex.join("notes.md")).unwrap(), "mine\n");
+        assert_eq!(
+            std::fs::read_to_string(codex.join("notes.md")).unwrap(),
+            "mine\n"
+        );
         assert_no_staging_left(home.path());
     }
 }
@@ -387,9 +503,18 @@ mod windows_host {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
         let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "{script}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{script}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         output.stdout
     }
 
@@ -401,16 +526,27 @@ mod windows_host {
     }
 
     fn found(home: &Path, file: &RemoteHookFile) -> Found {
-        parse_found(&run(home, Step::Read(read_script(RemotePlatform::Windows, file)))).unwrap()
+        parse_found(&run(
+            home,
+            Step::Read(read_script(RemotePlatform::Windows, file)),
+        ))
+        .unwrap()
     }
 
     fn write(home: &Path, file: &RemoteHookFile, expect: Expect, change: Change) -> &'static str {
-        write_result(&run(home, write_step(RemotePlatform::Windows, file, expect, change))).unwrap()
+        write_result(&run(
+            home,
+            write_step(RemotePlatform::Windows, file, expect, change),
+        ))
+        .unwrap()
     }
 
     #[test]
     fn the_windows_skill_is_installed_removed_and_its_empty_directory_goes() {
-        let home = tempfile::Builder::new().prefix("ferryx-remote-hooks-").tempdir().unwrap();
+        let home = tempfile::Builder::new()
+            .prefix("ferryx-remote-hooks-")
+            .tempdir()
+            .unwrap();
         std::fs::create_dir_all(home.path().join(".claude")).unwrap();
         let file = skill_file();
         let dir = home.path().join(".claude").join("skills").join("ferryx");
@@ -420,18 +556,29 @@ mod windows_host {
         let (expect, change) = install_change(&file, &windows_reporter(), Found::Absent).unwrap();
         assert_eq!(write(home.path(), &file, expect, change), "written");
         assert_eq!(std::fs::read_to_string(&skill).unwrap(), SKILL_SOURCE);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file is left");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temp file is left"
+        );
 
         std::fs::write(dir.join("notes.md"), "mine\n").unwrap();
-        let (expect, change) = removal_change(&file, found(home.path(), &file)).unwrap().unwrap();
+        let (expect, change) = removal_change(&file, found(home.path(), &file))
+            .unwrap()
+            .unwrap();
         assert_eq!(write(home.path(), &file, expect, change), "removed");
         assert!(!skill.exists());
-        assert_eq!(std::fs::read_to_string(dir.join("notes.md")).unwrap(), "mine\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes.md")).unwrap(),
+            "mine\n"
+        );
 
         std::fs::remove_file(dir.join("notes.md")).unwrap();
         let (expect, change) = install_change(&file, &windows_reporter(), Found::Absent).unwrap();
         assert_eq!(write(home.path(), &file, expect, change), "written");
-        let (expect, change) = removal_change(&file, found(home.path(), &file)).unwrap().unwrap();
+        let (expect, change) = removal_change(&file, found(home.path(), &file))
+            .unwrap()
+            .unwrap();
         assert_eq!(write(home.path(), &file, expect, change), "removed");
         assert!(!dir.exists(), "the emptied ferryx directory goes");
         assert!(home.path().join(".claude").join("skills").is_dir());
@@ -439,9 +586,17 @@ mod windows_host {
 
     #[test]
     fn a_windows_skill_link_is_neither_read_written_nor_removed() {
-        let home = tempfile::Builder::new().prefix("ferryx-remote-hooks-").tempdir().unwrap();
+        let home = tempfile::Builder::new()
+            .prefix("ferryx-remote-hooks-")
+            .tempdir()
+            .unwrap();
         let file = skill_file();
-        let skill = home.path().join(".claude").join("skills").join("ferryx").join("SKILL.md");
+        let skill = home
+            .path()
+            .join(".claude")
+            .join("skills")
+            .join("ferryx")
+            .join("SKILL.md");
         std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
         let elsewhere = home.path().join("elsewhere.md");
         let old = "---\nname: ferryx\nferryx-managed: true\n---\nold\n";
@@ -455,14 +610,20 @@ mod windows_host {
         assert_eq!(write(home.path(), &file, expect, change), "changed");
         let (expect, change) = removal_change(&file, bytes).unwrap().unwrap();
         assert_eq!(write(home.path(), &file, expect, change), "changed");
-        assert!(std::fs::symlink_metadata(&skill).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&skill)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), old);
     }
 }
 
 #[test]
 fn reading_a_file_returns_its_exact_bytes() {
-    assert_eq!(parse_found(b"file\n{\n}\n").unwrap(), Found::File(b"{\n}\n".to_vec()));
+    assert_eq!(
+        parse_found(b"file\n{\n}\n").unwrap(),
+        Found::File(b"{\n}\n".to_vec())
+    );
     assert_eq!(parse_found(b"file\n").unwrap(), Found::File(Vec::new()));
     assert_eq!(parse_found(b"nodir\n").unwrap(), Found::NoDir);
     assert!(parse_found(b"garbage").is_err());
@@ -472,14 +633,34 @@ fn reading_a_file_returns_its_exact_bytes() {
 #[test]
 fn windows_scripts_locate_the_same_files() {
     let files = hook_files(RemotePlatform::Windows);
-    let cline: Vec<_> = files.iter().filter(|f| f.agent == "cline").map(|f| f.rel.clone()).collect();
-    assert!(cline.iter().all(|rel| rel.starts_with("hooks/") && rel.ends_with(".ps1")), "{cline:?}");
+    let cline: Vec<_> = files
+        .iter()
+        .filter(|f| f.agent == "cline")
+        .map(|f| f.rel.clone())
+        .collect();
+    assert!(
+        cline
+            .iter()
+            .all(|rel| rel.starts_with("hooks/") && rel.ends_with(".ps1")),
+        "{cline:?}"
+    );
     for file in &files {
         let read = read_script(RemotePlatform::Windows, file);
         assert!(read.contains("$homeRoot"), "{read}");
-        assert!(read.contains(&powershell_data(&file.rel.replace('/', "\\"))), "{read}");
-        let write = write_script(RemotePlatform::Windows, file, &Expect::Absent, &Change::Delete);
-        assert!(!write.contains("mktemp") && !write.contains("cmp -s"), "{write}");
+        assert!(
+            read.contains(&powershell_data(&file.rel.replace('/', "\\"))),
+            "{read}"
+        );
+        let write = write_script(
+            RemotePlatform::Windows,
+            file,
+            &Expect::Absent,
+            &Change::Delete,
+        );
+        assert!(
+            !write.contains("mktemp") && !write.contains("cmp -s"),
+            "{write}"
+        );
     }
     let script = hook_script_for(&windows_reporter(), "cline", "TaskStart");
     assert!(script.ends_with("& \"C:\\Users\\u\\.ferryx\\bin\\ferryx-remote-helper.exe\" agent-hook cline TaskStart\n"), "{script}");
@@ -491,14 +672,33 @@ fn windows_scripts_locate_the_same_files() {
 #[test]
 fn helper_commands_are_recognised_as_ferryx_entries() {
     for reporter in [reporter(), windows_reporter()] {
-        let text = merged_settings_text(HookShape::ClaudeGroups, "claude", &["Stop"], &reporter, Some("{}"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(stripped_settings_text(HookShape::ClaudeGroups, "claude", &text).unwrap().as_deref(), Some("{\n  \"hooks\": {}\n}\n"));
+        let text = merged_settings_text(
+            HookShape::ClaudeGroups,
+            "claude",
+            &["Stop"],
+            &reporter,
+            Some("{}"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            stripped_settings_text(HookShape::ClaudeGroups, "claude", &text)
+                .unwrap()
+                .as_deref(),
+            Some("{\n  \"hooks\": {}\n}\n")
+        );
     }
-    let other = Reporter { exe: "/usr/bin/not-ferryx".into(), windows: false };
-    let text = merged_settings_text(HookShape::ClaudeGroups, "claude", &["Stop"], &other, None).unwrap().unwrap();
-    assert_eq!(stripped_settings_text(HookShape::ClaudeGroups, "claude", &text).unwrap(), None);
+    let other = Reporter {
+        exe: "/usr/bin/not-ferryx".into(),
+        windows: false,
+    };
+    let text = merged_settings_text(HookShape::ClaudeGroups, "claude", &["Stop"], &other, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stripped_settings_text(HookShape::ClaudeGroups, "claude", &text).unwrap(),
+        None
+    );
 }
 
 /// Hooks are installed only for a staged helper whose own `--capabilities` lists `agentHookV1`; an

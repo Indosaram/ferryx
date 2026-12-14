@@ -122,16 +122,20 @@ pub async fn insert(
 }
 
 pub async fn get(pool: &SqlitePool, job_id: &str) -> Result<Option<JobRow>> {
-    Ok(
-        sqlx::query_as(&format!("SELECT {COLUMNS} FROM secretary_jobs WHERE job_id = ?"))
-            .bind(job_id)
-            .fetch_optional(pool)
-            .await?,
-    )
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM secretary_jobs WHERE job_id = ?"
+    ))
+    .bind(job_id)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// The owner's jobs, newest first: the live ones, and the finished ones when asked.
-pub async fn list(pool: &SqlitePool, principal: &str, include_finished: bool) -> Result<Vec<JobRow>> {
+pub async fn list(
+    pool: &SqlitePool,
+    principal: &str,
+    include_finished: bool,
+) -> Result<Vec<JobRow>> {
     let sql = if include_finished {
         format!("SELECT {COLUMNS} FROM secretary_jobs WHERE owner_principal = ? ORDER BY created_at DESC LIMIT 50")
     } else {
@@ -145,7 +149,11 @@ pub async fn list(pool: &SqlitePool, principal: &str, include_finished: bool) ->
 
 /// Every owner's jobs, newest first (the local `ferryx-cli secretary jobs`).
 pub async fn list_all(pool: &SqlitePool, include_finished: bool) -> Result<Vec<JobRow>> {
-    let filter = if include_finished { "" } else { "WHERE state IN ('active','pending_approval')" };
+    let filter = if include_finished {
+        ""
+    } else {
+        "WHERE state IN ('active','pending_approval')"
+    };
     Ok(sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM secretary_jobs {filter} ORDER BY created_at DESC LIMIT 100"
     ))
@@ -296,7 +304,11 @@ pub async fn claim(
 }
 
 /// The outcome recorded for occurrence `due_at` of `job_id`.
-pub async fn occurrence_outcome(pool: &SqlitePool, job_id: &str, due_at: &str) -> Result<Option<String>> {
+pub async fn occurrence_outcome(
+    pool: &SqlitePool,
+    job_id: &str,
+    due_at: &str,
+) -> Result<Option<String>> {
     Ok(sqlx::query_scalar(
         "SELECT outcome FROM secretary_occurrences WHERE job_id = ? AND due_at = ?",
     )
@@ -307,13 +319,20 @@ pub async fn occurrence_outcome(pool: &SqlitePool, job_id: &str, due_at: &str) -
 }
 
 pub async fn state_get(pool: &SqlitePool, key: &str) -> Result<Option<String>> {
-    Ok(sqlx::query_scalar("SELECT value FROM secretary_state WHERE key = ?")
-        .bind(key)
-        .fetch_optional(pool)
-        .await?)
+    Ok(
+        sqlx::query_scalar("SELECT value FROM secretary_state WHERE key = ?")
+            .bind(key)
+            .fetch_optional(pool)
+            .await?,
+    )
 }
 
-pub async fn state_set(pool: &SqlitePool, key: &str, value: &str, now: DateTime<Utc>) -> Result<()> {
+pub async fn state_set(
+    pool: &SqlitePool,
+    key: &str,
+    value: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
     sqlx::query(
         "INSERT INTO secretary_state(key, value, updated_at) VALUES(?,?,?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -349,7 +368,9 @@ mod tests {
     async fn a_replayed_job_is_stored_once_and_cancel_is_owner_scoped() {
         let pool = crate::storage::memory().await.unwrap();
         let call = parse("remind", json!({"text": "x", "inSeconds": 600})).unwrap();
-        let job = plan(&call, "C1/1.2", now(), chrono_tz::Asia::Seoul).unwrap().unwrap();
+        let job = plan(&call, "C1/1.2", now(), chrono_tz::Asia::Seoul)
+            .unwrap()
+            .unwrap();
         let (row, created) = insert(&pool, &job, &origin(), now()).await.unwrap();
         assert!(created);
         let (again, created) = insert(&pool, &job, &origin(), now()).await.unwrap();
@@ -358,9 +379,21 @@ mod tests {
         assert_eq!(next_due(&pool).await.unwrap(), Some(job.next_at));
         assert!(due(&pool, now()).await.unwrap().is_empty());
         assert_eq!(due(&pool, job.next_at).await.unwrap().len(), 1);
-        assert!(!finish_owned(&pool, &job.job_id, "slack:T1:U2", "cancelled", None, now()).await.unwrap());
-        assert!(finish_owned(&pool, &job.job_id, "slack:T1:U1", "cancelled", None, now()).await.unwrap());
-        assert!(!finish_owned(&pool, &job.job_id, "slack:T1:U1", "cancelled", None, now()).await.unwrap());
+        assert!(
+            !finish_owned(&pool, &job.job_id, "slack:T1:U2", "cancelled", None, now())
+                .await
+                .unwrap()
+        );
+        assert!(
+            finish_owned(&pool, &job.job_id, "slack:T1:U1", "cancelled", None, now())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !finish_owned(&pool, &job.job_id, "slack:T1:U1", "cancelled", None, now())
+                .await
+                .unwrap()
+        );
         assert_eq!(next_due(&pool).await.unwrap(), None);
         assert_eq!(list(&pool, "slack:T1:U1", false).await.unwrap().len(), 0);
         assert_eq!(list(&pool, "slack:T1:U1", true).await.unwrap().len(), 1);
@@ -369,10 +402,31 @@ mod tests {
     #[tokio::test]
     async fn an_occurrence_is_claimed_once() {
         let pool = crate::storage::memory().await.unwrap();
-        assert!(claim(&pool, "rem-1", "2026-12-10T00:00:00.000Z", "delivered", None, now()).await.unwrap());
-        assert!(!claim(&pool, "rem-1", "2026-12-10T00:00:00.000Z", "failed", None, now()).await.unwrap());
+        assert!(claim(
+            &pool,
+            "rem-1",
+            "2026-12-10T00:00:00.000Z",
+            "delivered",
+            None,
+            now()
+        )
+        .await
+        .unwrap());
+        assert!(!claim(
+            &pool,
+            "rem-1",
+            "2026-12-10T00:00:00.000Z",
+            "failed",
+            None,
+            now()
+        )
+        .await
+        .unwrap());
         assert_eq!(
-            occurrence_outcome(&pool, "rem-1", "2026-12-10T00:00:00.000Z").await.unwrap().as_deref(),
+            occurrence_outcome(&pool, "rem-1", "2026-12-10T00:00:00.000Z")
+                .await
+                .unwrap()
+                .as_deref(),
             Some("delivered")
         );
         state_set(&pool, "k", "1", now()).await.unwrap();

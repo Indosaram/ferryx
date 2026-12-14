@@ -69,7 +69,15 @@ fn tool_call_summary(arguments: &serde_json::Value) -> Option<String> {
 
 fn tool_call_input(arguments: &serde_json::Value) -> Option<String> {
     let direct = [
-        "code", "command", "cmd", "pattern", "query", "url", "path", "file_path", "prompt",
+        "code",
+        "command",
+        "cmd",
+        "pattern",
+        "query",
+        "url",
+        "path",
+        "file_path",
+        "prompt",
     ]
     .iter()
     .find_map(|key| arguments.get(*key).and_then(|v| v.as_str()))
@@ -102,7 +110,10 @@ pub fn is_valid_session_id(session_id: &str) -> bool {
 }
 
 pub fn transcript_path_for_session(home: &Path, session_id: &str) -> Option<PathBuf> {
-    transcript_path_in(&home.join(".omo").join("agent").join("sessions"), session_id)
+    transcript_path_in(
+        &home.join(".omo").join("agent").join("sessions"),
+        session_id,
+    )
 }
 
 /// The `<ts>_<id>.jsonl` file one session store root holds for `session_id`, if any.
@@ -159,8 +170,11 @@ pub fn latest_transcript_for_cwd(
     cwd: &str,
     session_id_hint: Option<&str>,
 ) -> Option<PathBuf> {
-    let candidate_dir =
-        home.join(".omo").join("agent").join("sessions").join(slug_for_cwd(cwd));
+    let candidate_dir = home
+        .join(".omo")
+        .join("agent")
+        .join("sessions")
+        .join(slug_for_cwd(cwd));
     let Ok(entries) = std::fs::read_dir(&candidate_dir) else {
         return None;
     };
@@ -368,7 +382,11 @@ fn parse_conversation<R: BufRead>(
             timestamp: record.timestamp,
             thinking: (!thinking.is_empty()).then_some(thinking),
             tool_calls,
-            tool_call_id: if is_tool_result { body.tool_call_id } else { None },
+            tool_call_id: if is_tool_result {
+                body.tool_call_id
+            } else {
+                None
+            },
             tool_name,
             is_error: if is_tool_result { body.is_error } else { None },
         });
@@ -395,7 +413,8 @@ pub fn store_holds_remote_session(store_json: &str, session_id: &str) -> bool {
         .and_then(|parsed| {
             parsed.get("remoteSessions")?.as_array().map(|rows| {
                 rows.iter().any(|row| {
-                    row.pointer("/descriptor/backendSessionId").and_then(|v| v.as_str())
+                    row.pointer("/descriptor/backendSessionId")
+                        .and_then(|v| v.as_str())
                         == Some(session_id)
                 })
             })
@@ -419,7 +438,9 @@ pub fn remote_target_from_store(
         .as_array()?
         .iter()
         .find(|row| {
-            row.pointer("/descriptor/backendSessionId").and_then(|v| v.as_str()) == Some(session_id)
+            row.pointer("/descriptor/backendSessionId")
+                .and_then(|v| v.as_str())
+                == Some(session_id)
         })?
         .get("descriptor")?
         .clone();
@@ -486,7 +507,8 @@ mod tests {
 
     #[test]
     fn test_synthetic_transcript_and_filtering() {
-        let temp_dir = std::env::temp_dir().join(format!("test_omo_session_{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_omo_session_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).unwrap();
         let file_path = temp_dir.join("2026-09-25_test-session.jsonl");
 
@@ -523,7 +545,8 @@ mod tests {
 
     #[test]
     fn test_display_false_excluded() {
-        let temp_dir = std::env::temp_dir().join(format!("test_omo_display_{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_omo_display_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).unwrap();
         let file_path = temp_dir.join("transcript.jsonl");
 
@@ -558,7 +581,8 @@ mod tests {
 
     #[test]
     fn test_limit_tail_and_paging() {
-        let temp_dir = std::env::temp_dir().join(format!("test_omo_paging_{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_omo_paging_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).unwrap();
         let file_path = temp_dir.join("transcript.jsonl");
 
@@ -592,7 +616,8 @@ mod tests {
 
     #[test]
     fn test_multi_part_content_concatenation() {
-        let temp_dir = std::env::temp_dir().join(format!("test_omo_multipart_{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_omo_multipart_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).unwrap();
         let file_path = temp_dir.join("transcript.jsonl");
 
@@ -613,7 +638,11 @@ mod tests {
     #[test]
     fn test_transcript_path_discovery() {
         let temp_dir = std::env::temp_dir().join(format!("test_omo_disc_{}", uuid::Uuid::new_v4()));
-        let session_dir = temp_dir.join(".omo").join("agent").join("sessions").join("--some-project--");
+        let session_dir = temp_dir
+            .join(".omo")
+            .join("agent")
+            .join("sessions")
+            .join("--some-project--");
         fs::create_dir_all(&session_dir).unwrap();
 
         let session_id = "01a0d650-db7a-7817-a21b-7be552a81e89";
@@ -671,8 +700,7 @@ mod tests {
         assert_eq!(newest, Some(newer_file));
 
         let hint = "08c4edec-26e9-4f0a-8365-47bb6f23166c".to_string();
-        let hinted_file =
-            session_dir.join(format!("2026-09-25T00-00-00-000Z_agent-{hint}.jsonl"));
+        let hinted_file = session_dir.join(format!("2026-09-25T00-00-00-000Z_agent-{hint}.jsonl"));
         File::create(&hinted_file).unwrap();
         std::fs::File::options()
             .write(true)
@@ -812,7 +840,9 @@ mod tests {
 
         let host: crate::ssh::SshHost =
             serde_json::from_value(target.host).expect("stored host deserializes");
-        let budget = 200usize.saturating_mul(4096).clamp(64 * 1024, 4 * 1024 * 1024);
+        let budget = 200usize
+            .saturating_mul(4096)
+            .clamp(64 * 1024, 4 * 1024 * 1024);
         let script = format!(
             "d={dir}; f=$(ls -t \"$d\"/*.jsonl 2>/dev/null | head -n 1); \
              if [ -n \"$f\" ]; then \
@@ -844,10 +874,7 @@ mod tests {
             .trim()
             .parse()
             .expect("size line is a number");
-        assert!(
-            reported_bytes > 0,
-            "the host must report a real file size"
-        );
+        assert!(reported_bytes > 0, "the host must report a real file size");
         let truncated = reported_bytes > budget;
         assert!(
             truncated,
@@ -855,7 +882,10 @@ mod tests {
         );
 
         let body = &bytes[split + 1..];
-        assert!(!body.is_empty(), "the paired host returned an empty transcript");
+        assert!(
+            !body.is_empty(),
+            "the paired host returned an empty transcript"
+        );
         let (items, malformed) = read_conversation_from_bytes(body, 200, None);
         assert!(
             items.len() > 10,
@@ -867,7 +897,9 @@ mod tests {
             "the remote side drops the partial first line, so nothing should be malformed"
         );
         assert!(
-            items.iter().any(|m| m.role == "user" && !m.text.trim().is_empty()),
+            items
+                .iter()
+                .any(|m| m.role == "user" && !m.text.trim().is_empty()),
             "a real conversation contains a non-empty user turn"
         );
     }
@@ -1032,7 +1064,10 @@ mod tests {
 
         let json = serde_json::to_value(assistant).unwrap();
         assert_eq!(json["toolCalls"][0]["input"], "print(1)");
-        assert!(json.get("toolCallId").is_none(), "absent fields must not be serialized");
+        assert!(
+            json.get("toolCallId").is_none(),
+            "absent fields must not be serialized"
+        );
     }
 
     #[test]

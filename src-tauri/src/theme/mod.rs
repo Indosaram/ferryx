@@ -10,15 +10,7 @@ pub const MAX_THEME_FILE_BYTES: u64 = 616 * 1024;
 pub const MAX_BACKGROUND_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub const BUILT_IN_THEME_IDS: &[&str] = &[
-    "charcoal",
-    "dark",
-    "light",
-    "system",
-    "t3-chat",
-    "grove",
-    "ocean",
-    "ember",
-    "iris",
+    "charcoal", "dark", "light", "system", "t3-chat", "grove", "ocean", "ember", "iris",
 ];
 
 pub const RESERVED_PUBLISH_IDS: &[&str] = &[
@@ -181,7 +173,14 @@ pub fn derive_theme_id_from_str(input: &str) -> String {
     if trimmed.len() >= 2 {
         trimmed
     } else {
-        format!("theme-{}", if trimmed.is_empty() { "custom" } else { &trimmed })
+        format!(
+            "theme-{}",
+            if trimmed.is_empty() {
+                "custom"
+            } else {
+                &trimmed
+            }
+        )
     }
 }
 
@@ -213,7 +212,8 @@ fn validate_theme_json_value(value: &Value) -> Result<(String, String, bool), St
             && obj.get("accent").and_then(Value::as_str).is_some());
     if !has_colors {
         return Err(
-            "Theme file must provide `colors`, `tokens`, or both `canvas` and `accent`.".to_string(),
+            "Theme file must provide `colors`, `tokens`, or both `canvas` and `accent`."
+                .to_string(),
         );
     }
 
@@ -232,9 +232,7 @@ fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
     }
     let tmp_name = format!(
         ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("theme"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("theme"),
         std::process::id()
     );
     let tmp_path = path.with_file_name(tmp_name);
@@ -247,7 +245,11 @@ fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
     }
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
-        format!("Failed to rename {} to {}: {e}", tmp_path.display(), path.display())
+        format!(
+            "Failed to rename {} to {}: {e}",
+            tmp_path.display(),
+            path.display()
+        )
     })
 }
 
@@ -305,8 +307,12 @@ pub fn read_theme_background_bytes_in(
 ) -> Result<(Vec<u8>, &'static str, String), String> {
     let asset = find_theme_background_in(themes_dir, theme_id)
         .ok_or_else(|| format!("No background image published for theme `{theme_id}`."))?;
-    let bytes = fs::read(&asset.path)
-        .map_err(|e| format!("Failed to read background image {}: {e}", asset.path.display()))?;
+    let bytes = fs::read(&asset.path).map_err(|e| {
+        format!(
+            "Failed to read background image {}: {e}",
+            asset.path.display()
+        )
+    })?;
     if bytes.len() as u64 > MAX_BACKGROUND_IMAGE_BYTES {
         return Err("Background image exceeds 16 MiB limit.".to_string());
     }

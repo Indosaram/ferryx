@@ -10,8 +10,8 @@ use sqlx::SqlitePool;
 
 use super::evidence::is_attested_ref;
 use super::types::{GoalError, GoalMode, ProposalState, RequirementStatus, StopReason};
-use crate::storage::WriteTx;
 use crate::storage::now_rfc3339;
+use crate::storage::WriteTx;
 
 /// A requirement as the owner writes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

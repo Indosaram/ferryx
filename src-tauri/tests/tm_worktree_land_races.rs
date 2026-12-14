@@ -155,22 +155,34 @@ fn multi_holder_custody_survives_handover_and_blocks_deletion_until_the_last_hol
     let (_temp, manager) = managed_repo();
     let repo = manager.repo_root().to_path_buf();
     let path = checkout(&manager, "handover");
-    let identity = WorktreeIdentity { ws_id: "ws".into(), slug: "handover".into() };
+    let identity = WorktreeIdentity {
+        ws_id: "ws".into(),
+        slug: "handover".into(),
+    };
 
     assert_eq!(
         custody::acquire(&repo, &path, &identity, "pane-a", 1).unwrap(),
-        CustodyDisposition::Managed { holders: holders(&["pane-a"]) }
+        CustodyDisposition::Managed {
+            holders: holders(&["pane-a"])
+        }
     );
     assert_eq!(
         custody::acquire(&repo, &path, &identity, "pane-b", 2).unwrap(),
-        CustodyDisposition::Managed { holders: holders(&["pane-a", "pane-b"]) }
+        CustodyDisposition::Managed {
+            holders: holders(&["pane-a", "pane-b"])
+        }
     );
-    assert!(lock_of(&repo, &path).is_some(), "an acquired worktree carries a git lock");
+    assert!(
+        lock_of(&repo, &path).is_some(),
+        "an acquired worktree carries a git lock"
+    );
 
     // One pane exits: the other still holds custody, so the lock stays.
     assert_eq!(
         custody::release(&repo, &path, "pane-a", 3).unwrap(),
-        CustodyDisposition::Managed { holders: holders(&["pane-b"]) }
+        CustodyDisposition::Managed {
+            holders: holders(&["pane-b"])
+        }
     );
     assert!(lock_of(&repo, &path).is_some());
     match manager.delete_worktree_and_branch_destructive(&path, true) {
@@ -179,12 +191,18 @@ fn multi_holder_custody_survives_handover_and_blocks_deletion_until_the_last_hol
         }
         other => panic!("a held worktree must refuse deletion, got {other:?}"),
     }
-    assert!(path.exists(), "a refused deletion leaves the checkout in place");
+    assert!(
+        path.exists(),
+        "a refused deletion leaves the checkout in place"
+    );
 
     // A rolling handover: the holder is still adopted by the new daemon, so it is not released
     // even though the old daemon reported it gone.
     custody::reconcile(&repo, &holders(&["pane-b"]), &holders(&["pane-b"]), 4).unwrap();
-    assert!(lock_of(&repo, &path).is_some(), "a live adopted holder is never reaped");
+    assert!(
+        lock_of(&repo, &path).is_some(),
+        "a live adopted holder is never reaped"
+    );
 
     // Confirmed exit with no live adoption releases the last holder and unlocks.
     custody::reconcile(&repo, &BTreeSet::new(), &holders(&["pane-b"]), 5).unwrap();
@@ -196,7 +214,9 @@ fn multi_holder_custody_survives_handover_and_blocks_deletion_until_the_last_hol
     );
 
     // With no holders left the deletion goes through (clean + merged -> trash tier).
-    manager.delete_worktree_and_branch_destructive(&path, false).unwrap();
+    manager
+        .delete_worktree_and_branch_destructive(&path, false)
+        .unwrap();
     assert!(!path.exists());
 }
 
@@ -211,15 +231,23 @@ fn concurrent_custody_acquisitions_keep_every_holder() {
             let (repo, path, barrier) = (&repo, &path, &barrier);
             scope.spawn(move || {
                 barrier.wait();
-                let identity = WorktreeIdentity { ws_id: "ws".into(), slug: "parallel".into() };
+                let identity = WorktreeIdentity {
+                    ws_id: "ws".into(),
+                    slug: "parallel".into(),
+                };
                 custody::acquire(repo, path, &identity, id, 1).unwrap();
             });
         }
     });
-    let identity = WorktreeIdentity { ws_id: "ws".into(), slug: "parallel".into() };
+    let identity = WorktreeIdentity {
+        ws_id: "ws".into(),
+        slug: "parallel".into(),
+    };
     assert_eq!(
         custody::acquire(&repo, &path, &identity, "p5", 2).unwrap(),
-        CustodyDisposition::Managed { holders: holders(&["p1", "p2", "p3", "p4", "p5"]) }
+        CustodyDisposition::Managed {
+            holders: holders(&["p1", "p2", "p3", "p4", "p5"])
+        }
     );
     for (index, id) in ["p1", "p2", "p3", "p4", "p5"].into_iter().enumerate() {
         assert!(lock_of(&repo, &path).is_some());
@@ -232,24 +260,39 @@ fn concurrent_custody_acquisitions_keep_every_holder() {
 fn primary_and_external_checkouts_are_exempt_from_custody() {
     let (_temp, manager) = managed_repo();
     let repo = manager.repo_root().to_path_buf();
-    let identity = WorktreeIdentity { ws_id: "ws".into(), slug: "task".into() };
+    let identity = WorktreeIdentity {
+        ws_id: "ws".into(),
+        slug: "task".into(),
+    };
 
     assert_eq!(
         custody::acquire(&repo, &repo, &identity, "pane", 1).unwrap(),
         CustodyDisposition::ExemptExternal
     );
-    assert_eq!(lock_of(&repo, &repo), None, "the primary checkout is never locked");
+    assert_eq!(
+        lock_of(&repo, &repo),
+        None,
+        "the primary checkout is never locked"
+    );
 
     // An Orca-style checkout outside the repository root jail.
     let (_external_temp, external_root) = canonical_temp();
-    let external = external_root.join("orca").join("workspaces").join("ws").join("task");
+    let external = external_root
+        .join("orca")
+        .join("workspaces")
+        .join("ws")
+        .join("task");
     fs::create_dir_all(external.parent().unwrap()).unwrap();
     git_worktree_add(&repo, &external, "orca/ws/task", None).unwrap();
     assert_eq!(
         custody::acquire(&repo, &external, &identity, "pane", 2).unwrap(),
         CustodyDisposition::ExemptExternal
     );
-    assert_eq!(lock_of(&repo, &external), None, "an external checkout is never locked");
+    assert_eq!(
+        lock_of(&repo, &external),
+        None,
+        "an external checkout is never locked"
+    );
 }
 
 #[test]
@@ -259,18 +302,27 @@ fn dirty_archive_and_clean_trash_retire_restore_and_purge_with_pinned_refs() {
     let path = checkout(&manager, "retire");
     fs::write(path.join("untracked.txt"), "keep me\n").unwrap();
 
-    manager.delete_worktree_and_branch_destructive(&path, false).unwrap();
+    manager
+        .delete_worktree_and_branch_destructive(&path, false)
+        .unwrap();
     let archived = manager.retired_worktrees().unwrap().pop().unwrap();
     assert_eq!(archived.tier, RetirementTier::Archive);
     assert_eq!(archived.state, RetirementState::Archived);
     assert!(archived.dirty);
     assert_eq!(archived.auto_purge_at_ms, None);
-    assert!(archived.retired_path.starts_with(repo.join(WORKTREE_DIR).join(WORKTREE_ARCHIVE_DIR)));
+    assert!(archived
+        .retired_path
+        .starts_with(repo.join(WORKTREE_DIR).join(WORKTREE_ARCHIVE_DIR)));
     let pin = format!("refs/ferryx/retired/{}", archived.id);
-    assert_eq!(resolve_ref(&repo, &pin).as_deref(), Some(archived.head_sha.as_str()));
+    assert_eq!(
+        resolve_ref(&repo, &pin).as_deref(),
+        Some(archived.head_sha.as_str())
+    );
     assert!(!path.exists());
 
-    manager.sweep_expired_trash(archived.retired_at_ms + 365 * DAY_MS).unwrap();
+    manager
+        .sweep_expired_trash(archived.retired_at_ms + 365 * DAY_MS)
+        .unwrap();
     assert_eq!(
         fs::read_to_string(archived.retired_path.join("untracked.txt")).unwrap(),
         "keep me\n",
@@ -278,10 +330,21 @@ fn dirty_archive_and_clean_trash_retire_restore_and_purge_with_pinned_refs() {
     );
 
     manager.restore_retired_worktree(&archived.id).unwrap();
-    assert_eq!(fs::read_to_string(path.join("untracked.txt")).unwrap(), "keep me\n");
-    assert_eq!(resolve_ref(&repo, &pin), None, "restore drops the retirement pin");
+    assert_eq!(
+        fs::read_to_string(path.join("untracked.txt")).unwrap(),
+        "keep me\n"
+    );
+    assert_eq!(
+        resolve_ref(&repo, &pin),
+        None,
+        "restore drops the retirement pin"
+    );
     assert!(manager.retired_worktrees().unwrap().is_empty());
-    let restored = git_worktree_list(&repo).unwrap().into_iter().find(|row| row.path == path).unwrap();
+    let restored = git_worktree_list(&repo)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.path == path)
+        .unwrap();
     assert_eq!(restored.branch, archived.branch);
     assert_eq!(restored.head, archived.head_sha);
     assert_eq!(restored.locked, None);
@@ -290,23 +353,44 @@ fn dirty_archive_and_clean_trash_retire_restore_and_purge_with_pinned_refs() {
     manager.safe_delete(&path).unwrap();
     let trashed = manager.retired_worktrees().unwrap().pop().unwrap();
     assert_eq!(trashed.tier, RetirementTier::Trash);
-    assert!(trashed.retired_path.starts_with(repo.join(WORKTREE_DIR).join(WORKTREE_TRASH_DIR)));
+    assert!(trashed
+        .retired_path
+        .starts_with(repo.join(WORKTREE_DIR).join(WORKTREE_TRASH_DIR)));
     assert_eq!(
         trashed.auto_purge_at_ms,
         Some(trashed.retired_at_ms + WORKTREE_TRASH_RETENTION_DAYS * DAY_MS)
     );
-    assert!(git_worktree_list(&repo).unwrap().iter().any(|row| row.path == trashed.retired_path));
+    assert!(git_worktree_list(&repo)
+        .unwrap()
+        .iter()
+        .any(|row| row.path == trashed.retired_path));
     let trash_pin = format!("refs/ferryx/retired/{}", trashed.id);
-    assert_eq!(resolve_ref(&repo, &trash_pin).as_deref(), Some(trashed.head_sha.as_str()));
+    assert_eq!(
+        resolve_ref(&repo, &trash_pin).as_deref(),
+        Some(trashed.head_sha.as_str())
+    );
 
-    manager.sweep_expired_trash(trashed.auto_purge_at_ms.unwrap() - 1).unwrap();
-    assert!(trashed.retired_path.exists(), "trash survives until its expiry");
+    manager
+        .sweep_expired_trash(trashed.auto_purge_at_ms.unwrap() - 1)
+        .unwrap();
+    assert!(
+        trashed.retired_path.exists(),
+        "trash survives until its expiry"
+    );
     manager.purge_retired_worktree(&trashed.id).unwrap();
     assert!(!trashed.retired_path.exists());
-    assert_eq!(resolve_ref(&repo, &trash_pin), None, "purge drops the retirement pin");
+    assert_eq!(
+        resolve_ref(&repo, &trash_pin),
+        None,
+        "purge drops the retirement pin"
+    );
     assert!(manager.retired_worktrees().unwrap().is_empty());
     git(&repo, &["worktree", "prune"]);
-    assert_eq!(git_worktree_list(&repo).unwrap().len(), 1, "only the primary checkout remains");
+    assert_eq!(
+        git_worktree_list(&repo).unwrap().len(),
+        1,
+        "only the primary checkout remains"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -327,7 +411,10 @@ fn anchored_checkpoint_keeps_the_index_survives_gc_and_restores_tracked_and_untr
     let head_before = git(&primary, &["rev-parse", "HEAD"]);
 
     let checkpoint = create_checkpoint(&primary, "before risky edit", 1_700_000_000_000).unwrap();
-    assert_eq!(checkpoint.ref_name, format!("{CHECKPOINT_REF_PREFIX}{}", checkpoint.id));
+    assert_eq!(
+        checkpoint.ref_name,
+        format!("{CHECKPOINT_REF_PREFIX}{}", checkpoint.id)
+    );
     validate_checkpoint_ref(&checkpoint.ref_name).unwrap();
     assert_eq!(checkpoint.parent_oid.as_deref(), Some(head_before.trim()));
     assert_eq!(
@@ -336,7 +423,11 @@ fn anchored_checkpoint_keeps_the_index_survives_gc_and_restores_tracked_and_untr
         "creating a checkpoint never writes the live index"
     );
     assert_eq!(git(&primary, &["rev-parse", "HEAD"]), head_before);
-    assert_eq!(git(&primary, &["stash", "list"]), "", "a checkpoint is not a stash");
+    assert_eq!(
+        git(&primary, &["stash", "list"]),
+        "",
+        "a checkpoint is not a stash"
+    );
 
     // Lose the work, then collect every unreachable object.
     fs::write(primary.join("tracked.txt"), "v3 clobbered\n").unwrap();
@@ -346,13 +437,28 @@ fn anchored_checkpoint_keeps_the_index_survives_gc_and_restores_tracked_and_untr
     let tree_spec = format!("{}^{{tree}}", checkpoint.commit_oid);
     git(&primary, &["cat-file", "-e", tree_spec.as_str()]);
     let listed = list_checkpoints(&primary, Some(primary.as_path())).unwrap();
-    assert!(listed.iter().any(|row| row.ref_name == checkpoint.ref_name), "{listed:?}");
+    assert!(
+        listed.iter().any(|row| row.ref_name == checkpoint.ref_name),
+        "{listed:?}"
+    );
 
     restore_checkpoint(&primary, &checkpoint.ref_name).unwrap();
-    assert_eq!(fs::read_to_string(primary.join("tracked.txt")).unwrap(), "v2\n");
-    assert_eq!(fs::read_to_string(primary.join("staged.txt")).unwrap(), "staged\n");
-    assert_eq!(fs::read_to_string(primary.join("untracked.txt")).unwrap(), "untracked\n");
-    assert!(!primary.join("stray.txt").exists(), "files the checkpoint lacks are removed");
+    assert_eq!(
+        fs::read_to_string(primary.join("tracked.txt")).unwrap(),
+        "v2\n"
+    );
+    assert_eq!(
+        fs::read_to_string(primary.join("staged.txt")).unwrap(),
+        "staged\n"
+    );
+    assert_eq!(
+        fs::read_to_string(primary.join("untracked.txt")).unwrap(),
+        "untracked\n"
+    );
+    assert!(
+        !primary.join("stray.txt").exists(),
+        "files the checkpoint lacks are removed"
+    );
     assert_eq!(
         fs::read(primary.join(".git").join("index")).unwrap(),
         index_before,
@@ -382,18 +488,40 @@ fn checkpoint_refs_outside_the_namespace_or_checkout_are_refused() {
         "",
     ] {
         assert!(
-            matches!(validate_checkpoint_ref(bad), Err(WorktreeError::InvalidNamespace { .. })),
+            matches!(
+                validate_checkpoint_ref(bad),
+                Err(WorktreeError::InvalidNamespace { .. })
+            ),
             "{bad:?} must be refused"
         );
-        assert!(restore_checkpoint(&primary, bad).is_err(), "{bad:?} must not restore");
-        assert!(delete_checkpoint(&primary, bad).is_err(), "{bad:?} must not delete");
+        assert!(
+            restore_checkpoint(&primary, bad).is_err(),
+            "{bad:?} must not restore"
+        );
+        assert!(
+            delete_checkpoint(&primary, bad).is_err(),
+            "{bad:?} must not delete"
+        );
     }
-    assert_eq!(git(&primary, &["rev-parse", "refs/heads/main"]), main_before);
+    assert_eq!(
+        git(&primary, &["rev-parse", "refs/heads/main"]),
+        main_before
+    );
 
     // A checkpoint taken from the primary cannot be restored into another checkout.
     let checkpoint = create_checkpoint(&primary, "primary", 1).unwrap();
     let linked = root.join("linked");
-    git(&primary, &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()]);
+    git(
+        &primary,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().unwrap(),
+        ],
+    );
     fs::write(linked.join("linked-only.txt"), "linked\n").unwrap();
     assert!(matches!(
         restore_checkpoint(&linked, &checkpoint.ref_name),
@@ -443,10 +571,22 @@ fn hydration_primary(root: &Path) -> PathBuf {
     fs::write(primary.join(WORKTREE_INCLUDE_FILE), INCLUDE_TEXT).unwrap();
     fs::write(primary.join(".env"), "TOKEN=placeholder\n").unwrap();
     fs::create_dir_all(primary.join("node_modules").join("pkg")).unwrap();
-    fs::write(primary.join("node_modules").join("pkg").join("index.js"), "module.exports = 1;\n").unwrap();
+    fs::write(
+        primary.join("node_modules").join("pkg").join("index.js"),
+        "module.exports = 1;\n",
+    )
+    .unwrap();
     fs::create_dir_all(primary.join("config").join("local")).unwrap();
-    fs::write(primary.join("config").join("local").join("a.json"), "{\"a\":1}\n").unwrap();
-    fs::write(primary.join("config").join("local").join("b.txt"), "not matched\n").unwrap();
+    fs::write(
+        primary.join("config").join("local").join("a.json"),
+        "{\"a\":1}\n",
+    )
+    .unwrap();
+    fs::write(
+        primary.join("config").join("local").join("b.txt"),
+        "not matched\n",
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         let outside = root.join("outside-secret.txt");
@@ -458,7 +598,17 @@ fn hydration_primary(root: &Path) -> PathBuf {
 }
 
 fn linked_worktree(primary: &Path, path: &Path, branch: &str) {
-    git(primary, &["worktree", "add", "-q", "-b", branch, path.to_str().unwrap()]);
+    git(
+        primary,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            path.to_str().unwrap(),
+        ],
+    );
 }
 
 #[test]
@@ -469,7 +619,10 @@ fn worktreeinclude_copy_fallback_hydrates_and_rejects_unsafe_entries() {
     linked_worktree(&primary, &dest, "copy");
     let primary_env = fs::read(primary.join(".env")).unwrap();
 
-    let options = HydrateOptions { allow_cow: false, ..HydrateOptions::default() };
+    let options = HydrateOptions {
+        allow_cow: false,
+        ..HydrateOptions::default()
+    };
     let report = hydrate_worktree_with(&primary, &dest, &options).unwrap();
 
     assert_eq!(report.method, Some(HydrationMethod::CopyFallback));
@@ -478,16 +631,31 @@ fn worktreeinclude_copy_fallback_hydrates_and_rejects_unsafe_entries() {
         fs::read_to_string(dest.join("node_modules").join("pkg").join("index.js")).unwrap(),
         "module.exports = 1;\n"
     );
-    assert_eq!(fs::read_to_string(dest.join("config").join("local").join("a.json")).unwrap(), "{\"a\":1}\n");
+    assert_eq!(
+        fs::read_to_string(dest.join("config").join("local").join("a.json")).unwrap(),
+        "{\"a\":1}\n"
+    );
     assert!(!dest.join("config").join("local").join("b.txt").exists());
     for hydrated in [".env", "node_modules", "config/local/a.json"] {
-        assert!(report.hydrated.iter().any(|row| row == hydrated), "{hydrated} in {report:?}");
+        assert!(
+            report.hydrated.iter().any(|row| row == hydrated),
+            "{hydrated} in {report:?}"
+        );
     }
     assert!(report.copied_entries >= 3, "{report:?}");
     // A tracked file the checkout already has is never overwritten by the primary's edit.
     assert!(report.skipped_existing >= 1, "{report:?}");
-    assert_eq!(fs::read_to_string(dest.join("README.md")).unwrap(), "# base\n");
-    assert!(report.skipped_missing.iter().any(|row| row == "missing-file"), "{report:?}");
+    assert_eq!(
+        fs::read_to_string(dest.join("README.md")).unwrap(),
+        "# base\n"
+    );
+    assert!(
+        report
+            .skipped_missing
+            .iter()
+            .any(|row| row == "missing-file"),
+        "{report:?}"
+    );
 
     for refused in REFUSED_PATTERNS {
         assert!(
@@ -502,18 +670,30 @@ fn worktreeinclude_copy_fallback_hydrates_and_rejects_unsafe_entries() {
 
     #[cfg(unix)]
     {
-        assert_eq!(fs::read_link(dest.join("link-in")).unwrap(), PathBuf::from(".env"));
+        assert_eq!(
+            fs::read_link(dest.join("link-in")).unwrap(),
+            PathBuf::from(".env")
+        );
         assert!(
-            report.rejected.iter().any(|issue| issue.path == "link-out" && issue.reason.contains("escapes")),
+            report
+                .rejected
+                .iter()
+                .any(|issue| issue.path == "link-out" && issue.reason.contains("escapes")),
             "{:?}",
             report.rejected
         );
-        assert!(fs::symlink_metadata(dest.join("link-out")).is_err(), "an escaping symlink is never recreated");
+        assert!(
+            fs::symlink_metadata(dest.join("link-out")).is_err(),
+            "an escaping symlink is never recreated"
+        );
     }
 
     // The primary checkout is only read.
     assert_eq!(fs::read(primary.join(".env")).unwrap(), primary_env);
-    assert_eq!(fs::read_to_string(primary.join("README.md")).unwrap(), "# primary local edit\n");
+    assert_eq!(
+        fs::read_to_string(primary.join("README.md")).unwrap(),
+        "# primary local edit\n"
+    );
 }
 
 #[test]
@@ -531,18 +711,26 @@ fn worktreeinclude_reports_the_platform_cow_method_or_copy_fallback() {
     } else {
         None
     };
-    let method = report.method.expect("files were copied, so a method is reported");
+    let method = report
+        .method
+        .expect("files were copied, so a method is reported");
     assert!(
         method == HydrationMethod::CopyFallback || Some(method) == platform_cow,
         "{method:?} is neither this platform's CoW method ({platform_cow:?}) nor the fallback"
     );
-    assert_eq!(fs::read(dest.join(".env")).unwrap(), fs::read(primary.join(".env")).unwrap());
+    assert_eq!(
+        fs::read(dest.join(".env")).unwrap(),
+        fs::read(primary.join(".env")).unwrap()
+    );
 
     // Hydrating again copies nothing new and overwrites nothing.
     fs::write(dest.join(".env"), "TOKEN=worktree-owned\n").unwrap();
     let again = hydrate_worktree(&primary, &dest).unwrap();
     assert_eq!(again.copied_entries, 0, "{again:?}");
-    assert_eq!(fs::read_to_string(dest.join(".env")).unwrap(), "TOKEN=worktree-owned\n");
+    assert_eq!(
+        fs::read_to_string(dest.join(".env")).unwrap(),
+        "TOKEN=worktree-owned\n"
+    );
 
     // The primary checkout itself is never a hydration target.
     assert!(hydrate_worktree(&primary, &primary).is_err());
@@ -570,51 +758,108 @@ fn land_fixture() -> LandFixture {
     let dir = TempDir::new().unwrap();
     let base = real_dir(dir.path());
     let bare = base.join("remote.git");
-    git(&base, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
+    git(
+        &base,
+        &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+    );
     let primary = base.join("primary");
     init_primary(&primary);
-    git(&primary, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(
+        &primary,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
     fs::create_dir_all(primary.join(".git").join("info")).unwrap();
-    fs::write(primary.join(".git").join("info").join("exclude"), ".ferryx-worktrees/\n").unwrap();
+    fs::write(
+        primary.join(".git").join("info").join("exclude"),
+        ".ferryx-worktrees/\n",
+    )
+    .unwrap();
     commit(&primary, "shared.txt", "one\ntwo\nthree\n", "shared");
     git(&primary, &["push", "-q", "origin", "main"]);
     let managed = primary.join(WORKTREE_DIR);
     let worktree = managed.join("ws1").join("feat");
-    git(&primary, &["worktree", "add", "-q", "-b", BRANCH, worktree.to_str().unwrap()]);
+    git(
+        &primary,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            BRANCH,
+            worktree.to_str().unwrap(),
+        ],
+    );
 
     fs::write(primary.join("shared.txt"), "one\ntwo\nthree\nlocal edit\n").unwrap();
     fs::write(primary.join("staged.txt"), "staged\n").unwrap();
     git(&primary, &["add", "staged.txt"]);
     fs::write(primary.join("untracked.txt"), "untracked\n").unwrap();
-    git(&primary, &["notes", "--ref", "ferryx", "add", "-m", "private note", "HEAD"]);
+    git(
+        &primary,
+        &[
+            "notes",
+            "--ref",
+            "ferryx",
+            "add",
+            "-m",
+            "private note",
+            "HEAD",
+        ],
+    );
     create_checkpoint(&primary, "pre-land", 1_700_000_000_000).unwrap();
 
-    let store = CompanionStateStore::open(base.join("state").join("team-machine-state.v1.json")).unwrap();
-    LandFixture { dir, bare, primary, worktree, managed, store }
+    let store =
+        CompanionStateStore::open(base.join("state").join("team-machine-state.v1.json")).unwrap();
+    LandFixture {
+        dir,
+        bare,
+        primary,
+        worktree,
+        managed,
+        store,
+    }
 }
 
 /// Raw bytes of the primary checkout's dirty files, live index and HEAD, plus its `main` ref.
 fn primary_fingerprint(fx: &LandFixture) -> Vec<(String, Vec<u8>)> {
-    let mut prints: Vec<(String, Vec<u8>)> =
-        ["shared.txt", "staged.txt", "untracked.txt", ".git/index", ".git/HEAD"]
-            .iter()
-            .map(|name| (name.to_string(), fs::read(fx.primary.join(name)).unwrap()))
-            .collect();
-    prints.push(("main".into(), git(&fx.primary, &["rev-parse", "refs/heads/main"]).into_bytes()));
+    let mut prints: Vec<(String, Vec<u8>)> = [
+        "shared.txt",
+        "staged.txt",
+        "untracked.txt",
+        ".git/index",
+        ".git/HEAD",
+    ]
+    .iter()
+    .map(|name| (name.to_string(), fs::read(fx.primary.join(name)).unwrap()))
+    .collect();
+    prints.push((
+        "main".into(),
+        git(&fx.primary, &["rev-parse", "refs/heads/main"]).into_bytes(),
+    ));
     prints
 }
 
 fn advance_remote(fx: &LandFixture, label: &str, file: &str, text: &str) -> String {
     let base = real_dir(fx.dir.path());
     let clone = base.join(format!("upstream-{label}"));
-    git(&base, &["clone", "-q", fx.bare.to_str().unwrap(), clone.to_str().unwrap()]);
+    git(
+        &base,
+        &[
+            "clone",
+            "-q",
+            fx.bare.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
     let sha = commit(&clone, file, text, label);
     git(&clone, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
     sha
 }
 
 fn remote_main(fx: &LandFixture) -> String {
-    git(&fx.bare, &["rev-parse", "refs/heads/main"]).trim().to_string()
+    git(&fx.bare, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_string()
 }
 
 fn confirm(fx: &LandFixture, request_id: &str) -> WriteConfirmation {
@@ -674,7 +919,11 @@ fn run_land(
     origin: &CallerOrigin,
     io: &RecordingIo<'_>,
 ) -> Result<LandResult, IpcError> {
-    let ledger = WriteLedger { store: &fx.store, repo_id: REPO_ID.into(), now_ms: 1_000 };
+    let ledger = WriteLedger {
+        store: &fx.store,
+        repo_id: REPO_ID.into(),
+        now_ms: 1_000,
+    };
     land(
         &LandRequest {
             worktree: &fx.worktree,
@@ -694,7 +943,10 @@ fn assert_clean_land(fx: &LandFixture, io: &RecordingIo<'_>) {
     for argv in io.argv.borrow().iter() {
         for arg in argv {
             assert!(
-                !arg.starts_with("--force") && arg != "-f" && !arg.starts_with('+') && !arg.contains(":+"),
+                !arg.starts_with("--force")
+                    && arg != "-f"
+                    && !arg.starts_with('+')
+                    && !arg.contains(":+"),
                 "forcing argv {argv:?}"
             );
         }
@@ -702,16 +954,34 @@ fn assert_clean_land(fx: &LandFixture, io: &RecordingIo<'_>) {
     let remote_refs = git(&fx.bare, &["for-each-ref", "--format=%(refname)"]);
     assert!(!remote_refs.contains(NOTES_REF), "{remote_refs}");
     assert!(!remote_refs.contains("refs/notes/"), "{remote_refs}");
-    assert!(!remote_refs.contains(CHECKPOINT_REF_PREFIX), "{remote_refs}");
+    assert!(
+        !remote_refs.contains(CHECKPOINT_REF_PREFIX),
+        "{remote_refs}"
+    );
     assert!(!remote_refs.contains("refs/ferryx/"), "{remote_refs}");
-    assert!(!fx.managed.join(LAND_TMP_DIR).exists(), "the temporary Land clone must be removed");
+    assert!(
+        !fx.managed.join(LAND_TMP_DIR).exists(),
+        "the temporary Land clone must be removed"
+    );
     // The private refs are still local to the primary.
-    assert!(git(&fx.primary, &["for-each-ref", "--format=%(refname)", NOTES_REF]).contains(NOTES_REF));
-    assert!(!git(&fx.primary, &["for-each-ref", "--format=%(refname)", CHECKPOINT_REF_PREFIX]).is_empty());
+    assert!(git(
+        &fx.primary,
+        &["for-each-ref", "--format=%(refname)", NOTES_REF]
+    )
+    .contains(NOTES_REF));
+    assert!(!git(
+        &fx.primary,
+        &["for-each-ref", "--format=%(refname)", CHECKPOINT_REF_PREFIX]
+    )
+    .is_empty());
 }
 
 fn claimed(fx: &LandFixture, request_id: &str) -> bool {
-    fx.store.snapshot().unwrap().git_write_receipts.contains_key(&format!("land:{request_id}"))
+    fx.store
+        .snapshot()
+        .unwrap()
+        .git_write_receipts
+        .contains_key(&format!("land:{request_id}"))
 }
 
 #[test]
@@ -724,19 +994,34 @@ fn land_succeeds_without_touching_the_dirty_primary_or_publishing_private_refs()
     let io = RecordingIo::default();
 
     let result = run_land(&fx, &confirm(&fx, "land-ok"), &CallerOrigin::Desktop, &io).unwrap();
-    let LandResult::Landed { receipt, replayed_shas, push_attempts, .. } = &result else {
+    let LandResult::Landed {
+        receipt,
+        replayed_shas,
+        push_attempts,
+        ..
+    } = &result
+    else {
         panic!("{result:?}");
     };
     assert_eq!(replayed_shas, &vec![first, second]);
     assert_eq!(*push_attempts, 1);
     assert_eq!(receipt.op, GitWriteOp::Land);
     assert_eq!(receipt.status, GitWriteStatus::Applied);
-    assert_eq!(receipt.resulting_head.as_deref(), Some(remote_main(&fx).as_str()));
     assert_eq!(
-        git(&fx.bare, &["log", "--format=%s", "main"]).lines().collect::<Vec<_>>(),
+        receipt.resulting_head.as_deref(),
+        Some(remote_main(&fx).as_str())
+    );
+    assert_eq!(
+        git(&fx.bare, &["log", "--format=%s", "main"])
+            .lines()
+            .collect::<Vec<_>>(),
         vec!["feature b", "feature a", "upstream", "shared", "base"]
     );
-    assert_eq!(primary_fingerprint(&fx), before, "the primary checkout must be byte-identical");
+    assert_eq!(
+        primary_fingerprint(&fx),
+        before,
+        "the primary checkout must be byte-identical"
+    );
     assert_eq!(io.landed.get(), 1);
     assert_eq!(io.stages.borrow().last(), Some(&LandStage::Landed));
     assert_clean_land(&fx, &io);
@@ -745,14 +1030,30 @@ fn land_succeeds_without_touching_the_dirty_primary_or_publishing_private_refs()
 #[test]
 fn land_conflict_pushes_nothing_and_leaves_the_primary_byte_identical() {
     let fx = land_fixture();
-    let offending = commit(&fx.worktree, "shared.txt", "one\ntwo feature\nthree\n", "feature edit");
+    let offending = commit(
+        &fx.worktree,
+        "shared.txt",
+        "one\ntwo feature\nthree\n",
+        "feature edit",
+    );
     let later = commit(&fx.worktree, "later.txt", "later\n", "feature later");
-    advance_remote(&fx, "upstream-edit", "shared.txt", "one\ntwo upstream\nthree\n");
+    advance_remote(
+        &fx,
+        "upstream-edit",
+        "shared.txt",
+        "one\ntwo upstream\nthree\n",
+    );
     let upstream = remote_main(&fx);
     let before = primary_fingerprint(&fx);
     let io = RecordingIo::default();
 
-    let result = run_land(&fx, &confirm(&fx, "land-conflict"), &CallerOrigin::Desktop, &io).unwrap();
+    let result = run_land(
+        &fx,
+        &confirm(&fx, "land-conflict"),
+        &CallerOrigin::Desktop,
+        &io,
+    )
+    .unwrap();
     assert_eq!(
         result,
         LandResult::Conflict {
@@ -764,8 +1065,15 @@ fn land_conflict_pushes_nothing_and_leaves_the_primary_byte_identical() {
     );
     assert_eq!(remote_main(&fx), upstream);
     assert_eq!(io.pushes.get(), 0);
-    assert_eq!(primary_fingerprint(&fx), before, "the primary checkout must be byte-identical");
-    assert!(!claimed(&fx, "land-conflict"), "nothing was written, so the claim is released");
+    assert_eq!(
+        primary_fingerprint(&fx),
+        before,
+        "the primary checkout must be byte-identical"
+    );
+    assert!(
+        !claimed(&fx, "land-conflict"),
+        "nothing was written, so the claim is released"
+    );
     assert_clean_land(&fx, &io);
 }
 
@@ -791,10 +1099,16 @@ fn land_push_race_is_refetched_and_lands_on_retry() {
     assert_eq!(io.pushes.get(), 2);
     assert!(io.stages.borrow().contains(&LandStage::RaceRetry));
     assert_eq!(
-        git(&fx.bare, &["log", "--format=%s", "main"]).lines().collect::<Vec<_>>(),
+        git(&fx.bare, &["log", "--format=%s", "main"])
+            .lines()
+            .collect::<Vec<_>>(),
         vec!["feature", "race", "shared", "base"]
     );
-    assert_eq!(primary_fingerprint(&fx), before, "the primary checkout must be byte-identical");
+    assert_eq!(
+        primary_fingerprint(&fx),
+        before,
+        "the primary checkout must be byte-identical"
+    );
     assert_clean_land(&fx, &io);
 }
 
@@ -805,9 +1119,21 @@ fn land_refuses_hub_autonomy_before_running_git() {
     let upstream = remote_main(&fx);
     let io = RecordingIo::default();
 
-    let error = run_land(&fx, &confirm(&fx, "land-hub"), &CallerOrigin::HubAutonomous, &io).unwrap_err();
-    assert_eq!(serde_json::to_value(&error.code).unwrap(), AUTONOMOUS_MERGE_FORBIDDEN);
-    assert!(io.argv.borrow().is_empty(), "a refused caller spawns no git");
+    let error = run_land(
+        &fx,
+        &confirm(&fx, "land-hub"),
+        &CallerOrigin::HubAutonomous,
+        &io,
+    )
+    .unwrap_err();
+    assert_eq!(
+        serde_json::to_value(&error.code).unwrap(),
+        AUTONOMOUS_MERGE_FORBIDDEN
+    );
+    assert!(
+        io.argv.borrow().is_empty(),
+        "a refused caller spawns no git"
+    );
     assert_eq!(io.pushes.get(), 0);
     assert_eq!(remote_main(&fx), upstream);
     assert!(!claimed(&fx, "land-hub"));
@@ -821,7 +1147,10 @@ fn land_outcome_unknown_is_terminal_and_never_retried() {
     let upstream = remote_main(&fx);
     let before = primary_fingerprint(&fx);
     let confirmation = confirm(&fx, "land-unknown");
-    let io = RecordingIo { indeterminate: true, ..RecordingIo::default() };
+    let io = RecordingIo {
+        indeterminate: true,
+        ..RecordingIo::default()
+    };
 
     let error = run_land(&fx, &confirmation, &CallerOrigin::Desktop, &io).unwrap_err();
     assert_eq!(error.code, IpcErrorCode::OperationOutcomeUnknown);
@@ -835,7 +1164,10 @@ fn land_outcome_unknown_is_terminal_and_never_retried() {
     let error = run_land(&fx, &confirmation, &CallerOrigin::Desktop, &again).unwrap_err();
     assert_eq!(error.code, IpcErrorCode::OperationOutcomeUnknown);
     assert_eq!(again.pushes.get(), 0);
-    assert!(again.argv.borrow().is_empty(), "a terminal unknown runs no git");
+    assert!(
+        again.argv.borrow().is_empty(),
+        "a terminal unknown runs no git"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -863,7 +1195,11 @@ fn assert_no_dotfiles(home: &Path) {
     for rel in tree(home) {
         for component in rel.components() {
             let name = component.as_os_str().to_string_lossy();
-            assert!(!name.starts_with('.'), "staging wrote a dotfile under HOME: {}", rel.display());
+            assert!(
+                !name.starts_with('.'),
+                "staging wrote a dotfile under HOME: {}",
+                rel.display()
+            );
         }
     }
 }
@@ -878,12 +1214,27 @@ fn git_shim_staging_writes_no_dotfiles_and_preserves_a_foreign_git() {
 
     let expected_files = if cfg!(windows) { 2 } else { 1 };
     assert_eq!(install_git_shims(&shims, &log).unwrap(), expected_files);
-    assert_eq!(install_git_shims(&shims, &log).unwrap(), 0, "staging is idempotent");
+    assert_eq!(
+        install_git_shims(&shims, &log).unwrap(),
+        0,
+        "staging is idempotent"
+    );
     assert_no_dotfiles(&home);
-    for rc in [".zshenv", ".zprofile", ".zlogin", ".zshrc", ".bashrc", ".bash_profile", ".profile"] {
+    for rc in [
+        ".zshenv",
+        ".zprofile",
+        ".zlogin",
+        ".zshrc",
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+    ] {
         assert!(!home.join(rc).exists(), "{rc} must never be written");
     }
-    let names: Vec<_> = git_shim_stage::render_git_shims("", cfg!(windows)).into_iter().map(|(name, _)| name).collect();
+    let names: Vec<_> = git_shim_stage::render_git_shims("", cfg!(windows))
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
     for name in &names {
         let body = fs::read_to_string(shims.join(name)).unwrap();
         assert!(git_shim_stage::is_ferryx_shim(&body), "{name}");
@@ -891,7 +1242,10 @@ fn git_shim_staging_writes_no_dotfiles_and_preserves_a_foreign_git() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(shims.join(git_shim_stage::POSIX_SHIM_NAME)).unwrap().permissions().mode();
+        let mode = fs::metadata(shims.join(git_shim_stage::POSIX_SHIM_NAME))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o755);
     }
 
@@ -900,13 +1254,21 @@ fn git_shim_staging_writes_no_dotfiles_and_preserves_a_foreign_git() {
     fs::create_dir_all(&foreign).unwrap();
     let foreign_body = "#!/bin/sh\nexec /usr/bin/git \"$@\"\n";
     fs::write(foreign.join("git"), foreign_body).unwrap();
-    assert_eq!(git_shim_stage::stage_git_shims(&foreign, "", false).unwrap(), 0);
-    assert_eq!(fs::read_to_string(foreign.join("git")).unwrap(), foreign_body);
+    assert_eq!(
+        git_shim_stage::stage_git_shims(&foreign, "", false).unwrap(),
+        0
+    );
+    assert_eq!(
+        fs::read_to_string(foreign.join("git")).unwrap(),
+        foreign_body
+    );
     assert!(!git_shim_stage::is_ferryx_shim(foreign_body));
 
     // The real git a pane's `FERRYX_REAL_GIT` carries is never the shim itself.
     let mut paths = vec![shims.clone()];
-    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
     let path_var = std::env::join_paths(paths).unwrap();
     let real = resolve_real_git(&path_var, &shims).expect("a real git is installed on PATH");
     assert!(!real.starts_with(&shims), "{}", real.display());
@@ -916,15 +1278,28 @@ fn git_shim_staging_writes_no_dotfiles_and_preserves_a_foreign_git() {
 fn git_shim_templates_are_marked_portable_and_bounded() {
     let posix = git_shim_stage::render_posix_shim("/run/ferryx/git-guard-bypass.log");
     assert!(posix.starts_with(&format!("#!/bin/sh\n{}", git_shim_stage::SCRIPT_MARKER)));
-    for bashism in ["[[", "declare ", "local ", "=(", "BASH_SOURCE", "$'", "function "] {
+    for bashism in [
+        "[[",
+        "declare ",
+        "local ",
+        "=(",
+        "BASH_SOURCE",
+        "$'",
+        "function ",
+    ] {
         assert!(!posix.contains(bashism), "the POSIX shim uses {bashism}");
     }
     assert!(posix.contains(&format!("-gt {}", git_shim_stage::RECURSION_LIMIT)));
     assert!(posix.contains(&format!("exit {}", git_shim_stage::BLOCKED_EXIT_CODE)));
     let cmd = git_shim_stage::render_windows_cmd_shim(r"C:\Ferryx\git-guard-bypass.log");
     assert!(git_shim_stage::is_ferryx_shim(&cmd));
-    assert!(!cmd.replace("\r\n", "").contains('\n'), "git.cmd must use CRLF only");
-    assert!(git_shim_stage::is_ferryx_shim(&git_shim_stage::render_windows_ps1_shim("")));
+    assert!(
+        !cmd.replace("\r\n", "").contains('\n'),
+        "git.cmd must use CRLF only"
+    );
+    assert!(git_shim_stage::is_ferryx_shim(
+        &git_shim_stage::render_windows_ps1_shim("")
+    ));
 }
 
 #[test]
@@ -932,15 +1307,26 @@ fn login_shell_path_order_classifier_names_the_first_git() {
     let shim = Path::new("/home/dev/.local/share/ferryx/shims");
     assert_eq!(
         classify_login_shell_git("/home/dev/.local/share/ferryx/shims/git\n", shim, false),
-        ShimPathStatus::InOrder { path: PathBuf::from("/home/dev/.local/share/ferryx/shims/git") }
+        ShimPathStatus::InOrder {
+            path: PathBuf::from("/home/dev/.local/share/ferryx/shims/git")
+        }
     );
     // Profile noise first; the last absolute line is the `command -v git` answer.
     assert_eq!(
         classify_login_shell_git("welcome back\n/usr/bin/git\n", shim, false),
-        ShimPathStatus::Reordered { expected: shim.join("git"), actual: PathBuf::from("/usr/bin/git") }
+        ShimPathStatus::Reordered {
+            expected: shim.join("git"),
+            actual: PathBuf::from("/usr/bin/git")
+        }
     );
-    assert_eq!(classify_login_shell_git("", shim, false), ShimPathStatus::NotFound);
-    assert_eq!(classify_login_shell_git("git: not found\n", shim, false), ShimPathStatus::NotFound);
+    assert_eq!(
+        classify_login_shell_git("", shim, false),
+        ShimPathStatus::NotFound
+    );
+    assert_eq!(
+        classify_login_shell_git("git: not found\n", shim, false),
+        ShimPathStatus::NotFound
+    );
 
     let windows_shim = Path::new(r"C:\Users\dev\AppData\Local\Ferryx\shims");
     assert!(matches!(
@@ -951,9 +1337,16 @@ fn login_shell_path_order_classifier_names_the_first_git() {
         ),
         ShimPathStatus::InOrder { .. }
     ));
-    match classify_login_shell_git("C:\\Program Files\\Git\\cmd\\git.exe\r\n", windows_shim, true) {
+    match classify_login_shell_git(
+        "C:\\Program Files\\Git\\cmd\\git.exe\r\n",
+        windows_shim,
+        true,
+    ) {
         ShimPathStatus::Reordered { actual, .. } => {
-            assert_eq!(actual, PathBuf::from("C:\\Program Files\\Git\\cmd\\git.exe"));
+            assert_eq!(
+                actual,
+                PathBuf::from("C:\\Program Files\\Git\\cmd\\git.exe")
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -981,9 +1374,17 @@ mod posix_shim {
         let log = bypass_log_path(&runtime);
         install_git_shims(&shims, &log).unwrap();
         let mut paths = vec![shims.clone()];
-        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
         let path_var = std::env::join_paths(paths).unwrap();
-        ShimHost { _temp: temp, root, shim: shims.join(git_shim_stage::POSIX_SHIM_NAME), log, path_var }
+        ShimHost {
+            _temp: temp,
+            root,
+            shim: shims.join(git_shim_stage::POSIX_SHIM_NAME),
+            log,
+            path_var,
+        }
     }
 
     /// Runs the staged shim the way a pane's `PATH` lookup would, as an agent with no terminal.
@@ -1009,7 +1410,10 @@ mod posix_shim {
     }
 
     fn code(output: &Output) -> i32 {
-        output.status.code().unwrap_or_else(|| panic!("killed by a signal: {output:?}"))
+        output
+            .status
+            .code()
+            .unwrap_or_else(|| panic!("killed by a signal: {output:?}"))
     }
 
     /// A dirty primary (tracked edit + untracked file) and a dirty linked worktree.
@@ -1018,7 +1422,17 @@ mod posix_shim {
         init_primary(&primary);
         commit(&primary, "tracked.txt", "committed\n", "tracked");
         let linked = host.root.join("linked");
-        git(&primary, &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()]);
+        git(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "linked",
+                linked.to_str().unwrap(),
+            ],
+        );
         fs::write(primary.join("tracked.txt"), "primary edit\n").unwrap();
         fs::write(primary.join("untracked.txt"), "untracked\n").unwrap();
         fs::write(linked.join("tracked.txt"), "linked edit\n").unwrap();
@@ -1038,16 +1452,32 @@ mod posix_shim {
             (primary.clone(), vec!["clean", "-fd"]),
             (primary.clone(), vec!["checkout", "--", "tracked.txt"]),
             (primary.clone(), vec!["restore", "tracked.txt"]),
-            (host.root.clone(), vec!["-C", primary_arg, "reset", "--hard"]),
+            (
+                host.root.clone(),
+                vec!["-C", primary_arg, "reset", "--hard"],
+            ),
             (host.root.clone(), vec!["-C", primary_arg, "clean", "-fd"]),
         ];
         for (cwd, args) in &cases {
             let output = shim(&host, cwd, args, &[]);
-            assert_eq!(code(&output), git_shim_stage::BLOCKED_EXIT_CODE, "git {args:?}: {output:?}");
-            assert!(String::from_utf8_lossy(&output.stderr).contains("FERRYX_GIT_GUARD=off"), "{output:?}");
+            assert_eq!(
+                code(&output),
+                git_shim_stage::BLOCKED_EXIT_CODE,
+                "git {args:?}: {output:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("FERRYX_GIT_GUARD=off"),
+                "{output:?}"
+            );
         }
-        assert_eq!(fs::read_to_string(primary.join("tracked.txt")).unwrap(), "primary edit\n");
-        assert_eq!(fs::read_to_string(primary.join("untracked.txt")).unwrap(), "untracked\n");
+        assert_eq!(
+            fs::read_to_string(primary.join("tracked.txt")).unwrap(),
+            "primary edit\n"
+        );
+        assert_eq!(
+            fs::read_to_string(primary.join("untracked.txt")).unwrap(),
+            "untracked\n"
+        );
         assert_eq!(git(&primary, &["stash", "list"]), "");
     }
 
@@ -1061,25 +1491,45 @@ mod posix_shim {
         let dry = shim(&host, &primary, &["clean", "-nd"], &[]);
         assert_eq!(code(&dry), 0, "{dry:?}");
         assert!(String::from_utf8_lossy(&dry.stdout).contains("untracked.txt"));
-        assert!(primary.join("untracked.txt").exists(), "a dry run removes nothing");
+        assert!(
+            primary.join("untracked.txt").exists(),
+            "a dry run removes nothing"
+        );
         let status = shim(&host, &primary, &["status", "--porcelain"], &[]);
         assert_eq!(code(&status), 0, "{status:?}");
 
         // A dirty linked worktree is the agent's own sandbox.
         let reset = shim(&host, &linked, &["reset", "--hard"], &[]);
         assert_eq!(code(&reset), 0, "{reset:?}");
-        assert_eq!(fs::read_to_string(linked.join("tracked.txt")).unwrap(), "committed\n");
+        assert_eq!(
+            fs::read_to_string(linked.join("tracked.txt")).unwrap(),
+            "committed\n"
+        );
         let clean = shim(&host, &linked, &["clean", "-fd"], &[]);
         assert_eq!(code(&clean), 0, "{clean:?}");
         assert!(!linked.join("scratch.txt").exists());
 
         // The explicit bypass runs the real git and leaves a breadcrumb.
-        let bypass = shim(&host, &primary, &["checkout", "--", "tracked.txt"], &[("FERRYX_GIT_GUARD", "off")]);
+        let bypass = shim(
+            &host,
+            &primary,
+            &["checkout", "--", "tracked.txt"],
+            &[("FERRYX_GIT_GUARD", "off")],
+        );
         assert_eq!(code(&bypass), 0, "{bypass:?}");
-        assert_eq!(fs::read_to_string(primary.join("tracked.txt")).unwrap(), "committed\n");
+        assert_eq!(
+            fs::read_to_string(primary.join("tracked.txt")).unwrap(),
+            "committed\n"
+        );
         let crumb = fs::read_to_string(&host.log).unwrap();
-        assert!(crumb.lines().any(|line| line.ends_with(" checkout")), "{crumb}");
-        assert!(!crumb.contains("tracked.txt"), "the breadcrumb records the subcommand only");
+        assert!(
+            crumb.lines().any(|line| line.ends_with(" checkout")),
+            "{crumb}"
+        );
+        assert!(
+            !crumb.contains("tracked.txt"),
+            "the breadcrumb records the subcommand only"
+        );
 
         // A clean primary passes even a hard reset.
         fs::remove_file(primary.join("untracked.txt")).unwrap();
@@ -1092,13 +1542,36 @@ mod posix_shim {
         let host = shim_host();
         let limit = git_shim_stage::RECURSION_LIMIT.to_string();
         let below = (git_shim_stage::RECURSION_LIMIT - 1).to_string();
-        let allowed = shim(&host, &host.root, &["version"], &[("FERRYX_GIT_SHIM_DEPTH", below.as_str())]);
+        let allowed = shim(
+            &host,
+            &host.root,
+            &["version"],
+            &[("FERRYX_GIT_SHIM_DEPTH", below.as_str())],
+        );
         assert_eq!(code(&allowed), 0, "{allowed:?}");
-        let refused = shim(&host, &host.root, &["version"], &[("FERRYX_GIT_SHIM_DEPTH", limit.as_str())]);
-        assert_eq!(code(&refused), git_shim_stage::BLOCKED_EXIT_CODE, "{refused:?}");
+        let refused = shim(
+            &host,
+            &host.root,
+            &["version"],
+            &[("FERRYX_GIT_SHIM_DEPTH", limit.as_str())],
+        );
+        assert_eq!(
+            code(&refused),
+            git_shim_stage::BLOCKED_EXIT_CODE,
+            "{refused:?}"
+        );
         assert!(String::from_utf8_lossy(&refused.stderr).contains("recursion depth limit"));
-        let absurd = shim(&host, &host.root, &["version"], &[("FERRYX_GIT_SHIM_DEPTH", "99999")]);
-        assert_eq!(code(&absurd), git_shim_stage::BLOCKED_EXIT_CODE, "{absurd:?}");
+        let absurd = shim(
+            &host,
+            &host.root,
+            &["version"],
+            &[("FERRYX_GIT_SHIM_DEPTH", "99999")],
+        );
+        assert_eq!(
+            code(&absurd),
+            git_shim_stage::BLOCKED_EXIT_CODE,
+            "{absurd:?}"
+        );
     }
 
     #[test]
@@ -1109,9 +1582,13 @@ mod posix_shim {
         let shims = host.shim.parent().unwrap().to_path_buf();
         let env = vec![
             ("HOME".to_string(), home.to_string_lossy().into_owned()),
-            ("PATH".to_string(), host.path_var.to_string_lossy().into_owned()),
+            (
+                "PATH".to_string(),
+                host.path_var.to_string_lossy().into_owned(),
+            ),
         ];
-        let status = probe_login_shell_git(Path::new("/bin/sh"), &env, &shims, Duration::from_secs(60));
+        let status =
+            probe_login_shell_git(Path::new("/bin/sh"), &env, &shims, Duration::from_secs(60));
         match &status {
             ShimPathStatus::InOrder { path } => assert_eq!(path, &host.shim),
             // A system login profile may rebuild PATH; the check reports it instead of editing it.
@@ -1119,7 +1596,11 @@ mod posix_shim {
             ShimPathStatus::NotFound => {}
             ShimPathStatus::Unavailable { .. } => panic!("the probe could not run: {status:?}"),
         }
-        assert!(tree(&home).is_empty(), "the probe wrote into HOME: {:?}", tree(&home));
+        assert!(
+            tree(&home).is_empty(),
+            "the probe wrote into HOME: {:?}",
+            tree(&home)
+        );
     }
 }
 
@@ -1130,11 +1611,28 @@ mod posix_shim {
 #[test]
 fn attribution_hooks_cover_every_client_hook_and_never_push_notes() {
     let standard = [
-        "applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit",
-        "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-checkout",
-        "post-merge", "pre-push", "pre-auto-gc", "post-rewrite", "sendemail-validate",
-        "fsmonitor-watchman", "p4-changelist", "p4-prepare-changelist", "p4-post-changelist",
-        "p4-pre-submit", "post-index-change", "reference-transaction",
+        "applypatch-msg",
+        "pre-applypatch",
+        "post-applypatch",
+        "pre-commit",
+        "pre-merge-commit",
+        "prepare-commit-msg",
+        "commit-msg",
+        "post-commit",
+        "pre-rebase",
+        "post-checkout",
+        "post-merge",
+        "pre-push",
+        "pre-auto-gc",
+        "post-rewrite",
+        "sendemail-validate",
+        "fsmonitor-watchman",
+        "p4-changelist",
+        "p4-prepare-changelist",
+        "p4-post-changelist",
+        "p4-pre-submit",
+        "post-index-change",
+        "reference-transaction",
     ];
     let names: BTreeSet<&str> = git_hook_stage::CLIENT_HOOKS.iter().copied().collect();
     assert_eq!(names.len(), 22);
@@ -1150,32 +1648,58 @@ fn attribution_hooks_cover_every_client_hook_and_never_push_notes() {
             script.contains("if [ \"${FERRYX_GIT_HOOK_ACTIVE:-0}\" = \"1\" ]; then exit 0; fi\nexport FERRYX_GIT_HOOK_ACTIVE=1\n"),
             "{hook} lacks the recursion guard"
         );
-        for bashism in ["[[", "declare ", "local ", "=(", "BASH_SOURCE", "$'", "function "] {
+        for bashism in [
+            "[[",
+            "declare ",
+            "local ",
+            "=(",
+            "BASH_SOURCE",
+            "$'",
+            "function ",
+        ] {
             assert!(!script.contains(bashism), "{hook} uses {bashism}");
         }
         assert!(
             !script.replace("pre-push", "").contains("push"),
             "{hook} must never push (notes stay local)"
         );
-        assert_eq!(script.contains("notes --ref=ferryx add"), hook == "post-commit", "{hook}");
+        assert_eq!(
+            script.contains("notes --ref=ferryx add"),
+            hook == "post-commit",
+            "{hook}"
+        );
     }
 
     let (_temp, root) = canonical_temp();
     let dir = root.join("git-hooks");
     let exe = "/opt/ferryx/bin/ferryx";
-    assert_eq!(git_hook_stage::stage_git_hooks(&dir, exe, false).unwrap(), 22);
-    assert_eq!(git_hook_stage::stage_git_hooks(&dir, exe, false).unwrap(), 0, "staging is idempotent");
+    assert_eq!(
+        git_hook_stage::stage_git_hooks(&dir, exe, false).unwrap(),
+        22
+    );
+    assert_eq!(
+        git_hook_stage::stage_git_hooks(&dir, exe, false).unwrap(),
+        0,
+        "staging is idempotent"
+    );
     assert_eq!(tree(&dir).len(), 22, "no temporary files are left behind");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         for hook in git_hook_stage::CLIENT_HOOKS {
-            assert_eq!(fs::metadata(dir.join(hook)).unwrap().permissions().mode() & 0o777, 0o755, "{hook}");
+            assert_eq!(
+                fs::metadata(dir.join(hook)).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "{hook}"
+            );
         }
     }
     let foreign = "#!/bin/sh\necho repository-owned\n";
     fs::write(dir.join("pre-commit"), foreign).unwrap();
-    assert_eq!(git_hook_stage::stage_git_hooks(&dir, exe, false).unwrap(), 0);
+    assert_eq!(
+        git_hook_stage::stage_git_hooks(&dir, exe, false).unwrap(),
+        0
+    );
     assert_eq!(fs::read_to_string(dir.join("pre-commit")).unwrap(), foreign);
 }
 
@@ -1187,7 +1711,10 @@ fn attribution_hooks_cover_every_client_hook_and_never_push_notes() {
 fn memory_pressure_is_never_fabricated_as_nominal() {
     let (_temp, root) = canonical_temp();
     let snapshot = ResourceSampler::new().sample_host(&root);
-    let named = snapshot.unavailable.iter().any(|name| name == MEMORY_PRESSURE_UNAVAILABLE);
+    let named = snapshot
+        .unavailable
+        .iter()
+        .any(|name| name == MEMORY_PRESSURE_UNAVAILABLE);
     assert_eq!(
         snapshot.memory_pressure.is_none(),
         named,
@@ -1197,7 +1724,10 @@ fn memory_pressure_is_never_fabricated_as_nominal() {
 
     // Unreadable or unknown readings stay `None` instead of defaulting to `Nominal`.
     assert_eq!(parse_linux_psi_memory(""), None);
-    assert_eq!(parse_linux_psi_memory("full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"), None);
+    assert_eq!(
+        parse_linux_psi_memory("full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"),
+        None
+    );
     assert_eq!(parse_linux_psi_memory("some avg10=NaN avg60=0.00\n"), None);
     assert_eq!(parse_linux_psi_memory("some avg10=-1.0\n"), None);
     assert_eq!(

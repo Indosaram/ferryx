@@ -1,5 +1,7 @@
 use crate::daemon::session_lifecycle::{SessionLifecycleRegistry, SessionProcessState};
-use crate::terminal::output_hub::{HistoryRange, OutputChunk, SessionAttachment, TerminalOutputHub};
+use crate::terminal::output_hub::{
+    HistoryRange, OutputChunk, SessionAttachment, TerminalOutputHub,
+};
 use crate::terminal::{PtyError, PtyManager, PtySession, TerminalSignal};
 use crate::worktree::manager::WorktreeManager;
 use parking_lot::Mutex;
@@ -25,7 +27,10 @@ fn ssh_command_with_pane_env(
             prefix.push_str(&format!("unset {key}; "));
         }
     }
-    let hooks = env.iter().find(|(key, _)| key == "GIT_CONFIG_VALUE_0").map(|(_, value)| value);
+    let hooks = env
+        .iter()
+        .find(|(key, _)| key == "GIT_CONFIG_VALUE_0")
+        .map(|(_, value)| value);
     if let Some(hooks) = hooks {
         if windows {
             let hooks = crate::ssh::runtime::powershell_data(hooks);
@@ -67,7 +72,12 @@ fn ssh_command_with_pane_env(
         }
     }
     for (key, value) in env {
-        if key.starts_with("GIT_CONFIG_") || matches!(key.as_str(), "FERRYX_GIT_CONFIG_START" | "FERRYX_GIT_CONFIG_LEN") {
+        if key.starts_with("GIT_CONFIG_")
+            || matches!(
+                key.as_str(),
+                "FERRYX_GIT_CONFIG_START" | "FERRYX_GIT_CONFIG_LEN"
+            )
+        {
             continue;
         }
         if windows {
@@ -115,39 +125,65 @@ mod pane_shell_env_tests {
         let script = "printf '%s\\n' \"$GIT_CONFIG_COUNT\" \"$GIT_CONFIG_KEY_0\" \"$GIT_CONFIG_VALUE_1\" \"$GIT_CONFIG_KEY_2\" \"$GIT_CONFIG_VALUE_2\" \"$FERRYX_GIT_CONFIG_START\" \"$PATH\" \"${FERRYX_GIT_SHIM_DEPTH-unset}\"";
         let wrapped = crate::ssh::runtime::RemoteExecutor::Sh.command(script);
         let command = ssh_command_with_pane_env(
-            &wrapped, &env, false, crate::ssh::runtime::RemoteExecutor::Sh,
+            &wrapped,
+            &env,
+            false,
+            crate::ssh::runtime::RemoteExecutor::Sh,
         );
         // The POSIX setup runs inside `sh -c '<script>'`; the login shell only parses the wrapper.
         assert!(command.starts_with("sh -c '"), "{command}");
         assert!(command.ends_with('\''), "{command}");
-        let output = std::process::Command::new("/bin/sh").arg("-c").arg(command)
-            .env_clear().env("PATH", "/usr/bin:/bin")
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
             .env("GIT_CONFIG_COUNT", "2")
-            .env("GIT_CONFIG_KEY_0", "user.key").env("GIT_CONFIG_VALUE_0", "first")
-            .env("GIT_CONFIG_KEY_1", "other.key").env("GIT_CONFIG_VALUE_1", "second")
-            .env("FERRYX_GIT_SHIM_DEPTH", "7").output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            .env("GIT_CONFIG_KEY_0", "user.key")
+            .env("GIT_CONFIG_VALUE_0", "first")
+            .env("GIT_CONFIG_KEY_1", "other.key")
+            .env("GIT_CONFIG_VALUE_1", "second")
+            .env("FERRYX_GIT_SHIM_DEPTH", "7")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(String::from_utf8(output.stdout).unwrap(), "4\nuser.key\nsecond\ncore.hooksPath\n/remote/hooks with space\n2\n/remote/shim:/usr/bin:/bin\nunset\n");
     }
 
     #[test]
     fn ssh_shell_leaves_malformed_remote_git_config_untouched() {
         let inputs = super::super::spawn_env::PaneEnvInputs {
-            git_hooks_dir: Some("/remote/hooks".into()), ..Default::default()
+            git_hooks_dir: Some("/remote/hooks".into()),
+            ..Default::default()
         };
         let env = super::super::spawn_env::compose_pane_env(&[], &inputs, false).env;
         let script = "printf '%s\\n' \"$GIT_CONFIG_COUNT\" \"$GIT_CONFIG_KEY_0\" \"${FERRYX_GIT_CONFIG_START-unset}\"";
         let wrapped = crate::ssh::runtime::RemoteExecutor::Sh.command(script);
         let command = ssh_command_with_pane_env(
-            &wrapped, &env, false, crate::ssh::runtime::RemoteExecutor::Sh,
+            &wrapped,
+            &env,
+            false,
+            crate::ssh::runtime::RemoteExecutor::Sh,
         );
         assert!(command.starts_with("sh -c '"), "{command}");
-        let output = std::process::Command::new("/bin/sh").arg("-c").arg(command)
-            .env_clear().env("PATH", "/usr/bin:/bin")
-            .env("GIT_CONFIG_COUNT", "abc").env("GIT_CONFIG_KEY_0", "user.key")
-            .output().unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_COUNT", "abc")
+            .env("GIT_CONFIG_KEY_0", "user.key")
+            .output()
+            .unwrap();
         assert!(output.status.success());
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), "abc\nuser.key\nunset\n");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "abc\nuser.key\nunset\n"
+        );
     }
 }
 
@@ -213,9 +249,12 @@ async fn drain_keeper_output(
             crate::daemon::keeper_session::KeeperOutput::Bytes { offset, data } => {
                 let read_unix_micros =
                     crate::terminal::metrics::take_pty_read_timestamp(session_id, data.len());
-                if let Some((_chunk, replies)) =
-                    output_hub.publish_logged_with_replies(session_id, offset, data, read_unix_micros)
-                {
+                if let Some((_chunk, replies)) = output_hub.publish_logged_with_replies(
+                    session_id,
+                    offset,
+                    data,
+                    read_unix_micros,
+                ) {
                     spawn_program_status_replies(reply_service, session_id, replies);
                 }
             }
@@ -233,9 +272,9 @@ async fn drain_keeper_output(
 /// so the call runs inline rather than panicking.
 #[cfg(unix)]
 fn run_keeper_io<T>(operation: impl FnOnce() -> T) -> T {
-    if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
-        handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-    }) {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
         return tokio::task::block_in_place(operation);
     }
     operation()
@@ -277,7 +316,9 @@ pub struct PasteCancelOutcome {
 pub enum PasteChunkError {
     /// Refused (paste already cancelled) or stopped by `CancelPaste`; `bytes_written` is the
     /// exact count of this chunk's bytes the kernel accepted.
-    Cancelled { bytes_written: usize },
+    Cancelled {
+        bytes_written: usize,
+    },
     /// The daemon holds no record of this paste; nothing was written.
     Unknown,
     Failed(PtyError),
@@ -287,7 +328,9 @@ impl From<PasteChunkError> for crate::ipc::IpcError {
     fn from(error: PasteChunkError) -> Self {
         match error {
             PasteChunkError::Cancelled { bytes_written } => Self::new(
-                crate::ipc::IpcErrorCode::Custom(crate::daemon::protocol::PASTE_CANCELLED_CODE.into()),
+                crate::ipc::IpcErrorCode::Custom(
+                    crate::daemon::protocol::PASTE_CANCELLED_CODE.into(),
+                ),
                 "Paste cancelled",
             )
             .with_details(serde_json::json!({
@@ -298,7 +341,9 @@ impl From<PasteChunkError> for crate::ipc::IpcError {
                 "partial": bytes_written > 0,
             })),
             PasteChunkError::Unknown => Self::new(
-                crate::ipc::IpcErrorCode::Custom(crate::daemon::protocol::PASTE_UNKNOWN_CODE.into()),
+                crate::ipc::IpcErrorCode::Custom(
+                    crate::daemon::protocol::PASTE_UNKNOWN_CODE.into(),
+                ),
                 "Paste unknown to this daemon",
             )
             .with_details(serde_json::json!({
@@ -348,17 +393,25 @@ impl PasteRegistry {
         let mut records = self.records.lock();
         Self::prune(&mut records, MAX_PASTE_RECORDS - 1);
         if records.len() >= MAX_PASTE_RECORDS {
-            return Err(PtyError::InputError { bytes_written: 0, message: "PASTE_REGISTRY_FULL".into() });
+            return Err(PtyError::InputError {
+                bytes_written: 0,
+                message: "PASTE_REGISTRY_FULL".into(),
+            });
         }
         let paste_id = uuid::Uuid::new_v4().to_string();
-        records.insert((session_id.to_string(), paste_id.clone()), PasteRecord::new());
+        records.insert(
+            (session_id.to_string(), paste_id.clone()),
+            PasteRecord::new(),
+        );
         Ok(paste_id)
     }
 
     /// Drops expired idle records, then the oldest idle records beyond the requested limit.
     /// Only registration reserves an extra slot. In-flight records are never dropped.
     fn prune(records: &mut std::collections::HashMap<(String, String), PasteRecord>, limit: usize) {
-        records.retain(|_, record| !*record.idle.borrow() || record.touched.elapsed() < PASTE_RECORD_RETENTION);
+        records.retain(|_, record| {
+            !*record.idle.borrow() || record.touched.elapsed() < PASTE_RECORD_RETENTION
+        });
         if records.len() <= limit {
             return;
         }
@@ -399,10 +452,13 @@ impl Default for TerminalService {
 
 impl TerminalService {
     #[cfg(all(test, unix))]
-    pub(crate) fn with_remote_connector_for_test(connector: Arc<dyn super::remote::Connector>) -> Self {
+    pub(crate) fn with_remote_connector_for_test(
+        connector: Arc<dyn super::remote::Connector>,
+    ) -> Self {
         let mut service = Self::default();
         service.remote = Arc::new(super::remote::RemoteRuntime::with_connector(
-            service.output_hub.clone(), connector,
+            service.output_hub.clone(),
+            connector,
         ));
         service
     }
@@ -499,9 +555,7 @@ impl TerminalService {
         })?;
         self.output_hub
             .import_session_state(session_id, snapshot)
-            .map_err(|error| {
-                format!("the hub refused a checkpoint for {session_id}: {error}")
-            })
+            .map_err(|error| format!("the hub refused a checkpoint for {session_id}: {error}"))
     }
 
     /// Drains a reattached keeper session's bytes into the hub.
@@ -674,7 +728,8 @@ impl TerminalService {
     }
 
     pub fn suspension_receipt(&self, session_id: &str) -> Option<super::ActuationReceipt> {
-        self.get_session(session_id).and_then(|session| session.suspension_receipt())
+        self.get_session(session_id)
+            .and_then(|session| session.suspension_receipt())
     }
 
     /// Generation-aware admission. The returned future must be awaited for delivery status.
@@ -686,14 +741,18 @@ impl TerminalService {
     ) -> Result<futures_util::future::BoxFuture<'static, Result<(), PtyError>>, PtyError> {
         if super::paired_runtime::Runtime::owns(id) {
             let pending = self.paired.write(id, generation, data)?;
-            return Ok(Box::pin(async move { pending.await.map_err(PtyError::RemoteInput) }));
+            return Ok(Box::pin(async move {
+                pending.await.map_err(PtyError::RemoteInput)
+            }));
         }
         if self.remote.contains(id) {
             let pending = self
                 .remote
                 .write(id, generation, data)
                 .map_err(|e| PtyError::Other(e.to_string()))?;
-            return Ok(Box::pin(async move { pending.await.map_err(PtyError::RemoteInput) }));
+            return Ok(Box::pin(async move {
+                pending.await.map_err(PtyError::RemoteInput)
+            }));
         }
         // A keeper-owned session has no master here, so the write is the keeper's. It is a socket
         // round trip rather than a queue push -- the pool may wait 30 s for a permit and the verb
@@ -736,7 +795,10 @@ impl TerminalService {
                         .write_input_cancellable(chunk)
                         .await
                         .map_err(|error| match error {
-                            PtyError::InputError { bytes_written, message } => PtyError::InputError {
+                            PtyError::InputError {
+                                bytes_written,
+                                message,
+                            } => PtyError::InputError {
                                 bytes_written: index * MAX_CHUNK_SIZE + bytes_written,
                                 message,
                             },
@@ -789,19 +851,18 @@ impl TerminalService {
         #[cfg(any(unix, windows))]
         {
             if !super::paired_runtime::Runtime::owns(id) && !self.remote.contains(id) {
-                let session = self
-                    .pty_manager
-                    .get_session(id)
-                    .ok_or_else(|| {
-                        if self.keeper_serves(id) {
-                            PasteChunkError::Failed(PtyError::Other(
-                                "Pastes are not supported for keeper-owned sessions".into(),
-                            ))
-                        } else {
-                            PasteChunkError::Failed(PtyError::SessionNotFound(id.to_string()))
-                        }
-                    })?;
-                return self.write_local_paste_chunk(&session, id, paste_id, &data, final_chunk).await;
+                let session = self.pty_manager.get_session(id).ok_or_else(|| {
+                    if self.keeper_serves(id) {
+                        PasteChunkError::Failed(PtyError::Other(
+                            "Pastes are not supported for keeper-owned sessions".into(),
+                        ))
+                    } else {
+                        PasteChunkError::Failed(PtyError::SessionNotFound(id.to_string()))
+                    }
+                })?;
+                return self
+                    .write_local_paste_chunk(&session, id, paste_id, &data, final_chunk)
+                    .await;
             }
         }
         let _ = (paste_id, final_chunk);
@@ -837,11 +898,20 @@ impl TerminalService {
                 }));
             }
             record.idle.send_replace(false);
-            (record.cancel.clone(), Arc::clone(&record.accepted), record.idle.clone())
+            (
+                record.cancel.clone(),
+                Arc::clone(&record.accepted),
+                record.idle.clone(),
+            )
         };
         // Restores the idle flag even if this future is dropped, so a waiting cancel never
         // outlives its bound because of a vanished chunk. Byte accounting lives in `progress`.
-        struct Settle<'a> { registry: &'a PasteRegistry, key: (String, String), done: bool, idle: watch::Sender<bool> }
+        struct Settle<'a> {
+            registry: &'a PasteRegistry,
+            key: (String, String),
+            done: bool,
+            idle: watch::Sender<bool>,
+        }
         impl Drop for Settle<'_> {
             fn drop(&mut self) {
                 if let Some(record) = self.registry.records.lock().get_mut(&self.key) {
@@ -851,19 +921,33 @@ impl TerminalService {
                 self.idle.send_replace(true);
             }
         }
-        let mut settle = Settle { registry: &self.pastes, key, done: false, idle };
+        let mut settle = Settle {
+            registry: &self.pastes,
+            key,
+            done: false,
+            idle,
+        };
         let start = progress.load(std::sync::atomic::Ordering::Acquire);
         let in_request = || (progress.load(std::sync::atomic::Ordering::Acquire) - start) as usize;
         for chunk in data.chunks(MAX_CHUNK_SIZE) {
             match session.write_input_until(chunk, &token, &progress).await {
                 Ok(()) => {}
                 Err(super::session::InputStop::Cancelled { .. }) => {
-                    return Err(PasteChunkError::Cancelled { bytes_written: in_request() });
+                    return Err(PasteChunkError::Cancelled {
+                        bytes_written: in_request(),
+                    });
                 }
-                Err(super::session::InputStop::Failed(PtyError::InputError { message, .. })) => {
-                    return Err(PasteChunkError::Failed(PtyError::InputError { bytes_written: in_request(), message }));
+                Err(super::session::InputStop::Failed(PtyError::InputError {
+                    message, ..
+                })) => {
+                    return Err(PasteChunkError::Failed(PtyError::InputError {
+                        bytes_written: in_request(),
+                        message,
+                    }));
                 }
-                Err(super::session::InputStop::Failed(error)) => return Err(PasteChunkError::Failed(error)),
+                Err(super::session::InputStop::Failed(error)) => {
+                    return Err(PasteChunkError::Failed(error))
+                }
             }
         }
         settle.done = final_chunk;
@@ -879,7 +963,11 @@ impl TerminalService {
             let mut records = self.pastes.records.lock();
             let found = records.contains_key(&key);
             let Some(record) = records.get_mut(&key) else {
-                return PasteCancelOutcome { found: false, bytes_written: 0, settled: false };
+                return PasteCancelOutcome {
+                    found: false,
+                    bytes_written: 0,
+                    settled: false,
+                };
             };
             record.touched = std::time::Instant::now();
             record.cancel.cancel();
@@ -889,7 +977,11 @@ impl TerminalService {
             .await
             .is_ok_and(|result| result.is_ok());
         let bytes_written = progress.load(std::sync::atomic::Ordering::Acquire);
-        PasteCancelOutcome { found, bytes_written, settled }
+        PasteCancelOutcome {
+            found,
+            bytes_written,
+            settled,
+        }
     }
 
     pub fn resize_operation(
@@ -989,7 +1081,14 @@ impl TerminalService {
         pane_env: super::spawn_env::PaneEnvInputs,
     ) -> Result<(String, watch::Receiver<()>), PtyError> {
         let (session_id, pty_rx) = self.pty_manager.spawn_in_worktree_resolved_with_pane_env(
-            session_id, cmd, cols, rows, canonical_worktree, workspace_id, vault_env, pane_env,
+            session_id,
+            cmd,
+            cols,
+            rows,
+            canonical_worktree,
+            workspace_id,
+            vault_env,
+            pane_env,
         )?;
         Ok(self.register_output(session_id, pty_rx, cols, rows))
     }
@@ -1018,8 +1117,15 @@ impl TerminalService {
         rows: u16,
         state_endpoint: Option<&crate::ssh::state_bridge::StateEndpoint>,
     ) -> Result<(String, watch::Receiver<()>), PtyError> {
-        self.spawn_ssh_with_pane_env(host, environment, remote_root, cols, rows, state_endpoint,
-            super::spawn_env::PaneEnvInputs::default())
+        self.spawn_ssh_with_pane_env(
+            host,
+            environment,
+            remote_root,
+            cols,
+            rows,
+            state_endpoint,
+            super::spawn_env::PaneEnvInputs::default(),
+        )
     }
 
     /// Inputs contain remote staged paths, never paths from the local daemon.
@@ -1056,7 +1162,8 @@ impl TerminalService {
         let windows = environment.platform == crate::ssh::runtime::RemotePlatform::Windows;
         let composed = super::spawn_env::compose_pane_env(&[], &pane_env, windows);
         if let Some(command) = plan.args.last_mut() {
-            *command = ssh_command_with_pane_env(command, &composed.env, windows, environment.executor);
+            *command =
+                ssh_command_with_pane_env(command, &composed.env, windows, environment.executor);
         }
         let mut cmd = CommandBuilder::new(&plan.program);
         cmd.args(&plan.args);
@@ -1101,7 +1208,8 @@ impl TerminalService {
             #[cfg(unix)]
             let drained_keeper = match keeper_rx {
                 Some(mut rx) => {
-                    drain_keeper_output(&output_hub, &reply_service, &session_id_clone, &mut rx).await;
+                    drain_keeper_output(&output_hub, &reply_service, &session_id_clone, &mut rx)
+                        .await;
                     true
                 }
                 None => false,
@@ -1158,10 +1266,8 @@ impl TerminalService {
         let publish_ack = self.pty_manager.take_publish_ack(&session_id);
         tokio::spawn(async move {
             while let Some(chunk) = pty_rx.recv().await {
-                let read_unix_micros = crate::terminal::metrics::take_pty_read_timestamp(
-                    &session_id,
-                    chunk.len(),
-                );
+                let read_unix_micros =
+                    crate::terminal::metrics::take_pty_read_timestamp(&session_id, chunk.len());
                 if let Some((_chunk, replies)) =
                     output_hub.publish_with_replies(&session_id, chunk, read_unix_micros)
                 {
@@ -1194,7 +1300,9 @@ impl TerminalService {
         &self,
         session_id: &str,
     ) -> Result<(Vec<u8>, broadcast::Receiver<OutputChunk>), PtyError> {
-        if !self.list_sessions().contains(&session_id.to_string()) && !self.output_hub.has_session(session_id) {
+        if !self.list_sessions().contains(&session_id.to_string())
+            && !self.output_hub.has_session(session_id)
+        {
             return Err(PtyError::SessionNotFound(session_id.to_string()));
         }
 
@@ -1208,7 +1316,9 @@ impl TerminalService {
         session_id: &str,
         after_sequence: Option<u64>,
     ) -> Result<SessionAttachment, PtyError> {
-        if !self.list_sessions().contains(&session_id.to_string()) && !self.output_hub.has_session(session_id) {
+        if !self.list_sessions().contains(&session_id.to_string())
+            && !self.output_hub.has_session(session_id)
+        {
             return Err(PtyError::SessionNotFound(session_id.to_string()));
         }
 
@@ -1225,7 +1335,9 @@ impl TerminalService {
         session_id: &str,
         after_sequence: Option<u64>,
     ) -> Result<(SessionAttachment, Vec<HistoryRange>), PtyError> {
-        if !self.list_sessions().contains(&session_id.to_string()) && !self.output_hub.has_session(session_id) {
+        if !self.list_sessions().contains(&session_id.to_string())
+            && !self.output_hub.has_session(session_id)
+        {
             return Err(PtyError::SessionNotFound(session_id.to_string()));
         }
 
@@ -1271,7 +1383,8 @@ impl TerminalService {
                 .map_err(|_| PtyError::SessionNotFound(session_id.to_string()))?;
             Ok((attachment, ranges, Some(generation)))
         } else {
-            let (attachment, ranges) = self.attach_with_sequence_ranges(session_id, after_sequence)?;
+            let (attachment, ranges) =
+                self.attach_with_sequence_ranges(session_id, after_sequence)?;
             Ok((attachment, ranges, None))
         }
     }
@@ -1443,43 +1556,68 @@ impl TerminalService {
                 "Session suspend is not supported for keeper-owned sessions".into(),
             ));
         }
-        let session = self.get_session(session_id)
+        let session = self
+            .get_session(session_id)
             .ok_or_else(|| PtyError::SessionNotFound(session_id.into()))?;
         let target = crate::ipc::run_blocking(move || {
-            session.suspension_target().map_err(crate::ipc::IpcError::internal)
-        }).await.map_err(|error| PtyError::Other(error.to_string()))?;
-        self.suspend_verified_session(session_id, target).await.map(|_| ())
+            session
+                .suspension_target()
+                .map_err(crate::ipc::IpcError::internal)
+        })
+        .await
+        .map_err(|error| PtyError::Other(error.to_string()))?;
+        self.suspend_verified_session(session_id, target)
+            .await
+            .map(|_| ())
     }
 
-    pub async fn suspend_verified_session(&self, session_id: &str, target: super::SuspensionTarget)
-        -> Result<super::ActuationReceipt, PtyError>
-    {
-        let session = self.get_session(session_id)
+    pub async fn suspend_verified_session(
+        &self,
+        session_id: &str,
+        target: super::SuspensionTarget,
+    ) -> Result<super::ActuationReceipt, PtyError> {
+        let session = self
+            .get_session(session_id)
             .ok_or_else(|| PtyError::SessionNotFound(session_id.into()))?;
         let receipt = crate::ipc::run_blocking(move || {
-            let actual = session.suspension_target().map_err(crate::ipc::IpcError::internal)?;
+            let actual = session
+                .suspension_target()
+                .map_err(crate::ipc::IpcError::internal)?;
             let receipt = actuate_suspension(&actual, &target, super::stop_for_owned_suspension)
                 .map_err(crate::ipc::IpcError::internal)?;
             session.set_suspension_receipt(Some(receipt.clone()));
             Ok(receipt)
-        }).await.map_err(|error| PtyError::Other(error.to_string()))?;
+        })
+        .await
+        .map_err(|error| PtyError::Other(error.to_string()))?;
         self.lifecycle.lock().mark_suspended(session_id.to_string());
         Ok(receipt)
     }
 
-    pub async fn resume_owned_session(&self, session_id: &str, target: super::SuspensionTarget) -> Result<(), PtyError> {
-        let session = self.get_session(session_id)
+    pub async fn resume_owned_session(
+        &self,
+        session_id: &str,
+        target: super::SuspensionTarget,
+    ) -> Result<(), PtyError> {
+        let session = self
+            .get_session(session_id)
             .ok_or_else(|| PtyError::SessionNotFound(session_id.into()))?;
         crate::ipc::run_blocking(move || {
-            let actual = session.suspension_target().map_err(crate::ipc::IpcError::internal)?;
+            let actual = session
+                .suspension_target()
+                .map_err(crate::ipc::IpcError::internal)?;
             if actual != target {
-                return Err(crate::ipc::IpcError::internal(super::SuspensionError::IdentityMismatch { pid: target.pid }));
+                return Err(crate::ipc::IpcError::internal(
+                    super::SuspensionError::IdentityMismatch { pid: target.pid },
+                ));
             }
             auto_resume_suspension(&target, super::classify_stop_source, super::resume_owned)
                 .map_err(crate::ipc::IpcError::internal)?;
             session.set_suspension_receipt(None);
             Ok(())
-        }).await.map_err(|error| PtyError::Other(error.to_string()))?;
+        })
+        .await
+        .map_err(|error| PtyError::Other(error.to_string()))?;
         self.lifecycle.lock().mark_running(session_id);
         Ok(())
     }
@@ -1497,10 +1635,16 @@ impl TerminalService {
         }
         let manager = self.pty_manager.clone();
         let id = session_id.to_owned();
-        crate::ipc::run_blocking(move || manager.signal(&id, TerminalSignal::Continue)
-            .map_err(crate::ipc::IpcError::internal)).await
-            .map_err(|error| PtyError::Other(error.to_string()))?;
-        if let Some(session) = self.get_session(session_id) { session.set_suspension_receipt(None); }
+        crate::ipc::run_blocking(move || {
+            manager
+                .signal(&id, TerminalSignal::Continue)
+                .map_err(crate::ipc::IpcError::internal)
+        })
+        .await
+        .map_err(|error| PtyError::Other(error.to_string()))?;
+        if let Some(session) = self.get_session(session_id) {
+            session.set_suspension_receipt(None);
+        }
         self.lifecycle.lock().mark_running(session_id.to_string());
         Ok(())
     }
@@ -1568,17 +1712,31 @@ impl TerminalService {
     pub fn describe_live_sessions(&self) -> Vec<crate::daemon::protocol::LiveSessionInfo> {
         let mut out = Vec::new();
         for id in self.pty_manager.list_sessions() {
-            let Some(session) = self.pty_manager.get_session(&id) else { continue };
-            let start = session.suspension_target().ok().and_then(|t| t.started_at_unix_ms);
-            out.push(local_live_info(id, session.pid(), start, session.is_reader_finished()));
+            let Some(session) = self.pty_manager.get_session(&id) else {
+                continue;
+            };
+            let start = session
+                .suspension_target()
+                .ok()
+                .and_then(|t| t.started_at_unix_ms);
+            out.push(local_live_info(
+                id,
+                session.pid(),
+                start,
+                session.is_reader_finished(),
+            ));
         }
         for id in self.remote.list() {
-            let Some(details) = self.remote.details(&id) else { continue };
+            let Some(details) = self.remote.details(&id) else {
+                continue;
+            };
             out.push(remote_live_info(id, details.state, details.pid));
         }
         for id in self.paired.list() {
             // The host-reported pid and the actor's transport/exit state; never a local pid.
-            let Some(live) = self.paired.live_state(&id) else { continue };
+            let Some(live) = self.paired.live_state(&id) else {
+                continue;
+            };
             out.push(crate::daemon::protocol::LiveSessionInfo::remote(
                 crate::daemon::protocol::LiveSessionKind::Paired,
                 id,
@@ -1630,7 +1788,11 @@ pub(crate) fn remote_live_info(
     let connected = matches!(state, S::Connected);
     let reader_open = matches!(state, S::Connected | S::Reconnecting);
     crate::daemon::protocol::LiveSessionInfo::remote(
-        crate::daemon::protocol::LiveSessionKind::Ssh, id, pid, reader_open, connected,
+        crate::daemon::protocol::LiveSessionKind::Ssh,
+        id,
+        pid,
+        reader_open,
+        connected,
     )
 }
 
@@ -1642,27 +1804,53 @@ mod paste_cancel_tests {
     async fn cancellation_keeps_receipt_when_session_record_is_removed() {
         let service = TerminalService::default();
         let record = PasteRecord::new();
-        record.accepted.store(17, std::sync::atomic::Ordering::Release);
+        record
+            .accepted
+            .store(17, std::sync::atomic::Ordering::Release);
         record.idle.send_replace(false);
         let idle = record.idle.clone();
-        service.pastes.records.lock().insert(("s".into(), "p".into()), record);
+        service
+            .pastes
+            .records
+            .lock()
+            .insert(("s".into(), "p".into()), record);
         let mut cancel = Box::pin(service.cancel_paste("s", "p"));
-        assert!(matches!(futures_util::poll!(cancel.as_mut()), std::task::Poll::Pending));
+        assert!(matches!(
+            futures_util::poll!(cancel.as_mut()),
+            std::task::Poll::Pending
+        ));
         service.pastes.forget_session("s");
         idle.send_replace(true);
-        assert_eq!(cancel.await, PasteCancelOutcome { found: true, bytes_written: 17, settled: true });
+        assert_eq!(
+            cancel.await,
+            PasteCancelOutcome {
+                found: true,
+                bytes_written: 17,
+                settled: true
+            }
+        );
     }
 
     #[tokio::test]
     async fn cancel_before_first_chunk_refuses_the_whole_paste_without_touching_ordinary_input() {
         let service = TerminalService::default();
         let outcome = service.cancel_paste("no-such-session", "p-early").await;
-        assert_eq!(outcome, PasteCancelOutcome { found: false, bytes_written: 0, settled: false });
+        assert_eq!(
+            outcome,
+            PasteCancelOutcome {
+                found: false,
+                bytes_written: 0,
+                settled: false
+            }
+        );
         // Unknown IDs cannot create records, so a later chunk cannot restart them.
         let key = ("no-such-session".to_string(), "p-early".to_string());
         assert!(!service.pastes.records.lock().contains_key(&key));
         service.pastes.forget_session("no-such-session");
-        assert!(service.pastes.records.lock().is_empty(), "close must drop the session's records");
+        assert!(
+            service.pastes.records.lock().is_empty(),
+            "close must drop the session's records"
+        );
     }
 
     #[test]
@@ -1672,7 +1860,10 @@ mod paste_cancel_tests {
         busy.idle.send_replace(false);
         records.insert(("s".to_string(), "busy".to_string()), busy);
         for index in 0..MAX_PASTE_RECORDS + 50 {
-            records.insert(("s".to_string(), format!("idle-{index}")), PasteRecord::new());
+            records.insert(
+                ("s".to_string(), format!("idle-{index}")),
+                PasteRecord::new(),
+            );
             PasteRegistry::prune(&mut records, MAX_PASTE_RECORDS);
         }
         assert!(records.len() <= MAX_PASTE_RECORDS);
@@ -1682,7 +1873,9 @@ mod paste_cancel_tests {
     #[test]
     fn registry_lookup_at_capacity_preserves_registered_pastes() {
         let registry = PasteRegistry::default();
-        let ids: Vec<_> = (0..MAX_PASTE_RECORDS).map(|_| registry.begin("s").unwrap()).collect();
+        let ids: Vec<_> = (0..MAX_PASTE_RECORDS)
+            .map(|_| registry.begin("s").unwrap())
+            .collect();
         let mut records = registry.records.lock();
         PasteRegistry::prune(&mut records, MAX_PASTE_RECORDS);
         assert_eq!(records.len(), MAX_PASTE_RECORDS);
@@ -1696,9 +1889,21 @@ mod paste_cancel_tests {
         let registry = PasteRegistry::default();
         for _ in 0..MAX_PASTE_RECORDS {
             let id = registry.begin("s").unwrap();
-            registry.records.lock().get(&("s".into(), id)).unwrap().idle.send_replace(false);
+            registry
+                .records
+                .lock()
+                .get(&("s".into(), id))
+                .unwrap()
+                .idle
+                .send_replace(false);
         }
-        assert!(matches!(registry.begin("s"), Err(PtyError::InputError { bytes_written: 0, .. })));
+        assert!(matches!(
+            registry.begin("s"),
+            Err(PtyError::InputError {
+                bytes_written: 0,
+                ..
+            })
+        ));
         assert_eq!(registry.records.lock().len(), MAX_PASTE_RECORDS);
     }
 
@@ -1852,7 +2057,10 @@ mod paste_cancel_tests {
         cmd.args(["-c", "exec sleep 600"]);
         let (id, rx) = service.pty_manager().spawn(cmd, 80, 24).unwrap();
         let (_id, mut ended) = service.register_output(id.clone(), rx, 80, 24);
-        assert_eq!(service.process_state(&id), Some(SessionProcessState::Running));
+        assert_eq!(
+            service.process_state(&id),
+            Some(SessionProcessState::Running)
+        );
 
         service.close_session(&id).await.unwrap();
         assert!(service.get_session(&id).is_none());
@@ -1865,7 +2073,10 @@ mod paste_cancel_tests {
     }
 
     #[cfg(target_os = "linux")]
-    async fn await_marker(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>, marker: &str) -> Option<String> {
+    async fn await_marker(
+        rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        marker: &str,
+    ) -> Option<String> {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let mut seen = Vec::new();
             while let Some(chunk) = rx.recv().await {
@@ -1885,23 +2096,31 @@ mod paste_cancel_tests {
     /// Drives `paste` only on its own wakeups until it is parked on a master the kernel reports
     /// unwritable (the tty input queue is full): `Ok(None)`, or until it finishes: `Ok(Some(out))`.
     #[cfg(target_os = "linux")]
-    async fn drive_until_parked<F>(paste: &mut std::pin::Pin<Box<F>>, master_fd: i32) -> Result<Option<F::Output>, ()>
+    async fn drive_until_parked<F>(
+        paste: &mut std::pin::Pin<Box<F>>,
+        master_fd: i32,
+    ) -> Result<Option<F::Output>, ()>
     where
         F: std::future::Future,
     {
         use std::task::Poll;
         let writable = || {
-            let mut probe = libc::pollfd { fd: master_fd, events: libc::POLLOUT, revents: 0 };
+            let mut probe = libc::pollfd {
+                fd: master_fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
             // SAFETY: one initialized pollfd; the session keeps the fd alive for the call.
             (unsafe { libc::poll(&mut probe, 1, 0) }) > 0 && probe.revents & libc::POLLOUT != 0
         };
-        tokio::time::timeout(std::time::Duration::from_secs(30), std::future::poll_fn(|cx| {
-            match paste.as_mut().poll(cx) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            std::future::poll_fn(|cx| match paste.as_mut().poll(cx) {
                 Poll::Ready(out) => Poll::Ready(Some(out)),
                 Poll::Pending if !writable() => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
-            }
-        }))
+            }),
+        )
         .await
         .map_err(|_| ())
     }
@@ -1932,44 +2151,83 @@ mod paste_cancel_tests {
         let registered = service.begin_paste(&id).unwrap();
         let writing = registered.clone();
         let mut paste = Box::pin(async move {
-            paste_service.write_paste_chunk(&paste_id, 0, &writing, vec![b'x'; TOTAL], true).await
+            paste_service
+                .write_paste_chunk(&paste_id, 0, &writing, vec![b'x'; TOTAL], true)
+                .await
         });
-        let parked = if ready { drive_until_parked(&mut paste, master_fd).await } else { Err(()) };
+        let parked = if ready {
+            drive_until_parked(&mut paste, master_fd).await
+        } else {
+            Err(())
+        };
         let parked_ok = matches!(parked, Ok(None));
         let (result, outcome) = if parked_ok {
             tokio::join!(paste.as_mut(), service.cancel_paste(&id, &registered))
         } else {
             drop(paste);
-            (Err(PasteChunkError::Failed(PtyError::Other("paste was not parked".into()))),
-                service.cancel_paste(&id, &registered).await)
+            (
+                Err(PasteChunkError::Failed(PtyError::Other(
+                    "paste was not parked".into(),
+                ))),
+                service.cancel_paste(&id, &registered).await,
+            )
         };
-        let late = service.write_paste_chunk(&id, 0, &registered, vec![b'y'; 16], false).await;
+        let late = service
+            .write_paste_chunk(&id, 0, &registered, vec![b'y'; 16], false)
+            .await;
         service.pastes.forget_session(&id);
-        let evicted = service.write_paste_chunk(&id, 0, &registered, vec![b'y'; 16], false).await;
+        let evicted = service
+            .write_paste_chunk(&id, 0, &registered, vec![b'y'; 16], false)
+            .await;
         let released = tokio::task::spawn_blocking(move || {
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(release)?.write_all(b"g")
-        }).await.unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(release)?
+                .write_all(b"g")
+        })
+        .await
+        .unwrap();
         let control = session.write_input_cancellable(&[0x03]).await;
         let report = await_marker(&mut output, "CTRL=1").await;
         service.close_session(&id).await.unwrap();
 
         assert!(ready, "fixture never configured raw input");
-        assert!(parked_ok, "paste must be parked on the full PTY input queue");
+        assert!(
+            parked_ok,
+            "paste must be parked on the full PTY input queue"
+        );
         let outcome_bytes = outcome.bytes_written as usize;
         assert!(outcome.found && outcome.settled, "{outcome:?}");
         assert!(outcome_bytes > 0 && outcome_bytes < TOTAL, "{outcome:?}");
         match result {
-            Err(PasteChunkError::Cancelled { bytes_written }) => assert_eq!(bytes_written, outcome_bytes),
+            Err(PasteChunkError::Cancelled { bytes_written }) => {
+                assert_eq!(bytes_written, outcome_bytes)
+            }
             other => panic!("pending chunk must stop as cancelled: {other:?}"),
         }
-        assert!(matches!(late, Err(PasteChunkError::Cancelled { bytes_written: 0 })), "{late:?}");
-        assert!(matches!(evicted, Err(PasteChunkError::Unknown)), "{evicted:?}");
+        assert!(
+            matches!(late, Err(PasteChunkError::Cancelled { bytes_written: 0 })),
+            "{late:?}"
+        );
+        assert!(
+            matches!(evicted, Err(PasteChunkError::Unknown)),
+            "{evicted:?}"
+        );
         released.unwrap();
-        assert!(control.is_ok(), "ordinary control byte after cancellation: {control:?}");
+        assert!(
+            control.is_ok(),
+            "ordinary control byte after cancellation: {control:?}"
+        );
         let report = report.expect("program reports what it received");
-        let line = report.lines().find(|line| line.contains("COUNT=")).unwrap().trim().to_string();
+        let line = report
+            .lines()
+            .find(|line| line.contains("COUNT="))
+            .unwrap()
+            .trim()
+            .to_string();
         assert_eq!(line, format!("COUNT={outcome_bytes} Y=0 OTHER=0 CTRL=1"));
     }
 
@@ -1996,33 +2254,55 @@ mod paste_cancel_tests {
         let registered = service.begin_paste(&id).unwrap();
         let writing = registered.clone();
         let mut paste = Box::pin(async move {
-            paste_service.write_paste_chunk(&paste_id, 0, &writing, vec![b'x'; TOTAL], true).await
+            paste_service
+                .write_paste_chunk(&paste_id, 0, &writing, vec![b'x'; TOTAL], true)
+                .await
         });
-        let parked = if ready { drive_until_parked(&mut paste, master_fd).await } else { Err(()) };
+        let parked = if ready {
+            drive_until_parked(&mut paste, master_fd).await
+        } else {
+            Err(())
+        };
         let parked_ok = parked.is_ok();
         let (result, outcome) = match parked {
             Ok(None) => tokio::join!(paste.as_mut(), service.cancel_paste(&id, &registered)),
             Ok(Some(done)) => (done, service.cancel_paste(&id, &registered).await),
             Err(()) => {
                 drop(paste);
-                (Err(PasteChunkError::Failed(PtyError::Other("paste stalled".into()))),
-                    service.cancel_paste(&id, &registered).await)
+                (
+                    Err(PasteChunkError::Failed(PtyError::Other(
+                        "paste stalled".into(),
+                    ))),
+                    service.cancel_paste(&id, &registered).await,
+                )
             }
         };
         let control = session.write_input_cancellable(&[0x03]).await;
-        let interrupted = if control.is_ok() { await_marker(&mut output, "GOT_INT").await } else { None };
+        let interrupted = if control.is_ok() {
+            await_marker(&mut output, "GOT_INT").await
+        } else {
+            None
+        };
         service.close_session(&id).await.unwrap();
 
         assert!(ready, "fixture never announced READY");
-        assert!(parked_ok, "paste neither parked nor finished within the bound");
+        assert!(
+            parked_ok,
+            "paste neither parked nor finished within the bound"
+        );
         assert!(outcome.found && outcome.settled, "{outcome:?}");
         match result {
             Ok(()) => assert_eq!(outcome.bytes_written as usize, TOTAL),
-            Err(PasteChunkError::Cancelled { bytes_written }) => assert_eq!(bytes_written as u64, outcome.bytes_written),
+            Err(PasteChunkError::Cancelled { bytes_written }) => {
+                assert_eq!(bytes_written as u64, outcome.bytes_written)
+            }
             Err(other) => panic!("unexpected paste failure: {other:?}"),
         }
         assert!(control.is_ok(), "Ctrl+C byte write failed: {control:?}");
-        assert!(interrupted.is_some(), "canonical program never received SIGINT");
+        assert!(
+            interrupted.is_some(),
+            "canonical program never received SIGINT"
+        );
     }
 }
 
@@ -2046,13 +2326,21 @@ mod live_session_tests {
 
     #[test]
     fn disconnected_remote_entry_reports_not_connected() {
-        for state in [RemoteConnectionState::Disconnected, RemoteConnectionState::Expired, RemoteConnectionState::Reconnecting] {
+        for state in [
+            RemoteConnectionState::Disconnected,
+            RemoteConnectionState::Expired,
+            RemoteConnectionState::Reconnecting,
+        ] {
             let info = remote_live_info("r".into(), state, Some(RemotePid(77)));
             assert!(!info.connected, "{state:?}");
             assert_eq!(info.remote_pid, Some(77));
             assert_eq!(info.local_child_pid, None);
         }
-        let connected = remote_live_info("r".into(), RemoteConnectionState::Connected, Some(RemotePid(77)));
+        let connected = remote_live_info(
+            "r".into(),
+            RemoteConnectionState::Connected,
+            Some(RemotePid(77)),
+        );
         assert!(connected.connected && connected.reader_open);
         assert_eq!(connected.kind, LiveSessionKind::Ssh);
     }
@@ -2142,7 +2430,9 @@ mod keeper_install_tests {
 
         assert!(service.keeper().is_some());
         assert!(!service.keeper_owns("unstarted-session"));
-        assert!(!service.list_sessions().contains(&"unstarted-session".to_string()));
+        assert!(!service
+            .list_sessions()
+            .contains(&"unstarted-session".to_string()));
         assert!(service.describe_live_sessions().is_empty());
     }
 
@@ -2161,7 +2451,9 @@ mod keeper_install_tests {
         );
         // A second, distinct failure source: bytes that are valid JSON but not a snapshot.
         assert!(
-            service.restore_checkpoint("never-registered", b"{}").is_err(),
+            service
+                .restore_checkpoint("never-registered", b"{}")
+                .is_err(),
             "a JSON value that is not a snapshot is refused, not applied as an empty state"
         );
     }
@@ -2189,9 +2481,12 @@ mod keeper_install_tests {
             .attach_with_sequence_ranges("recovered-1", None)
             .expect("the pump registered the hub");
 
-        tx.send(KeeperOutput::Bytes { offset: 0, data: QUERY.to_vec() })
-            .await
-            .expect("the pump is still reading");
+        tx.send(KeeperOutput::Bytes {
+            offset: 0,
+            data: QUERY.to_vec(),
+        })
+        .await
+        .expect("the pump is still reading");
         let mut receiver = attachment.receiver;
         let chunk = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
             .await
@@ -2210,7 +2505,9 @@ mod keeper_install_tests {
             .publish_with_replies("recovered-1", QUERY.to_vec(), None)
             .expect("the session is registered");
         assert!(
-            replies.iter().any(|reply| reply.starts_with(b"\x1b]7501;?:")),
+            replies
+                .iter()
+                .any(|reply| reply.starts_with(b"\x1b]7501;?:")),
             "a recovered keeper session answers its program status query: {replies:?}"
         );
     }
@@ -2242,9 +2539,12 @@ mod keeper_install_tests {
         // OPERATION_OUTCOME_UNKNOWN and every relay run leaked a shell.
         let dir = tempfile::tempdir().expect("isolated runtime directory");
         let uid = unsafe { libc::getuid() };
-        let endpoint = ferryx_ptykeeper::endpoint::Endpoint::new(dir.path(), uid).expect("endpoint");
+        let endpoint =
+            ferryx_ptykeeper::endpoint::Endpoint::new(dir.path(), uid).expect("endpoint");
         let listener = endpoint.bind().expect("bind the keeper socket");
-        let server = Arc::new(ferryx_ptykeeper::keeper::Keeper::with_default_budget("machine-close-test"));
+        let server = Arc::new(ferryx_ptykeeper::keeper::Keeper::with_default_budget(
+            "machine-close-test",
+        ));
         let state = Arc::new(ferryx_ptykeeper::server::ServerState::new(server, uid));
         std::thread::spawn(move || ferryx_ptykeeper::server::serve(listener, state, endpoint));
 
@@ -2267,13 +2567,22 @@ mod keeper_install_tests {
         let service = TerminalService::default();
         service.install_keeper(Arc::clone(&keeper));
         assert!(service.keeper_serves("machine-close-1"));
-        assert!(service.get_session("machine-close-1").is_none(), "no direct PtySession backs it");
+        assert!(
+            service.get_session("machine-close-1").is_none(),
+            "no direct PtySession backs it"
+        );
 
         let refused = service
-            .close_machine_session("machine-close-1", Arc::new(|| Err("UNAUTHORIZED".to_string())))
+            .close_machine_session(
+                "machine-close-1",
+                Arc::new(|| Err("UNAUTHORIZED".to_string())),
+            )
             .await;
         assert!(refused.is_err(), "a revoked caller cannot close it");
-        assert!(service.keeper_serves("machine-close-1"), "a refused close leaves it running");
+        assert!(
+            service.keeper_serves("machine-close-1"),
+            "a refused close leaves it running"
+        );
 
         service
             .close_machine_session("machine-close-1", Arc::new(|| Ok(())))
@@ -2290,13 +2599,16 @@ mod keeper_install_tests {
 fn actuate_suspension(
     actual: &super::SuspensionTarget,
     requested: &super::SuspensionTarget,
-    stop: impl FnOnce(&super::SuspensionTarget) -> Result<super::ActuationReceipt, super::SuspensionError>,
+    stop: impl FnOnce(
+        &super::SuspensionTarget,
+    ) -> Result<super::ActuationReceipt, super::SuspensionError>,
 ) -> Result<super::ActuationReceipt, super::SuspensionError> {
     if actual != requested {
         return Err(super::SuspensionError::IdentityMismatch { pid: requested.pid });
     }
     let receipt = stop(requested)?;
-    if receipt.pid != actual.pid || receipt.incarnation != actual.incarnation
+    if receipt.pid != actual.pid
+        || receipt.incarnation != actual.incarnation
         || receipt.source != super::SuspensionSource::FerryxOwned
     {
         return Err(super::SuspensionError::IdentityMismatch { pid: requested.pid });
@@ -2306,13 +2618,16 @@ fn actuate_suspension(
 
 pub(crate) fn auto_resume_suspension(
     target: &super::SuspensionTarget,
-    classify: impl FnOnce(&super::SuspensionTarget) -> Result<super::SuspensionSource, super::SuspensionError>,
+    classify: impl FnOnce(
+        &super::SuspensionTarget,
+    ) -> Result<super::SuspensionSource, super::SuspensionError>,
     resume: impl FnOnce(&super::SuspensionTarget) -> Result<(), super::SuspensionError>,
 ) -> Result<(), super::SuspensionError> {
     match classify(target)? {
         super::SuspensionSource::FerryxOwned => resume(target),
-        super::SuspensionSource::External | super::SuspensionSource::Unknown =>
-            Err(super::SuspensionError::NotOwned { pid: target.pid }),
+        super::SuspensionSource::External | super::SuspensionSource::Unknown => {
+            Err(super::SuspensionError::NotOwned { pid: target.pid })
+        }
     }
 }
 #[cfg(test)]
@@ -2320,28 +2635,50 @@ mod preparation_tests {
     use super::*;
 
     fn suspension_target() -> super::super::SuspensionTarget {
-        super::super::SuspensionTarget { pid: 42, incarnation: "spawn-incarnation".into(), started_at_unix_ms: Some(100) }
+        super::super::SuspensionTarget {
+            pid: 42,
+            incarnation: "spawn-incarnation".into(),
+            started_at_unix_ms: Some(100),
+        }
     }
 
     #[test]
     fn pane_liveness_suspension_receipt_only_on_successful_actuation() {
         let target = suspension_target();
-        let failure = actuate_suspension(&target, &target, |_| Err(super::super::SuspensionError::NotOwned { pid: 42 }));
+        let failure = actuate_suspension(&target, &target, |_| {
+            Err(super::super::SuspensionError::NotOwned { pid: 42 })
+        });
         assert!(failure.is_err());
-        let receipt = super::super::ActuationReceipt { pid: 42, incarnation: target.incarnation.clone(),
-            source: super::super::SuspensionSource::FerryxOwned, actuated_at_unix_ms: 200,
-            stop_observed: true, guarantee: super::super::StopGuarantee::IdentityBoundObservedStop };
-        assert_eq!(actuate_suspension(&target, &target, |_| Ok(receipt.clone())).unwrap(), receipt);
+        let receipt = super::super::ActuationReceipt {
+            pid: 42,
+            incarnation: target.incarnation.clone(),
+            source: super::super::SuspensionSource::FerryxOwned,
+            actuated_at_unix_ms: 200,
+            stop_observed: true,
+            guarantee: super::super::StopGuarantee::IdentityBoundObservedStop,
+        };
+        assert_eq!(
+            actuate_suspension(&target, &target, |_| Ok(receipt.clone())).unwrap(),
+            receipt
+        );
     }
 
     #[test]
     fn pane_liveness_suspension_external_stop_never_auto_resumed() {
         let target = suspension_target();
         let resumed = std::cell::Cell::new(false);
-        let result = auto_resume_suspension(&target,
+        let result = auto_resume_suspension(
+            &target,
             |_| Ok(super::super::SuspensionSource::External),
-            |_| { resumed.set(true); Ok(()) });
-        assert!(matches!(result, Err(super::super::SuspensionError::NotOwned { .. })));
+            |_| {
+                resumed.set(true);
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(super::super::SuspensionError::NotOwned { .. })
+        ));
         assert!(!resumed.get());
     }
 
@@ -2355,7 +2692,10 @@ mod preparation_tests {
             actuated.set(true);
             Err(super::super::SuspensionError::NotOwned { pid: 42 })
         });
-        assert!(matches!(result, Err(super::super::SuspensionError::IdentityMismatch { .. })));
+        assert!(matches!(
+            result,
+            Err(super::super::SuspensionError::IdentityMismatch { .. })
+        ));
         assert!(!actuated.get());
     }
     #[tokio::test]
@@ -2439,7 +2779,8 @@ mod preparation_tests {
                 super::super::shell::legacy_search_paths,
             )
         });
-        let entered = tokio::time::timeout(std::time::Duration::from_secs(5), legacy_entered_rx).await;
+        let entered =
+            tokio::time::timeout(std::time::Duration::from_secs(5), legacy_entered_rx).await;
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = calls.clone();
         let git_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2510,22 +2851,28 @@ mod preparation_tests {
         let root = tempfile::tempdir().unwrap();
         let mut command = portable_pty::CommandBuilder::new("cmd.exe");
         command.args(["/D", "/Q", "/K"]);
-        let (id, _output) = service.spawn_resolved_with_id(
-            uuid::Uuid::new_v4().to_string(),
-            command,
-            80,
-            24,
-            super::super::pty::ResolvedSpawnContext {
-                root: root.path().to_owned(),
-                cwd: root.path().to_owned(),
-                managed_workspace_id: None,
-            },
-        ).expect("spawn isolated input fixture");
-        service.get_session(&id).unwrap()
+        let (id, _output) = service
+            .spawn_resolved_with_id(
+                uuid::Uuid::new_v4().to_string(),
+                command,
+                80,
+                24,
+                super::super::pty::ResolvedSpawnContext {
+                    root: root.path().to_owned(),
+                    cwd: root.path().to_owned(),
+                    managed_workspace_id: None,
+                },
+            )
+            .expect("spawn isolated input fixture");
+        service
+            .get_session(&id)
+            .unwrap()
             .set_writer_for_test(Box::new(RejectedBlockingWriter));
 
-        let result = service.write_input_operation(&id, 0, b"\r".to_vec())
-            .expect("admit input").await;
+        let result = service
+            .write_input_operation(&id, 0, b"\r".to_vec())
+            .expect("admit input")
+            .await;
         let closed = service.close_session(&id).await;
         assert!(closed.is_ok(), "{closed:?}");
         assert!(result.is_ok(), "{result:?}");
@@ -2566,13 +2913,14 @@ mod preparation_tests {
             let mut command_sent = false;
             tokio::time::timeout_at(deadline, async {
                 loop {
-                    while let Some(query_start) = accumulated
-                        .windows(4)
-                        .position(|w| w == b"\x1b[6n")
+                    while let Some(query_start) =
+                        accumulated.windows(4).position(|w| w == b"\x1b[6n")
                     {
                         accumulated.drain(..query_start + 4);
                         dsr_answers += 1;
-                        service.write_input(&id, b"\x1b[1;1R").expect("reply to ConPTY DSR");
+                        service
+                            .write_input(&id, b"\x1b[1;1R")
+                            .expect("reply to ConPTY DSR");
                         if !command_sent {
                             command_sent = true;
                             service
@@ -2580,12 +2928,16 @@ mod preparation_tests {
                                 .expect("run and exit fixture command");
                         }
                     }
-                    if accumulated.windows(b"quick_exit_output".len())
+                    if accumulated
+                        .windows(b"quick_exit_output".len())
                         .any(|w| w == b"quick_exit_output")
                     {
                         break;
                     }
-                    let chunk = output.recv().await.expect("PTY output broadcast remains open");
+                    let chunk = output
+                        .recv()
+                        .await
+                        .expect("PTY output broadcast remains open");
                     accumulated.extend_from_slice(&chunk.bytes);
                 }
                 assert!(dsr_answers > 0, "ConPTY did not issue a DSR query");
@@ -2605,7 +2957,10 @@ mod preparation_tests {
             .attach(&id)
             .expect("the first attach after a fast exit still sees the output");
         let text = String::from_utf8_lossy(&snapshot);
-        assert!(text.contains("quick_exit_output"), "snapshot lost the exited command's output: {text}");
+        assert!(
+            text.contains("quick_exit_output"),
+            "snapshot lost the exited command's output: {text}"
+        );
         // The stream of an ended session is already over, and the session is gone afterwards.
         assert!(matches!(
             tokio::time::timeout(std::time::Duration::from_secs(5), stream.recv()).await,

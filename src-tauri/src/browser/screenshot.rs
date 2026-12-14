@@ -211,12 +211,19 @@ mod tests {
         assert!(res.to_str().unwrap().ends_with("my-shot.png"));
         assert!(!res.to_str().unwrap().starts_with('~'));
 
-        let absolute_input = if cfg!(windows) { r"C:\tmp\direct.png" } else { "/tmp/direct.png" };
+        let absolute_input = if cfg!(windows) {
+            r"C:\tmp\direct.png"
+        } else {
+            "/tmp/direct.png"
+        };
         let abs = resolve_screenshot_path(absolute_input).expect("absolute path");
         assert_eq!(abs, PathBuf::from(absolute_input));
 
         let rel = resolve_screenshot_path("shots/rel.png").expect("relative path");
-        assert!(rel.is_absolute(), "relative input must be anchored to the current dir");
+        assert!(
+            rel.is_absolute(),
+            "relative input must be anchored to the current dir"
+        );
         assert!(rel.ends_with("shots/rel.png"));
     }
 
@@ -287,10 +294,19 @@ mod tests {
     #[test]
     fn element_pick_capability_requires_snapshot_and_isolated_bridge() {
         use crate::browser::bridge::TrustedBridgeKind;
-        assert!(element_pick_capability(true, Some(TrustedBridgeKind::Isolated)));
-        assert!(!element_pick_capability(true, Some(TrustedBridgeKind::Unavailable)));
+        assert!(element_pick_capability(
+            true,
+            Some(TrustedBridgeKind::Isolated)
+        ));
+        assert!(!element_pick_capability(
+            true,
+            Some(TrustedBridgeKind::Unavailable)
+        ));
         assert!(!element_pick_capability(true, None));
-        assert!(!element_pick_capability(false, Some(TrustedBridgeKind::Isolated)));
+        assert!(!element_pick_capability(
+            false,
+            Some(TrustedBridgeKind::Isolated)
+        ));
     }
 
     #[test]
@@ -315,7 +331,11 @@ mod tests {
             let err = take_browser_screenshot(app.handle(), "browser-missing", out_path)
                 .await
                 .expect_err("empty path must fail");
-            assert_eq!(err.code, IpcErrorCode::InvalidArgument, "{out_path:?}: {err:?}");
+            assert_eq!(
+                err.code,
+                IpcErrorCode::InvalidArgument,
+                "{out_path:?}: {err:?}"
+            );
         }
     }
 
@@ -331,9 +351,10 @@ mod tests {
             height: 4,
         });
 
-        let err = take_browser_screenshot_with_source(&source, "main-view", parent.join("shot.png"))
-            .await
-            .expect_err("parent under a regular file cannot be created");
+        let err =
+            take_browser_screenshot_with_source(&source, "main-view", parent.join("shot.png"))
+                .await
+                .expect_err("parent under a regular file cannot be created");
 
         assert_eq!(err.code, IpcErrorCode::BrowserScreenshotFailed);
         assert!(

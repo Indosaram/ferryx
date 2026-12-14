@@ -55,9 +55,8 @@ pub fn guess_folder_type(name: &str) -> &'static str {
         "drafts"
     } else if lower.contains("trash")
         || lower.contains("deleted")
-        || crate::folder_normalize::LOCALIZED_TRASH_NAMES.contains(
-            &lower.rsplit(['/', '.']).next().unwrap_or(&lower).trim(),
-        )
+        || crate::folder_normalize::LOCALIZED_TRASH_NAMES
+            .contains(&lower.rsplit(['/', '.']).next().unwrap_or(&lower).trim())
     {
         "trash"
     } else if lower.contains("spam") || lower.contains("junk") || lower.contains("스팸") {

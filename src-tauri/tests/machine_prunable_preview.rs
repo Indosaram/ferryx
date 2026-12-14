@@ -1,4 +1,6 @@
-use ferryx_lib::{daemon::server::DaemonServer, remote::server::create_remote_router, worktree::run_git};
+use ferryx_lib::{
+    daemon::server::DaemonServer, remote::server::create_remote_router, worktree::run_git,
+};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -20,7 +22,14 @@ async fn missing_checkout_rich_preview_http() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let gateway = tokio::spawn(async move { axum::serve(listener, create_remote_router(state)).with_graceful_shutdown(async { stopped.await.unwrap(); }).await.unwrap(); });
+    let gateway = tokio::spawn(async move {
+        axum::serve(listener, create_remote_router(state))
+            .with_graceful_shutdown(async {
+                stopped.await.unwrap();
+            })
+            .await
+            .unwrap();
+    });
     // Sessions are spawned only on unix; elsewhere the list stays empty.
     #[cfg(unix)]
     let mut owned_sessions: Vec<String> = Vec::new();
@@ -113,15 +122,32 @@ async fn missing_checkout_rich_preview_http() {
         }
     }).catch_unwind().await;
     for id in owned_sessions {
-        tokio::time::timeout(Duration::from_secs(10), owner.terminal_service().close_session(&id)).await.unwrap().unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            owner.terminal_service().close_session(&id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(!owner.terminal_service().pty_manager().has_session(&id));
         eprintln!("A08 cleanup session={id} close_awaited=true session_absent=true");
     }
     stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), gateway).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), gateway)
+        .await
+        .unwrap()
+        .unwrap();
     drop(owner);
     assert!(tokio::net::TcpStream::connect(addr).await.is_err());
-    tokio::task::spawn_blocking(move || { let path = root.path().to_owned(); root.close().unwrap(); assert!(!path.exists()); }).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let path = root.path().to_owned();
+        root.close().unwrap();
+        assert!(!path.exists());
+    })
+    .await
+    .unwrap();
     eprintln!("A08 cleanup listener_joined=true connection_refused=true owner_dropped=true private_root_removed=true owned_sessions_closed=true");
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }

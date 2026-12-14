@@ -169,8 +169,16 @@ pub(crate) fn retain_refusal(error: String) -> Refusal {
 }
 
 #[cfg(unix)]
-fn refusal(code: &'static str, message: impl Into<String>, details: Option<serde_json::Value>) -> Refusal {
-    Refusal { code, message: message.into(), details }
+fn refusal(
+    code: &'static str,
+    message: impl Into<String>,
+    details: Option<serde_json::Value>,
+) -> Refusal {
+    Refusal {
+        code,
+        message: message.into(),
+        details,
+    }
 }
 
 /// The only process-level actions retirement takes. Production uses [`Sigterm`]; tests substitute
@@ -494,7 +502,8 @@ impl DaemonSessionService {
             let before = retired;
             for predecessor in self.list_predecessors().await {
                 retired += usize::from(
-                    self.retire_one(predecessor, paired_hosts, &signal, timings).await,
+                    self.retire_one(predecessor, paired_hosts, &signal, timings)
+                        .await,
                 );
             }
             if retired == before {
@@ -510,13 +519,29 @@ impl DaemonSessionService {
         signal: &Arc<dyn PredecessorSignal>,
         timings: RetireTimings,
     ) -> bool {
-        let PredecessorInfo { pid, start, version, session_ids, rss_bytes } = predecessor;
+        let PredecessorInfo {
+            pid,
+            start,
+            version,
+            session_ids,
+            rss_bytes,
+        } = predecessor;
         match self
-            .retire_predecessor_with(pid, start, session_ids, paired_hosts, Arc::clone(signal), timings)
+            .retire_predecessor_with(
+                pid,
+                start,
+                session_ids,
+                paired_hosts,
+                Arc::clone(signal),
+                timings,
+            )
             .await
         {
             Ok(results) => {
-                let failed = results.iter().filter(|r| r.outcome == RetireSessionOutcome::Failed).count();
+                let failed = results
+                    .iter()
+                    .filter(|r| r.outcome == RetireSessionOutcome::Failed)
+                    .count();
                 tracing::info!(
                     pid,
                     version = version.as_deref().unwrap_or("unknown"),
@@ -555,14 +580,25 @@ impl DaemonSessionService {
     ) -> Result<Vec<RetireSessionResult>, Refusal> {
         let _recovery = self.session_router.recovery_lock.lock().await;
         let Some(handover) = self.handover_manager.upgrade() else {
-            return Err(refusal(HOST_UNAVAILABLE, "This daemon is shutting down", None));
+            return Err(refusal(
+                HOST_UNAVAILABLE,
+                "This daemon is shutting down",
+                None,
+            ));
         };
         let _retirement = handover
             .retain_request(self.terminal_service.clone())
             .map_err(retain_refusal)?;
-        self.retire_locked(pid, start, &confirm_sessions, paired_hosts, &signal, timings)
-            .await
-            .map_err(|refused| *refused)
+        self.retire_locked(
+            pid,
+            start,
+            &confirm_sessions,
+            paired_hosts,
+            &signal,
+            timings,
+        )
+        .await
+        .map_err(|refused| *refused)
     }
 
     async fn retire_locked(
@@ -802,7 +838,10 @@ impl DaemonSessionService {
                     ids.clone()
                 }
             };
-            for id in ids.iter().filter(|id| other.contains_session(id) || routed_by_other.contains(*id)) {
+            for id in ids
+                .iter()
+                .filter(|id| other.contains_session(id) || routed_by_other.contains(*id))
+            {
                 shared.push((id.clone(), serde_json::json!({ "pid": other.pid() })));
             }
         }

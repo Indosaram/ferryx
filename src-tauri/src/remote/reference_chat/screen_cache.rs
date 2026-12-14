@@ -307,7 +307,9 @@ async fn sweep_until_empty(cache: Weak<ReferenceScreenCache>) {
 }
 
 fn sweep(slots: &mut HashMap<String, Slot>, now: Instant) {
-    slots.retain(|_, slot| now.saturating_duration_since(slot.last_read) < REFERENCE_SCREEN_CACHE_TTL);
+    slots.retain(|_, slot| {
+        now.saturating_duration_since(slot.last_read) < REFERENCE_SCREEN_CACHE_TTL
+    });
 }
 
 fn classify_resume(snapshot: AttachmentSnapshot, end: u64) -> Resume {
@@ -317,7 +319,10 @@ fn classify_resume(snapshot: AttachmentSnapshot, end: u64) -> Resume {
     match snapshot.history_start_sequence {
         // Nothing after `end`: the hub still ends where the cached read did.
         None if snapshot.history_end_sequence == Some(end)
-            && snapshot.history_segments.iter().all(|segment| segment.bytes.is_empty()) =>
+            && snapshot
+                .history_segments
+                .iter()
+                .all(|segment| segment.bytes.is_empty()) =>
         {
             Resume::Unchanged
         }
@@ -399,7 +404,9 @@ mod tests {
         }
 
         fn publish(&self, bytes: &[u8]) {
-            self.hub.publish(&self.session_id, bytes.to_vec()).expect("published");
+            self.hub
+                .publish(&self.session_id, bytes.to_vec())
+                .expect("published");
         }
 
         fn resize(&self, cols: u16, rows: u16) {
@@ -469,7 +476,10 @@ mod tests {
 
     /// The read before this change: a fresh mirror replaying the whole retained history.
     async fn uncached(backend: &HubBackend) -> ReferenceScreenSnapshot {
-        let details = backend.describe_session(&backend.session_id).await.expect("details");
+        let details = backend
+            .describe_session(&backend.session_id)
+            .await
+            .expect("details");
         let attachment = backend
             .attach_with_sequence(&backend.session_id, None)
             .await
@@ -498,7 +508,11 @@ mod tests {
             assert_eq!(snapshot, expected);
         }
 
-        assert_eq!(cache.mirrors_built(), 1, "100 unchanged reads built more than one terminal");
+        assert_eq!(
+            cache.mirrors_built(),
+            1,
+            "100 unchanged reads built more than one terminal"
+        );
     }
 
     #[tokio::test]
@@ -506,7 +520,10 @@ mod tests {
         let backend = HubBackend::new(SESSION, 40, 8);
         backend.publish(b"line one\r\nline two\r\n");
         let cache = ReferenceScreenCache::new();
-        assert_eq!(cache.read(&backend, SESSION).await.expect("first"), uncached(&backend).await);
+        assert_eq!(
+            cache.read(&backend, SESSION).await.expect("first"),
+            uncached(&backend).await
+        );
 
         backend.publish(b"\x1b]2;renamed\x07line three\r\n\x1b[2;1H\x1b[2Kreplaced two");
         let incremental = cache.read(&backend, SESSION).await.expect("incremental");
@@ -518,11 +535,18 @@ mod tests {
         backend.publish(b"\x1b[?1049h\x1b[H\x1b[2Jalt screen menu\r\n> pick one");
         let alt = cache.read(&backend, SESSION).await.expect("alt read");
         assert_eq!(alt, uncached(&backend).await);
-        println!("L25_ALT {}", serde_json::json!({ "text": alt.text, "revision": alt.revision, "gap": alt.gap }));
+        println!(
+            "L25_ALT {}",
+            serde_json::json!({ "text": alt.text, "revision": alt.revision, "gap": alt.gap })
+        );
         assert!(alt.text.starts_with("alt screen menu"), "{:?}", alt.text);
         assert!(!alt.text.contains("line three"));
 
-        assert_eq!(cache.mirrors_built(), 1, "new output was replayed from scratch");
+        assert_eq!(
+            cache.mirrors_built(),
+            1,
+            "new output was replayed from scratch"
+        );
     }
 
     #[tokio::test]
@@ -559,8 +583,15 @@ mod tests {
         assert_eq!(cache.sweep_at(now), 1);
         assert_eq!(cache.sweep_at(now + REFERENCE_SCREEN_CACHE_TTL), 0);
 
-        cache.read(&backend, SESSION).await.expect("read after expiry");
-        assert_eq!(cache.mirrors_built(), 2, "an expired reconstruction was reused");
+        cache
+            .read(&backend, SESSION)
+            .await
+            .expect("read after expiry");
+        assert_eq!(
+            cache.mirrors_built(),
+            2,
+            "an expired reconstruction was reused"
+        );
     }
 
     #[tokio::test]
@@ -916,7 +947,10 @@ mod tests {
         let started = process_cpu_ticks();
         let wall = Instant::now();
         for _ in 0..100 {
-            assert_eq!(cache.read(&backend, SESSION).await.expect("cached read"), expected);
+            assert_eq!(
+                cache.read(&backend, SESSION).await.expect("cached read"),
+                expected
+            );
         }
         let cached_ticks = process_cpu_ticks() - started;
         let cached_wall = wall.elapsed();
@@ -946,7 +980,14 @@ mod tests {
             })
         );
         assert_eq!(cache.mirrors_built(), 1);
-        assert!(cached_seconds < 1.0, "100 cached reads took {cached_seconds}s of CPU");
-        assert!(expected.text.starts_with("Approve the command?"), "{:?}", expected.text);
+        assert!(
+            cached_seconds < 1.0,
+            "100 cached reads took {cached_seconds}s of CPU"
+        );
+        assert!(
+            expected.text.starts_with("Approve the command?"),
+            "{:?}",
+            expected.text
+        );
     }
 }

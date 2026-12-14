@@ -117,7 +117,10 @@ pub struct PtyWorker {
 }
 
 impl PtyWorker {
-    pub fn new(control: Arc<dyn AgentControl>, revocations: Arc<super::delivery::Revocations>) -> Self {
+    pub fn new(
+        control: Arc<dyn AgentControl>,
+        revocations: Arc<super::delivery::Revocations>,
+    ) -> Self {
         Self {
             control,
             revocations,
@@ -215,8 +218,8 @@ pub async fn watch_paired_settle(
     watch: SettleWatch,
     settled: SettleNotice,
 ) {
-    let Some((instance, start)) =
-        pty_run_start(&run.run_id, &run.session_id).map(|(instance, start)| (instance.to_owned(), start))
+    let Some((instance, start)) = pty_run_start(&run.run_id, &run.session_id)
+        .map(|(instance, start)| (instance.to_owned(), start))
     else {
         let _ = settled.send(SettleReport::Unobserved {
             run,
@@ -301,7 +304,10 @@ pub struct StdioEngine(pub Arc<StdioClient>);
 impl MhcEngine for StdioEngine {
     async fn client(&self) -> Result<Arc<StdioClient>, String> {
         if self.0.is_gone() {
-            return Err(self.0.gone_reason().unwrap_or_else(|| "engine transport ended".into()));
+            return Err(self
+                .0
+                .gone_reason()
+                .unwrap_or_else(|| "engine transport ended".into()));
         }
         Ok(Arc::clone(&self.0))
     }
@@ -437,7 +443,10 @@ pub struct IdleLedger {
 impl IdleLedger {
     /// Notes an idle reading without a prompt of `session_id`.
     pub fn note_idle(&self, session_id: &str, instance: &str, sequence: u64) {
-        let mut seen = self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let newest = seen
             .entry(session_id.to_owned())
             .or_insert_with(|| (instance.to_owned(), sequence));
@@ -452,7 +461,10 @@ impl IdleLedger {
     /// when it is of the run's epoch and newer than the run's start reading.
     pub fn idle_after(&self, session_id: &str, run_id: &str) -> Option<(String, u64)> {
         let (instance, start) = pty_run_start(run_id, session_id)?;
-        let seen = self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (epoch, newest) = seen.get(session_id)?;
         (epoch.as_str() == instance && *newest > start).then(|| (epoch.clone(), *newest))
     }

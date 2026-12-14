@@ -423,9 +423,10 @@ pub async fn apply_dispatch(
     let parsed = handle_dispatch(frame)?;
     match &parsed {
         DiscordDispatch::Inbound(inbound) => {
-            if let (Some(message_id), true) =
-                (inbound.reply_to_message_id.as_deref(), !owner_id.trim().is_empty())
-            {
+            if let (Some(message_id), true) = (
+                inbound.reply_to_message_id.as_deref(),
+                !owner_id.trim().is_empty(),
+            ) {
                 if inbound.user_id == owner_id
                     && super::notice_reply::deliver_watch_reply(
                         control,
@@ -833,20 +834,13 @@ async fn post_message(
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty())
         .map(str::to_owned);
-    Ok(Some(super::reply::PostedMessage {
-        channel,
-        ts: id,
-    }))
+    Ok(Some(super::reply::PostedMessage { channel, ts: id }))
 }
 
 /// The direct-message channel between the bot and `user_id`. Discord creates it on first ask and
 /// returns the same one afterwards.
 #[cfg(feature = "hub-discord")]
-async fn dm_channel(
-    client: &reqwest::Client,
-    token: &str,
-    user_id: &str,
-) -> Result<String> {
+async fn dm_channel(client: &reqwest::Client, token: &str, user_id: &str) -> Result<String> {
     let response = client
         .post("https://discord.com/api/v10/users/@me/channels")
         .header("Authorization", format!("Bot {token}"))
@@ -900,15 +894,16 @@ pub async fn react(channel: &str, message_id: &str, emoji: &str, add: bool) {
         let Some(token) = bot_token() else {
             return;
         };
-        let encoded: String = emoji
-            .bytes()
-            .map(|byte| format!("%{byte:02X}"))
-            .collect();
+        let encoded: String = emoji.bytes().map(|byte| format!("%{byte:02X}")).collect();
         let url = format!(
             "https://discord.com/api/v10/channels/{channel}/messages/{message_id}/reactions/{encoded}/@me"
         );
         let client = reqwest::Client::new();
-        let request = if add { client.put(url) } else { client.delete(url) };
+        let request = if add {
+            client.put(url)
+        } else {
+            client.delete(url)
+        };
         match request
             .header("Authorization", format!("Bot {token}"))
             .header("Content-Length", "0")
@@ -917,7 +912,9 @@ pub async fn react(channel: &str, message_id: &str, emoji: &str, add: bool) {
             .await
         {
             Ok(response) if response.status().is_success() => {}
-            Ok(response) => tracing::debug!(status = %response.status(), "discord reaction was refused"),
+            Ok(response) => {
+                tracing::debug!(status = %response.status(), "discord reaction was refused")
+            }
             Err(error) => tracing::debug!(error = %error.without_url(), "discord reaction failed"),
         }
     }
@@ -933,14 +930,11 @@ pub async fn reply(channel: &str, message_id: &str, text: &str) -> Result<bool> 
     {
         // A reply goes to the channel the notice was posted in; no guild and no member are
         // involved in addressing it, and the empty user id keeps the DM lookup out of the way.
-        let session = super::session::SessionKey::new(
-            "discord",
-            None::<String>,
-            channel,
-            None::<String>,
-            "",
-        );
-        return Ok(post_message(&session, text, Some(message_id)).await?.is_some());
+        let session =
+            super::session::SessionKey::new("discord", None::<String>, channel, None::<String>, "");
+        return Ok(post_message(&session, text, Some(message_id))
+            .await?
+            .is_some());
     }
     #[cfg(not(feature = "hub-discord"))]
     {
@@ -1090,7 +1084,11 @@ where
                     }
                 }
             }));
-            owned.extend(heartbeat.as_ref().map(|task| AbortOnDrop(task.abort_handle())));
+            owned.extend(
+                heartbeat
+                    .as_ref()
+                    .map(|task| AbortOnDrop(task.abort_handle())),
+            );
             let identify = identify_body(token, gateway_intents(voice_receive_from_env()));
             out_tx
                 .send(identify.to_string())

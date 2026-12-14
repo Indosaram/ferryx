@@ -19,11 +19,16 @@ pub fn header_values(vt_dir: &Path) -> BTreeMap<String, i64> {
     );
     let mut values = BTreeMap::new();
     for file in &files {
-        let raw = fs::read_to_string(file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        let raw =
+            fs::read_to_string(file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
         let src = strip_comments(&raw);
         for line in src.lines() {
-            let Some(rest) = line.trim_start().strip_prefix('#') else { continue };
-            let Some(rest) = rest.trim_start().strip_prefix("define") else { continue };
+            let Some(rest) = line.trim_start().strip_prefix('#') else {
+                continue;
+            };
+            let Some(rest) = rest.trim_start().strip_prefix("define") else {
+                continue;
+            };
             let rest = rest.trim();
             let (name, expr) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             if !name.starts_with("GHOSTTY_") || name.contains('(') {
@@ -59,7 +64,9 @@ pub fn rust_consts(path: &Path) -> Vec<(String, String)> {
     let src = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let mut out = Vec::new();
     for (idx, line) in src.lines().enumerate() {
-        let Some(rest) = line.trim_start().strip_prefix("pub const ") else { continue };
+        let Some(rest) = line.trim_start().strip_prefix("pub const ") else {
+            continue;
+        };
         if rest.starts_with("fn ") {
             continue;
         }
@@ -70,10 +77,19 @@ pub fn rust_consts(path: &Path) -> Vec<(String, String)> {
         let value = rest
             .split_once('=')
             .and_then(|(_, v)| v.trim().strip_suffix(';'))
-            .unwrap_or_else(|| panic!("{}: const must be single-line `pub const NAME: T = VALUE;`", at()));
+            .unwrap_or_else(|| {
+                panic!(
+                    "{}: const must be single-line `pub const NAME: T = VALUE;`",
+                    at()
+                )
+            });
         out.push((name.trim().to_string(), value.trim().to_string()));
     }
-    assert!(!out.is_empty(), "no `pub const` found in {}", path.display());
+    assert!(
+        !out.is_empty(),
+        "no `pub const` found in {}",
+        path.display()
+    );
     out
 }
 
@@ -84,7 +100,10 @@ pub fn parse_int(raw: &str) -> Option<i64> {
         Some(r) => (true, r),
         None => (false, s.as_str()),
     };
-    let value = match digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+    let value = match digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
         Some(hex) => i64::from_str_radix(hex, 16).ok()?,
         None => digits.parse::<i64>().ok()?,
     };
@@ -131,7 +150,10 @@ fn find_keyword(hay: &str, kw: &str) -> Option<usize> {
     while let Some(off) = hay[from..].find(kw) {
         let at = from + off;
         let before_ok = hay[..at].chars().next_back().is_none_or(|c| !is_ident(c));
-        let after_ok = hay[at + kw.len()..].chars().next().is_none_or(|c| !is_ident(c));
+        let after_ok = hay[at + kw.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident(c));
         if before_ok && after_ok {
             return Some(at);
         }
@@ -148,7 +170,11 @@ fn parse_enum_body(body: &str, values: &mut BTreeMap<String, i64>, file: &Path) 
             Some((name, expr)) => {
                 let name = name.trim();
                 let value = eval(expr, &scope, values).unwrap_or_else(|| {
-                    panic!("{}: cannot evaluate enumerator {name} = {}", file.display(), expr.trim())
+                    panic!(
+                        "{}: cannot evaluate enumerator {name} = {}",
+                        file.display(),
+                        expr.trim()
+                    )
                 });
                 (name, value)
             }
@@ -167,7 +193,12 @@ fn parse_enum_body(body: &str, values: &mut BTreeMap<String, i64>, file: &Path) 
 
 fn insert(values: &mut BTreeMap<String, i64>, name: &str, value: i64, file: &Path) {
     if let Some(prev) = values.insert(name.to_string(), value) {
-        assert_eq!(prev, value, "{}: {name} redefined with a different value", file.display());
+        assert_eq!(
+            prev,
+            value,
+            "{}: {name} redefined with a different value",
+            file.display()
+        );
     }
 }
 
@@ -205,7 +236,10 @@ fn eval(expr: &str, scope: &BTreeMap<String, i64>, global: &BTreeMap<String, i64
     if let Some((lhs, rhs)) = e.split_once("<<") {
         return Some(eval(lhs, scope, global)? << eval(rhs, scope, global)?);
     }
-    if let Some(args) = e.strip_prefix("ghostty_mode_new(").and_then(|r| r.strip_suffix(')')) {
+    if let Some(args) = e
+        .strip_prefix("ghostty_mode_new(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
         let (value, ansi) = args.split_once(',')?;
         let ansi = match ansi.trim() {
             "true" => 1,

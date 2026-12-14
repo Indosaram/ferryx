@@ -42,7 +42,10 @@ fn next_id() -> i32 {
 fn send(browser: &Browser, method: &str, params: &str) -> Option<i32> {
     let host = browser.host()?;
     let id = next_id();
-    let message = format!("{{\"id\":{id},\"method\":{},\"params\":{params}}}", json_string(method));
+    let message = format!(
+        "{{\"id\":{id},\"method\":{},\"params\":{params}}}",
+        json_string(method)
+    );
     (host.send_dev_tools_message(Some(message.as_bytes())) != 0).then_some(id)
 }
 
@@ -56,7 +59,13 @@ pub(super) fn attach(browser: &mut Browser) {
     let mut observer = VaultObserver::new();
     let registration = host.add_dev_tools_message_observer(Some(&mut observer));
     STATES.with_borrow_mut(|states| {
-        states.insert(key, VaultState { _registration: registration, ..Default::default() })
+        states.insert(
+            key,
+            VaultState {
+                _registration: registration,
+                ..Default::default()
+            },
+        )
     });
     let browser = browser.clone();
     send(&browser, "Page.enable", "{}");
@@ -107,7 +116,10 @@ pub(super) fn fill(browser: &Browser, script: &str) {
     send(
         browser,
         "Runtime.evaluate",
-        &format!("{{\"expression\":{},\"contextId\":{context},\"returnByValue\":true}}", json_string(script)),
+        &format!(
+            "{{\"expression\":{},\"contextId\":{context},\"returnByValue\":true}}",
+            json_string(script)
+        ),
     );
 }
 
@@ -129,14 +141,21 @@ fn on_event(browser: &mut Browser, method: &str, params: &Value) {
         "Runtime.executionContextCreated" => {
             let context = &params["context"];
             if context["name"].as_str() == Some(VAULT_WORLD_NAME)
-                && let (Some(id), Some(frame)) = (context["id"].as_i64(), context["auxData"]["frameId"].as_str())
+                && let (Some(id), Some(frame)) = (
+                    context["id"].as_i64(),
+                    context["auxData"]["frameId"].as_str(),
+                )
             {
-                with_state(browser, |state| state.contexts.insert(frame.to_string(), id));
+                with_state(browser, |state| {
+                    state.contexts.insert(frame.to_string(), id)
+                });
             }
         }
         "Runtime.executionContextDestroyed" => {
             if let Some(id) = params["executionContextId"].as_i64() {
-                with_state(browser, |state| state.contexts.retain(|_, context| *context != id));
+                with_state(browser, |state| {
+                    state.contexts.retain(|_, context| *context != id)
+                });
             }
         }
         "Runtime.executionContextsCleared" => {
@@ -152,12 +171,17 @@ fn on_event(browser: &mut Browser, method: &str, params: &Value) {
             })
             .flatten()
             .unwrap_or(false);
-            let Some(payload) = params["payload"].as_str() else { return };
+            let Some(payload) = params["payload"].as_str() else {
+                return;
+            };
             if !from_main || payload.len() > 8 * 1024 {
                 return;
             }
             if let Some(super::Key::Tab(tab)) = super::key_of(browser) {
-                super::emit(Event::FormSubmitted { tab, payload: payload.to_string() });
+                super::emit(Event::FormSubmitted {
+                    tab,
+                    payload: payload.to_string(),
+                });
             }
         }
         // The same channel (Page.enable above) tells Ferryx a page dialog is blocking the tab,
@@ -165,7 +189,12 @@ fn on_event(browser: &mut Browser, method: &str, params: &Value) {
         "Page.javascriptDialogOpening" => {
             if let Some(super::Key::Tab(tab)) = super::key_of(browser) {
                 let kind = params["type"].as_str().unwrap_or("alert").to_string();
-                let message: String = params["message"].as_str().unwrap_or_default().chars().take(1024).collect();
+                let message: String = params["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(1024)
+                    .collect();
                 super::emit(Event::DialogOpened { tab, kind, message });
             }
         }

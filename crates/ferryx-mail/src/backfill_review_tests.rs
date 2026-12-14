@@ -30,12 +30,19 @@ async fn live_backfill_marks_missing_body_fetched() {
 
 async fn backfill_response(missing: bool, stop_before_response: bool) {
     let ctx = crate::test_support::ctx_arc(crate::test_support::pool_with_seeded_data());
-    ctx.pool.get().unwrap().execute(
-        "UPDATE folders SET uid_validity=1234 WHERE id='fold1'", [],
-    ).unwrap();
-    ctx.pool.get().unwrap().execute(
-        "UPDATE emails SET body_text=NULL,body_html=NULL,body_fetched_at=NULL WHERE id='em1'", [],
-    ).unwrap();
+    ctx.pool
+        .get()
+        .unwrap()
+        .execute("UPDATE folders SET uid_validity=1234 WHERE id='fold1'", [])
+        .unwrap();
+    ctx.pool
+        .get()
+        .unwrap()
+        .execute(
+            "UPDATE emails SET body_text=NULL,body_html=NULL,body_fetched_at=NULL WHERE id='em1'",
+            [],
+        )
+        .unwrap();
     let (fetch_tx, fetch_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let mut fetch_tx = Some(fetch_tx);
@@ -69,30 +76,52 @@ async fn backfill_response(missing: bool, stop_before_response: bool) {
             let result = backfill_batch_with_connector(&work_ctx, &worker, |_| Ok(peer.connect()));
             let commands = peer.finish();
             complete_tx.send((result, commands)).unwrap();
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     });
-    registry.insert_backfill("acc1".into(), WorkerHandle {
-        stop, tasks: vec![task], wake: None,
-    });
+    registry.insert_backfill(
+        "acc1".into(),
+        WorkerHandle {
+            stop,
+            tasks: vec![task],
+            wake: None,
+        },
+    );
     start_tx.send(()).unwrap();
-    tokio::time::timeout(tls::DEADLINE, fetch_rx).await.unwrap().unwrap();
+    tokio::time::timeout(tls::DEADLINE, fetch_rx)
+        .await
+        .unwrap()
+        .unwrap();
     if stop_before_response {
         registry.stop_account("acc1");
     }
     release_tx.send(()).unwrap();
-    let (result, commands) = tokio::time::timeout(tls::DEADLINE * 2, complete_rx).await.unwrap().unwrap();
+    let (result, commands) = tokio::time::timeout(tls::DEADLINE * 2, complete_rx)
+        .await
+        .unwrap()
+        .unwrap();
     registry.stop_account("acc1");
     // Cancellation may be reported as an error or an empty batch; DB state is
     // authoritative. Successful download after stop must not persist anything.
-    let stored: (Option<String>, Option<String>) = ctx.pool.get().unwrap().query_row(
-        "SELECT body_text,body_fetched_at FROM emails WHERE id='em1'", [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).unwrap();
+    let stored: (Option<String>, Option<String>) = ctx
+        .pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT body_text,body_fetched_at FROM emails WHERE id='em1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
     if stop_before_response {
         assert_eq!(stored, (None, None), "result={result:?}, wire={commands:?}");
     } else {
         assert_eq!(result.unwrap(), 1);
-        assert_eq!(stored.0, (!missing).then(|| "body for UID 1\r\n".to_string()));
+        assert_eq!(
+            stored.0,
+            (!missing).then(|| "body for UID 1\r\n".to_string())
+        );
         assert!(stored.1.is_some());
     }
     assert!(commands.iter().any(|command| command == "LOGOUT"));
@@ -134,8 +163,19 @@ fn backfill_skips_local_only_and_foreign_folder_candidates() {
     let mut peer = tls::Peer::new(move |tag, command| mailbox.reply(tag, command));
     let registry = SyncRegistry::default();
     let stop = Arc::new(AtomicBool::new(false));
-    registry.insert_backfill("acc1".into(), WorkerHandle { stop: Arc::clone(&stop), tasks: vec![], wake: None });
-    let worker = BackfillWorker { registry: &registry, account_id: "acc1", stop: &stop };
+    registry.insert_backfill(
+        "acc1".into(),
+        WorkerHandle {
+            stop: Arc::clone(&stop),
+            tasks: vec![],
+            wake: None,
+        },
+    );
+    let worker = BackfillWorker {
+        registry: &registry,
+        account_id: "acc1",
+        stop: &stop,
+    };
     let mut connected = false;
     let result = backfill_batch_with_connector(&ctx, &worker, |_| {
         connected = true;
@@ -143,12 +183,22 @@ fn backfill_skips_local_only_and_foreign_folder_candidates() {
     });
     let commands = if connected { peer.finish() } else { vec![] };
     assert_eq!(result.unwrap(), 1);
-    assert_eq!(commands.iter().filter(|command| command.starts_with("UID FETCH ")).count(), 1);
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| command.starts_with("UID FETCH "))
+            .count(),
+        1
+    );
     let db = ctx.pool.get().unwrap();
-    let untouched: i64 = db.query_row(
-        "SELECT count(*) FROM emails WHERE id IN ('local','foreign-message')
-         AND body_text IS NULL AND body_fetched_at IS NULL", [], |row| row.get(0),
-    ).unwrap();
+    let untouched: i64 = db
+        .query_row(
+            "SELECT count(*) FROM emails WHERE id IN ('local','foreign-message')
+         AND body_text IS NULL AND body_fetched_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert_eq!(untouched, 2);
     let fetched: bool = db.query_row(
         "SELECT body_text IS NOT NULL AND body_fetched_at IS NOT NULL FROM emails WHERE id='em1'", [], |row| row.get(0),
@@ -156,46 +206,84 @@ fn backfill_skips_local_only_and_foreign_folder_candidates() {
     assert!(fetched);
 }
 
-fn backfill_epoch_response(missing: bool, change_local: bool, local_epoch: Option<u32>, server_epoch: u32) {
+fn backfill_epoch_response(
+    missing: bool,
+    change_local: bool,
+    local_epoch: Option<u32>,
+    server_epoch: u32,
+) {
     let ctx = crate::test_support::ctx_arc(crate::test_support::pool_with_seeded_data());
-    ctx.pool.get().unwrap().execute_batch(
-        "UPDATE emails SET body_text=NULL,body_html=NULL,body_fetched_at=NULL WHERE id='em1';"
-    ).unwrap();
-    ctx.pool.get().unwrap().execute(
-        "UPDATE folders SET uid_validity=?1 WHERE id='fold1'", [local_epoch],
-    ).unwrap();
+    ctx.pool
+        .get()
+        .unwrap()
+        .execute_batch(
+            "UPDATE emails SET body_text=NULL,body_html=NULL,body_fetched_at=NULL WHERE id='em1';",
+        )
+        .unwrap();
+    ctx.pool
+        .get()
+        .unwrap()
+        .execute(
+            "UPDATE folders SET uid_validity=?1 WHERE id='fold1'",
+            [local_epoch],
+        )
+        .unwrap();
     let pool = ctx.pool.clone();
     let mut mailbox = tls::Mailbox::seeded(2);
     mailbox.epoch = server_epoch;
     let mut peer = tls::Peer::new(move |tag, command| {
         if command.starts_with("UID FETCH ") {
             if change_local {
-                pool.get().unwrap().execute(
-                    "UPDATE folders SET uid_validity=5678 WHERE id='fold1'", [],
-                ).unwrap();
+                pool.get()
+                    .unwrap()
+                    .execute("UPDATE folders SET uid_validity=5678 WHERE id='fold1'", [])
+                    .unwrap();
             }
-            if missing { return format!("{tag} OK absent\r\n"); }
+            if missing {
+                return format!("{tag} OK absent\r\n");
+            }
         }
         mailbox.reply(tag, command)
     });
     let registry = SyncRegistry::default();
     let stop = Arc::new(AtomicBool::new(false));
-    registry.insert_backfill("acc1".into(), WorkerHandle { stop: Arc::clone(&stop), tasks: vec![], wake: None });
-    let worker = BackfillWorker { registry: &registry, account_id: "acc1", stop: &stop };
+    registry.insert_backfill(
+        "acc1".into(),
+        WorkerHandle {
+            stop: Arc::clone(&stop),
+            tasks: vec![],
+            wake: None,
+        },
+    );
+    let worker = BackfillWorker {
+        registry: &registry,
+        account_id: "acc1",
+        stop: &stop,
+    };
     let mut connected = false;
     let result = backfill_batch_with_connector(&ctx, &worker, |_| {
         connected = true;
         Ok(peer.connect())
     });
     let commands = if connected { peer.finish() } else { vec![] };
-    let stored: (Option<String>, Option<String>) = ctx.pool.get().unwrap().query_row(
-        "SELECT body_text,body_fetched_at FROM emails WHERE id='em1'", [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).unwrap();
+    let stored: (Option<String>, Option<String>) = ctx
+        .pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT body_text,body_fetched_at FROM emails WHERE id='em1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
     assert_eq!(stored, (None, None), "result={result:?}, wire={commands:?}");
     assert!(result.is_err(), "foreign or unknown mailbox epoch accepted");
-    if local_epoch == Some(0) { assert!(!connected); }
+    if local_epoch == Some(0) {
+        assert!(!connected);
+    }
     if !change_local {
-        assert!(!commands.iter().any(|command| command.starts_with("UID FETCH ")));
+        assert!(!commands
+            .iter()
+            .any(|command| command.starts_with("UID FETCH ")));
     }
 }

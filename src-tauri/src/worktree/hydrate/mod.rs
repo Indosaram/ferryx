@@ -420,7 +420,8 @@ fn walk_matches(
                 });
                 continue;
             };
-            if name.eq_ignore_ascii_case(".git") || (rel.is_empty() && naming::is_worktree_dir(&name))
+            if name.eq_ignore_ascii_case(".git")
+                || (rel.is_empty() && naming::is_worktree_dir(&name))
             {
                 continue;
             }
@@ -450,7 +451,11 @@ fn walk_matches(
                     continue;
                 }
             }
-            if is_dir && patterns.iter().any(|pattern| pattern.may_match_below(&child_rel)) {
+            if is_dir
+                && patterns
+                    .iter()
+                    .any(|pattern| pattern.may_match_below(&child_rel))
+            {
                 stack.push((path, child_rel));
             }
         }
@@ -857,7 +862,11 @@ mod tests {
     }
 
     fn rejected_paths(report: &HydrationReport) -> Vec<String> {
-        report.rejected.iter().map(|issue| issue.path.clone()).collect()
+        report
+            .rejected
+            .iter()
+            .map(|issue| issue.path.clone())
+            .collect()
     }
 
     #[test]
@@ -875,12 +884,20 @@ mod tests {
 
     #[test]
     fn hydrates_node_modules_nested_matches_and_globs_without_overwriting() {
-        let fx = fixture(
-            "# local state\n\nnode_modules\nconfig/*.local.json\n.env\nmissing-file\n",
+        let fx =
+            fixture("# local state\n\nnode_modules\nconfig/*.local.json\n.env\nmissing-file\n");
+        write(
+            &fx.primary.join("node_modules/pkg/index.js"),
+            "module.exports = 1;\n",
         );
-        write(&fx.primary.join("node_modules/pkg/index.js"), "module.exports = 1;\n");
-        write(&fx.primary.join("packages/app/node_modules/dep/x.js"), "x\n");
-        write(&fx.primary.join("config/app.local.json"), "{\"local\":true}\n");
+        write(
+            &fx.primary.join("packages/app/node_modules/dep/x.js"),
+            "x\n",
+        );
+        write(
+            &fx.primary.join("config/app.local.json"),
+            "{\"local\":true}\n",
+        );
         write(&fx.primary.join("config/app.json"), "{}\n");
         write(&fx.primary.join(".env"), "FROM_PRIMARY=1\n");
         write(&fx.dest.join(".env"), "FROM_WORKTREE=1\n");
@@ -897,7 +914,10 @@ mod tests {
         );
         assert!(fx.dest.join("config/app.local.json").is_file());
         assert!(!fx.dest.join("config/app.json").exists());
-        assert_eq!(fs::read_to_string(fx.dest.join(".env")).unwrap(), "FROM_WORKTREE=1\n");
+        assert_eq!(
+            fs::read_to_string(fx.dest.join(".env")).unwrap(),
+            "FROM_WORKTREE=1\n"
+        );
         assert_eq!(report.copied_entries, 3);
         assert_eq!(report.skipped_existing, 1);
         assert_eq!(report.skipped_missing, vec!["missing-file".to_string()]);
@@ -917,7 +937,10 @@ mod tests {
                 || method == HydrationMethod::CopyFallback
         ));
         // The primary checkout is only read.
-        assert_eq!(fs::read_to_string(fx.primary.join(".env")).unwrap(), "FROM_PRIMARY=1\n");
+        assert_eq!(
+            fs::read_to_string(fx.primary.join(".env")).unwrap(),
+            "FROM_PRIMARY=1\n"
+        );
     }
 
     #[test]
@@ -948,7 +971,11 @@ mod tests {
         assert_eq!(report.rejected.len(), 10, "{:?}", report.rejected);
         assert_eq!(report.copied_entries, 0);
         assert_eq!(entry_count(&fx.dest), 0);
-        assert_eq!(entry_count(&fx.base), 3, "nothing may be written beside the checkout");
+        assert_eq!(
+            entry_count(&fx.base),
+            3,
+            "nothing may be written beside the checkout"
+        );
         assert!(rejected_paths(&report).contains(&"../outside/secret".to_string()));
         assert!(rejected_paths(&report).contains(&"/etc/passwd".to_string()));
         assert!(rejected_paths(&report).contains(&".git/config".to_string()));
@@ -963,7 +990,10 @@ mod tests {
         let seg = |s: &str| s.split('/').map(str::to_string).collect::<Vec<_>>();
         assert!(path_matches(&seg("**/cache"), &seg("a/b/cache")));
         assert!(path_matches(&seg("**/cache"), &seg("cache")));
-        assert!(!path_matches(&seg("config/*.json"), &seg("other/config/a.json")));
+        assert!(!path_matches(
+            &seg("config/*.json"),
+            &seg("other/config/a.json")
+        ));
         assert!(prefix_may_match(&seg("config/*.json"), &seg("config")));
         assert!(!prefix_may_match(&seg("config/*.json"), &seg("src")));
         let dir_only = parse_line("build/").unwrap().unwrap();
@@ -991,11 +1021,20 @@ mod tests {
         };
         assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].path, "deep");
-        assert!(!fx.dest.join("deep/aa.txt").exists(), "partial output is removed");
-        assert_eq!(fs::read_to_string(fx.dest.join("deep/x")).unwrap(), "kept\n");
+        assert!(
+            !fx.dest.join("deep/aa.txt").exists(),
+            "partial output is removed"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.dest.join("deep/x")).unwrap(),
+            "kept\n"
+        );
         assert_eq!(report.hydrated, vec![".env".to_string()]);
         assert_eq!(report.copied_entries, 1);
-        assert_eq!(fs::read_to_string(fx.primary.join("deep/aa.txt")).unwrap(), "aa\n");
+        assert_eq!(
+            fs::read_to_string(fx.primary.join("deep/aa.txt")).unwrap(),
+            "aa\n"
+        );
         assert!(matches!(
             WorktreeError::from(HydrationError::Failed { report }),
             WorktreeError::Io(_)
@@ -1061,7 +1100,10 @@ mod tests {
         );
         let rejected = rejected_paths(&report);
         assert!(rejected.contains(&"escape".to_string()), "{rejected:?}");
-        assert!(rejected.contains(&"node_modules/evil".to_string()), "{rejected:?}");
+        assert!(
+            rejected.contains(&"node_modules/evil".to_string()),
+            "{rejected:?}"
+        );
         assert_eq!(report.skipped_missing, vec!["via-parent/file".to_string()]);
         assert_eq!(entry_count(&fx.base.join("outside")), 1);
         assert!(ensure_source_contained(&fx.primary, &["via-parent".into(), "x".into()]).is_err());
@@ -1105,6 +1147,9 @@ mod tests {
             fs::read_to_string(created.path.join("README.md")).unwrap(),
             "# Test Repo\n"
         );
-        assert_eq!(fs::read_to_string(root.join("README.md")).unwrap(), "# primary edit\n");
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            "# primary edit\n"
+        );
     }
 }

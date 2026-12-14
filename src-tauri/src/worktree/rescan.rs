@@ -327,10 +327,7 @@ impl ProbeWorker {
         self.await_reply(reply_rx)
     }
 
-    fn await_reply(
-        &mut self,
-        reply_rx: std::sync::mpsc::Receiver<Option<String>>,
-    ) -> ProbeOutcome {
+    fn await_reply(&mut self, reply_rx: std::sync::mpsc::Receiver<Option<String>>) -> ProbeOutcome {
         match reply_rx.recv_timeout(FINGERPRINT_PROBE_TIMEOUT) {
             Ok(result) => ProbeOutcome::Done(result),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -663,11 +660,16 @@ where
         }
     };
 
-    scanned.retain(|row| !super::naming::all_worktree_dirs().any(|dir| {
-        let managed = manager.repo_root().join(dir);
-        row.path.starts_with(managed.join(super::naming::WORKTREE_ARCHIVE_DIR))
-            || row.path.starts_with(managed.join(super::naming::WORKTREE_TRASH_DIR))
-    }));
+    scanned.retain(|row| {
+        !super::naming::all_worktree_dirs().any(|dir| {
+            let managed = manager.repo_root().join(dir);
+            row.path
+                .starts_with(managed.join(super::naming::WORKTREE_ARCHIVE_DIR))
+                || row
+                    .path
+                    .starts_with(managed.join(super::naming::WORKTREE_TRASH_DIR))
+        })
+    });
     let mut entries = cache.entries.lock();
     match entries.get_mut(workspace_id) {
         Some(entry) => {
@@ -827,7 +829,14 @@ fn classify_admin_path(path: &Path) -> AdminChange {
     if !in_refs
         && matches!(
             from_end(0),
-            Some("index" | "index.lock" | "FETCH_HEAD" | "ORIG_HEAD" | "COMMIT_EDITMSG" | "AUTO_MERGE")
+            Some(
+                "index"
+                    | "index.lock"
+                    | "FETCH_HEAD"
+                    | "ORIG_HEAD"
+                    | "COMMIT_EDITMSG"
+                    | "AUTO_MERGE"
+            )
         )
     {
         return AdminChange::Nothing;
@@ -853,33 +862,31 @@ impl AdminWatch {
         let reported = Arc::clone(&removed);
         let worktree_set_changed: Arc<std::sync::atomic::AtomicBool> = Arc::default();
         let set_changed = Arc::clone(&worktree_set_changed);
-        let watcher = notify::recommended_watcher(
-            move |event: notify::Result<notify::Event>| {
-                let change = match event {
-                    Ok(event) => {
-                        if matches!(event.kind, notify::EventKind::Remove(_)) {
-                            reported.lock().extend(event.paths.iter().cloned());
-                        }
-                        classify_admin_event(&event)
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            let change = match event {
+                Ok(event) => {
+                    if matches!(event.kind, notify::EventKind::Remove(_)) {
+                        reported.lock().extend(event.paths.iter().cloned());
                     }
-                    // A dropped or overflowed watch may have hidden a change.
-                    Err(error) => {
-                        tracing::debug!(%error, "worktree admin watch error");
-                        AdminChange::WorktreeSet
-                    }
-                };
-                match change {
-                    AdminChange::Nothing => return,
-                    AdminChange::Refs => {}
-                    // Stored before the wake, so the loop sees it once woken.
-                    AdminChange::WorktreeSet => {
-                        set_changed.store(true, std::sync::atomic::Ordering::Release)
-                    }
+                    classify_admin_event(&event)
                 }
-                // Full means a sweep is already pending; closed means shutdown.
-                let _ = wake.try_send(());
-            },
-        )?;
+                // A dropped or overflowed watch may have hidden a change.
+                Err(error) => {
+                    tracing::debug!(%error, "worktree admin watch error");
+                    AdminChange::WorktreeSet
+                }
+            };
+            match change {
+                AdminChange::Nothing => return,
+                AdminChange::Refs => {}
+                // Stored before the wake, so the loop sees it once woken.
+                AdminChange::WorktreeSet => {
+                    set_changed.store(true, std::sync::atomic::Ordering::Release)
+                }
+            }
+            // Full means a sweep is already pending; closed means shutdown.
+            let _ = wake.try_send(());
+        })?;
         Ok(Self {
             watcher,
             watched: HashMap::new(),
@@ -1027,9 +1034,7 @@ async fn run_rescan_loop<F>(
                     let budget = GitBudget {
                         deadline: Instant::now() + WORKSPACE_SCAN_TIMEOUT,
                         revoked,
-                        cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                            false,
-                        )),
+                        cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                         cancellation: None,
                     };
                     Ok(sweep_workspace_with_budget(
@@ -1097,9 +1102,11 @@ pub fn spawn_worktree_rescan_task<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     registry: WorkspaceRegistry,
 ) {
-    tauri::async_runtime::spawn(run_rescan_loop(registry, WORKTREE_REF_SWEEP_SPACING, move |changes| {
-        emit_detected_changes(&app, changes)
-    }));
+    tauri::async_runtime::spawn(run_rescan_loop(
+        registry,
+        WORKTREE_REF_SWEEP_SPACING,
+        move |changes| emit_detected_changes(&app, changes),
+    ));
 }
 
 #[cfg(feature = "desktop")]
@@ -1116,7 +1123,9 @@ fn emit_detected_changes<R: tauri::Runtime>(
             kind = ?change.kind,
             "worktree rescan detected an external change"
         );
-        if let Err(error) = emit_worktree_changed(app, change.workspace_id, change.identity, change.kind) {
+        if let Err(error) =
+            emit_worktree_changed(app, change.workspace_id, change.identity, change.kind)
+        {
             tracing::warn!(error = %error, "failed to emit worktree rescan change");
         }
     }
@@ -1348,7 +1357,9 @@ mod tests {
             let entries = cache.entries.lock();
             assert!(entries.contains_key("ws-a"));
             assert!(
-                entries.get("plain").is_some_and(|entry| entry.worktrees.is_empty()),
+                entries
+                    .get("plain")
+                    .is_some_and(|entry| entry.worktrees.is_empty()),
                 "non-git workspaces keep an empty baseline"
             );
         }
@@ -1533,12 +1544,8 @@ mod tests {
         manager.safe_delete(&wt_path).unwrap();
 
         for seconds in (30..RECONCILE_INTERVAL.as_secs()).step_by(30) {
-            let changes = sweep_with_probe(
-                &cache,
-                &registry,
-                now + Duration::from_secs(seconds),
-                probe,
-            );
+            let changes =
+                sweep_with_probe(&cache, &registry, now + Duration::from_secs(seconds), probe);
             assert!(
                 changes.is_empty(),
                 "suppression must hold before the reconcile bound (t=+{seconds}s)"
@@ -1645,8 +1652,11 @@ mod tests {
         let recorded = std::fs::read_to_string(entry_dir.join("gitdir")).unwrap();
         if Path::new(recorded.trim()).is_absolute() {
             let relative = relative_path(&entry_dir, &expected);
-            std::fs::write(entry_dir.join("gitdir"), relative.to_string_lossy().as_bytes())
-                .unwrap();
+            std::fs::write(
+                entry_dir.join("gitdir"),
+                relative.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
         }
         let recorded = std::fs::read_to_string(entry_dir.join("gitdir")).unwrap();
         assert!(
@@ -1895,9 +1905,9 @@ mod tests {
     fn admin_events_are_classified_by_what_they_can_change() {
         use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind};
         let event = |kind: notify::EventKind, paths: &[&str]| {
-            paths
-                .iter()
-                .fold(notify::Event::new(kind), |event, path| event.add_path(PathBuf::from(path)))
+            paths.iter().fold(notify::Event::new(kind), |event, path| {
+                event.add_path(PathBuf::from(path))
+            })
         };
         let write = || notify::EventKind::Modify(ModifyKind::Any);
         let classify = |paths: &[&str]| classify_admin_event(&event(write(), paths));
@@ -1911,7 +1921,10 @@ mod tests {
         assert_eq!(classify(&["/r/.git/logs/refs/heads/main"]), Nothing);
         assert_eq!(classify(&["/r/.git/worktrees/a/logs/HEAD"]), Nothing);
         assert_eq!(
-            classify_admin_event(&event(notify::EventKind::Access(AccessKind::Any), &["/r/.git/HEAD"])),
+            classify_admin_event(&event(
+                notify::EventKind::Access(AccessKind::Any),
+                &["/r/.git/HEAD"]
+            )),
             Nothing
         );
         // What a commit or checkout writes.
@@ -1924,11 +1937,17 @@ mod tests {
         assert_eq!(classify(&["/home/logs/r/.git/HEAD"]), Refs);
         // The set of checkouts.
         assert_eq!(
-            classify_admin_event(&event(notify::EventKind::Create(CreateKind::Folder), &["/r/.git/worktrees"])),
+            classify_admin_event(&event(
+                notify::EventKind::Create(CreateKind::Folder),
+                &["/r/.git/worktrees"]
+            )),
             WorktreeSet
         );
         assert_eq!(
-            classify_admin_event(&event(notify::EventKind::Remove(RemoveKind::Folder), &["/r/.git/worktrees/a"])),
+            classify_admin_event(&event(
+                notify::EventKind::Remove(RemoveKind::Folder),
+                &["/r/.git/worktrees/a"]
+            )),
             WorktreeSet
         );
         assert_eq!(classify(&["/r/.git/worktrees/a/gitdir"]), WorktreeSet);
@@ -1938,7 +1957,10 @@ mod tests {
         assert_eq!(classify(&["/r/.git/worktrees/index"]), WorktreeSet);
         // The strongest path of an event wins; an event without paths may hide anything.
         assert_eq!(classify(&["/r/.git/index", "/r/.git/refs/heads/x"]), Refs);
-        assert_eq!(classify(&["/r/.git/HEAD", "/r/.git/worktrees/b"]), WorktreeSet);
+        assert_eq!(
+            classify(&["/r/.git/HEAD", "/r/.git/worktrees/b"]),
+            WorktreeSet
+        );
         assert_eq!(classify(&[]), WorktreeSet);
     }
 
@@ -1969,10 +1991,11 @@ mod tests {
         // start a full spacing after the sweep before it.
         let mut previous_at = baseline_at;
         let (swept_at, changes) = loop {
-            let (at, changes) = tokio::time::timeout(spacing + Duration::from_secs(10), scanned.recv())
-                .await
-                .expect("moved refs still reach a sweep")
-                .expect("rescan loop running");
+            let (at, changes) =
+                tokio::time::timeout(spacing + Duration::from_secs(10), scanned.recv())
+                    .await
+                    .expect("moved refs still reach a sweep")
+                    .expect("rescan loop running");
             if !changes.is_empty() {
                 break (at, changes);
             }
@@ -1984,11 +2007,13 @@ mod tests {
             swept_at.duration_since(previous_at)
         );
         // The first sweep after the commits is the one that reports them.
-        assert!(!changes.is_empty(), "the commits are reported by the first sweep after them");
         assert!(
-            changes
-                .iter()
-                .all(|change| change.workspace_id == "ws-a" && change.kind == WorktreeChangeKind::Updated),
+            !changes.is_empty(),
+            "the commits are reported by the first sweep after them"
+        );
+        assert!(
+            changes.iter().all(|change| change.workspace_id == "ws-a"
+                && change.kind == WorktreeChangeKind::Updated),
             "{changes:?}"
         );
 
@@ -2027,9 +2052,13 @@ mod tests {
         let (_temp, manager, registry) = register_git_workspace();
         let root = manager.repo_root().to_path_buf();
         let (scanned_tx, mut scanned) = tokio::sync::mpsc::unbounded_channel();
-        let rescan = tokio::spawn(run_rescan_loop(registry.clone(), WORKTREE_REF_SWEEP_SPACING, move |changes| {
-            let _ = scanned_tx.send(changes);
-        }));
+        let rescan = tokio::spawn(run_rescan_loop(
+            registry.clone(),
+            WORKTREE_REF_SWEEP_SPACING,
+            move |changes| {
+                let _ = scanned_tx.send(changes);
+            },
+        ));
 
         // The baseline sweep runs with the watches already armed.
         let baseline = tokio::time::timeout(Duration::from_secs(30), scanned.recv())
@@ -2040,11 +2069,7 @@ mod tests {
 
         let add = |slug: &str| {
             // Plain `git worktree add`, as an agent in a terminal would run it.
-            git::run_git(
-                &root,
-                &["worktree", "add", "-b", slug, slug],
-            )
-            .unwrap();
+            git::run_git(&root, &["worktree", "add", "-b", slug, slug]).unwrap();
         };
 
         add("external-add");
@@ -2081,13 +2106,12 @@ mod tests {
         // Removing the last checkout makes git delete `.git/worktrees`; the
         // directory that comes back is a new one and needs a new watch.
         for slug in ["external-add", "external-second"] {
-            git::run_git(
-                &root,
-                &["worktree", "remove", "--force", slug],
-            )
-            .unwrap();
+            git::run_git(&root, &["worktree", "remove", "--force", slug]).unwrap();
         }
-        assert!(!root.join(".git/worktrees").exists(), "git drops the empty admin dir");
+        assert!(
+            !root.join(".git/worktrees").exists(),
+            "git drops the empty admin dir"
+        );
         expect_change(
             &mut scanned,
             "external-second",
@@ -2119,9 +2143,13 @@ mod tests {
     async fn a_workspace_registered_later_is_watched_without_waiting_for_the_safety_sweep() {
         let registry = WorkspaceRegistry::new();
         let (scanned_tx, mut scanned) = tokio::sync::mpsc::unbounded_channel();
-        let rescan = tokio::spawn(run_rescan_loop(registry.clone(), WORKTREE_REF_SWEEP_SPACING, move |changes| {
-            let _ = scanned_tx.send(changes);
-        }));
+        let rescan = tokio::spawn(run_rescan_loop(
+            registry.clone(),
+            WORKTREE_REF_SWEEP_SPACING,
+            move |changes| {
+                let _ = scanned_tx.send(changes);
+            },
+        ));
 
         let (_temp, manager) = setup_test_repo();
         let root = manager.repo_root().to_path_buf();
@@ -2132,14 +2160,14 @@ mod tests {
             .expect("rescan loop running");
         assert!(baseline.is_empty(), "baseline must be silent: {baseline:?}");
 
-        git::run_git(
-            &root,
-            &["worktree", "add", "-b", "late-add", "late-add"],
+        git::run_git(&root, &["worktree", "add", "-b", "late-add", "late-add"]).unwrap();
+        let change = expect_change(
+            &mut scanned,
+            "late-add",
+            WorktreeChangeKind::Created,
+            within_two_seconds(),
         )
-        .unwrap();
-        let change =
-            expect_change(&mut scanned, "late-add", WorktreeChangeKind::Created, within_two_seconds())
-                .await;
+        .await;
         assert_eq!(change.workspace_id, "ws-late");
 
         rescan.abort();
@@ -2168,10 +2196,14 @@ mod tests {
         let handle = app.handle().clone();
         // The production loop and emitter; the sweep signal only tells the
         // test when the silent baseline is in place.
-        let rescan = tokio::spawn(run_rescan_loop(registry.clone(), WORKTREE_REF_SWEEP_SPACING, move |changes| {
-            emit_detected_changes(&handle, changes);
-            let _ = swept_tx.send(());
-        }));
+        let rescan = tokio::spawn(run_rescan_loop(
+            registry.clone(),
+            WORKTREE_REF_SWEEP_SPACING,
+            move |changes| {
+                emit_detected_changes(&handle, changes);
+                let _ = swept_tx.send(());
+            },
+        ));
         tokio::time::timeout(Duration::from_secs(30), swept.recv())
             .await
             .expect("baseline sweep")
@@ -2187,7 +2219,9 @@ mod tests {
                     heard.recv(),
                 )
                 .await
-                .unwrap_or_else(|_| panic!("no worktree_changed for {slug} within 2s of git worktree add"))
+                .unwrap_or_else(|_| {
+                    panic!("no worktree_changed for {slug} within 2s of git worktree add")
+                })
                 .unwrap();
                 let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
                 if payload["worktree"]["slug"] == slug && payload["kind"] == "created" {
@@ -2203,7 +2237,10 @@ mod tests {
                 listed.iter().any(|worktree| worktree.path.ends_with(slug)),
                 "{slug} missing from the worktree list: {listed:?}"
             );
-            assert!(listed_at < Duration::from_secs(2), "{slug} listed after {listed_at:?}");
+            assert!(
+                listed_at < Duration::from_secs(2),
+                "{slug} listed after {listed_at:?}"
+            );
             println!(
                 "QA-RESCAN slug={slug} git_worktree_add_ms={} event_ms={} listed_ms={} listed_count={}",
                 git_done.as_millis(),

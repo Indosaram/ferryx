@@ -3,8 +3,8 @@ use ferryx_lib::daemon::client::DaemonClient;
 use ferryx_lib::daemon::server::DaemonServer;
 use ferryx_lib::ipc::{
     cmd_project_initial, cmd_project_refs, cmd_project_register, derive_workspace_id,
-    initial_project, initial_project_from_path, IpcErrorCode, ProjectBranchesRequest, RegisterProjectRequest,
-    LEGACY_DEFAULT_WORKSPACE_ID,
+    initial_project, initial_project_from_path, IpcErrorCode, ProjectBranchesRequest,
+    RegisterProjectRequest, LEGACY_DEFAULT_WORKSPACE_ID,
 };
 use ferryx_lib::terminal::{
     load_terminal_preferences_from_path, parse_ghostty_config, TerminalPreferencesSource,
@@ -561,7 +561,9 @@ fn foreign_identity_ws_id_cannot_escape_the_registered_repo_root() {
             ws_id: hostile.to_string(),
             slug: "task".into(),
         };
-        if let Ok(path) = registry.target_path("workspace-a", &identity) { panic!("hostile ws_id {hostile:?} produced a path: {path:?}") }
+        if let Ok(path) = registry.target_path("workspace-a", &identity) {
+            panic!("hostile ws_id {hostile:?} produced a path: {path:?}")
+        }
     }
 
     let benign = WorktreeIdentity {

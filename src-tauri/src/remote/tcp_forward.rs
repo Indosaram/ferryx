@@ -37,12 +37,21 @@ pub(super) struct TcpForwardQuery {
     token: Option<String>,
 }
 
-pub fn validate_forward_target(host: Option<&str>, port: u16) -> Result<(String, u16), &'static str> {
+pub fn validate_forward_target(
+    host: Option<&str>,
+    port: u16,
+) -> Result<(String, u16), &'static str> {
     if port == 0 {
         return Err("Target port must be between 1 and 65535");
     }
-    let trimmed = host.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("127.0.0.1");
-    if trimmed.len() > 255 || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    let trimmed = host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1");
+    if trimmed.len() > 255
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
         return Err("Invalid target host");
     }
@@ -63,7 +72,9 @@ pub fn validate_preview_target(host: Option<&str>, port: u16) -> Result<SocketAd
     if literal != "127.0.0.1" && literal != "::1" {
         return Err("Preview target must be a canonical loopback literal");
     }
-    let ip = literal.parse::<IpAddr>().map_err(|_| "Invalid preview target")?;
+    let ip = literal
+        .parse::<IpAddr>()
+        .map_err(|_| "Invalid preview target")?;
     if ip != IpAddr::V4(Ipv4Addr::LOCALHOST) && ip != IpAddr::V6(Ipv6Addr::LOCALHOST) {
         return Err("Preview target must be a canonical loopback literal");
     }
@@ -76,14 +87,19 @@ pub(super) async fn ws_tcp_forward_handler(
     headers: HeaderMap,
     Query(query): Query<TcpForwardQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    let expected_target = if query.preview { PREVIEW_FORWARD_TARGET } else { TCP_FORWARD_TARGET };
+    let expected_target = if query.preview {
+        PREVIEW_FORWARD_TARGET
+    } else {
+        TCP_FORWARD_TARGET
+    };
     let device = super::server::machine_socket_device(
         &state,
         &headers,
         query.ticket.as_deref(),
         query.token.as_deref(),
         expected_target,
-    ).await?;
+    )
+    .await?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
@@ -94,8 +110,10 @@ pub(super) async fn ws_tcp_forward_handler(
         .device_revocation(&device.id)
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     let preview_target = if query.preview {
-        Some(validate_preview_target(query.host.as_deref(), query.port)
-            .map_err(|msg| (StatusCode::BAD_REQUEST, msg.into()))?)
+        Some(
+            validate_preview_target(query.host.as_deref(), query.port)
+                .map_err(|msg| (StatusCode::BAD_REQUEST, msg.into()))?,
+        )
     } else {
         None
     };
@@ -105,15 +123,12 @@ pub(super) async fn ws_tcp_forward_handler(
             .map_err(|msg| (StatusCode::BAD_REQUEST, msg.into()))?,
     };
 
-    let tcp_stream = match tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        async {
-            match preview_target {
-                Some(addr) => tokio::net::TcpStream::connect(addr).await,
-                None => tokio::net::TcpStream::connect((target_host.as_str(), target_port)).await,
-            }
-        },
-    )
+    let tcp_stream = match tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        match preview_target {
+            Some(addr) => tokio::net::TcpStream::connect(addr).await,
+            None => tokio::net::TcpStream::connect((target_host.as_str(), target_port)).await,
+        }
+    })
     .await
     {
         Ok(Ok(stream)) => stream,
@@ -163,15 +178,37 @@ mod tests {
             (Some("[::1]"), "[::1]:1"),
             (Some(" ::1 "), "[::1]:1"),
         ] {
-            assert_eq!(validate_preview_target(host, 1).unwrap().to_string(), expected);
+            assert_eq!(
+                validate_preview_target(host, 1).unwrap().to_string(),
+                expected
+            );
         }
-        assert_eq!(validate_preview_target(None, u16::MAX).unwrap().port(), u16::MAX);
+        assert_eq!(
+            validate_preview_target(None, u16::MAX).unwrap().port(),
+            u16::MAX
+        );
         assert!(validate_preview_target(None, 0).is_err());
         for host in [
-            "", "localhost", "example.com", "0.0.0.0", "169.254.169.254", "10.0.0.1",
-            "0x7f000001", "2130706433", "0177.0.0.1", "127.1", "127.0.0.2",
-            "::ffff:127.0.0.1", "::ffff:169.254.169.254", "0:0:0:0:0:0:0:1",
-            "[127.0.0.1]", "[::ffff:127.0.0.1]", "[[::1]]", "[::1]junk", "[::1", "::1]",
+            "",
+            "localhost",
+            "example.com",
+            "0.0.0.0",
+            "169.254.169.254",
+            "10.0.0.1",
+            "0x7f000001",
+            "2130706433",
+            "0177.0.0.1",
+            "127.1",
+            "127.0.0.2",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "0:0:0:0:0:0:0:1",
+            "[127.0.0.1]",
+            "[::ffff:127.0.0.1]",
+            "[[::1]]",
+            "[::1]junk",
+            "[::1",
+            "::1]",
         ] {
             assert!(validate_preview_target(Some(host), 8080).is_err(), "{host}");
         }
@@ -180,17 +217,25 @@ mod tests {
     #[tokio::test]
     async fn preview_socket_tickets_are_isolated_from_generic_forwards() {
         let fixture = Fixture::new().await;
-        for (issued_target, preview) in [(PREVIEW_FORWARD_TARGET, false), (TCP_FORWARD_TARGET, true)] {
+        for (issued_target, preview) in
+            [(PREVIEW_FORWARD_TARGET, false), (TCP_FORWARD_TARGET, true)]
+        {
             let ticket = uuid::Uuid::new_v4().to_string();
             fixture.state.socket_tickets.lock().insert(
-                ticket.clone(), (fixture.token.clone(), issued_target.to_owned(), u64::MAX),
+                ticket.clone(),
+                (fixture.token.clone(), issued_target.to_owned(), u64::MAX),
             );
             let request = format!(
                 "{}{}?port=1&preview={preview}&ticket={ticket}",
-                fixture.base.replace("http:", "ws:"), TCP_FORWARD_TARGET,
-            ).into_client_request().unwrap();
+                fixture.base.replace("http:", "ws:"),
+                TCP_FORWARD_TARGET,
+            )
+            .into_client_request()
+            .unwrap();
             let Err(WsError::Http(response)) =
-                tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(request)).await.unwrap()
+                tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(request))
+                    .await
+                    .unwrap()
             else {
                 panic!("ticket target mismatch must be refused");
             };
@@ -199,10 +244,15 @@ mod tests {
         }
         for target in [PREVIEW_FORWARD_TARGET, TCP_FORWARD_TARGET] {
             fixture.state.socket_tickets.lock().insert(
-                "matching-target".into(), (fixture.token.clone(), target.into(), u64::MAX),
+                "matching-target".into(),
+                (fixture.token.clone(), target.into(), u64::MAX),
             );
             assert_eq!(
-                super::super::server::consume_socket_ticket(&fixture.state, "matching-target", target),
+                super::super::server::consume_socket_ticket(
+                    &fixture.state,
+                    "matching-target",
+                    target
+                ),
                 Some(fixture.token.clone()),
             );
         }
@@ -216,14 +266,30 @@ mod tests {
             (DevicePermission::Control, DeviceAccessScope::Mirror),
             (DevicePermission::View, DeviceAccessScope::Mirror),
         ] {
-            let pin = fixture.state.auth_manager.create_scoped_pairing_code(permission, scope).unwrap();
-            let (token, _) = fixture.state.auth_manager.exchange_pairing_code(&pin, "preview-denied").unwrap();
+            let pin = fixture
+                .state
+                .auth_manager
+                .create_scoped_pairing_code(permission, scope)
+                .unwrap();
+            let (token, _) = fixture
+                .state
+                .auth_manager
+                .exchange_pairing_code(&pin, "preview-denied")
+                .unwrap();
             let mut request = format!(
-                "{}{}?port=1&preview=true", fixture.base.replace("http:", "ws:"), TCP_FORWARD_TARGET,
-            ).into_client_request().unwrap();
-            request.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+                "{}{}?port=1&preview=true",
+                fixture.base.replace("http:", "ws:"),
+                TCP_FORWARD_TARGET,
+            )
+            .into_client_request()
+            .unwrap();
+            request
+                .headers_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
             let Err(WsError::Http(response)) =
-                tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(request)).await.unwrap()
+                tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(request))
+                    .await
+                    .unwrap()
             else {
                 panic!("preview requires machine control credentials");
             };
@@ -242,7 +308,10 @@ mod tests {
         );
 
         let fixture = Fixture::new().await;
-        let view_pin = fixture.state.auth_manager.create_pairing_code(DevicePermission::View);
+        let view_pin = fixture
+            .state
+            .auth_manager
+            .create_pairing_code(DevicePermission::View);
         let (view_token, _) = fixture
             .state
             .auth_manager
@@ -268,9 +337,10 @@ mod tests {
         )
         .into_client_request()
         .unwrap();
-        bad_req
-            .headers_mut()
-            .insert("authorization", format!("Bearer {view_token}").parse().unwrap());
+        bad_req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {view_token}").parse().unwrap(),
+        );
         let Err(WsError::Http(resp)) =
             tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(bad_req))
                 .await
@@ -299,7 +369,12 @@ mod tests {
             .await
             .unwrap();
         let echoed = loop {
-            match tokio::time::timeout(DEADLINE, ws.next()).await.unwrap().unwrap().unwrap() {
+            match tokio::time::timeout(DEADLINE, ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            {
                 Message::Binary(b) if !b.is_empty() => break b,
                 Message::Close(_) => panic!("closed before echo"),
                 _ => {}

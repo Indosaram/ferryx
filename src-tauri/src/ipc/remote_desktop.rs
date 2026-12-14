@@ -252,11 +252,7 @@ pub mod wire {
     /// `0x05` then UTF-8 JSON `{"text"}`.
     pub fn encode_clipboard_message(text: &str) -> Vec<u8> {
         let mut message = vec![FRAME_KIND_CLIPBOARD];
-        message.extend_from_slice(
-            serde_json::json!({ "text": text })
-                .to_string()
-                .as_bytes(),
-        );
+        message.extend_from_slice(serde_json::json!({ "text": text }).to_string().as_bytes());
         message
     }
 
@@ -288,14 +284,31 @@ pub mod wire {
     #[derive(Debug, Clone, PartialEq, Deserialize)]
     #[serde(tag = "kind", rename_all = "camelCase")]
     pub enum RdInputEvent {
-        MouseMove { x: f64, y: f64 },
-        MouseButton { button: u8, down: bool },
-        Wheel { dx: f64, dy: f64 },
-        Key { code: String, down: bool },
+        MouseMove {
+            x: f64,
+            y: f64,
+        },
+        MouseButton {
+            button: u8,
+            down: bool,
+        },
+        Wheel {
+            dx: f64,
+            dy: f64,
+        },
+        Key {
+            code: String,
+            down: bool,
+        },
         /// Pointer-locked motion: raw pixel deltas, no absolute position.
-        RelativeMove { dx: f64, dy: f64 },
+        RelativeMove {
+            dx: f64,
+            dy: f64,
+        },
         /// Committed IME / Unicode text expanded into `UnicodeChar` UTF-16 code units.
-        UnicodeText { text: String },
+        UnicodeText {
+            text: String,
+        },
     }
 
     /// Maximum UTF-16 code units expanded per `UnicodeText` chunk.
@@ -951,7 +964,11 @@ pub mod wire {
                 let seq = special_key_sequence(action).expect("key sequence");
                 assert!(seq.len() >= 2);
                 let mapped: Vec<_> = seq.iter().filter_map(|ev| mapper.map(ev)).collect();
-                assert_eq!(mapped.len(), seq.len(), "all events for {action:?} must map");
+                assert_eq!(
+                    mapped.len(),
+                    seq.len(),
+                    "all events for {action:?} must map"
+                );
                 assert_eq!(
                     mapped.last().unwrap().modifiers,
                     Modifiers::empty(),
@@ -969,19 +986,43 @@ pub mod wire {
             assert_eq!(
                 special_key_sequence(RdSpecialKeyAction::CmdT).unwrap(),
                 vec![
-                    RdInputEvent::Key { code: "MetaLeft".to_owned(), down: true },
-                    RdInputEvent::Key { code: "KeyT".to_owned(), down: true },
-                    RdInputEvent::Key { code: "KeyT".to_owned(), down: false },
-                    RdInputEvent::Key { code: "MetaLeft".to_owned(), down: false },
+                    RdInputEvent::Key {
+                        code: "MetaLeft".to_owned(),
+                        down: true
+                    },
+                    RdInputEvent::Key {
+                        code: "KeyT".to_owned(),
+                        down: true
+                    },
+                    RdInputEvent::Key {
+                        code: "KeyT".to_owned(),
+                        down: false
+                    },
+                    RdInputEvent::Key {
+                        code: "MetaLeft".to_owned(),
+                        down: false
+                    },
                 ]
             );
             assert_eq!(
                 special_key_sequence(RdSpecialKeyAction::CmdN).unwrap(),
                 vec![
-                    RdInputEvent::Key { code: "MetaLeft".to_owned(), down: true },
-                    RdInputEvent::Key { code: "KeyN".to_owned(), down: true },
-                    RdInputEvent::Key { code: "KeyN".to_owned(), down: false },
-                    RdInputEvent::Key { code: "MetaLeft".to_owned(), down: false },
+                    RdInputEvent::Key {
+                        code: "MetaLeft".to_owned(),
+                        down: true
+                    },
+                    RdInputEvent::Key {
+                        code: "KeyN".to_owned(),
+                        down: true
+                    },
+                    RdInputEvent::Key {
+                        code: "KeyN".to_owned(),
+                        down: false
+                    },
+                    RdInputEvent::Key {
+                        code: "MetaLeft".to_owned(),
+                        down: false
+                    },
                 ]
             );
         }
@@ -995,7 +1036,10 @@ pub mod wire {
             let hangul = "한".repeat(MAX_UNICODE_TEXT_UNITS + 5);
             let hangul_chunks = split_unicode_text_chunks(&hangul, MAX_UNICODE_TEXT_UNITS);
             assert_eq!(hangul_chunks.len(), 2);
-            assert_eq!(hangul_chunks[0].encode_utf16().count(), MAX_UNICODE_TEXT_UNITS);
+            assert_eq!(
+                hangul_chunks[0].encode_utf16().count(),
+                MAX_UNICODE_TEXT_UNITS
+            );
             assert_eq!(hangul_chunks[1].encode_utf16().count(), 5);
             assert_eq!(hangul_chunks.concat(), hangul);
 
@@ -1003,7 +1047,9 @@ pub mod wire {
             let straddle = format!("{prefix}🚀z");
             let chunks = split_unicode_text_chunks(&straddle, MAX_UNICODE_TEXT_UNITS);
             assert_eq!(chunks, vec![prefix.as_str(), "🚀z"]);
-            assert!(chunks.iter().all(|c| c.encode_utf16().count() <= MAX_UNICODE_TEXT_UNITS));
+            assert!(chunks
+                .iter()
+                .all(|c| c.encode_utf16().count() <= MAX_UNICODE_TEXT_UNITS));
             assert_eq!(chunks.concat(), straddle);
         }
 
@@ -1014,7 +1060,10 @@ pub mod wire {
             let mapped = mapper.map_events(&RdInputEvent::UnicodeText { text: straddle });
             assert_eq!(mapped.len(), MAX_UNICODE_TEXT_UNITS - 1);
             let units: Vec<u16> = mapped.into_iter().map(|ev| ev.key_code).collect();
-            assert_eq!(String::from_utf16(&units).unwrap(), "a".repeat(MAX_UNICODE_TEXT_UNITS - 1));
+            assert_eq!(
+                String::from_utf16(&units).unwrap(),
+                "a".repeat(MAX_UNICODE_TEXT_UNITS - 1)
+            );
 
             let huge = "a".repeat(MAX_UNICODE_TEXT_UNITS + 20);
             assert_eq!(
@@ -1027,7 +1076,10 @@ pub mod wire {
 
         #[test]
         fn max_clipboard_bytes_matches_protocol_limit() {
-            assert_eq!(MAX_CLIPBOARD_BYTES, ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES);
+            assert_eq!(
+                MAX_CLIPBOARD_BYTES,
+                ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES
+            );
             assert_eq!(MAX_CLIPBOARD_BYTES, 4096);
         }
     }
@@ -1121,26 +1173,29 @@ pub mod viewer {
             let stats = session.session_stats().ok();
             let (scale_permille, requested_codec) = {
                 let stream = self.shared.stream.lock();
-                (stream.scale_permille(), Some(wire::codec_label(stream.codec()).to_owned()))
+                (
+                    stream.scale_permille(),
+                    Some(wire::codec_label(stream.codec()).to_owned()),
+                )
             };
             let (last_w, last_h) = *self.shared.last_frame_size.lock();
-            let (width, height, active_display, codec, target_fps) = match stream_state.active.as_ref()
-            {
-                Some(active) => (
-                    if last_w > 0 { last_w } else { active.width },
-                    if last_h > 0 { last_h } else { active.height },
-                    active.display_index,
-                    Some(wire::codec_label(active.codec).to_owned()),
-                    active.fps,
-                ),
-                None => (
-                    last_w,
-                    last_h,
-                    0,
-                    requested_codec,
-                    self.shared.target_fps().min(u32::from(u16::MAX)) as u16,
-                ),
-            };
+            let (width, height, active_display, codec, target_fps) =
+                match stream_state.active.as_ref() {
+                    Some(active) => (
+                        if last_w > 0 { last_w } else { active.width },
+                        if last_h > 0 { last_h } else { active.height },
+                        active.display_index,
+                        Some(wire::codec_label(active.codec).to_owned()),
+                        active.fps,
+                    ),
+                    None => (
+                        last_w,
+                        last_h,
+                        0,
+                        requested_codec,
+                        self.shared.target_fps().min(u32::from(u16::MAX)) as u16,
+                    ),
+                };
             let displays = stream_state
                 .displays
                 .iter()
@@ -1189,7 +1244,11 @@ pub mod viewer {
                 codec,
                 target_fps,
                 scale_permille,
-                jpeg_quality: self.shared.jpeg_quality.load(Ordering::Relaxed).clamp(30, 95) as u8,
+                jpeg_quality: self
+                    .shared
+                    .jpeg_quality
+                    .load(Ordering::Relaxed)
+                    .clamp(30, 95) as u8,
                 max_present_fps: self.shared.max_present_fps.load(Ordering::Relaxed),
                 fps: presented_fps.round() as u32,
                 rtt_ms,
@@ -1206,7 +1265,9 @@ pub mod viewer {
         /// not build it twice.
         pub fn emit_meta(&self, session: &ClientSession) -> RdSessionMeta {
             let meta = self.build_meta(session);
-            let _ = self.frames.send(Response::new(wire::encode_meta_message(&meta)));
+            let _ = self
+                .frames
+                .send(Response::new(wire::encode_meta_message(&meta)));
             meta
         }
     }
@@ -1706,7 +1767,8 @@ pub mod viewer {
             };
             let fps = stream_fps(target_fps);
             if !force
-                && self.last_sent == Some((scale_permille, fps, self.codec, display_index, self.bitrate))
+                && self.last_sent
+                    == Some((scale_permille, fps, self.codec, display_index, self.bitrate))
             {
                 return None;
             }
@@ -1760,7 +1822,11 @@ pub mod viewer {
 
     /// Sends the current stream options when the host supports them. Returns true when a
     /// request went out. Blocks briefly on the control socket; call off the async reactor.
-    pub fn send_stream_options(session: &ClientSession, shared: &ViewerShared, force: bool) -> bool {
+    pub fn send_stream_options(
+        session: &ClientSession,
+        shared: &ViewerShared,
+        force: bool,
+    ) -> bool {
         let Ok(state) = session.stream_state() else {
             return false;
         };
@@ -1977,7 +2043,12 @@ pub mod viewer {
 
     /// One `daemon.log` line for a viewer session event, with its reason when it had one.
     fn viewer_event_record(event: &str, host: &str, reason: Option<&str>) -> String {
-        let clip = |text: &str| text.chars().take(512).collect::<String>().replace('\n', " ");
+        let clip = |text: &str| {
+            text.chars()
+                .take(512)
+                .collect::<String>()
+                .replace('\n', " ")
+        };
         let unix_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis());
@@ -2164,8 +2235,8 @@ pub mod viewer {
                     Err(error) => ended = Some(format!("Remote desktop connection lost: {error}")),
                 }
             }
-            let housekeeping_due = last_housekeeping
-                .is_none_or(|at| at.elapsed() >= HOUSEKEEPING_INTERVAL);
+            let housekeeping_due =
+                last_housekeeping.is_none_or(|at| at.elapsed() >= HOUSEKEEPING_INTERVAL);
             if housekeeping_due {
                 last_housekeeping = Some(Instant::now());
             }
@@ -2347,7 +2418,10 @@ pub mod viewer {
             match surface.present_frame(picture) {
                 Ok((width, height)) => {
                     let announce = slot.presented.observe(width, height);
-                    (NativeOutcome::Presented(announce.then_some((width, height))), None)
+                    (
+                        NativeOutcome::Presented(announce.then_some((width, height))),
+                        None,
+                    )
                 }
                 Err(error) => {
                     tracing::warn!(%error, "remote desktop native surface failed; using canvas");
@@ -2375,7 +2449,9 @@ pub mod viewer {
         let mut last_jpeg: Option<Instant> = None;
 
         while let Some((queue, (frame, received))) = shared.frame_queue.next_frame() {
-            if signals.reset_decoder.swap(false, Ordering::SeqCst) || shared.retry_renderer.swap(false, Ordering::SeqCst) {
+            if signals.reset_decoder.swap(false, Ordering::SeqCst)
+                || shared.retry_renderer.swap(false, Ordering::SeqCst)
+            {
                 decoder = None;
             }
             let codec_changed = frame.header.is_key_frame
@@ -2410,8 +2486,7 @@ pub mod viewer {
             let Some(picture) = decoded.into_iter().last() else {
                 continue;
             };
-            *shared.last_frame_size.lock() =
-                (picture.frame.width, picture.frame.height);
+            *shared.last_frame_size.lock() = (picture.frame.width, picture.frame.height);
             if reported_backend != Some((codec, accel)) {
                 reported_backend = Some((codec, accel));
                 let accel = accel_name(accel);
@@ -2442,7 +2517,11 @@ pub mod viewer {
 
             let present_started = Instant::now();
             let mut presented = None;
-            match if shared.canvas_presentation.load(Ordering::SeqCst) { NativeOutcome::NotAttached } else { present_native(&shared, &picture) } {
+            match if shared.canvas_presentation.load(Ordering::SeqCst) {
+                NativeOutcome::NotAttached
+            } else {
+                present_native(&shared, &picture)
+            } {
                 NativeOutcome::Presented(announce) => {
                     if !native_backend {
                         native_backend = true;
@@ -2478,9 +2557,9 @@ pub mod viewer {
                     return Presented::Skipped;
                 }
                 match ferryx_rd_app::nv12_frame_to_jpeg(
-                        &picture.frame,
-                        shared.jpeg_quality.load(Ordering::Relaxed).clamp(30, 95) as u8,
-                    ) {
+                    &picture.frame,
+                    shared.jpeg_quality.load(Ordering::Relaxed).clamp(30, 95) as u8,
+                ) {
                     Ok(jpeg) => {
                         let message = wire::encode_video_message(
                             picture.frame.width,
@@ -2646,8 +2725,14 @@ pub mod viewer {
             let mut slot = SurfaceSlot::default();
             assert_eq!(slot.presented.last(), None);
             assert!(slot.presented.observe(1920, 1080));
-            assert!(!slot.presented.observe(1920, 1080), "same size is suppressed");
-            assert!(slot.presented.observe(1280, 720), "a live rescale announces");
+            assert!(
+                !slot.presented.observe(1920, 1080),
+                "same size is suppressed"
+            );
+            assert!(
+                slot.presented.observe(1280, 720),
+                "a live rescale announces"
+            );
             assert!(!slot.presented.observe(1280, 720));
             // Reattach / reconnect reset the latch, so the same size announces again.
             slot.presented.reset();
@@ -2678,31 +2763,69 @@ pub mod viewer {
 
         #[test]
         fn scale_permille_follows_mode_and_fits_the_viewport() {
-            assert_eq!(compute_scale_permille(5120, 2880, 1920, 1080, RdScaleMode::Fit), 375);
-            assert_eq!(compute_scale_permille(1920, 1080, 2560, 1440, RdScaleMode::Fit), 1000);
-            assert_eq!(compute_scale_permille(0, 0, 1920, 1080, RdScaleMode::Fit), 1000);
-            assert_eq!(compute_scale_permille(1920, 1080, 0, 0, RdScaleMode::Fit), 1000);
+            assert_eq!(
+                compute_scale_permille(5120, 2880, 1920, 1080, RdScaleMode::Fit),
+                375
+            );
+            assert_eq!(
+                compute_scale_permille(1920, 1080, 2560, 1440, RdScaleMode::Fit),
+                1000
+            );
+            assert_eq!(
+                compute_scale_permille(0, 0, 1920, 1080, RdScaleMode::Fit),
+                1000
+            );
+            assert_eq!(
+                compute_scale_permille(1920, 1080, 0, 0, RdScaleMode::Fit),
+                1000
+            );
             // A tiny viewport is clamped to the host's lower bound.
-            assert_eq!(compute_scale_permille(7680, 4320, 640, 360, RdScaleMode::Fit), 250);
-            assert_eq!(compute_scale_permille(5120, 2880, 1920, 1080, RdScaleMode::Scale75), 750);
-            assert_eq!(compute_scale_permille(5120, 2880, 1920, 1080, RdScaleMode::Scale50), 500);
-            assert_eq!(compute_scale_permille(5120, 2880, 1920, 1080, RdScaleMode::Native100), 1000);
-            let modes: Vec<RdScaleMode> =
-                serde_json::from_value(serde_json::json!(["fit", "native100", "scale75", "scale50"]))
-                    .unwrap();
+            assert_eq!(
+                compute_scale_permille(7680, 4320, 640, 360, RdScaleMode::Fit),
+                250
+            );
+            assert_eq!(
+                compute_scale_permille(5120, 2880, 1920, 1080, RdScaleMode::Scale75),
+                750
+            );
+            assert_eq!(
+                compute_scale_permille(5120, 2880, 1920, 1080, RdScaleMode::Scale50),
+                500
+            );
+            assert_eq!(
+                compute_scale_permille(5120, 2880, 1920, 1080, RdScaleMode::Native100),
+                1000
+            );
+            let modes: Vec<RdScaleMode> = serde_json::from_value(serde_json::json!([
+                "fit",
+                "native100",
+                "scale75",
+                "scale50"
+            ]))
+            .unwrap();
             assert_eq!(
                 modes,
-                [RdScaleMode::Fit, RdScaleMode::Native100, RdScaleMode::Scale75, RdScaleMode::Scale50]
+                [
+                    RdScaleMode::Fit,
+                    RdScaleMode::Native100,
+                    RdScaleMode::Scale75,
+                    RdScaleMode::Scale50
+                ]
             );
         }
 
         #[test]
         fn a_rejected_scaled_request_retries_once_at_native_scale() {
-            let mut stream =
-                StreamController::new(RdScaleMode::Scale50, (1920, 1080), StreamCodecPreference::Auto);
+            let mut stream = StreamController::new(
+                RdScaleMode::Scale50,
+                (1920, 1080),
+                StreamCodecPreference::Auto,
+            );
             let first = stream.next_request(3840, 2160, 0, 75, true).unwrap();
             assert_eq!(first.scale_permille, 500);
-            let retry = stream.on_reject(first.request_id).expect("one native retry");
+            let retry = stream
+                .on_reject(first.request_id)
+                .expect("one native retry");
             assert_eq!(retry.scale_permille, 1000);
             assert!(retry.request_id > first.request_id);
             assert_eq!((retry.fps, retry.codec), (first.fps, first.codec));
@@ -2715,7 +2838,13 @@ pub mod viewer {
             assert_eq!(next.scale_permille, 1000);
             assert_eq!(stream.on_reject(next.request_id), None);
             stream.set_scale_mode(RdScaleMode::Scale75);
-            assert_eq!(stream.next_request(3840, 2160, 0, 75, false).unwrap().scale_permille, 750);
+            assert_eq!(
+                stream
+                    .next_request(3840, 2160, 0, 75, false)
+                    .unwrap()
+                    .scale_permille,
+                750
+            );
         }
 
         #[test]
@@ -2728,7 +2857,13 @@ pub mod viewer {
             let forced = stream.next_request(3840, 2160, 0, 60, true).unwrap();
             assert_eq!(forced.request_id, first.request_id + 1);
             stream.set_viewport(3840, 2160);
-            assert_eq!(stream.next_request(3840, 2160, 0, 60, false).unwrap().scale_permille, 1000);
+            assert_eq!(
+                stream
+                    .next_request(3840, 2160, 0, 60, false)
+                    .unwrap()
+                    .scale_permille,
+                1000
+            );
         }
 
         #[test]
@@ -2743,15 +2878,31 @@ pub mod viewer {
             assert_eq!(at_60.fps, 60);
 
             assert!(shared.apply_refresh(75));
-            assert!(!shared.apply_refresh(75), "an unchanged rate is not a transition");
+            assert!(
+                !shared.apply_refresh(75),
+                "an unchanged rate is not a transition"
+            );
             assert_eq!(shared.target_fps(), 75);
             let interval = shared.frame_queue.config().frame_interval;
             assert_eq!(interval.as_micros(), 13_333);
             assert_eq!(
-                shared.frame_queue.current().unwrap().config().unwrap().frame_interval,
+                shared
+                    .frame_queue
+                    .current()
+                    .unwrap()
+                    .config()
+                    .unwrap()
+                    .frame_interval,
                 interval
             );
-            assert_eq!(shared.telemetry.lock().snapshot(None, Instant::now()).target_fps, 75);
+            assert_eq!(
+                shared
+                    .telemetry
+                    .lock()
+                    .snapshot(None, Instant::now())
+                    .target_fps,
+                75
+            );
             let at_75 = shared
                 .stream
                 .lock()
@@ -3026,9 +3177,7 @@ pub mod commands {
             let recv = self.recv_thread.lock().take();
             if let Some(recv) = recv {
                 // on_exit runs on the receive thread itself; it must not join itself.
-                if recv.thread().id() != std::thread::current().id()
-                    && recv.join().is_err()
-                {
+                if recv.thread().id() != std::thread::current().id() && recv.join().is_err() {
                     tracing::warn!("remote desktop receive thread panicked");
                 }
             }
@@ -3119,7 +3268,10 @@ pub mod commands {
                 if change.window_label != window_label || !shared.apply_refresh(change.refresh_hz) {
                     continue;
                 }
-                tracing::info!(refresh_hz = change.refresh_hz, "remote desktop follows refresh change");
+                tracing::info!(
+                    refresh_hz = change.refresh_hz,
+                    "remote desktop follows refresh change"
+                );
                 if let Err(error) = renegotiate(&shared, false).await {
                     tracing::debug!(%error, "remote desktop refresh renegotiation failed");
                 }
@@ -3175,7 +3327,11 @@ pub mod commands {
                     .map_err(|error| transport::map_client_error(&error))?;
                 let pairing = transport::pairing_record(&body, now_unix_ms())?;
                 let first = client
-                    .remote_desktop_stream_with_transport(&service, paired.host_id.clone(), paired.generation)
+                    .remote_desktop_stream_with_transport(
+                        &service,
+                        paired.host_id.clone(),
+                        paired.generation,
+                    )
                     .await
                     .map_err(|error| transport::map_client_error(&error))?;
                 let initial_route = first.transport.route().as_str();
@@ -3298,7 +3454,11 @@ pub mod commands {
                 options.audio_volume.unwrap_or(1.0),
             );
         }
-        spawn_refresh_watcher(window.label().to_owned(), shared.clone(), bridge_stop.subscribe());
+        spawn_refresh_watcher(
+            window.label().to_owned(),
+            shared.clone(),
+            bridge_stop.subscribe(),
+        );
         let runtime = Arc::new(ViewerRuntime::new(initial_route, frames, shared.clone()));
         let transfer_target = match &bridge_kind {
             transport::BridgeKind::Paired {
@@ -3510,7 +3670,9 @@ pub mod commands {
             shared.canvas_presentation.store(canvas, Ordering::SeqCst);
         }
         if let Some(stretch) = options.stretch_presentation {
-            shared.stretch_presentation.store(stretch, Ordering::Relaxed);
+            shared
+                .stretch_presentation
+                .store(stretch, Ordering::Relaxed);
         }
         if let Some(mode) = options.playout_mode {
             shared.set_playout_mode(mode);
@@ -3534,9 +3696,11 @@ pub mod commands {
         if let Some(enabled) = options.clipboard_enabled {
             let session = entry.session.clone();
             crate::ipc::run_blocking(move || {
-                session.set_clipboard_enabled(enabled)
+                session
+                    .set_clipboard_enabled(enabled)
                     .map_err(|error| rd_error(RD_CONNECT_FAILED, error.to_string()))
-            }).await?;
+            })
+            .await?;
         }
         // Unchanged settings produce no request; changed ones get the next request id.
         renegotiate(shared, false).await
@@ -3564,7 +3728,8 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub async fn cmd_rd_list_audio_devices() -> Result<Vec<crate::ipc::remote_desktop_media::RdAudioDeviceInfo>, IpcError> {
+    pub async fn cmd_rd_list_audio_devices(
+    ) -> Result<Vec<crate::ipc::remote_desktop_media::RdAudioDeviceInfo>, IpcError> {
         crate::ipc::run_blocking(|| {
             crate::ipc::remote_desktop_media::list_audio_output_devices()
                 .map_err(|error| rd_error(RD_CONNECT_FAILED, error.to_string()))
@@ -3628,14 +3793,24 @@ pub mod commands {
             .unwrap_or_else(|| "255.255.255.255:9".to_owned());
         let packet = build_wol_magic_packet(mac);
         crate::ipc::run_blocking(move || {
-            let socket = std::net::UdpSocket::bind("0.0.0.0:0")
-                .map_err(|error| rd_error(RD_CONNECT_FAILED, format!("Wake-on-LAN socket bind failed: {error}")))?;
-            socket
-                .set_broadcast(true)
-                .map_err(|error| rd_error(RD_CONNECT_FAILED, format!("Wake-on-LAN broadcast failed: {error}")))?;
-            socket
-                .send_to(&packet, &target)
-                .map_err(|error| rd_error(RD_CONNECT_FAILED, format!("Wake-on-LAN send failed: {error}")))?;
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|error| {
+                rd_error(
+                    RD_CONNECT_FAILED,
+                    format!("Wake-on-LAN socket bind failed: {error}"),
+                )
+            })?;
+            socket.set_broadcast(true).map_err(|error| {
+                rd_error(
+                    RD_CONNECT_FAILED,
+                    format!("Wake-on-LAN broadcast failed: {error}"),
+                )
+            })?;
+            socket.send_to(&packet, &target).map_err(|error| {
+                rd_error(
+                    RD_CONNECT_FAILED,
+                    format!("Wake-on-LAN send failed: {error}"),
+                )
+            })?;
             Ok(())
         })
         .await
@@ -3679,7 +3854,10 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub async fn cmd_rd_clipboard_send(rd_session_id: String, text: String) -> Result<(), IpcError> {
+    pub async fn cmd_rd_clipboard_send(
+        rd_session_id: String,
+        text: String,
+    ) -> Result<(), IpcError> {
         send_clipboard_text_checked(rd_session_id, text).await
     }
 
@@ -3788,7 +3966,9 @@ pub mod commands {
         }
         if let Some(fps) = options.max_present_fps {
             // Zero removes the cap and follows the window refresh rate again.
-            shared.max_present_fps.store(fps.min(240), Ordering::Relaxed);
+            shared
+                .max_present_fps
+                .store(fps.min(240), Ordering::Relaxed);
         }
         if let Some(fps) = options.fps {
             // The controller reads its rate from the shared target, so a host-rate change
@@ -3929,7 +4109,6 @@ pub mod commands {
             entry
                 .session
                 .send_control(ControlMessage::RequestKeyFrame)
-
                 .map_err(|error| rd_error(RD_CONNECT_FAILED, error.to_string()))
         })
         .await
@@ -3962,7 +4141,11 @@ pub mod commands {
             }
             Err(error) => {
                 tracing::info!(%error, "remote desktop native surface unavailable; using canvas");
-                entry.shared.telemetry.lock().set_present_backend("canvas2d");
+                entry
+                    .shared
+                    .telemetry
+                    .lock()
+                    .set_present_backend("canvas2d");
                 Ok(RdSurfaceAttachResponse {
                     backend: "canvas2d".into(),
                     reason: Some(error.to_string()),
@@ -4090,7 +4273,12 @@ pub mod commands {
         let raw_bytes = match png_base64 {
             Some(b64) if !b64.trim().is_empty() => base64::engine::general_purpose::STANDARD
                 .decode(b64.trim())
-                .map_err(|_| rd_error(RD_INVALID_OPTIONS, "Clipboard image payload is not valid base64"))?,
+                .map_err(|_| {
+                    rd_error(
+                        RD_INVALID_OPTIONS,
+                        "Clipboard image payload is not valid base64",
+                    )
+                })?,
             _ => match crate::clipboard_image::read_clipboard_image_for_app(&app).await? {
                 Some(image) => image.bytes,
                 None => {
@@ -4114,21 +4302,24 @@ pub mod commands {
             ));
         }
         crate::ipc::run_blocking(move || {
-            entry.session.send_clipboard_image(&png).map_err(|error| match error {
-                ferryx_rd_app::SessionError::Unsupported => rd_error(
-                    RD_UNSUPPORTED,
-                    "The remote host does not support clipboard images",
-                ),
-                ferryx_rd_app::SessionError::PermissionDenied => rd_error(
-                    transport::RD_PERMISSION_REQUIRED,
-                    "The host does not allow clipboard sharing",
-                ),
-                ferryx_rd_app::SessionError::InvalidClipboardImage => rd_error(
-                    RD_INVALID_OPTIONS,
-                    "The clipboard image is invalid or exceeds the 8 MiB limit",
-                ),
-                other => rd_error(RD_CONNECT_FAILED, other.to_string()),
-            })
+            entry
+                .session
+                .send_clipboard_image(&png)
+                .map_err(|error| match error {
+                    ferryx_rd_app::SessionError::Unsupported => rd_error(
+                        RD_UNSUPPORTED,
+                        "The remote host does not support clipboard images",
+                    ),
+                    ferryx_rd_app::SessionError::PermissionDenied => rd_error(
+                        transport::RD_PERMISSION_REQUIRED,
+                        "The host does not allow clipboard sharing",
+                    ),
+                    ferryx_rd_app::SessionError::InvalidClipboardImage => rd_error(
+                        RD_INVALID_OPTIONS,
+                        "The clipboard image is invalid or exceeds the 8 MiB limit",
+                    ),
+                    other => rd_error(RD_CONNECT_FAILED, other.to_string()),
+                })
         })
         .await?;
         Ok(byte_length)
@@ -4143,7 +4334,12 @@ pub mod commands {
 
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(png_base64.trim())
-            .map_err(|_| rd_error(RD_INVALID_OPTIONS, "Clipboard image payload is not valid base64"))?;
+            .map_err(|_| {
+                rd_error(
+                    RD_INVALID_OPTIONS,
+                    "Clipboard image payload is not valid base64",
+                )
+            })?;
         let png = crate::ipc::run_blocking(move || {
             crate::clipboard_image::ensure_png_bytes(&bytes)
                 .map_err(|msg| rd_error(RD_INVALID_OPTIONS, msg))
@@ -4235,16 +4431,27 @@ pub mod commands {
             .path()
             .download_dir()
             .or_else(|_| app.path().app_cache_dir())
-            .map_err(|err| rd_error(RD_CONNECT_FAILED, format!("Could not resolve Downloads directory: {err}")))?;
+            .map_err(|err| {
+                rd_error(
+                    RD_CONNECT_FAILED,
+                    format!("Could not resolve Downloads directory: {err}"),
+                )
+            })?;
         let byte_length = bytes.len();
         let remote_for_name = resolved_remote_path.clone();
         let local_path = crate::ipc::run_blocking(move || {
             std::fs::create_dir_all(&download_dir).map_err(|err| {
-                rd_error(RD_CONNECT_FAILED, format!("Could not prepare Downloads directory: {err}"))
+                rd_error(
+                    RD_CONNECT_FAILED,
+                    format!("Could not prepare Downloads directory: {err}"),
+                )
             })?;
             let target = unique_rd_download_path(&download_dir, &remote_for_name);
             std::fs::write(&target, &bytes).map_err(|err| {
-                rd_error(RD_CONNECT_FAILED, format!("Could not save downloaded file: {err}"))
+                rd_error(
+                    RD_CONNECT_FAILED,
+                    format!("Could not save downloaded file: {err}"),
+                )
             })?;
             crate::ipc::remote_file::mark_downloaded(&target);
             Ok(target)
@@ -4286,17 +4493,23 @@ pub mod commands {
         fn client_clipboard_toggle_is_optional_and_codec_is_validated() {
             let unchanged: RdStreamOptionsUpdate = serde_json::from_str("{}").unwrap();
             assert_eq!(unchanged.clipboard_enabled, None);
-            let disabled: RdStreamOptionsUpdate = serde_json::from_str(r#"{"clipboardEnabled":false}"#).unwrap();
+            let disabled: RdStreamOptionsUpdate =
+                serde_json::from_str(r#"{"clipboardEnabled":false}"#).unwrap();
             assert_eq!(disabled.clipboard_enabled, Some(false));
             assert_eq!(parse_codec("h264").unwrap(), StreamCodecPreference::H264);
-            assert_eq!(parse_codec("invalid").unwrap_err().code,
-                crate::ipc::error::IpcErrorCode::Custom(RD_INVALID_OPTIONS.into()));
+            assert_eq!(
+                parse_codec("invalid").unwrap_err().code,
+                crate::ipc::error::IpcErrorCode::Custom(RD_INVALID_OPTIONS.into())
+            );
         }
 
         #[test]
         fn sanitize_rd_file_name_strips_paths_and_unsafe_chars() {
             assert_eq!(sanitize_rd_file_name("../../etc/passwd"), "passwd");
-            assert_eq!(sanitize_rd_file_name("C:\\Users\\a\\my report (1).pdf"), "my_report__1_.pdf");
+            assert_eq!(
+                sanitize_rd_file_name("C:\\Users\\a\\my report (1).pdf"),
+                "my_report__1_.pdf"
+            );
             assert!(sanitize_rd_file_name("...").starts_with("upload-"));
             assert!(!sanitize_rd_file_name(".hidden.txt").starts_with('.'));
         }
@@ -4325,14 +4538,20 @@ pub mod commands {
                     .await
                     .unwrap_err(),
             );
-            assert_not_found(cmd_rd_set_audio(MISSING.into(), true, 0.5).await.unwrap_err());
+            assert_not_found(
+                cmd_rd_set_audio(MISSING.into(), true, 0.5)
+                    .await
+                    .unwrap_err(),
+            );
             assert_not_found(
                 cmd_rd_set_audio_device(MISSING.into(), Some("Built-in".into()))
                     .await
                     .unwrap_err(),
             );
             assert_not_found(
-                cmd_rd_clipboard_send(MISSING.into(), "x".into()).await.unwrap_err(),
+                cmd_rd_clipboard_send(MISSING.into(), "x".into())
+                    .await
+                    .unwrap_err(),
             );
             assert_not_found(
                 cmd_rd_surface_update_bounds(MISSING.into(), None, false)
@@ -4377,14 +4596,23 @@ pub mod commands {
             .unwrap();
             assert_eq!(connect.playout_mode, Some(PlayoutMode::LatestWins));
             assert_eq!(connect.scale_mode, Some(RdScaleMode::Scale75));
-            assert_eq!((connect.viewport_width, connect.viewport_height), (Some(1920), Some(1080)));
-            assert_eq!((connect.audio_muted, connect.audio_volume), (Some(true), Some(0.25)));
+            assert_eq!(
+                (connect.viewport_width, connect.viewport_height),
+                (Some(1920), Some(1080))
+            );
+            assert_eq!(
+                (connect.audio_muted, connect.audio_volume),
+                (Some(true), Some(0.25))
+            );
             let empty: RdConnectOptions = serde_json::from_value(serde_json::json!({})).unwrap();
             assert!(empty.scale_mode.is_none());
             let update: RdStreamOptionsUpdate =
                 serde_json::from_value(serde_json::json!({ "codec": "h264", "scaleMode": "fit" }))
                     .unwrap();
-            assert_eq!(parse_codec(update.codec.as_deref().unwrap()).unwrap(), StreamCodecPreference::H264);
+            assert_eq!(
+                parse_codec(update.codec.as_deref().unwrap()).unwrap(),
+                StreamCodecPreference::H264
+            );
             assert!(parse_codec("vp9").is_err());
             let bounds: RdLogicalBounds = serde_json::from_value(serde_json::json!({
                 "x": 1.0, "y": 2.0, "width": 3.0, "height": 4.0, "scaleFactor": 2.0,
@@ -4392,8 +4620,11 @@ pub mod commands {
             .unwrap();
             assert_eq!(bounds.scale_factor, 2.0);
             assert_eq!(
-                serde_json::to_value(RdSurfaceAttachResponse { backend: "canvas2d".into(), reason: None })
-                    .unwrap(),
+                serde_json::to_value(RdSurfaceAttachResponse {
+                    backend: "canvas2d".into(),
+                    reason: None
+                })
+                .unwrap(),
                 serde_json::json!({ "backend": "canvas2d", "reason": null })
             );
         }
@@ -4657,7 +4888,10 @@ mod transport {
         },
     }
 
-    pub fn parse_ssh_bridge_header(line: &str, now_unix_ms: u64) -> Result<PairingRecord, IpcError> {
+    pub fn parse_ssh_bridge_header(
+        line: &str,
+        now_unix_ms: u64,
+    ) -> Result<PairingRecord, IpcError> {
         let value: serde_json::Value = serde_json::from_str(line.trim()).map_err(|error| {
             rd_error(
                 RD_CONNECT_FAILED,
@@ -4784,11 +5018,7 @@ mod transport {
         let program = crate::ssh::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_owned());
         let env = crate::ssh::runtime::detect(host).await.ok();
         let lease = crate::ssh::master::acquire(host).await.ok().flatten();
-        let args = ssh_rd_bridge_args(
-            host,
-            lease.as_ref().map(|held| held.socket()),
-            env.as_ref(),
-        );
+        let args = ssh_rd_bridge_args(host, lease.as_ref().map(|held| held.socket()), env.as_ref());
         let mut cmd = tokio::process::Command::new(&program);
         cmd.args(&args)
             .stdin(std::process::Stdio::piped())
@@ -4801,7 +5031,10 @@ mod transport {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let mut child = cmd.spawn().map_err(|error| {
-            rd_error(RD_CONNECT_FAILED, format!("Could not start SSH tunnel: {error}"))
+            rd_error(
+                RD_CONNECT_FAILED,
+                format!("Could not start SSH tunnel: {error}"),
+            )
         })?;
         let Some(stdin) = child.stdin.take() else {
             let _ = child.kill().await;
@@ -4849,7 +5082,8 @@ mod transport {
             Ok(pairing) => pairing,
             Err(error) => {
                 let _ = child.kill().await;
-                if matches!(&error.code, crate::ipc::error::IpcErrorCode::Custom(code) if code == RD_CONNECT_FAILED) {
+                if matches!(&error.code, crate::ipc::error::IpcErrorCode::Custom(code) if code == RD_CONNECT_FAILED)
+                {
                     crate::ssh::runtime::invalidate(host);
                 }
                 return Err(error);
@@ -5403,7 +5637,9 @@ mod transport {
         );
 
         async fn parts() -> Parts {
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("loopback tcp");
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("loopback tcp");
             let addr = listener.local_addr().expect("loopback addr");
             let viewer = TcpStream::connect(addr).await.expect("viewer tcp");
             let (pump_tcp, _) = listener.accept().await.expect("pump tcp");
@@ -5543,10 +5779,9 @@ mod transport {
                     .send_to(&[1_u8; MTU_PAYLOAD], udp.local_addr().expect("udp addr"))
                     .await
                     .expect("viewer send");
-                let (id, _) = decode_datagram_frame(
-                    quic.host.read_datagram().await.expect("host datagram"),
-                )
-                .expect("valid frame");
+                let (id, _) =
+                    decode_datagram_frame(quic.host.read_datagram().await.expect("host datagram"))
+                        .expect("valid frame");
                 assert_eq!(id, 1);
                 assert_eq!(mux.len(), 1);
 
@@ -5589,10 +5824,9 @@ mod transport {
                     .send_to(&[2_u8; MTU_PAYLOAD], udp.local_addr().expect("udp addr"))
                     .await
                     .expect("viewer send");
-                let (id, got) = decode_datagram_frame(
-                    quic.host.read_datagram().await.expect("host datagram"),
-                )
-                .expect("valid frame");
+                let (id, got) =
+                    decode_datagram_frame(quic.host.read_datagram().await.expect("host datagram"))
+                        .expect("valid frame");
                 assert_eq!(id, 2, "the reconnected stream uses its own channel");
                 assert_eq!(&got[..], &[2_u8; MTU_PAYLOAD][..]);
                 let reply = [0x42_u8; MTU_PAYLOAD];
@@ -5670,8 +5904,7 @@ mod transport {
                         .expect("viewer send");
                     let message = host_ws.next().await.expect("open").expect("frame");
                     let data = message.into_data();
-                    let (channel, got) =
-                        wire::decode_bridge_frame(&data).expect("bridge frame");
+                    let (channel, got) = wire::decode_bridge_frame(&data).expect("bridge frame");
                     assert_eq!(channel, wire::BRIDGE_UDP, "UDP rides the WebSocket");
                     assert_eq!(got, &payload[..]);
                     assert_eq!(transport_mode(&telemetry), expected);
@@ -5812,12 +6045,23 @@ mod transport {
                     .send()
                     .await
                     .expect("pair request");
-                (response.status().as_u16(), response.bytes().await.expect("pair body").to_vec())
+                (
+                    response.status().as_u16(),
+                    response.bytes().await.expect("pair body").to_vec(),
+                )
             });
             let elapsed = started.elapsed();
-            assert_eq!(status, 409, "disabled host must answer 409: {}", String::from_utf8_lossy(&body));
+            assert_eq!(
+                status,
+                409,
+                "disabled host must answer 409: {}",
+                String::from_utf8_lossy(&body)
+            );
             let refusal: serde_json::Value = serde_json::from_slice(&body).expect("refusal JSON");
-            assert_eq!(refusal["code"], "RD_HOST_DISABLED", "typed refusal: {refusal}");
+            assert_eq!(
+                refusal["code"], "RD_HOST_DISABLED",
+                "typed refusal: {refusal}"
+            );
             // Well inside the pane's 30 s budget: the refusal is immediate, not a timeout.
             assert!(
                 elapsed < std::time::Duration::from_secs(5),
@@ -5909,7 +6153,8 @@ mod transport {
             };
             let win_args = ssh_rd_bridge_args(&host, None, Some(&win_env));
             let win_cmd = win_args.last().expect("windows command");
-            assert!(win_cmd.starts_with("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand "));
+            assert!(win_cmd
+                .starts_with("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand "));
             let encoded = win_cmd.rsplit(' ').next().expect("base64 payload");
             let raw_utf16 = base64::engine::general_purpose::STANDARD
                 .decode(encoded)
@@ -5947,14 +6192,20 @@ mod transport {
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn ssh_stdio_pump_preserves_chunked_frames_under_concurrent_client_traffic() {
-            use crate::remote::remote_desktop::{read_stdio_frame, write_stdio_frame, StreamChannel};
+            use crate::remote::remote_desktop::{
+                read_stdio_frame, write_stdio_frame, StreamChannel,
+            };
 
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind tcp");
                 let tcp_addr = listener.local_addr().expect("tcp addr");
-                let bridge_udp = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind bridge udp");
+                let bridge_udp = UdpSocket::bind(("127.0.0.1", 0))
+                    .await
+                    .expect("bind bridge udp");
                 let bridge_udp_addr = bridge_udp.local_addr().expect("bridge udp addr");
-                let client_udp = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind client udp");
+                let client_udp = UdpSocket::bind(("127.0.0.1", 0))
+                    .await
+                    .expect("bind client udp");
 
                 let (mut ssh_stdout_writer, ssh_stdout_reader) = tokio::io::duplex(4096);
                 let (ssh_stdin_writer, mut ssh_stdin_reader) = tokio::io::duplex(64 * 1024);
@@ -5984,8 +6235,9 @@ mod transport {
                 let stdin_collector = tokio::spawn(async move {
                     let mut client_tcp_bytes = Vec::new();
                     let mut saw_udp = false;
-                    while let Some((ch, payload)) =
-                        read_stdio_frame(&mut ssh_stdin_reader).await.expect("stdin frame")
+                    while let Some((ch, payload)) = read_stdio_frame(&mut ssh_stdin_reader)
+                        .await
+                        .expect("stdin frame")
                     {
                         match ch {
                             StreamChannel::Tcp => client_tcp_bytes.extend_from_slice(&payload),
@@ -6007,7 +6259,9 @@ mod transport {
                     let (mut r, mut w) = client_tcp.split();
                     let writer = async {
                         for idx in 0_u8..24 {
-                            w.write_all(&[0xC0 + idx; 32]).await.expect("client tcp write");
+                            w.write_all(&[0xC0 + idx; 32])
+                                .await
+                                .expect("client tcp write");
                             tokio::task::yield_now().await;
                         }
                     };
@@ -6016,7 +6270,11 @@ mod transport {
                     let reader = async {
                         while received.len() < expected_host_len {
                             let n = r.read(&mut buf).await.expect("client tcp read");
-                            assert!(n > 0, "unexpected client EOF after {} bytes", received.len());
+                            assert!(
+                                n > 0,
+                                "unexpected client EOF after {} bytes",
+                                received.len()
+                            );
                             received.extend_from_slice(&buf[..n]);
                         }
                     };
@@ -6035,7 +6293,10 @@ mod transport {
                         .await
                         .expect("encode host tcp");
                     for chunk in encoded.chunks(1) {
-                        ssh_stdout_writer.write_all(chunk).await.expect("drip host tcp");
+                        ssh_stdout_writer
+                            .write_all(chunk)
+                            .await
+                            .expect("drip host tcp");
                         tokio::task::yield_now().await;
                     }
                 }
@@ -6044,7 +6305,10 @@ mod transport {
                     .expect("host udp frame");
 
                 let mut ubuf = [0_u8; 64];
-                let (un, _) = client_udp.recv_from(&mut ubuf).await.expect("client udp recv");
+                let (un, _) = client_udp
+                    .recv_from(&mut ubuf)
+                    .await
+                    .expect("client udp recv");
                 assert_eq!(&ubuf[..un], b"frame-1");
 
                 // Hold client_tcp open until stop_tx fires so pump_ssh_stdio exits via stop,
@@ -6066,7 +6330,9 @@ mod transport {
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn ssh_stdio_bridge_reopens_on_reconnect() {
-            use crate::remote::remote_desktop::{read_stdio_frame, write_stdio_frame, StreamChannel};
+            use crate::remote::remote_desktop::{
+                read_stdio_frame, write_stdio_frame, StreamChannel,
+            };
             use std::sync::atomic::{AtomicUsize, Ordering};
 
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -6126,7 +6392,9 @@ mod transport {
                 let mut c2 = TcpStream::connect(tcp_addr).await.expect("c2 connect");
                 c2.write_all(b"two").await.expect("c2 write");
                 assert_eq!(
-                    read_stdio_frame(&mut second_in_rx).await.expect("second in"),
+                    read_stdio_frame(&mut second_in_rx)
+                        .await
+                        .expect("second in"),
                     Some((StreamChannel::Tcp, b"two".to_vec()))
                 );
                 write_stdio_frame(&mut second_out_tx, StreamChannel::Tcp, b"ack2")

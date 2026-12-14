@@ -101,10 +101,9 @@ impl ActionUndo for LoggedUndo {
             .ok_or(UndoError::Nothing(id))?;
         match handle.kind.as_str() {
             RESTORE_RULE => {
-                let rule: StandingRule = serde_json::from_value(
-                    handle.payload.get("rule").cloned().unwrap_or_default(),
-                )
-                .map_err(storage)?;
+                let rule: StandingRule =
+                    serde_json::from_value(handle.payload.get("rule").cloned().unwrap_or_default())
+                        .map_err(storage)?;
                 self.rules.upsert(rule).await.map_err(storage)?;
             }
             _ => return Err(UndoError::NotSupported),
@@ -209,7 +208,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(undo.undo(stored.id).await.unwrap_err(), UndoError::NotSupported);
+        assert_eq!(
+            undo.undo(stored.id).await.unwrap_err(),
+            UndoError::NotSupported
+        );
         let kept = log.list_today(0).await.unwrap();
         assert!(kept[0].undo.is_some(), "a refused undo leaves the handle");
     }
@@ -218,7 +220,10 @@ mod tests {
     async fn an_entry_without_a_handle_or_a_missing_entry_has_nothing_to_undo() {
         let (undo, log, _) = fixture().await;
         let stored = log.upsert_incident(entry("plain", None)).await.unwrap();
-        assert_eq!(undo.undo(stored.id).await.unwrap_err(), UndoError::Nothing(stored.id));
+        assert_eq!(
+            undo.undo(stored.id).await.unwrap_err(),
+            UndoError::Nothing(stored.id)
+        );
         assert_eq!(undo.undo(4242).await.unwrap_err(), UndoError::Nothing(4242));
         assert_eq!(UndoError::Nothing(1).code(), "NOT_FOUND");
     }

@@ -47,7 +47,10 @@ impl GString {
 
 impl Default for GString {
     fn default() -> Self {
-        GString { ptr: std::ptr::null(), len: 0 }
+        GString {
+            ptr: std::ptr::null(),
+            len: 0,
+        }
     }
 }
 
@@ -85,7 +88,12 @@ pub const POINT_HISTORY: c_int = 3;
 
 impl Point {
     pub fn new(tag: c_int, x: u16, y: u32) -> Self {
-        Point { tag, value: PointValue { coordinate: PointCoordinate { x, y } } }
+        Point {
+            tag,
+            value: PointValue {
+                coordinate: PointCoordinate { x, y },
+            },
+        }
     }
 }
 
@@ -100,7 +108,12 @@ pub struct GridRef {
 
 impl Default for GridRef {
     fn default() -> Self {
-        GridRef { size: std::mem::size_of::<Self>(), node: std::ptr::null_mut(), x: 0, y: 0 }
+        GridRef {
+            size: std::mem::size_of::<Self>(),
+            node: std::ptr::null_mut(),
+            x: 0,
+            y: 0,
+        }
     }
 }
 
@@ -142,7 +155,10 @@ pub struct Style {
 
 impl Default for Style {
     fn default() -> Self {
-        let none = StyleColor { tag: 0, value: StyleColorValue { _padding: 0 } };
+        let none = StyleColor {
+            tag: 0,
+            value: StyleColorValue { _padding: 0 },
+        };
         Style {
             size: std::mem::size_of::<Self>(),
             fg: none,
@@ -214,7 +230,8 @@ pub struct ClipboardWriteReply {
     pub remember: bool,
 }
 
-pub type ClipboardWriteReplyFn = unsafe extern "C" fn(*const ClipboardWrite, *const ClipboardWriteReply);
+pub type ClipboardWriteReplyFn =
+    unsafe extern "C" fn(*const ClipboardWrite, *const ClipboardWriteReply);
 
 #[repr(C)]
 pub struct DesktopNotification {
@@ -232,7 +249,8 @@ pub const CLIPBOARD_WRITE_UNSUPPORTED: c_int = 2;
 pub type WritePtyFn = unsafe extern "C" fn(Terminal, *mut c_void, *const u8, usize);
 pub type BellFn = unsafe extern "C" fn(Terminal, *mut c_void);
 pub type SizeFn = unsafe extern "C" fn(Terminal, *mut c_void, *mut SizeReport) -> bool;
-pub type DeviceAttributesFn = unsafe extern "C" fn(Terminal, *mut c_void, *mut DeviceAttributes) -> bool;
+pub type DeviceAttributesFn =
+    unsafe extern "C" fn(Terminal, *mut c_void, *mut DeviceAttributes) -> bool;
 pub type ClipboardWriteFn = unsafe extern "C" fn(Terminal, *mut c_void, *const ClipboardWrite);
 pub type NotificationFn = unsafe extern "C" fn(Terminal, *mut c_void, *const DesktopNotification);
 
@@ -290,31 +308,83 @@ pub const fn ansi_mode(v: u16) -> u16 {
 }
 
 extern "C" {
-    pub fn ghostty_terminal_new(allocator: *const c_void, terminal: *mut Terminal, cols: u16, rows: u16) -> GhosttyResult;
+    pub fn ghostty_terminal_new(
+        allocator: *const c_void,
+        terminal: *mut Terminal,
+        cols: u16,
+        rows: u16,
+    ) -> GhosttyResult;
     pub fn ghostty_terminal_free(terminal: Terminal);
-    pub fn ghostty_terminal_resize(terminal: Terminal, cols: u16, rows: u16, cw: u32, ch: u32) -> GhosttyResult;
-    pub fn ghostty_terminal_set(terminal: Terminal, option: c_int, value: *const c_void) -> GhosttyResult;
+    pub fn ghostty_terminal_resize(
+        terminal: Terminal,
+        cols: u16,
+        rows: u16,
+        cw: u32,
+        ch: u32,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_set(
+        terminal: Terminal,
+        option: c_int,
+        value: *const c_void,
+    ) -> GhosttyResult;
     pub fn ghostty_terminal_vt_write(terminal: Terminal, data: *const u8, len: usize);
-    pub fn ghostty_terminal_get(terminal: Terminal, data: c_int, out: *mut c_void) -> GhosttyResult;
-    pub fn ghostty_terminal_grid_ref(terminal: Terminal, point: Point, out: *mut GridRef) -> GhosttyResult;
-    pub fn ghostty_terminal_grid_ref_track(terminal: Terminal, point: Point, out: *mut Tracked) -> GhosttyResult;
+    pub fn ghostty_terminal_get(terminal: Terminal, data: c_int, out: *mut c_void)
+        -> GhosttyResult;
+    pub fn ghostty_terminal_grid_ref(
+        terminal: Terminal,
+        point: Point,
+        out: *mut GridRef,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_grid_ref_track(
+        terminal: Terminal,
+        point: Point,
+        out: *mut Tracked,
+    ) -> GhosttyResult;
     pub fn ghostty_tracked_grid_ref_free(r: Tracked);
     pub fn ghostty_tracked_grid_ref_has_value(r: Tracked) -> bool;
-    pub fn ghostty_tracked_grid_ref_point(r: Tracked, tag: c_int, out: *mut PointCoordinate) -> GhosttyResult;
+    pub fn ghostty_tracked_grid_ref_point(
+        r: Tracked,
+        tag: c_int,
+        out: *mut PointCoordinate,
+    ) -> GhosttyResult;
     pub fn ghostty_grid_ref_cell(r: *const GridRef, out: *mut Cell) -> GhosttyResult;
     pub fn ghostty_grid_ref_row(r: *const GridRef, out: *mut Row) -> GhosttyResult;
-    pub fn ghostty_grid_ref_graphemes(r: *const GridRef, buf: *mut u32, buf_len: usize, out_len: *mut usize) -> GhosttyResult;
-    pub fn ghostty_grid_ref_hyperlink_uri(r: *const GridRef, buf: *mut u8, buf_len: usize, out_len: *mut usize) -> GhosttyResult;
+    pub fn ghostty_grid_ref_graphemes(
+        r: *const GridRef,
+        buf: *mut u32,
+        buf_len: usize,
+        out_len: *mut usize,
+    ) -> GhosttyResult;
+    pub fn ghostty_grid_ref_hyperlink_uri(
+        r: *const GridRef,
+        buf: *mut u8,
+        buf_len: usize,
+        out_len: *mut usize,
+    ) -> GhosttyResult;
     pub fn ghostty_grid_ref_style(r: *const GridRef, out: *mut Style) -> GhosttyResult;
     pub fn ghostty_cell_get(cell: Cell, data: c_int, out: *mut c_void) -> GhosttyResult;
     pub fn ghostty_row_get(row: Row, data: c_int, out: *mut c_void) -> GhosttyResult;
-    pub fn ghostty_render_state_new(allocator: *const c_void, out: *mut RenderState) -> GhosttyResult;
+    pub fn ghostty_render_state_new(
+        allocator: *const c_void,
+        out: *mut RenderState,
+    ) -> GhosttyResult;
     pub fn ghostty_render_state_free(state: RenderState);
     pub fn ghostty_render_state_update(state: RenderState, terminal: Terminal) -> GhosttyResult;
-    pub fn ghostty_render_state_get(state: RenderState, data: c_int, out: *mut c_void) -> GhosttyResult;
+    pub fn ghostty_render_state_get(
+        state: RenderState,
+        data: c_int,
+        out: *mut c_void,
+    ) -> GhosttyResult;
     // Not thread-safe with any other access to the same terminal; the caller serializes.
-    pub fn ghostty_terminal_compression_activity(terminal: Terminal, out_activity: *mut u64) -> GhosttyResult;
-    pub fn ghostty_terminal_compress(terminal: Terminal, mode: c_int, out_result: *mut c_int) -> GhosttyResult;
+    pub fn ghostty_terminal_compression_activity(
+        terminal: Terminal,
+        out_activity: *mut u64,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_compress(
+        terminal: Terminal,
+        mode: c_int,
+        out_result: *mut c_int,
+    ) -> GhosttyResult;
 }
 
 // Layout guards: sizes of the v1.4 `terminal.h` clipboard structs on 64-bit

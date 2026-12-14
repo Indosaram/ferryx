@@ -254,8 +254,7 @@ mod keychain_single_flight {
                     Some(dl) => (dl - now).min(chunk_dur),
                     None => chunk_dur,
                 };
-                let (next, wait_result) =
-                    self.completed.wait_timeout(guard, wait_dur).unwrap();
+                let (next, wait_result) = self.completed.wait_timeout(guard, wait_dur).unwrap();
                 guard = next;
                 if wait_result.timed_out() && guard.is_none() {
                     if let Some(dl) = deadline {
@@ -313,9 +312,10 @@ mod keychain_single_flight {
         #[cfg(test)]
         pub(super) fn wait_for_idle(&self, timeout: std::time::Duration) -> bool {
             let active = self.active.lock().unwrap();
-            let (active, _) = self.retired.wait_timeout_while(active, timeout, |active| {
-                !active.is_empty()
-            }).unwrap();
+            let (active, _) = self
+                .retired
+                .wait_timeout_while(active, timeout, |active| !active.is_empty())
+                .unwrap();
             active.is_empty()
         }
     }
@@ -487,10 +487,7 @@ pub mod tests {
             true
         }
 
-        fn add_cookie(
-            &self,
-            cookie: &crate::CookieEntry,
-        ) -> bool {
+        fn add_cookie(&self, cookie: &crate::CookieEntry) -> bool {
             self.cookies.lock().unwrap().push(MockCookie {
                 host: cookie.host.clone(),
                 name: cookie.name.clone(),
@@ -688,8 +685,11 @@ pub mod tests {
     impl Drop for TestCleanupGuard {
         fn drop(&mut self) {
             self.boundary.release_all();
-            assert!(self.boundary.wait_for_active_workers(0, std::time::Duration::from_secs(3)),
-                "native worker must retire before releasing the serial test guard");
+            assert!(
+                self.boundary
+                    .wait_for_active_workers(0, std::time::Duration::from_secs(3)),
+                "native worker must retire before releasing the serial test guard"
+            );
             super::set_keychain_provider_override_for_test(None);
             super::set_keychain_timeout_override_for_test(None);
         }
@@ -707,10 +707,16 @@ pub mod tests {
         // Deterministically reproduce the interval after the provider decrements
         // its counter but before the native closure retires the installed slot.
         let attempt = coordinator.admit("Chrome Safe Storage", "Chrome");
-        assert!(matches!(attempt, super::keychain_single_flight::Admission::Leader(_)));
+        assert!(matches!(
+            attempt,
+            super::keychain_single_flight::Admission::Leader(_)
+        ));
         let prematurely_finished = boundary.wait_for_active_workers(0, std::time::Duration::ZERO);
         coordinator.retire("Chrome Safe Storage", "Chrome");
-        assert!(!prematurely_finished, "provider counter must not release the test's retirement barrier");
+        assert!(
+            !prematurely_finished,
+            "provider counter must not release the test's retirement barrier"
+        );
         assert!(boundary.wait_for_active_workers(0, std::time::Duration::ZERO));
     }
 

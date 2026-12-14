@@ -17,8 +17,9 @@ pub fn user_namespaces_usable() -> bool {
     use std::os::unix::process::CommandExt;
     // Ubuntu 23.10+ lets the namespace be created but strips its capabilities unless an
     // AppArmor profile allows the program, and Chromium's sandbox then fails to start.
-    let restricted = std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
-        .is_ok_and(|value| value.trim() == "1");
+    let restricted =
+        std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            .is_ok_and(|value| value.trim() == "1");
     if restricted {
         return false;
     }

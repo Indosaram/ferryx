@@ -43,12 +43,17 @@ fn invoke_batch_mark_read(email_ids: &[&str]) -> (bool, String) {
         .expect("batch callback within timeout")
 }
 
-fn invoke_single(invoke: extern "C" fn(*const c_char, MahoMailReadCallback, *mut c_void) -> bool, id: &str) -> (bool, String) {
+fn invoke_single(
+    invoke: extern "C" fn(*const c_char, MahoMailReadCallback, *mut c_void) -> bool,
+    id: &str,
+) -> (bool, String) {
     let id = CString::new(id).unwrap();
     let (sender, receiver) = mpsc::channel::<(bool, String)>();
     let data = Box::into_raw(Box::new(sender)).cast::<c_void>();
     assert!(invoke(id.as_ptr(), Some(capture), data));
-    receiver.recv_timeout(Duration::from_secs(10)).expect("exact mutation callback")
+    receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("exact mutation callback")
 }
 
 #[test]
@@ -59,9 +64,22 @@ fn review_flush_dispatches_mail_and_acknowledges_only_success() {
     let ctx = ctx_arc(pool_with_seeded_data());
     {
         let conn = ctx.pool.get().unwrap();
-        conn.execute("UPDATE accounts SET imap_host='localhost',imap_port=?1 WHERE id='acc1'", [server.port]).unwrap();
-        conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
-        ferryx_mail_core::services::offline_queue::queue_mutation(&conn, "acc1", 1, "INBOX", "mark_read", None).unwrap();
+        conn.execute(
+            "UPDATE accounts SET imap_host='localhost',imap_port=?1 WHERE id='acc1'",
+            [server.port],
+        )
+        .unwrap();
+        conn.execute("UPDATE folders SET uid_validity=1234", [])
+            .unwrap();
+        ferryx_mail_core::services::offline_queue::queue_mutation(
+            &conn,
+            "acc1",
+            1,
+            "INBOX",
+            "mark_read",
+            None,
+        )
+        .unwrap();
     }
     crate::state::set_ctx(ctx.clone()).unwrap();
     let (ok, payload) = invoke_single(MahoMailFlushPendingMutations, "acc1");
@@ -70,7 +88,11 @@ fn review_flush_dispatches_mail_and_acknowledges_only_success() {
     assert_eq!(payload, "1");
     assert_eq!(server.stats.lock().unwrap().store_commands.len(), 1);
     let conn = ctx.pool.get().unwrap();
-    assert!(ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap().is_empty());
+    assert!(
+        ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1")
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -79,14 +101,39 @@ fn review_calendar_replay_is_not_starved_by_mail_failures() {
     let calendar_id: String = {
         let conn = ctx.pool.get().unwrap();
         for uid in 1..=50 {
-            ferryx_mail_core::services::offline_queue::queue_mutation(&conn, "acc1", uid, "INBOX", "mark_read", None).unwrap();
+            ferryx_mail_core::services::offline_queue::queue_mutation(
+                &conn,
+                "acc1",
+                uid,
+                "INBOX",
+                "mark_read",
+                None,
+            )
+            .unwrap();
         }
-        ferryx_mail_core::services::offline_queue::queue_calendar_mutation(&conn, "acc1", "calendar_rsvp_reply", "calendar-after-mail", Some(r#"{"delivery_state":"uncertain"}"#)).unwrap();
-        conn.query_row("SELECT id FROM pending_mutations WHERE calendar_event_id='calendar-after-mail'", [], |r| r.get(0)).unwrap()
+        ferryx_mail_core::services::offline_queue::queue_calendar_mutation(
+            &conn,
+            "acc1",
+            "calendar_rsvp_reply",
+            "calendar-after-mail",
+            Some(r#"{"delivery_state":"uncertain"}"#),
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT id FROM pending_mutations WHERE calendar_event_id='calendar-after-mail'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
     };
-    let result = crate::runtime::runtime().unwrap().block_on(crate::ffi::calendar_api::calendar_replay::flush(&ctx, "acc1"));
+    let result = crate::runtime::runtime().unwrap().block_on(
+        crate::ffi::calendar_api::calendar_replay::flush(&ctx, "acc1"),
+    );
     let error = result.unwrap_err().to_string();
-    assert!(error.contains(&calendar_id), "calendar intent beyond the mail page was never considered: {error}");
+    assert!(
+        error.contains(&calendar_id),
+        "calendar intent beyond the mail page was never considered: {error}"
+    );
 }
 
 #[test]
@@ -97,8 +144,13 @@ fn review_single_delete_and_replay_reject_changed_epoch() {
     let ctx = ctx_arc(pool_with_seeded_data());
     {
         let conn = ctx.pool.get().unwrap();
-        conn.execute("UPDATE accounts SET imap_host='localhost',imap_port=?1 WHERE id='acc1'", [server.port]).unwrap();
-        conn.execute("UPDATE folders SET uid_validity=999", []).unwrap();
+        conn.execute(
+            "UPDATE accounts SET imap_host='localhost',imap_port=?1 WHERE id='acc1'",
+            [server.port],
+        )
+        .unwrap();
+        conn.execute("UPDATE folders SET uid_validity=999", [])
+            .unwrap();
     }
     crate::state::set_ctx(ctx.clone()).unwrap();
     // No Trash folder is seeded: a plain delete would be refused (MAIL_NO_TRASH),
@@ -106,14 +158,27 @@ fn review_single_delete_and_replay_reject_changed_epoch() {
     let deleted = invoke_single(MahoMailPermanentDeleteEmail, "em1");
     assert!(deleted.0, "deletion intent should queue: {}", deleted.1);
     // Even after local sync has adopted the new epoch, the queued identity is old.
-    ctx.pool.get().unwrap().execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+    ctx.pool
+        .get()
+        .unwrap()
+        .execute("UPDATE folders SET uid_validity=1234", [])
+        .unwrap();
     let replay = invoke_single(MahoMailFlushPendingMutations, "acc1");
     crate::state::clear_ctx_for_test();
-    assert!(replay.0, "a stale-epoch intent is dropped and reported, not a flush failure: {}", replay.1);
-    assert!(server.stats.lock().unwrap().store_commands.is_empty(), "old queued deletion was replayed against a reused UID");
+    assert!(
+        replay.0,
+        "a stale-epoch intent is dropped and reported, not a flush failure: {}",
+        replay.1
+    );
+    assert!(
+        server.stats.lock().unwrap().store_commands.is_empty(),
+        "old queued deletion was replayed against a reused UID"
+    );
     let conn = ctx.pool.get().unwrap();
     assert!(
-        ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap().is_empty(),
+        ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1")
+            .unwrap()
+            .is_empty(),
         "an intent whose mailbox epoch changed must be dropped, not retried forever"
     );
 }
@@ -128,7 +193,10 @@ fn review_batch_result_is_a_json_object_on_the_wire() {
     crate::state::clear_ctx_for_test();
     assert!(ok, "{payload}");
     let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-    assert_eq!(value["batched"], true, "callback JSON is not a batch result object: {value}");
+    assert_eq!(
+        value["batched"], true,
+        "callback JSON is not a batch result object: {value}"
+    );
 }
 
 #[test]
@@ -145,11 +213,29 @@ fn review_large_batch_respects_sqlite_variable_limit() {
         tx.commit().unwrap();
         // The helper serves every query from one connection, so the actual
         // SQLite runtime limit the batch will bind against is set on it.
-        unsafe { rusqlite::ffi::sqlite3_limit(conn.handle(), rusqlite::ffi::SQLITE_LIMIT_VARIABLE_NUMBER, 500); }
+        unsafe {
+            rusqlite::ffi::sqlite3_limit(
+                conn.handle(),
+                rusqlite::ffi::SQLITE_LIMIT_VARIABLE_NUMBER,
+                500,
+            );
+        }
     }
     let result = batch_mark_read_impl(&ctx, ids);
-    assert!(result.is_ok(), "valid selection exceeded SQLite bind limit: {result:?}");
-    let unread: i64 = ctx.pool.get().unwrap().query_row("SELECT count(*) FROM emails WHERE id LIKE 'large-%' AND is_read=0", [], |r| r.get(0)).unwrap();
+    assert!(
+        result.is_ok(),
+        "valid selection exceeded SQLite bind limit: {result:?}"
+    );
+    let unread: i64 = ctx
+        .pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM emails WHERE id LIKE 'large-%' AND is_read=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(unread, 0);
 }
 
@@ -165,19 +251,38 @@ fn review_delete_uses_uid_expunge_and_retains_failed_store() {
         let ctx = ctx_arc(pool_with_seeded_data());
         {
             let conn = ctx.pool.get().unwrap();
-            conn.execute("UPDATE accounts SET imap_host='localhost',imap_port=?1 WHERE id='acc1'", [server.port]).unwrap();
-            conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+            conn.execute(
+                "UPDATE accounts SET imap_host='localhost',imap_port=?1 WHERE id='acc1'",
+                [server.port],
+            )
+            .unwrap();
+            conn.execute("UPDATE folders SET uid_validity=1234", [])
+                .unwrap();
         }
         crate::state::set_ctx(ctx.clone()).unwrap();
         let (ok, payload) = invoke_single(MahoMailPermanentDeleteEmail, "em1");
         crate::state::clear_ctx_for_test();
-        assert!(ok, "delete should succeed remotely or durably queue: {payload}");
+        assert!(
+            ok,
+            "delete should succeed remotely or durably queue: {payload}"
+        );
         let conn = ctx.pool.get().unwrap();
-        let pending = ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
+        let pending =
+            ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1")
+                .unwrap();
         if fail_store {
             assert_eq!(pending.len(), 1, "failed UID STORE lost deletion intent");
         } else {
-            assert!(server.stats.lock().unwrap().all_commands.iter().any(|c| c.ends_with("UID EXPUNGE 1")), "successful delete never expunged its explicit UID");
+            assert!(
+                server
+                    .stats
+                    .lock()
+                    .unwrap()
+                    .all_commands
+                    .iter()
+                    .any(|c| c.ends_with("UID EXPUNGE 1")),
+                "successful delete never expunged its explicit UID"
+            );
             assert!(pending.is_empty());
         }
     }
@@ -210,16 +315,15 @@ struct LoopbackImapServer {
 }
 
 impl LoopbackImapServer {
-    fn new(
-        gate: Option<GateHook>,
-        custom_replies: Option<CustomReplies>,
-    ) -> Self {
+    fn new(gate: Option<GateHook>, custom_replies: Option<CustomReplies>) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let cert = rustls::pki_types::CertificateDer::from(
-            include_bytes!("../../../ferryx-mail-core/src/imap_review_fixtures/localhost.der").to_vec(),
+            include_bytes!("../../../ferryx-mail-core/src/imap_review_fixtures/localhost.der")
+                .to_vec(),
         );
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(
-            include_bytes!("../../../ferryx-mail-core/src/imap_review_fixtures/localhost-key.der").to_vec(),
+            include_bytes!("../../../ferryx-mail-core/src/imap_review_fixtures/localhost-key.der")
+                .to_vec(),
         );
         let server_config = rustls::ServerConfig::builder()
             .with_no_client_auth()
@@ -262,7 +366,11 @@ impl LoopbackImapServer {
                 let tls = rustls::StreamOwned::new(server_conn, socket);
                 let mut wire = BufReader::new(tls);
 
-                if wire.get_mut().write_all(b"* OK IMAP4rev1 server ready\r\n").is_err() {
+                if wire
+                    .get_mut()
+                    .write_all(b"* OK IMAP4rev1 server ready\r\n")
+                    .is_err()
+                {
                     continue;
                 }
                 let _ = wire.get_mut().flush();
@@ -368,33 +476,56 @@ fn review_batch_refresh_is_durable_before_mutation_transaction() {
     let url = format!("http://{}", token_server.local_addr().unwrap());
     let token_worker = std::thread::spawn(move || {
         let (socket, _) = token_server.accept().unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let mut wire = BufReader::new(socket);
         let mut length = 0;
         loop {
             let mut line = String::new();
             assert!(wire.read_line(&mut line).unwrap() > 0);
-            if line == "\r\n" { break; }
-            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") { length = n.trim().parse::<usize>().unwrap(); }
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = n.trim().parse::<usize>().unwrap();
+            }
         }
         let mut body = vec![0; length];
         std::io::Read::read_exact(&mut wire, &mut body).unwrap();
-        assert!(String::from_utf8(body).unwrap().contains("grant_type=refresh_token"));
-        let payload = r#"{"access_token":"new-access","refresh_token":"rotated-refresh","expires_in":3600}"#;
+        assert!(String::from_utf8(body)
+            .unwrap()
+            .contains("grant_type=refresh_token"));
+        let payload =
+            r#"{"access_token":"new-access","refresh_token":"rotated-refresh","expires_in":3600}"#;
         write!(wire.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", payload.len(), payload).unwrap();
     });
     let ctx = ctx_arc(pool_with_seeded_data());
     let conn = ctx.pool.get().unwrap();
     conn.execute("UPDATE accounts SET imap_host='localhost', imap_port=?1, smtp_host=?2, auth_type='oauth2_gmail', oauth2_client_id='review-loopback', oauth2_refresh_token='old-refresh', oauth2_access_token=NULL, oauth2_expires_at='2000-01-01T00:00:00Z' WHERE id='acc1'", rusqlite::params![server.port, url]).unwrap();
-    conn.execute("UPDATE folders SET uid_validity=1234", []).unwrap();
+    conn.execute("UPDATE folders SET uid_validity=1234", [])
+        .unwrap();
     drop(conn);
     crate::state::set_ctx(ctx.clone()).unwrap();
     let (ok, payload) = invoke_batch_mark_read(&["em1"]);
     crate::state::clear_ctx_for_test();
     token_worker.join().unwrap();
-    assert!(ok, "successful token refresh must not fail the mail action: {payload}");
+    assert!(
+        ok,
+        "successful token refresh must not fail the mail action: {payload}"
+    );
     let conn = ctx.pool.get().unwrap();
-    assert_eq!(crate::credentials::get_encrypted_credential(&conn, &ctx.credential_key, "acc1", "oauth2_refresh_token").unwrap().as_deref(), Some("rotated-refresh"));
+    assert_eq!(
+        crate::credentials::get_encrypted_credential(
+            &conn,
+            &ctx.credential_key,
+            "acc1",
+            "oauth2_refresh_token"
+        )
+        .unwrap()
+        .as_deref(),
+        Some("rotated-refresh")
+    );
 }
 
 #[test]
@@ -404,19 +535,32 @@ fn review_epoch_mismatch_never_mutates_reused_uids() {
     let server = LoopbackImapServer::new(None, None);
     let ctx = ctx_arc(pool_with_seeded_data());
     let conn = ctx.pool.get().unwrap();
-    conn.execute("UPDATE accounts SET imap_host='localhost', imap_port=?1 WHERE id='acc1'", [server.port]).unwrap();
-    conn.execute("UPDATE folders SET uid_validity=999 WHERE id='fold1'", []).unwrap();
+    conn.execute(
+        "UPDATE accounts SET imap_host='localhost', imap_port=?1 WHERE id='acc1'",
+        [server.port],
+    )
+    .unwrap();
+    conn.execute("UPDATE folders SET uid_validity=999 WHERE id='fold1'", [])
+        .unwrap();
     drop(conn);
     crate::state::set_ctx(ctx.clone()).unwrap();
     let (ok, payload) = invoke_batch_mark_read(&["em1"]);
     crate::state::clear_ctx_for_test();
     assert!(ok, "offline intent should remain durable: {payload}");
-    assert!(server.stats.lock().unwrap().store_commands.is_empty(), "stale UID was sent to UID STORE in a new mailbox epoch");
+    assert!(
+        server.stats.lock().unwrap().store_commands.is_empty(),
+        "stale UID was sent to UID STORE in a new mailbox epoch"
+    );
     let conn = ctx.pool.get().unwrap();
-    let pending = ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
+    let pending =
+        ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
     assert_eq!(pending.len(), 1);
-    let identity: serde_json::Value = serde_json::from_str(pending[0].payload_json.as_deref().unwrap_or("null")).unwrap();
-    assert_eq!(identity["uid_validity"], 999, "retry must retain the original epoch");
+    let identity: serde_json::Value =
+        serde_json::from_str(pending[0].payload_json.as_deref().unwrap_or("null")).unwrap();
+    assert_eq!(
+        identity["uid_validity"], 999,
+        "retry must retain the original epoch"
+    );
 }
 
 #[test]
@@ -471,7 +615,11 @@ fn memory_thread_batch_groups_accounts_and_folders() {
         [],
     ).unwrap();
 
-    conn.execute("UPDATE folders SET uid_validity=1234 WHERE uid_validity=0", []).unwrap();
+    conn.execute(
+        "UPDATE folders SET uid_validity=1234 WHERE uid_validity=0",
+        [],
+    )
+    .unwrap();
     drop(conn);
     crate::state::set_ctx(ctx).unwrap();
 
@@ -517,7 +665,8 @@ fn memory_thread_batch_recounts_each_folder_once() {
         "UPDATE accounts SET imap_host='localhost', imap_port=?1, password='secret_password_123', auth_type='password' WHERE id='acc1'",
         [server.port],
     ).unwrap();
-    conn.execute("UPDATE emails SET is_read=0 WHERE id IN ('em1', 'em2')", []).unwrap();
+    conn.execute("UPDATE emails SET is_read=0 WHERE id IN ('em1', 'em2')", [])
+        .unwrap();
     conn.execute(
         "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
          VALUES ('em3', 'acc1', 'fold1', 3, '<msg3@example.com>', 'Test 3', 'sender@example.com', '[\"user@example.com\"]', '2024-01-15T12:00:00Z', 'Snippet', 0, 0, 0, 0, 100)",
@@ -539,8 +688,10 @@ fn memory_thread_batch_recounts_each_folder_once() {
         [],
     ).unwrap();
 
-    conn.execute("UPDATE folders SET unread_count=3 WHERE id='fold1'", []).unwrap();
-    conn.execute("UPDATE folders SET unread_count=3 WHERE id='fold2'", []).unwrap();
+    conn.execute("UPDATE folders SET unread_count=3 WHERE id='fold1'", [])
+        .unwrap();
+    conn.execute("UPDATE folders SET unread_count=3 WHERE id='fold2'", [])
+        .unwrap();
 
     // Trigger to log unread_count update queries on folders table
     conn.execute_batch(
@@ -554,10 +705,15 @@ fn memory_thread_batch_recounts_each_folder_once() {
         BEGIN
             INSERT INTO folder_recount_audit (folder_id, unread_count)
             VALUES (NEW.id, NEW.unread_count);
-        END;"
-    ).unwrap();
+        END;",
+    )
+    .unwrap();
 
-    conn.execute("UPDATE folders SET uid_validity=1234 WHERE uid_validity=0", []).unwrap();
+    conn.execute(
+        "UPDATE folders SET uid_validity=1234 WHERE uid_validity=0",
+        [],
+    )
+    .unwrap();
     drop(conn);
     crate::state::set_ctx(ctx).unwrap();
 
@@ -568,16 +724,20 @@ fn memory_thread_batch_recounts_each_folder_once() {
 
     // Then: each touched folder must have its unread count updated exactly once for the batch
     let conn = pool.get().unwrap();
-    let fold1_recounts: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM folder_recount_audit WHERE folder_id = 'fold1'",
-        [],
-        |r| r.get(0),
-    ).unwrap();
-    let fold2_recounts: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM folder_recount_audit WHERE folder_id = 'fold2'",
-        [],
-        |r| r.get(0),
-    ).unwrap();
+    let fold1_recounts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM folder_recount_audit WHERE folder_id = 'fold1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let fold2_recounts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM folder_recount_audit WHERE folder_id = 'fold2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
 
     assert_eq!(
         fold1_recounts, 1,
@@ -616,8 +776,13 @@ fn memory_thread_batch_releases_pool_before_network() {
             "UPDATE accounts SET imap_host='localhost', imap_port=?1, password='secret_password_123', auth_type='password' WHERE id='acc1'",
             [server.port],
         ).unwrap();
-        conn.execute("UPDATE emails SET is_read=0 WHERE id='em1'", []).unwrap();
-        conn.execute("UPDATE folders SET uid_validity=1234 WHERE uid_validity=0", []).unwrap();
+        conn.execute("UPDATE emails SET is_read=0 WHERE id='em1'", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE folders SET uid_validity=1234 WHERE uid_validity=0",
+            [],
+        )
+        .unwrap();
     }
 
     crate::state::set_ctx(ctx).unwrap();
@@ -698,14 +863,19 @@ fn memory_thread_batch_failed_store_keeps_retry() {
         "INSERT INTO folders (id, account_id, name, path, folder_type) VALUES ('fold3', 'acc2', 'INBOX', 'INBOX', 'inbox')",
         [],
     ).unwrap();
-    conn.execute("UPDATE emails SET is_read=0, uid=1 WHERE id='em1'", []).unwrap();
+    conn.execute("UPDATE emails SET is_read=0, uid=1 WHERE id='em1'", [])
+        .unwrap();
     conn.execute(
         "INSERT INTO emails (id, account_id, folder_id, uid, message_id, subject, from_address, to_addresses, date, snippet, is_read, is_starred, is_draft, has_attachments, raw_size)
          VALUES ('em6', 'acc2', 'fold3', 6, '<msg6@example.com>', 'Test 6', 'sender@example.com', '[\"user@example.com\"]', '2024-01-15T15:00:00Z', 'Snippet', 0, 0, 0, 0, 100)",
         [],
     ).unwrap();
 
-    conn.execute("UPDATE folders SET uid_validity=1234 WHERE uid_validity=0", []).unwrap();
+    conn.execute(
+        "UPDATE folders SET uid_validity=1234 WHERE uid_validity=0",
+        [],
+    )
+    .unwrap();
     drop(conn);
     crate::state::set_ctx(ctx).unwrap();
 
@@ -715,18 +885,24 @@ fn memory_thread_batch_failed_store_keeps_retry() {
 
     let conn = pool.get().unwrap();
     let em1_read: bool = conn
-        .query_row("SELECT is_read FROM emails WHERE id='em1'", [], |r| r.get(0))
+        .query_row("SELECT is_read FROM emails WHERE id='em1'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     let em6_read: bool = conn
-        .query_row("SELECT is_read FROM emails WHERE id='em6'", [], |r| r.get(0))
+        .query_row("SELECT is_read FROM emails WHERE id='em6'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert!(em1_read, "em1 local read state must be applied");
     assert!(em6_read, "em6 local read state must be applied");
 
     // Then: failed group (acc1) must keep a retry record in pending_mutations,
     // while successful group (acc2) must not leave retry records.
-    let acc1_mutations = ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
-    let acc2_mutations = ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc2").unwrap();
+    let acc1_mutations =
+        ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
+    let acc2_mutations =
+        ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc2").unwrap();
 
     assert!(
         !acc1_mutations.is_empty(),
@@ -767,8 +943,13 @@ fn memory_thread_batch_newer_op_survives_old_ack() {
         "UPDATE accounts SET imap_host='localhost', imap_port=?1, password='secret_password_123', auth_type='password' WHERE id='acc1'",
         [server.port],
     ).unwrap();
-    conn.execute("UPDATE emails SET is_read=0, uid=1 WHERE id='em1'", []).unwrap();
-    conn.execute("UPDATE folders SET uid_validity=1234 WHERE uid_validity=0", []).unwrap();
+    conn.execute("UPDATE emails SET is_read=0, uid=1 WHERE id='em1'", [])
+        .unwrap();
+    conn.execute(
+        "UPDATE folders SET uid_validity=1234 WHERE uid_validity=0",
+        [],
+    )
+    .unwrap();
     drop(conn);
 
     crate::state::set_ctx(ctx).unwrap();
@@ -786,7 +967,8 @@ fn memory_thread_batch_newer_op_survives_old_ack() {
 
     // 1. Verify outbox contract: batch operation must persist outbox before network attempts
     let conn = pool.get().unwrap();
-    let outbox_before_ack = ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
+    let outbox_before_ack =
+        ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
     assert!(
         !outbox_before_ack.is_empty(),
         "batch operation must persist outbox mutation before network attempts, but pending_mutations is empty"
@@ -795,8 +977,20 @@ fn memory_thread_batch_newer_op_survives_old_ack() {
     // 2. While older operation is held in-flight, execute newer opposite operation (mark_unread)
     // with its own outbox generation and update local email state to unread
     ferryx_mail_core::services::email::mark_unread(&conn, "em1").unwrap();
-    ferryx_mail_core::services::offline_queue::queue_mutation(&conn, "acc1", 1, "INBOX", "mark_unread", None).unwrap();
-    conn.execute("UPDATE folders SET uid_validity=1234 WHERE uid_validity=0", []).unwrap();
+    ferryx_mail_core::services::offline_queue::queue_mutation(
+        &conn,
+        "acc1",
+        1,
+        "INBOX",
+        "mark_unread",
+        None,
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE folders SET uid_validity=1234 WHERE uid_validity=0",
+        [],
+    )
+    .unwrap();
     drop(conn);
 
     // 3. Release older mark_read operation's remote network response
@@ -812,14 +1006,17 @@ fn memory_thread_batch_newer_op_survives_old_ack() {
     // it must NOT clear the newer opposite outbox operation (mark_unread) or clobber is_read.
     let conn = pool.get().unwrap();
     let is_read: bool = conn
-        .query_row("SELECT is_read FROM emails WHERE id='em1'", [], |r| r.get(0))
+        .query_row("SELECT is_read FROM emails WHERE id='em1'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert!(
         !is_read,
         "older mark_read ack must not clobber newer mark_unread state"
     );
 
-    let mutations = ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
+    let mutations =
+        ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
     let has_newer_unread = mutations
         .iter()
         .any(|m| m.mutation_type == "mark_unread" && m.email_uid == Some(1));

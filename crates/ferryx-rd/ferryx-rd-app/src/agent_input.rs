@@ -6,8 +6,8 @@ use std::{
 };
 
 use base64::Engine;
-use image::{codecs::jpeg::JpegEncoder, codecs::png::PngEncoder, ColorType, ImageEncoder};
 use ferryx_rd_proto::{InputEvent, InputEventType, Modifiers};
+use image::{codecs::jpeg::JpegEncoder, codecs::png::PngEncoder, ColorType, ImageEncoder};
 use serde::{Deserialize, Serialize};
 
 use crate::input::InputKey;

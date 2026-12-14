@@ -72,12 +72,12 @@ pub fn run_with_io(
     run(args)
 }
 
+pub(crate) mod mux;
 #[cfg(windows)]
 mod process_windows;
-pub(crate) mod mux;
 pub use mux::{
-    read_mux_frame, write_mux_frame, Kind as MuxKind, MuxFrame, MUX_HELLO_MAGIC,
-    MUX_IDLE_TIMEOUT, MUX_PROTOCOL, MUX_SEGMENT,
+    read_mux_frame, write_mux_frame, Kind as MuxKind, MuxFrame, MUX_HELLO_MAGIC, MUX_IDLE_TIMEOUT,
+    MUX_PROTOCOL, MUX_SEGMENT,
 };
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -149,8 +149,8 @@ fn validate_windows_acl(path: &Path) -> Result<(), String> {
             &script,
         ])
         .output();
-    let output = output
-        .map_err(|e| format!("FORBIDDEN: cannot execute PowerShell ACL validation: {e}"))?;
+    let output =
+        output.map_err(|e| format!("FORBIDDEN: cannot execute PowerShell ACL validation: {e}"))?;
 
     if !output.status.success() {
         return Err("FORBIDDEN: helper IPC must be owned by the current user and private".into());
@@ -347,8 +347,8 @@ fn call(root: &Path, op: &str, params: Value, timeout: Duration) -> Result<Value
         &mut stream,
         &json!({ "protocol": 1, "token": ep.token, "op": op, "params": params }),
     )?;
-    let response = read_frame(&mut stream)?
-        .ok_or("REMOTE_UNAVAILABLE: helper closed the connection")?;
+    let response =
+        read_frame(&mut stream)?.ok_or("REMOTE_UNAVAILABLE: helper closed the connection")?;
     if response.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(response.get("data").cloned().unwrap_or(Value::Null))
     } else {
@@ -715,7 +715,9 @@ pub fn start(root: PathBuf, host: String, upgrade_older: bool) -> Result<(), Str
             let detail = std::fs::read_to_string(&log_path).unwrap_or_default();
             let detail = detail.trim();
             Some(if detail.is_empty() {
-                format!("REMOTE_RUNTIME_EXITED: helper daemon exited prematurely with status {status}")
+                format!(
+                    "REMOTE_RUNTIME_EXITED: helper daemon exited prematurely with status {status}"
+                )
             } else {
                 format!("REMOTE_RUNTIME_EXITED: helper daemon exited ({status}): {detail}")
             })
@@ -731,7 +733,10 @@ pub fn start(root: PathBuf, host: String, upgrade_older: bool) -> Result<(), Str
             SpawnWait::Timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
-                Err("REMOTE_RUNTIME_TIMEOUT: helper daemon failed to become ready within deadline".into())
+                Err(
+                    "REMOTE_RUNTIME_TIMEOUT: helper daemon failed to become ready within deadline"
+                        .into(),
+                )
             }
         }
     }
@@ -767,8 +772,13 @@ fn older_live_helpers(root: &Path, host: &str) -> Vec<PathBuf> {
         .map(|entry| entry.path().join(name))
         .filter(|candidate| candidate != root && candidate.join("endpoint.json").is_file())
         .filter_map(|candidate| {
-            let handshake =
-                call(&candidate, "handshake", json!({}), Duration::from_millis(500)).ok()?;
+            let handshake = call(
+                &candidate,
+                "handshake",
+                json!({}),
+                Duration::from_millis(500),
+            )
+            .ok()?;
             if handshake.get("hostId").and_then(Value::as_str) != Some(host) {
                 return None;
             }
@@ -810,7 +820,10 @@ fn replace_older_helpers(root: &Path, host: &str) -> bool {
         match outcome {
             Ok(data) => eprintln!("SSH_HELPER_REPLACED: {}: {data}", candidate.display()),
             Err(error) => {
-                eprintln!("SSH_HELPER_REPLACE_FAILED: {}: {error}", candidate.display())
+                eprintln!(
+                    "SSH_HELPER_REPLACE_FAILED: {}: {error}",
+                    candidate.display()
+                )
             }
         }
     }
@@ -1005,7 +1018,9 @@ fn try_systemd_unit(exe: &Path, root: &Path, host: &str) -> Result<(), UnitLaunc
             .args(&args)
             .output()
             .map_err(|e| {
-                UnitLaunchError::Unavailable(format!("REMOTE_RUNTIME_SPAWN_FAILED: systemd-run: {e}"))
+                UnitLaunchError::Unavailable(format!(
+                    "REMOTE_RUNTIME_SPAWN_FAILED: systemd-run: {e}"
+                ))
             })?;
         if !output.status.success() {
             let recheck = matches!(
@@ -1111,11 +1126,15 @@ struct BridgeShared<O> {
 
 impl<O> BridgeShared<O> {
     fn lock(&self) -> MutexGuard<'_, BridgeState> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn output(&self) -> MutexGuard<'_, O> {
-        self.output.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Waits until every forwarded request has been answered or the bridge has ended.
@@ -1324,9 +1343,10 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<(), String> {
 #[cfg(test)]
 pub(crate) fn serve_test_daemon(root: &Path, host: &str) -> Arc<Runtime> {
     let bound = bind_runtime(root, host.to_string()).unwrap();
-    bound
-        .runtime
-        .listen(bound.listener, Box::new(|event: &str| eprintln!("SSH_HELPER_TEST: {event}")));
+    bound.runtime.listen(
+        bound.listener,
+        Box::new(|event: &str| eprintln!("SSH_HELPER_TEST: {event}")),
+    );
     // The runtime lock must outlive the test, like the daemon's process-long hold.
     std::mem::forget(bound._lock);
     bound.runtime

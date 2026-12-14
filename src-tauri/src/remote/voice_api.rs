@@ -115,16 +115,31 @@ mod tests {
     #[test]
     fn each_voice_code_keeps_its_own_wire_name() {
         let cases = [
-            ("VOICE_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE, "VOICE_UNAVAILABLE"),
-            ("VOICE_INPUT_INVALID", StatusCode::BAD_REQUEST, "INVALID_REQUEST"),
-            ("VOICE_PROVIDER_FAILED", StatusCode::BAD_GATEWAY, "VOICE_PROVIDER_FAILED"),
+            (
+                "VOICE_UNAVAILABLE",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "VOICE_UNAVAILABLE",
+            ),
+            (
+                "VOICE_INPUT_INVALID",
+                StatusCode::BAD_REQUEST,
+                "INVALID_REQUEST",
+            ),
+            (
+                "VOICE_PROVIDER_FAILED",
+                StatusCode::BAD_GATEWAY,
+                "VOICE_PROVIDER_FAILED",
+            ),
         ];
         for (code, status, wire) in cases {
             assert_eq!(refusal_wire(code), (status, wire), "{code}");
             let response = refusal(IpcError::new(IpcErrorCode::Custom(code.into()), "why"));
             assert_eq!(response.status(), status, "{code}");
         }
-        assert_eq!(refusal_wire("SOMETHING_ELSE"), (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"));
+        assert_eq!(
+            refusal_wire("SOMETHING_ELSE"),
+            (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR")
+        );
     }
 
     #[test]
@@ -136,7 +151,9 @@ mod tests {
     #[test]
     fn the_transcribe_body_refuses_extra_fields() {
         assert!(serde_json::from_str::<TranscribeBody>(r#"{"wavBase64":"AA=="}"#).is_ok());
-        assert!(serde_json::from_str::<TranscribeBody>(r#"{"wavBase64":"AA==","extra":1}"#).is_err());
+        assert!(
+            serde_json::from_str::<TranscribeBody>(r#"{"wavBase64":"AA==","extra":1}"#).is_err()
+        );
         assert!(serde_json::from_str::<TranscribeBody>(r#"{"wav_base64":"AA=="}"#).is_err());
     }
 

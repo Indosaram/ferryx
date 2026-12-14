@@ -9,37 +9,30 @@ use super::sys::constants::{
     GHOSTTY_SNAPSHOT_DECODER_DATA_KITTY_IMAGES_PRIMARY,
     GHOSTTY_SNAPSHOT_DECODER_DATA_KITTY_IMAGE_STORAGE_LIMIT,
     GHOSTTY_SNAPSHOT_DECODER_DATA_MAX_CONTINUATION_BYTES,
-    GHOSTTY_SNAPSHOT_DECODER_DATA_PROGRESS_KIND,
-    GHOSTTY_SNAPSHOT_DECODER_DATA_PROGRESS_REMAINING,
-    GHOSTTY_SNAPSHOT_DECODER_DATA_PROGRESS_ROWS,
-    GHOSTTY_SNAPSHOT_DECODER_DATA_PROGRESS_SCREEN,
-    GHOSTTY_SNAPSHOT_DECODER_DATA_RETAIN_CONTINUATION,
-    GHOSTTY_SNAPSHOT_DECODER_DATA_SOURCE_OFFSET,
+    GHOSTTY_SNAPSHOT_DECODER_DATA_PROGRESS_KIND, GHOSTTY_SNAPSHOT_DECODER_DATA_PROGRESS_REMAINING,
+    GHOSTTY_SNAPSHOT_DECODER_DATA_PROGRESS_ROWS, GHOSTTY_SNAPSHOT_DECODER_DATA_PROGRESS_SCREEN,
+    GHOSTTY_SNAPSHOT_DECODER_DATA_RETAIN_CONTINUATION, GHOSTTY_SNAPSHOT_DECODER_DATA_SOURCE_OFFSET,
     GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT,
     GHOSTTY_SNAPSHOT_DECODER_OPT_MAX_CONTINUATION_BYTES,
-    GHOSTTY_SNAPSHOT_DECODER_OPT_RETAIN_CONTINUATION,
-    GHOSTTY_SNAPSHOT_DECODER_PROGRESS_KIND_IMAGE, GHOSTTY_SNAPSHOT_DECODER_PROGRESS_KIND_PAGE,
-    GHOSTTY_SNAPSHOT_MAGIC,
-    GHOSTTY_SNAPSHOT_VERSION_1, GHOSTTY_SUCCESS,
-    GHOSTTY_TERMINAL_DATA_CONTINUATION_MAX_BYTES,
-    GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_STORAGE_LIMIT,
-    GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
+    GHOSTTY_SNAPSHOT_DECODER_OPT_RETAIN_CONTINUATION, GHOSTTY_SNAPSHOT_DECODER_PROGRESS_KIND_IMAGE,
+    GHOSTTY_SNAPSHOT_DECODER_PROGRESS_KIND_PAGE, GHOSTTY_SNAPSHOT_MAGIC,
+    GHOSTTY_SNAPSHOT_VERSION_1, GHOSTTY_SUCCESS, GHOSTTY_TERMINAL_DATA_CONTINUATION_MAX_BYTES,
+    GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_STORAGE_LIMIT, GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
 };
 use super::sys::ffi::{
-    ghostty_snapshot_decoder_decode, ghostty_snapshot_decoder_free,
-    ghostty_snapshot_decoder_get, ghostty_snapshot_decoder_new_buf,
-    ghostty_snapshot_decoder_next, ghostty_snapshot_decoder_ready,
-    ghostty_snapshot_decoder_set, ghostty_snapshot_encode,
-    ghostty_snapshot_encode_buf, ghostty_terminal_free, ghostty_terminal_get,
-    ghostty_terminal_new, ghostty_terminal_set, ghostty_terminal_vt_write,
+    ghostty_snapshot_decoder_decode, ghostty_snapshot_decoder_free, ghostty_snapshot_decoder_get,
+    ghostty_snapshot_decoder_new_buf, ghostty_snapshot_decoder_next,
+    ghostty_snapshot_decoder_ready, ghostty_snapshot_decoder_set, ghostty_snapshot_encode,
+    ghostty_snapshot_encode_buf, ghostty_terminal_free, ghostty_terminal_get, ghostty_terminal_new,
+    ghostty_terminal_set, ghostty_terminal_vt_write,
 };
 use super::sys::kitty::{
-    ghostty_kitty_graphics_image, ghostty_kitty_graphics_image_get, Graphics, GRAPHICS,
-    IMAGE_DATA, IMAGE_LEN, STORAGE_LIMIT,
+    ghostty_kitty_graphics_image, ghostty_kitty_graphics_image_get, Graphics, GRAPHICS, IMAGE_DATA,
+    IMAGE_LEN, STORAGE_LIMIT,
 };
 use super::sys::types::{
-    GhosttySnapshotDecoder, GhosttySnapshotDecoderImpl, GhosttyTerminal,
-    GhosttyTerminalImpl, GhosttyWriter,
+    GhosttySnapshotDecoder, GhosttySnapshotDecoderImpl, GhosttyTerminal, GhosttyTerminalImpl,
+    GhosttyWriter,
 };
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = GHOSTTY_SNAPSHOT_MAGIC;
@@ -186,12 +179,12 @@ pub fn validate_snapshot_bounds(
 
     if bytes.len() >= 123 {
         let max_sb_bytes = u64::from_le_bytes([
-            bytes[107], bytes[108], bytes[109], bytes[110],
-            bytes[111], bytes[112], bytes[113], bytes[114],
+            bytes[107], bytes[108], bytes[109], bytes[110], bytes[111], bytes[112], bytes[113],
+            bytes[114],
         ]);
         let max_sb_rows = u64::from_le_bytes([
-            bytes[115], bytes[116], bytes[117], bytes[118],
-            bytes[119], bytes[120], bytes[121], bytes[122],
+            bytes[115], bytes[116], bytes[117], bytes[118], bytes[119], bytes[120], bytes[121],
+            bytes[122],
         ]);
         // The wire uses u64::MAX for an absent scrollback policy, not a history size.
         if (max_sb_bytes != u64::MAX && max_sb_bytes > options.max_scrollback_bytes)
@@ -439,7 +432,11 @@ impl DecodedTerminal {
         // SAFETY: Live terminal; the u64 option is copied synchronously. On
         // error `terminal` drops and frees the handle.
         let res = unsafe {
-            ghostty_terminal_set(terminal.as_raw(), STORAGE_LIMIT, (&limit as *const u64).cast())
+            ghostty_terminal_set(
+                terminal.as_raw(),
+                STORAGE_LIMIT,
+                (&limit as *const u64).cast(),
+            )
         };
         NativeTerminalError::from_c_result(res, "set(KittyImageStorageLimit)")?;
         Ok(terminal)
@@ -579,7 +576,9 @@ impl DecodedTerminal {
         }
         // SAFETY: Non-null library-owned buffer of exactly `len` bytes, copied
         // before any further terminal call.
-        Ok(Some(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()))
+        Ok(Some(
+            unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec(),
+        ))
     }
 }
 
@@ -632,7 +631,9 @@ impl<'a> IncrementalSnapshotDecoder<'a> {
                 (&options.max_continuation_bytes as *const usize).cast(),
             )
         };
-        if let Err(e) = NativeTerminalError::from_c_result(set_res, "set(OPT_MAX_CONTINUATION_BYTES)") {
+        if let Err(e) =
+            NativeTerminalError::from_c_result(set_res, "set(OPT_MAX_CONTINUATION_BYTES)")
+        {
             unsafe { ghostty_snapshot_decoder_free(decoder_handle.as_ptr()) };
             return Err(e);
         }
@@ -644,7 +645,9 @@ impl<'a> IncrementalSnapshotDecoder<'a> {
                 (&options.retain_continuation as *const bool).cast(),
             )
         };
-        if let Err(e) = NativeTerminalError::from_c_result(set_retain_res, "set(OPT_RETAIN_CONTINUATION)") {
+        if let Err(e) =
+            NativeTerminalError::from_c_result(set_retain_res, "set(OPT_RETAIN_CONTINUATION)")
+        {
             unsafe { ghostty_snapshot_decoder_free(decoder_handle.as_ptr()) };
             return Err(e);
         }
@@ -655,10 +658,11 @@ impl<'a> IncrementalSnapshotDecoder<'a> {
         }
 
         let mut raw_term: GhosttyTerminal = std::ptr::null_mut();
-        let ready_res = unsafe {
-            ghostty_snapshot_decoder_ready(decoder_handle.as_ptr(), &mut raw_term)
-        };
-        if let Err(e) = NativeTerminalError::from_c_result(ready_res, "ghostty_snapshot_decoder_ready") {
+        let ready_res =
+            unsafe { ghostty_snapshot_decoder_ready(decoder_handle.as_ptr(), &mut raw_term) };
+        if let Err(e) =
+            NativeTerminalError::from_c_result(ready_res, "ghostty_snapshot_decoder_ready")
+        {
             unsafe { ghostty_snapshot_decoder_free(decoder_handle.as_ptr()) };
             return Err(e);
         }
@@ -679,11 +683,15 @@ impl<'a> IncrementalSnapshotDecoder<'a> {
     }
 
     pub fn terminal(&self) -> &DecodedTerminal {
-        self.terminal.as_ref().expect("terminal present during decode")
+        self.terminal
+            .as_ref()
+            .expect("terminal present during decode")
     }
 
     pub fn terminal_mut(&mut self) -> &mut DecodedTerminal {
-        self.terminal.as_mut().expect("terminal present during decode")
+        self.terminal
+            .as_mut()
+            .expect("terminal present during decode")
     }
 
     pub fn next_page(&mut self) -> Result<bool, NativeTerminalError> {
@@ -709,7 +717,10 @@ impl<'a> IncrementalSnapshotDecoder<'a> {
                 (&mut offset as *mut usize).cast(),
             )
         };
-        NativeTerminalError::from_c_result(res, "ghostty_snapshot_decoder_get(DATA_SOURCE_OFFSET)")?;
+        NativeTerminalError::from_c_result(
+            res,
+            "ghostty_snapshot_decoder_get(DATA_SOURCE_OFFSET)",
+        )?;
         Ok(offset)
     }
 
@@ -723,7 +734,10 @@ impl<'a> IncrementalSnapshotDecoder<'a> {
                 (&mut out as *mut usize).cast(),
             )
         };
-        NativeTerminalError::from_c_result(res, "ghostty_snapshot_decoder_get(DATA_MAX_CONTINUATION_BYTES)")?;
+        NativeTerminalError::from_c_result(
+            res,
+            "ghostty_snapshot_decoder_get(DATA_MAX_CONTINUATION_BYTES)",
+        )?;
         Ok(out)
     }
 
@@ -737,7 +751,10 @@ impl<'a> IncrementalSnapshotDecoder<'a> {
                 (&mut out as *mut bool).cast(),
             )
         };
-        NativeTerminalError::from_c_result(res, "ghostty_snapshot_decoder_get(DATA_RETAIN_CONTINUATION)")?;
+        NativeTerminalError::from_c_result(
+            res,
+            "ghostty_snapshot_decoder_get(DATA_RETAIN_CONTINUATION)",
+        )?;
         Ok(out)
     }
 
@@ -751,7 +768,10 @@ impl<'a> IncrementalSnapshotDecoder<'a> {
                 (&mut rows as *mut u64).cast(),
             )
         };
-        NativeTerminalError::from_c_result(res, "ghostty_snapshot_decoder_get(DATA_HISTORY_ROWS_PRIMARY)")?;
+        NativeTerminalError::from_c_result(
+            res,
+            "ghostty_snapshot_decoder_get(DATA_HISTORY_ROWS_PRIMARY)",
+        )?;
         Ok(rows)
     }
 
@@ -768,7 +788,10 @@ impl<'a> IncrementalSnapshotDecoder<'a> {
         if res == GHOSTTY_NO_VALUE {
             return Ok(None);
         }
-        NativeTerminalError::from_c_result(res, "ghostty_snapshot_decoder_get(DATA_HISTORY_ROWS_ALTERNATE)")?;
+        NativeTerminalError::from_c_result(
+            res,
+            "ghostty_snapshot_decoder_get(DATA_HISTORY_ROWS_ALTERNATE)",
+        )?;
         Ok(Some(rows))
     }
 
@@ -783,7 +806,10 @@ impl<'a> IncrementalSnapshotDecoder<'a> {
                 (&mut count as *mut u32).cast(),
             )
         };
-        NativeTerminalError::from_c_result(res, "ghostty_snapshot_decoder_get(DATA_KITTY_IMAGES_PRIMARY)")?;
+        NativeTerminalError::from_c_result(
+            res,
+            "ghostty_snapshot_decoder_get(DATA_KITTY_IMAGES_PRIMARY)",
+        )?;
         Ok(count)
     }
 
@@ -816,7 +842,10 @@ impl<'a> IncrementalSnapshotDecoder<'a> {
                 (&mut kind as *mut std::ffi::c_int).cast(),
             )
         };
-        NativeTerminalError::from_c_result(res, "ghostty_snapshot_decoder_get(DATA_PROGRESS_KIND)")?;
+        NativeTerminalError::from_c_result(
+            res,
+            "ghostty_snapshot_decoder_get(DATA_PROGRESS_KIND)",
+        )?;
         match kind {
             GHOSTTY_SNAPSHOT_DECODER_PROGRESS_KIND_PAGE => Ok(SnapshotProgressKind::Page),
             GHOSTTY_SNAPSHOT_DECODER_PROGRESS_KIND_IMAGE => Ok(SnapshotProgressKind::Image),
@@ -838,7 +867,10 @@ impl<'a> IncrementalSnapshotDecoder<'a> {
         if res == GHOSTTY_NO_VALUE {
             return Ok(None);
         }
-        NativeTerminalError::from_c_result(res, "ghostty_snapshot_decoder_get(DATA_PROGRESS_ROWS)")?;
+        NativeTerminalError::from_c_result(
+            res,
+            "ghostty_snapshot_decoder_get(DATA_PROGRESS_ROWS)",
+        )?;
         Ok(Some(rows))
     }
 
@@ -856,7 +888,10 @@ impl<'a> IncrementalSnapshotDecoder<'a> {
         if res == GHOSTTY_NO_VALUE {
             return Ok(None);
         }
-        NativeTerminalError::from_c_result(res, "ghostty_snapshot_decoder_get(DATA_PROGRESS_REMAINING)")?;
+        NativeTerminalError::from_c_result(
+            res,
+            "ghostty_snapshot_decoder_get(DATA_PROGRESS_REMAINING)",
+        )?;
         Ok(Some(count))
     }
 
@@ -870,7 +905,10 @@ impl<'a> IncrementalSnapshotDecoder<'a> {
                 (&mut screen as *mut std::ffi::c_int).cast(),
             )
         };
-        NativeTerminalError::from_c_result(res, "ghostty_snapshot_decoder_get(DATA_PROGRESS_SCREEN)")?;
+        NativeTerminalError::from_c_result(
+            res,
+            "ghostty_snapshot_decoder_get(DATA_PROGRESS_SCREEN)",
+        )?;
         Ok(screen)
     }
 
@@ -950,9 +988,8 @@ pub fn decode_terminal_snapshot(
     set_decoder_kitty_image_storage_limit(decoder_handle)?;
 
     let mut raw_term: GhosttyTerminal = std::ptr::null_mut();
-    let decode_res = unsafe {
-        ghostty_snapshot_decoder_decode(decoder_handle.as_ptr(), &mut raw_term)
-    };
+    let decode_res =
+        unsafe { ghostty_snapshot_decoder_decode(decoder_handle.as_ptr(), &mut raw_term) };
     NativeTerminalError::from_c_result(decode_res, "ghostty_snapshot_decoder_decode")?;
 
     unsafe { DecodedTerminal::from_raw(raw_term) }

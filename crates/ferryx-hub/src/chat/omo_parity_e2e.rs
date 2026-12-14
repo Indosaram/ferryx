@@ -84,7 +84,12 @@ fn script(messages: &[&str], approval: bool) -> Script {
 /// A peer that accepts the connection and never answers the prompt: the hub's ACK window
 /// expires with no frame of any kind, which is the ACK-timeout outcome under test.
 fn silent_script() -> Script {
-    Script { messages: Vec::new(), approval: false, live: false, silent_prompt: true }
+    Script {
+        messages: Vec::new(),
+        approval: false,
+        live: false,
+        silent_prompt: true,
+    }
 }
 
 fn calls_of(calls: &Calls, method: &str) -> Vec<Value> {
@@ -144,7 +149,10 @@ async fn wait_call(
             if let Some(found) = found {
                 return found;
             }
-            changed.changed().await.expect("the call log outlives the test");
+            changed
+                .changed()
+                .await
+                .expect("the call log outlives the test");
         }
     })
     .await;
@@ -324,7 +332,10 @@ async fn an_unanswered_card_expires_and_a_stale_click_clears_it() {
     let answer = with_test_api(base.clone(), "xoxb-test".into(), async {
         let answer = approver.ask(&frame, None, "needs approval").await;
         let (ts, once) = wait_card(&calls, "once").await;
-        wait_call(&calls, "expired update", |method, _| method == "chat.update").await;
+        wait_call(&calls, "expired update", |method, _| {
+            method == "chat.update"
+        })
+        .await;
         assert!(
             super::turn_approval::handle_click(
                 &click("UOWNER", &ts, &once, ""),
@@ -565,7 +576,13 @@ async fn e2e_messages_missed_while_down_are_answered_once_after_restart() {
     assert!(turn_texts[0].ends_with("] first"), "{turn_texts:?}");
     assert!(turn_texts[1].ends_with("] third"), "{turn_texts:?}");
     let posts = calls_of(&calls, "chat.postMessage");
-    assert_eq!(posts.iter().filter(|p| p["text"] == "누락된 요청을 처리했습니다.").count(), 2);
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|p| p["text"] == "누락된 요청을 처리했습니다.")
+            .count(),
+        2
+    );
     assert!(posts.iter().any(|p| p["thread_ts"] == "1001.000000"));
     let notices: Vec<_> = posts
         .iter()
@@ -573,7 +590,11 @@ async fn e2e_messages_missed_while_down_are_answered_once_after_restart() {
         .collect();
     assert_eq!(notices.len(), 1, "{posts:?}");
     assert_eq!(notices[0]["thread_ts"], "1002.500000");
-    assert_eq!(posts.len(), 3, "two omo answers and one notice, nothing else: {posts:?}");
+    assert_eq!(
+        posts.len(),
+        3,
+        "two omo answers and one notice, nothing else: {posts:?}"
+    );
     assert_eq!(
         read_cursor(&pool, "UBOT", "CHOME", "")
             .await
@@ -645,9 +666,15 @@ async fn e2e_a_cron_delivery_rides_on_the_next_turn_of_its_thread_once() {
     .await
     .unwrap();
     with_test_api(base.clone(), "xoxb-test".into(), async {
-        crate::schedule::run_native_job(&pool, "wx", false, true, crate::schedule::STARTED_BY_RUN_NOW)
-            .await
-            .unwrap()
+        crate::schedule::run_native_job(
+            &pool,
+            "wx",
+            false,
+            true,
+            crate::schedule::STARTED_BY_RUN_NOW,
+        )
+        .await
+        .unwrap()
     })
     .await;
     assert!(calls_of(&calls, "chat.postMessage")
@@ -830,7 +857,10 @@ async fn provider_503_retries_once_on_the_background_or_session_model() {
         .collect();
     let (expected, recovers) = expected_models("mahoquot/gpt-6-astra");
     assert_eq!(models, expected);
-    assert_eq!(frames.iter().filter(|f| f["type"] == "prompt").count(), expected.len());
+    assert_eq!(
+        frames.iter().filter(|f| f["type"] == "prompt").count(),
+        expected.len()
+    );
     // The mock recovers only on the luna and argon model names.
     if recovers {
         assert_eq!(result.as_deref(), Some("recovered"));
@@ -856,7 +886,10 @@ async fn an_opus_quota_failure_falls_back_to_astra_then_argon() {
         .map(|f| f["model"].as_str().unwrap().to_owned())
         .collect();
     let (expected, recovered) = expected_models("mahoquot/claude-opus-5-5");
-    assert!(recovered, "the opus chain has to end on a model the mock recovers on");
+    assert!(
+        recovered,
+        "the opus chain has to end on a model the mock recovers on"
+    );
     assert_eq!(models, expected);
 }
 
@@ -956,16 +989,24 @@ async fn e2e_an_acknowledged_turn_queues_no_ack_failure_notice() {
     let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
     let reply = with_test_api(base, "xoxb-test".into(), async {
         FULL_ACCESS_TEST
-            .scope(true, run_session_turn(&config, &pool, slack_turn("deploy it")))
+            .scope(
+                true,
+                run_session_turn(&config, &pool, slack_turn("deploy it")),
+            )
             .await
     })
     .await;
     assert_eq!(reply.as_deref(), Some("done"));
     let notices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM turn_failure_notices")
-        .fetch_one(&pool).await.unwrap();
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(notices, 0);
-    let resumes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind='owner_reply_failed'")
-        .fetch_one(&pool).await.unwrap();
+    let resumes: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind='owner_reply_failed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(resumes, 0);
 }
 
@@ -1006,14 +1047,21 @@ async fn an_ack_timeout_the_hub_can_resume_queues_no_owner_notice() {
     let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
     let reply = with_test_api(base, "xoxb-test".into(), async {
         FULL_ACCESS_TEST
-            .scope(true, run_session_turn(&config, &pool, slack_turn("deploy it")))
+            .scope(
+                true,
+                run_session_turn(&config, &pool, slack_turn("deploy it")),
+            )
             .await
     })
     .await;
     assert_eq!(reply, None);
     assert_eq!(
         owner_turn_lanes(&pool).await,
-        vec![("owner_reply_failed".to_owned(), String::new(), "owner-turn:100.1".to_owned())]
+        vec![(
+            "owner_reply_failed".to_owned(),
+            String::new(),
+            "owner-turn:100.1".to_owned()
+        )]
     );
     assert_eq!(ack_notice_states(&pool).await, Vec::<String>::new());
     assert_eq!(outbox_texts(&pool).await, Vec::<String>::new());
@@ -1050,12 +1098,25 @@ async fn a_resume_that_times_out_again_notices_the_owner_exactly_once() {
     .await;
     assert_eq!(first, None);
     assert_eq!(second, None);
-    assert_eq!(owner_turn_lanes(&pool).await, Vec::<(String, String, String)>::new());
+    assert_eq!(
+        owner_turn_lanes(&pool).await,
+        Vec::<(String, String, String)>::new()
+    );
     assert_eq!(ack_notice_states(&pool).await, vec!["queued".to_owned()]);
     let texts = outbox_texts(&pool).await;
     assert_eq!(texts.len(), 1);
-    for internal in ["ack_timeout", "mhc", "owner_reply_failed", "owner_turn", "TIMEOUT"] {
-        assert!(!texts[0].contains(internal), "the notice names internals: {}", texts[0]);
+    for internal in [
+        "ack_timeout",
+        "mhc",
+        "owner_reply_failed",
+        "owner_turn",
+        "TIMEOUT",
+    ] {
+        assert!(
+            !texts[0].contains(internal),
+            "the notice names internals: {}",
+            texts[0]
+        );
     }
 }
 
@@ -1073,7 +1134,10 @@ async fn a_dashboard_turn_without_an_engine_queues_no_owner_notice() {
     assert_eq!(reply, super::slack_supervisor::ENGINE_UNAVAILABLE_NOTICE);
     assert_eq!(outbox_texts(&pool).await, Vec::<String>::new());
     assert_eq!(ack_notice_states(&pool).await, Vec::<String>::new());
-    assert_eq!(owner_turn_lanes(&pool).await, Vec::<(String, String, String)>::new());
+    assert_eq!(
+        owner_turn_lanes(&pool).await,
+        Vec::<(String, String, String)>::new()
+    );
     let stored: Vec<String> = sqlx::query_scalar(
         "SELECT content FROM messages WHERE session_key = ? AND role = 'assistant' ORDER BY sequence",
     )
@@ -1081,5 +1145,8 @@ async fn a_dashboard_turn_without_an_engine_queues_no_owner_notice() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(stored, vec![super::slack_supervisor::ENGINE_UNAVAILABLE_NOTICE.to_owned()]);
+    assert_eq!(
+        stored,
+        vec![super::slack_supervisor::ENGINE_UNAVAILABLE_NOTICE.to_owned()]
+    );
 }

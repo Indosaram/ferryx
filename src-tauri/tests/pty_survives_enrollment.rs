@@ -15,7 +15,11 @@ async fn serve_accounts(
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let origin = format!("http://{addr}");
-    let state = AccountState::new(data_dir, origin.clone(), Arc::new(FileMailer::with_dir(mail_dir)));
+    let state = AccountState::new(
+        data_dir,
+        origin.clone(),
+        Arc::new(FileMailer::with_dir(mail_dir)),
+    );
     let handle = tokio::spawn(async move {
         let _ = ferryx_lib::account::service::serve(listener, Arc::new(state)).await;
     });
@@ -36,7 +40,10 @@ async fn post(
     let response = request.send().await.expect("request");
     let status = response.status().as_u16();
     let text = response.text().await.expect("body");
-    (status, serde_json::from_str(&text).unwrap_or(serde_json::Value::Null))
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+    )
 }
 
 fn read_link(mail_dir: &std::path::Path) -> String {
@@ -148,7 +155,8 @@ async fn a_live_pty_survives_machine_enrollment() {
 
     let previous = std::env::var_os("FERRYX_DATA_DIR");
     std::env::set_var("FERRYX_DATA_DIR", machine_dir.path());
-    let enrolled = ferryx_lib::account::enroll_client::enroll_machine(&base, &enrollment_code).await;
+    let enrolled =
+        ferryx_lib::account::enroll_client::enroll_machine(&base, &enrollment_code).await;
     if let Some(value) = previous {
         std::env::set_var("FERRYX_DATA_DIR", value);
     } else {

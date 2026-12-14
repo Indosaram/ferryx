@@ -9,15 +9,22 @@ fn generated_reply_dates(dates: &str, expected: &[&str]) {
     let status = CString::new("accepted").unwrap();
     let account_email = CString::new("user@example.com").unwrap();
 
-    let (ok, payload) = call(|callback, data| MahoMailGenerateRsvpReply(
-        id.as_ptr(), status.as_ptr(), account_email.as_ptr(), callback, data,
-    ));
+    let (ok, payload) = call(|callback, data| {
+        MahoMailGenerateRsvpReply(
+            id.as_ptr(),
+            status.as_ptr(),
+            account_email.as_ptr(),
+            callback,
+            data,
+        )
+    });
 
     assert!(ok, "{payload}");
     let wire: String = serde_json::from_str(&payload).unwrap();
-    let actual: Vec<_> = wire.lines().filter(|line| {
-        line.starts_with("DTSTART") || line.starts_with("DTEND")
-    }).collect();
+    let actual: Vec<_> = wire
+        .lines()
+        .filter(|line| line.starts_with("DTSTART") || line.starts_with("DTEND"))
+        .collect();
     assert_eq!(actual, expected);
 }
 
@@ -29,7 +36,9 @@ fn mail_fix_export_utc_omits_timezone() {
         "UPDATE calendar_events SET start_tz='America/New_York', end_tz='America/New_York' WHERE id=?1", [&event.id],
     ).unwrap();
     let request = CString::new(r#"{"account_id":"acc1"}"#).unwrap();
-    let (ok, wire) = call(|callback, data| super::super::MahoMailExportCalendarIcs(request.as_ptr(), callback, data));
+    let (ok, wire) = call(|callback, data| {
+        super::super::MahoMailExportCalendarIcs(request.as_ptr(), callback, data)
+    });
     assert!(ok, "{wire}");
     assert!(wire.contains("DTSTART:20260905T100000Z"), "{wire}");
     assert!(wire.contains("DTEND:20260905T110000Z"), "{wire}");
@@ -67,10 +76,17 @@ fn cc09_generated_reply_retains_floating_dates() {
 
 fn timezone_reply(zone: &str, value: &str) -> Result<String, String> {
     build_ics_reply(IcsReplyParams {
-        uid: "date-boundary".into(), sequence: "0".into(),
-        dtstart: value.into(), dtend: None, start_tz: Some(zone.into()), end_tz: None,
-        summary: "Date boundary".into(), organizer_line: "mailto:organizer@example.invalid".into(),
-        attendee_email: "attendee@example.invalid".into(), attendee_name: None, partstat: "ACCEPTED".into(),
+        uid: "date-boundary".into(),
+        sequence: "0".into(),
+        dtstart: value.into(),
+        dtend: None,
+        start_tz: Some(zone.into()),
+        end_tz: None,
+        summary: "Date boundary".into(),
+        organizer_line: "mailto:organizer@example.invalid".into(),
+        attendee_email: "attendee@example.invalid".into(),
+        attendee_name: None,
+        partstat: "ACCEPTED".into(),
     })
 }
 
@@ -82,7 +98,9 @@ fn timezone_boundary_rejects_property_injection() {
 #[test]
 fn timezone_boundary_retains_valid_quoted_parameter() {
     let wire = timezone_reply(r#""America/New_York""#, "20260905T100000").unwrap();
-    assert!(wire.lines().any(|line| line == r#"DTSTART;TZID="America/New_York":20260905T100000"#));
+    assert!(wire
+        .lines()
+        .any(|line| line == r#"DTSTART;TZID="America/New_York":20260905T100000"#));
 }
 
 #[test]
@@ -102,7 +120,9 @@ fn timezone_boundary_preserves_quoted_delimiters_on_import() {
 #[test]
 fn timezone_boundary_quotes_raw_comma_parameter() {
     let wire = timezone_reply("Custom,Zone", "20260905T100000").unwrap();
-    assert!(wire.lines().any(|line| line == r#"DTSTART;TZID="Custom,Zone":20260905T100000"#));
+    assert!(wire
+        .lines()
+        .any(|line| line == r#"DTSTART;TZID="Custom,Zone":20260905T100000"#));
 }
 
 #[test]

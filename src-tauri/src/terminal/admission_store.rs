@@ -99,10 +99,16 @@ pub enum ReservationState {
     /// process, and repeated on every retry of that same spawn: the keeper's request-id tombstone
     /// can only retire a duplicate `SPAWN` if the retry presents the same id. A plain [`Self::Reserved`]
     /// is what older logs and callers that dispatch nothing (a direct PTY, a replay-only hub) hold.
-    ReservedWithRequest { request_id: String },
-    Bound { session_id: String },
+    ReservedWithRequest {
+        request_id: String,
+    },
+    Bound {
+        session_id: String,
+    },
     /// The session ended; sound because `Bound` means no unanswered request remains to fork.
-    Ended { session_id: String },
+    Ended {
+        session_id: String,
+    },
     /// The reservation is provably dead because the request **never left this process**.
     ///
     /// This is the only state that releases a slot, and it is sound only under that precondition:
@@ -110,7 +116,9 @@ pub enum ReservationState {
     /// `UNKNOWN_SESSION` does not bound the future, because a delayed duplicate `SPAWN` carrying
     /// the same request can still fork. Callers reach this state only through
     /// [`AdmissionGate::abandon_before_dispatch`], whose contract is that no dispatch happened.
-    Abandoned { detail: String },
+    Abandoned {
+        detail: String,
+    },
 }
 
 impl ReservationState {
@@ -256,7 +264,8 @@ impl AdmissionStore {
                     .create_new(true)
                     .open(path)
                     .map_err(|e| io_err("create", e))?;
-                file.write_all(MAGIC).map_err(|e| io_err("write_magic", e))?;
+                file.write_all(MAGIC)
+                    .map_err(|e| io_err("write_magic", e))?;
                 file.sync_all().map_err(|e| io_err("sync_magic", e))?;
                 drop(file);
                 // The new directory entry is durable before any record can refer to it.
@@ -519,8 +528,7 @@ impl AdmissionStore {
             .with_extension(format!("tmp.{}", std::process::id()));
         {
             let mut file = std::fs::File::create(&tmp).map_err(|e| io_err("create_tmp", e))?;
-            file.write_all(&bytes)
-                .map_err(|e| io_err("write_tmp", e))?;
+            file.write_all(&bytes).map_err(|e| io_err("write_tmp", e))?;
             file.sync_all().map_err(|e| io_err("sync_tmp", e))?;
         }
         if let Err(error) = std::fs::rename(&tmp, &self.path) {
@@ -749,7 +757,8 @@ impl AdmissionLedger {
         ceiling: AdmissionCeiling,
     ) -> Result<ReservationOutcome, AdmissionRefusal> {
         let _gate = self.reserve_gate.lock();
-        self.reject_if_poisoned().map_err(AdmissionRefusal::StoreUnusable)?;
+        self.reject_if_poisoned()
+            .map_err(AdmissionRefusal::StoreUnusable)?;
         if self.is_charged(session_id) {
             if let Some(request_id) = request_id {
                 if self.store.state_of(session_id) == Some(ReservationState::Reserved) {
@@ -1006,10 +1015,7 @@ mod tests {
         }
         let reopened = AdmissionStore::open(&path).expect("reopen");
         assert_eq!(reopened.pending_count(), 1);
-        assert_eq!(
-            reopened.state_of("req-1"),
-            Some(ReservationState::Reserved)
-        );
+        assert_eq!(reopened.state_of("req-1"), Some(ReservationState::Reserved));
     }
 
     #[test]
@@ -1050,7 +1056,11 @@ mod tests {
         drop(store);
 
         let reopened = AdmissionStore::open(&path).expect("reopen");
-        assert_eq!(reopened.pending_count(), 1, "the unbound slot stays counted");
+        assert_eq!(
+            reopened.pending_count(),
+            1,
+            "the unbound slot stays counted"
+        );
         assert!(reopened.pending().iter().any(|e| e.key == "req-1"));
     }
 
@@ -1213,7 +1223,10 @@ mod tests {
             .expect_err("oversized key must refuse");
         assert!(matches!(error, StoreError::Implausible { .. }), "{error}");
         assert_eq!(store.pending_count(), 0);
-        assert!(!store.is_poisoned(), "a refused record leaves the log writable");
+        assert!(
+            !store.is_poisoned(),
+            "a refused record leaves the log writable"
+        );
     }
 
     #[test]
@@ -1305,7 +1318,10 @@ mod tests {
         store
             .append("req-1", ReservationState::Reserved)
             .expect("append");
-        assert!(store.durable_bytes() > before, "the append itself still lands");
+        assert!(
+            store.durable_bytes() > before,
+            "the append itself still lands"
+        );
         assert_eq!(
             store.next_compact_bytes(),
             after_first,
@@ -1314,7 +1330,9 @@ mod tests {
 
         // Clearing the obstruction lets compaction succeed, and success resets the threshold.
         std::fs::remove_dir_all(&blocked).expect("clear the staging path");
-        store.compact().expect("compaction succeeds once the path is usable");
+        store
+            .compact()
+            .expect("compaction succeeds once the path is usable");
         assert_eq!(
             store.next_compact_bytes(),
             store.compact_threshold,
@@ -1339,7 +1357,11 @@ mod tests {
             store.is_poisoned(),
             "the writer must refuse rather than produce a log `open` rejects"
         );
-        assert_eq!(store.pending_count(), 0, "the refused record is not folded in");
+        assert_eq!(
+            store.pending_count(),
+            0,
+            "the refused record is not folded in"
+        );
         AdmissionStore::open(&path).expect("what reached the disk is still openable");
     }
 
@@ -1392,9 +1414,7 @@ mod tests {
         let recovered = vec!["pane-a".to_string(), "pane-b".to_string()];
 
         let first = AdmissionLedger::open(&path).expect("open");
-        let accounting = first
-            .note_recovered_sessions(&recovered)
-            .expect("recover");
+        let accounting = first.note_recovered_sessions(&recovered).expect("recover");
         assert_eq!(accounting.counted, 2);
         assert_eq!(first.charged(), 2);
         drop(first);
@@ -1403,7 +1423,10 @@ mod tests {
         let accounting = second
             .note_recovered_sessions(&recovered)
             .expect("recover again");
-        assert_eq!(accounting.counted, 0, "a repeated startup must not charge twice");
+        assert_eq!(
+            accounting.counted, 0,
+            "a repeated startup must not charge twice"
+        );
         assert_eq!(second.charged(), 2);
     }
 
@@ -1411,9 +1434,7 @@ mod tests {
     fn a_running_session_is_recovered_past_a_full_ceiling() {
         let (_dir, path) = temp_path("admission.log");
         let ledger = AdmissionLedger::open(&path).expect("open");
-        ledger
-            .reserve("pane-a", ceiling(1))
-            .expect("first slot");
+        ledger.reserve("pane-a", ceiling(1)).expect("first slot");
         assert!(ledger.reserve("pane-b", ceiling(1)).is_err());
 
         // The keeper already runs both, so neither may be denied by the cap they help fill.
@@ -1463,7 +1484,9 @@ mod tests {
             .abandon_before_dispatch("pane-a", "refused before dispatch")
             .expect("abandon");
         assert_eq!(ledger.charged(), 0);
-        ledger.reserve("pane-b", ceiling(1)).expect("the freed slot admits");
+        ledger
+            .reserve("pane-b", ceiling(1))
+            .expect("the freed slot admits");
     }
 
     #[test]
@@ -1522,8 +1545,14 @@ mod tests {
         // The id has to survive the crash it exists for: a retry after restart must be able to
         // present the same logical spawn id to the keeper.
         let reopened = AdmissionLedger::open(&path).expect("reopen");
-        assert_eq!(reopened.request_id_for("pane-a").as_deref(), Some("spawn-7"));
-        assert!(reopened.is_charged("pane-a"), "the slot is still unanswered");
+        assert_eq!(
+            reopened.request_id_for("pane-a").as_deref(),
+            Some("spawn-7")
+        );
+        assert!(
+            reopened.is_charged("pane-a"),
+            "the slot is still unanswered"
+        );
         assert_eq!(reopened.pending(), 1);
     }
 
@@ -1541,7 +1570,10 @@ mod tests {
                 .expect("retry"),
             ReservationOutcome::AlreadyCharged
         );
-        assert_eq!(ledger.request_id_for("pane-a").as_deref(), Some("spawn-first"));
+        assert_eq!(
+            ledger.request_id_for("pane-a").as_deref(),
+            Some("spawn-first")
+        );
         assert_eq!(ledger.charged(), 1);
     }
 
@@ -1558,12 +1590,18 @@ mod tests {
                 .expect("upgrade"),
             ReservationOutcome::AlreadyCharged
         );
-        assert_eq!(ledger.request_id_for("pane-a").as_deref(), Some("spawn-late"));
+        assert_eq!(
+            ledger.request_id_for("pane-a").as_deref(),
+            Some("spawn-late")
+        );
         assert_eq!(ledger.charged(), 1, "upgrading the record adds no charge");
         drop(ledger);
 
         let reopened = AdmissionLedger::open(&path).expect("reopen");
-        assert_eq!(reopened.request_id_for("pane-a").as_deref(), Some("spawn-late"));
+        assert_eq!(
+            reopened.request_id_for("pane-a").as_deref(),
+            Some("spawn-late")
+        );
     }
 
     #[test]
@@ -1580,7 +1618,10 @@ mod tests {
 
         let reopened = AdmissionLedger::open(&path).expect("reopen");
         assert!(reopened.is_charged("pane-a"));
-        assert_eq!(reopened.request_id_for("pane-a").as_deref(), Some("spawn-1"));
+        assert_eq!(
+            reopened.request_id_for("pane-a").as_deref(),
+            Some("spawn-1")
+        );
     }
 
     #[test]
@@ -1623,12 +1664,19 @@ mod tests {
         assert_eq!(ledger.request_id_for("pane-a"), None);
         assert!(ledger.is_charged("pane-a"));
         assert_eq!(ledger.pending(), 1);
-        assert_eq!(ledger.charged(), 2, "bound sessions keep their slot until they end");
+        assert_eq!(
+            ledger.charged(),
+            2,
+            "bound sessions keep their slot until they end"
+        );
         // The next write upgrades it in place rather than adding a second charge.
         ledger
             .reserve_with_request("pane-a", Some("spawn-new"), ceiling(4))
             .expect("upgrade a legacy reservation");
-        assert_eq!(ledger.request_id_for("pane-a").as_deref(), Some("spawn-new"));
+        assert_eq!(
+            ledger.request_id_for("pane-a").as_deref(),
+            Some("spawn-new")
+        );
         assert_eq!(ledger.charged(), 2);
     }
 }

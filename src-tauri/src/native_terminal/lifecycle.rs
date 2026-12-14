@@ -136,9 +136,7 @@ pub fn create_native_terminal(
             terminal_color_scheme_callback as *const c_void,
         )
     };
-    if let Err(e) =
-        NativeTerminalError::from_c_result(reg_color_scheme, "set(OPT_COLOR_SCHEME)")
-    {
+    if let Err(e) = NativeTerminalError::from_c_result(reg_color_scheme, "set(OPT_COLOR_SCHEME)") {
         unsafe { ghostty_terminal_free(non_null.as_ptr()) };
         return Err(e);
     }
@@ -188,10 +186,9 @@ pub fn create_native_terminal(
             &clipboard_write_max_bytes as *const usize as *const c_void,
         )
     };
-    if let Err(e) = NativeTerminalError::from_c_result(
-        reg_clipboard_max,
-        "set(OPT_CLIPBOARD_WRITE_MAX_BYTES)",
-    ) {
+    if let Err(e) =
+        NativeTerminalError::from_c_result(reg_clipboard_max, "set(OPT_CLIPBOARD_WRITE_MAX_BYTES)")
+    {
         unsafe { ghostty_terminal_free(non_null.as_ptr()) };
         return Err(e);
     }
@@ -269,11 +266,7 @@ pub fn teardown_native_terminal(handle: NonNull<GhosttyTerminalImpl>) {
             null_ptr,
         );
         let _ = ghostty_terminal_set(handle.as_ptr(), GHOSTTY_TERMINAL_OPT_WRITE_PTY, null_ptr);
-        let _ = ghostty_terminal_set(
-            handle.as_ptr(),
-            GHOSTTY_TERMINAL_OPT_COLOR_SCHEME,
-            null_ptr,
-        );
+        let _ = ghostty_terminal_set(handle.as_ptr(), GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, null_ptr);
         let _ = ghostty_terminal_set(handle.as_ptr(), GHOSTTY_TERMINAL_OPT_SIZE, null_ptr);
         let _ = ghostty_terminal_set(
             handle.as_ptr(),

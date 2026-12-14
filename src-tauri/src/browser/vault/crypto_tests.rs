@@ -25,7 +25,12 @@ fn aes_gcm_record_round_trip_preserves_plaintext() {
     let key = vault_key();
     let encrypted = encrypt(&key);
     assert_ne!(encrypted.ciphertext.as_slice(), SENTINEL);
-    assert_eq!(decrypt_record(&encrypted, &key, RECORD_AAD).unwrap().as_slice(), SENTINEL);
+    assert_eq!(
+        decrypt_record(&encrypted, &key, RECORD_AAD)
+            .unwrap()
+            .as_slice(),
+        SENTINEL
+    );
 }
 
 #[test]
@@ -67,7 +72,10 @@ fn record_rejects_wrong_key_nonce_tag_purpose_and_key_version() {
     wrong_version.key_version = VaultKeyVersion::new(2);
     assert!(matches!(
         decrypt_record(&wrong_version, &key, RECORD_AAD),
-        Err(VaultCryptoError::KeyVersionMismatch { envelope: 2, key: 1 })
+        Err(VaultCryptoError::KeyVersionMismatch {
+            envelope: 2,
+            key: 1
+        })
     ));
 }
 
@@ -78,14 +86,23 @@ fn record_rejects_malformed_lengths_and_unsupported_schema_version() {
 
     let mut short_nonce = encrypted.clone();
     short_nonce.nonce.pop();
-    assert_eq!(decrypt_record(&short_nonce, &key, RECORD_AAD), Err(VaultCryptoError::InvalidEnvelope));
+    assert_eq!(
+        decrypt_record(&short_nonce, &key, RECORD_AAD),
+        Err(VaultCryptoError::InvalidEnvelope)
+    );
     let mut short_tag = encrypted.clone();
     short_tag.tag.pop();
-    assert_eq!(decrypt_record(&short_tag, &key, RECORD_AAD), Err(VaultCryptoError::InvalidEnvelope));
+    assert_eq!(
+        decrypt_record(&short_tag, &key, RECORD_AAD),
+        Err(VaultCryptoError::InvalidEnvelope)
+    );
 
     let mut in_process = encrypted.clone();
     in_process.schema_version = VaultSchemaVersion::Unsupported(99);
-    assert_eq!(decrypt_record(&in_process, &key, RECORD_AAD), Err(VaultCryptoError::InvalidEnvelope));
+    assert_eq!(
+        decrypt_record(&in_process, &key, RECORD_AAD),
+        Err(VaultCryptoError::InvalidEnvelope)
+    );
 
     let mut serialized = serde_json::to_value(encrypted).unwrap();
     serialized["schemaVersion"] = json!(99);
@@ -100,11 +117,21 @@ fn record_crypto_rejects_oversized_inputs_before_processing() {
     oversized_envelope.ciphertext = vec![0; MAX_PLAINTEXT_LEN + 1];
 
     assert_eq!(
-        encrypt_record(&vec![0; MAX_PLAINTEXT_LEN + 1], &key, VaultCiphertextPurpose::VaultItem, RECORD_AAD),
+        encrypt_record(
+            &vec![0; MAX_PLAINTEXT_LEN + 1],
+            &key,
+            VaultCiphertextPurpose::VaultItem,
+            RECORD_AAD
+        ),
         Err(VaultCryptoError::InputTooLarge)
     );
     assert_eq!(
-        encrypt_record(SENTINEL, &key, VaultCiphertextPurpose::VaultItem, &oversized_aad),
+        encrypt_record(
+            SENTINEL,
+            &key,
+            VaultCiphertextPurpose::VaultItem,
+            &oversized_aad
+        ),
         Err(VaultCryptoError::InputTooLarge)
     );
     assert_eq!(
@@ -138,7 +165,12 @@ fn key_debug_and_envelope_debug_do_not_expose_secrets() {
 fn key_from_slice_requires_exactly_32_bytes() {
     let key = vault_key();
     let restored = VaultKey::from_slice(key.expose(), key.version()).unwrap();
-    assert_eq!(decrypt_record(&encrypt(&key), &restored, RECORD_AAD).unwrap().as_slice(), SENTINEL);
+    assert_eq!(
+        decrypt_record(&encrypt(&key), &restored, RECORD_AAD)
+            .unwrap()
+            .as_slice(),
+        SENTINEL
+    );
     assert!(VaultKey::from_slice(&[0; 31], VaultKeyVersion::new(1)).is_none());
     assert!(VaultKey::from_slice(&[0; 33], VaultKeyVersion::new(1)).is_none());
 }
@@ -146,7 +178,8 @@ fn key_from_slice_requires_exactly_32_bytes() {
 #[test]
 fn vault_key_drop_runs_zeroization_instrumentation() {
     let zeroized = Arc::new(AtomicBool::new(false));
-    let key = VaultKey::generate_with_probe(VaultKeyVersion::new(1), Arc::clone(&zeroized)).unwrap();
+    let key =
+        VaultKey::generate_with_probe(VaultKeyVersion::new(1), Arc::clone(&zeroized)).unwrap();
     drop(key);
     assert!(zeroized.load(Ordering::SeqCst));
 }

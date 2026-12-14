@@ -331,7 +331,10 @@ impl std::fmt::Display for WireError {
             Self::TooManyFds(n) => write!(f, "keeper wire too many fds: {n}"),
             Self::TruncatedControl => write!(f, "keeper wire control data truncated"),
             Self::FdCountMismatch { declared, actual } => {
-                write!(f, "keeper wire fd count mismatch: declared {declared}, received {actual}")
+                write!(
+                    f,
+                    "keeper wire fd count mismatch: declared {declared}, received {actual}"
+                )
             }
             Self::UnknownKind(k) => write!(f, "keeper wire unknown frame kind {k:#x}"),
             Self::InvalidPayload(e) => write!(f, "keeper wire invalid payload: {e}"),
@@ -364,8 +367,19 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn new(kind: Kind, request_id: impl Into<String>, frame_sequence: u64, payload: Value) -> Self {
-        Self { kind, request_id: request_id.into(), frame_sequence, payload, fds: Vec::new() }
+    pub fn new(
+        kind: Kind,
+        request_id: impl Into<String>,
+        frame_sequence: u64,
+        payload: Value,
+    ) -> Self {
+        Self {
+            kind,
+            request_id: request_id.into(),
+            frame_sequence,
+            payload,
+            fds: Vec::new(),
+        }
     }
 
     /// Attaches descriptors. The only keeper frame that carries any is a future explicit FD
@@ -406,9 +420,7 @@ fn encode_header(
 }
 
 #[allow(clippy::type_complexity)]
-fn decode_header(
-    header: &[u8; HEADER_BYTES],
-) -> Result<(Kind, String, u64, u16, u32), WireError> {
+fn decode_header(header: &[u8; HEADER_BYTES]) -> Result<(Kind, String, u64, u16, u32), WireError> {
     if header[0..4] != MAGIC {
         return Err(WireError::BadMagic);
     }
@@ -483,7 +495,12 @@ pub fn write_frame_bytes(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
         let chunk = &bytes[written..];
         let n = loop {
             let n = unsafe {
-                libc::send(fd, chunk.as_ptr() as *const libc::c_void, chunk.len(), SEND_NO_SIGNAL)
+                libc::send(
+                    fd,
+                    chunk.as_ptr() as *const libc::c_void,
+                    chunk.len(),
+                    SEND_NO_SIGNAL,
+                )
             };
             if n < 0 {
                 let err = io::Error::last_os_error();
@@ -495,7 +512,10 @@ pub fn write_frame_bytes(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
             break n as usize;
         };
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "keeper wire short write"));
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "keeper wire short write",
+            ));
         }
         written += n;
     }
@@ -556,12 +576,21 @@ pub(crate) fn send_raw_with_fds(
     // send is finished with plain writes over whatever part of header+payload is still unsent.
     let mut written = n;
     while written < total {
-        let chunk = if written < header.len() { &header[written..] } else { &payload[written - header.len()..] };
+        let chunk = if written < header.len() {
+            &header[written..]
+        } else {
+            &payload[written - header.len()..]
+        };
         let n = loop {
             // `send`, not `write`: the remainder must keep the same no-signal property as the first
             // call, or a peer that dies between the two takes the keeper down with SIGPIPE.
             let n = unsafe {
-                libc::send(fd, chunk.as_ptr() as *const libc::c_void, chunk.len(), SEND_NO_SIGNAL)
+                libc::send(
+                    fd,
+                    chunk.as_ptr() as *const libc::c_void,
+                    chunk.len(),
+                    SEND_NO_SIGNAL,
+                )
             };
             if n < 0 {
                 let err = io::Error::last_os_error();
@@ -573,7 +602,10 @@ pub(crate) fn send_raw_with_fds(
             break n as usize;
         };
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "keeper wire short write"));
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "keeper wire short write",
+            ));
         }
         written += n;
     }
@@ -619,7 +651,8 @@ fn set_cloexec(fd: RawFd) -> Result<(), WireError> {
 /// ones that did fit are ours to close, and adoption is how that happens on every exit path.
 pub fn recv_frame(fd: RawFd) -> Result<Frame, WireError> {
     let mut header = [0u8; HEADER_BYTES];
-    let control_bytes = unsafe { libc::CMSG_SPACE((MAX_FDS * std::mem::size_of::<RawFd>()) as _) } as usize;
+    let control_bytes =
+        unsafe { libc::CMSG_SPACE((MAX_FDS * std::mem::size_of::<RawFd>()) as _) } as usize;
     let usize_len = control_bytes.max(1).div_ceil(std::mem::size_of::<usize>());
     let mut control = vec![0usize; usize_len];
 
@@ -652,11 +685,14 @@ pub fn recv_frame(fd: RawFd) -> Result<Frame, WireError> {
     let mut raw_fds: Vec<RawFd> = Vec::new();
     let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
     while !cmsg.is_null() {
-        if unsafe { (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS } {
+        if unsafe {
+            (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+        } {
             let data_start = unsafe { libc::CMSG_DATA(cmsg) } as *const RawFd;
             let header_bytes = unsafe { libc::CMSG_LEN(0) } as usize;
             let data_len = unsafe { (*cmsg).cmsg_len as usize }.saturating_sub(header_bytes);
-            let count = (data_len / std::mem::size_of::<RawFd>()).min(capacity.saturating_sub(raw_fds.len()));
+            let count = (data_len / std::mem::size_of::<RawFd>())
+                .min(capacity.saturating_sub(raw_fds.len()));
             for index in 0..count {
                 raw_fds.push(unsafe { data_start.add(index).read() });
             }
@@ -688,7 +724,10 @@ pub fn recv_frame(fd: RawFd) -> Result<Frame, WireError> {
     }
     if owned_fds.len() != fd_count as usize {
         let actual = owned_fds.len();
-        return Err(WireError::FdCountMismatch { declared: fd_count, actual });
+        return Err(WireError::FdCountMismatch {
+            declared: fd_count,
+            actual,
+        });
     }
     if payload_len > MAX_FRAME_PAYLOAD_BYTES {
         return Err(WireError::PayloadTooLarge(payload_len));
@@ -705,7 +744,13 @@ pub fn recv_frame(fd: RawFd) -> Result<Frame, WireError> {
     for owned in &owned_fds {
         set_cloexec(owned.as_raw_fd())?;
     }
-    Ok(Frame { kind, request_id, frame_sequence, payload: value, fds: owned_fds })
+    Ok(Frame {
+        kind,
+        request_id,
+        frame_sequence,
+        payload: value,
+        fds: owned_fds,
+    })
 }
 
 /// Peer uid/gid (and pid where the platform offers it) of a connected unix socket.
@@ -717,11 +762,19 @@ pub fn peer_credentials(fd: RawFd) -> Result<PeerCredentials, WireError> {
         if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
             return Err(WireError::Io(io::Error::last_os_error()));
         }
-        Ok(PeerCredentials { uid, gid, pid: None })
+        Ok(PeerCredentials {
+            uid,
+            gid,
+            pid: None,
+        })
     }
     #[cfg(target_os = "linux")]
     {
-        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         if unsafe {
             libc::getsockopt(
@@ -735,7 +788,11 @@ pub fn peer_credentials(fd: RawFd) -> Result<PeerCredentials, WireError> {
         {
             return Err(WireError::Io(io::Error::last_os_error()));
         }
-        Ok(PeerCredentials { uid: cred.uid, gid: cred.gid, pid: Some(cred.pid) })
+        Ok(PeerCredentials {
+            uid: cred.uid,
+            gid: cred.gid,
+            pid: Some(cred.pid),
+        })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -764,7 +821,12 @@ mod tests {
     #[test]
     fn frame_round_trips_without_descriptors() {
         let (sender, receiver) = pair();
-        let frame = Frame::new(Kind::Hello, request_id(), 7, serde_json::json!({"protocolMajor": 1}));
+        let frame = Frame::new(
+            Kind::Hello,
+            request_id(),
+            7,
+            serde_json::json!({"protocolMajor": 1}),
+        );
         send_frame(sender.as_raw_fd(), &frame).expect("send");
         let got = recv_frame(receiver.as_raw_fd()).expect("recv");
         assert_eq!(got.kind, Kind::Hello);
@@ -778,29 +840,45 @@ mod tests {
     fn frame_round_trips_with_descriptors_and_sets_cloexec() {
         let (sender, receiver) = pair();
         let fd: OwnedFd = File::open("/dev/null").expect("open").into();
-        let frame = Frame::new(Kind::Attach, request_id(), 1, serde_json::json!({"sessionId": "s"}))
-            .with_fds(vec![fd]);
+        let frame = Frame::new(
+            Kind::Attach,
+            request_id(),
+            1,
+            serde_json::json!({"sessionId": "s"}),
+        )
+        .with_fds(vec![fd]);
         send_frame(sender.as_raw_fd(), &frame).expect("send");
         let got = recv_frame(receiver.as_raw_fd()).expect("recv");
         assert_eq!(got.fds.len(), 1);
         let flags = unsafe { libc::fcntl(got.fds[0].as_raw_fd(), libc::F_GETFD) };
-        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "received fd must be close-on-exec");
+        assert!(
+            flags >= 0 && flags & libc::FD_CLOEXEC != 0,
+            "received fd must be close-on-exec"
+        );
     }
 
     #[test]
     fn oversize_payload_is_refused_before_sending() {
         let (sender, _receiver) = pair();
         let big = "x".repeat(MAX_FRAME_PAYLOAD_BYTES as usize + 16);
-        let frame = Frame::new(Kind::Output, request_id(), 1, serde_json::json!({ "data": big }));
+        let frame = Frame::new(
+            Kind::Output,
+            request_id(),
+            1,
+            serde_json::json!({ "data": big }),
+        );
         let error = send_frame(sender.as_raw_fd(), &frame).expect_err("oversize must be refused");
-        assert!(matches!(error, WireError::PayloadTooLarge(_)), "got {error:?}");
+        assert!(
+            matches!(error, WireError::PayloadTooLarge(_)),
+            "got {error:?}"
+        );
     }
 
     #[test]
     fn reserved_flags_are_rejected_on_decode() {
         let payload = serde_json::to_vec(&serde_json::json!({"x": 1})).expect("payload");
-        let mut header =
-            encode_header(Kind::Hello, &request_id(), 0, 0, 0, payload.len() as u32).expect("header");
+        let mut header = encode_header(Kind::Hello, &request_id(), 0, 0, 0, payload.len() as u32)
+            .expect("header");
         header[58..60].copy_from_slice(&1u16.to_be_bytes());
         let error = decode_header(&header).expect_err("flags must be rejected");
         assert!(matches!(error, WireError::ReservedFlags(1)));
@@ -809,8 +887,8 @@ mod tests {
     #[test]
     fn unknown_kind_is_rejected() {
         let payload = serde_json::to_vec(&serde_json::json!({"x": 1})).expect("payload");
-        let mut header =
-            encode_header(Kind::Hello, &request_id(), 0, 0, 0, payload.len() as u32).expect("header");
+        let mut header = encode_header(Kind::Hello, &request_id(), 0, 0, 0, payload.len() as u32)
+            .expect("header");
         header[6..8].copy_from_slice(&0x7fffu16.to_be_bytes());
         let error = decode_header(&header).expect_err("unknown kind must be rejected");
         assert!(matches!(error, WireError::UnknownKind(0x7fff)));
@@ -835,7 +913,10 @@ mod tests {
     fn closed_peer_reports_closed() {
         let (sender, receiver) = pair();
         drop(sender);
-        assert!(matches!(recv_frame(receiver.as_raw_fd()), Err(WireError::Closed)));
+        assert!(matches!(
+            recv_frame(receiver.as_raw_fd()),
+            Err(WireError::Closed)
+        ));
     }
 
     #[test]

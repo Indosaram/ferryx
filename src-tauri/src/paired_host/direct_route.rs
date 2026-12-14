@@ -6,8 +6,8 @@
 //! Attempts run in the background (see `direct_connect`); a lost connection is
 //! marked `Disconnected` synchronously from its `closed()` watcher, which also
 //! drops the loopback adapter, so the next request goes back to the relay.
-use parking_lot::Mutex;
 use super::direct::datagram::{DatagramMux, DirectDatagramPeer};
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -174,7 +174,11 @@ impl DirectRoutes {
     /// so a stale request cannot tear down a newer route.
     pub fn direct_for(&self, host_id: &str) -> Option<(String, u64)> {
         match self.entries.lock().get(host_id) {
-            Some(Entry { state: RouteState::Direct { origin }, epoch, .. }) => Some((origin.clone(), *epoch)),
+            Some(Entry {
+                state: RouteState::Direct { origin },
+                epoch,
+                ..
+            }) => Some((origin.clone(), *epoch)),
             _ => None,
         }
     }
@@ -200,8 +204,10 @@ impl DirectRoutes {
     /// (its state reads as `Relay` before any attempt starts).
     pub fn in_backoff(&self, host_id: &str, now: Instant) -> bool {
         self.entries.lock().get(host_id).is_some_and(|entry| {
-            !matches!(entry.state, RouteState::Attempting | RouteState::Direct { .. })
-                && entry.retry_at.is_some_and(|at| at > now)
+            !matches!(
+                entry.state,
+                RouteState::Attempting | RouteState::Direct { .. }
+            ) && entry.retry_at.is_some_and(|at| at > now)
         })
     }
 
@@ -211,7 +217,10 @@ impl DirectRoutes {
         let epoch = {
             let mut map = self.entries.lock();
             let entry = map.entry(host_id.to_owned()).or_default();
-            if matches!(entry.state, RouteState::Attempting | RouteState::Direct { .. }) {
+            if matches!(
+                entry.state,
+                RouteState::Attempting | RouteState::Direct { .. }
+            ) {
                 return None;
             }
             if entry.retry_at.is_some_and(|at| now < at) {
@@ -265,11 +274,7 @@ impl DirectRoutes {
         }
     }
 
-    pub fn record_active_transport(
-        &self,
-        host_id: &str,
-        path: super::path_select::AttachPath,
-    ) {
+    pub fn record_active_transport(&self, host_id: &str, path: super::path_select::AttachPath) {
         use super::path_select::AttachPath;
         let next = match path {
             AttachPath::SshForward => RouteState::Ssh,
@@ -279,7 +284,10 @@ impl DirectRoutes {
         let emitted = {
             let mut map = self.entries.lock();
             let entry = map.entry(host_id.to_owned()).or_default();
-            if matches!(entry.state, RouteState::Direct { .. } | RouteState::Attempting) {
+            if matches!(
+                entry.state,
+                RouteState::Direct { .. } | RouteState::Attempting
+            ) {
                 None
             } else if entry.state != next {
                 entry.state = next.clone();
@@ -301,7 +309,10 @@ impl DirectRoutes {
         {
             let mut map = self.entries.lock();
             for entry in map.values_mut() {
-                if !matches!(entry.state, RouteState::Direct { .. } | RouteState::Attempting) {
+                if !matches!(
+                    entry.state,
+                    RouteState::Direct { .. } | RouteState::Attempting
+                ) {
                     entry.failures = 0;
                     entry.retry_at = None;
                 }
@@ -320,7 +331,14 @@ impl DirectRoutes {
         }
     }
 
-    fn settle(&self, host_id: &str, epoch: u64, now: Instant, to: RouteState, from_direct: bool) -> bool {
+    fn settle(
+        &self,
+        host_id: &str,
+        epoch: u64,
+        now: Instant,
+        to: RouteState,
+        from_direct: bool,
+    ) -> bool {
         let guard = {
             let mut map = self.entries.lock();
             let Some(entry) = map.get_mut(host_id) else {

@@ -3,8 +3,8 @@
 //! never builds one: the GUI only reaches the daemon's broker (`owner_client::DaemonOwner`).
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use keyferryx_core::identity::{DeviceId, MemoryStore};
@@ -62,15 +62,21 @@ impl TestBroker {
         home: &Path,
         outcomes: Vec<Result<PresenceMethod, PresenceError>>,
     ) -> Arc<Self> {
-        let config =
-            BrokerConfig::new(home.to_path_buf(), DeviceId::new(), Arc::new(MemoryStore::default()));
+        let config = BrokerConfig::new(
+            home.to_path_buf(),
+            DeviceId::new(),
+            Arc::new(MemoryStore::default()),
+        );
         let presence_calls = Arc::new(AtomicUsize::new(0));
         let presence = CountedPresence {
-            script: ScriptedPresence::new(outcomes), calls: Arc::clone(&presence_calls),
+            script: ScriptedPresence::new(outcomes),
+            calls: Arc::clone(&presence_calls),
         };
-        let broker = Broker::start(config, Arc::new(presence))
-            .expect("test broker starts");
-        Arc::new(Self { broker, presence_calls })
+        let broker = Broker::start(config, Arc::new(presence)).expect("test broker starts");
+        Arc::new(Self {
+            broker,
+            presence_calls,
+        })
     }
 
     /// A broker whose presence check announces itself on `entered`, then waits for `release`
@@ -80,14 +86,20 @@ impl TestBroker {
         entered: std::sync::mpsc::Sender<()>,
         release: std::sync::mpsc::Receiver<()>,
     ) -> Arc<Self> {
-        let config =
-            BrokerConfig::new(home.to_path_buf(), DeviceId::new(), Arc::new(MemoryStore::default()));
+        let config = BrokerConfig::new(
+            home.to_path_buf(),
+            DeviceId::new(),
+            Arc::new(MemoryStore::default()),
+        );
         let presence = BlockingPresence {
             entered: parking_lot::Mutex::new(entered),
             release: parking_lot::Mutex::new(release),
         };
         let broker = Broker::start(config, Arc::new(presence)).expect("test broker starts");
-        Arc::new(Self { broker, presence_calls: Arc::new(AtomicUsize::new(0)) })
+        Arc::new(Self {
+            broker,
+            presence_calls: Arc::new(AtomicUsize::new(0)),
+        })
     }
 
     /// A browser vault store backed by this broker.
@@ -103,28 +115,50 @@ impl TestBroker {
 #[test]
 fn leased_fill_consumes_once_without_extra_presence_and_manual_reveal_still_prompts() {
     let home = tempfile::tempdir().expect("home");
-    let broker = TestBroker::start_with(home.path(), vec![
-        Ok(PresenceMethod::Scripted), // save
-        Ok(PresenceMethod::Scripted), // approve one fill lease
-        Err(PresenceError::Denied), // manual reveal must ask again
-    ]);
+    let broker = TestBroker::start_with(
+        home.path(),
+        vec![
+            Ok(PresenceMethod::Scripted), // save
+            Ok(PresenceMethod::Scripted), // approve one fill lease
+            Err(PresenceError::Denied),   // manual reveal must ask again
+        ],
+    );
     let store = broker.store();
-    let item = store.save("https://example.test", "alice", "lease-secret").expect("save");
-    let lease = store.request_fill_lease(&item.id, &item.origin, "agent").expect("approve");
+    let item = store
+        .save("https://example.test", "alice", "lease-secret")
+        .expect("save");
+    let lease = store
+        .request_fill_lease(&item.id, &item.origin, "agent")
+        .expect("approve");
     let approved_calls = broker.presence_calls();
     assert_eq!(approved_calls, 2);
-    assert!(store.leased_credential(&item.id, &lease, "https://wrong.test").is_err());
+    assert!(store
+        .leased_credential(&item.id, &lease, "https://wrong.test")
+        .is_err());
     let wrong_item = uuid::Uuid::new_v4().to_string();
-    assert!(super::owner_client::redeem_browser_fill(
-        &broker, &lease, &wrong_item, &item.origin,
-    ).is_err());
-    let credential = store.leased_credential(&item.id, &lease, &item.origin).expect("redeem");
-    let script = super::fill_for_page(&credential, "https://example.test/login").expect("fill script");
+    assert!(
+        super::owner_client::redeem_browser_fill(&broker, &lease, &wrong_item, &item.origin,)
+            .is_err()
+    );
+    let credential = store
+        .leased_credential(&item.id, &lease, &item.origin)
+        .expect("redeem");
+    let script =
+        super::fill_for_page(&credential, "https://example.test/login").expect("fill script");
     assert!(!script.is_empty());
-    assert_eq!(broker.presence_calls(), approved_calls, "fill and refusals never prompt");
-    assert!(store.leased_credential(&item.id, &lease, &item.origin).is_err());
+    assert_eq!(
+        broker.presence_calls(),
+        approved_calls,
+        "fill and refusals never prompt"
+    );
+    assert!(store
+        .leased_credential(&item.id, &lease, &item.origin)
+        .is_err());
     assert_eq!(broker.presence_calls(), approved_calls);
-    assert!(matches!(store.credential(&item.id), Err(VaultError::PresenceRefused(_))));
+    assert!(matches!(
+        store.credential(&item.id),
+        Err(VaultError::PresenceRefused(_))
+    ));
     assert_eq!(broker.presence_calls(), approved_calls + 1);
 }
 
@@ -138,12 +172,22 @@ fn an_import_skips_a_login_a_save_stored_after_it_was_classified() {
     let store = broker.store();
     let origin = canonicalize_origin("https://example.test").expect("origin");
     // The import classified alice as new; a Save stores her before the import writes.
-    store.write_login(origin.as_str(), "alice", "saved-pw").expect("save");
+    store
+        .write_login(origin.as_str(), "alice", "saved-pw")
+        .expect("save");
     let calls = broker.presence_calls();
-    let stale = [NewLogin { origin: &origin, username: "alice", password: "imported-pw" }];
+    let stale = [NewLogin {
+        origin: &origin,
+        username: "alice",
+        password: "imported-pw",
+    }];
     let counts = store.save_new_logins(&stale).expect("import");
     assert_eq!((counts.imported, counts.skipped_duplicates), (0, 1));
-    assert_eq!(broker.presence_calls(), calls, "nothing left to import asks for no presence");
+    assert_eq!(
+        broker.presence_calls(),
+        calls,
+        "nothing left to import asks for no presence"
+    );
     assert_eq!(store.list(None).len(), 1);
 }
 
@@ -162,9 +206,15 @@ impl OwnerTransport for Arc<SaveDuringReveal> {
     fn call(&self, method: &str, params: Value) -> Result<Value, VaultError> {
         let reply = self.broker.call(method, params);
         if method == "reveal" && !self.raced.swap(true, Ordering::SeqCst) {
-            let store = self.store.get().and_then(std::sync::Weak::upgrade).expect("store");
+            let store = self
+                .store
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .expect("store");
             let writing = store.is_writing();
-            let saver = std::thread::spawn(move || store.write_login("https://example.test", "alice", "new-pw"));
+            let saver = std::thread::spawn(move || {
+                store.write_login("https://example.test", "alice", "new-pw")
+            });
             if writing {
                 // Held off by the update: it runs once the update is done.
                 *self.saver.lock() = Some(saver);
@@ -185,31 +235,55 @@ fn an_update_does_not_write_back_a_password_a_save_stored_meanwhile() {
         raced: std::sync::atomic::AtomicBool::new(true),
         saver: parking_lot::Mutex::new(None),
     });
-    let store = Arc::new(super::unified::UnifiedStore::connect(Box::new(Arc::clone(&racing))).expect("store"));
-    racing.store.set(Arc::downgrade(&store)).expect("store set once");
-    let id = store.write_login("https://example.test", "alice", "old-pw").expect("save");
+    let store = Arc::new(
+        super::unified::UnifiedStore::connect(Box::new(Arc::clone(&racing))).expect("store"),
+    );
+    racing
+        .store
+        .set(Arc::downgrade(&store))
+        .expect("store set once");
+    let id = store
+        .write_login("https://example.test", "alice", "old-pw")
+        .expect("save");
     racing.raced.store(false, Ordering::SeqCst);
     // A rename that keeps the password reads it, then rewrites the whole item.
     store.update(&id, "alice", None).expect("update");
     if let Some(saver) = racing.saver.lock().take() {
         saver.join().expect("saver").expect("save");
     }
-    assert!(racing.raced.load(Ordering::SeqCst), "the update revealed the kept password");
+    assert!(
+        racing.raced.load(Ordering::SeqCst),
+        "the update revealed the kept password"
+    );
     let password = store.credential(&id).expect("credential").password;
-    assert_eq!(password.as_str(), "new-pw", "the newer save survives the update");
+    assert_eq!(
+        password.as_str(),
+        "new-pw",
+        "the newer save survives the update"
+    );
 }
 
 impl OwnerTransport for Arc<TestBroker> {
     fn call(&self, method: &str, params: Value) -> Result<Value, VaultError> {
-        let request = Envelope { id: "test".into(), method: method.into(), params };
+        let request = Envelope {
+            id: "test".into(),
+            method: method.into(),
+            params,
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("test runtime");
         runtime
-            .block_on(keyferryx_core::service::owner::dispatch_owner(&self.broker, &request))
+            .block_on(keyferryx_core::service::owner::dispatch_owner(
+                &self.broker,
+                &request,
+            ))
             .map_err(|error| {
-                wire_error(keyferryx_core::service::error_code(&error), error.to_string())
+                wire_error(
+                    keyferryx_core::service::error_code(&error),
+                    error.to_string(),
+                )
             })
     }
 }

@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TY
 use windows_sys::Win32::System::Ole::{
     CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_NONE, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
 };
-use windows_sys::Win32::UI::Shell::DragQueryFileW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Shell::DragQueryFileW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetPropW, GetWindowRect, IsWindowVisible,
 };
@@ -67,7 +67,12 @@ enum Drag {
     /// Chromium's own target handles it.
     Chromium,
     /// Files for the page; `entered` once the page got its dragEnter.
-    Files { tab: String, paths: Vec<String>, entered: bool, last: Option<(i32, i32)> },
+    Files {
+        tab: String,
+        paths: Vec<String>,
+        entered: bool,
+        last: Option<(i32, i32)>,
+    },
 }
 
 #[repr(C)]
@@ -115,12 +120,17 @@ pub(super) fn install(window: &Window) {
     })) as *mut c_void;
     let result = unsafe { RegisterDragDrop(hwnd, target) };
     if result != S_OK {
-        eprintln!("ferryx-engine: file drop: RegisterDragDrop failed ({result:#x}); Chromium's target restored");
+        eprintln!(
+            "ferryx-engine: file drop: RegisterDragDrop failed ({result:#x}); Chromium's target restored"
+        );
         if !inner.is_null() {
             unsafe { RegisterDragDrop(hwnd, inner) };
         }
     } else {
-        eprintln!("ferryx-engine: file drop: target on {hwnd:?} (Chromium's: {})", !inner.is_null());
+        eprintln!(
+            "ferryx-engine: file drop: target on {hwnd:?} (Chromium's: {})",
+            !inner.is_null()
+        );
     }
     // RegisterDragDrop holds its own reference.
     unsafe { release(target) };
@@ -130,10 +140,17 @@ unsafe fn this<'a>(object: *mut c_void) -> &'a Target {
     unsafe { &*(object as *const Target) }
 }
 
-unsafe extern "system" fn query_interface(object: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> Hr {
+unsafe extern "system" fn query_interface(
+    object: *mut c_void,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> Hr {
     let iid = unsafe { &*iid };
     let same = |other: &GUID| {
-        iid.data1 == other.data1 && iid.data2 == other.data2 && iid.data3 == other.data3 && iid.data4 == other.data4
+        iid.data1 == other.data1
+            && iid.data2 == other.data2
+            && iid.data3 == other.data3
+            && iid.data4 == other.data4
     };
     if same(&IID_IUnknown) || same(&IID_IDROPTARGET) {
         unsafe {
@@ -184,7 +201,8 @@ fn dropped_paths(data: *mut c_void) -> Vec<String> {
         .filter_map(|index| {
             let length = unsafe { DragQueryFileW(drop, index, std::ptr::null_mut(), 0) };
             let mut buffer = vec![0u16; length as usize + 1];
-            let copied = unsafe { DragQueryFileW(drop, index, buffer.as_mut_ptr(), buffer.len() as u32) };
+            let copied =
+                unsafe { DragQueryFileW(drop, index, buffer.as_mut_ptr(), buffer.len() as u32) };
             (copied > 0).then(|| String::from_utf16_lossy(&buffer[..copied as usize]))
         })
         .collect();
@@ -196,7 +214,11 @@ fn dropped_paths(data: *mut c_void) -> Vec<String> {
 fn tab_of(hwnd: HWND) -> Option<String> {
     TABS.with_borrow(|tabs| {
         tabs.iter()
-            .find(|(_, pane)| pane.window.as_ref().is_some_and(|window| platform::handle(window) as usize == hwnd as usize))
+            .find(|(_, pane)| {
+                pane.window
+                    .as_ref()
+                    .is_some_and(|window| platform::handle(window) as usize == hwnd as usize)
+            })
             .map(|(tab, _)| tab.clone())
     })
 }
@@ -222,9 +244,20 @@ unsafe extern "system" fn collect_page_window(window: HWND, found: LPARAM) -> BO
 fn page_point(tab: &str, hwnd: HWND, point: POINTL) -> Option<(i32, i32)> {
     let browser = TABS.with_borrow(|tabs| tabs.get(tab)?.surface.browser())?;
     let mut windows: Vec<HWND> = Vec::new();
-    unsafe { EnumChildWindows(hwnd, Some(collect_page_window), &mut windows as *mut Vec<HWND> as LPARAM) };
+    unsafe {
+        EnumChildWindows(
+            hwnd,
+            Some(collect_page_window),
+            &mut windows as *mut Vec<HWND> as LPARAM,
+        )
+    };
     let (page, rect) = windows.into_iter().find_map(|window| {
-        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
         let inside = unsafe { GetWindowRect(window, &mut rect) } != 0
             && point.x >= rect.left
             && point.x < rect.right
@@ -246,13 +279,19 @@ fn page_point(tab: &str, hwnd: HWND, point: POINTL) -> Option<(i32, i32)> {
 
 /// Sends one `Input.dispatchDragEvent` of `kind` to the tab's page.
 fn dispatch(tab: &str, kind: &str, (x, y): (i32, i32), paths: &[String]) -> bool {
-    let Some(host) = TABS.with_borrow(|tabs| tabs.get(tab).and_then(|pane| pane.surface.browser())).and_then(|browser| browser.host())
+    let Some(host) = TABS
+        .with_borrow(|tabs| tabs.get(tab).and_then(|pane| pane.surface.browser()))
+        .and_then(|browser| browser.host())
     else {
         return false;
     };
     let id = NEXT_ID.get();
     NEXT_ID.set(id.checked_add(1).unwrap_or(FIRST_ID));
-    let files = paths.iter().map(|path| json_string(path)).collect::<Vec<_>>().join(",");
+    let files = paths
+        .iter()
+        .map(|path| json_string(path))
+        .collect::<Vec<_>>()
+        .join(",");
     let message = format!(
         "{{\"id\":{id},\"method\":\"Input.dispatchDragEvent\",\"params\":{{\"type\":\"{kind}\",\"x\":{x},\"y\":{y},\
          \"data\":{{\"items\":[],\"files\":[{files}],\"dragOperationsMask\":1}}}}}}"
@@ -263,7 +302,15 @@ fn dispatch(tab: &str, kind: &str, (x, y): (i32, i32), paths: &[String]) -> bool
 /// Moves a files drag to `point`: dragEnter when the pointer first reaches the page, dragOver
 /// while it moves on it, dragCancel when it leaves for the toolbar. Returns the drop effect.
 fn track(drag: &mut Drag, hwnd: HWND, point: POINTL) -> u32 {
-    let Drag::Files { tab, paths, entered, last } = drag else { return DROPEFFECT_NONE };
+    let Drag::Files {
+        tab,
+        paths,
+        entered,
+        last,
+    } = drag
+    else {
+        return DROPEFFECT_NONE;
+    };
     let Some(at) = page_point(tab, hwnd, point) else {
         if *entered {
             dispatch(tab, "dragCancel", last.unwrap_or_default(), paths);
@@ -278,10 +325,20 @@ fn track(drag: &mut Drag, hwnd: HWND, point: POINTL) -> u32 {
         dispatch(tab, "dragOver", at, paths);
         *last = Some(at);
     }
-    if *entered { DROPEFFECT_COPY } else { DROPEFFECT_NONE }
+    if *entered {
+        DROPEFFECT_COPY
+    } else {
+        DROPEFFECT_NONE
+    }
 }
 
-unsafe extern "system" fn drag_enter(object: *mut c_void, data: *mut c_void, keys: u32, point: POINTL, effect: *mut u32) -> Hr {
+unsafe extern "system" fn drag_enter(
+    object: *mut c_void,
+    data: *mut c_void,
+    keys: u32,
+    point: POINTL,
+    effect: *mut u32,
+) -> Hr {
     let target = unsafe { this(object) };
     let paths = dropped_paths(data);
     let tab = (!paths.is_empty()).then(|| tab_of(target.hwnd)).flatten();
@@ -291,17 +348,40 @@ unsafe extern "system" fn drag_enter(object: *mut c_void, data: *mut c_void, key
             unsafe { *effect = DROPEFFECT_NONE };
             return S_OK;
         }
-        return unsafe { (vtbl::<DropTargetVtbl>(target.inner).drag_enter)(target.inner, data, keys, point, effect) };
+        return unsafe {
+            (vtbl::<DropTargetVtbl>(target.inner).drag_enter)(
+                target.inner,
+                data,
+                keys,
+                point,
+                effect,
+            )
+        };
     };
-    eprintln!("ferryx-engine: file drop {tab}: {} file(s) entered at ({}, {})", paths.len(), point.x, point.y);
-    let mut drag = Drag::Files { tab, paths, entered: false, last: None };
+    eprintln!(
+        "ferryx-engine: file drop {tab}: {} file(s) entered at ({}, {})",
+        paths.len(),
+        point.x,
+        point.y
+    );
+    let mut drag = Drag::Files {
+        tab,
+        paths,
+        entered: false,
+        last: None,
+    };
     let allowed = track(&mut drag, target.hwnd, point);
     target.drag.replace(drag);
     unsafe { *effect &= allowed };
     S_OK
 }
 
-unsafe extern "system" fn drag_over(object: *mut c_void, keys: u32, point: POINTL, effect: *mut u32) -> Hr {
+unsafe extern "system" fn drag_over(
+    object: *mut c_void,
+    keys: u32,
+    point: POINTL,
+    effect: *mut u32,
+) -> Hr {
     let target = unsafe { this(object) };
     // No borrow is held while Chromium's target runs: it can pump messages.
     let files = matches!(*target.drag.borrow(), Drag::Files { .. });
@@ -321,18 +401,31 @@ unsafe extern "system" fn drag_leave(object: *mut c_void) -> Hr {
     let target = unsafe { this(object) };
     let drag = target.drag.replace(Drag::None);
     match drag {
-        Drag::Files { tab, paths, entered, last } => {
+        Drag::Files {
+            tab,
+            paths,
+            entered,
+            last,
+        } => {
             if entered {
                 dispatch(&tab, "dragCancel", last.unwrap_or_default(), &paths);
             }
             S_OK
         }
-        Drag::Chromium if !target.inner.is_null() => unsafe { (vtbl::<DropTargetVtbl>(target.inner).drag_leave)(target.inner) },
+        Drag::Chromium if !target.inner.is_null() => unsafe {
+            (vtbl::<DropTargetVtbl>(target.inner).drag_leave)(target.inner)
+        },
         _ => S_OK,
     }
 }
 
-unsafe extern "system" fn on_drop(object: *mut c_void, data: *mut c_void, keys: u32, point: POINTL, effect: *mut u32) -> Hr {
+unsafe extern "system" fn on_drop(
+    object: *mut c_void,
+    data: *mut c_void,
+    keys: u32,
+    point: POINTL,
+    effect: *mut u32,
+) -> Hr {
     let target = unsafe { this(object) };
     let mut drag = target.drag.replace(Drag::None);
     if !matches!(drag, Drag::Files { .. }) {
@@ -340,15 +433,28 @@ unsafe extern "system" fn on_drop(object: *mut c_void, data: *mut c_void, keys: 
             unsafe { *effect = DROPEFFECT_NONE };
             return S_OK;
         }
-        return unsafe { (vtbl::<DropTargetVtbl>(target.inner).drop)(target.inner, data, keys, point, effect) };
+        return unsafe {
+            (vtbl::<DropTargetVtbl>(target.inner).drop)(target.inner, data, keys, point, effect)
+        };
     }
     let allowed = track(&mut drag, target.hwnd, point);
-    let Drag::Files { tab, paths, entered, last } = &drag else { return S_OK };
+    let Drag::Files {
+        tab,
+        paths,
+        entered,
+        last,
+    } = &drag
+    else {
+        return S_OK;
+    };
     // A dragOver right before the drop, as a page sees from a real drag: Blink drops only on a
     // target whose last dragover accepted it.
     let at = last.unwrap_or_default();
     let sent = *entered && dispatch(tab, "dragOver", at, paths) && dispatch(tab, "drop", at, paths);
-    eprintln!("ferryx-engine: file drop {tab}: dropped at ({}, {}), page point {last:?}, sent {sent}", point.x, point.y);
+    eprintln!(
+        "ferryx-engine: file drop {tab}: dropped at ({}, {}), page point {last:?}, sent {sent}",
+        point.x, point.y
+    );
     unsafe { *effect &= if sent { allowed } else { DROPEFFECT_NONE } };
     S_OK
 }

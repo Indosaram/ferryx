@@ -41,7 +41,8 @@ async fn store() -> Result<&'static Arc<StructuredChatStore>, StructuredChatErro
     // Both surfaces share one store per process; the gateway opens it on its first route and
     // the GUI opens it here on its first command. `open` replays any journals, so sessions a
     // previous process owned come back as `ended` and resume on the next turn.
-    static STORE: tokio::sync::OnceCell<Arc<StructuredChatStore>> = tokio::sync::OnceCell::const_new();
+    static STORE: tokio::sync::OnceCell<Arc<StructuredChatStore>> =
+        tokio::sync::OnceCell::const_new();
     STORE.get_or_try_init(StructuredChatStore::open).await
 }
 
@@ -64,12 +65,25 @@ pub async fn cmd_structured_chat(
         "listSessions" => Ok(serde_json::json!({ "sessions": store.list_sessions().await })),
         "turn" => {
             let body: TurnBody = parse_body(request.body)?;
-            to_ok(store.start_turn(session_id, &body).await.map(|seq| serde_json::json!({ "seq": seq })))
+            to_ok(
+                store
+                    .start_turn(session_id, &body)
+                    .await
+                    .map(|seq| serde_json::json!({ "seq": seq })),
+            )
         }
         "history" => {
             let query = crate::structured_chat::store::HistoryQuery {
-                after: request.body.as_ref().and_then(|b| b.get("after")).and_then(Value::as_u64),
-                before: request.body.as_ref().and_then(|b| b.get("before")).and_then(Value::as_u64),
+                after: request
+                    .body
+                    .as_ref()
+                    .and_then(|b| b.get("after"))
+                    .and_then(Value::as_u64),
+                before: request
+                    .body
+                    .as_ref()
+                    .and_then(|b| b.get("before"))
+                    .and_then(Value::as_u64),
                 limit: request
                     .body
                     .as_ref()
@@ -83,12 +97,27 @@ pub async fn cmd_structured_chat(
             }))
         }
         "events" => {
-            let after = request.body.as_ref().and_then(|b| b.get("after")).and_then(Value::as_u64).unwrap_or(0);
-            to_ok(store.wait_for_events(session_id, after).await.map(|parts| serde_json::json!({ "parts": parts })))
+            let after = request
+                .body
+                .as_ref()
+                .and_then(|b| b.get("after"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            to_ok(
+                store
+                    .wait_for_events(session_id, after)
+                    .await
+                    .map(|parts| serde_json::json!({ "parts": parts })),
+            )
         }
         "steer" => {
             let body: SteerBody = parse_body(request.body)?;
-            to_ok(store.steer(session_id, &body).await.map(|seq| serde_json::json!({ "seq": seq })))
+            to_ok(
+                store
+                    .steer(session_id, &body)
+                    .await
+                    .map(|seq| serde_json::json!({ "seq": seq })),
+            )
         }
         "interrupt" => to_ok(ok_after(store.interrupt(session_id).await)),
         "rollback" => {
@@ -109,7 +138,9 @@ pub async fn cmd_structured_chat(
             let body: ApprovalBody = parse_body(request.body)?;
             let request_id = request_id.unwrap_or_default();
             to_ok(ok_after(
-                store.answer_approval(session_id, &request_id, body.decision).await,
+                store
+                    .answer_approval(session_id, &request_id, body.decision)
+                    .await,
             ))
         }
         "settings" => {
@@ -117,9 +148,12 @@ pub async fn cmd_structured_chat(
             to_ok(store.update_settings(session_id, &body).await)
         }
         "capabilities" => to_ok(store.capabilities(session_id).await),
-        "clear" => {
-            to_ok(store.clear(session_id).await.map(|seq| serde_json::json!({ "seq": seq })))
-        }
+        "clear" => to_ok(
+            store
+                .clear(session_id)
+                .await
+                .map(|seq| serde_json::json!({ "seq": seq })),
+        ),
         "compact" => {
             let body: CompactBody = request
                 .body
@@ -149,7 +183,9 @@ pub async fn cmd_structured_chat(
                 .to_owned();
             let body: ExtensionUiResponseBody = parse_body(request.body)?;
             to_ok(ok_after(
-                store.answer_extension_ui(session_id, &request_id, body).await,
+                store
+                    .answer_extension_ui(session_id, &request_id, body)
+                    .await,
             ))
         }
         "tree" => to_ok(store.tree(session_id).await),
@@ -186,12 +222,18 @@ pub async fn cmd_structured_chat(
                 .and_then(|b| b.get("contentIndex"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as u32;
-            to_ok(store.get_media(session_id, &tool_call_id, content_index).await)
+            to_ok(
+                store
+                    .get_media(session_id, &tool_call_id, content_index)
+                    .await,
+            )
         }
         "clearQueue" => to_ok(ok_after(store.clear_queue(session_id).await)),
         "modelPreferences" => {
             let body: ModelPreferencesBody = parse_body(request.body)?;
-            to_ok(ok_after(store.set_model_preferences(session_id, &body).await))
+            to_ok(ok_after(
+                store.set_model_preferences(session_id, &body).await,
+            ))
         }
         "closeSession" => to_ok(ok_after(store.close_session(session_id).await)),
         other => Err(crate::ipc::IpcError::new(
@@ -201,7 +243,9 @@ pub async fn cmd_structured_chat(
     }
 }
 
-fn parse_body<B: serde::de::DeserializeOwned>(body: Option<Value>) -> Result<B, crate::ipc::IpcError> {
+fn parse_body<B: serde::de::DeserializeOwned>(
+    body: Option<Value>,
+) -> Result<B, crate::ipc::IpcError> {
     serde_json::from_value(body.unwrap_or(Value::Null)).map_err(|error| {
         crate::ipc::IpcError::new(
             crate::ipc::IpcErrorCode::InvalidArgument,
@@ -214,9 +258,7 @@ fn ok_after(result: Result<(), StructuredChatError>) -> Result<Value, Structured
     result.map(|_| serde_json::json!({ "ok": true }))
 }
 
-fn to_ok<T: serde::Serialize>(
-    result: Result<T, StructuredChatError>,
-) -> Result<Value, IpcError> {
+fn to_ok<T: serde::Serialize>(result: Result<T, StructuredChatError>) -> Result<Value, IpcError> {
     result
         .and_then(|value| {
             serde_json::to_value(value)

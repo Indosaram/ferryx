@@ -209,7 +209,12 @@ pub(super) fn head_branch(worktree: &Path, git_dir: &Path) -> Option<String> {
 }
 
 pub(super) fn parse_gitdir(dir: &Path, marker: &str) -> Option<PathBuf> {
-    let target = marker.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+    let target = marker
+        .lines()
+        .next()?
+        .trim()
+        .strip_prefix("gitdir:")?
+        .trim();
     if target.is_empty() || target.chars().any(char::is_control) {
         return None;
     }
@@ -341,7 +346,9 @@ pub(super) fn walk(
             }
             let Ok(child) = child else { continue };
             // DirEntry::file_type never traverses a symlink (or Windows junction).
-            let Ok(kind) = child.file_type() else { continue };
+            let Ok(kind) = child.file_type() else {
+                continue;
+            };
             if kind.is_symlink() || !kind.is_dir() {
                 continue;
             }
@@ -470,16 +477,16 @@ pub(crate) async fn repositories(
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
-        return Err(super::server::machine_error(
-            StatusCode::FORBIDDEN,
-            "MACHINE_ACCESS_REQUIRED",
-        ).into());
+        return Err(
+            super::server::machine_error(StatusCode::FORBIDDEN, "MACHINE_ACCESS_REQUIRED").into(),
+        );
     }
     if state.machine_services.is_none() {
         return Err(super::server::machine_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "MACHINE_SERVICE_UNAVAILABLE",
-        ).into());
+        )
+        .into());
     }
     let mut revoked = state
         .auth_manager
@@ -511,10 +518,7 @@ pub(crate) async fn repositories(
         result = tokio::time::timeout_at(deadline, work) => result.map_err(|_| fs_response(FsError::Timeout))?.map_err(|_| fs_response(FsError::Unavailable))?.map_err(fs_response)?,
     };
     if *revoked.borrow() {
-        return Err(super::server::machine_error(
-            StatusCode::UNAUTHORIZED,
-            "UNAUTHORIZED",
-        ).into());
+        return Err(super::server::machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
     }
     if tokio::time::Instant::now() >= deadline {
         return Err(fs_response(FsError::Timeout).into());

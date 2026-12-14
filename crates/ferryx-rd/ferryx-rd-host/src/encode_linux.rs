@@ -446,8 +446,24 @@ impl LinuxVideoEncoder {
             let parallel = height >= NV12_PARALLEL_MIN_ROWS;
             let y_stride = software.stride(0);
             let uv_stride = software.stride(1);
-            bgra_to_luma(bgra, stride, width, height, software.data_mut(0), y_stride, parallel);
-            bgra_to_chroma(bgra, stride, width, height, software.data_mut(1), uv_stride, parallel);
+            bgra_to_luma(
+                bgra,
+                stride,
+                width,
+                height,
+                software.data_mut(0),
+                y_stride,
+                parallel,
+            );
+            bgra_to_chroma(
+                bgra,
+                stride,
+                width,
+                height,
+                software.data_mut(1),
+                uv_stride,
+                parallel,
+            );
         } else {
             // For the OpenH264 software fallback (YUV420P)
             let source = &mut self.open.source;
@@ -677,21 +693,27 @@ fn bgra_to_chroma(
     uv_stride: usize,
     parallel: bool,
 ) {
-    for_row_bands(dst_uv, uv_stride, height / 2, parallel, |band, first, count| {
-        for row in 0..count {
-            let y = (first + row) * 2;
-            let s_row = &bgra[y * stride..y * stride + width * 4];
-            let next_row = &bgra[(y + 1) * stride..(y + 1) * stride + width * 4];
-            let duv_row = &mut band[row * uv_stride..row * uv_stride + width];
-            for x in (0..width).step_by(2) {
-                let p0 = x * 4;
-                let p1 = (x + 1) * 4;
-                let [u, v] = chroma_2x2(&s_row[p0..p1 + 4], &next_row[p0..p1 + 4]);
-                duv_row[x] = u;
-                duv_row[x + 1] = v;
+    for_row_bands(
+        dst_uv,
+        uv_stride,
+        height / 2,
+        parallel,
+        |band, first, count| {
+            for row in 0..count {
+                let y = (first + row) * 2;
+                let s_row = &bgra[y * stride..y * stride + width * 4];
+                let next_row = &bgra[(y + 1) * stride..(y + 1) * stride + width * 4];
+                let duv_row = &mut band[row * uv_stride..row * uv_stride + width];
+                for x in (0..width).step_by(2) {
+                    let p0 = x * 4;
+                    let p1 = (x + 1) * 4;
+                    let [u, v] = chroma_2x2(&s_row[p0..p1 + 4], &next_row[p0..p1 + 4]);
+                    duv_row[x] = u;
+                    duv_row[x + 1] = v;
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 fn chroma_2x2(top: &[u8], bottom: &[u8]) -> [u8; 2] {
@@ -1063,7 +1085,15 @@ mod tests {
             let mut luma = vec![0_u8; y_stride * height];
             let mut chroma = vec![0_u8; uv_stride * (height / 2)];
             bgra_to_luma(&bgra, stride, width, height, &mut luma, y_stride, parallel);
-            bgra_to_chroma(&bgra, stride, width, height, &mut chroma, uv_stride, parallel);
+            bgra_to_chroma(
+                &bgra,
+                stride,
+                width,
+                height,
+                &mut chroma,
+                uv_stride,
+                parallel,
+            );
             (luma, chroma)
         };
         assert!(height >= NV12_PARALLEL_MIN_ROWS);

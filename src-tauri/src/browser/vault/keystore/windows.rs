@@ -21,7 +21,9 @@ pub(super) struct Dpapi {
 
 impl Dpapi {
     pub(super) fn new(dir: &Path) -> Self {
-        Self { dir: dir.to_path_buf() }
+        Self {
+            dir: dir.to_path_buf(),
+        }
     }
 
     fn path(&self, account: &str) -> PathBuf {
@@ -30,7 +32,10 @@ impl Dpapi {
 }
 
 fn blob(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
-    CRYPT_INTEGER_BLOB { cbData: bytes.len() as u32, pbData: bytes.as_ptr().cast_mut() }
+    CRYPT_INTEGER_BLOB {
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_ptr().cast_mut(),
+    }
 }
 
 /// Copies, wipes and frees a blob DPAPI allocated.
@@ -53,7 +58,10 @@ fn take(out: CRYPT_INTEGER_BLOB) -> Zeroizing<Vec<u8>> {
 fn protect(secret: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
     let input = blob(secret);
     let entropy = blob(ENTROPY);
-    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    let mut out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
     // SAFETY: every pointer is valid for the call; DPAPI only reads the inputs.
     let ok = unsafe {
         CryptProtectData(
@@ -78,7 +86,10 @@ fn protect(secret: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
 fn unprotect(protected: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
     let input = blob(protected);
     let entropy = blob(ENTROPY);
-    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    let mut out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
     // SAFETY: every pointer is valid for the call; DPAPI only reads the inputs.
     let ok = unsafe {
         CryptUnprotectData(
@@ -115,7 +126,8 @@ impl KeyStore for Dpapi {
 
     fn store(&self, account: &str, secret: &[u8]) -> Result<(), KeystoreError> {
         let protected = protect(secret)?;
-        std::fs::create_dir_all(&self.dir).map_err(|error| KeystoreError::Failed(error.to_string()))?;
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|error| KeystoreError::Failed(error.to_string()))?;
         let path = self.path(account);
         let staging = path.with_extension("dpapi.tmp");
         write_durably(&path, &staging, &protected)

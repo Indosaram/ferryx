@@ -20,7 +20,9 @@ use super::store::{VaultError, VaultStore};
 pub enum AgentFillError {
     #[error("lease purpose is not browser fill")]
     WrongPurpose,
-    #[error("page origin does not match lease or credential origin (expected {expected}, got {actual})")]
+    #[error(
+        "page origin does not match lease or credential origin (expected {expected}, got {actual})"
+    )]
     OriginMismatch { expected: String, actual: String },
     #[error("this controller holds an eval grant on this origin, so a credential could be read back after filling; revoke the eval grant to use the vault")]
     EvalBlocksVault,
@@ -132,18 +134,21 @@ pub fn browser_fill_login(
         _ => return Err(AgentFillError::WrongPurpose),
     };
 
-    if ctx.authority.eval_blocks_vault(ctx.controller, ctx.page_url)
-        || ctx.authority.eval_blocks_vault(ctx.controller, lease_origin_raw)
+    if ctx
+        .authority
+        .eval_blocks_vault(ctx.controller, ctx.page_url)
+        || ctx
+            .authority
+            .eval_blocks_vault(ctx.controller, lease_origin_raw)
     {
         return Err(AgentFillError::EvalBlocksVault);
     }
 
-    let lease_origin = canonicalize_origin(lease_origin_raw).map_err(|_| {
-        AgentFillError::OriginMismatch {
+    let lease_origin =
+        canonicalize_origin(lease_origin_raw).map_err(|_| AgentFillError::OriginMismatch {
             expected: lease_origin_raw.to_owned(),
             actual: ctx.page_url.to_owned(),
-        }
-    })?;
+        })?;
     let page_origin = origin_of_page(ctx.page_url).map_err(|_| AgentFillError::OriginMismatch {
         expected: lease_origin.as_str().to_owned(),
         actual: ctx.page_url.to_owned(),

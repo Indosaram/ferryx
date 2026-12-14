@@ -6,7 +6,11 @@
 pub fn suggest_url(engine: &str, query: &str) -> Option<String> {
     let (base, key, extra): (&str, &str, &[(&str, &str)]) = match engine {
         "duckduckgo" => ("https://duckduckgo.com/ac/", "q", &[("type", "list")]),
-        "google" => ("https://suggestqueries.google.com/complete/search", "q", &[("client", "firefox")]),
+        "google" => (
+            "https://suggestqueries.google.com/complete/search",
+            "q",
+            &[("client", "firefox")],
+        ),
         "bing" => ("https://api.bing.com/osjson.aspx", "query", &[]),
         "brave" => ("https://search.brave.com/api/suggest", "q", &[]),
         _ => return None,

@@ -222,12 +222,14 @@ impl GpuContext {
         // Lock before OnceLock init so a waiter never holds the OnceLock while
         // blocked on the lifecycle lock (that deadlocks against the inverse order).
         let _guard = INSTANCE_LIFECYCLE.lock();
-        INSTANCE.get_or_init(|| {
-            wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::all(),
-                ..wgpu::InstanceDescriptor::new_without_display_handle()
+        INSTANCE
+            .get_or_init(|| {
+                wgpu::Instance::new(wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::all(),
+                    ..wgpu::InstanceDescriptor::new_without_display_handle()
+                })
             })
-        }).clone()
+            .clone()
     }
 
     pub(crate) fn shared_surface_context() -> Result<Self, NativeTerminalError> {
@@ -449,7 +451,10 @@ mod tests {
         let error = presentable_surface_format(&[], &software_adapter_info())
             .expect_err("a surface with no formats can never present");
 
-        assert!(matches!(error, NativeTerminalError::GpuSurfaceUnsupported(_)));
+        assert!(matches!(
+            error,
+            NativeTerminalError::GpuSurfaceUnsupported(_)
+        ));
         assert!(error
             .to_string()
             .contains("Surface does not support standard 8-bit RGBA/BGRA formats"));

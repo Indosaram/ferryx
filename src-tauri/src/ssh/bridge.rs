@@ -16,16 +16,16 @@ use base64::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::pin::Pin;
 #[cfg(windows)]
 use std::ffi::OsString;
+#[cfg(unix)]
+use std::os::unix::io::RawFd;
+use std::path::PathBuf;
+use std::pin::Pin;
 #[cfg(test)]
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(unix)]
-use std::os::unix::io::RawFd;
 #[cfg(not(unix))]
 pub type RawFd = i32;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
@@ -412,7 +412,15 @@ async fn open_dual_handshaked(
     host: &SshHost,
     env: &RemoteEnvironment,
     location: &HelperLocation,
-) -> Result<(BridgeConnection, HandshakeResult, BridgeConnection, HandshakeResult), BridgeError> {
+) -> Result<
+    (
+        BridgeConnection,
+        HandshakeResult,
+        BridgeConnection,
+        HandshakeResult,
+    ),
+    BridgeError,
+> {
     let mut control = BridgeConnection::spawn(host, env, location).await?;
     let handshake = match control.handshake().await {
         Ok(handshake) => handshake,
@@ -556,7 +564,10 @@ pub fn dup_fd(fd: std::os::unix::io::RawFd) -> Result<std::os::unix::io::RawFd, 
 
 #[cfg(not(unix))]
 pub fn dup_fd(_fd: i32) -> Result<i32, std::io::Error> {
-    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Unix only"))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Unix only",
+    ))
 }
 
 /// Underlying stream for BridgeConnection BufReader that can supply captured
@@ -1138,7 +1149,12 @@ impl BridgeConnection {
             crate::ssh::password::environment(&plan.args)
                 .map_err(|e| BridgeError::ProcessSpawn(e.message))?
                 .into_iter()
-                .map(|(k, v)| (std::ffi::OsString::from(k), Some(std::ffi::OsString::from(v))))
+                .map(|(k, v)| {
+                    (
+                        std::ffi::OsString::from(k),
+                        Some(std::ffi::OsString::from(v)),
+                    )
+                })
                 .collect();
         let program = plan.program.clone();
         let args = plan.args.clone();
@@ -1147,7 +1163,9 @@ impl BridgeConnection {
         })
         .await
         .map_err(|e| BridgeError::ProcessSpawn(format!("SSH mux supervisor task failed: {e}")))?
-        .map_err(|e| BridgeError::ProcessSpawn(format!("Failed to start supervised SSH transport: {e}")))?;
+        .map_err(|e| {
+            BridgeError::ProcessSpawn(format!("Failed to start supervised SSH transport: {e}"))
+        })?;
         let owner = transport_unix::Owner::from_mux(handle).map_err(|e| {
             BridgeError::ProcessSpawn(format!("Failed to wrap mux supervisor handle: {e}"))
         })?;
@@ -1467,15 +1485,16 @@ impl BridgeConnection {
                 let _ = self.close().await;
                 return Err(match e {
                     BridgeError::Io(_) if !stderr.is_empty() || exit_code.is_some() => {
-                        BridgeError::ProcessExited { code: exit_code, stderr }
+                        BridgeError::ProcessExited {
+                            code: exit_code,
+                            stderr,
+                        }
                     }
-                    BridgeError::Timeout(msg) => {
-                        BridgeError::Timeout(format!(
-                            "{msg} [ssh_pid={pid:?}, exit_code={exit_code:?}, stderr_bytes={}: {:?}]",
-                            stderr.len(),
-                            stderr
-                        ))
-                    }
+                    BridgeError::Timeout(msg) => BridgeError::Timeout(format!(
+                        "{msg} [ssh_pid={pid:?}, exit_code={exit_code:?}, stderr_bytes={}: {:?}]",
+                        stderr.len(),
+                        stderr
+                    )),
                     other => other,
                 });
             }
@@ -1725,9 +1744,9 @@ impl BridgeConnection {
 
         // Flush BufWriter
         if let Some(w) = self.writer.as_mut() {
-            w.flush()
-                .await
-                .map_err(|e| BridgeError::NotTransferable(format!("Failed to flush writer: {e}")))?;
+            w.flush().await.map_err(|e| {
+                BridgeError::NotTransferable(format!("Failed to flush writer: {e}"))
+            })?;
             if !w.buffer().is_empty() {
                 return Err(BridgeError::NotTransferable(
                     "Writer buffer contains unsent bytes".into(),
@@ -1946,7 +1965,8 @@ impl BridgeConnection {
                 BridgeReaderStream::Child(BridgeStdoutStream::Child(tokio_stdout))
             } else {
                 BridgeReaderStream::Prefetched(
-                    std::io::Cursor::new(state.prefetch).chain(BridgeStdoutStream::Child(tokio_stdout)),
+                    std::io::Cursor::new(state.prefetch)
+                        .chain(BridgeStdoutStream::Child(tokio_stdout)),
                 )
             };
 
@@ -2925,7 +2945,8 @@ mod transfer_tests {
 
             let mut buf = [0u16; 1024];
             let mut size = buf.len() as u32;
-            let ok = unsafe { QueryFullProcessImageNameW(guard.handle, 0, buf.as_mut_ptr(), &mut size) };
+            let ok =
+                unsafe { QueryFullProcessImageNameW(guard.handle, 0, buf.as_mut_ptr(), &mut size) };
             assert_ne!(ok, 0, "QueryFullProcessImageNameW failed for PID {pid}");
             let image_name = String::from_utf16_lossy(&buf[..size as usize]);
             assert!(
@@ -2975,8 +2996,13 @@ mod transfer_tests {
 
             let mut buf = [0u16; 1024];
             let mut size = buf.len() as u32;
-            let ok = unsafe { QueryFullProcessImageNameW(self.handle, 0, buf.as_mut_ptr(), &mut size) };
-            assert_ne!(ok, 0, "QueryFullProcessImageNameW failed before terminate for PID {}", self.pid);
+            let ok =
+                unsafe { QueryFullProcessImageNameW(self.handle, 0, buf.as_mut_ptr(), &mut size) };
+            assert_ne!(
+                ok, 0,
+                "QueryFullProcessImageNameW failed before terminate for PID {}",
+                self.pid
+            );
             let image_name = String::from_utf16_lossy(&buf[..size as usize]);
             assert!(
                 image_name.eq_ignore_ascii_case(&self.expected_exe_path),
@@ -2987,7 +3013,11 @@ mod transfer_tests {
             let term_ok = unsafe { TerminateProcess(self.handle, 1) };
             assert_ne!(term_ok, 0, "TerminateProcess failed for PID {}", self.pid);
             let wait_res = unsafe { WaitForSingleObject(self.handle, 5000) };
-            assert_eq!(wait_res, WAIT_OBJECT_0, "WaitForSingleObject timed out (result: {wait_res}) for PID {}", self.pid);
+            assert_eq!(
+                wait_res, WAIT_OBJECT_0,
+                "WaitForSingleObject timed out (result: {wait_res}) for PID {}",
+                self.pid
+            );
             let close_ok = unsafe { CloseHandle(self.handle) };
             assert_ne!(close_ok, 0, "CloseHandle failed for PID {}", self.pid);
             self.handle = std::ptr::null_mut();
@@ -3015,7 +3045,9 @@ mod transfer_tests {
                 if self.verified {
                     let mut buf = [0u16; 1024];
                     let mut size = buf.len() as u32;
-                    let ok = unsafe { QueryFullProcessImageNameW(self.handle, 0, buf.as_mut_ptr(), &mut size) };
+                    let ok = unsafe {
+                        QueryFullProcessImageNameW(self.handle, 0, buf.as_mut_ptr(), &mut size)
+                    };
                     if ok == 0 {
                         eprintln!("[OwnedProcessGuard::drop] QueryFullProcessImageNameW failed for PID {}", self.pid);
                     } else {
@@ -3028,7 +3060,10 @@ mod transfer_tests {
                         } else {
                             let term_ok = unsafe { TerminateProcess(self.handle, 1) };
                             if term_ok == 0 {
-                                eprintln!("[OwnedProcessGuard::drop] TerminateProcess failed for PID {}", self.pid);
+                                eprintln!(
+                                    "[OwnedProcessGuard::drop] TerminateProcess failed for PID {}",
+                                    self.pid
+                                );
                             } else {
                                 let wait_res = unsafe { WaitForSingleObject(self.handle, 5000) };
                                 if wait_res != WAIT_OBJECT_0 {
@@ -3043,7 +3078,10 @@ mod transfer_tests {
                 }
                 let close_ok = unsafe { CloseHandle(self.handle) };
                 if close_ok == 0 {
-                    eprintln!("[OwnedProcessGuard::drop] CloseHandle failed for PID {}", self.pid);
+                    eprintln!(
+                        "[OwnedProcessGuard::drop] CloseHandle failed for PID {}",
+                        self.pid
+                    );
                 }
                 self.handle = std::ptr::null_mut();
             }
@@ -3155,7 +3193,9 @@ mod transfer_tests {
             match conn.export_transfer_state() {
                 Err(BridgeError::NotTransferable(_)) => {}
                 Err(other) => panic!("Expected NotTransferable error on Windows, got: {other:?}"),
-                Ok(_) => panic!("Expected export_transfer_state to fail on Windows, but it succeeded"),
+                Ok(_) => {
+                    panic!("Expected export_transfer_state to fail on Windows, but it succeeded")
+                }
             }
 
             let dummy_state = BridgeConnectionTransferState {
@@ -3169,7 +3209,9 @@ mod transfer_tests {
             match BridgeConnection::from_transfer_state(dummy_state) {
                 Err(BridgeError::NotTransferable(_)) => {}
                 Err(other) => panic!("Expected NotTransferable error on Windows, got: {other:?}"),
-                Ok(_) => panic!("Expected from_transfer_state to fail on Windows, but it succeeded"),
+                Ok(_) => {
+                    panic!("Expected from_transfer_state to fail on Windows, but it succeeded")
+                }
             }
 
             // Detach without kill
@@ -3198,14 +3240,18 @@ mod transfer_tests {
         match conn.pause_for_transfer().await {
             Err(BridgeError::NotTransferable(_)) => {}
             Err(other) => panic!("Expected NotTransferable error, got: {other:?}"),
-            Ok(_) => panic!("Expected pause_for_transfer to fail on poisoned connection, but it succeeded"),
+            Ok(_) => panic!(
+                "Expected pause_for_transfer to fail on poisoned connection, but it succeeded"
+            ),
         }
 
         // Export must fail
         match conn.export_transfer_state() {
             Err(BridgeError::NotTransferable(_)) => {}
             Err(other) => panic!("Expected NotTransferable error, got: {other:?}"),
-            Ok(_) => panic!("Expected export_transfer_state to fail on poisoned connection, but it succeeded"),
+            Ok(_) => panic!(
+                "Expected export_transfer_state to fail on poisoned connection, but it succeeded"
+            ),
         }
 
         conn.detach_without_kill();
@@ -3243,7 +3289,9 @@ mod transfer_tests {
             match conn.export_transfer_state() {
                 Err(BridgeError::NotTransferable(_)) => {}
                 Err(other) => panic!("Expected NotTransferable error on Windows, got: {other:?}"),
-                Ok(_) => panic!("Expected export_transfer_state to fail on Windows, but it succeeded"),
+                Ok(_) => {
+                    panic!("Expected export_transfer_state to fail on Windows, but it succeeded")
+                }
             }
         }
 
@@ -3304,7 +3352,10 @@ mod transfer_tests {
         };
 
         // Pause for transfer
-        client.pause_for_transfer().await.expect("pause_for_transfer");
+        client
+            .pause_for_transfer()
+            .await
+            .expect("pause_for_transfer");
 
         #[cfg(unix)]
         {
@@ -3327,7 +3378,8 @@ mod transfer_tests {
             assert_eq!(unsafe { libc::kill(r_pid as i32, 0) }, 0);
 
             // Reconstruct client from state
-            let imported = SshBridgeClient::from_transfer_state(state).expect("from_transfer_state");
+            let imported =
+                SshBridgeClient::from_transfer_state(state).expect("from_transfer_state");
             assert_eq!(imported.host_id(), "test-host-id");
             assert_eq!(imported.owner_id(), "test-owner-id");
             assert_eq!(imported.epoch(), Epoch(12345));
@@ -3345,7 +3397,9 @@ mod transfer_tests {
             match client.export_transfer_state().await {
                 Err(BridgeError::NotTransferable(_)) => {}
                 Err(other) => panic!("Expected NotTransferable error on Windows, got: {other:?}"),
-                Ok(_) => panic!("Expected export_transfer_state to fail on Windows, but it succeeded"),
+                Ok(_) => {
+                    panic!("Expected export_transfer_state to fail on Windows, but it succeeded")
+                }
             }
 
             let dummy_state = SshBridgeTransferState {
@@ -3373,7 +3427,9 @@ mod transfer_tests {
             match SshBridgeClient::from_transfer_state(dummy_state) {
                 Err(BridgeError::NotTransferable(_)) => {}
                 Err(other) => panic!("Expected NotTransferable error on Windows, got: {other:?}"),
-                Ok(_) => panic!("Expected from_transfer_state to fail on Windows, but it succeeded"),
+                Ok(_) => {
+                    panic!("Expected from_transfer_state to fail on Windows, but it succeeded")
+                }
             }
 
             // Detach without kill

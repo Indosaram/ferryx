@@ -25,7 +25,9 @@ pub struct ManualSshTarget {
 const FLAGS_KEPT: &[char] = &['4', '6', 'A', 'a', 'C', 'K', 'k', 'X', 'x', 'Y', 'q', 'v'];
 const FLAGS_IGNORED: &[char] = &['t', 'T', 'n', 'e'];
 const FLAGS_REJECTED: &[char] = &['N', 'f', 's', 'G', 'V', 'M', 'W', 'O', 'Q'];
-const VALUES_KEPT: &[char] = &['b', 'B', 'c', 'F', 'i', 'I', 'J', 'l', 'm', 'o', 'p', 'P', 'S'];
+const VALUES_KEPT: &[char] = &[
+    'b', 'B', 'c', 'F', 'i', 'I', 'J', 'l', 'm', 'o', 'p', 'P', 'S',
+];
 const VALUES_DROPPED: &[char] = &['D', 'E', 'L', 'R', 'w', 'e'];
 /// Forwarding and log flags must not replay onto a probe; paths get resolved against cwd.
 const PATH_VALUES: &[char] = &['F', 'i', 'S'];
@@ -45,7 +47,10 @@ fn rejected_option(value: &str) -> bool {
 /// Parses real argv with OpenSSH's rules (options may follow the destination; `--` ends them).
 /// A trailing remote command means the pane is not an interactive login shell.
 pub fn parse_argv(argv: &[String], cwd: Option<&str>) -> Result<ManualSshTarget, IpcError> {
-    let program = argv.first().cloned().ok_or_else(|| unsupported("Empty SSH argv"))?;
+    let program = argv
+        .first()
+        .cloned()
+        .ok_or_else(|| unsupported("Empty SSH argv"))?;
     let mut options = Vec::new();
     let mut destination: Option<String> = None;
     let mut index = 1;
@@ -62,7 +67,9 @@ pub fn parse_argv(argv: &[String], cwd: Option<&str>) -> Result<ManualSshTarget,
                 destination = Some(arg.clone());
                 continue;
             }
-            return Err(unsupported("SSH was started with a remote command, not an interactive shell"));
+            return Err(unsupported(
+                "SSH was started with a remote command, not an interactive shell",
+            ));
         }
         let chars: Vec<char> = arg[1..].chars().collect();
         let mut at = 0;
@@ -70,7 +77,9 @@ pub fn parse_argv(argv: &[String], cwd: Option<&str>) -> Result<ManualSshTarget,
             let flag = chars[at];
             at += 1;
             if FLAGS_REJECTED.contains(&flag) {
-                return Err(unsupported(format!("SSH option -{flag} is not an interactive session")));
+                return Err(unsupported(format!(
+                    "SSH option -{flag} is not an interactive session"
+                )));
             }
             if FLAGS_KEPT.contains(&flag) {
                 options.push(format!("-{flag}"));
@@ -91,7 +100,9 @@ pub fn parse_argv(argv: &[String], cwd: Option<&str>) -> Result<ManualSshTarget,
                 at = chars.len();
                 v
             } else {
-                let v = argv.get(index).cloned().ok_or_else(|| unsupported(format!("SSH option -{flag} is missing its value")))?;
+                let v = argv.get(index).cloned().ok_or_else(|| {
+                    unsupported(format!("SSH option -{flag} is missing its value"))
+                })?;
                 index += 1;
                 v
             };
@@ -99,7 +110,9 @@ pub fn parse_argv(argv: &[String], cwd: Option<&str>) -> Result<ManualSshTarget,
                 continue;
             }
             if flag == 'o' && rejected_option(&value) {
-                return Err(unsupported(format!("SSH option {value} is not an interactive session")));
+                return Err(unsupported(format!(
+                    "SSH option {value} is not an interactive session"
+                )));
             }
             let value = if PATH_VALUES.contains(&flag) {
                 absolute(&value, cwd)?
@@ -113,17 +126,30 @@ pub fn parse_argv(argv: &[String], cwd: Option<&str>) -> Result<ManualSshTarget,
         }
     }
     let destination = destination.ok_or_else(|| unsupported("SSH argv has no destination"))?;
-    Ok(ManualSshTarget { program, options, destination })
+    Ok(ManualSshTarget {
+        program,
+        options,
+        destination,
+    })
 }
 
 /// Builds the upload target for a detected process. The kernel-reported executable wins over
 /// argv[0], which the GUI's own PATH could resolve to a different ssh binary. Either may be a
 /// relative exec path, which only means something against the ssh's own cwd.
-pub fn target_for(process: &crate::terminal::manual_ssh::ManualSshProcess) -> Result<ManualSshTarget, IpcError> {
+pub fn target_for(
+    process: &crate::terminal::manual_ssh::ManualSshProcess,
+) -> Result<ManualSshTarget, IpcError> {
     let cwd = process.cwd.as_deref();
     let mut target = parse_argv(&process.argv, cwd)?;
-    let program = process.executable.clone().unwrap_or_else(|| target.program.clone());
-    target.program = if program.contains(['/', '\\']) { absolute(&program, cwd)? } else { program };
+    let program = process
+        .executable
+        .clone()
+        .unwrap_or_else(|| target.program.clone());
+    target.program = if program.contains(['/', '\\']) {
+        absolute(&program, cwd)?
+    } else {
+        program
+    };
     Ok(target)
 }
 
@@ -133,17 +159,28 @@ fn resolve_path_option(option: &str, cwd: Option<&str>) -> Result<String, IpcErr
         return Ok(option.to_owned());
     };
     let key = &option[..separator];
-    if !matches!(key.to_ascii_lowercase().as_str(),
-        "identityfile" | "certificatefile" | "userknownhostsfile" | "globalknownhostsfile" |
-        "controlpath" | "identityagent") {
+    if !matches!(
+        key.to_ascii_lowercase().as_str(),
+        "identityfile"
+            | "certificatefile"
+            | "userknownhostsfile"
+            | "globalknownhostsfile"
+            | "controlpath"
+            | "identityagent"
+    ) {
         return Ok(option.to_owned());
     }
     let value = option[separator..].trim_start_matches(|c: char| c == '=' || c.is_whitespace());
-    if std::path::Path::new(value).is_absolute() || value.starts_with('~') || value.eq_ignore_ascii_case("none") {
+    if std::path::Path::new(value).is_absolute()
+        || value.starts_with('~')
+        || value.eq_ignore_ascii_case("none")
+    {
         return Ok(option.to_owned());
     }
     if value.contains(['\'', '"']) || value.chars().any(char::is_whitespace) {
-        return Err(unsupported("SSH path options with quoted or multiple paths are not supported for image upload"));
+        return Err(unsupported(
+            "SSH path options with quoted or multiple paths are not supported for image upload",
+        ));
     }
     if value.is_empty() {
         return Err(unsupported("SSH path option is empty"));
@@ -160,25 +197,42 @@ fn resolve_path_option(option: &str, cwd: Option<&str>) -> Result<String, IpcErr
 
 fn absolute(value: &str, cwd: Option<&str>) -> Result<String, IpcError> {
     let path = std::path::Path::new(value);
-    if path.is_absolute() || value.starts_with('~') || value.eq_ignore_ascii_case("none") || value.starts_with('%') {
+    if path.is_absolute()
+        || value.starts_with('~')
+        || value.eq_ignore_ascii_case("none")
+        || value.starts_with('%')
+    {
         return Ok(value.to_string());
     }
-    let cwd = cwd.ok_or_else(|| unsupported("SSH uses a relative path but its working directory is unknown"))?;
-    Ok(std::path::Path::new(cwd).join(path).to_string_lossy().into_owned())
+    let cwd = cwd.ok_or_else(|| {
+        unsupported("SSH uses a relative path but its working directory is unknown")
+    })?;
+    Ok(std::path::Path::new(cwd)
+        .join(path)
+        .to_string_lossy()
+        .into_owned())
 }
 
 impl ManualSshTarget {
     pub fn plan(&self, command: String) -> ShellCommandPlan {
         let mut args: Vec<String> = [
             "-T",
-            "-o", "BatchMode=yes",
-            "-o", "ControlMaster=no",
-            "-o", "ConnectTimeout=10",
-            "-o", "RemoteCommand=none",
-            "-o", "RequestTTY=no",
-            "-o", "SessionType=default",
-            "-o", "PermitLocalCommand=no",
-            "-o", "ClearAllForwardings=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "RemoteCommand=none",
+            "-o",
+            "RequestTTY=no",
+            "-o",
+            "SessionType=default",
+            "-o",
+            "PermitLocalCommand=no",
+            "-o",
+            "ClearAllForwardings=yes",
         ]
         .into_iter()
         .map(String::from)
@@ -187,7 +241,10 @@ impl ManualSshTarget {
         args.push("--".into());
         args.push(self.destination.clone());
         args.push(command);
-        ShellCommandPlan { program: self.program.clone(), args }
+        ShellCommandPlan {
+            program: self.program.clone(),
+            args,
+        }
     }
 }
 
@@ -231,14 +288,27 @@ where
             // probe's own frame, this executor did not run, so try the next one.
             Ok(output) => last = Some(environment_from(executor, &output, &marker).unwrap_err()),
             // 255 is a transport failure: every executor would fail the same way.
-            Err(err) if err.details.as_ref().and_then(|d| d.get("exitCode")).and_then(|v| v.as_i64()) == Some(255) => return Err(err),
+            Err(err)
+                if err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("exitCode"))
+                    .and_then(|v| v.as_i64())
+                    == Some(255) =>
+            {
+                return Err(err)
+            }
             Err(err) => last = Some(err),
         }
     }
     Err(last.unwrap_or_else(|| unsupported("No supported remote executor")))
 }
 
-fn environment_from(executor: RemoteExecutor, output: &[u8], marker: &str) -> Result<RemoteEnvironment, IpcError> {
+fn environment_from(
+    executor: RemoteExecutor,
+    output: &[u8],
+    marker: &str,
+) -> Result<RemoteEnvironment, IpcError> {
     let fields = parse_fields(output, marker, 4)?;
     let platform = match (executor, fields[0]) {
         (RemoteExecutor::Sh, "posix") => RemotePlatform::Posix,
@@ -263,9 +333,16 @@ fn environment_from(executor: RemoteExecutor, output: &[u8], marker: &str) -> Re
     })
 }
 
-pub async fn upload(target: &ManualSshTarget, file_name: &str, bytes: Vec<u8>) -> Result<String, IpcError> {
+pub async fn upload(
+    target: &ManualSshTarget,
+    file_name: &str,
+    bytes: Vec<u8>,
+) -> Result<String, IpcError> {
     let environment = detect(target).await?;
-    super::operations::upload_with(&environment, file_name, bytes, |command| Ok(target.plan(command))).await
+    super::operations::upload_with(&environment, file_name, bytes, |command| {
+        Ok(target.plan(command))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -288,8 +365,17 @@ mod tests {
             probed.push(executor);
             std::future::ready(Ok(match executor {
                 RemoteExecutor::Sh => {
-                    let m = script.split("FERRYX_ENV_V1_").nth(1).unwrap().split('\\').next().unwrap();
-                    probe(&format!("FERRYX_ENV_V1_{m}"), ["posix", "Darwin", "/Users/u", "/tmp"])
+                    let m = script
+                        .split("FERRYX_ENV_V1_")
+                        .nth(1)
+                        .unwrap()
+                        .split('\\')
+                        .next()
+                        .unwrap();
+                    probe(
+                        &format!("FERRYX_ENV_V1_{m}"),
+                        ["posix", "Darwin", "/Users/u", "/tmp"],
+                    )
                 }
                 _ => Vec::new(),
             }))
@@ -303,16 +389,31 @@ mod tests {
     #[test]
     fn probe_output_identifies_windows_linux_and_macos_targets() {
         let m = "FERRYX_ENV_V1_x";
-        let win = environment_from(RemoteExecutor::Powershell, &probe(m, ["windows", "5.1", "C:\\Users\\u", "C:\\Temp\\"]), m).unwrap();
+        let win = environment_from(
+            RemoteExecutor::Powershell,
+            &probe(m, ["windows", "5.1", "C:\\Users\\u", "C:\\Temp\\"]),
+            m,
+        )
+        .unwrap();
         assert!(matches!(win.platform, RemotePlatform::Windows));
         assert_eq!(win.temp, "C:\\Temp\\");
         for os in ["Linux", "Darwin"] {
-            let env = environment_from(RemoteExecutor::Sh, &probe(m, ["posix", os, "/home/u", "/tmp"]), m).unwrap();
+            let env = environment_from(
+                RemoteExecutor::Sh,
+                &probe(m, ["posix", os, "/home/u", "/tmp"]),
+                m,
+            )
+            .unwrap();
             assert!(matches!(env.platform, RemotePlatform::Posix));
             assert_eq!(env.version, os);
         }
         // A shell answering for the wrong executor is refused, never guessed.
-        assert!(environment_from(RemoteExecutor::Sh, &probe(m, ["windows", "5.1", "h", "t"]), m).is_err());
+        assert!(environment_from(
+            RemoteExecutor::Sh,
+            &probe(m, ["windows", "5.1", "h", "t"]),
+            m
+        )
+        .is_err());
     }
 
     /// Live Mac-to-target proof, run on a remote verify host only:
@@ -328,22 +429,34 @@ mod tests {
             }
             args.push(host.into());
             let target = parse_argv(&args, None).unwrap();
-            let env = detect(&target).await.unwrap_or_else(|e| panic!("{host}: {e:?}"));
+            let env = detect(&target)
+                .await
+                .unwrap_or_else(|e| panic!("{host}: {e:?}"));
             let name = format!("{}.png", uuid::Uuid::new_v4());
-            let path = upload(&target, &name, vec![0x89, b'P', b'N', b'G']).await.unwrap_or_else(|e| panic!("{host}: {e:?}"));
+            let path = upload(&target, &name, vec![0x89, b'P', b'N', b'G'])
+                .await
+                .unwrap_or_else(|e| panic!("{host}: {e:?}"));
             assert!(path.ends_with(&name), "{host}: {path}");
             let command = match env.platform {
-                RemotePlatform::Posix => format!("cat -- {}", super::super::direct::quote_posix(&path)),
+                RemotePlatform::Posix => {
+                    format!("cat -- {}", super::super::direct::quote_posix(&path))
+                }
                 RemotePlatform::Windows => format!(
                     "[Console]::OpenStandardOutput().Write([IO.File]::ReadAllBytes({}),0,4)",
                     super::super::runtime::powershell_data(&path)
                 ),
             };
             let bytes = super::super::direct::bounded_output(
-                &target.plan(env.executor.command(&command)), Duration::from_secs(15),
-            ).await.unwrap();
+                &target.plan(env.executor.command(&command)),
+                Duration::from_secs(15),
+            )
+            .await
+            .unwrap();
             assert_eq!(bytes, [0x89, b'P', b'N', b'G']);
-            println!("MANUAL_SSH_LIVE host={host} platform={:?} path={path}", env.platform);
+            println!(
+                "MANUAL_SSH_LIVE host={host} platform={:?} path={path}",
+                env.platform
+            );
         }
     }
 
@@ -351,7 +464,11 @@ mod tests {
         items.iter().map(|s| s.to_string()).collect()
     }
 
-    fn process(argv: &[&str], executable: Option<&str>, cwd: Option<&str>) -> crate::terminal::manual_ssh::ManualSshProcess {
+    fn process(
+        argv: &[&str],
+        executable: Option<&str>,
+        cwd: Option<&str>,
+    ) -> crate::terminal::manual_ssh::ManualSshProcess {
         crate::terminal::manual_ssh::ManualSshProcess {
             pid: 7,
             foreground_group: 7,
@@ -385,9 +502,43 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn keeps_connection_options_and_spaces_verbatim() {
-        let t = parse_argv(&argv(&["ssh", "-F", "/cfg dir/c", "-J", "jump", "-p2222", "-i", "/k y/id", "-l", "me", "-o", "ControlPath=/tmp/cm %C", "box"]), None).unwrap();
+        let t = parse_argv(
+            &argv(&[
+                "ssh",
+                "-F",
+                "/cfg dir/c",
+                "-J",
+                "jump",
+                "-p2222",
+                "-i",
+                "/k y/id",
+                "-l",
+                "me",
+                "-o",
+                "ControlPath=/tmp/cm %C",
+                "box",
+            ]),
+            None,
+        )
+        .unwrap();
         assert_eq!(t.destination, "box");
-        assert_eq!(t.options, argv(&["-F", "/cfg dir/c", "-J", "jump", "-p", "2222", "-i", "/k y/id", "-l", "me", "-o", "ControlPath=/tmp/cm %C"]));
+        assert_eq!(
+            t.options,
+            argv(&[
+                "-F",
+                "/cfg dir/c",
+                "-J",
+                "jump",
+                "-p",
+                "2222",
+                "-i",
+                "/k y/id",
+                "-l",
+                "me",
+                "-o",
+                "ControlPath=/tmp/cm %C"
+            ])
+        );
     }
 
     #[cfg(unix)]
@@ -410,11 +561,20 @@ mod tests {
     fn relative_config_paths_use_the_session_directory() {
         let cwd = std::env::temp_dir().join("ssh session");
         let cwd = cwd.to_str().unwrap();
-        for key in ["IdentityFile", "CertificateFile", "ControlPath", "IdentityAgent", "UserKnownHostsFile"] {
+        for key in [
+            "IdentityFile",
+            "CertificateFile",
+            "ControlPath",
+            "IdentityAgent",
+            "UserKnownHostsFile",
+        ] {
             let option = format!("{key}=relative-file");
             let target = parse_argv(&argv(&["ssh", "-o", &option, "host"]), Some(cwd)).unwrap();
             let expected = std::path::Path::new(cwd).join("relative-file");
-            assert_eq!(target.options, argv(&["-o", &format!("{key}=\"{}\"", expected.display())]));
+            assert_eq!(
+                target.options,
+                argv(&["-o", &format!("{key}=\"{}\"", expected.display())])
+            );
             assert!(parse_argv(&argv(&["ssh", "-o", &option, "host"]), None).is_err());
         }
     }
@@ -423,7 +583,11 @@ mod tests {
     fn ambiguous_relative_path_lists_are_not_rebased_as_one_file() {
         assert!(resolve_path_option("UserKnownHostsFile=first second", Some("/work")).is_err());
         assert!(resolve_path_option("IdentityFile=\"key file\"", Some("/work")).is_err());
-        for option in ["IdentityAgent=none", "ControlPath=~/.ssh/%C", "IdentityAgent=$SSH_AUTH_SOCK"] {
+        for option in [
+            "IdentityAgent=none",
+            "ControlPath=~/.ssh/%C",
+            "IdentityAgent=$SSH_AUTH_SOCK",
+        ] {
             assert_eq!(resolve_path_option(option, None).unwrap(), option);
         }
     }
@@ -446,21 +610,43 @@ mod tests {
 
     #[test]
     fn forwarding_flags_are_not_replayed() {
-        let t = parse_argv(&argv(&["ssh", "-L", "8080:x:80", "-D1080", "-t", "h"]), None).unwrap();
+        let t = parse_argv(
+            &argv(&["ssh", "-L", "8080:x:80", "-D1080", "-t", "h"]),
+            None,
+        )
+        .unwrap();
         assert!(t.options.is_empty());
     }
 
     #[test]
     fn plan_keeps_control_path_and_never_becomes_a_master() {
-        let t = parse_argv(&argv(&["/usr/bin/ssh", "-o", "ControlPath=~/.ssh/cm-%C", "box"]), None).unwrap();
+        let t = parse_argv(
+            &argv(&["/usr/bin/ssh", "-o", "ControlPath=~/.ssh/cm-%C", "box"]),
+            None,
+        )
+        .unwrap();
         let plan = t.plan("sh -c true".into());
         assert_eq!(plan.program, "/usr/bin/ssh");
-        assert!(plan.args.windows(2).any(|w| w == ["-o", "ControlMaster=no"]));
+        assert!(plan
+            .args
+            .windows(2)
+            .any(|w| w == ["-o", "ControlMaster=no"]));
         assert!(plan.args.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
         assert!(!plan.args.iter().any(|a| a == "ControlPath=none"));
-        let forced = plan.args.iter().position(|a| a == "ControlMaster=no").unwrap();
-        let user = plan.args.iter().position(|a| a == "ControlPath=~/.ssh/cm-%C").unwrap();
+        let forced = plan
+            .args
+            .iter()
+            .position(|a| a == "ControlMaster=no")
+            .unwrap();
+        let user = plan
+            .args
+            .iter()
+            .position(|a| a == "ControlPath=~/.ssh/cm-%C")
+            .unwrap();
         assert!(forced < user);
-        assert_eq!(&plan.args[plan.args.len() - 3..], &argv(&["--", "box", "sh -c true"])[..]);
+        assert_eq!(
+            &plan.args[plan.args.len() - 3..],
+            &argv(&["--", "box", "sh -c true"])[..]
+        );
     }
 }

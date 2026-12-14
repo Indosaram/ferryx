@@ -90,7 +90,9 @@ pub enum SaveKind {
     Unchanged,
     New,
     /// The username is saved for this origin with another password.
-    Update { id: String },
+    Update {
+        id: String,
+    },
 }
 
 enum VaultBackend {
@@ -153,13 +155,16 @@ impl VaultStore {
         Ok(Self::from_unified(UnifiedStore::connect(owner)?))
     }
 
-
     pub(crate) const fn from_unified(store: UnifiedStore) -> Self {
-        Self { backend: VaultBackend::Unified(store) }
+        Self {
+            backend: VaultBackend::Unified(store),
+        }
     }
 
     pub(crate) const fn from_legacy(store: LegacyStore) -> Self {
-        Self { backend: VaultBackend::Legacy(parking_lot::Mutex::new(store)) }
+        Self {
+            backend: VaultBackend::Legacy(parking_lot::Mutex::new(store)),
+        }
     }
 
     /// Returns true when backed by the daemon broker's store.
@@ -171,9 +176,9 @@ impl VaultStore {
     pub(crate) fn broker_logins(&self) -> Result<Vec<OwnerLogin>, VaultError> {
         match &self.backend {
             VaultBackend::Unified(store) => store.logins(),
-            VaultBackend::Legacy(_) => {
-                Err(VaultError::Unavailable("the legacy store has no broker".into()))
-            }
+            VaultBackend::Legacy(_) => Err(VaultError::Unavailable(
+                "the legacy store has no broker".into(),
+            )),
         }
     }
 
@@ -202,7 +207,10 @@ impl VaultStore {
 
     /// Requests one approved browser-fill lease; legacy fallback cannot authorize one.
     pub fn request_fill_lease(
-        &self, id: &str, origin: &str, principal: &str,
+        &self,
+        id: &str,
+        origin: &str,
+        principal: &str,
     ) -> Result<String, VaultError> {
         match &self.backend {
             VaultBackend::Unified(store) => store.request_fill_lease(id, origin, principal),
@@ -214,7 +222,10 @@ impl VaultStore {
 
     /// Redeems a broker browser-fill lease. Legacy fallback cannot authorize a lease.
     pub fn leased_credential(
-        &self, id: &str, lease_id: &str, origin: &str,
+        &self,
+        id: &str,
+        lease_id: &str,
+        origin: &str,
     ) -> Result<VaultCredential, VaultError> {
         match &self.backend {
             VaultBackend::Unified(store) => store.leased_credential(id, lease_id, origin),
@@ -238,17 +249,30 @@ impl VaultStore {
     }
 
     /// Saves a login, replacing the password of the same username on the same origin.
-    pub fn save(&self, origin: &str, username: &str, password: &str) -> Result<VaultItemSummary, VaultError> {
+    pub fn save(
+        &self,
+        origin: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<VaultItemSummary, VaultError> {
         let id = self.write_login(origin, username, password)?;
         self.saved_summary(&id)
     }
 
     /// The write half of [`Self::save`]: returns the saved login's id. An error here means
     /// nothing was written; [`Self::saved_summary`] then reads the login back.
-    pub fn write_login(&self, origin: &str, username: &str, password: &str) -> Result<String, VaultError> {
+    pub fn write_login(
+        &self,
+        origin: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<String, VaultError> {
         match &self.backend {
             VaultBackend::Unified(store) => store.write_login(origin, username, password),
-            VaultBackend::Legacy(store) => store.lock().save(origin, username, password).map(|saved| saved.id),
+            VaultBackend::Legacy(store) => store
+                .lock()
+                .save(origin, username, password)
+                .map(|saved| saved.id),
         }
     }
 
@@ -284,7 +308,10 @@ impl VaultStore {
     /// one owner `import`, so the user confirms once instead of once per login.
     pub fn save_new_logins(&self, logins: &[NewLogin<'_>]) -> Result<ImportCounts, VaultError> {
         if logins.is_empty() {
-            return Ok(ImportCounts { imported: 0, skipped_duplicates: 0 });
+            return Ok(ImportCounts {
+                imported: 0,
+                skipped_duplicates: 0,
+            });
         }
         match &self.backend {
             VaultBackend::Unified(store) => store.import(logins),
@@ -293,7 +320,10 @@ impl VaultStore {
                 for login in logins {
                     store.save(login.origin.as_str(), login.username, login.password)?;
                 }
-                Ok(ImportCounts { imported: logins.len(), skipped_duplicates: 0 })
+                Ok(ImportCounts {
+                    imported: logins.len(),
+                    skipped_duplicates: 0,
+                })
             }
         }
     }

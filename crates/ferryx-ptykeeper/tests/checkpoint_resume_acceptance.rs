@@ -62,8 +62,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ferryx_ptykeeper::protocol::{self, Frame, Kind};
-use ferryx_ptykeeper::server::base64_encode;
 use ferryx_ptykeeper::rawlog::SHM_CAPACITY;
+use ferryx_ptykeeper::server::base64_encode;
 use serde_json::{json, Value};
 
 /// The binary `cargo` built for this package. Cargo sets this for integration tests of the same
@@ -134,7 +134,10 @@ impl Harness {
         // The keeper derives `<runtime>/keeper.sock` from its own environment, exactly as it does in
         // production. Pointing it at a temp dir is the isolation rule the plan requires: this test
         // can never reach the user's daemon, keeper or `/tmp/ferryx-<uid>`.
-        let runtime = runtime_dir.path().canonicalize().expect("canonical runtime dir");
+        let runtime = runtime_dir
+            .path()
+            .canonicalize()
+            .expect("canonical runtime dir");
         let child = Command::new(KEEPER_BIN)
             .env("FERRYX_RUNTIME_DIR", &runtime)
             // Keep the child's diagnostics out of the test's stdout so a failure message is not
@@ -160,16 +163,35 @@ impl Harness {
                 }
             }
         };
-        stream.set_read_timeout(Some(CASE_WAIT)).expect("read timeout");
-        stream.set_write_timeout(Some(CASE_WAIT)).expect("write timeout");
+        stream
+            .set_read_timeout(Some(CASE_WAIT))
+            .expect("read timeout");
+        stream
+            .set_write_timeout(Some(CASE_WAIT))
+            .expect("write timeout");
 
-        let mut harness = Self { runtime_dir, child, stream, next_seq: 1 };
-        let ack = harness.call(Kind::Hello, json!({
-            "protocolMajor": ferryx_ptykeeper::PROTOCOL_MAJOR,
-            "protocolMinor": ferryx_ptykeeper::PROTOCOL_MINOR,
-        }));
-        assert_eq!(ack.kind, Kind::HelloAck, "the keeper refused HELLO: {ack:?}");
-        assert_eq!(ack.payload["protocolMajor"], ferryx_ptykeeper::PROTOCOL_MAJOR);
+        let mut harness = Self {
+            runtime_dir,
+            child,
+            stream,
+            next_seq: 1,
+        };
+        let ack = harness.call(
+            Kind::Hello,
+            json!({
+                "protocolMajor": ferryx_ptykeeper::PROTOCOL_MAJOR,
+                "protocolMinor": ferryx_ptykeeper::PROTOCOL_MINOR,
+            }),
+        );
+        assert_eq!(
+            ack.kind,
+            Kind::HelloAck,
+            "the keeper refused HELLO: {ack:?}"
+        );
+        assert_eq!(
+            ack.payload["protocolMajor"],
+            ferryx_ptykeeper::PROTOCOL_MAJOR
+        );
         harness
     }
 
@@ -226,8 +248,14 @@ impl Harness {
         if reply.kind == Kind::Error {
             panic!("{kind:?} was refused: {reply:?}");
         }
-        assert_eq!(reply.request_id, request_id, "{kind:?} answered another request: {reply:?}");
-        assert_eq!(reply.frame_sequence, seq, "{kind:?} answered another sequence: {reply:?}");
+        assert_eq!(
+            reply.request_id, request_id,
+            "{kind:?} answered another request: {reply:?}"
+        );
+        assert_eq!(
+            reply.frame_sequence, seq,
+            "{kind:?} answered another sequence: {reply:?}"
+        );
         reply
     }
 
@@ -239,35 +267,54 @@ impl Harness {
     /// *reply* frames carry, and sending that name instead is silently ignored by the keeper, which
     /// then replays from 0 - outside the retained window - and answers a gap event.
     fn replay_from(&mut self, session_id: &str, epoch: u64, from: u64) -> ReplayAnswer {
-        let (request_id, seq) = self.send_request(Kind::Replay, json!({
-            "sessionId": session_id,
-            "epoch": epoch,
-            "fromSequence": from,
-        }));
+        let (request_id, seq) = self.send_request(
+            Kind::Replay,
+            json!({
+                "sessionId": session_id,
+                "epoch": epoch,
+                "fromSequence": from,
+            }),
+        );
         let mut data = Vec::new();
         loop {
             let frame = self.recv_answer(Kind::Replay, &request_id, seq);
             if frame.kind == Kind::Error {
                 panic!("REPLAY from {from} was refused: {frame:?}");
             }
-            assert_eq!(frame.request_id, request_id, "REPLAY answered another request: {frame:?}");
-            assert_eq!(frame.frame_sequence, seq, "REPLAY answered another sequence: {frame:?}");
+            assert_eq!(
+                frame.request_id, request_id,
+                "REPLAY answered another request: {frame:?}"
+            );
+            assert_eq!(
+                frame.frame_sequence, seq,
+                "REPLAY answered another sequence: {frame:?}"
+            );
             match frame.kind {
                 Kind::ReplayChunk => {
-                    let at = frame.payload["sequenceOffset"].as_u64().expect("no sequenceOffset");
+                    let at = frame.payload["sequenceOffset"]
+                        .as_u64()
+                        .expect("no sequenceOffset");
                     assert_eq!(
                         at,
                         from + data.len() as u64,
                         "a chunk must start exactly where the previous one ended, so the run is \
                          contiguous and nothing is dropped or repeated at a page seam"
                     );
-                    data.extend(base64_decode(frame.payload["data"].as_str().unwrap_or_default()));
+                    data.extend(base64_decode(
+                        frame.payload["data"].as_str().unwrap_or_default(),
+                    ));
                 }
                 Kind::ReplayEnd => {
-                    let offset =
-                        frame.payload["sequenceOffset"].as_u64().expect("no sequenceOffset");
+                    let offset = frame.payload["sequenceOffset"]
+                        .as_u64()
+                        .expect("no sequenceOffset");
                     let more = frame.payload["more"].as_bool().unwrap_or(false);
-                    return ReplayAnswer { offset, data, gap: None, more };
+                    return ReplayAnswer {
+                        offset,
+                        data,
+                        gap: None,
+                        more,
+                    };
                 }
                 Kind::ReplayGapEvent => {
                     return ReplayAnswer {
@@ -293,13 +340,16 @@ impl Harness {
         checkpoint_id: &str,
         sequence_offset: u64,
     ) -> (Vec<u8>, u64) {
-        let (request_id, seq) = self.send_request(Kind::CheckpointFetch, json!({
-            "sessionId": session_id,
-            "epoch": epoch,
-            "checkpointId": checkpoint_id,
-            "sequenceOffset": sequence_offset,
-            "fromByte": 0,
-        }));
+        let (request_id, seq) = self.send_request(
+            Kind::CheckpointFetch,
+            json!({
+                "sessionId": session_id,
+                "epoch": epoch,
+                "checkpointId": checkpoint_id,
+                "sequenceOffset": sequence_offset,
+                "fromByte": 0,
+            }),
+        );
         let mut data = Vec::new();
         // Every fetch frame repeats the committed total, so the first one fixes the value every
         // later frame must agree with. An Option rather than a zero-initialised `u64`: a real total
@@ -329,7 +379,9 @@ impl Harness {
             );
             match frame.kind {
                 Kind::CheckpointFetchChunk => {
-                    data.extend(base64_decode(frame.payload["data"].as_str().unwrap_or_default()));
+                    data.extend(base64_decode(
+                        frame.payload["data"].as_str().unwrap_or_default(),
+                    ));
                 }
                 Kind::CheckpointFetchEnd => return (data, total_bytes),
                 other => panic!("CHECKPOINT_FETCH answered {other:?}: {frame:?}"),
@@ -342,19 +394,28 @@ impl Harness {
     /// Returns only once the child has proven it reached raw mode, so every byte a case writes
     /// afterwards is byte-exact.
     fn spawn_echo(&mut self, session_id: &str, epoch: u64) -> u32 {
-        let ack = self.call(Kind::Spawn, json!({
-            "sessionId": session_id,
-            "requestId": format!("{session_id}-spawn-{epoch}"),
-            "argv": echo_child(session_id),
-            "env": {},
-            "cwd": self.runtime_dir().to_string_lossy(),
-            "cols": 120,
-            "rows": 40,
-            "epoch": epoch,
-        }));
-        assert_eq!(ack.kind, Kind::SpawnAck, "SPAWN was not acknowledged: {ack:?}");
+        let ack = self.call(
+            Kind::Spawn,
+            json!({
+                "sessionId": session_id,
+                "requestId": format!("{session_id}-spawn-{epoch}"),
+                "argv": echo_child(session_id),
+                "env": {},
+                "cwd": self.runtime_dir().to_string_lossy(),
+                "cols": 120,
+                "rows": 40,
+                "epoch": epoch,
+            }),
+        );
+        assert_eq!(
+            ack.kind,
+            Kind::SpawnAck,
+            "SPAWN was not acknowledged: {ack:?}"
+        );
         assert_eq!(ack.payload["sessionId"], session_id);
-        let pid = ack.payload["pid"].as_u64().expect("the keeper reported no pid") as u32;
+        let pid = ack.payload["pid"]
+            .as_u64()
+            .expect("the keeper reported no pid") as u32;
         self.await_raw_child(session_id);
         pid
     }
@@ -378,8 +439,10 @@ impl Harness {
                     // newline-less run, and `-echo` stops the kernel copying the payload back.
                     // Trailing `;` is trimmed because macOS ends each class line with one, so the
                     // last flag on such a line would otherwise never compare equal.
-                    let flags: Vec<&str> =
-                        mode.split_whitespace().map(|flag| flag.trim_end_matches(';')).collect();
+                    let flags: Vec<&str> = mode
+                        .split_whitespace()
+                        .map(|flag| flag.trim_end_matches(';'))
+                        .collect();
                     for required in ["-opost", "-icanon", "-echo"] {
                         assert!(
                             flags.contains(&required),
@@ -404,11 +467,14 @@ impl Harness {
 
     /// Writes `bytes` and returns how many the keeper accepted.
     fn write(&mut self, session_id: &str, epoch: u64, bytes: &[u8]) -> usize {
-        let ack = self.call(Kind::Write, json!({
-            "sessionId": session_id,
-            "epoch": epoch,
-            "data": base64_encode(bytes),
-        }));
+        let ack = self.call(
+            Kind::Write,
+            json!({
+                "sessionId": session_id,
+                "epoch": epoch,
+                "data": base64_encode(bytes),
+            }),
+        );
         assert_eq!(ack.kind, Kind::Write, "WRITE was not acknowledged: {ack:?}");
         ack.payload["written"].as_u64().expect("no written count") as usize
     }
@@ -416,8 +482,14 @@ impl Harness {
     /// The keeper's own output head, read from the real protocol.
     fn head(&mut self, session_id: &str) -> u64 {
         let ack = self.call(Kind::Head, json!({ "sessionId": session_id }));
-        assert_eq!(ack.kind, Kind::HeadAck, "HEAD was not acknowledged: {ack:?}");
-        ack.payload["sequenceOffset"].as_u64().expect("no sequenceOffset")
+        assert_eq!(
+            ack.kind,
+            Kind::HeadAck,
+            "HEAD was not acknowledged: {ack:?}"
+        );
+        ack.payload["sequenceOffset"]
+            .as_u64()
+            .expect("no sequenceOffset")
     }
 
     /// Writes `bytes` and waits until the keeper's head has advanced by exactly that many bytes.
@@ -426,7 +498,12 @@ impl Harness {
     /// before it lands would be a race. Nothing here sleeps on a timer.
     fn write_and_await_head(&mut self, session_id: &str, epoch: u64, bytes: &[u8], expected: u64) {
         let written = self.write(session_id, epoch, bytes);
-        assert_eq!(written, bytes.len(), "the keeper accepted {written} of {} bytes", bytes.len());
+        assert_eq!(
+            written,
+            bytes.len(),
+            "the keeper accepted {written} of {} bytes",
+            bytes.len()
+        );
         let deadline = Instant::now() + CASE_WAIT;
         loop {
             let head = self.head(session_id);
@@ -506,16 +583,23 @@ struct AttachAck {
 }
 
 fn attach(harness: &mut Harness, session_id: &str, epoch: u64, after: u64) -> AttachAck {
-    let ack = harness.call(Kind::Attach, json!({
-        "sessionId": session_id,
-        "epoch": epoch,
-        "afterSequence": after,
-        // Small suffixes ride inline; a chunked answer would need the follow-up run, which these
-        // cases do not assert.
-        "chunked": false,
-        "liveOutput": false,
-    }));
-    assert_eq!(ack.kind, Kind::AttachAck, "ATTACH was not acknowledged: {ack:?}");
+    let ack = harness.call(
+        Kind::Attach,
+        json!({
+            "sessionId": session_id,
+            "epoch": epoch,
+            "afterSequence": after,
+            // Small suffixes ride inline; a chunked answer would need the follow-up run, which these
+            // cases do not assert.
+            "chunked": false,
+            "liveOutput": false,
+        }),
+    );
+    assert_eq!(
+        ack.kind,
+        Kind::AttachAck,
+        "ATTACH was not acknowledged: {ack:?}"
+    );
     let gap = ack.payload.get("replayGap").and_then(|gap| {
         Some(ReplayGap {
             requested: gap.get("requestedAfterSequence")?.as_u64()?,
@@ -524,7 +608,9 @@ fn attach(harness: &mut Harness, session_id: &str, epoch: u64, after: u64) -> At
         })
     });
     AttachAck {
-        sequence_offset: ack.payload["sequenceOffset"].as_u64().expect("no sequenceOffset"),
+        sequence_offset: ack.payload["sequenceOffset"]
+            .as_u64()
+            .expect("no sequenceOffset"),
         checkpoint_id: ack.payload["checkpointId"].as_str().map(str::to_owned),
         checkpoint_sequence_offset: ack.payload["checkpointSequenceOffset"]
             .as_u64()
@@ -593,14 +679,22 @@ fn f1_a_reader_behind_the_overwritten_window_gets_a_gap_then_every_later_byte_on
     let head = filled + marker.len() as u64;
 
     let behind = attach(&mut harness, session_id, epoch + 1, 0);
-    let gap = behind.gap.expect("a reader behind the overwritten window must get a gap");
-    assert_eq!(gap.requested, 0, "the gap must name the offset the consumer asked from");
+    let gap = behind
+        .gap
+        .expect("a reader behind the overwritten window must get a gap");
+    assert_eq!(
+        gap.requested, 0,
+        "the gap must name the offset the consumer asked from"
+    );
     assert!(
         gap.available > 0 && gap.available < head,
         "the reader resumes at the oldest retained byte, {} of {head}",
         gap.available
     );
-    assert_eq!(gap.retained, gap.available, "the retained bound is where the reader resumes");
+    assert_eq!(
+        gap.retained, gap.available,
+        "the retained bound is where the reader resumes"
+    );
     assert!(
         behind.data.is_empty(),
         "a gap carries no bytes, so none can reach a parser before its reset: {} came back",
@@ -611,19 +705,35 @@ fn f1_a_reader_behind_the_overwritten_window_gets_a_gap_then_every_later_byte_on
     let mut from = gap.available;
     loop {
         let page = harness.replay_from(session_id, epoch + 1, from);
-        assert!(page.gap.is_none(), "a replay from the reported offset is inside the window: {:?}", page.gap);
+        assert!(
+            page.gap.is_none(),
+            "a replay from the reported offset is inside the window: {:?}",
+            page.gap
+        );
         from += page.data.len() as u64;
-        assert_eq!(page.offset, from, "REPLAY_END names the offset the page ended at");
+        assert_eq!(
+            page.offset, from,
+            "REPLAY_END names the offset the page ended at"
+        );
         resumed.extend(page.data);
         if !page.more {
             break;
         }
     }
-    assert_eq!(from, head, "the replay must cover every byte up to the head");
-    assert_eq!(resumed.len() as u64, head - gap.available);
-    assert!(resumed.ends_with(marker), "the bytes written after the overflow arrive last");
     assert_eq!(
-        resumed.windows(4).filter(|window| *window == b"MARK").count(),
+        from, head,
+        "the replay must cover every byte up to the head"
+    );
+    assert_eq!(resumed.len() as u64, head - gap.available);
+    assert!(
+        resumed.ends_with(marker),
+        "the bytes written after the overflow arrive last"
+    );
+    assert_eq!(
+        resumed
+            .windows(4)
+            .filter(|window| *window == b"MARK")
+            .count(),
         1,
         "the marker must appear exactly once, so the seam neither duplicated nor dropped a byte"
     );
@@ -652,22 +762,32 @@ fn f2_a_committed_checkpoint_and_the_replay_above_it_are_contiguous() {
     // content here is deliberately not valid VT: if the keeper ever parsed it, this case would
     // behave differently, which is the point.
     let checkpoint_bytes = b"\x00\x01opaque-state-not-vt\xff".to_vec();
-    let ack = harness.call(Kind::CheckpointInstall, json!({
-        "sessionId": session_id,
-        "epoch": epoch,
-        "checkpointId": "cp-f2",
-        "sequenceOffset": checkpoint_offset,
-        "totalBytes": checkpoint_bytes.len(),
-        "data": base64_encode(&checkpoint_bytes),
-    }));
-    assert_eq!(ack.kind, Kind::CheckpointAck, "the install was not acknowledged: {ack:?}");
+    let ack = harness.call(
+        Kind::CheckpointInstall,
+        json!({
+            "sessionId": session_id,
+            "epoch": epoch,
+            "checkpointId": "cp-f2",
+            "sequenceOffset": checkpoint_offset,
+            "totalBytes": checkpoint_bytes.len(),
+            "data": base64_encode(&checkpoint_bytes),
+        }),
+    );
+    assert_eq!(
+        ack.kind,
+        Kind::CheckpointAck,
+        "the install was not acknowledged: {ack:?}"
+    );
     assert_eq!(ack.payload["checkpointId"], "cp-f2");
     assert_eq!(
         ack.payload["sequenceOffset"].as_u64(),
         Some(checkpoint_offset),
         "the keeper must store the checkpoint at the offset it was given"
     );
-    assert_eq!(ack.payload["storedBytes"].as_u64(), Some(checkpoint_bytes.len() as u64));
+    assert_eq!(
+        ack.payload["storedBytes"].as_u64(),
+        Some(checkpoint_bytes.len() as u64)
+    );
 
     // Bytes produced after the checkpoint are the replay the daemon applies on top of it.
     let after = b"AFTER-CHECKPOINT\n";
@@ -708,8 +828,7 @@ fn f2_a_committed_checkpoint_and_the_replay_above_it_are_contiguous() {
     let (fetched, total_bytes) =
         harness.fetch_checkpoint(session_id, epoch + 1, "cp-f2", checkpoint_offset);
     assert_eq!(
-        fetched,
-        checkpoint_bytes,
+        fetched, checkpoint_bytes,
         "the fetched checkpoint must be the bytes that were installed, unmodified"
     );
     assert_eq!(
@@ -734,14 +853,17 @@ fn f2_b_a_rewinding_checkpoint_is_refused_and_the_commit_survives() {
 
     let bytes = b"state".to_vec();
     harness.write_and_await_head(session_id, epoch, b"12345678", 8);
-    let ack = harness.call(Kind::CheckpointInstall, json!({
-        "sessionId": session_id,
-        "epoch": epoch,
-        "checkpointId": "cp-new",
-        "sequenceOffset": 8,
-        "totalBytes": bytes.len(),
-        "data": base64_encode(&bytes),
-    }));
+    let ack = harness.call(
+        Kind::CheckpointInstall,
+        json!({
+            "sessionId": session_id,
+            "epoch": epoch,
+            "checkpointId": "cp-new",
+            "sequenceOffset": 8,
+            "totalBytes": bytes.len(),
+            "data": base64_encode(&bytes),
+        }),
+    );
     assert_eq!(ack.payload["sequenceOffset"].as_u64(), Some(8));
 
     // The real wire refusal: the keeper answers with an ERROR frame carrying its typed code, which
@@ -768,7 +890,11 @@ fn f2_b_a_rewinding_checkpoint_is_refused_and_the_commit_survives() {
     )
     .expect("write");
     let reply = protocol::recv_frame(harness.stream.as_raw_fd()).expect("read");
-    assert_eq!(reply.kind, Kind::Error, "a rewinding checkpoint must be refused: {reply:?}");
+    assert_eq!(
+        reply.kind,
+        Kind::Error,
+        "a rewinding checkpoint must be refused: {reply:?}"
+    );
     assert_eq!(
         reply.payload["code"], "STALE_CHECKPOINT",
         "the refusal must be the typed code a daemon branches on, not a generic error"

@@ -454,7 +454,12 @@ pub(crate) fn write_cache_file(target: &Path, bytes: &[u8]) -> Result<PathBuf, I
         .file_name()
         .ok_or_else(|| io("Missing cache file name".into()))?;
     if let Some(root) = parent.parent() {
-        prune_remote_cache(root, parent, REMOTE_CACHE_MAX_AGE, std::time::SystemTime::now());
+        prune_remote_cache(
+            root,
+            parent,
+            REMOTE_CACHE_MAX_AGE,
+            std::time::SystemTime::now(),
+        );
     }
     std::fs::create_dir_all(parent)
         .map_err(|e| io(format!("Failed to create cache directory: {e}")))?;
@@ -485,9 +490,7 @@ pub(crate) fn write_cache_file(target: &Path, bytes: &[u8]) -> Result<PathBuf, I
         Ok(()) => Ok(fresh),
         Err(error) => {
             let _ = std::fs::remove_file(&temp);
-            Err(io(format!(
-                "Failed to write cached remote file: {error}"
-            )))
+            Err(io(format!("Failed to write cached remote file: {error}")))
         }
     }
 }
@@ -659,10 +662,8 @@ pub async fn cmd_remote_file_fetch<R: Runtime>(
 ) -> Result<RemoteFileFetched, IpcError> {
     let host_store = crate::ipc::ssh::get_ssh_store_path(&app)?;
     let ws_lookup = workspace_id.clone();
-    let (project, host) = run_blocking(move || {
-        crate::ssh::projects::resolve(&host_store, &ws_lookup)
-    })
-    .await?;
+    let (project, host) =
+        run_blocking(move || crate::ssh::projects::resolve(&host_store, &ws_lookup)).await?;
 
     let windows = project.platform == Some(crate::ssh::runtime::RemotePlatform::Windows);
     let base = remote_fetch_base(&path, cwd.as_deref(), windows)?;
@@ -747,10 +748,17 @@ mod tests {
             assert_eq!(err.code, IpcErrorCode::InvalidRequest, "{cwd:?}");
             assert_eq!(reason(err), "remoteCwdUnknown", "{cwd:?}");
         }
-        assert_eq!(remote_fetch_base("src/lib.rs", Some("/srv/app"), false).unwrap(), "/srv/app");
+        assert_eq!(
+            remote_fetch_base("src/lib.rs", Some("/srv/app"), false).unwrap(),
+            "/srv/app"
+        );
         // Absolute and home-relative inputs never need a cwd.
         for input in ["/etc/hosts", "~", "~/notes.md"] {
-            assert_eq!(remote_fetch_base(input, None, false).unwrap(), "", "{input}");
+            assert_eq!(
+                remote_fetch_base(input, None, false).unwrap(),
+                "",
+                "{input}"
+            );
         }
 
         // Windows: the cwd must be a valid absolute Windows path.
@@ -955,7 +963,9 @@ mod tests {
     fn read_marker_drops_login_shell_noise_and_keeps_binary_bytes() {
         let mut wire = b"Welcome to host\nmotd FERRYX\n".to_vec();
         wire.extend_from_slice(REMOTE_READ_MARKER);
-        let payload: Vec<u8> = (0..=255u8).chain(REMOTE_READ_MARKER.iter().copied()).collect();
+        let payload: Vec<u8> = (0..=255u8)
+            .chain(REMOTE_READ_MARKER.iter().copied())
+            .collect();
         wire.extend_from_slice(&payload);
         assert_eq!(strip_read_marker(&wire).unwrap(), payload);
         assert_eq!(
@@ -983,7 +993,11 @@ mod tests {
             ("/srv/com10.txt", "com10.txt"),
         ] {
             let path = remote_cache_path(cache_root, "ssh:ws", remote);
-            assert_eq!(path.file_name().unwrap().to_str().unwrap(), expected, "{remote}");
+            assert_eq!(
+                path.file_name().unwrap().to_str().unwrap(),
+                expected,
+                "{remote}"
+            );
         }
     }
 
@@ -1033,8 +1047,14 @@ mod tests {
         prune_remote_cache(&root, keep.parent().unwrap(), REMOTE_CACHE_MAX_AGE, later);
         assert!(!old.exists());
         assert!(!orphan.exists());
-        assert!(!old.parent().unwrap().exists(), "emptied directories are removed");
-        assert!(keep.parent().unwrap().exists(), "the directory being written survives");
+        assert!(
+            !old.parent().unwrap().exists(),
+            "emptied directories are removed"
+        );
+        assert!(
+            keep.parent().unwrap().exists(),
+            "the directory being written survives"
+        );
     }
 
     #[test]
@@ -1190,7 +1210,6 @@ mod tests {
         assert_eq!(path.file_name().unwrap().to_str().unwrap(), "run.png");
     }
 
-
     #[cfg(target_os = "macos")]
     #[test]
     fn mark_downloaded_sets_the_quarantine_xattr() {
@@ -1213,7 +1232,10 @@ mod tests {
                 0,
             )
         };
-        assert!(len > 0, "com.apple.quarantine must be set on a fetched cache file");
+        assert!(
+            len > 0,
+            "com.apple.quarantine must be set on a fetched cache file"
+        );
         let value = String::from_utf8_lossy(&buf[..len as usize]).into_owned();
         assert!(value.starts_with("0081;"), "{value}");
         assert!(value.contains(";Ferryx;"), "{value}");
@@ -1228,17 +1250,11 @@ mod tests {
         let err = ensure_within_limit(max + 1, max).unwrap_err();
         assert_eq!(err.code, IpcErrorCode::PayloadTooLarge);
         let details = err.details.as_ref().expect("details must be present");
-        assert_eq!(
-            details.get("reason").unwrap(),
-            "remoteFileTooLarge"
-        );
+        assert_eq!(details.get("reason").unwrap(), "remoteFileTooLarge");
         assert_eq!(
             details.get("maxBytes").and_then(|v| v.as_u64()),
             Some(max as u64)
         );
-        assert_eq!(
-            details.get("maxBytes").unwrap(),
-            &serde_json::json!(max)
-        );
+        assert_eq!(details.get("maxBytes").unwrap(), &serde_json::json!(max));
     }
 }

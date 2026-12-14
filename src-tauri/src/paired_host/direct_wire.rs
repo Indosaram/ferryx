@@ -88,7 +88,10 @@ pub fn answer_session_id(offer: &DirectConnectionOffer) -> String {
 
 /// Structural checks the host runs BEFORE trust lookup or any UDP work.
 /// Returns the source machine id whose trusted key must verify the offer.
-pub fn check_offer(envelope: &DirectOfferEnvelope, own_machine_id: &str) -> Result<String, WireError> {
+pub fn check_offer(
+    envelope: &DirectOfferEnvelope,
+    own_machine_id: &str,
+) -> Result<String, WireError> {
     check_offer_at(envelope, own_machine_id, unix_now_ms())
 }
 

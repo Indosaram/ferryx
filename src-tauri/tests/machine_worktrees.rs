@@ -4,23 +4,39 @@ use std::time::Duration;
 
 async fn exists(path: &std::path::Path) -> bool {
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || path.exists()).await.unwrap()
+    tokio::task::spawn_blocking(move || path.exists())
+        .await
+        .unwrap()
 }
 
-async fn owner_request(server: std::sync::Arc<DaemonServer>, request: serde_json::Value) -> serde_json::Value {
+async fn owner_request(
+    server: std::sync::Arc<DaemonServer>,
+    request: serde_json::Value,
+) -> serde_json::Value {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let (client, stream) = tokio::io::duplex(65536);
     let mut worker = tokio::spawn(server.handle_client(stream));
     let result = std::panic::AssertUnwindSafe(async {
         let (read, mut write) = tokio::io::split(client);
-        write.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        write
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
         let mut reader = tokio::io::BufReader::new(read);
         let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
         serde_json::from_str(&line).unwrap()
-    }).catch_unwind().await;
+    })
+    .catch_unwind()
+    .await;
     let joined = tokio::time::timeout(Duration::from_secs(10), &mut worker).await;
-    if joined.is_err() { worker.abort(); let _ = worker.await; }
+    if joined.is_err() {
+        worker.abort();
+        let _ = worker.await;
+    }
     joined.unwrap().unwrap();
     result.unwrap()
 }
@@ -43,13 +59,25 @@ async fn worktree_revision_survives_owner_restart() {
     let mut revision = serde_json::Value::Null;
     let mut target = std::path::PathBuf::new();
     for phase in ["initial", "unchanged", "changed"] {
-        let config = root.path().join("config"); let auth = root.path().join("auth");
-        let owner = tokio::task::spawn_blocking(move || DaemonServer::new_with_paths(Some(config), Some(auth))).await.unwrap();
+        let config = root.path().join("config");
+        let auth = root.path().join("auth");
+        let owner = tokio::task::spawn_blocking(move || {
+            DaemonServer::new_with_paths(Some(config), Some(auth))
+        })
+        .await
+        .unwrap();
         let state = owner.remote_state().clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move { axum::serve(listener, create_remote_router(state)).with_graceful_shutdown(async { let _ = stopped.await; }).await.unwrap(); });
+        let task = tokio::spawn(async move {
+            axum::serve(listener, create_remote_router(state))
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
         let outcome = std::panic::AssertUnwindSafe(async {
             let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(40)).build().unwrap();
             let endpoint = format!("http://{addr}/api/v1/workspace/worktrees");
@@ -87,19 +115,33 @@ async fn worktree_revision_survives_owner_restart() {
         drop(owner);
         assert!(tokio::net::TcpStream::connect(addr).await.is_err());
         if let Err(panic) = outcome {
-            tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+            tokio::task::spawn_blocking(move || root.close().unwrap())
+                .await
+                .unwrap();
             std::panic::resume_unwind(panic);
         }
         if phase == "unchanged" {
             let path = target.clone();
             tokio::task::spawn_blocking(move || {
-                ferryx_lib::worktree::run_git(&path, &["commit", "--allow-empty", "-m", "offline-external"]).unwrap();
-                assert!(ferryx_lib::worktree::run_git(path, &["status", "--porcelain"]).unwrap().is_empty());
-            }).await.unwrap();
+                ferryx_lib::worktree::run_git(
+                    &path,
+                    &["commit", "--allow-empty", "-m", "offline-external"],
+                )
+                .unwrap();
+                assert!(
+                    ferryx_lib::worktree::run_git(path, &["status", "--porcelain"])
+                        .unwrap()
+                        .is_empty()
+                );
+            })
+            .await
+            .unwrap();
         }
         eprintln!("A08 revision phase={phase} listener_joined=true owner_dropped=true connection_refused=true");
     }
-    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
     eprintln!("A08 revision post_commit_change=true unchanged_restart_equal=true offline_clean_change_stale_delete=true private_root_removed=true");
 }
 
@@ -123,10 +165,20 @@ async fn machine_worktree_http_contract() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let state = server.remote_state().clone();
-    let mut changes = state.machine_services.as_ref().unwrap().workspaces.subscribe_worktree_changes();
+    let mut changes = state
+        .machine_services
+        .as_ref()
+        .unwrap()
+        .workspaces
+        .subscribe_worktree_changes();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let mut gateway = tokio::spawn(async move {
-        axum::serve(listener, create_remote_router(state)).with_graceful_shutdown(async { let _ = stopped.await; }).await.unwrap();
+        axum::serve(listener, create_remote_router(state))
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
     });
     // A session is spawned only on unix; elsewhere nothing needs closing.
     #[cfg(unix)]
@@ -429,48 +481,107 @@ async fn machine_worktree_http_contract() {
         let row = inventory["worktrees"].as_array().unwrap().iter().find(|row| row["path"].as_str() == canonical.to_str()).unwrap();
         assert!(row["prunable"].is_string());
     }).catch_unwind().await;
-    if let Some(session) = owned_session { server.terminal_service().close_session(&session).await.unwrap(); }
+    if let Some(session) = owned_session {
+        server
+            .terminal_service()
+            .close_session(&session)
+            .await
+            .unwrap();
+    }
     let _ = stop.send(());
     let joined = tokio::time::timeout(Duration::from_secs(45), &mut gateway).await;
-    if joined.is_err() { gateway.abort(); let _ = gateway.await; }
+    if joined.is_err() {
+        gateway.abort();
+        let _ = gateway.await;
+    }
     drop(server);
     if outcome.is_ok() {
         let (request, expected) = restart_replay.expect("committed creation");
         let config = root.path().join("data/config");
         let auth = root.path().join("data/auth");
-        let owner = tokio::task::spawn_blocking(move || DaemonServer::new_with_paths(Some(config), Some(auth))).await.unwrap();
+        let owner = tokio::task::spawn_blocking(move || {
+            DaemonServer::new_with_paths(Some(config), Some(auth))
+        })
+        .await
+        .unwrap();
         let state = owner.remote_state().clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let mut listener_task = tokio::spawn(async move {
-            axum::serve(listener, create_remote_router(state)).with_graceful_shutdown(async { let _ = stopped.await; }).await.unwrap();
+            axum::serve(listener, create_remote_router(state))
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
         });
         let replay_outcome = std::panic::AssertUnwindSafe(async {
-            let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(40)).build().unwrap();
-            let response = client.post(format!("http://{addr}/api/v1/workspace/worktrees")).bearer_auth(&token).body(request.to_string()).send().await.unwrap();
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(40))
+                .build()
+                .unwrap();
+            let response = client
+                .post(format!("http://{addr}/api/v1/workspace/worktrees"))
+                .bearer_auth(&token)
+                .body(request.to_string())
+                .send()
+                .await
+                .unwrap();
             assert_eq!(response.status().as_u16(), 201);
-            let replay: serde_json::Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+            let replay: serde_json::Value =
+                serde_json::from_str(&response.text().await.unwrap()).unwrap();
             assert_eq!(replay, expected);
-            let inventory = client.get(format!("http://{addr}/api/v1/workspace/worktrees")).bearer_auth(&token).query(&[("workspaceId",request["workspaceId"].as_str().unwrap())]).send().await.unwrap();
+            let inventory = client
+                .get(format!("http://{addr}/api/v1/workspace/worktrees"))
+                .bearer_auth(&token)
+                .query(&[("workspaceId", request["workspaceId"].as_str().unwrap())])
+                .send()
+                .await
+                .unwrap();
             assert_eq!(inventory.status().as_u16(), 200);
-            let inventory: serde_json::Value = serde_json::from_str(&inventory.text().await.unwrap()).unwrap();
-            assert_eq!(inventory["worktrees"].as_array().unwrap().iter().filter(|row| row["path"] == expected["path"]).count(), 1);
+            let inventory: serde_json::Value =
+                serde_json::from_str(&inventory.text().await.unwrap()).unwrap();
+            assert_eq!(
+                inventory["worktrees"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row["path"] == expected["path"])
+                    .count(),
+                1
+            );
             eprintln!("A08 RESTART same_request_same_row=true managed_target_count=1");
-        }).catch_unwind().await;
+        })
+        .catch_unwind()
+        .await;
         let _ = stop.send(());
         let joined = tokio::time::timeout(Duration::from_secs(45), &mut listener_task).await;
-        if joined.is_err() { listener_task.abort(); let _ = listener_task.await; }
+        if joined.is_err() {
+            listener_task.abort();
+            let _ = listener_task.await;
+        }
         drop(owner);
         if let Err(panic) = replay_outcome {
-            tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+            tokio::task::spawn_blocking(move || root.close().unwrap())
+                .await
+                .unwrap();
             std::panic::resume_unwind(panic);
         }
         joined.unwrap().unwrap();
     }
     let receipt = root.path().to_owned();
-    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
-    eprintln!("A08 CLEANUP listener_joined={} private_root_removed={}", joined.is_ok(), !exists(&receipt).await);
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
+    eprintln!(
+        "A08 CLEANUP listener_joined={} private_root_removed={}",
+        joined.is_ok(),
+        !exists(&receipt).await
+    );
     joined.unwrap().unwrap();
-    if let Err(panic) = outcome { std::panic::resume_unwind(panic); }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }

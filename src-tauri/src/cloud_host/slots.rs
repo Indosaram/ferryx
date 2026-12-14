@@ -63,7 +63,10 @@ pub enum SlotError {
     /// The release names a different holder, so it would steal a live slot.
     NotHolder { slot: String, holder: String },
     /// The pool could not be read or written.
-    Io { action: &'static str, message: String },
+    Io {
+        action: &'static str,
+        message: String,
+    },
 }
 
 impl SlotError {
@@ -80,7 +83,10 @@ impl SlotError {
     }
 
     fn io(action: &'static str, path: &Path, error: &std::io::Error) -> Self {
-        SlotError::Io { action, message: format!("{}: {error}", path.display()) }
+        SlotError::Io {
+            action,
+            message: format!("{}: {error}", path.display()),
+        }
     }
 }
 
@@ -92,14 +98,25 @@ impl std::fmt::Display for SlotError {
                  slot to the pool",
             ),
             SlotError::AlreadyLeased { slot, holder } => {
-                write!(f, "SLOT_ALREADY_LEASED: relay slot {slot} is leased to {holder}")
+                write!(
+                    f,
+                    "SLOT_ALREADY_LEASED: relay slot {slot} is leased to {holder}"
+                )
             }
-            SlotError::UnknownSlot(slot) => write!(f, "SLOT_UNKNOWN: no relay slot named {slot} exists"),
+            SlotError::UnknownSlot(slot) => {
+                write!(f, "SLOT_UNKNOWN: no relay slot named {slot} exists")
+            }
             SlotError::Corrupt { slot, detail } => {
-                write!(f, "SLOT_CORRUPT: relay slot {slot} cannot be read: {detail}")
+                write!(
+                    f,
+                    "SLOT_CORRUPT: relay slot {slot} cannot be read: {detail}"
+                )
             }
             SlotError::NotHolder { slot, holder } => {
-                write!(f, "SLOT_NOT_HOLDER: relay slot {slot} is leased to {holder}, not to this machine")
+                write!(
+                    f,
+                    "SLOT_NOT_HOLDER: relay slot {slot} is leased to {holder}, not to this machine"
+                )
             }
             SlotError::Io { action, message } => write!(f, "SLOT_IO_ERROR: {action}: {message}"),
         }
@@ -160,7 +177,11 @@ impl SlotLease {
 
 impl std::fmt::Display for SlotLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "relay slot {} (machineId {}) leased to {}", self.slot, self.machine_id, self.name)
+        write!(
+            f,
+            "relay slot {} (machineId {}) leased to {}",
+            self.slot, self.machine_id, self.name
+        )
     }
 }
 
@@ -181,12 +202,12 @@ impl SlotRegistry {
 
     /// The real location: `$HOME/.ferryx/cloud-slots`.
     pub fn default_location() -> Result<Self, SlotError> {
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).ok_or_else(|| {
-            SlotError::Io {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .ok_or_else(|| SlotError::Io {
                 action: "resolve the home directory",
                 message: "cannot resolve the home directory for the relay slot pool".to_string(),
-            }
-        })?;
+            })?;
         Ok(Self::at(location_in(Path::new(&home))))
     }
 
@@ -240,7 +261,10 @@ where
 {
     crate::ipc::run_blocking(move || Ok::<_, IpcError>(operation()))
         .await
-        .map_err(|error| SlotError::Io { action: "run the slot operation", message: error.message })?
+        .map_err(|error| SlotError::Io {
+            action: "run the slot operation",
+            message: error.message,
+        })?
 }
 
 /// The lease record as it is written to disk. No key material, by construction.
@@ -302,7 +326,10 @@ fn acquire(root: &Path, requested: Option<&str>, name: &str) -> Result<SlotLease
         match read_lease(&dir, slot)? {
             Some(record) => {
                 if requested.is_some() {
-                    return Err(SlotError::AlreadyLeased { slot: slot.clone(), holder: record.name });
+                    return Err(SlotError::AlreadyLeased {
+                        slot: slot.clone(),
+                        holder: record.name,
+                    });
                 }
             }
             None => {
@@ -313,7 +340,11 @@ fn acquire(root: &Path, requested: Option<&str>, name: &str) -> Result<SlotLease
                 // best effort, as in the catalog, because a mode we cannot set must not fail a
                 // lease the operator asked for.
                 let _ = restrict(&dir, 0o700);
-                let record = LeaseRecord { version: LEASE_VERSION, name: name.to_string(), leased_at: now_ms() };
+                let record = LeaseRecord {
+                    version: LEASE_VERSION,
+                    name: name.to_string(),
+                    leased_at: now_ms(),
+                };
                 write_lease(&dir, &record)?;
                 return Ok(SlotLease {
                     slot: slot.clone(),
@@ -348,7 +379,10 @@ fn release_at(root: &Path, slot: &str, name: &str) -> Result<(), SlotError> {
         return Ok(());
     };
     if record.name != name {
-        return Err(SlotError::NotHolder { slot: slot.to_string(), holder: record.name });
+        return Err(SlotError::NotHolder {
+            slot: slot.to_string(),
+            holder: record.name,
+        });
     }
     let path = dir.join(LEASE_FILE);
     match std::fs::remove_file(&path) {
@@ -392,10 +426,11 @@ fn slot_names(root: &Path) -> Result<Vec<String>, SlotError> {
 fn read_identity(root: &Path, slot: &str) -> Result<Identity, SlotError> {
     let path = root.join(slot).join(IDENTITY_FILE);
     let bytes = std::fs::read(&path).map_err(|error| SlotError::io("read", &path, &error))?;
-    let parsed: IdentityFile = serde_json::from_slice(&bytes).map_err(|error| SlotError::Corrupt {
-        slot: slot.to_string(),
-        detail: format!("{IDENTITY_FILE}: {error}"),
-    })?;
+    let parsed: IdentityFile =
+        serde_json::from_slice(&bytes).map_err(|error| SlotError::Corrupt {
+            slot: slot.to_string(),
+            detail: format!("{IDENTITY_FILE}: {error}"),
+        })?;
     // From here on the keypair is only checked and dropped: nothing outside this function can
     // print it, serialize it, or copy it into a log line.
     if parsed.machine_id.trim().is_empty() {
@@ -410,7 +445,10 @@ fn read_identity(root: &Path, slot: &str) -> Result<Identity, SlotError> {
             detail: format!("{IDENTITY_FILE} has no keypair; the record could not connect"),
         });
     }
-    Ok(Identity { machine_id: parsed.machine_id, display_name: parsed.display_name })
+    Ok(Identity {
+        machine_id: parsed.machine_id,
+        display_name: parsed.display_name,
+    })
 }
 
 fn read_lease(dir: &Path, slot: &str) -> Result<Option<LeaseRecord>, SlotError> {
@@ -420,10 +458,11 @@ fn read_lease(dir: &Path, slot: &str) -> Result<Option<LeaseRecord>, SlotError> 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(SlotError::io("read", &path, &error)),
     };
-    let record: LeaseRecord = serde_json::from_slice(&bytes).map_err(|error| SlotError::Corrupt {
-        slot: slot.to_string(),
-        detail: format!("{LEASE_FILE}: {error}"),
-    })?;
+    let record: LeaseRecord =
+        serde_json::from_slice(&bytes).map_err(|error| SlotError::Corrupt {
+            slot: slot.to_string(),
+            detail: format!("{LEASE_FILE}: {error}"),
+        })?;
     if record.name.trim().is_empty() {
         return Err(SlotError::Corrupt {
             slot: slot.to_string(),
@@ -474,7 +513,8 @@ fn write_lease(dir: &Path, record: &LeaseRecord) -> Result<(), SlotError> {
     })?;
     let path = dir.join(LEASE_FILE);
     let temp = dir.join(format!("{LEASE_FILE}.tmp.{}", std::process::id()));
-    write_private_atomically(&path, &temp, &bytes).map_err(|error| SlotError::io("write", &path, &error))
+    write_private_atomically(&path, &temp, &bytes)
+        .map_err(|error| SlotError::io("write", &path, &error))
 }
 
 fn write_private_atomically(path: &Path, temp: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -647,7 +687,9 @@ mod tests {
         assert_eq!(lease.dir(), registry.root().join("record-1"));
         assert!(lease.identity_path().ends_with("record-1/identity.json"));
 
-        let record = read_lease(lease.dir(), "record-1").expect("read").expect("a lease");
+        let record = read_lease(lease.dir(), "record-1")
+            .expect("read")
+            .expect("a lease");
         assert_eq!(record.name, "fx-a");
         assert_eq!(record.version, LEASE_VERSION);
         assert!(record.leased_at > 0);
@@ -659,7 +701,11 @@ mod tests {
         let first = registry.lease("fx-a").await.expect("first");
         let second = registry.lease("fx-b").await.expect("second");
 
-        assert_eq!(first.slot(), "record-1", "the pool hands out the first record in name order");
+        assert_eq!(
+            first.slot(),
+            "record-1",
+            "the pool hands out the first record in name order"
+        );
         assert_eq!(second.slot(), "record-2");
         assert_ne!(first.machine_id(), second.machine_id());
     }
@@ -667,15 +713,27 @@ mod tests {
     #[tokio::test]
     async fn leasing_a_slot_someone_else_holds_is_refused_with_the_holder_name() {
         let (_dir, registry) = pool(&["record-1"]);
-        registry.lease_specific("record-1", "fx-a").await.expect("first holder");
+        registry
+            .lease_specific("record-1", "fx-a")
+            .await
+            .expect("first holder");
 
-        let error = registry.lease_specific("record-1", "fx-b").await.expect_err("double lease");
+        let error = registry
+            .lease_specific("record-1", "fx-b")
+            .await
+            .expect_err("double lease");
         assert_eq!(error.code(), "SLOT_ALREADY_LEASED");
         assert_eq!(
             error,
-            SlotError::AlreadyLeased { slot: "record-1".into(), holder: "fx-a".into() }
+            SlotError::AlreadyLeased {
+                slot: "record-1".into(),
+                holder: "fx-a".into()
+            }
         );
-        assert!(error.to_string().contains("fx-a"), "the refusal names the holder: {error}");
+        assert!(
+            error.to_string().contains("fx-a"),
+            "the refusal names the holder: {error}"
+        );
     }
 
     #[tokio::test]
@@ -700,7 +758,11 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec![LOCK_FILE.to_string()], "nothing but the lock file was created");
+        assert_eq!(
+            entries,
+            vec![LOCK_FILE.to_string()],
+            "nothing but the lock file was created"
+        );
         assert!(!location_in(dir.path()).join(LEASE_FILE).exists());
     }
 
@@ -714,8 +776,14 @@ mod tests {
 
         assert!(registry.lease_of("fx-a").await.unwrap().is_none());
         assert!(!lease.dir().join(LEASE_FILE).exists());
-        assert!(lease.identity_path().exists(), "the record itself stays, keypair and all");
-        let next = registry.lease("fx-b").await.expect("the slot is free again");
+        assert!(
+            lease.identity_path().exists(),
+            "the record itself stays, keypair and all"
+        );
+        let next = registry
+            .lease("fx-b")
+            .await
+            .expect("the slot is free again");
         assert_eq!(next.slot(), "record-1");
     }
 
@@ -729,7 +797,10 @@ mod tests {
         let error = registry.release(&stolen).await.expect_err("not the holder");
         assert_eq!(error.code(), "SLOT_NOT_HOLDER");
         assert!(error.to_string().contains("fx-a"), "{error}");
-        assert!(registry.lease_of("fx-a").await.unwrap().is_some(), "the live lease survives");
+        assert!(
+            registry.lease_of("fx-a").await.unwrap().is_some(),
+            "the live lease survives"
+        );
     }
 
     #[tokio::test]
@@ -738,20 +809,33 @@ mod tests {
         let lease = registry.lease("fx-a").await.expect("lease");
 
         registry.release(&lease).await.expect("first release");
-        registry.release(&lease).await.expect("a second release is already true");
+        registry
+            .release(&lease)
+            .await
+            .expect("a second release is already true");
     }
 
     #[tokio::test]
     async fn a_retried_lease_for_the_same_machine_returns_its_own_slot() {
         let (_dir, registry) = pool(&["record-1", "record-2"]);
         let first = registry.lease("fx-a").await.expect("lease");
-        let retried = registry.lease("fx-a").await.expect("a retried create keeps its slot");
+        let retried = registry
+            .lease("fx-a")
+            .await
+            .expect("a retried create keeps its slot");
 
-        assert_eq!(retried.slot(), first.slot(), "the same machine never takes a second record");
+        assert_eq!(
+            retried.slot(),
+            first.slot(),
+            "the same machine never takes a second record"
+        );
         assert_eq!(registry.lease("fx-b").await.unwrap().slot(), "record-2");
 
         // The named form is idempotent the same way.
-        let named = registry.lease_specific("record-1", "fx-a").await.expect("its own slot");
+        let named = registry
+            .lease_specific("record-1", "fx-a")
+            .await
+            .expect("its own slot");
         assert_eq!(named.slot(), "record-1");
     }
 
@@ -768,19 +852,33 @@ mod tests {
         let lease_path = lease.dir().join(LEASE_FILE);
         assert_eq!(mode_of(&lease_path), 0o600, "the lease is owner-only");
         assert_eq!(mode_of(lease.dir()), 0o700, "the pool stays owner-only");
-        assert_eq!(std::fs::read(&identity).unwrap(), before, "the keypair is never rewritten");
+        assert_eq!(
+            std::fs::read(&identity).unwrap(),
+            before,
+            "the keypair is never rewritten"
+        );
         assert_eq!(mode_of(&identity), mode_before);
-        assert_eq!(std::fs::metadata(&identity).unwrap().modified().unwrap(), leased_at_before);
+        assert_eq!(
+            std::fs::metadata(&identity).unwrap().modified().unwrap(),
+            leased_at_before
+        );
 
         registry.release(&lease).await.expect("release");
-        assert_eq!(std::fs::read(&identity).unwrap(), before, "release never touches the keypair");
+        assert_eq!(
+            std::fs::read(&identity).unwrap(),
+            before,
+            "release never touches the keypair"
+        );
         // The temp file the rename published is gone: no partial lease is left behind.
         let leftovers: Vec<String> = std::fs::read_dir(lease.dir())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|name| name.contains(".tmp."))
             .collect();
-        assert!(leftovers.is_empty(), "temp files are renamed, not left: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "temp files are renamed, not left: {leftovers:?}"
+        );
     }
 
     #[tokio::test]
@@ -789,8 +887,14 @@ mod tests {
         let lease = registry.lease("fx-a").await.expect("lease");
 
         let written = std::fs::read_to_string(lease.dir().join(LEASE_FILE)).unwrap();
-        assert!(!written.contains(PLANTED_PRIVATE_KEY), "the lease must never hold a key: {written}");
-        assert!(!written.contains("cHVibGljLWtleQ=="), "nor a public key: {written}");
+        assert!(
+            !written.contains(PLANTED_PRIVATE_KEY),
+            "the lease must never hold a key: {written}"
+        );
+        assert!(
+            !written.contains("cHVibGljLWtleQ=="),
+            "nor a public key: {written}"
+        );
         assert!(written.contains("fx-a"));
     }
 
@@ -802,7 +906,11 @@ mod tests {
         seed_slot(registry.root(), "record-1");
 
         let lease = registry.lease("fx-a").await.expect("the real slot");
-        assert_eq!(lease.slot(), "record-1", "a directory with no identity is not a slot");
+        assert_eq!(
+            lease.slot(),
+            "record-1",
+            "a directory with no identity is not a slot"
+        );
         assert!(!registry.root().join("not-a-slot").join(LEASE_FILE).exists());
         assert!(!dir.path().join("stray-file").join(LEASE_FILE).exists());
     }
@@ -810,11 +918,21 @@ mod tests {
     #[tokio::test]
     async fn a_corrupt_identity_is_reported_and_never_leased() {
         let (_dir, registry) = pool(&["record-1"]);
-        std::fs::write(registry.root().join("record-1").join(IDENTITY_FILE), b"{not json").unwrap();
+        std::fs::write(
+            registry.root().join("record-1").join(IDENTITY_FILE),
+            b"{not json",
+        )
+        .unwrap();
 
-        let error = registry.lease("fx-a").await.expect_err("a broken record is not a slot");
+        let error = registry
+            .lease("fx-a")
+            .await
+            .expect_err("a broken record is not a slot");
         assert_eq!(error.code(), "SLOT_CORRUPT");
-        assert!(!registry.root().join("record-1").join(LEASE_FILE).exists(), "no lease on a broken slot");
+        assert!(
+            !registry.root().join("record-1").join(LEASE_FILE).exists(),
+            "no lease on a broken slot"
+        );
     }
 
     #[tokio::test]
@@ -826,7 +944,10 @@ mod tests {
         )
         .unwrap();
 
-        let error = registry.lease("fx-a").await.expect_err("a slot that cannot connect");
+        let error = registry
+            .lease("fx-a")
+            .await
+            .expect_err("a slot that cannot connect");
         assert_eq!(error.code(), "SLOT_CORRUPT");
         assert!(error.to_string().contains("no keypair"), "{error}");
     }
@@ -838,9 +959,15 @@ mod tests {
         std::fs::write(lease.dir().join(LEASE_FILE), b"{not json").unwrap();
 
         // Reading it as free would hand one record to two machines at once.
-        let error = registry.lease("fx-b").await.expect_err("a corrupt lease is not free");
+        let error = registry
+            .lease("fx-b")
+            .await
+            .expect_err("a corrupt lease is not free");
         assert_eq!(error.code(), "SLOT_CORRUPT");
-        assert_eq!(std::fs::read(lease.dir().join(LEASE_FILE)).unwrap(), b"{not json");
+        assert_eq!(
+            std::fs::read(lease.dir().join(LEASE_FILE)).unwrap(),
+            b"{not json"
+        );
     }
 
     #[tokio::test]
@@ -849,7 +976,10 @@ mod tests {
         let lease = registry.lease("fx-a").await.expect("lease");
         std::fs::write(
             lease.dir().join(LEASE_FILE),
-            format!("{{\"version\":{},\"name\":\"fx-z\",\"leasedAt\":1}}", LEASE_VERSION + 1),
+            format!(
+                "{{\"version\":{},\"name\":\"fx-z\",\"leasedAt\":1}}",
+                LEASE_VERSION + 1
+            ),
         )
         .unwrap();
 
@@ -866,16 +996,28 @@ mod tests {
         let debug = format!("{lease:?}");
         let display = format!("{lease}");
         for rendered in [&debug, &display] {
-            assert!(!rendered.contains(PLANTED_PRIVATE_KEY), "key leak: {rendered}");
-            assert!(!rendered.contains("cHVibGljLWtleQ=="), "key leak: {rendered}");
-            assert!(!rendered.to_lowercase().contains("privatekey"), "key leak: {rendered}");
+            assert!(
+                !rendered.contains(PLANTED_PRIVATE_KEY),
+                "key leak: {rendered}"
+            );
+            assert!(
+                !rendered.contains("cHVibGljLWtleQ=="),
+                "key leak: {rendered}"
+            );
+            assert!(
+                !rendered.to_lowercase().contains("privatekey"),
+                "key leak: {rendered}"
+            );
         }
         assert!(display.contains("record-1"));
         assert!(display.contains("record-1-machine"));
         assert!(display.contains("fx-a"));
 
         // The error paths are just as quiet: no identity bytes, no key.
-        let error = SlotError::AlreadyLeased { slot: "record-1".into(), holder: "fx-b".into() };
+        let error = SlotError::AlreadyLeased {
+            slot: "record-1".into(),
+            holder: "fx-b".into(),
+        };
         assert!(!format!("{error:?}{error}").contains(PLANTED_PRIVATE_KEY));
     }
 
@@ -884,7 +1026,10 @@ mod tests {
         let (_dir, registry) = pool(&["record-1"]);
 
         for name in ["../record-1", "a/b", "..", ".hidden"] {
-            let error = registry.lease_specific(name, "fx-a").await.expect_err("not a slot");
+            let error = registry
+                .lease_specific(name, "fx-a")
+                .await
+                .expect_err("not a slot");
             assert_eq!(error.code(), "SLOT_UNKNOWN", "{name}");
         }
         assert!(registry.lease_of("fx-a").await.unwrap().is_none());
@@ -901,7 +1046,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn flock_probe_child() {
-        let Ok(mode) = std::env::var("FX_FLOCK_MODE") else { return };
+        let Ok(mode) = std::env::var("FX_FLOCK_MODE") else {
+            return;
+        };
         let root = PathBuf::from(std::env::var("FX_FLOCK_ROOT").expect("FX_FLOCK_ROOT"));
         match mode.as_str() {
             // Take the lock without waiting. A second open file description in a second process
@@ -971,7 +1118,10 @@ mod tests {
         // The control: with nobody holding it, a second process takes the lock. Without this, a
         // blocked result below would prove nothing about the lock.
         let free = run_child("probe", registry.root());
-        assert!(free.contains("FX_PROBE=LOCK_TAKEN"), "an unheld lock is free: {free}");
+        assert!(
+            free.contains("FX_PROBE=LOCK_TAKEN"),
+            "an unheld lock is free: {free}"
+        );
 
         let held = RegistryLock::acquire(registry.root()).expect("hold the pool lock");
         let blocked = run_child("probe", registry.root());
@@ -987,7 +1137,11 @@ mod tests {
         let leased = run_child("lease", registry.root());
         assert!(leased.contains("FX_PROBE=LEASED record-1"), "{leased}");
         assert_eq!(
-            registry.lease_of("fx-child").await.unwrap().map(|lease| lease.slot().to_string()),
+            registry
+                .lease_of("fx-child")
+                .await
+                .unwrap()
+                .map(|lease| lease.slot().to_string()),
             Some("record-1".to_string()),
             "the child's lease is the one the parent reads"
         );

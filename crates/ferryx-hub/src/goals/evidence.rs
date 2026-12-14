@@ -65,7 +65,9 @@ impl EvidenceBundle {
     pub fn attested_refs(&self) -> Vec<String> {
         self.items
             .iter()
-            .filter(|item| item.source != EvidenceSource::AgentClaim && is_attested_ref(&item.reference))
+            .filter(|item| {
+                item.source != EvidenceSource::AgentClaim && is_attested_ref(&item.reference)
+            })
             .map(|item| item.reference.clone())
             .collect()
     }
@@ -138,7 +140,9 @@ pub async fn collect<C: AgentControl + ?Sized>(
             .execute(
                 crate::lanes::state::lane_host(pool, lane_key)
                     .await
-                    .map_err(|error| GoalError::Hub(crate::error::HubError::message(error.to_string())))?
+                    .map_err(|error| {
+                        GoalError::Hub(crate::error::HubError::message(error.to_string()))
+                    })?
                     .as_deref(),
                 AgentOp::Read { session_id },
             )
@@ -313,7 +317,9 @@ pub fn verifier_signal(verifier: &str) -> Option<DoneSignal> {
         }
         return match &signals[0] {
             DoneSignal::Command { .. } => signals.pop(),
-            DoneSignal::File { sha256: Some(_), .. } => signals.pop(),
+            DoneSignal::File {
+                sha256: Some(_), ..
+            } => signals.pop(),
             DoneSignal::File { path, sha256: None } if is_cron_staging_marker(path) => {
                 signals.pop()
             }
@@ -730,7 +736,10 @@ mod tests {
     fn only_ferryx_refs_are_attested() {
         assert!(is_attested_ref("sig:0"));
         assert!(is_attested_ref("git:clean"));
-        assert!(!is_attested_ref("screen:r7"), "screen text is never evidence");
+        assert!(
+            !is_attested_ref("screen:r7"),
+            "screen text is never evidence"
+        );
         assert!(is_attested_ref("observer:state"));
         assert!(!is_attested_ref(CLAIM_REF));
         assert!(!is_attested_ref("sig:"));
@@ -765,7 +774,10 @@ mod tests {
         assert!(attested.contains(&"sig:0".to_owned()));
         assert!(attested.contains(&"git:clean".to_owned()));
         assert!(!attested.contains(&CLAIM_REF.to_owned()));
-        assert!(!attested.contains(&"screen:r7".to_owned()), "screen text is never evidence");
+        assert!(
+            !attested.contains(&"screen:r7".to_owned()),
+            "screen text is never evidence"
+        );
         assert!(matches!(
             control.ops().as_slice(),
             [(None, AgentOp::Read { session_id })] if session_id == "pane-1"
@@ -851,7 +863,10 @@ mod tests {
         let hashed = format!("file ok.txt sha256={}", "c".repeat(64));
         assert!(matches!(
             verifier_signal(&hashed),
-            Some(DoneSignal::File { sha256: Some(_), .. })
+            Some(DoneSignal::File {
+                sha256: Some(_),
+                ..
+            })
         ));
         // The hub's own cron staging marker is the one bare file it reads.
         assert!(matches!(

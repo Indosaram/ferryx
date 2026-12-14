@@ -23,7 +23,9 @@ impl Gateway {
             Some(root.path().join("data/config")),
             Some(root.path().join("data/auth")),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let addr = listener.local_addr().expect("addr");
         // Agent control is off on a fresh daemon (the owner opts in); every route here is an
         // agent-control route, so the fixture is the owner who turned it on. The off state is
@@ -32,7 +34,12 @@ impl Gateway {
         let router = create_remote_router(daemon.remote_state().clone());
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(async move { axum::serve(listener, router).await.expect("serve") });
-        Self { _root: root, daemon, addr, tasks }
+        Self {
+            _root: root,
+            daemon,
+            addr,
+            tasks,
+        }
     }
 
     fn state(&self) -> &Arc<RemoteGatewayState> {
@@ -41,22 +48,38 @@ impl Gateway {
 
     fn token(&self, permission: DevicePermission, scope: DeviceAccessScope) -> String {
         let auth = &self.state().auth_manager;
-        let pin = auth.create_scoped_pairing_code(permission, scope).expect("pin");
-        auth.exchange_pairing_code(&pin, "supervisor fixture").expect("token").0
+        let pin = auth
+            .create_scoped_pairing_code(permission, scope)
+            .expect("pin");
+        auth.exchange_pairing_code(&pin, "supervisor fixture")
+            .expect("token")
+            .0
     }
 
     fn authorized_machine_token(&self) -> String {
         let token = self.token(DevicePermission::Control, DeviceAccessScope::Machine);
-        let device = self.state().auth_manager.validate_token(&token).expect("fixture device");
+        let device = self
+            .state()
+            .auth_manager
+            .validate_token(&token)
+            .expect("fixture device");
         // Pairing a fresh machine does not opt it into agent control. Explicitly grant
         // only this fixture device access before testing the downstream hub/body contract.
-        self.state().set_agent_control(true, Vec::new()).expect("enable fixture control");
+        self.state()
+            .set_agent_control(true, Vec::new())
+            .expect("enable fixture control");
         self.state().agent_control_policy.restrict_to([device.id]);
         token
     }
 
-    async fn send(&self, request: reqwest::RequestBuilder) -> (u16, Option<String>, serde_json::Value) {
-        let response = tokio::time::timeout(LIMIT, request.send()).await.expect("bounded").expect("response");
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> (u16, Option<String>, serde_json::Value) {
+        let response = tokio::time::timeout(LIMIT, request.send())
+            .await
+            .expect("bounded")
+            .expect("response");
         let status = response.status().as_u16();
         let cache = response
             .headers()
@@ -68,14 +91,24 @@ impl Gateway {
     }
 
     async fn get(&self, path: &str, token: &str) -> (u16, Option<String>, serde_json::Value) {
-        self.send(client().get(format!("http://{}{path}", self.addr)).bearer_auth(token)).await
+        self.send(
+            client()
+                .get(format!("http://{}{path}", self.addr))
+                .bearer_auth(token),
+        )
+        .await
     }
 
     async fn post(&self, token: &str, body: &str) -> (u16, Option<String>, serde_json::Value) {
         self.post_to("/api/v1/supervisor/pause", token, body).await
     }
 
-    async fn post_to(&self, path: &str, token: &str, body: &str) -> (u16, Option<String>, serde_json::Value) {
+    async fn post_to(
+        &self,
+        path: &str,
+        token: &str,
+        body: &str,
+    ) -> (u16, Option<String>, serde_json::Value) {
         self.send(
             client()
                 .post(format!("http://{}{path}", self.addr))
@@ -92,7 +125,11 @@ impl Gateway {
 }
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().timeout(LIMIT).build().expect("client")
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(LIMIT)
+        .build()
+        .expect("client")
 }
 
 const PAUSE: &str = r#"{"laneKey":"ledger","paused":true}"#;
@@ -101,7 +138,10 @@ const PAUSE: &str = r#"{"laneKey":"ledger","paused":true}"#;
 async fn a_mirror_device_cannot_read_the_supervisor() {
     let gateway = Gateway::start().await;
     let token = gateway.token(DevicePermission::Control, DeviceAccessScope::Mirror);
-    gateway.state().set_agent_control(true, Vec::new()).expect("enable policy to exercise scope denial");
+    gateway
+        .state()
+        .set_agent_control(true, Vec::new())
+        .expect("enable policy to exercise scope denial");
 
     let (status, _, body) = gateway.get("/api/v1/supervisor", &token).await;
 
@@ -118,7 +158,10 @@ async fn a_device_outside_the_agent_control_allowlist_cannot_pause_a_lane() {
     let token = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
     // Agent control stays on; only the allowlist leaves this device out.
     assert!(gateway.state().agent_control_policy.enabled());
-    gateway.state().agent_control_policy.restrict_to(["another-device"]);
+    gateway
+        .state()
+        .agent_control_policy
+        .restrict_to(["another-device"]);
 
     let (status, _, body) = gateway.post(&token, PAUSE).await;
 
@@ -204,7 +247,11 @@ async fn a_malformed_pause_body_is_an_invalid_request() {
     let gateway = Gateway::start().await;
     let token = gateway.authorized_machine_token();
 
-    for body in [r#"{"laneKey":"ledger"}"#, r#"{"laneKey":"ledger","paused":"yes"}"#, "not json"] {
+    for body in [
+        r#"{"laneKey":"ledger"}"#,
+        r#"{"laneKey":"ledger","paused":"yes"}"#,
+        "not json",
+    ] {
         let (status, _, answer) = gateway.post(&token, body).await;
 
         assert_eq!(status, 400, "{body} -> {answer}");
@@ -218,7 +265,9 @@ async fn a_start_without_an_open_hub_is_supervisor_unavailable() {
     let gateway = Gateway::start().await;
     let token = gateway.authorized_machine_token();
 
-    let (status, _, body) = gateway.post_to("/api/v1/supervisor/start", &token, "").await;
+    let (status, _, body) = gateway
+        .post_to("/api/v1/supervisor/start", &token, "")
+        .await;
 
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"]["code"], SUPERVISOR_UNAVAILABLE_CODE);
@@ -233,7 +282,9 @@ async fn a_start_on_standby_is_409_supervisor_standby_naming_the_holder() {
     });
     assert_eq!(refused.status(), StatusCode::CONFLICT);
     let body: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(refused.into_body(), 64 * 1024).await.expect("body"),
+        &axum::body::to_bytes(refused.into_body(), 64 * 1024)
+            .await
+            .expect("body"),
     )
     .expect("json");
     assert_eq!(body["error"]["code"], SUPERVISOR_STANDBY_CODE);
@@ -246,8 +297,14 @@ async fn only_an_admitted_machine_control_device_may_start_the_hub() {
     let gateway = Gateway::start().await;
     let mirror = gateway.token(DevicePermission::Control, DeviceAccessScope::Mirror);
     let outsider = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
-    gateway.state().set_agent_control(true, Vec::new()).expect("enable policy to exercise denials");
-    gateway.state().agent_control_policy.restrict_to(["another-device"]);
+    gateway
+        .state()
+        .set_agent_control(true, Vec::new())
+        .expect("enable policy to exercise denials");
+    gateway
+        .state()
+        .agent_control_policy
+        .restrict_to(["another-device"]);
 
     for token in [&mirror, &outsider] {
         let (status, _, body) = gateway.post_to("/api/v1/supervisor/start", token, "").await;
@@ -268,7 +325,9 @@ async fn a_request_on_standby_is_409_supervisor_standby_naming_the_holder() {
     ] {
         assert_eq!(refused.status(), StatusCode::CONFLICT);
         let body: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(refused.into_body(), 64 * 1024).await.expect("body"),
+            &axum::body::to_bytes(refused.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
         )
         .expect("json");
         assert_eq!(body["error"]["code"], SUPERVISOR_STANDBY_CODE);
@@ -288,20 +347,42 @@ async fn on_standby_the_phone_routes_answer_409_with_the_holder() {
 
     let pause = serde_json::json!({"requestId": "qa-standby-1", "projectId": project_id, "goalId": goal_id,
         "expectedRevision": 1, "action": "pause", "payload": {"reason": "phone"}});
-    let request = gateway.post_to("/api/v1/supervisor/request", &token, &pause.to_string()).await;
+    let request = gateway
+        .post_to("/api/v1/supervisor/request", &token, &pause.to_string())
+        .await;
     let conversation = gateway
-        .get(&format!("/api/v1/supervisor/conversation?projectId={project_id}"), &token)
+        .get(
+            &format!("/api/v1/supervisor/conversation?projectId={project_id}"),
+            &token,
+        )
         .await;
     let memory = gateway.get("/api/v1/supervisor/memory", &token).await;
     crate::hub_runtime::stand_by_for_test(None);
 
-    for (route, (status, _, body)) in [("request", request), ("conversation", conversation), ("memory", memory)] {
+    for (route, (status, _, body)) in [
+        ("request", request),
+        ("conversation", conversation),
+        ("memory", memory),
+    ] {
         assert_eq!(status, 409, "{route}: {body}");
-        assert_eq!(body["error"]["code"], SUPERVISOR_STANDBY_CODE, "{route}: {body}");
-        assert_eq!(body["error"]["details"]["holderMachineId"], "mach-b", "{route}");
-        assert_eq!(body["error"]["details"]["holderLabel"], "Laptop B", "{route}");
+        assert_eq!(
+            body["error"]["code"], SUPERVISOR_STANDBY_CODE,
+            "{route}: {body}"
+        );
+        assert_eq!(
+            body["error"]["details"]["holderMachineId"], "mach-b",
+            "{route}"
+        );
+        assert_eq!(
+            body["error"]["details"]["holderLabel"], "Laptop B",
+            "{route}"
+        );
     }
-    assert_eq!(goal_row(&pool, &goal_id).await, ("ready".into(), 1), "the standby changed nothing");
+    assert_eq!(
+        goal_row(&pool, &goal_id).await,
+        ("ready".into(), 1),
+        "the standby changed nothing"
+    );
     gateway.stop().await;
 }
 
@@ -316,14 +397,19 @@ async fn only_an_admitted_machine_control_device_may_send_observations() {
     let mirror = gateway.token(DevicePermission::Control, DeviceAccessScope::Mirror);
     let outsider = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
     let control = gateway.authorized_machine_token();
-    let observation = serde_json::json!({"kind": "keystrokes", "sessionId": "pane-1", "nowMs": 1}).to_string();
+    let observation =
+        serde_json::json!({"kind": "keystrokes", "sessionId": "pane-1", "nowMs": 1}).to_string();
 
     for token in [&view, &mirror, &outsider] {
-        let (status, _, body) = gateway.post_to("/api/v1/supervisor/observe", token, &observation).await;
+        let (status, _, body) = gateway
+            .post_to("/api/v1/supervisor/observe", token, &observation)
+            .await;
         assert_eq!(status, 403, "{body}");
         assert_eq!(body["error"]["code"], "FORBIDDEN");
     }
-    let (status, _, body) = gateway.post_to("/api/v1/supervisor/observe", &control, &observation).await;
+    let (status, _, body) = gateway
+        .post_to("/api/v1/supervisor/observe", &control, &observation)
+        .await;
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"]["code"], SUPERVISOR_UNAVAILABLE_CODE);
     gateway.stop().await;
@@ -337,22 +423,40 @@ async fn only_an_admitted_machine_control_device_may_send_observations() {
 async fn a_view_only_machine_device_reads_but_cannot_observe_or_pause() {
     let gateway = Gateway::start().await;
     let token = gateway.authorized_machine_token();
-    let device = gateway.state().auth_manager.validate_token(&token).expect("fixture device");
-    gateway.state().auth_manager.force_device_permission(&device.id, DevicePermission::View);
-    let observation = serde_json::json!({"kind": "keystrokes", "sessionId": "pane-1", "nowMs": 1}).to_string();
+    let device = gateway
+        .state()
+        .auth_manager
+        .validate_token(&token)
+        .expect("fixture device");
+    gateway
+        .state()
+        .auth_manager
+        .force_device_permission(&device.id, DevicePermission::View);
+    let observation =
+        serde_json::json!({"kind": "keystrokes", "sessionId": "pane-1", "nowMs": 1}).to_string();
 
     let (status, _, body) = gateway.get("/api/v1/supervisor", &token).await;
     assert_eq!(status, 200, "a view-only device reads the snapshot: {body}");
-    let (status, _, body) = gateway.post_to("/api/v1/supervisor/observe", &token, &observation).await;
+    let (status, _, body) = gateway
+        .post_to("/api/v1/supervisor/observe", &token, &observation)
+        .await;
     assert_eq!(status, 403, "observe is mutating: {body}");
     assert_eq!(body["error"]["code"], "FORBIDDEN");
     let (status, _, body) = gateway.post(&token, PAUSE).await;
     assert_eq!(status, 403, "pause is mutating: {body}");
     assert_eq!(body["error"]["code"], "FORBIDDEN");
 
-    gateway.state().auth_manager.force_device_permission(&device.id, DevicePermission::Control);
-    let (status, _, body) = gateway.post_to("/api/v1/supervisor/observe", &token, &observation).await;
-    assert_eq!(status, 503, "a Control device passes the grant check: {body}");
+    gateway
+        .state()
+        .auth_manager
+        .force_device_permission(&device.id, DevicePermission::Control);
+    let (status, _, body) = gateway
+        .post_to("/api/v1/supervisor/observe", &token, &observation)
+        .await;
+    assert_eq!(
+        status, 503,
+        "a Control device passes the grant check: {body}"
+    );
     assert_eq!(body["error"]["code"], SUPERVISOR_UNAVAILABLE_CODE);
     gateway.stop().await;
 }
@@ -367,13 +471,15 @@ async fn lane_lifecycle_route_requires_machine_control_and_reaches_local_hub() {
     let payload = serde_json::json!({ "operation": "read", "body": {} }).to_string();
 
     for token in [&view, &mirror, &outsider] {
-        let (status, _, body) =
-            gateway.post_to("/api/v1/supervisor/lane-lifecycle", token, &payload).await;
+        let (status, _, body) = gateway
+            .post_to("/api/v1/supervisor/lane-lifecycle", token, &payload)
+            .await;
         assert_eq!(status, 403, "{body}");
         assert_eq!(body["error"]["code"], "FORBIDDEN");
     }
-    let (status, _, body) =
-        gateway.post_to("/api/v1/supervisor/lane-lifecycle", &control, &payload).await;
+    let (status, _, body) = gateway
+        .post_to("/api/v1/supervisor/lane-lifecycle", &control, &payload)
+        .await;
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"]["code"], SUPERVISOR_UNAVAILABLE_CODE);
     gateway.stop().await;
@@ -389,23 +495,38 @@ async fn the_capability_is_absent_while_the_hub_is_closed() {
     assert_eq!(status, 200, "{body}");
     let capabilities = body["capabilities"].as_array().expect("capabilities");
     assert!(
-        capabilities.iter().any(|value| value == crate::agent_control::AGENT_CONTROL_CAPABILITY),
+        capabilities
+            .iter()
+            .any(|value| value == crate::agent_control::AGENT_CONTROL_CAPABILITY),
         "a machine Control device sees agent control: {body}"
     );
-    assert!(!capabilities.iter().any(|value| value == SUPERVISOR_CAPABILITY), "{body}");
+    assert!(
+        !capabilities
+            .iter()
+            .any(|value| value == SUPERVISOR_CAPABILITY),
+        "{body}"
+    );
     gateway.stop().await;
 }
 
 #[tokio::test]
 async fn supervisor_input_is_published_as_a_machine_event() {
     let gateway = Gateway::start().await;
-    let services = gateway.state().machine_services.as_ref().expect("machine services");
+    let services = gateway
+        .state()
+        .machine_services
+        .as_ref()
+        .expect("machine services");
     let mut events = services.workspaces.machine_events.subscribe();
 
     // A supervisor send, even a refused one, is audited input the Supervisor view lists.
     let _refused = agent_control_service::handle_as(
         gateway.state(),
-        AgentControlOp::Send { session_id: "missing-pane".into(), text: "go".into(), request_id: None },
+        AgentControlOp::Send {
+            session_id: "missing-pane".into(),
+            text: "go".into(),
+            request_id: None,
+        },
         "owner",
         None,
     )
@@ -469,11 +590,15 @@ async fn populate(gateway: &Gateway) -> (ferryx_hub::goals::SqlitePool, String, 
         turn_limit: sv::DEFAULT_TURN_LIMIT,
         operation_grant: Vec::new(),
     };
-    let goal_id = sv::admit_request(&pool, &ferryx_hub::supervisor::SupervisorRuntime::new(), &request)
-        .await
-        .expect("admit")
-        .receipt
-        .goal_id;
+    let goal_id = sv::admit_request(
+        &pool,
+        &ferryx_hub::supervisor::SupervisorRuntime::new(),
+        &request,
+    )
+    .await
+    .expect("admit")
+    .receipt
+    .goal_id;
     *gateway.state().supervisor_test_hub.write() = Some((pool.clone(), OWNER.into()));
     (pool, goal_id, project.project_id)
 }
@@ -585,7 +710,9 @@ async fn setup_routes_read_for_any_machine_device_and_mutate_only_for_admitted_c
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"]["code"], SUPERVISOR_UNAVAILABLE_CODE);
     for path in ["/api/v1/supervisor/setup", "/api/v1/supervisor/adopt-all"] {
-        let (status, _, body) = gateway.post_to(path, &token, r#"{"importMemory":false,"projects":[]}"#).await;
+        let (status, _, body) = gateway
+            .post_to(path, &token, r#"{"importMemory":false,"projects":[]}"#)
+            .await;
         assert_eq!(status, 503, "{path}: {body}");
         assert_eq!(body["error"]["code"], SUPERVISOR_UNAVAILABLE_CODE);
     }
@@ -601,9 +728,14 @@ async fn setup_routes_read_for_any_machine_device_and_mutate_only_for_admitted_c
     assert_eq!(snapshot["setup"]["owner"], body["owner"], "{snapshot}");
 
     // A device the agent-control policy does not admit may not run setup or adopt.
-    gateway.state().agent_control_policy.restrict_to(["another-device"]);
+    gateway
+        .state()
+        .agent_control_policy
+        .restrict_to(["another-device"]);
     for path in ["/api/v1/supervisor/setup", "/api/v1/supervisor/adopt-all"] {
-        let (status, _, body) = gateway.post_to(path, &token, r#"{"importMemory":true,"projects":[]}"#).await;
+        let (status, _, body) = gateway
+            .post_to(path, &token, r#"{"importMemory":true,"projects":[]}"#)
+            .await;
         assert_eq!(status, 403, "{path}: {body}");
         assert_eq!(body["error"]["code"], "FORBIDDEN");
     }
@@ -618,7 +750,9 @@ async fn adopt_all_adopts_nothing_when_no_legacy_lane_is_adoptable() {
     let gateway = Gateway::start().await;
     let token = gateway.authorized_machine_token();
     populate(&gateway).await;
-    let (status, _, body) = gateway.post_to("/api/v1/supervisor/adopt-all", &token, "").await;
+    let (status, _, body) = gateway
+        .post_to("/api/v1/supervisor/adopt-all", &token, "")
+        .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, serde_json::json!({"adopted": [], "refused": []}));
     gateway.stop().await;
@@ -718,7 +852,10 @@ async fn a_view_only_device_cannot_converse_and_nothing_is_stored() {
     let pool = converse_hub(&gateway).await;
     let view_only = gateway.token(DevicePermission::View, DeviceAccessScope::Mirror);
     let outsider = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
-    gateway.state().agent_control_policy.restrict_to(["another-device"]);
+    gateway
+        .state()
+        .agent_control_policy
+        .restrict_to(["another-device"]);
     let body = r#"{"text":"hello","mentions":[],"requestId":"r1"}"#;
 
     for token in [&view_only, &outsider] {
@@ -726,9 +863,13 @@ async fn a_view_only_device_cannot_converse_and_nothing_is_stored() {
         assert_eq!(status, 403, "{answer}");
         assert_eq!(answer["error"]["code"], "FORBIDDEN");
     }
-    let (status, _, _) = gateway.get("/api/v1/supervisor/transcript", &view_only).await;
+    let (status, _, _) = gateway
+        .get("/api/v1/supervisor/transcript", &view_only)
+        .await;
     assert_eq!(status, 403);
-    let page = ferryx_hub::supervisor::transcript::page(&pool, 0, 10).await.expect("page");
+    let page = ferryx_hub::supervisor::transcript::page(&pool, 0, 10)
+        .await
+        .expect("page");
     assert!(page["messages"].as_array().expect("messages").is_empty());
     gateway.stop().await;
 }
@@ -749,7 +890,10 @@ async fn every_direct_control_route_refuses_a_mirror_device_and_one_outside_the_
     let gateway = Gateway::start().await;
     let mirror = gateway.token(DevicePermission::Control, DeviceAccessScope::Mirror);
     let outsider = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
-    gateway.state().agent_control_policy.restrict_to(["another-device"]);
+    gateway
+        .state()
+        .agent_control_policy
+        .restrict_to(["another-device"]);
 
     for token in [&mirror, &outsider] {
         for (path, body) in [
@@ -784,17 +928,27 @@ async fn an_owner_device_converses_and_both_messages_are_stored_once() {
     assert_eq!(status, 200, "{again}");
     assert_eq!(again["replayed"], true);
 
-    let (status, _, page) = gateway.get("/api/v1/supervisor/transcript?cursor=0", &token).await;
+    let (status, _, page) = gateway
+        .get("/api/v1/supervisor/transcript?cursor=0", &token)
+        .await;
     assert_eq!(status, 200, "{page}");
     let messages = page["messages"].as_array().expect("messages");
     assert_eq!(messages.len(), 2, "{page}");
     assert_eq!(messages[0]["role"], "owner");
     assert_eq!(messages[1]["role"], "supervisor");
-    let stored = ferryx_hub::supervisor::transcript::by_request(&pool, "r1").await.expect("row");
+    let stored = ferryx_hub::supervisor::transcript::by_request(&pool, "r1")
+        .await
+        .expect("row");
     assert_eq!(stored.expect("owner row").text, "restart the build");
 
     let (status, _, rest) = gateway
-        .get(&format!("/api/v1/supervisor/transcript?cursor={}", page["nextCursor"]), &token)
+        .get(
+            &format!(
+                "/api/v1/supervisor/transcript?cursor={}",
+                page["nextCursor"]
+            ),
+            &token,
+        )
         .await;
     assert_eq!(status, 200, "{rest}");
     assert!(rest["messages"].as_array().expect("messages").is_empty());
@@ -842,7 +996,10 @@ async fn a_stop_routes_by_session_ref_and_stays_on_this_computer() {
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["error"]["code"], "NOT_FOUND");
     let audit = gateway.state().agent_control_audit.latest(1);
-    assert_eq!(audit[0].op, "stop", "the stop went through agent control and was audited");
+    assert_eq!(
+        audit[0].op, "stop",
+        "the stop went through agent control and was audited"
+    );
     assert_eq!(audit[0].code, "NOT_FOUND");
     let audited = gateway.state().agent_control_audit.recent().len();
 
@@ -854,19 +1011,30 @@ async fn a_stop_routes_by_session_ref_and_stays_on_this_computer() {
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["error"]["code"], "NOT_FOUND");
     assert!(
-        body["error"]["message"].as_str().unwrap_or_default().contains("no paired host is named otherhost"),
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no paired host is named otherhost"),
         "the forward reached the daemon's paired-host path: {body}"
     );
     let audit = gateway.state().agent_control_audit.recent();
     let forwarded: Vec<_> = audit.iter().skip(audited).collect();
-    assert_eq!(forwarded.len(), 1, "exactly one audit line for the forward: {audit:?}");
+    assert_eq!(
+        forwarded.len(),
+        1,
+        "exactly one audit line for the forward: {audit:?}"
+    );
     assert!(
-        forwarded[0].op == "stop" && forwarded[0].session_id.as_deref() == Some("no-such-pane") && forwarded[0].device_id != "owner",
+        forwarded[0].op == "stop"
+            && forwarded[0].session_id.as_deref() == Some("no-such-pane")
+            && forwarded[0].device_id != "owner",
         "the forward is audited under the calling device: {audit:?}"
     );
 
     // A handle with no host is malformed.
-    let (status, _, body) = gateway.post_to("/api/v1/sessions/nohost/stop", &token, "").await;
+    let (status, _, body) = gateway
+        .post_to("/api/v1/sessions/nohost/stop", &token, "")
+        .await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["error"]["code"], "INVALID_REQUEST");
     gateway.stop().await;
@@ -877,7 +1045,11 @@ async fn a_decision_tap_needs_its_exact_body_and_is_audited_as_an_answer() {
     let gateway = Gateway::start().await;
     let token = gateway.authorized_machine_token();
 
-    for body in [r#"{"promptId":"p"}"#, r#"{"promptId":"p","screenRevision":"r","optionIndex":"0"}"#, "not json"] {
+    for body in [
+        r#"{"promptId":"p"}"#,
+        r#"{"promptId":"p","screenRevision":"r","optionIndex":"0"}"#,
+        "not json",
+    ] {
         let (status, _, answer) = gateway.post_to(DECISION_ANSWER, &token, body).await;
         assert_eq!(status, 400, "{body} -> {answer}");
         assert_eq!(answer["error"]["code"], "INVALID_REQUEST", "{body}");
@@ -885,7 +1057,10 @@ async fn a_decision_tap_needs_its_exact_body_and_is_audited_as_an_answer() {
     let (status, _, body) = gateway.post_to(DECISION_ANSWER, &token, TAP).await;
     assert_eq!(status, 404, "{body}");
     let audit = gateway.state().agent_control_audit.latest(1);
-    assert_eq!((audit[0].op.as_str(), audit[0].code.as_str()), ("answer", "NOT_FOUND"));
+    assert_eq!(
+        (audit[0].op.as_str(), audit[0].code.as_str()),
+        ("answer", "NOT_FOUND")
+    );
     gateway.stop().await;
 }
 
@@ -898,15 +1073,24 @@ async fn a_decision_tap_for_another_computer_is_forwarded_and_audited_per_device
     let (status, _, body) = gateway.post_to(path, &token, TAP).await;
     assert_eq!(status, 404, "{body}");
     assert!(
-        body["error"]["message"].as_str().unwrap_or_default().contains("no paired host is named otherhost"),
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no paired host is named otherhost"),
         "the tap reached the daemon's paired-host forwarding path: {body}"
     );
     let audit = gateway.state().agent_control_audit.latest(1);
-    assert_eq!((audit[0].op.as_str(), audit[0].code.as_str()), ("answer", "NOT_FOUND"));
+    assert_eq!(
+        (audit[0].op.as_str(), audit[0].code.as_str()),
+        ("answer", "NOT_FOUND")
+    );
     assert_ne!(audit[0].device_id, "owner");
 
     // Authorization is checked before the forward: a device taken off the allowlist forwards nothing.
-    gateway.state().agent_control_policy.restrict_to(["another-device"]);
+    gateway
+        .state()
+        .agent_control_policy
+        .restrict_to(["another-device"]);
     let (status, _, body) = gateway.post_to(path, &token, TAP).await;
     assert_eq!(status, 403, "{body}");
     gateway.stop().await;
@@ -920,14 +1104,21 @@ async fn a_recovery_card_tap_for_a_remote_session_is_answered_over_http() {
     // A card on another computer's session, answered over the real router: the scheduler
     // carries out "leave it" (no pane is typed into), a second tap finds nothing open.
     let path = "/api/v1/supervisor/decisions/mac-2:card1/answer";
-    let tap = serde_json::json!({"promptId": card, "screenRevision": card, "optionIndex": 1}).to_string();
+    let tap =
+        serde_json::json!({"promptId": card, "screenRevision": card, "optionIndex": 1}).to_string();
     let (status, _, body) = gateway.post_to(path, &token, &tap).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["recovery"], "answered");
     let audit = gateway.state().agent_control_audit.latest(1);
-    assert_eq!((audit[0].op.as_str(), audit[0].code.as_str()), ("answer", "OK"));
+    assert_eq!(
+        (audit[0].op.as_str(), audit[0].code.as_str()),
+        ("answer", "OK")
+    );
     let (status, _, body) = gateway.post_to(path, &token, &tap).await;
-    assert_eq!(status, 404, "the card was consumed by the first tap: {body}");
+    assert_eq!(
+        status, 404,
+        "the card was consumed by the first tap: {body}"
+    );
     gateway.stop().await;
 }
 
@@ -936,11 +1127,19 @@ async fn the_global_pause_without_a_hub_is_unavailable_and_a_malformed_body_is_i
     let gateway = Gateway::start().await;
     let token = gateway.authorized_machine_token();
 
-    let (status, _, body) = gateway.post_to("/api/v1/supervisor/pause", &token, GLOBAL_PAUSE).await;
+    let (status, _, body) = gateway
+        .post_to("/api/v1/supervisor/pause", &token, GLOBAL_PAUSE)
+        .await;
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"]["code"], SUPERVISOR_UNAVAILABLE_CODE);
-    for body in [r#"{}"#, r#"{"paused":"yes"}"#, r#"{"paused":true,"extra":1}"#] {
-        let (status, _, answer) = gateway.post_to("/api/v1/supervisor/pause", &token, body).await;
+    for body in [
+        r#"{}"#,
+        r#"{"paused":"yes"}"#,
+        r#"{"paused":true,"extra":1}"#,
+    ] {
+        let (status, _, answer) = gateway
+            .post_to("/api/v1/supervisor/pause", &token, body)
+            .await;
         assert_eq!(status, 400, "{body} -> {answer}");
     }
     gateway.stop().await;
@@ -953,30 +1152,59 @@ async fn the_same_pause_path_pauses_the_whole_supervisor_or_one_lane_by_body_sha
     let token = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
     assert!(!ferryx_hub::control::is_paused(&pool).await.unwrap());
 
-    let (status, cache, body) = gateway.post_to("/api/v1/supervisor/pause", &token, GLOBAL_PAUSE).await;
+    let (status, cache, body) = gateway
+        .post_to("/api/v1/supervisor/pause", &token, GLOBAL_PAUSE)
+        .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(cache.as_deref(), Some("no-store"));
-    assert_eq!((body["paused"].as_bool(), body["changed"].as_bool()), (Some(true), Some(true)));
-    assert!(body.get("laneKey").is_none(), "the global form names no lane");
-    assert!(ferryx_hub::control::is_paused(&pool).await.unwrap(), "the flag the hub reads is set");
-    assert_eq!(goal_row(&pool, &goal_id).await, ("ready".into(), 1), "no lane or goal was touched");
+    assert_eq!(
+        (body["paused"].as_bool(), body["changed"].as_bool()),
+        (Some(true), Some(true))
+    );
+    assert!(
+        body.get("laneKey").is_none(),
+        "the global form names no lane"
+    );
+    assert!(
+        ferryx_hub::control::is_paused(&pool).await.unwrap(),
+        "the flag the hub reads is set"
+    );
+    assert_eq!(
+        goal_row(&pool, &goal_id).await,
+        ("ready".into(), 1),
+        "no lane or goal was touched"
+    );
 
-    let (_, _, again) = gateway.post_to("/api/v1/supervisor/pause", &token, GLOBAL_PAUSE).await;
+    let (_, _, again) = gateway
+        .post_to("/api/v1/supervisor/pause", &token, GLOBAL_PAUSE)
+        .await;
     assert_eq!(again["changed"], false, "pausing twice changes nothing");
     let (status, _, body) = gateway
         .post_to("/api/v1/supervisor/pause", &token, r#"{"paused":false}"#)
         .await;
     assert_eq!(status, 200, "{body}");
-    assert!(!ferryx_hub::control::is_paused(&pool).await.unwrap(), "resume clears the flag");
+    assert!(
+        !ferryx_hub::control::is_paused(&pool).await.unwrap(),
+        "resume clears the flag"
+    );
 
     // The lane form on the same path still pauses that one goal and leaves the global flag alone.
-    let lane_key = ferryx_hub::supervisor::goal_of(&pool, &goal_id).await.unwrap().unwrap().lane_key;
+    let lane_key = ferryx_hub::supervisor::goal_of(&pool, &goal_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .lane_key;
     let lane = serde_json::json!({"laneKey": lane_key, "paused": true}).to_string();
-    let (status, _, body) = gateway.post_to("/api/v1/supervisor/pause", &token, &lane).await;
+    let (status, _, body) = gateway
+        .post_to("/api/v1/supervisor/pause", &token, &lane)
+        .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["laneKey"], lane_key.as_str());
     assert_eq!(goal_row(&pool, &goal_id).await, ("paused".into(), 2));
-    assert!(!ferryx_hub::control::is_paused(&pool).await.unwrap(), "a lane pause is not the global pause");
+    assert!(
+        !ferryx_hub::control::is_paused(&pool).await.unwrap(),
+        "a lane pause is not the global pause"
+    );
     gateway.stop().await;
 }
 
@@ -990,7 +1218,11 @@ async fn a_malformed_converse_body_is_400_and_a_closed_hub_is_503() {
     assert_eq!(answer["error"]["code"], "INVALID_REQUEST");
 
     let (status, _, answer) = gateway
-        .post_to(CONVERSE, &token, r#"{"text":"hi","mentions":[],"requestId":"r1"}"#)
+        .post_to(
+            CONVERSE,
+            &token,
+            r#"{"text":"hi","mentions":[],"requestId":"r1"}"#,
+        )
         .await;
     assert_eq!(status, 503, "{answer}");
     assert_eq!(answer["error"]["code"], SUPERVISOR_UNAVAILABLE_CODE);
@@ -1000,7 +1232,9 @@ async fn a_malformed_converse_body_is_400_and_a_closed_hub_is_503() {
 #[tokio::test]
 async fn an_action_undo_restores_a_rule_once_then_has_nothing_left() {
     use ferryx_hub::supervisor::activity::SqliteActionLog;
-    use ferryx_hub::supervisor::panel_contract::{ActionEntry, ActionKind, ActionLog, RuleStore, UndoHandle};
+    use ferryx_hub::supervisor::panel_contract::{
+        ActionEntry, ActionKind, ActionLog, RuleStore, UndoHandle,
+    };
     use ferryx_hub::supervisor::rules::SqliteRuleStore;
     let gateway = Gateway::start().await;
     let (pool, _, _) = populate(&gateway).await;
@@ -1034,13 +1268,21 @@ async fn an_action_undo_restores_a_rule_once_then_has_nothing_left() {
     let (status, _, body) = gateway.post_to(&path, &token, "").await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["undone"], stored.id);
-    let restored = rules.list().await.unwrap().into_iter().find(|rule| rule.id == before.id).unwrap();
+    let restored = rules
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|rule| rule.id == before.id)
+        .unwrap();
     assert_eq!(restored.params, before.params, "the previous rule is back");
 
     let (status, _, body) = gateway.post_to(&path, &token, "").await;
     assert_eq!(status, 404, "a spent handle has nothing left: {body}");
     assert_eq!(body["error"]["code"], "NOT_FOUND");
-    let (status, _, body) = gateway.post_to("/api/v1/supervisor/actions/x/undo", &token, "").await;
+    let (status, _, body) = gateway
+        .post_to("/api/v1/supervisor/actions/x/undo", &token, "")
+        .await;
     assert_eq!(status, 400, "{body}");
     gateway.stop().await;
 }
@@ -1048,7 +1290,9 @@ async fn an_action_undo_restores_a_rule_once_then_has_nothing_left() {
 #[tokio::test]
 async fn a_decision_undo_goes_to_autonomy_not_the_rule_store() {
     use ferryx_hub::supervisor::activity::SqliteActionLog;
-    use ferryx_hub::supervisor::panel_contract::{ActionEntry, ActionKind, ActionLog, SessionRef, UndoHandle};
+    use ferryx_hub::supervisor::panel_contract::{
+        ActionEntry, ActionKind, ActionLog, SessionRef, UndoHandle,
+    };
     let gateway = Gateway::start().await;
     let (pool, _, _) = populate(&gateway).await;
     let token = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
@@ -1080,7 +1324,13 @@ async fn a_decision_undo_goes_to_autonomy_not_the_rule_store() {
     let (status, _, body) = gateway.post_to(&path, &token, "").await;
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"]["code"], SUPERVISOR_UNAVAILABLE_CODE);
-    let kept = log.list_today(0).await.unwrap().into_iter().find(|entry| entry.id == stored.id).unwrap();
+    let kept = log
+        .list_today(0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.id == stored.id)
+        .unwrap();
     assert!(kept.undo.is_some(), "a refused undo keeps its handle");
     gateway.stop().await;
 }
@@ -1089,14 +1339,20 @@ async fn a_decision_undo_goes_to_autonomy_not_the_rule_store() {
 async fn the_checkpoint_and_move_routes_refuse_a_device_without_the_agent_control_grant() {
     let gateway = Gateway::start().await;
     let token = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
-    gateway.state().agent_control_policy.restrict_to(["another-device"]);
+    gateway
+        .state()
+        .agent_control_policy
+        .restrict_to(["another-device"]);
 
     let (status, _, body) = gateway.get("/api/v1/supervisor/checkpoint", &token).await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["error"]["code"], "FORBIDDEN");
     for (path, request) in [
         ("/api/v1/supervisor/move", r#"{"force":false}"#),
-        ("/api/v1/supervisor/release-to", r#"{"targetMachineId":"mach-b"}"#),
+        (
+            "/api/v1/supervisor/release-to",
+            r#"{"targetMachineId":"mach-b"}"#,
+        ),
     ] {
         let (status, _, body) = gateway.post_to(path, &token, request).await;
         assert_eq!(status, 403, "{path}: {body}");
@@ -1114,14 +1370,24 @@ async fn the_checkpoint_and_move_routes_refuse_a_device_without_the_agent_contro
 async fn a_view_only_machine_device_cannot_download_the_checkpoint() {
     let gateway = Gateway::start().await;
     let token = gateway.authorized_machine_token();
-    let device = gateway.state().auth_manager.validate_token(&token).expect("fixture device");
-    gateway.state().auth_manager.force_device_permission(&device.id, DevicePermission::View);
+    let device = gateway
+        .state()
+        .auth_manager
+        .validate_token(&token)
+        .expect("fixture device");
+    gateway
+        .state()
+        .auth_manager
+        .force_device_permission(&device.id, DevicePermission::View);
 
     let (status, _, body) = gateway.get("/api/v1/supervisor/checkpoint", &token).await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["error"]["code"], "FORBIDDEN");
 
-    gateway.state().auth_manager.force_device_permission(&device.id, DevicePermission::Control);
+    gateway
+        .state()
+        .auth_manager
+        .force_device_permission(&device.id, DevicePermission::Control);
     let (status, _, _) = gateway.get("/api/v1/supervisor/checkpoint", &token).await;
     assert_ne!(status, 403, "a Control device passes the grant check");
     gateway.stop().await;
@@ -1132,14 +1398,24 @@ async fn a_move_without_an_open_hub_is_unavailable() {
     let gateway = Gateway::start().await;
     let token = gateway.authorized_machine_token();
 
-    let (status, _, body) = gateway.post_to("/api/v1/supervisor/move", &token, r#"{"force":false}"#).await;
+    let (status, _, body) = gateway
+        .post_to("/api/v1/supervisor/move", &token, r#"{"force":false}"#)
+        .await;
 
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"]["code"], "SUPERVISOR_UNAVAILABLE");
     let replace = r#"{"force":true,"replaceLocal":true}"#;
-    let (status, _, body) = gateway.post_to("/api/v1/supervisor/move", &token, replace).await;
-    assert_eq!((status, body["error"]["code"].as_str()), (503, Some("SUPERVISOR_UNAVAILABLE")), "replaceLocal is a move field");
-    let (status, _, body) = gateway.post_to("/api/v1/supervisor/move", &token, r#"{"forced":true}"#).await;
+    let (status, _, body) = gateway
+        .post_to("/api/v1/supervisor/move", &token, replace)
+        .await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (503, Some("SUPERVISOR_UNAVAILABLE")),
+        "replaceLocal is a move field"
+    );
+    let (status, _, body) = gateway
+        .post_to("/api/v1/supervisor/move", &token, r#"{"forced":true}"#)
+        .await;
     assert_eq!(status, 400, "{body}");
     gateway.stop().await;
 }
@@ -1189,19 +1465,30 @@ async fn a_same_account_machine_peer_reaches_checkpoint_and_release_to_with_agen
     let gateway = Gateway::start().await;
     gateway.state().agent_control_policy.set_enabled(false);
     let token = gateway.machine_peer_token("mach-standby");
-    let device = gateway.state().auth_manager.validate_token(&token).expect("peer device");
+    let device = gateway
+        .state()
+        .auth_manager
+        .validate_token(&token)
+        .expect("peer device");
     assert_eq!(device.account_machine_id.as_deref(), Some("mach-standby"));
 
     let (status, _, body) = gateway.get("/api/v1/supervisor/checkpoint", &token).await;
     assert_ne!(status, 403, "checkpoint: {body}");
     assert_ne!(status, 401, "checkpoint: {body}");
     let (status, _, body) = gateway
-        .post_to("/api/v1/supervisor/release-to", &token, r#"{"targetMachineId":"mach-standby"}"#)
+        .post_to(
+            "/api/v1/supervisor/release-to",
+            &token,
+            r#"{"targetMachineId":"mach-standby"}"#,
+        )
         .await;
     assert_eq!(status, 503, "release-to passes the grant check: {body}");
     assert_eq!(body["error"]["code"], SUPERVISOR_UNAVAILABLE_CODE);
-    let observation = serde_json::json!({"kind": "keystrokes", "sessionId": "pane-1", "nowMs": 1}).to_string();
-    let (status, _, body) = gateway.post_to("/api/v1/supervisor/observe", &token, &observation).await;
+    let observation =
+        serde_json::json!({"kind": "keystrokes", "sessionId": "pane-1", "nowMs": 1}).to_string();
+    let (status, _, body) = gateway
+        .post_to("/api/v1/supervisor/observe", &token, &observation)
+        .await;
     assert_eq!(status, 503, "observe passes the grant check: {body}");
 
     // Phone routes are not machine-to-machine: the switch still governs them.
@@ -1216,23 +1503,38 @@ async fn a_same_account_machine_peer_reaches_checkpoint_and_release_to_with_agen
 /// the snapshot, exactly as before: only the account-vouched marker exempts a device, never
 /// the machine scope or an installation id a client chose.
 #[tokio::test]
-async fn a_phone_device_with_agent_control_off_is_still_forbidden_on_checkpoint_release_to_and_snapshot() {
+async fn a_phone_device_with_agent_control_off_is_still_forbidden_on_checkpoint_release_to_and_snapshot(
+) {
     let gateway = Gateway::start().await;
     gateway.state().agent_control_policy.set_enabled(false);
     let token = gateway.phone_token("mach-standby");
-    let device = gateway.state().auth_manager.validate_token(&token).expect("phone device");
+    let device = gateway
+        .state()
+        .auth_manager
+        .validate_token(&token)
+        .expect("phone device");
     assert_eq!(device.account_machine_id, None);
 
     let (status, _, body) = gateway.get("/api/v1/supervisor/checkpoint", &token).await;
     assert_eq!(status, 403, "checkpoint: {body}");
     assert_eq!(body["error"]["code"], "FORBIDDEN");
-    assert_eq!(body["error"]["details"]["refusal"], "agentControl", "the switch refusal is marked: {body}");
+    assert_eq!(
+        body["error"]["details"]["refusal"], "agentControl",
+        "the switch refusal is marked: {body}"
+    );
     let (status, _, body) = gateway
-        .post_to("/api/v1/supervisor/release-to", &token, r#"{"targetMachineId":"mach-standby"}"#)
+        .post_to(
+            "/api/v1/supervisor/release-to",
+            &token,
+            r#"{"targetMachineId":"mach-standby"}"#,
+        )
         .await;
     assert_eq!(status, 403, "release-to: {body}");
     assert_eq!(body["error"]["code"], "FORBIDDEN");
-    assert_eq!(body["error"]["details"]["refusal"], "agentControl", "{body}");
+    assert_eq!(
+        body["error"]["details"]["refusal"], "agentControl",
+        "{body}"
+    );
     let (status, _, body) = gateway.get("/api/v1/supervisor", &token).await;
     assert_eq!(status, 403, "snapshot: {body}");
     assert_eq!(body["error"]["code"], "FORBIDDEN");
@@ -1246,22 +1548,51 @@ async fn a_view_only_or_excluded_machine_peer_is_still_refused() {
     let gateway = Gateway::start().await;
     gateway.state().agent_control_policy.set_enabled(false);
     let token = gateway.machine_peer_token("mach-standby");
-    let device = gateway.state().auth_manager.validate_token(&token).expect("peer device");
-    gateway.state().auth_manager.force_device_permission(&device.id, DevicePermission::View);
+    let device = gateway
+        .state()
+        .auth_manager
+        .validate_token(&token)
+        .expect("peer device");
+    gateway
+        .state()
+        .auth_manager
+        .force_device_permission(&device.id, DevicePermission::View);
 
     let (status, _, body) = gateway.get("/api/v1/supervisor/checkpoint", &token).await;
-    assert_eq!(status, 403, "a view-only peer cannot download the checkpoint: {body}");
-    assert!(body["error"]["details"]["refusal"].is_null(), "a permission refusal is not the switch: {body}");
+    assert_eq!(
+        status, 403,
+        "a view-only peer cannot download the checkpoint: {body}"
+    );
+    assert!(
+        body["error"]["details"]["refusal"].is_null(),
+        "a permission refusal is not the switch: {body}"
+    );
     let (status, _, body) = gateway
-        .post_to("/api/v1/supervisor/release-to", &token, r#"{"targetMachineId":"mach-standby"}"#)
+        .post_to(
+            "/api/v1/supervisor/release-to",
+            &token,
+            r#"{"targetMachineId":"mach-standby"}"#,
+        )
         .await;
-    assert_eq!(status, 403, "a view-only peer cannot move the supervisor: {body}");
+    assert_eq!(
+        status, 403,
+        "a view-only peer cannot move the supervisor: {body}"
+    );
 
-    gateway.state().auth_manager.force_device_permission(&device.id, DevicePermission::Control);
-    gateway.state().agent_control_policy.exclude([device.id.clone()]);
+    gateway
+        .state()
+        .auth_manager
+        .force_device_permission(&device.id, DevicePermission::Control);
+    gateway
+        .state()
+        .agent_control_policy
+        .exclude([device.id.clone()]);
     let (status, _, body) = gateway.get("/api/v1/supervisor/checkpoint", &token).await;
     assert_eq!(status, 403, "an excluded peer is refused: {body}");
-    assert!(body["error"]["details"]["refusal"].is_null(), "an exclusion is never repaired around: {body}");
+    assert!(
+        body["error"]["details"]["refusal"].is_null(),
+        "an exclusion is never repaired around: {body}"
+    );
     gateway.stop().await;
 }
 
@@ -1274,23 +1605,45 @@ async fn an_unmarked_view_only_or_excluded_device_gets_no_agent_control_marker()
     let gateway = Gateway::start().await;
     gateway.state().agent_control_policy.set_enabled(false);
     let token = gateway.phone_token("mach-standby");
-    let device = gateway.state().auth_manager.validate_token(&token).expect("phone device");
+    let device = gateway
+        .state()
+        .auth_manager
+        .validate_token(&token)
+        .expect("phone device");
     assert_eq!(device.account_machine_id, None);
 
     let (status, _, body) = gateway.get("/api/v1/supervisor/checkpoint", &token).await;
     assert_eq!(status, 403, "{body}");
-    assert_eq!(body["error"]["details"]["refusal"], "agentControl", "the switch refusal is marked: {body}");
+    assert_eq!(
+        body["error"]["details"]["refusal"], "agentControl",
+        "the switch refusal is marked: {body}"
+    );
 
-    gateway.state().auth_manager.force_device_permission(&device.id, DevicePermission::View);
+    gateway
+        .state()
+        .auth_manager
+        .force_device_permission(&device.id, DevicePermission::View);
     let (status, _, body) = gateway.get("/api/v1/supervisor/checkpoint", &token).await;
     assert_eq!(status, 403, "{body}");
-    assert!(body["error"]["details"]["refusal"].is_null(), "a view-only refusal is not marked: {body}");
+    assert!(
+        body["error"]["details"]["refusal"].is_null(),
+        "a view-only refusal is not marked: {body}"
+    );
 
-    gateway.state().auth_manager.force_device_permission(&device.id, DevicePermission::Control);
-    gateway.state().agent_control_policy.exclude([device.id.clone()]);
+    gateway
+        .state()
+        .auth_manager
+        .force_device_permission(&device.id, DevicePermission::Control);
+    gateway
+        .state()
+        .agent_control_policy
+        .exclude([device.id.clone()]);
     let (status, _, body) = gateway.get("/api/v1/supervisor/checkpoint", &token).await;
     assert_eq!(status, 403, "{body}");
-    assert!(body["error"]["details"]["refusal"].is_null(), "an exclusion is not marked: {body}");
+    assert!(
+        body["error"]["details"]["refusal"].is_null(),
+        "an exclusion is not marked: {body}"
+    );
     gateway.stop().await;
 }
 
@@ -1299,7 +1652,9 @@ async fn an_unmarked_view_only_or_excluded_device_gets_no_agent_control_marker()
 async fn archived_hub() -> (tempfile::TempDir, String, String) {
     use ferryx_hub::supervisor::request::{self, RequestContext};
     let dir = tempfile::tempdir().expect("hub dir");
-    let pool = ferryx_hub::storage::connect(&dir.path().join("hub.sqlite")).await.expect("archived hub db");
+    let pool = ferryx_hub::storage::connect(&dir.path().join("hub.sqlite"))
+        .await
+        .expect("archived hub db");
     let (identity, _, _) = ferryx_hub::supervisor::provision_owner(
         &pool,
         OWNER,
@@ -1330,7 +1685,10 @@ async fn archived_hub() -> (tempfile::TempDir, String, String) {
     .await
     .expect("archived goal");
     assert_eq!(answer["outcome"], "admitted", "{answer}");
-    let goal_id = answer["receipt"]["goal_id"].as_str().expect("goal id").to_owned();
+    let goal_id = answer["receipt"]["goal_id"]
+        .as_str()
+        .expect("goal id")
+        .to_owned();
     pool.close().await;
     ferryx_hub::adoption::archive_before_replace(dir.path(), 1_800_000_000)
         .expect("archive")
@@ -1346,14 +1704,28 @@ async fn adopt_archived_refuses_a_view_only_device() {
     let (dir, _, goal_id) = archived_hub().await;
     *gateway.state().supervisor_test_hub_dir.write() = Some(dir.path().to_owned());
     let token = gateway.authorized_machine_token();
-    let device = gateway.state().auth_manager.validate_token(&token).expect("fixture device");
-    gateway.state().auth_manager.force_device_permission(&device.id, DevicePermission::View);
+    let device = gateway
+        .state()
+        .auth_manager
+        .validate_token(&token)
+        .expect("fixture device");
+    gateway
+        .state()
+        .auth_manager
+        .force_device_permission(&device.id, DevicePermission::View);
 
     let body = serde_json::json!({"goalIds": [goal_id]}).to_string();
-    let (status, _, body) = gateway.post_to("/api/v1/supervisor/adopt-archived", &token, &body).await;
+    let (status, _, body) = gateway
+        .post_to("/api/v1/supervisor/adopt-archived", &token, &body)
+        .await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["error"]["code"], "FORBIDDEN");
-    assert!(ferryx_hub::adoption::adopted(dir.path()).expect("ledger").is_empty(), "nothing was adopted");
+    assert!(
+        ferryx_hub::adoption::adopted(dir.path())
+            .expect("ledger")
+            .is_empty(),
+        "nothing was adopted"
+    );
     gateway.stop().await;
 }
 
@@ -1379,7 +1751,10 @@ async fn adopt_archived_submits_an_archived_goal_in_process_for_an_owner_control
     .expect("holder owner setup");
     *gateway.state().supervisor_test_hub.write() = Some((holder.clone(), OWNER.into()));
     let (dir, archived_supervisor, goal_id) = archived_hub().await;
-    assert_ne!(holder_identity.supervisor_id, archived_supervisor, "two identities before adoption");
+    assert_ne!(
+        holder_identity.supervisor_id, archived_supervisor,
+        "two identities before adoption"
+    );
     *gateway.state().supervisor_test_hub_dir.write() = Some(dir.path().to_owned());
     let token = gateway.authorized_machine_token();
     let path = "/api/v1/supervisor/adopt-archived";
@@ -1393,9 +1768,15 @@ async fn adopt_archived_submits_an_archived_goal_in_process_for_an_owner_control
     assert_eq!(adopted[0]["goalId"], goal_id.as_str());
     assert_eq!(adopted[0]["sourceId"], source.as_str());
     assert_eq!(adopted[0]["adopted"], true, "{body}");
-    let holder_goal = adopted[0]["answer"]["receipt"]["goal_id"].as_str().expect("holder goal").to_owned();
+    let holder_goal = adopted[0]["answer"]["receipt"]["goal_id"]
+        .as_str()
+        .expect("holder goal")
+        .to_owned();
     assert!(
-        ferryx_hub::supervisor::goal_of(&holder, &holder_goal).await.expect("holder read").is_some(),
+        ferryx_hub::supervisor::goal_of(&holder, &holder_goal)
+            .await
+            .expect("holder read")
+            .is_some(),
         "the goal was admitted into the holder hub in process"
     );
     let ledger = ferryx_hub::adoption::adopted(dir.path()).expect("ledger");
@@ -1406,12 +1787,17 @@ async fn adopt_archived_submits_an_archived_goal_in_process_for_an_owner_control
     let both = serde_json::json!({"goalIds": [goal_id, "missing"]}).to_string();
     let (status, _, body) = gateway.post_to(path, &token, &both).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["adopted"][0]["answer"]["receipt"]["goal_id"], holder_goal.as_str());
+    assert_eq!(
+        body["adopted"][0]["answer"]["receipt"]["goal_id"],
+        holder_goal.as_str()
+    );
     assert_eq!(body["adopted"][1]["goalId"], "missing");
     assert_eq!(body["adopted"][1]["adopted"], false);
     assert_eq!(body["adopted"][1]["error"]["code"], "NOT_FOUND");
 
-    let (status, _, body) = gateway.post_to(path, &token, r#"{"goalIds":["missing"]}"#).await;
+    let (status, _, body) = gateway
+        .post_to(path, &token, r#"{"goalIds":["missing"]}"#)
+        .await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["error"]["code"], "NOT_FOUND");
 
@@ -1432,16 +1818,31 @@ async fn adopt_archived_answers_a_refused_send_with_its_typed_error() {
 
     crate::hub_runtime::stand_by_for_test(Some(("mach-b", "Laptop B")));
     let body = serde_json::json!({"goalIds": [goal_id]}).to_string();
-    let one = gateway.post_to("/api/v1/supervisor/adopt-archived", &token, &body).await;
-    let all = gateway.post_to("/api/v1/supervisor/adopt-archived", &token, "{}").await;
+    let one = gateway
+        .post_to("/api/v1/supervisor/adopt-archived", &token, &body)
+        .await;
+    let all = gateway
+        .post_to("/api/v1/supervisor/adopt-archived", &token, "{}")
+        .await;
     crate::hub_runtime::stand_by_for_test(None);
 
     for (case, (status, _, body)) in [("one", one), ("all", all)] {
         assert_eq!(status, 409, "{case}: {body}");
-        assert_eq!(body["error"]["code"], SUPERVISOR_STANDBY_CODE, "{case}: {body}");
-        assert_eq!(body["error"]["details"]["holderMachineId"], "mach-b", "{case}: {body}");
+        assert_eq!(
+            body["error"]["code"], SUPERVISOR_STANDBY_CODE,
+            "{case}: {body}"
+        );
+        assert_eq!(
+            body["error"]["details"]["holderMachineId"], "mach-b",
+            "{case}: {body}"
+        );
     }
-    assert!(ferryx_hub::adoption::adopted(dir.path()).expect("ledger").is_empty(), "nothing recorded");
+    assert!(
+        ferryx_hub::adoption::adopted(dir.path())
+            .expect("ledger")
+            .is_empty(),
+        "nothing recorded"
+    );
     gateway.stop().await;
 }
 
@@ -1459,7 +1860,9 @@ async fn a_same_account_peer_reads_the_holder_panel_and_snapshot_with_agent_cont
     gateway.state().agent_control_policy.set_enabled(false);
     let token = gateway.machine_peer_token("mach-standby");
 
-    let (status, cache, panel) = gateway.post_to(PEER_READ, &token, r#"{"view":"panel"}"#).await;
+    let (status, cache, panel) = gateway
+        .post_to(PEER_READ, &token, r#"{"view":"panel"}"#)
+        .await;
     assert_eq!(status, 200, "{panel}");
     assert_eq!(cache.as_deref(), Some("no-store"));
     for list in ["decisions", "handling", "sessions", "log", "rules"] {
@@ -1467,13 +1870,22 @@ async fn a_same_account_peer_reads_the_holder_panel_and_snapshot_with_agent_cont
     }
     assert!(panel["paused"].is_boolean(), "{panel}");
 
-    let (status, _, snapshot) = gateway.post_to(PEER_READ, &token, r#"{"view":"snapshot"}"#).await;
+    let (status, _, snapshot) = gateway
+        .post_to(PEER_READ, &token, r#"{"view":"snapshot"}"#)
+        .await;
     assert_eq!(status, 200, "{snapshot}");
     for list in ["lanes", "watched", "actions"] {
         assert!(snapshot[list].is_array(), "{list} in {snapshot}");
     }
-    assert_eq!(snapshot["hostMachines"], serde_json::json!({}), "{snapshot}");
-    assert!(snapshot["selfHostIdOnHolder"].is_null(), "an unpaired caller has no host id here: {snapshot}");
+    assert_eq!(
+        snapshot["hostMachines"],
+        serde_json::json!({}),
+        "{snapshot}"
+    );
+    assert!(
+        snapshot["selfHostIdOnHolder"].is_null(),
+        "an unpaired caller has no host id here: {snapshot}"
+    );
     gateway.stop().await;
 }
 
@@ -1488,7 +1900,9 @@ async fn a_same_account_peer_converses_with_agent_control_off_and_the_message_is
     let (status, _, answer) = gateway.post_to(PEER_CONVERSE, &token, body).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answer["reply"]["text"], "heard: status of the build");
-    let stored = ferryx_hub::supervisor::transcript::by_request(&pool, "peer-r1").await.expect("row");
+    let stored = ferryx_hub::supervisor::transcript::by_request(&pool, "peer-r1")
+        .await
+        .expect("row");
     assert_eq!(stored.expect("owner row").text, "status of the build");
     gateway.stop().await;
 }
@@ -1501,15 +1915,24 @@ async fn an_unmarked_device_is_refused_every_peer_route_with_the_agent_control_m
 
     for (path, body) in [
         (PEER_READ, r#"{"view":"panel"}"#),
-        (PEER_CONVERSE, r#"{"text":"hi","mentions":[],"requestId":"r"}"#),
+        (
+            PEER_CONVERSE,
+            r#"{"text":"hi","mentions":[],"requestId":"r"}"#,
+        ),
         (PEER_CONTROL, PEER_STOP),
     ] {
         let (status, _, answer) = gateway.post_to(path, &token, body).await;
         assert_eq!(status, 403, "{path}: {answer}");
         assert_eq!(answer["error"]["code"], "FORBIDDEN", "{path}");
-        assert_eq!(answer["error"]["details"]["refusal"], "agentControl", "{path}: {answer}");
+        assert_eq!(
+            answer["error"]["details"]["refusal"], "agentControl",
+            "{path}: {answer}"
+        );
     }
-    assert!(gateway.state().agent_control_audit.latest(1).is_empty(), "a refused stop reaches nothing");
+    assert!(
+        gateway.state().agent_control_audit.latest(1).is_empty(),
+        "a refused stop reaches nothing"
+    );
     gateway.stop().await;
 }
 
@@ -1518,23 +1941,42 @@ async fn an_excluded_or_view_only_peer_is_refused_the_peer_routes() {
     let gateway = Gateway::start().await;
     gateway.state().agent_control_policy.set_enabled(false);
     let token = gateway.machine_peer_token("mach-standby");
-    let device = gateway.state().auth_manager.validate_token(&token).expect("peer device");
+    let device = gateway
+        .state()
+        .auth_manager
+        .validate_token(&token)
+        .expect("peer device");
 
-    gateway.state().auth_manager.force_device_permission(&device.id, DevicePermission::View);
+    gateway
+        .state()
+        .auth_manager
+        .force_device_permission(&device.id, DevicePermission::View);
     let (status, _, answer) = gateway.post_to(PEER_CONTROL, &token, PEER_STOP).await;
     assert_eq!(status, 403, "a view-only peer cannot control: {answer}");
     assert!(answer["error"]["details"]["refusal"].is_null(), "{answer}");
 
-    gateway.state().auth_manager.force_device_permission(&device.id, DevicePermission::Control);
-    gateway.state().agent_control_policy.exclude([device.id.clone()]);
+    gateway
+        .state()
+        .auth_manager
+        .force_device_permission(&device.id, DevicePermission::Control);
+    gateway
+        .state()
+        .agent_control_policy
+        .exclude([device.id.clone()]);
     for (path, body) in [
         (PEER_READ, r#"{"view":"panel"}"#),
-        (PEER_CONVERSE, r#"{"text":"hi","mentions":[],"requestId":"r"}"#),
+        (
+            PEER_CONVERSE,
+            r#"{"text":"hi","mentions":[],"requestId":"r"}"#,
+        ),
         (PEER_CONTROL, PEER_STOP),
     ] {
         let (status, _, answer) = gateway.post_to(path, &token, body).await;
         assert_eq!(status, 403, "an excluded peer is refused {path}: {answer}");
-        assert!(answer["error"]["details"]["refusal"].is_null(), "an exclusion is not marked: {answer}");
+        assert!(
+            answer["error"]["details"]["refusal"].is_null(),
+            "an exclusion is not marked: {answer}"
+        );
     }
     gateway.stop().await;
 }
@@ -1545,12 +1987,17 @@ async fn a_peer_read_on_a_standby_holder_answers_supervisor_standby() {
     let token = gateway.machine_peer_token("mach-standby");
 
     crate::hub_runtime::stand_by_for_test(Some(("mach-b", "Laptop B")));
-    let (status, _, body) = gateway.post_to(PEER_READ, &token, r#"{"view":"snapshot"}"#).await;
+    let (status, _, body) = gateway
+        .post_to(PEER_READ, &token, r#"{"view":"snapshot"}"#)
+        .await;
     crate::hub_runtime::stand_by_for_test(None);
 
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["error"]["code"], SUPERVISOR_STANDBY_CODE, "{body}");
-    assert_eq!(body["error"]["details"]["holderMachineId"], "mach-b", "{body}");
+    assert_eq!(
+        body["error"]["details"]["holderMachineId"], "mach-b",
+        "{body}"
+    );
     gateway.stop().await;
 }
 
@@ -1576,7 +2023,10 @@ async fn a_malformed_peer_body_is_400_and_an_unmapped_pane_host_is_409() {
     assert_eq!(status, 409, "{answer}");
     assert_eq!(answer["error"]["code"], peer::REMOTE_HOST_UNMAPPED_CODE);
     assert_eq!(answer["error"]["details"]["hostId"], "no-such-host");
-    assert!(gateway.state().agent_control_audit.latest(1).is_empty(), "nothing was run");
+    assert!(
+        gateway.state().agent_control_audit.latest(1).is_empty(),
+        "nothing was run"
+    );
     gateway.stop().await;
 }
 
@@ -1589,7 +2039,14 @@ async fn a_peer_stop_on_the_holder_runs_locally_and_is_audited_under_the_caller_
     let (status, _, answer) = gateway.post_to(PEER_CONTROL, &token, PEER_STOP).await;
     assert_ne!(status, 403, "{answer}");
     let audit = gateway.state().agent_control_audit.latest(1);
-    assert_eq!(audit.len(), 1, "the stop reached the holder's agent-control service");
-    assert_eq!((audit[0].op.as_str(), audit[0].device_id.as_str()), ("stop", "peer:mach-standby"));
+    assert_eq!(
+        audit.len(),
+        1,
+        "the stop reached the holder's agent-control service"
+    );
+    assert_eq!(
+        (audit[0].op.as_str(), audit[0].device_id.as_str()),
+        ("stop", "peer:mach-standby")
+    );
     gateway.stop().await;
 }

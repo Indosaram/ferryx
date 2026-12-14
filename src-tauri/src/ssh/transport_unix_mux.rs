@@ -140,7 +140,13 @@ fn requested_mux_control_fd() -> Option<RawFd> {
 /// `cfg(test)` the marker is ignored and only a dispatched entry point may supervise.
 pub fn default_mux_pool() -> Arc<MuxSupervisorPool> {
     DEFAULT_MUX_POOL
-        .get_or_init(|| Arc::new(MuxSupervisorPool::new(libtest_supervision(None), None, None)))
+        .get_or_init(|| {
+            Arc::new(MuxSupervisorPool::new(
+                libtest_supervision(None),
+                None,
+                None,
+            ))
+        })
         .clone()
 }
 
@@ -348,9 +354,7 @@ impl MuxSupervisorPool {
             }
         }
 
-        Err(io::Error::other(
-            "mux supervisor disconnected across retry",
-        ))
+        Err(io::Error::other("mux supervisor disconnected across retry"))
     }
 
     fn try_wait_child(&self, child_id: u64) -> Option<i32> {
@@ -1145,13 +1149,7 @@ fn read_exact_fd(fd: RawFd, buf: &mut [u8], timeout: Option<Duration>) -> io::Re
             }
         }
 
-        let n = unsafe {
-            libc::read(
-                fd,
-                buf[offset..].as_mut_ptr().cast(),
-                buf.len() - offset,
-            )
-        };
+        let n = unsafe { libc::read(fd, buf[offset..].as_mut_ptr().cast(), buf.len() - offset) };
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -1249,7 +1247,11 @@ mod tests {
         let mux_pid2 = h4.supervisor_pid();
         assert_ne!(mux_pid, mux_pid2);
         assert!(pid_alive(pid4));
-        assert_eq!(h4.try_wait_code(), None, "live child must report no exit code yet");
+        assert_eq!(
+            h4.try_wait_code(),
+            None,
+            "live child must report no exit code yet"
+        );
 
         // Verify non-zero exit status (e.g. exit 127 helper missing) is preserved via TryWait.
         let mut h5 = pool

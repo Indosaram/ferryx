@@ -59,8 +59,8 @@ use tokio::sync::{mpsc, Notify};
 use super::{
     add_wait_at, enqueue_wake, execution_binding_of, goal_of, in_flight_dispatch,
     record_wait_event, sha256_hex, transition_goal, wake_from_row, PendingWake, RunState,
-    SupervisorError, SupervisorGoal, SupervisorRuntime, Wait, WaitEventReceipt, WaitKind, WaitOutcome, WaitTarget,
-    WakeCause, WakeRow, WAKE_COLUMNS,
+    SupervisorError, SupervisorGoal, SupervisorRuntime, Wait, WaitEventReceipt, WaitKind,
+    WaitOutcome, WaitTarget, WakeCause, WakeRow, WAKE_COLUMNS,
 };
 use crate::lanes::dispatch::{batch_window_elapsed, delivered_recently, BATCH_WINDOW_SECS};
 use crate::storage::WriteTx;
@@ -159,10 +159,12 @@ pub trait WakeJudge: Send + Sync {
 #[async_trait]
 impl WakeJudge for crate::judge::Judge {
     async fn score(&self, state: &str) -> Result<f64, String> {
-        Ok(match crate::lanes::dispatch::event_wake_class("report", state) {
-            crate::lanes::dispatch::WakeClass::Waking => 1.0,
-            crate::lanes::dispatch::WakeClass::Quiet => 0.0,
-        })
+        Ok(
+            match crate::lanes::dispatch::event_wake_class("report", state) {
+                crate::lanes::dispatch::WakeClass::Waking => 1.0,
+                crate::lanes::dispatch::WakeClass::Quiet => 0.0,
+            },
+        )
     }
 }
 
@@ -614,7 +616,15 @@ async fn note_child_progress(
     let evidence = child_evidence(pool, child_id, state).await?;
     let event_id = format!("state:{seq}");
     for wait_id in waits {
-        record_wait_event(pool, rt, &wait_id, &event_id, WaitOutcome::Progress, &evidence).await?;
+        record_wait_event(
+            pool,
+            rt,
+            &wait_id,
+            &event_id,
+            WaitOutcome::Progress,
+            &evidence,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -723,12 +733,11 @@ async fn earliest_wake_start(
 ) -> Result<Option<DateTime<Utc>>, SupervisorError> {
     let mut earliest: Option<DateTime<Utc>> = None;
     for id in wake_ids {
-        let row: Option<(Option<String>, String)> = sqlx::query_as(
-            "SELECT due_at, created_at FROM supervisor_pending_wakes WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
+        let row: Option<(Option<String>, String)> =
+            sqlx::query_as("SELECT due_at, created_at FROM supervisor_pending_wakes WHERE id = ?")
+                .bind(id)
+                .fetch_optional(pool)
+                .await?;
         let Some((due_at, created_at)) = row else {
             continue;
         };
@@ -824,7 +833,11 @@ pub struct WakeScheduler {
 }
 
 impl WakeScheduler {
-    pub fn new(pool: SqlitePool, runtime: Arc<SupervisorRuntime>, handler: Arc<dyn WakeHandler>) -> Self {
+    pub fn new(
+        pool: SqlitePool,
+        runtime: Arc<SupervisorRuntime>,
+        handler: Arc<dyn WakeHandler>,
+    ) -> Self {
         Self {
             pool,
             runtime,
@@ -1127,13 +1140,22 @@ impl WakeScheduler {
             | RunState::AwaitingOwner
             | RunState::DeliveryUncertain
             | RunState::Paused => {
-                note_child_progress(&self.pool, &self.runtime, &event.goal_id, to, event.seq).await?;
+                note_child_progress(&self.pool, &self.runtime, &event.goal_id, to, event.seq)
+                    .await?;
             }
             _ => {}
         }
         if let Some(cause) = owner_cause(from, to, event.from_revision, event.to_revision) {
             let event_id = format!("state:{}", event.seq);
-            enqueue_wake(&self.pool, &self.runtime, &event.goal_id, cause, &event_id, now).await?;
+            enqueue_wake(
+                &self.pool,
+                &self.runtime,
+                &event.goal_id,
+                cause,
+                &event_id,
+                now,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1185,7 +1207,15 @@ impl WakeScheduler {
                 .is_empty()
             && !goal_busy(&self.pool, &goal.goal_id).await?
         {
-            match enter_waiting(&self.pool, &self.runtime, &goal.goal_id, goal.revision, RunState::Running).await {
+            match enter_waiting(
+                &self.pool,
+                &self.runtime,
+                &goal.goal_id,
+                goal.revision,
+                RunState::Running,
+            )
+            .await
+            {
                 Ok(_) => report.waiting.push(goal.goal_id.clone()),
                 Err(SupervisorError::Sql(error)) => return Err(SupervisorError::Sql(error)),
                 Err(error) => {
@@ -1207,7 +1237,8 @@ impl WakeScheduler {
         .await?;
         for (child_id, state) in ended {
             let state = state.parse::<RunState>()?;
-            report.resolved_waits += resolve_child_waits(&self.pool, &self.runtime, &child_id, state).await?;
+            report.resolved_waits +=
+                resolve_child_waits(&self.pool, &self.runtime, &child_id, state).await?;
         }
         Ok(())
     }
@@ -1361,12 +1392,21 @@ impl WakeScheduler {
         // Every model call this wake turn makes (the judge, a decision the handler runs) is
         // attributed to the turn: its causes, its id and the event ids it merged.
         let attribution = crate::usage::CallCause {
-            cause: format!("wake:{}", causes.trim_matches(|c| c == '[' || c == ']').replace('"', "")),
+            cause: format!(
+                "wake:{}",
+                causes
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .replace('"', "")
+            ),
             purpose: None,
             goal_id: Some(goal.goal_id.clone()),
             goal_revision: Some(goal.revision),
             wake_turn_id: Some(turn_id),
-            merged_event_ids: batch.wakes.iter().map(|wake| wake.event_id.clone()).collect(),
+            merged_event_ids: batch
+                .wakes
+                .iter()
+                .map(|wake| wake.event_id.clone())
+                .collect(),
         };
         crate::usage::with_cause(
             attribution,
@@ -1411,7 +1451,10 @@ impl WakeScheduler {
                         .filter(|at| *at > now);
                     let score = match backing_off {
                         Some(_) => None,
-                        None => self.judge_once(judge.as_ref(), goal, &batch, turn_id).await?,
+                        None => {
+                            self.judge_once(judge.as_ref(), goal, &batch, turn_id)
+                                .await?
+                        }
                     };
                     match score {
                         Some(score) => score,
@@ -1652,7 +1695,10 @@ impl StateHandler {
         match crate::lanes::settle::settle_claim(
             &self.pool,
             &self.runtime,
-            crate::lanes::settle::SettleTarget { key: lane, cwd: &cwd },
+            crate::lanes::settle::SettleTarget {
+                key: lane,
+                cwd: &cwd,
+            },
             chrono::Utc::now(),
         )
         .await

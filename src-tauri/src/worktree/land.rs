@@ -129,10 +129,16 @@ pub enum LandResult {
     },
     /// The configured landing check failed inside the temporary clone; nothing was pushed.
     #[serde(rename_all = "camelCase")]
-    CheckFailed { exit_code: Option<i32>, output_tail: String },
+    CheckFailed {
+        exit_code: Option<i32>,
+        output_tail: String,
+    },
     /// Upstream kept moving through every retry; nothing was pushed.
     #[serde(rename_all = "camelCase")]
-    PushRaceExhausted { push_attempts: u32, upstream_head: String },
+    PushRaceExhausted {
+        push_attempts: u32,
+        upstream_head: String,
+    },
 }
 
 /// The side effects a Land reports or performs outside its temporary clone.
@@ -200,10 +206,16 @@ fn run_bounded(
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
         .env_remove("LANGUAGE")
-        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| GitRunError::Spawn(error.kind().to_string()))?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| GitRunError::Spawn(error.kind().to_string()))?;
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
         let bytes = bytes.to_vec();
         std::thread::spawn(move || {
@@ -308,22 +320,27 @@ fn git_verb<S: AsRef<str>>(args: &[S]) -> String {
 fn run_error<S: AsRef<str>>(args: &[S], error: GitRunError) -> IpcError {
     let verb = git_verb(args);
     match error {
-        GitRunError::Timeout => {
-            IpcError::new(IpcErrorCode::Timeout, format!("git {verb} timed out during Land."))
-        }
+        GitRunError::Timeout => IpcError::new(
+            IpcErrorCode::Timeout,
+            format!("git {verb} timed out during Land."),
+        ),
         GitRunError::OutputLimit => IpcError::new(
             IpcErrorCode::OutputLimitExceeded,
             format!("git {verb} printed more output than Land reads."),
         ),
-        GitRunError::Spawn(kind) => {
-            IpcError::new(IpcErrorCode::IoError, format!("could not run git {verb}: {kind}"))
-        }
+        GitRunError::Spawn(kind) => IpcError::new(
+            IpcErrorCode::IoError,
+            format!("could not run git {verb}: {kind}"),
+        ),
     }
 }
 
 fn failed<S: AsRef<str>>(args: &[S], run: &GitRun) -> IpcError {
-    IpcError::new(IpcErrorCode::InternalError, format!("git {} failed during Land.", git_verb(args)))
-        .with_details(serde_json::json!({ "exitCode": run.code }))
+    IpcError::new(
+        IpcErrorCode::InternalError,
+        format!("git {} failed during Land.", git_verb(args)),
+    )
+    .with_details(serde_json::json!({ "exitCode": run.code }))
 }
 
 struct Runner<'a> {
@@ -331,10 +348,16 @@ struct Runner<'a> {
 }
 
 impl Runner<'_> {
-    fn run_with_input(&self, cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<GitRun, IpcError> {
+    fn run_with_input(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+    ) -> Result<GitRun, IpcError> {
         let argv: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
         self.io.observe(&argv);
-        run_land_git(cwd, &argv, stdin, LAND_GIT_TIMEOUT).map_err(|error| run_error(argv.as_slice(), error))
+        run_land_git(cwd, &argv, stdin, LAND_GIT_TIMEOUT)
+            .map_err(|error| run_error(argv.as_slice(), error))
     }
 
     fn git(&self, cwd: &Path, args: &[&str]) -> Result<GitRun, IpcError> {
@@ -367,7 +390,10 @@ impl LandTempDir {
         let io_error = |error: std::io::Error| {
             IpcError::new(
                 IpcErrorCode::IoError,
-                format!("could not prepare the temporary Land directory: {}", error.kind()),
+                format!(
+                    "could not prepare the temporary Land directory: {}",
+                    error.kind()
+                ),
             )
         };
         let root = managed_root.join(LAND_TMP_DIR);
@@ -449,7 +475,13 @@ impl From<IpcError> for Failure {
     }
 }
 
-fn report(io: &dyn LandIo, request_id: &str, stage: LandStage, attempt: u32, step: Option<(usize, usize)>) {
+fn report(
+    io: &dyn LandIo,
+    request_id: &str,
+    stage: LandStage,
+    attempt: u32,
+    step: Option<(usize, usize)>,
+) {
     io.progress(&LandProgress {
         request_id: request_id.to_string(),
         stage,
@@ -460,9 +492,19 @@ fn report(io: &dyn LandIo, request_id: &str, stage: LandStage, attempt: u32, ste
 }
 
 /// Lands the confirmed agent branch onto `origin/<base>`. See the module documentation.
-pub fn land(request: &LandRequest<'_>, ledger: &WriteLedger<'_>, io: &dyn LandIo) -> Result<LandResult, IpcError> {
+pub fn land(
+    request: &LandRequest<'_>,
+    ledger: &WriteLedger<'_>,
+    io: &dyn LandIo,
+) -> Result<LandResult, IpcError> {
     let confirmation = request.confirmation;
-    authorize_write(request.origin, request.approvals, confirmation, WriteAction::Land, &ledger.repo_id)?;
+    authorize_write(
+        request.origin,
+        request.approvals,
+        confirmation,
+        WriteAction::Land,
+        &ledger.repo_id,
+    )?;
     let check_command = match request.check_command {
         Some(command) => {
             validate_setup_command(command).map_err(|error| {
@@ -475,7 +517,9 @@ pub fn land(request: &LandRequest<'_>, ledger: &WriteLedger<'_>, io: &dyn LandIo
     };
     let request_id = confirmation.request_id.as_str();
     let digest = sha256_hex(
-        serde_json::json!([confirmation.confirmation_digest, check_command]).to_string().as_bytes(),
+        serde_json::json!([confirmation.confirmation_digest, check_command])
+            .to_string()
+            .as_bytes(),
     );
     if let Some(stored) = claim_write(ledger, WriteAction::Land, request_id, &digest)? {
         return serde_json::from_value(stored).map_err(|_| outcome_unknown(request_id));
@@ -563,8 +607,23 @@ fn run_land(
     )?;
     let clone = scratch.path.as_path();
     let head_refspec = format!("refs/heads/{}:{LAND_HEAD_REF}", confirmation.head_branch);
-    runner.ok(clone, &["fetch", "--quiet", "--no-tags", common_dir.as_str(), head_refspec.as_str()])?;
-    if !runner.git(clone, &["merge-base", "--is-ancestor", expected, LAND_HEAD_REF])?.success {
+    runner.ok(
+        clone,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            common_dir.as_str(),
+            head_refspec.as_str(),
+        ],
+    )?;
+    if !runner
+        .git(
+            clone,
+            &["merge-base", "--is-ancestor", expected, LAND_HEAD_REF],
+        )?
+        .success
+    {
         return Err(Failure::NotWritten(
             IpcError::new(
                 IpcErrorCode::Custom(GIT_HEAD_MOVED.to_string()),
@@ -580,18 +639,37 @@ fn run_land(
     for attempt in 0..=LAND_MAX_PUSH_RACE_RETRIES {
         if attempt > 0 {
             report(io, request_id, LandStage::RaceRetry, attempt, None);
-            runner.ok(clone, &["-c", "credential.interactive=never", "fetch", "--quiet", "--no-tags", "origin"])?;
+            runner.ok(
+                clone,
+                &[
+                    "-c",
+                    "credential.interactive=never",
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "origin",
+                ],
+            )?;
         }
         upstream_head = resolve_upstream(&runner, clone, &upstream_ref, base)?;
         let plan = plan_replay(&runner, clone, &upstream_ref, expected)?;
         if plan.replay.is_empty() {
             return Ok(Settled::NotWritten(LandResult::UpToDate { upstream_head }));
         }
-        runner.ok(clone, &["checkout", "--quiet", "--detach", upstream_head.as_str()])?;
+        runner.ok(
+            clone,
+            &["checkout", "--quiet", "--detach", upstream_head.as_str()],
+        )?;
         let mut duplicates = plan.duplicates;
         let mut replayed = Vec::new();
         for (index, commit) in plan.replay.iter().enumerate() {
-            report(io, request_id, LandStage::Replaying, attempt, Some((index, plan.replay.len())));
+            report(
+                io,
+                request_id,
+                LandStage::Replaying,
+                attempt,
+                Some((index, plan.replay.len())),
+            );
             let mut args: Vec<&str> = identity.iter().map(String::as_str).collect();
             args.extend(["cherry-pick", "--allow-empty", commit.as_str()]);
             if runner.git(clone, &args)?.success {
@@ -599,8 +677,11 @@ fn run_land(
                 continue;
             }
             let unmerged = runner.text(clone, &["diff", "--name-only", "--diff-filter=U", "-z"])?;
-            let conflicting_paths: Vec<String> =
-                unmerged.split('\0').filter(|path| !path.is_empty()).map(str::to_string).collect();
+            let conflicting_paths: Vec<String> = unmerged
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .map(str::to_string)
+                .collect();
             if !conflicting_paths.is_empty() {
                 let _ = runner.git(clone, &["cherry-pick", "--abort"]);
                 return Ok(Settled::NotWritten(LandResult::Conflict {
@@ -631,7 +712,10 @@ fn run_land(
                 return Ok(Settled::NotWritten(failed));
             }
         }
-        let landed_head = runner.text(clone, &["rev-parse", "--verify", "HEAD"])?.trim().to_string();
+        let landed_head = runner
+            .text(clone, &["rev-parse", "--verify", "HEAD"])?
+            .trim()
+            .to_string();
 
         report(io, request_id, LandStage::Pushing, attempt, None);
         let argv: Vec<String> = [
@@ -671,16 +755,24 @@ fn run_land(
         }
         // `--porcelain` flags every rejected ref with `!`; the flag is never translated.
         let stdout = pushed.stdout_text();
-        let rejected: Vec<&str> = stdout.lines().filter(|line| line.starts_with('!')).collect();
+        let rejected: Vec<&str> = stdout
+            .lines()
+            .filter(|line| line.starts_with('!'))
+            .collect();
         if rejected.is_empty() {
             return Err(Failure::Unknown);
         }
         if !rejected.iter().all(|line| is_push_race(line)) {
-            let reasons: Vec<&str> =
-                rejected.iter().filter_map(|line| line.split('\t').nth(2)).collect();
+            let reasons: Vec<&str> = rejected
+                .iter()
+                .filter_map(|line| line.split('\t').nth(2))
+                .collect();
             return Err(Failure::NotWritten(
-                IpcError::new(IpcErrorCode::GitPushRejected, "The remote rejected the landing push.")
-                    .with_details(serde_json::json!({ "rejected": reasons })),
+                IpcError::new(
+                    IpcErrorCode::GitPushRejected,
+                    "The remote rejected the landing push.",
+                )
+                .with_details(serde_json::json!({ "rejected": reasons })),
             ));
         }
     }
@@ -700,7 +792,13 @@ fn is_push_race(porcelain_line: &str) -> bool {
 /// config of its own.
 fn committer_overrides(runner: &Runner<'_>, worktree: &Path) -> Result<Vec<String>, Failure> {
     let mut overrides = Vec::new();
-    for key in ["user.name", "user.email", "commit.gpgsign", "user.signingkey", "gpg.format"] {
+    for key in [
+        "user.name",
+        "user.email",
+        "commit.gpgsign",
+        "user.signingkey",
+        "gpg.format",
+    ] {
         let read = runner.git(worktree, &["config", "--get", key])?;
         let value = read.stdout_text().trim().to_string();
         if read.success && !value.is_empty() && !value.chars().any(char::is_control) {
@@ -715,15 +813,21 @@ fn committer_overrides(runner: &Runner<'_>, worktree: &Path) -> Result<Vec<Strin
 /// is safe as a `--reference` alternate.
 fn common_git_dir(runner: &Runner<'_>, worktree: &Path) -> Result<String, Failure> {
     let raw = runner.text(worktree, &["rev-parse", "--git-common-dir"])?;
-    let canonical = std::fs::canonicalize(worktree.join(raw.trim_end_matches(['\r', '\n']))).map_err(|error| {
-        IpcError::new(
-            IpcErrorCode::IoError,
-            format!("could not resolve the repository object store: {}", error.kind()),
-        )
-    })?;
+    let canonical = std::fs::canonicalize(worktree.join(raw.trim_end_matches(['\r', '\n'])))
+        .map_err(|error| {
+            IpcError::new(
+                IpcErrorCode::IoError,
+                format!(
+                    "could not resolve the repository object store: {}",
+                    error.kind()
+                ),
+            )
+        })?;
     let normalized = normalize_path_for_git(&canonical);
     match normalized.to_str() {
-        Some(text) if !text.starts_with('-') && !text.chars().any(char::is_control) => Ok(text.to_string()),
+        Some(text) if !text.starts_with('-') && !text.chars().any(char::is_control) => {
+            Ok(text.to_string())
+        }
         _ => Err(Failure::NotWritten(IpcError::new(
             IpcErrorCode::Unsupported,
             "The repository's object store path cannot be handed to git.",
@@ -740,13 +844,19 @@ fn origin_url(runner: &Runner<'_>, worktree: &Path) -> Result<String, Failure> {
     };
     let read = runner.git(worktree, &["remote", "get-url", "origin"])?;
     let url = read.stdout_text().trim().to_string();
-    if !read.success || url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
+    if !read.success || url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control)
+    {
         return Err(no_remote());
     }
     Ok(url)
 }
 
-fn resolve_upstream(runner: &Runner<'_>, clone: &Path, upstream_ref: &str, base: &str) -> Result<String, Failure> {
+fn resolve_upstream(
+    runner: &Runner<'_>,
+    clone: &Path,
+    upstream_ref: &str,
+    base: &str,
+) -> Result<String, Failure> {
     let spec = format!("{upstream_ref}^{{commit}}");
     let read = runner.git(clone, &["rev-parse", "--verify", "--quiet", spec.as_str()])?;
     if !read.success {
@@ -767,9 +877,23 @@ struct ReplayPlan {
 /// The branch's first-parent commits not yet on `upstream_ref`, in order, minus those whose stable
 /// patch id already landed upstream since the merge base. A merge commit is skipped when it only
 /// brings upstream history in and refused otherwise, because replaying it would drop that history.
-fn plan_replay(runner: &Runner<'_>, clone: &Path, upstream_ref: &str, expected: &str) -> Result<ReplayPlan, Failure> {
+fn plan_replay(
+    runner: &Runner<'_>,
+    clone: &Path,
+    upstream_ref: &str,
+    expected: &str,
+) -> Result<ReplayPlan, Failure> {
     let range = format!("{upstream_ref}..{expected}");
-    let listed = runner.text(clone, &["log", "--reverse", "--first-parent", "--format=%H %P", range.as_str()])?;
+    let listed = runner.text(
+        clone,
+        &[
+            "log",
+            "--reverse",
+            "--first-parent",
+            "--format=%H %P",
+            range.as_str(),
+        ],
+    )?;
     let mut candidates = Vec::new();
     let mut merges = Vec::new();
     for line in listed.lines() {
@@ -780,7 +904,13 @@ fn plan_replay(runner: &Runner<'_>, clone: &Path, upstream_ref: &str, expected: 
         let parents: Vec<&str> = fields.collect();
         if parents.len() > 1 {
             for parent in &parents[1..] {
-                if !runner.git(clone, &["merge-base", "--is-ancestor", *parent, upstream_ref])?.success {
+                if !runner
+                    .git(
+                        clone,
+                        &["merge-base", "--is-ancestor", *parent, upstream_ref],
+                    )?
+                    .success
+                {
                     return Err(Failure::NotWritten(
                         IpcError::new(
                             IpcErrorCode::Unsupported,
@@ -796,20 +926,40 @@ fn plan_replay(runner: &Runner<'_>, clone: &Path, upstream_ref: &str, expected: 
         candidates.push(commit.to_string());
     }
     if candidates.is_empty() {
-        return Ok(ReplayPlan { replay: candidates, duplicates: Vec::new(), merges });
+        return Ok(ReplayPlan {
+            replay: candidates,
+            duplicates: Vec::new(),
+            merges,
+        });
     }
-    let merge_base = runner.text(clone, &["merge-base", upstream_ref, expected])?.trim().to_string();
+    let merge_base = runner
+        .text(clone, &["merge-base", upstream_ref, expected])?
+        .trim()
+        .to_string();
     let landed: HashSet<String> =
-        patch_ids(runner, clone, &format!("{merge_base}..{upstream_ref}"))?.into_values().collect();
+        patch_ids(runner, clone, &format!("{merge_base}..{upstream_ref}"))?
+            .into_values()
+            .collect();
     let candidate_ids = patch_ids(runner, clone, &range)?;
-    let (duplicates, replay): (Vec<String>, Vec<String>) = candidates
-        .into_iter()
-        .partition(|commit| candidate_ids.get(commit).is_some_and(|id| landed.contains(id)));
-    Ok(ReplayPlan { replay, duplicates, merges })
+    let (duplicates, replay): (Vec<String>, Vec<String>) =
+        candidates.into_iter().partition(|commit| {
+            candidate_ids
+                .get(commit)
+                .is_some_and(|id| landed.contains(id))
+        });
+    Ok(ReplayPlan {
+        replay,
+        duplicates,
+        merges,
+    })
 }
 
 /// `commit -> git patch-id --stable` for every non-merge commit in `range`.
-fn patch_ids(runner: &Runner<'_>, clone: &Path, range: &str) -> Result<HashMap<String, String>, Failure> {
+fn patch_ids(
+    runner: &Runner<'_>,
+    clone: &Path,
+    range: &str,
+) -> Result<HashMap<String, String>, Failure> {
     let log = runner.ok(
         clone,
         &[
@@ -854,28 +1004,42 @@ fn check_shell(command: &str) -> Command {
 fn check_shell(command: &str) -> Command {
     let encoded = crate::terminal::shell::powershell_encoded_command(command);
     let mut shell = crate::util::no_window_command("powershell.exe");
-    shell.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded.as_str()]);
+    shell.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        encoded.as_str(),
+    ]);
     shell
 }
 
 /// Runs the landing check inside the temporary clone. `Some` is the failure to report.
 fn run_check(clone: &Path, command: &str) -> Result<Option<LandResult>, Failure> {
-    let (exit_code, output) =
-        match run_bounded(check_shell(command), clone, None, LAND_CHECK_TIMEOUT, LAND_CHECK_MAX_OUTPUT_BYTES) {
-            Ok(run) if run.success => return Ok(None),
-            Ok(run) => (run.code, [run.stdout, run.stderr].concat()),
-            Err(GitRunError::Timeout) => (None, b"The landing check timed out.".to_vec()),
-            Err(GitRunError::OutputLimit) => {
-                (None, b"The landing check printed more output than Land keeps.".to_vec())
-            }
-            Err(GitRunError::Spawn(kind)) => {
-                return Err(Failure::NotWritten(IpcError::new(
-                    IpcErrorCode::IoError,
-                    format!("could not start the landing check: {kind}"),
-                )))
-            }
-        };
-    Ok(Some(LandResult::CheckFailed { exit_code, output_tail: output_tail(&output, clone) }))
+    let (exit_code, output) = match run_bounded(
+        check_shell(command),
+        clone,
+        None,
+        LAND_CHECK_TIMEOUT,
+        LAND_CHECK_MAX_OUTPUT_BYTES,
+    ) {
+        Ok(run) if run.success => return Ok(None),
+        Ok(run) => (run.code, [run.stdout, run.stderr].concat()),
+        Err(GitRunError::Timeout) => (None, b"The landing check timed out.".to_vec()),
+        Err(GitRunError::OutputLimit) => (
+            None,
+            b"The landing check printed more output than Land keeps.".to_vec(),
+        ),
+        Err(GitRunError::Spawn(kind)) => {
+            return Err(Failure::NotWritten(IpcError::new(
+                IpcErrorCode::IoError,
+                format!("could not start the landing check: {kind}"),
+            )))
+        }
+    };
+    Ok(Some(LandResult::CheckFailed {
+        exit_code,
+        output_tail: output_tail(&output, clone),
+    }))
 }
 
 /// The last [`CHECK_TAIL_CHARS`] characters of the check's output, with the temporary clone's
@@ -900,7 +1064,10 @@ fn output_tail(output: &[u8], clone: &Path) -> String {
         }
     }
     let count = clean.chars().count();
-    clean.chars().skip(count.saturating_sub(CHECK_TAIL_CHARS)).collect()
+    clean
+        .chars()
+        .skip(count.saturating_sub(CHECK_TAIL_CHARS))
+        .collect()
 }
 
 fn is_bidi_control(ch: char) -> bool {
@@ -921,7 +1088,14 @@ mod tests {
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
     fn git(cwd: &Path, args: &[&str]) -> String {
-        let mut full = vec!["-c", "user.name=Ferryx", "-c", "user.email=test@ferryx.invalid", "-c", "commit.gpgsign=false"];
+        let mut full = vec![
+            "-c",
+            "user.name=Ferryx",
+            "-c",
+            "user.email=test@ferryx.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ];
         full.extend_from_slice(args);
         run_git(cwd, &full).unwrap()
     }
@@ -947,54 +1121,125 @@ mod tests {
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let bare = dir.path().join("remote.git");
-        git(dir.path(), &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
+        git(
+            dir.path(),
+            &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+        );
         let primary = dir.path().join("primary");
         fs::create_dir(&primary).unwrap();
         git(&primary, &["init", "-q", "-b", "main"]);
-        for (key, value) in [("user.name", "Ferryx"), ("user.email", "test@ferryx.invalid"), ("commit.gpgsign", "false")] {
+        for (key, value) in [
+            ("user.name", "Ferryx"),
+            ("user.email", "test@ferryx.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
             git(&primary, &["config", key, value]);
         }
-        git(&primary, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(
+            &primary,
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+        );
         fs::create_dir_all(primary.join(".git").join("info")).unwrap();
-        fs::write(primary.join(".git").join("info").join("exclude"), ".ferryx-worktrees/\n").unwrap();
+        fs::write(
+            primary.join(".git").join("info").join("exclude"),
+            ".ferryx-worktrees/\n",
+        )
+        .unwrap();
         commit(&primary, "shared.txt", "one\ntwo\nthree\n", "base");
         git(&primary, &["push", "-q", "origin", "main"]);
         let managed = primary.join(".ferryx-worktrees");
         let worktree = managed.join("ws1").join("feat");
-        git(&primary, &["worktree", "add", "-q", "-b", BRANCH, worktree.to_str().unwrap()]);
+        git(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                BRANCH,
+                worktree.to_str().unwrap(),
+            ],
+        );
 
         fs::write(primary.join("shared.txt"), "one\ntwo\nthree\nlocal edit\n").unwrap();
         fs::write(primary.join("staged.txt"), "staged\n").unwrap();
         git(&primary, &["add", "staged.txt"]);
         fs::write(primary.join("untracked.txt"), "untracked\n").unwrap();
-        git(&primary, &["notes", "--ref", "ferryx", "add", "-m", "private note", "HEAD"]);
-        git(&primary, &["update-ref", "refs/ferryx/checkpoints/one", "HEAD"]);
+        git(
+            &primary,
+            &[
+                "notes",
+                "--ref",
+                "ferryx",
+                "add",
+                "-m",
+                "private note",
+                "HEAD",
+            ],
+        );
+        git(
+            &primary,
+            &["update-ref", "refs/ferryx/checkpoints/one", "HEAD"],
+        );
 
-        let store = CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json")).unwrap();
-        Fixture { dir, bare, primary, worktree, managed, store }
+        let store =
+            CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json"))
+                .unwrap();
+        Fixture {
+            dir,
+            bare,
+            primary,
+            worktree,
+            managed,
+            store,
+        }
     }
 
     /// Byte fingerprints of the primary checkout's dirty files, index, HEAD and branch.
     fn fingerprint(fx: &Fixture) -> Vec<(String, String)> {
-        let mut prints: Vec<(String, String)> = ["shared.txt", "staged.txt", "untracked.txt", ".git/index", ".git/HEAD"]
-            .iter()
-            .map(|name| (name.to_string(), sha256_hex(&fs::read(fx.primary.join(name)).unwrap())))
-            .collect();
-        prints.push(("main".into(), git(&fx.primary, &["rev-parse", "refs/heads/main"])));
+        let mut prints: Vec<(String, String)> = [
+            "shared.txt",
+            "staged.txt",
+            "untracked.txt",
+            ".git/index",
+            ".git/HEAD",
+        ]
+        .iter()
+        .map(|name| {
+            (
+                name.to_string(),
+                sha256_hex(&fs::read(fx.primary.join(name)).unwrap()),
+            )
+        })
+        .collect();
+        prints.push((
+            "main".into(),
+            git(&fx.primary, &["rev-parse", "refs/heads/main"]),
+        ));
         prints
     }
 
     /// Pushes one commit to the bare remote's `main` from a fresh clone.
     fn advance_remote(fx: &Fixture, label: &str, file: &str, text: &str) -> String {
         let clone = fx.dir.path().join(format!("upstream-{label}"));
-        git(fx.dir.path(), &["clone", "-q", fx.bare.to_str().unwrap(), clone.to_str().unwrap()]);
+        git(
+            fx.dir.path(),
+            &[
+                "clone",
+                "-q",
+                fx.bare.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
         let sha = commit(&clone, file, text, label);
         git(&clone, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
         sha
     }
 
     fn remote_main(fx: &Fixture) -> String {
-        git(&fx.bare, &["rev-parse", "refs/heads/main"]).trim().to_string()
+        git(&fx.bare, &["rev-parse", "refs/heads/main"])
+            .trim()
+            .to_string()
     }
 
     fn confirm(fx: &Fixture, request_id: &str) -> WriteConfirmation {
@@ -1055,7 +1300,11 @@ mod tests {
         io: &TestIo<'_>,
         check_command: Option<&str>,
     ) -> Result<LandResult, IpcError> {
-        let ledger = WriteLedger { store: &fx.store, repo_id: REPO_ID.into(), now_ms: 1_000 };
+        let ledger = WriteLedger {
+            store: &fx.store,
+            repo_id: REPO_ID.into(),
+            now_ms: 1_000,
+        };
         land(
             &LandRequest {
                 worktree: &fx.worktree,
@@ -1078,22 +1327,40 @@ mod tests {
     fn assert_clean_land(fx: &Fixture, io: &TestIo<'_>) {
         for argv in io.argv.borrow().iter() {
             for arg in argv {
-                assert!(!arg.starts_with("--force") && arg != "-f" && !arg.starts_with('+'), "{argv:?}");
+                assert!(
+                    !arg.starts_with("--force") && arg != "-f" && !arg.starts_with('+'),
+                    "{argv:?}"
+                );
             }
         }
         let refs = git(&fx.bare, &["for-each-ref", "--format=%(refname)"]);
-        assert!(!refs.contains("refs/notes") && !refs.contains("refs/ferryx"), "{refs}");
-        assert!(!fx.managed.join(LAND_TMP_DIR).exists(), "the temporary clone must be removed");
+        assert!(
+            !refs.contains("refs/notes") && !refs.contains("refs/ferryx"),
+            "{refs}"
+        );
+        assert!(
+            !fx.managed.join(LAND_TMP_DIR).exists(),
+            "the temporary clone must be removed"
+        );
     }
 
     fn claimed(fx: &Fixture, request_id: &str) -> bool {
-        fx.store.snapshot().unwrap().git_write_receipts.contains_key(&format!("land:{request_id}"))
+        fx.store
+            .snapshot()
+            .unwrap()
+            .git_write_receipts
+            .contains_key(&format!("land:{request_id}"))
     }
 
     #[test]
     fn lands_onto_fresh_upstream_without_touching_the_dirty_primary() {
         let fx = fixture();
-        let first = commit(&fx.worktree, "a.txt", "a\n", &format!("feature a\n\nFerryx-Attribution: {TOKEN}"));
+        let first = commit(
+            &fx.worktree,
+            "a.txt",
+            "a\n",
+            &format!("feature a\n\nFerryx-Attribution: {TOKEN}"),
+        );
         let second = commit(&fx.worktree, "b.txt", "b\n", "feature b");
         advance_remote(&fx, "upstream", "upstream.txt", "upstream\n");
         let before = fingerprint(&fx);
@@ -1101,28 +1368,49 @@ mod tests {
         let io = TestIo::default();
 
         let result = run(&fx, &confirmation, &CallerOrigin::Desktop, &io, None).unwrap();
-        let LandResult::Landed { receipt, replayed_shas, push_attempts, .. } = &result else {
+        let LandResult::Landed {
+            receipt,
+            replayed_shas,
+            push_attempts,
+            ..
+        } = &result
+        else {
             panic!("{result:?}");
         };
         assert_eq!(replayed_shas, &vec![first, second]);
         assert_eq!(*push_attempts, 1);
         assert_eq!(receipt.op, GitWriteOp::Land);
         assert_eq!(receipt.status, GitWriteStatus::Applied);
-        assert_eq!(receipt.resulting_head.as_deref(), Some(remote_main(&fx).as_str()));
         assert_eq!(
-            git(&fx.bare, &["log", "--format=%s", "main"]).lines().collect::<Vec<_>>(),
+            receipt.resulting_head.as_deref(),
+            Some(remote_main(&fx).as_str())
+        );
+        assert_eq!(
+            git(&fx.bare, &["log", "--format=%s", "main"])
+                .lines()
+                .collect::<Vec<_>>(),
             vec!["feature b", "feature a", "upstream", "base"]
         );
         let bodies = git(&fx.bare, &["log", "--format=%B", "main"]);
-        assert!(bodies.contains(&format!("Ferryx-Attribution: {TOKEN}")), "{bodies}");
-        assert_eq!(fingerprint(&fx), before, "the primary checkout must be byte-identical");
+        assert!(
+            bodies.contains(&format!("Ferryx-Attribution: {TOKEN}")),
+            "{bodies}"
+        );
+        assert_eq!(
+            fingerprint(&fx),
+            before,
+            "the primary checkout must be byte-identical"
+        );
         assert_clean_land(&fx, &io);
         assert_eq!(io.landed.get(), 1);
         assert_eq!(io.stages.borrow().last(), Some(&LandStage::Landed));
 
         // A replay returns the stored receipt without running git at all.
         let replay_io = TestIo::default();
-        assert_eq!(run(&fx, &confirmation, &CallerOrigin::Desktop, &replay_io, None).unwrap(), result);
+        assert_eq!(
+            run(&fx, &confirmation, &CallerOrigin::Desktop, &replay_io, None).unwrap(),
+            result
+        );
         assert!(replay_io.argv.borrow().is_empty());
         assert_eq!(replay_io.pushes.get(), 0);
     }
@@ -1135,14 +1423,28 @@ mod tests {
         advance_remote(&fx, "upstream copy", "dup.txt", "same change\n");
         let io = TestIo::default();
 
-        let result = run(&fx, &confirm(&fx, "land-dup"), &CallerOrigin::Desktop, &io, None).unwrap();
-        let LandResult::Landed { replayed_shas, skipped_duplicate_shas, .. } = &result else {
+        let result = run(
+            &fx,
+            &confirm(&fx, "land-dup"),
+            &CallerOrigin::Desktop,
+            &io,
+            None,
+        )
+        .unwrap();
+        let LandResult::Landed {
+            replayed_shas,
+            skipped_duplicate_shas,
+            ..
+        } = &result
+        else {
             panic!("{result:?}");
         };
         assert_eq!(skipped_duplicate_shas, &vec![duplicate]);
         assert_eq!(replayed_shas, &vec![own]);
         assert_eq!(
-            git(&fx.bare, &["log", "--format=%s", "main"]).lines().collect::<Vec<_>>(),
+            git(&fx.bare, &["log", "--format=%s", "main"])
+                .lines()
+                .collect::<Vec<_>>(),
             vec!["feature own", "upstream copy", "base"]
         );
         assert_clean_land(&fx, &io);
@@ -1151,14 +1453,31 @@ mod tests {
     #[test]
     fn a_conflict_reports_evidence_and_changes_nothing() {
         let fx = fixture();
-        let offending = commit(&fx.worktree, "shared.txt", "one\ntwo feature\nthree\n", "feature edit");
+        let offending = commit(
+            &fx.worktree,
+            "shared.txt",
+            "one\ntwo feature\nthree\n",
+            "feature edit",
+        );
         let later = commit(&fx.worktree, "later.txt", "later\n", "feature later");
-        advance_remote(&fx, "upstream edit", "shared.txt", "one\ntwo upstream\nthree\n");
+        advance_remote(
+            &fx,
+            "upstream edit",
+            "shared.txt",
+            "one\ntwo upstream\nthree\n",
+        );
         let upstream = remote_main(&fx);
         let before = fingerprint(&fx);
         let io = TestIo::default();
 
-        let result = run(&fx, &confirm(&fx, "land-conflict"), &CallerOrigin::Desktop, &io, None).unwrap();
+        let result = run(
+            &fx,
+            &confirm(&fx, "land-conflict"),
+            &CallerOrigin::Desktop,
+            &io,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             result,
             LandResult::Conflict {
@@ -1170,9 +1489,16 @@ mod tests {
         );
         assert_eq!(remote_main(&fx), upstream);
         assert_eq!(io.pushes.get(), 0);
-        assert_eq!(fingerprint(&fx), before, "the primary checkout must be byte-identical");
+        assert_eq!(
+            fingerprint(&fx),
+            before,
+            "the primary checkout must be byte-identical"
+        );
         assert_clean_land(&fx, &io);
-        assert!(!claimed(&fx, "land-conflict"), "nothing was written, so the claim is released");
+        assert!(
+            !claimed(&fx, "land-conflict"),
+            "nothing was written, so the claim is released"
+        );
         assert_eq!(io.stages.borrow().last(), Some(&LandStage::Conflict));
     }
 
@@ -1190,18 +1516,31 @@ mod tests {
             ..TestIo::default()
         };
 
-        let result = run(&fx, &confirm(&fx, "land-race"), &CallerOrigin::Desktop, &io, None).unwrap();
+        let result = run(
+            &fx,
+            &confirm(&fx, "land-race"),
+            &CallerOrigin::Desktop,
+            &io,
+            None,
+        )
+        .unwrap();
         let LandResult::Landed { push_attempts, .. } = &result else {
             panic!("{result:?}");
         };
         assert_eq!(*push_attempts, 2);
         assert_eq!(io.pushes.get(), 2);
         assert_eq!(
-            git(&fx.bare, &["log", "--format=%s", "main"]).lines().collect::<Vec<_>>(),
+            git(&fx.bare, &["log", "--format=%s", "main"])
+                .lines()
+                .collect::<Vec<_>>(),
             vec!["feature", "race", "base"]
         );
         assert!(io.stages.borrow().contains(&LandStage::RaceRetry));
-        assert_eq!(fingerprint(&fx), before, "the primary checkout must be byte-identical");
+        assert_eq!(
+            fingerprint(&fx),
+            before,
+            "the primary checkout must be byte-identical"
+        );
         assert_clean_land(&fx, &io);
     }
 
@@ -1212,23 +1551,44 @@ mod tests {
         let before = fingerprint(&fx);
         let io = TestIo {
             before_push: Some(Box::new(|attempt: usize| {
-                advance_remote(&fx, &format!("race-{attempt}"), &format!("race-{attempt}.txt"), "race\n");
+                advance_remote(
+                    &fx,
+                    &format!("race-{attempt}"),
+                    &format!("race-{attempt}.txt"),
+                    "race\n",
+                );
             })),
             ..TestIo::default()
         };
 
-        let result = run(&fx, &confirm(&fx, "land-exhausted"), &CallerOrigin::Desktop, &io, None).unwrap();
+        let result = run(
+            &fx,
+            &confirm(&fx, "land-exhausted"),
+            &CallerOrigin::Desktop,
+            &io,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             result,
             LandResult::PushRaceExhausted {
                 push_attempts: LAND_MAX_PUSH_RACE_RETRIES + 1,
-                upstream_head: git(&fx.bare, &["rev-parse", "refs/heads/main~1"]).trim().to_string(),
+                upstream_head: git(&fx.bare, &["rev-parse", "refs/heads/main~1"])
+                    .trim()
+                    .to_string(),
             }
         );
         assert_eq!(io.pushes.get(), 3);
         let subjects = git(&fx.bare, &["log", "--format=%s", "main"]);
-        assert!(!subjects.lines().any(|subject| subject == "feature"), "{subjects}");
-        assert_eq!(fingerprint(&fx), before, "the primary checkout must be byte-identical");
+        assert!(
+            !subjects.lines().any(|subject| subject == "feature"),
+            "{subjects}"
+        );
+        assert_eq!(
+            fingerprint(&fx),
+            before,
+            "the primary checkout must be byte-identical"
+        );
         assert_clean_land(&fx, &io);
         assert!(!claimed(&fx, "land-exhausted"));
     }
@@ -1239,20 +1599,28 @@ mod tests {
         commit(&fx.worktree, "feature.txt", "feature\n", "feature");
         let upstream = remote_main(&fx);
         let confirmation = confirm(&fx, "land-unknown");
-        let io = TestIo { indeterminate: true, ..TestIo::default() };
+        let io = TestIo {
+            indeterminate: true,
+            ..TestIo::default()
+        };
 
         let error = run(&fx, &confirmation, &CallerOrigin::Desktop, &io, None).unwrap_err();
         assert_eq!(error.code, IpcErrorCode::OperationOutcomeUnknown);
         assert_eq!(io.pushes.get(), 1, "an indeterminate push is never retried");
         assert_eq!(remote_main(&fx), upstream);
-        assert!(fx.store.snapshot().unwrap().git_write_receipts["land:land-unknown"].outcome_unknown);
+        assert!(
+            fx.store.snapshot().unwrap().git_write_receipts["land:land-unknown"].outcome_unknown
+        );
         assert_clean_land(&fx, &io);
 
         let retry = TestIo::default();
         let error = run(&fx, &confirmation, &CallerOrigin::Desktop, &retry, None).unwrap_err();
         assert_eq!(error.code, IpcErrorCode::OperationOutcomeUnknown);
         assert_eq!(retry.pushes.get(), 0);
-        assert!(retry.argv.borrow().is_empty(), "a terminal unknown runs no git");
+        assert!(
+            retry.argv.borrow().is_empty(),
+            "a terminal unknown runs no git"
+        );
     }
 
     #[test]
@@ -1303,12 +1671,24 @@ mod tests {
             Some("test -f feature.txt && printf 'checking\\033[31m red\\n' && exit 3"),
         )
         .unwrap();
-        assert_eq!(result, LandResult::CheckFailed { exit_code: Some(3), output_tail: "checking red\n".into() });
+        assert_eq!(
+            result,
+            LandResult::CheckFailed {
+                exit_code: Some(3),
+                output_tail: "checking red\n".into()
+            }
+        );
         assert_eq!(io.pushes.get(), 0);
         assert_eq!(remote_main(&fx), upstream);
         assert_clean_land(&fx, &io);
 
-        let multi_line = run(&fx, &confirm(&fx, "land-check-2"), &CallerOrigin::Desktop, &io, Some("true\nfalse"));
+        let multi_line = run(
+            &fx,
+            &confirm(&fx, "land-check-2"),
+            &CallerOrigin::Desktop,
+            &io,
+            Some("true\nfalse"),
+        );
         assert_eq!(multi_line.unwrap_err().code, IpcErrorCode::InvalidArgument);
     }
 
@@ -1316,11 +1696,18 @@ mod tests {
     fn output_tails_drop_escapes_and_bidi_controls() {
         let clone = Path::new("/scratch/land");
         assert_eq!(
-            output_tail("ok \u{1b}[1;31mfail\u{1b}[0m in /scratch/land/x \u{202e}evil\r\n".as_bytes(), clone),
+            output_tail(
+                "ok \u{1b}[1;31mfail\u{1b}[0m in /scratch/land/x \u{202e}evil\r\n".as_bytes(),
+                clone
+            ),
             "ok fail in ./x evil\n"
         );
         assert_eq!(git_verb(&["-c", "a=b", "push", "origin"]), "push");
-        assert!(is_push_race("!\tHEAD:refs/heads/main\t[rejected] (fetch first)"));
-        assert!(!is_push_race("!\tHEAD:refs/heads/main\t[remote rejected] (pre-receive hook declined)"));
+        assert!(is_push_race(
+            "!\tHEAD:refs/heads/main\t[rejected] (fetch first)"
+        ));
+        assert!(!is_push_race(
+            "!\tHEAD:refs/heads/main\t[remote rejected] (pre-receive hook declined)"
+        ));
     }
 }

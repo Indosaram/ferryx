@@ -143,7 +143,11 @@ fn parse_list_action(text: &str, verbs: &[&str]) -> Option<ListAction> {
     if !verbs.contains(&verb.as_str()) {
         return None;
     }
-    let number: usize = rest.trim_start_matches('#').parse().ok().filter(|n| *n > 0)?;
+    let number: usize = rest
+        .trim_start_matches('#')
+        .parse()
+        .ok()
+        .filter(|n| *n > 0)?;
     match verb.as_str() {
         "close" => Some(ListAction::Close(number)),
         "retire" => Some(ListAction::Retire(number)),

@@ -409,7 +409,10 @@ impl BrowseLimits {
             )));
         }
         let permit = budget.slots.clone().try_acquire_owned().map_err(|_| {
-            Box::new(super::server::machine_error(StatusCode::TOO_MANY_REQUESTS, "CAPACITY_EXCEEDED"))
+            Box::new(super::server::machine_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "CAPACITY_EXCEEDED",
+            ))
         })?;
         budget.tokens -= 1.0;
         Ok(permit)
@@ -482,16 +485,16 @@ pub(crate) async fn directories(
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
-        return Err(super::server::machine_error(
-            StatusCode::FORBIDDEN,
-            "MACHINE_ACCESS_REQUIRED",
-        ).into());
+        return Err(
+            super::server::machine_error(StatusCode::FORBIDDEN, "MACHINE_ACCESS_REQUIRED").into(),
+        );
     }
     if state.machine_services.is_none() {
         return Err(super::server::machine_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "MACHINE_SERVICE_UNAVAILABLE",
-        ).into());
+        )
+        .into());
     }
     let mut revoked = state
         .auth_manager
@@ -536,10 +539,7 @@ pub(crate) async fn directories(
         result = tokio::time::timeout_at(deadline, work) => result.map_err(|_| FsError::Timeout.response())?.map_err(|_| FsError::Unavailable.response())?.map_err(FsError::response)?,
     };
     if *revoked.borrow() {
-        return Err(super::server::machine_error(
-            StatusCode::UNAUTHORIZED,
-            "UNAUTHORIZED",
-        ).into());
+        return Err(super::server::machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
     }
     if tokio::time::Instant::now() >= deadline {
         return Err(FsError::Timeout.response().into());

@@ -273,7 +273,10 @@ pub fn current() -> Arc<dyn PairedLaneHost> {
 
 /// Runs `future` with `host` as [`current`], for tests that must not share a process-wide one.
 #[cfg(test)]
-pub(crate) async fn scoped<F: std::future::Future>(host: Arc<dyn PairedLaneHost>, future: F) -> F::Output {
+pub(crate) async fn scoped<F: std::future::Future>(
+    host: Arc<dyn PairedLaneHost>,
+    future: F,
+) -> F::Output {
     SCOPED.scope(host, future).await
 }
 
@@ -427,7 +430,10 @@ pub(crate) mod fake {
         ) -> Result<CommandRun, HostRefusal> {
             self.check_capability(host_id).await?;
             let joined = argv.join(" ");
-            self.note(format!("run {host_id} {cwd} {joined} {}s", timeout.as_secs()));
+            self.note(format!(
+                "run {host_id} {cwd} {joined} {}s",
+                timeout.as_secs()
+            ));
             Ok(self
                 .commands
                 .lock()

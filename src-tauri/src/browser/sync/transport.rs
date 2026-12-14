@@ -88,7 +88,11 @@ impl HttpSyncServer {
         let client = builder
             .build()
             .map_err(|error| SyncError::Network(error.to_string()))?;
-        Ok(Self { origin: origin.to_string(), bearer: bearer.to_string(), client })
+        Ok(Self {
+            origin: origin.to_string(),
+            bearer: bearer.to_string(),
+            client,
+        })
     }
 
     /// From the account session this machine signed in with.
@@ -96,8 +100,12 @@ impl HttpSyncServer {
     /// # Errors
     /// [`SyncError::NotSignedIn`] without a stored session.
     pub fn from_account_session() -> Result<(Self, String), SyncError> {
-        let session = crate::account::enroll_client::load_account_session().ok_or(SyncError::NotSignedIn)?;
-        Ok((Self::new(&session.account_origin, &session.session_token)?, session.account_origin))
+        let session =
+            crate::account::enroll_client::load_account_session().ok_or(SyncError::NotSignedIn)?;
+        Ok((
+            Self::new(&session.account_origin, &session.session_token)?,
+            session.account_origin,
+        ))
     }
 
     fn run<T: Send>(&self, future: impl std::future::Future<Output = T> + Send) -> T {
@@ -141,7 +149,15 @@ impl HttpSyncServer {
                     return Ok(None);
                 }
                 return serde_json::from_str(&text).map(Some).map_err(|error| {
-                    (status, Value::Null, SyncError::Server { status, code: "SYNC_BAD_RESPONSE".into(), message: error.to_string() })
+                    (
+                        status,
+                        Value::Null,
+                        SyncError::Server {
+                            status,
+                            code: "SYNC_BAD_RESPONSE".into(),
+                            message: error.to_string(),
+                        },
+                    )
                 });
             }
             let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -157,7 +173,11 @@ impl HttpSyncServer {
     ) -> Result<T, SyncError> {
         match self.call(method, path, None, body) {
             Ok(Some(value)) => Ok(value),
-            Ok(None) => Err(SyncError::Server { status: 204, code: "SYNC_BAD_RESPONSE".into(), message: "empty response".into() }),
+            Ok(None) => Err(SyncError::Server {
+                status: 204,
+                code: "SYNC_BAD_RESPONSE".into(),
+                message: "empty response".into(),
+            }),
             Err((_, _, error)) => Err(error),
         }
     }
@@ -165,14 +185,26 @@ impl HttpSyncServer {
 
 /// Maps the service's structured `{code, message}` body to a [`SyncError`].
 fn server_error(status: u16, body: &Value) -> SyncError {
-    let code = body.get("code").and_then(Value::as_str).unwrap_or("SYNC_SERVER_ERROR").to_string();
-    let message = body.get("message").and_then(Value::as_str).unwrap_or_default().to_string();
+    let code = body
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("SYNC_SERVER_ERROR")
+        .to_string();
+    let message = body
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     match (status, code.as_str()) {
         (401, _) => SyncError::NotSignedIn,
         (_, "SYNC_KEY_MISMATCH" | "SYNC_KEY_UNSET") => SyncError::KeyChanged,
         (_, "SYNC_QUOTA_EXCEEDED") => SyncError::QuotaExceeded,
         (_, "SYNC_CONFLICT") => SyncError::Conflict,
-        _ => SyncError::Server { status, code, message },
+        _ => SyncError::Server {
+            status,
+            code,
+            message,
+        },
     }
 }
 
@@ -187,10 +219,21 @@ impl SyncServer for HttpSyncServer {
             key_id: key_id.to_string(),
         })
         .map_err(SyncError::local)?;
-        match self.call(reqwest::Method::PUT, "/api/account/v1/sync/key", None, Some(body)) {
+        match self.call(
+            reqwest::Method::PUT,
+            "/api/account/v1/sync/key",
+            None,
+            Some(body),
+        ) {
             Ok(Some(meta)) => Ok(meta),
-            Ok(None) => Err(SyncError::Server { status: 204, code: "SYNC_BAD_RESPONSE".into(), message: "empty response".into() }),
-            Err((409, body, _)) if body.get("code").and_then(Value::as_str) == Some("SYNC_KEY_CONFLICT") => {
+            Ok(None) => Err(SyncError::Server {
+                status: 204,
+                code: "SYNC_BAD_RESPONSE".into(),
+                message: "empty response".into(),
+            }),
+            Err((409, body, _))
+                if body.get("code").and_then(Value::as_str) == Some("SYNC_KEY_CONFLICT") =>
+            {
                 Err(SyncError::KeyChanged)
             }
             Err((_, _, error)) => Err(error),
@@ -198,13 +241,25 @@ impl SyncServer for HttpSyncServer {
     }
 
     fn put_device(&self, device_id: &str, name: &str) -> Result<(), SyncError> {
-        let body = serde_json::to_value(PutSyncDevice { name: name.to_string() }).map_err(SyncError::local)?;
-        self.expect::<Value>(reqwest::Method::PUT, &format!("/api/account/v1/sync/devices/{device_id}"), Some(body))
-            .map(|_| ())
+        let body = serde_json::to_value(PutSyncDevice {
+            name: name.to_string(),
+        })
+        .map_err(SyncError::local)?;
+        self.expect::<Value>(
+            reqwest::Method::PUT,
+            &format!("/api/account/v1/sync/devices/{device_id}"),
+            Some(body),
+        )
+        .map(|_| ())
     }
 
     fn delete_device(&self, device_id: &str) -> Result<(), SyncError> {
-        match self.call::<Value>(reqwest::Method::DELETE, &format!("/api/account/v1/sync/devices/{device_id}"), None, None) {
+        match self.call::<Value>(
+            reqwest::Method::DELETE,
+            &format!("/api/account/v1/sync/devices/{device_id}"),
+            None,
+            None,
+        ) {
             Ok(_) | Err((404, _, _)) => Ok(()),
             Err((_, _, error)) => Err(error),
         }
@@ -217,11 +272,20 @@ impl SyncServer for HttpSyncServer {
     }
 
     fn changes(&self, since: i64, limit: usize) -> Result<SyncChanges, SyncError> {
-        self.expect(reqwest::Method::GET, &format!("/api/account/v1/sync/changes?since={since}&limit={limit}"), None)
+        self.expect(
+            reqwest::Method::GET,
+            &format!("/api/account/v1/sync/changes?since={since}&limit={limit}"),
+            None,
+        )
     }
 
     fn record(&self, collection: &str, id: &str) -> Result<Option<SyncChange>, SyncError> {
-        match self.call(reqwest::Method::GET, &format!("/api/account/v1/sync/records/{collection}/{id}"), None, None) {
+        match self.call(
+            reqwest::Method::GET,
+            &format!("/api/account/v1/sync/records/{collection}/{id}"),
+            None,
+            None,
+        ) {
             Ok(value) => Ok(value),
             Err((404, _, _)) => Ok(None),
             Err((_, _, error)) => Err(error),
@@ -230,14 +294,21 @@ impl SyncServer for HttpSyncServer {
 
     fn write(&self, key_id: &str, batch: &SyncWriteBatch) -> Result<SyncWriteResult, WriteFailure> {
         let body = serde_json::to_value(batch).map_err(SyncError::local)?;
-        match self.call(reqwest::Method::POST, "/api/account/v1/sync/records", Some(key_id), Some(body)) {
+        match self.call(
+            reqwest::Method::POST,
+            "/api/account/v1/sync/records",
+            Some(key_id),
+            Some(body),
+        ) {
             Ok(Some(result)) => Ok(result),
             Ok(None) => Err(WriteFailure::Other(SyncError::Server {
                 status: 204,
                 code: "SYNC_BAD_RESPONSE".into(),
                 message: "empty response".into(),
             })),
-            Err((409, body, _)) if body.get("code").and_then(Value::as_str) == Some("SYNC_CONFLICT") => {
+            Err((409, body, _))
+                if body.get("code").and_then(Value::as_str) == Some("SYNC_CONFLICT") =>
+            {
                 Err(WriteFailure::Conflict(conflicts(&body)))
             }
             Err((_, _, error)) => Err(WriteFailure::Other(error)),
@@ -273,7 +344,9 @@ impl<T: OwnerTransport> VaultKeyBroker<T> {
     }
 
     fn call(&self, method: &str, params: Value) -> Result<Value, SyncError> {
-        self.owner.call(method, params).map_err(|error| SyncError::Vault(error.to_string()))
+        self.owner
+            .call(method, params)
+            .map_err(|error| SyncError::Vault(error.to_string()))
     }
 }
 
@@ -297,13 +370,17 @@ impl<T: OwnerTransport> KeyBroker for VaultKeyBroker<T> {
     }
 
     fn unseal(&self, account_id: &str, sealed: &SealedSyncKey) -> Result<SyncKey, SyncError> {
-        let reply = self.call("browser_sync.unseal_key", json!({ "accountId": account_id, "sealed": sealed }))?;
+        let reply = self.call(
+            "browser_sync.unseal_key",
+            json!({ "accountId": account_id, "sealed": sealed }),
+        )?;
         let raw = reply
             .get("keyB64")
             .and_then(Value::as_str)
             .and_then(|text| BASE64.decode(text).ok())
             .ok_or_else(|| SyncError::Vault("unexpected unseal reply".into()))?;
-        SyncKey::from_slice(&zeroize::Zeroizing::new(raw)).map_err(|_| SyncError::Vault("unexpected unseal reply".into()))
+        SyncKey::from_slice(&zeroize::Zeroizing::new(raw))
+            .map_err(|_| SyncError::Vault("unexpected unseal reply".into()))
     }
 }
 
@@ -315,7 +392,9 @@ pub struct OsKeySlot {
 impl OsKeySlot {
     #[must_use]
     pub fn new(sync_dir: &Path) -> Self {
-        Self { store: keystore::platform(sync_dir) }
+        Self {
+            store: keystore::platform(sync_dir),
+        }
     }
 
     #[must_use]
@@ -330,17 +409,27 @@ impl OsKeySlot {
 
 impl KeySlot for OsKeySlot {
     fn load(&self, account_id: &str) -> Result<Option<SyncKey>, SyncError> {
-        let bytes = self.store.load(&Self::slot(account_id)).map_err(|error| SyncError::Local(error.to_string()))?;
+        let bytes = self
+            .store
+            .load(&Self::slot(account_id))
+            .map_err(|error| SyncError::Local(error.to_string()))?;
         bytes
-            .map(|bytes| SyncKey::from_slice(&zeroize::Zeroizing::new(bytes)).map_err(|_| SyncError::Local("the stored sync key is malformed".into())))
+            .map(|bytes| {
+                SyncKey::from_slice(&zeroize::Zeroizing::new(bytes))
+                    .map_err(|_| SyncError::Local("the stored sync key is malformed".into()))
+            })
             .transpose()
     }
 
     fn store(&self, account_id: &str, key: &SyncKey) -> Result<(), SyncError> {
-        self.store.store(&Self::slot(account_id), key.bytes()).map_err(|error| SyncError::Local(error.to_string()))
+        self.store
+            .store(&Self::slot(account_id), key.bytes())
+            .map_err(|error| SyncError::Local(error.to_string()))
     }
 
     fn delete(&self, account_id: &str) -> Result<(), SyncError> {
-        self.store.delete(&Self::slot(account_id)).map_err(|error| SyncError::Local(error.to_string()))
+        self.store
+            .delete(&Self::slot(account_id))
+            .map_err(|error| SyncError::Local(error.to_string()))
     }
 }

@@ -46,7 +46,10 @@ use std::{
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
-    sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -145,7 +148,10 @@ impl ProcessIdentity for PsProcessIdentity {
         if let Ok(bytes) = fs::read("/proc/sys/kernel/random/boot_id") {
             return String::from_utf8_lossy(&bytes).trim().to_string();
         }
-        match Command::new("sysctl").args(["-n", "kern.boottime"]).output() {
+        match Command::new("sysctl")
+            .args(["-n", "kern.boottime"])
+            .output()
+        {
             Ok(output) if output.status.success() => {
                 String::from_utf8_lossy(&output.stdout).trim().to_string()
             }
@@ -220,7 +226,11 @@ impl RuntimeRecords {
         Self::open_with_owner(dir, source, owner)
     }
 
-    fn open_with_owner(dir: PathBuf, source: Arc<dyn ProcessIdentity>, owner: OwnerIdentity) -> io::Result<Self> {
+    fn open_with_owner(
+        dir: PathBuf,
+        source: Arc<dyn ProcessIdentity>,
+        owner: OwnerIdentity,
+    ) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
         let instance = instance_lock_path(&dir, &owner.owner_instance_id);
         let file = fs::OpenOptions::new()
@@ -253,7 +263,12 @@ impl RuntimeRecords {
     }
 
     /// Before `spawn()`: a crash in the window still names the port to reclaim.
-    pub fn record_intent(&self, id: &TunnelRuntimeId, generation: u64, local_port: u16) -> io::Result<()> {
+    pub fn record_intent(
+        &self,
+        id: &TunnelRuntimeId,
+        generation: u64,
+        local_port: u16,
+    ) -> io::Result<()> {
         self.mutate(|records| {
             records.insert(
                 id.0.clone(),
@@ -335,7 +350,11 @@ impl RuntimeRecords {
                     foreign_remaining = true;
                     continue;
                 }
-                let killed = match (record.pid, record.pgid, record.process_start_time.as_deref()) {
+                let killed = match (
+                    record.pid,
+                    record.pgid,
+                    record.process_start_time.as_deref(),
+                ) {
                     (Some(pid), Some(pgid), Some(start))
                         if self.source.start_time(pid).as_deref() == Some(start) =>
                     {
@@ -370,7 +389,10 @@ impl RuntimeRecords {
                 "Reclaimed tunnel runtime records of dead daemon instances"
             );
         }
-        SweepOutcome { swept, foreign_remaining }
+        SweepOutcome {
+            swept,
+            foreign_remaining,
+        }
     }
 
     /// Boot-time cleanup of instance lock files that no record names and no
@@ -390,7 +412,10 @@ impl RuntimeRecords {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(error) => {
-                tracing::warn!("Cannot list tunnel instance locks in {:?}: {error}", self.dir);
+                tracing::warn!(
+                    "Cannot list tunnel instance locks in {:?}: {error}",
+                    self.dir
+                );
                 return 0;
             }
         };
@@ -411,7 +436,9 @@ impl RuntimeRecords {
                 Ok(true) => reaped += 1,
                 Ok(false) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => tracing::warn!("Cannot inspect tunnel instance lock {name:?}: {error}"),
+                Err(error) => {
+                    tracing::warn!("Cannot inspect tunnel instance lock {name:?}: {error}")
+                }
             }
         }
         if reaped > 0 {
@@ -426,7 +453,11 @@ impl RuntimeRecords {
     /// file is gone.
     pub fn retire(&self) -> io::Result<bool> {
         let own = self.owner.owner_instance_id.as_str();
-        if self.load()?.values().any(|record| record.owner.owner_instance_id == own) {
+        if self
+            .load()?
+            .values()
+            .any(|record| record.owner.owner_instance_id == own)
+        {
             return Ok(false);
         }
         match fs::remove_file(instance_lock_path(&self.dir, own)) {
@@ -444,7 +475,9 @@ impl RuntimeRecords {
             Ok(free) => free,
             // `ENOENT` is decided by the owner-identity half, never by a fresh
             // inode that `O_CREAT` would have handed us.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => provably_dead(owner, &*self.source),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                provably_dead(owner, &*self.source)
+            }
             Err(error) => {
                 tracing::warn!("Cannot inspect tunnel instance lock {lock:?}: {error}");
                 false
@@ -471,7 +504,9 @@ impl RuntimeRecords {
             }
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
-                Some(libc::EWOULDBLOCK) | Some(libc::EINTR) => std::thread::sleep(Duration::from_millis(1)),
+                Some(libc::EWOULDBLOCK) | Some(libc::EINTR) => {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
                 _ => return Err(error),
             }
         }
@@ -486,7 +521,11 @@ impl RuntimeRecords {
         let out = f(&mut records);
         // A write is a temp file, an fsync and a rename; the sweep mutates on
         // every pass, and a pass that changed nothing must not touch the disk.
-        let written = if records == before { Ok(()) } else { self.write(&records) };
+        let written = if records == before {
+            Ok(())
+        } else {
+            self.write(&records)
+        };
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
         written?;
         Ok(out)
@@ -497,7 +536,10 @@ impl RuntimeRecords {
             Ok(bytes) => match serde_json::from_slice::<RecordsEnvelope>(&bytes) {
                 Ok(envelope) => Ok(envelope.records),
                 Err(error) => {
-                    tracing::warn!("Corrupt tunnel runtime sidecar {path:?}: {error}", path = self.path);
+                    tracing::warn!(
+                        "Corrupt tunnel runtime sidecar {path:?}: {error}",
+                        path = self.path
+                    );
                     Ok(HashMap::new())
                 }
             },
@@ -507,13 +549,17 @@ impl RuntimeRecords {
     }
 
     fn write(&self, records: &HashMap<String, RuntimeRecord>) -> io::Result<()> {
-        let envelope = RecordsEnvelope { version: 1, records: records.clone() };
-        let bytes = serde_json::to_vec(&envelope)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        let envelope = RecordsEnvelope {
+            version: 1,
+            records: records.clone(),
+        };
+        let bytes =
+            serde_json::to_vec(&envelope).map_err(|error| io::Error::other(error.to_string()))?;
         let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
-        let temp = self
-            .dir
-            .join(format!(".ssh-tunnel-runtimes.{}.{sequence}", std::process::id()));
+        let temp = self.dir.join(format!(
+            ".ssh-tunnel-runtimes.{}.{sequence}",
+            std::process::id()
+        ));
         let result = (|| {
             let mut file = fs::OpenOptions::new()
                 .write(true)

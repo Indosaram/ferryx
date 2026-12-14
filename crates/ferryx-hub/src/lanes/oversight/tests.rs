@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use sqlx::SqlitePool;
 
 use super::*;
-use crate::lanes::evidence::{self, Receipt, RemoteVerifier, ReportError, ReportInput, ReportKind, Reporter};
+use crate::lanes::evidence::{
+    self, Receipt, RemoteVerifier, ReportError, ReportInput, ReportKind, Reporter,
+};
 use crate::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
 
 const T0: i64 = 1_800_000_000_000;
@@ -32,7 +34,10 @@ struct FixedStates(Mutex<(Backend, AgentState)>);
 impl LaneStates for FixedStates {
     async fn read(&self, lanes: &[LaneRef]) -> HashMap<String, LaneReading> {
         let state = *self.0.lock().unwrap();
-        lanes.iter().map(|lane| (lane.key.clone(), state.into())).collect()
+        lanes
+            .iter()
+            .map(|lane| (lane.key.clone(), state.into()))
+            .collect()
     }
 }
 
@@ -64,13 +69,20 @@ impl RemoteVerifier for Remote {
 }
 
 async fn lane(pool: &SqlitePool, key: &str, pane: &str, cwd: &str) {
-    insert_lane(pool, key, key, "lead", cwd, "file marker").await.unwrap();
-    transition(pool, key, LaneStatus::Working, Some("launched")).await.unwrap();
+    insert_lane(pool, key, key, "lead", cwd, "file marker")
+        .await
+        .unwrap();
+    transition(pool, key, LaneStatus::Working, Some("launched"))
+        .await
+        .unwrap();
     set_pane(pool, key, pane).await.unwrap();
 }
 
 fn worker(pane: &str) -> Reporter {
-    Reporter { host_id: "local".into(), session_id: pane.into() }
+    Reporter {
+        host_id: "local".into(),
+        session_id: pane.into(),
+    }
 }
 
 struct Rig {
@@ -87,8 +99,20 @@ async fn rig(backend: Backend, state: AgentState) -> Rig {
     let clock = Arc::new(FakeClock(AtomicI64::new(T0)));
     let states = Arc::new(FixedStates(Mutex::new((backend, state))));
     let effects = Arc::new(Recorded::default());
-    let oversight = Oversight::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), clock.clone(), states.clone(), effects.clone());
-    Rig { pool, clock, states, effects, oversight }
+    let oversight = Oversight::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        clock.clone(),
+        states.clone(),
+        effects.clone(),
+    );
+    Rig {
+        pool,
+        clock,
+        states,
+        effects,
+        oversight,
+    }
 }
 
 impl Rig {
@@ -105,16 +129,22 @@ impl Rig {
     }
 
     async fn events(&self, kind: &str) -> Vec<String> {
-        sqlx::query_scalar("SELECT body FROM lane_events WHERE lane_key = 'ledger' AND kind = ? ORDER BY id")
-            .bind(kind)
-            .fetch_all(&self.pool)
-            .await
-            .unwrap()
+        sqlx::query_scalar(
+            "SELECT body FROM lane_events WHERE lane_key = 'ledger' AND kind = ? ORDER BY id",
+        )
+        .bind(kind)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
     }
 }
 
 fn scratch(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("ferryx-oversight-{name}-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!(
+        "ferryx-oversight-{name}-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -130,8 +160,16 @@ async fn a_restated_report_does_not_move_progress() {
         let pool = pool.clone();
         let files = files.clone();
         async move {
-            let input = ReportInput { lane_key: "ledger", kind: ReportKind::Progress, text, files: &files, receipts: &[] };
-            evidence::report(&pool, &worker("pane-1"), &Remote(vec![]), &input, now).await.unwrap()
+            let input = ReportInput {
+                lane_key: "ledger",
+                kind: ReportKind::Progress,
+                text,
+                files: &files,
+                receipts: &[],
+            };
+            evidence::report(&pool, &worker("pane-1"), &Remote(vec![]), &input, now)
+                .await
+                .unwrap()
         }
     };
 
@@ -146,8 +184,22 @@ async fn a_restated_report_does_not_move_progress() {
     assert_eq!(again.last_progress_at_ms, T0 + MINUTE_MS);
 
     // A report with no evidence at all moves nothing either.
-    let bare = ReportInput { lane_key: "ledger", kind: ReportKind::Progress, text: "still going", files: &[], receipts: &[] };
-    let bare = evidence::report(&pool, &worker("pane-1"), &Remote(vec![]), &bare, T0 + 6 * MINUTE_MS).await.unwrap();
+    let bare = ReportInput {
+        lane_key: "ledger",
+        kind: ReportKind::Progress,
+        text: "still going",
+        files: &[],
+        receipts: &[],
+    };
+    let bare = evidence::report(
+        &pool,
+        &worker("pane-1"),
+        &Remote(vec![]),
+        &bare,
+        T0 + 6 * MINUTE_MS,
+    )
+    .await
+    .unwrap();
     assert_eq!(bare.last_progress_at_ms, T0 + MINUTE_MS);
 
     std::fs::write(dir.join("out.txt"), b"second").unwrap();
@@ -165,18 +217,44 @@ async fn an_unverifiable_receipt_is_not_progress() {
     let claimed = Receipt::Commit("1234567abcdef".into());
     let remote = Remote(vec![pushed.clone()]);
 
-    let input = ReportInput { lane_key: "ledger", kind: ReportKind::Progress, text: "pushed", files: &[], receipts: std::slice::from_ref(&claimed) };
-    let outcome = evidence::report(&pool, &worker("pane-1"), &remote, &input, T0 + MINUTE_MS).await.unwrap();
+    let input = ReportInput {
+        lane_key: "ledger",
+        kind: ReportKind::Progress,
+        text: "pushed",
+        files: &[],
+        receipts: std::slice::from_ref(&claimed),
+    };
+    let outcome = evidence::report(&pool, &worker("pane-1"), &remote, &input, T0 + MINUTE_MS)
+        .await
+        .unwrap();
     assert!(outcome.new_items.is_empty());
     assert_eq!(outcome.unverified, vec![claimed.identity()]);
-    assert_eq!(outcome.last_progress_at_ms, T0 + MINUTE_MS, "the run starts at the report; nothing moved it");
+    assert_eq!(
+        outcome.last_progress_at_ms,
+        T0 + MINUTE_MS,
+        "the run starts at the report; nothing moved it"
+    );
 
     // A tool-call id is not a receipt the hub can attest.
     let refused = Receipt::parse(&serde_json::json!({"toolCallId": "call_123"}));
     assert!(matches!(refused, Err(ReportError::Unattestable(_))));
 
-    let input = ReportInput { lane_key: "ledger", kind: ReportKind::Progress, text: "pushed", files: &[], receipts: std::slice::from_ref(&pushed) };
-    let verified = evidence::report(&pool, &worker("pane-1"), &remote, &input, T0 + 3 * MINUTE_MS).await.unwrap();
+    let input = ReportInput {
+        lane_key: "ledger",
+        kind: ReportKind::Progress,
+        text: "pushed",
+        files: &[],
+        receipts: std::slice::from_ref(&pushed),
+    };
+    let verified = evidence::report(
+        &pool,
+        &worker("pane-1"),
+        &remote,
+        &input,
+        T0 + 3 * MINUTE_MS,
+    )
+    .await
+    .unwrap();
     assert_eq!(verified.new_items, vec![pushed.identity()]);
     assert_eq!(verified.last_progress_at_ms, T0 + 3 * MINUTE_MS);
 }
@@ -186,13 +264,31 @@ async fn a_report_from_another_lane_is_refused() {
     let pool = crate::storage::memory().await.unwrap();
     lane(&pool, "ledger", "pane-1", "/tmp").await;
     lane(&pool, "other", "pane-2", "/tmp").await;
-    let input = ReportInput { lane_key: "ledger", kind: ReportKind::Progress, text: "not mine", files: &[], receipts: &[] };
+    let input = ReportInput {
+        lane_key: "ledger",
+        kind: ReportKind::Progress,
+        text: "not mine",
+        files: &[],
+        receipts: &[],
+    };
     let refused = evidence::report(&pool, &worker("pane-2"), &Remote(vec![]), &input, T0).await;
-    assert!(matches!(refused, Err(ReportError::NotLaneWorker { .. })), "{refused:?}");
-    let remote_host = Reporter { host_id: "host-b".into(), session_id: "pane-1".into() };
+    assert!(
+        matches!(refused, Err(ReportError::NotLaneWorker { .. })),
+        "{refused:?}"
+    );
+    let remote_host = Reporter {
+        host_id: "host-b".into(),
+        session_id: "pane-1".into(),
+    };
     let refused = evidence::report(&pool, &remote_host, &Remote(vec![]), &input, T0).await;
-    assert!(matches!(refused, Err(ReportError::NotLaneWorker { .. })), "{refused:?}");
-    let written: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_reports").fetch_one(&pool).await.unwrap();
+    assert!(
+        matches!(refused, Err(ReportError::NotLaneWorker { .. })),
+        "{refused:?}"
+    );
+    let written: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_reports")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(written, 0);
 }
 
@@ -204,7 +300,10 @@ async fn reminders_at_10_and_20_then_one_alert_at_40() {
     rig.minutes(10, 10).await;
     assert_eq!(rig.reminders(), vec![reminder_text("ledger", 10)]);
     rig.minutes(11, 39).await;
-    assert_eq!(rig.reminders(), vec![reminder_text("ledger", 10), reminder_text("ledger", 20)]);
+    assert_eq!(
+        rig.reminders(),
+        vec![reminder_text("ledger", 10), reminder_text("ledger", 20)]
+    );
     assert!(rig.events(STALL_EVENT).await.is_empty());
     rig.minutes(40, 90).await;
     assert_eq!(rig.reminders().len(), 2);
@@ -215,16 +314,39 @@ async fn reminders_at_10_and_20_then_one_alert_at_40() {
 async fn no_reminder_while_working_or_waiting_on_owner() {
     let rig = rig(Backend::Codex, AgentState::Working).await;
     rig.minutes(0, 30).await;
-    assert!(rig.reminders().is_empty(), "a working agent is never nudged");
+    assert!(
+        rig.reminders().is_empty(),
+        "a working agent is never nudged"
+    );
 
     *rig.states.0.lock().unwrap() = (Backend::Codex, AgentState::AwaitingOwner);
     rig.minutes(31, 60).await;
-    assert!(rig.reminders().is_empty(), "an agent asking the owner is never nudged");
-    assert!(rig.events(STALL_EVENT).await.is_empty(), "a lane waiting on the owner is not stalled");
+    assert!(
+        rig.reminders().is_empty(),
+        "an agent asking the owner is never nudged"
+    );
+    assert!(
+        rig.events(STALL_EVENT).await.is_empty(),
+        "a lane waiting on the owner is not stalled"
+    );
 
     // Idle again but its last report says it waits on the owner.
-    let input = ReportInput { lane_key: "ledger", kind: ReportKind::Waiting, text: "need the owner's pick", files: &[], receipts: &[] };
-    evidence::report(&rig.pool, &worker("pane-1"), &Remote(vec![]), &input, T0 + 61 * MINUTE_MS).await.unwrap();
+    let input = ReportInput {
+        lane_key: "ledger",
+        kind: ReportKind::Waiting,
+        text: "need the owner's pick",
+        files: &[],
+        receipts: &[],
+    };
+    evidence::report(
+        &rig.pool,
+        &worker("pane-1"),
+        &Remote(vec![]),
+        &input,
+        T0 + 61 * MINUTE_MS,
+    )
+    .await
+    .unwrap();
     *rig.states.0.lock().unwrap() = (Backend::Codex, AgentState::Idle);
     rig.minutes(61, 120).await;
     assert!(rig.reminders().is_empty());
@@ -237,19 +359,28 @@ async fn a_quota_blocked_lane_is_silent_and_gets_exactly_one_lead_notice() {
     // The guard emits one notice when it first records the block; two more records are no-ops.
     for at in [1, 2, 3] {
         assert_eq!(
-            crate::spend_guard::mark_quota_blocked(&rig.pool, "ledger", "429 usage limit", at).await.unwrap(),
+            crate::spend_guard::mark_quota_blocked(&rig.pool, "ledger", "429 usage limit", at)
+                .await
+                .unwrap(),
             at == 1,
         );
     }
     rig.minutes(0, 120).await;
     assert!(rig.reminders().is_empty(), "a blocked lane is never nudged");
-    assert!(rig.events(STALL_EVENT).await.is_empty(), "a blocked lane is never stalled");
-    assert!(rig.events(OBSTACLE_EVENT).await.is_empty(), "a blocked lane is never held again");
-    let notices: Vec<String> = sqlx::query_scalar(
-        "SELECT body FROM lane_events WHERE lane_key = 'ledger' AND kind = ?",
-    )
-    .bind(crate::spend_guard::QUOTA_NOTICE_EVENT)
-    .fetch_all(&rig.pool).await.unwrap();
+    assert!(
+        rig.events(STALL_EVENT).await.is_empty(),
+        "a blocked lane is never stalled"
+    );
+    assert!(
+        rig.events(OBSTACLE_EVENT).await.is_empty(),
+        "a blocked lane is never held again"
+    );
+    let notices: Vec<String> =
+        sqlx::query_scalar("SELECT body FROM lane_events WHERE lane_key = 'ledger' AND kind = ?")
+            .bind(crate::spend_guard::QUOTA_NOTICE_EVENT)
+            .fetch_all(&rig.pool)
+            .await
+            .unwrap();
     assert_eq!(notices.len(), 1, "exactly one lead notice");
 }
 
@@ -261,8 +392,13 @@ async fn an_observe_only_backend_gets_no_reminders() {
         assert!(rig.reminders().is_empty(), "{backend:?}");
         assert!(rig.events(STALL_EVENT).await.is_empty(), "{backend:?}");
         assert!(rig.events(OBSTACLE_EVENT).await.is_empty(), "{backend:?}");
-        assert!(!crate::supervisor::hold::lane_held(&rig.pool, "ledger").await.unwrap());
-        let shown = status(&rig.pool, "ledger", T0 + 300 * MINUTE_MS).await.unwrap().unwrap();
+        assert!(!crate::supervisor::hold::lane_held(&rig.pool, "ledger")
+            .await
+            .unwrap());
+        let shown = status(&rig.pool, "ledger", T0 + 300 * MINUTE_MS)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(shown.mode, "observe_only", "{backend:?}");
         assert_eq!(shown.deadline_at_ms, None);
     }
@@ -271,19 +407,39 @@ async fn an_observe_only_backend_gets_no_reminders() {
 #[tokio::test]
 async fn the_wall_ceiling_holds_the_lane() {
     let rig = rig(Backend::MhcPane, AgentState::Working).await;
-    start_run(&rig.pool, "ledger", Ceilings { wall_minutes: Some(30), tokens: None, cost_micros: None }, T0).await.unwrap();
+    start_run(
+        &rig.pool,
+        "ledger",
+        Ceilings {
+            wall_minutes: Some(30),
+            tokens: None,
+            cost_micros: None,
+        },
+        T0,
+    )
+    .await
+    .unwrap();
     rig.minutes(0, 29).await;
-    assert!(!crate::supervisor::hold::lane_held(&rig.pool, "ledger").await.unwrap());
+    assert!(!crate::supervisor::hold::lane_held(&rig.pool, "ledger")
+        .await
+        .unwrap());
     rig.minutes(30, 30).await;
-    assert!(crate::supervisor::hold::lane_held(&rig.pool, "ledger").await.unwrap());
+    assert!(crate::supervisor::hold::lane_held(&rig.pool, "ledger")
+        .await
+        .unwrap());
     assert_eq!(rig.events(OBSTACLE_EVENT).await.len(), 1);
-    assert_eq!(*rig.effects.interrupts.lock().unwrap(), vec!["ledger".to_owned()]);
+    assert_eq!(
+        *rig.effects.interrupts.lock().unwrap(),
+        vec!["ledger".to_owned()]
+    );
     // Held: nothing more is sent, and later passes never release it.
     *rig.states.0.lock().unwrap() = (Backend::MhcPane, AgentState::Idle);
     rig.minutes(31, 120).await;
     assert!(rig.reminders().is_empty());
     assert_eq!(rig.events(OBSTACLE_EVENT).await.len(), 1);
-    assert!(crate::supervisor::hold::lane_held(&rig.pool, "ledger").await.unwrap());
+    assert!(crate::supervisor::hold::lane_held(&rig.pool, "ledger")
+        .await
+        .unwrap());
 }
 
 #[test]
@@ -332,7 +488,10 @@ fn a_sequence_gap_marks_supervision_unknown_until_a_snapshot() {
         "screen-only",
         AgentEvent::state(1, AgentState::Idle, StateSource::Screen, true),
     ));
-    assert_eq!(tracker.state("screen-only").trusted_state(), AgentState::Unknown);
+    assert_eq!(
+        tracker.state("screen-only").trusted_state(),
+        AgentState::Unknown
+    );
 }
 
 #[tokio::test]
@@ -344,7 +503,10 @@ async fn an_observe_only_backend_never_auto_answers_or_holds() {
         assert!(rig.reminders().is_empty(), "{backend:?}");
         assert!(rig.events(STALL_EVENT).await.is_empty(), "{backend:?}");
         assert!(rig.events(OBSTACLE_EVENT).await.is_empty(), "{backend:?}");
-        let shown = status(&rig.pool, "ledger", T0 + 300 * MINUTE_MS).await.unwrap().unwrap();
+        let shown = status(&rig.pool, "ledger", T0 + 300 * MINUTE_MS)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(shown.mode, "observe_only", "{backend:?}");
     }
 }
@@ -352,22 +514,45 @@ async fn an_observe_only_backend_never_auto_answers_or_holds() {
 #[tokio::test]
 async fn an_unknown_cost_is_reported_unknown() {
     let rig = rig(Backend::Claude, AgentState::Working).await;
-    start_run(&rig.pool, "ledger", Ceilings { wall_minutes: None, tokens: Some(1_000), cost_micros: Some(5_000_000) }, T0).await.unwrap();
+    start_run(
+        &rig.pool,
+        "ledger",
+        Ceilings {
+            wall_minutes: None,
+            tokens: Some(1_000),
+            cost_micros: Some(5_000_000),
+        },
+        T0,
+    )
+    .await
+    .unwrap();
     let shown = status(&rig.pool, "ledger", T0).await.unwrap().unwrap();
     assert_eq!(shown.cost_micros, CeilingView::Unknown { limit: 5_000_000 });
     assert_eq!(shown.tokens, CeilingView::Unknown { limit: 1_000 });
     assert_eq!(shown.wall, CeilingView::Off);
 
     // Tokens known, cost left out of the record: cost stays unknown, never "under".
-    record_usage(&rig.pool, "ledger", Some(10), None, T0).await.unwrap();
+    record_usage(&rig.pool, "ledger", Some(10), None, T0)
+        .await
+        .unwrap();
     let shown = status(&rig.pool, "ledger", T0).await.unwrap().unwrap();
-    assert_eq!(shown.tokens, CeilingView::Known { used: 10, limit: 1_000 });
+    assert_eq!(
+        shown.tokens,
+        CeilingView::Known {
+            used: 10,
+            limit: 1_000
+        }
+    );
     assert_eq!(shown.cost_micros, CeilingView::Unknown { limit: 5_000_000 });
     rig.minutes(0, 5).await;
-    assert!(!crate::supervisor::hold::lane_held(&rig.pool, "ledger").await.unwrap());
+    assert!(!crate::supervisor::hold::lane_held(&rig.pool, "ledger")
+        .await
+        .unwrap());
 
     // Once a record leaves the cost out, a later known cost does not make the total known.
-    record_usage(&rig.pool, "ledger", Some(10), Some(9_000_000), T0).await.unwrap();
+    record_usage(&rig.pool, "ledger", Some(10), Some(9_000_000), T0)
+        .await
+        .unwrap();
     let shown = status(&rig.pool, "ledger", T0).await.unwrap().unwrap();
     assert_eq!(shown.cost_micros, CeilingView::Unknown { limit: 5_000_000 });
 }
@@ -382,7 +567,10 @@ impl LaneStates for CountingStates {
     async fn read(&self, lanes: &[LaneRef]) -> HashMap<String, LaneReading> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let value = *self.state.lock().unwrap();
-        lanes.iter().map(|lane| (lane.key.clone(), value.into())).collect()
+        lanes
+            .iter()
+            .map(|lane| (lane.key.clone(), value.into()))
+            .collect()
     }
 }
 
@@ -403,22 +591,34 @@ async fn steady_state_oversight_ticks_write_zero_wal_bytes_and_skip_empty_fleet_
         state: Mutex::new((Backend::MhcPane, AgentState::Working)),
     });
     let effects = Arc::new(Recorded::default());
-    let oversight = Oversight::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), clock.clone(), states.clone(), effects);
+    let oversight = Oversight::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        clock.clone(),
+        states.clone(),
+        effects,
+    );
 
     // With zero open lanes, tick skips fleet state reads completely.
     assert_eq!(oversight.tick().await.unwrap(), None);
     assert_eq!(states.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     // Seed one working lane; the first tick initializes its row and deadline.
-    insert_lane(&pool, "steady", "Steady", "lead", "/repo", "").await.unwrap();
-    transition(&pool, "steady", LaneStatus::Working, Some("launched")).await.unwrap();
+    insert_lane(&pool, "steady", "Steady", "lead", "/repo", "")
+        .await
+        .unwrap();
+    transition(&pool, "steady", LaneStatus::Working, Some("launched"))
+        .await
+        .unwrap();
     set_pane(&pool, "steady", "p-1").await.unwrap();
     assert!(oversight.tick().await.unwrap().is_some());
     let wal_after_init = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
 
     // 50 unchanged ticks within the first quiet window must produce zero additional WAL bytes.
     for step in 1..=50 {
-        clock.0.store(T0 + step * 1000, std::sync::atomic::Ordering::SeqCst);
+        clock
+            .0
+            .store(T0 + step * 1000, std::sync::atomic::Ordering::SeqCst);
         assert!(oversight.tick().await.unwrap().is_some());
     }
     let wal_after_steady = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
@@ -459,16 +659,38 @@ fn overdue_oversight_deadline_clamps_to_retry_floor_instead_of_minute_poll() {
 async fn a_paired_host_lane_gets_reminders_alerts_and_holds_from_typed_state() {
     let idle = rig(Backend::PairedHost, AgentState::Idle).await;
     idle.minutes(0, 45).await;
-    assert_eq!(idle.reminders(), vec![reminder_text("ledger", 10), reminder_text("ledger", 20)]);
+    assert_eq!(
+        idle.reminders(),
+        vec![reminder_text("ledger", 10), reminder_text("ledger", 20)]
+    );
     assert_eq!(idle.events(STALL_EVENT).await.len(), 1);
-    let shown = status(&idle.pool, "ledger", T0 + 45 * MINUTE_MS).await.unwrap().unwrap();
+    let shown = status(&idle.pool, "ledger", T0 + 45 * MINUTE_MS)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((shown.backend, shown.mode), (Backend::PairedHost, "active"));
 
     let held = rig(Backend::PairedHost, AgentState::Working).await;
-    start_run(&held.pool, "ledger", Ceilings { wall_minutes: Some(30), tokens: None, cost_micros: None }, T0).await.unwrap();
+    start_run(
+        &held.pool,
+        "ledger",
+        Ceilings {
+            wall_minutes: Some(30),
+            tokens: None,
+            cost_micros: None,
+        },
+        T0,
+    )
+    .await
+    .unwrap();
     held.minutes(0, 30).await;
-    assert!(crate::supervisor::hold::lane_held(&held.pool, "ledger").await.unwrap());
-    assert_eq!(*held.effects.interrupts.lock().unwrap(), vec!["ledger".to_owned()]);
+    assert!(crate::supervisor::hold::lane_held(&held.pool, "ledger")
+        .await
+        .unwrap());
+    assert_eq!(
+        *held.effects.interrupts.lock().unwrap(),
+        vec!["ledger".to_owned()]
+    );
 }
 
 /// Only a paired host pane's typed provider state is acted on; its screen never is, and a pane
@@ -477,14 +699,31 @@ async fn a_paired_host_lane_gets_reminders_alerts_and_holds_from_typed_state() {
 fn a_paired_host_pane_is_typed_only_from_provider_events() {
     let typed = serde_json::json!({"agent": "claude", "state": "idle", "stateSource": "provider", "eventSequence": 4});
     let reading = super::tick::reading_of(&typed, "far", "pane-9");
-    assert_eq!((reading.backend, reading.source), (Backend::PairedHost, StateSource::TypedEvent));
+    assert_eq!(
+        (reading.backend, reading.source),
+        (Backend::PairedHost, StateSource::TypedEvent)
+    );
     let screen = serde_json::json!({"agent": "claude", "state": "idle", "stateSource": "screen"});
-    assert_eq!(super::tick::reading_of(&screen, "far", "pane-9").source, StateSource::Screen);
+    assert_eq!(
+        super::tick::reading_of(&screen, "far", "pane-9").source,
+        StateSource::Screen
+    );
     let shell = serde_json::json!({"agent": "bash", "state": "idle", "stateSource": "provider", "eventSequence": 1});
-    assert_eq!(super::tick::reading_of(&shell, "far", "pane-9").backend, Backend::Unknown);
+    assert_eq!(
+        super::tick::reading_of(&shell, "far", "pane-9").backend,
+        Backend::Unknown
+    );
     let mut tracker = SupervisionTracker::new();
-    assert!(!tracker.apply(Backend::PairedHost, "pane-9", AgentEvent::state(1, AgentState::Idle, StateSource::Screen, true)));
-    assert!(tracker.apply(Backend::PairedHost, "pane-9", AgentEvent::state(1, AgentState::Idle, StateSource::TypedEvent, true)));
+    assert!(!tracker.apply(
+        Backend::PairedHost,
+        "pane-9",
+        AgentEvent::state(1, AgentState::Idle, StateSource::Screen, true)
+    ));
+    assert!(tracker.apply(
+        Backend::PairedHost,
+        "pane-9",
+        AgentEvent::state(1, AgentState::Idle, StateSource::TypedEvent, true)
+    ));
     assert_eq!(tracker.state("pane-9").trusted_state(), AgentState::Idle);
 }
 
@@ -496,11 +735,26 @@ async fn a_paired_host_worktree_fingerprint_is_read_on_its_host() {
     let host = Arc::new(FakeHost::default());
     host.answer("git rev-parse HEAD", 0, "abc\n");
     host.answer("git status --porcelain=v1 -z --untracked-files=all", 0, "");
-    let first = scoped(host.clone(), super::tick::remote_fingerprint("far", "/srv/tree")).await;
+    let first = scoped(
+        host.clone(),
+        super::tick::remote_fingerprint("far", "/srv/tree"),
+    )
+    .await;
     assert!(first.is_some());
-    host.answer("git status --porcelain=v1 -z --untracked-files=all", 0, " M a.rs\0");
-    let changed = scoped(host.clone(), super::tick::remote_fingerprint("far", "/srv/tree")).await;
+    host.answer(
+        "git status --porcelain=v1 -z --untracked-files=all",
+        0,
+        " M a.rs\0",
+    );
+    let changed = scoped(
+        host.clone(),
+        super::tick::remote_fingerprint("far", "/srv/tree"),
+    )
+    .await;
     assert!(changed.is_some() && changed != first);
     host.set_offline("far", Some("relay down"));
-    assert_eq!(scoped(host, super::tick::remote_fingerprint("far", "/srv/tree")).await, None);
+    assert_eq!(
+        scoped(host, super::tick::remote_fingerprint("far", "/srv/tree")).await,
+        None
+    );
 }

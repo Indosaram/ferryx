@@ -191,9 +191,9 @@ impl AuditSink for BrokerAuditSink<'_> {
         // `Audit::append_at` rotates on the size of the entry it just read, before writing the
         // new one. A sink that never rotated would write the same `seq`/`prev_hash` pair into a
         // different file than the broker's own writer and fork the chain at the boundary.
-        let should_rotate = self
-            .last()?
-            .is_some_and(|last| last.unsigned_bytes().map_or(0, |bytes| bytes.len()) as u64 >= self.max_bytes);
+        let should_rotate = self.last()?.is_some_and(|last| {
+            last.unsigned_bytes().map_or(0, |bytes| bytes.len()) as u64 >= self.max_bytes
+        });
         let path = if should_rotate {
             self.rotated_path()?
         } else {

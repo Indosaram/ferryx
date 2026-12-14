@@ -164,7 +164,10 @@ fn a_no_trash_refusal_keeps_its_wire_code() {
         "core error: Validation error: MAIL_NO_TRASH: this account has no Trash folder".into(),
     );
     assert_eq!(refusal.code(), "MAIL_NO_TRASH");
-    assert_eq!(DispatchError::Failed("anything else".into()).code(), "MAIL_FAILED");
+    assert_eq!(
+        DispatchError::Failed("anything else".into()).code(),
+        "MAIL_FAILED"
+    );
 }
 
 #[test]
@@ -195,15 +198,48 @@ fn rsvp_queue_and_pgp_passphrase_refusals_keep_their_wire_codes() {
 #[test]
 fn owner_only_methods_are_known_methods() {
     let names = [
-        "SendEmail", "QueueEmail", "FlushOutbox", "RetryOutboxItem", "ScheduleSend", "SendMdnReceipt",
-        "DelegateEmail", "UpdateRsvp", "SignEmailPgp", "SignEmailSmime", "DecryptEmailPgp",
-        "DecryptEmailSmime", "GeneratePgpKey", "ImportPgpKey", "DeletePgpKey", "SetDefaultPgpKey",
-        "ImportSmimeIdentity", "DeleteSmimeIdentity", "SetDefaultSmimeIdentity", "CleanupSmimeForAccount",
-        "AddAccount", "UpdateAccount", "DeleteAccount", "ReconnectAccount", "TestConnection",
-        "OAuthStartUrl", "OAuthComplete", "OAuthLoopbackSignIn", "OAuthCancel", "RefreshOAuthToken",
-        "DeleteFolder", "SetAppSetting", "UpdateBehaviorSetting", "SaveAiConfig", "DeleteAiConfig",
-        "TestAiConnection", "CreateMailRule", "UpdateMailRule", "DeleteMailRule", "ReorderMailRules",
-        "ImportEmlContent", "ImportMboxContent",
+        "SendEmail",
+        "QueueEmail",
+        "FlushOutbox",
+        "RetryOutboxItem",
+        "ScheduleSend",
+        "SendMdnReceipt",
+        "DelegateEmail",
+        "UpdateRsvp",
+        "SignEmailPgp",
+        "SignEmailSmime",
+        "DecryptEmailPgp",
+        "DecryptEmailSmime",
+        "GeneratePgpKey",
+        "ImportPgpKey",
+        "DeletePgpKey",
+        "SetDefaultPgpKey",
+        "ImportSmimeIdentity",
+        "DeleteSmimeIdentity",
+        "SetDefaultSmimeIdentity",
+        "CleanupSmimeForAccount",
+        "AddAccount",
+        "UpdateAccount",
+        "DeleteAccount",
+        "ReconnectAccount",
+        "TestConnection",
+        "OAuthStartUrl",
+        "OAuthComplete",
+        "OAuthLoopbackSignIn",
+        "OAuthCancel",
+        "RefreshOAuthToken",
+        "DeleteFolder",
+        "SetAppSetting",
+        "UpdateBehaviorSetting",
+        "SaveAiConfig",
+        "DeleteAiConfig",
+        "TestAiConnection",
+        "CreateMailRule",
+        "UpdateMailRule",
+        "DeleteMailRule",
+        "ReorderMailRules",
+        "ImportEmlContent",
+        "ImportMboxContent",
     ];
     for name in names {
         assert!(
@@ -212,17 +248,42 @@ fn owner_only_methods_are_known_methods() {
         );
         let direct = owner_only_reason(name, &serde_json::json!([]));
         let backend = owner_only_reason("CallBackend", &serde_json::json!([name, "{}"]));
-        assert!(direct.is_some() || backend.is_some(), "{name} is not classified");
+        assert!(
+            direct.is_some() || backend.is_some(),
+            "{name} is not classified"
+        );
     }
 }
 
 #[test]
 fn agents_keep_reads_and_the_delayed_agent_send() {
-    for name in ["ListEmails", "GetEmail", "SearchEmails", "ListFolders", "ListAccounts", "MarkRead", "SaveDraft"] {
-        assert_eq!(owner_only_reason(name, &serde_json::json!([])), None, "{name}");
+    for name in [
+        "ListEmails",
+        "GetEmail",
+        "SearchEmails",
+        "ListFolders",
+        "ListAccounts",
+        "MarkRead",
+        "SaveDraft",
+    ] {
+        assert_eq!(
+            owner_only_reason(name, &serde_json::json!([])),
+            None,
+            "{name}"
+        );
     }
-    for command in ["AgentSendEmail", "ListAgentSendQueue", "CancelAgentSend", "GetAppSetting", "ListOutbox"] {
-        assert_eq!(owner_only_reason("CallBackend", &serde_json::json!([command, "{}"])), None, "{command}");
+    for command in [
+        "AgentSendEmail",
+        "ListAgentSendQueue",
+        "CancelAgentSend",
+        "GetAppSetting",
+        "ListOutbox",
+    ] {
+        assert_eq!(
+            owner_only_reason("CallBackend", &serde_json::json!([command, "{}"])),
+            None,
+            "{command}"
+        );
     }
 }
 
@@ -230,20 +291,35 @@ fn agents_keep_reads_and_the_delayed_agent_send() {
 fn owner_sends_settings_and_secret_exports_are_owner_only() {
     assert!(owner_only_reason("CallBackend", &serde_json::json!(["SendEmail", "{}"])).is_some());
     assert!(owner_only_reason("SendEmail", &serde_json::json!(["{}"])).is_some());
-    assert!(owner_only_reason("SetAppSetting", &serde_json::json!(["mail.ai_excluded_accounts", "[]"])).is_some());
+    assert!(owner_only_reason(
+        "SetAppSetting",
+        &serde_json::json!(["mail.ai_excluded_accounts", "[]"])
+    )
+    .is_some());
     assert!(owner_only_reason("ExportPgpKey", &serde_json::json!(["k", true])).is_some());
-    assert!(owner_only_reason("ExportPgpKey", &serde_json::json!(["k"])).is_some(), "an unreadable flag is treated as private");
-    assert_eq!(owner_only_reason("ExportPgpKey", &serde_json::json!(["k", false])), None);
+    assert!(
+        owner_only_reason("ExportPgpKey", &serde_json::json!(["k"])).is_some(),
+        "an unreadable flag is treated as private"
+    );
+    assert_eq!(
+        owner_only_reason("ExportPgpKey", &serde_json::json!(["k", false])),
+        None
+    );
     assert!(owner_only_reason(
         "CallBackend",
-        &serde_json::json!(["ExportPgpKey", "{\"key_id\":\"k\",\"include_private\":true}"])
+        &serde_json::json!([
+            "ExportPgpKey",
+            "{\"key_id\":\"k\",\"include_private\":true}"
+        ])
     )
     .is_some());
 }
 
 #[tokio::test]
 async fn stop_auto_sync_never_stops_the_daemon_owned_sync() {
-    let answer = dispatch("CallBackend", serde_json::json!(["StopAutoSync", "{}"])).await.unwrap();
+    let answer = dispatch("CallBackend", serde_json::json!(["StopAutoSync", "{}"]))
+        .await
+        .unwrap();
     assert_eq!(answer, serde_json::json!({}));
 }
 
@@ -260,12 +336,22 @@ fn agent_reads_honor_the_assistant_exclusion() {
         )
         .unwrap();
     crate::state::set_ctx(crate::test_support::ctx_arc(pool)).unwrap();
-    let owner = rt.block_on(dispatch("SearchEmails", serde_json::json!([r#"{"query":"Hello"}"#])));
-    let agent = rt.block_on(dispatch("AgentSearchEmails", serde_json::json!([r#"{"query":"Hello"}"#])));
+    let owner = rt.block_on(dispatch(
+        "SearchEmails",
+        serde_json::json!([r#"{"query":"Hello"}"#]),
+    ));
+    let agent = rt.block_on(dispatch(
+        "AgentSearchEmails",
+        serde_json::json!([r#"{"query":"Hello"}"#]),
+    ));
     let agent_get = rt.block_on(dispatch("AgentGetEmail", serde_json::json!(["em1"])));
     let agent_inbox = rt.block_on(dispatch("AgentListInbox", serde_json::json!([10, 0])));
     crate::state::clear_ctx_for_test();
-    assert_eq!(owner.unwrap()["emails"].as_array().unwrap().len(), 2, "the owner's search is unchanged");
+    assert_eq!(
+        owner.unwrap()["emails"].as_array().unwrap().len(),
+        2,
+        "the owner's search is unchanged"
+    );
     assert!(agent.unwrap()["emails"].as_array().unwrap().is_empty());
     let refused = agent_get.unwrap_err();
     assert_eq!(refused.code(), crate::read::ASSISTANT_EXCLUDED, "{refused}");
@@ -276,11 +362,17 @@ fn agent_reads_honor_the_assistant_exclusion() {
 fn otp_requires_a_page_origin() {
     let rt = crate::runtime::runtime().unwrap();
     let error = rt
-        .block_on(dispatch("ExtractOtp", serde_json::json!(["", "", "code", 600])))
+        .block_on(dispatch(
+            "ExtractOtp",
+            serde_json::json!(["", "", "code", 600]),
+        ))
         .unwrap_err();
     assert_eq!(error.code(), "MAIL_INVALID_ARGUMENT", "{error}");
     let error = rt
-        .block_on(dispatch("ExtractOtp", serde_json::json!(["", "", "code", -5, "https://example.com"])))
+        .block_on(dispatch(
+            "ExtractOtp",
+            serde_json::json!(["", "", "code", -5, "https://example.com"]),
+        ))
         .unwrap_err();
     assert_eq!(error.code(), "MAIL_INVALID_ARGUMENT", "{error}");
 }

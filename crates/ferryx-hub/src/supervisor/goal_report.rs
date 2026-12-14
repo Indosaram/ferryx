@@ -203,7 +203,10 @@ pub(crate) fn session_of(
             None::<String>,
             channel_id,
             thread,
-            owner_principal.rsplit(':').next().unwrap_or(owner_principal),
+            owner_principal
+                .rsplit(':')
+                .next()
+                .unwrap_or(owner_principal),
         ),
     }
 }
@@ -236,13 +239,15 @@ async fn origin_of(pool: &SqlitePool, goal_id: &str) -> Result<Origin, Superviso
     };
     let binding = match binding {
         None => None,
-        Some(binding_id) => sqlx::query_as::<_, (String, String, String)>(
-            "SELECT provider, channel_id, thread_id FROM supervisor_channel_bindings
+        Some(binding_id) => {
+            sqlx::query_as::<_, (String, String, String)>(
+                "SELECT provider, channel_id, thread_id FROM supervisor_channel_bindings
              WHERE binding_id = ?",
-        )
-        .bind(&binding_id)
-        .fetch_optional(pool)
-        .await?,
+            )
+            .bind(&binding_id)
+            .fetch_optional(pool)
+            .await?
+        }
     };
     let provider = ChannelProvider::from_str(&adapter)?;
     let chat_origin = binding.filter(|_| {
@@ -400,7 +405,8 @@ pub async fn report_settled(
     let origin = origin_of(pool, goal_id).await?;
     let (provider, channel_id, thread_id, source_message_id) = match origin {
         Origin::App { phone } => {
-            return append_transcript(pool, &key, &body, phone.then_some((rt.reports(), notice))).await;
+            return append_transcript(pool, &key, &body, phone.then_some((rt.reports(), notice)))
+                .await;
         }
         Origin::Chat {
             provider,
@@ -485,9 +491,10 @@ async fn append_transcript(
     body: &str,
     push: Option<(&ReportNotices, ReportNotice)>,
 ) -> Result<bool, SupervisorError> {
-    let (_, created) = transcript::append(pool, Role::Supervisor, body, &[], key, transcript::now_ms())
-        .await
-        .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+    let (_, created) =
+        transcript::append(pool, Role::Supervisor, body, &[], key, transcript::now_ms())
+            .await
+            .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
     if let Some((notices, notice)) = push.filter(|_| created) {
         // No receiver is not an error: the push is best effort, the transcript row is the report.
         if notices.0.send(notice).is_err() {
@@ -499,7 +506,10 @@ async fn append_transcript(
 
 /// The messages of the Slack thread rooted at `thread`, as `(ts, text)`.
 #[cfg(feature = "hub-slack")]
-async fn thread_messages(channel: &str, thread: &str) -> crate::error::Result<Vec<(String, String)>> {
+async fn thread_messages(
+    channel: &str,
+    thread: &str,
+) -> crate::error::Result<Vec<(String, String)>> {
     let value = crate::chat::slack_web::post_form(
         "conversations.replies",
         &[("channel", channel), ("ts", thread), ("limit", "200")],
@@ -556,10 +566,9 @@ pub async fn reconcile_uncertain(pool: &SqlitePool) -> Result<usize, SupervisorE
                 continue;
             }
         };
-        let Some((ts, _)) = messages
-            .into_iter()
-            .find(|(_, message)| !headline.is_empty() && message.replace('*', "").contains(&headline))
-        else {
+        let Some((ts, _)) = messages.into_iter().find(|(_, message)| {
+            !headline.is_empty() && message.replace('*', "").contains(&headline)
+        }) else {
             continue;
         };
         let now = now_rfc3339();
@@ -627,14 +636,9 @@ mod tests {
         )
         .await
         .unwrap();
-        bind_project_host(
-            &pool,
-            &project.project_id,
-            HOST,
-            &format!("{REPO}/.git"),
-        )
-        .await
-        .unwrap();
+        bind_project_host(&pool, &project.project_id, HOST, &format!("{REPO}/.git"))
+            .await
+            .unwrap();
         Fixture {
             pool,
             rt: crate::supervisor::SupervisorRuntime::of_test_thread(),
@@ -672,9 +676,10 @@ mod tests {
         }
 
         async fn goal(&self, request: AdmitRequest) -> String {
-            let admission = admit_request_bound(&self.pool, &self.rt, &request, &AdmitTerms::default(), None)
-                .await
-                .unwrap();
+            let admission =
+                admit_request_bound(&self.pool, &self.rt, &request, &AdmitTerms::default(), None)
+                    .await
+                    .unwrap();
             admission.receipt.goal_id
         }
     }
@@ -687,7 +692,10 @@ mod tests {
             self as lane, LaneStatus, GOAL_CANCELLED_REASON, GOAL_CONVERGED_REASON,
         };
         if state.is_terminal() {
-            let goal = crate::supervisor::goal_of(pool, goal_id).await.unwrap().unwrap();
+            let goal = crate::supervisor::goal_of(pool, goal_id)
+                .await
+                .unwrap()
+                .unwrap();
             let (target, reason) = match state {
                 RunState::Completed => (LaneStatus::VerifiedDone, GOAL_CONVERGED_REASON),
                 _ => (LaneStatus::Failed, GOAL_CANCELLED_REASON),
@@ -702,13 +710,15 @@ mod tests {
                     .unwrap();
             }
         }
-        sqlx::query("UPDATE supervisor_goals SET run_state = ?, state_detail = ? WHERE goal_id = ?")
-            .bind(state.as_str())
-            .bind(detail)
-            .bind(goal_id)
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE supervisor_goals SET run_state = ?, state_detail = ? WHERE goal_id = ?",
+        )
+        .bind(state.as_str())
+        .bind(detail)
+        .bind(goal_id)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     async fn transcripts(pool: &SqlitePool) -> i64 {
@@ -740,7 +750,10 @@ mod tests {
         assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         assert_eq!(transcripts(&fx.pool).await, 1);
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Completed)).await;
-        assert!(text.starts_with("completed: Finish the fetch cache\n"), "{text}");
+        assert!(
+            text.starts_with("completed: Finish the fetch cache\n"),
+            "{text}"
+        );
         assert!(text.contains("the fetch cache is wired"), "{text}");
         // The same settle again writes nothing.
         assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
@@ -751,11 +764,20 @@ mod tests {
     async fn a_degraded_phone_goal_is_reported_in_the_app_transcript() {
         let fx = fixture().await;
         let goal_id = fx.goal(fx.request(ChannelProvider::Phone, None)).await;
-        settle(&fx.pool, &goal_id, RunState::Degraded, Some("the verifier failed")).await;
+        settle(
+            &fx.pool,
+            &goal_id,
+            RunState::Degraded,
+            Some("the verifier failed"),
+        )
+        .await;
         assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         assert_eq!(transcripts(&fx.pool).await, 1);
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Degraded)).await;
-        assert!(text.starts_with("failed: Finish the fetch cache\n"), "{text}");
+        assert!(
+            text.starts_with("failed: Finish the fetch cache\n"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -775,7 +797,10 @@ mod tests {
         let goal_id = fx
             .goal(fx.request(ChannelProvider::Slack, Some(binding.binding_id.clone())))
             .await;
-        let goal = super::super::goal_of(&fx.pool, &goal_id).await.unwrap().unwrap();
+        let goal = super::super::goal_of(&fx.pool, &goal_id)
+            .await
+            .unwrap()
+            .unwrap();
         // The transition hook is what reports a settle, so the goal moves the real way.
         transition_goal(
             &fx.pool,
@@ -788,8 +813,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let session = session_of(ChannelProvider::Slack, "C1", "111.222", OWNER)
-            .storage_key();
+        let session = session_of(ChannelProvider::Slack, "C1", "111.222", OWNER).storage_key();
         let queued: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox WHERE session_key = ?")
                 .bind(&session)
@@ -802,7 +826,10 @@ mod tests {
             .fetch_one(&fx.pool)
             .await
             .unwrap();
-        assert!(text.starts_with("needs owner: Finish the fetch cache\n"), "{text}");
+        assert!(
+            text.starts_with("needs owner: Finish the fetch cache\n"),
+            "{text}"
+        );
         assert_eq!(transcripts(&fx.pool).await, 0);
         // Reporting it again finds the same topic in the same state and queues nothing.
         assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
@@ -821,7 +848,10 @@ mod tests {
                 session: &crate::chat::session::SessionKey,
                 text: &str,
             ) -> crate::error::Result<()> {
-                self.0.lock().unwrap().push((session.storage_key(), text.to_owned()));
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((session.storage_key(), text.to_owned()));
                 Ok(())
             }
         }
@@ -840,30 +870,51 @@ mod tests {
         let goal_id = fx
             .goal(fx.request(ChannelProvider::Telegram, Some(binding.binding_id)))
             .await;
-        settle(&fx.pool, &goal_id, RunState::Completed, Some("the fetch cache is wired")).await;
+        settle(
+            &fx.pool,
+            &goal_id,
+            RunState::Completed,
+            Some("the fetch cache is wired"),
+        )
+        .await;
         let sent = std::sync::Arc::new(Sent(std::sync::Mutex::new(Vec::new())));
-        let reported = crate::chat::reply::with_transport(sent.clone(), report_settled(&fx.pool, &fx.rt, &goal_id))
-            .await
-            .unwrap();
+        let reported = crate::chat::reply::with_transport(
+            sent.clone(),
+            report_settled(&fx.pool, &fx.rt, &goal_id),
+        )
+        .await
+        .unwrap();
         assert!(reported);
         let session = session_of(ChannelProvider::Telegram, "4242", "", OWNER);
         assert_eq!(
-            (session.platform.as_str(), session.channel_id.as_str(), session.user_id.as_str()),
+            (
+                session.platform.as_str(),
+                session.channel_id.as_str(),
+                session.user_id.as_str()
+            ),
             ("telegram", "4242", "4242")
         );
         let posted = sent.0.lock().unwrap().clone();
         assert_eq!(posted.len(), 1, "{posted:?}");
         assert_eq!(posted[0].0, session.storage_key());
-        assert!(posted[0].1.starts_with("completed: Finish the fetch cache\n"), "{}", posted[0].1);
-        let (platform, delivered): (String, Option<String>) = sqlx::query_as(
-            "SELECT platform, delivered_at FROM chat_outbox WHERE session_key = ?",
-        )
-        .bind(session.storage_key())
-        .fetch_one(&fx.pool)
-        .await
-        .unwrap();
+        assert!(
+            posted[0]
+                .1
+                .starts_with("completed: Finish the fetch cache\n"),
+            "{}",
+            posted[0].1
+        );
+        let (platform, delivered): (String, Option<String>) =
+            sqlx::query_as("SELECT platform, delivered_at FROM chat_outbox WHERE session_key = ?")
+                .bind(session.storage_key())
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
         assert_eq!(platform, "telegram");
-        assert!(delivered.is_some(), "posted at settle, not left for the retry");
+        assert!(
+            delivered.is_some(),
+            "posted at settle, not left for the retry"
+        );
         assert_eq!(transcripts(&fx.pool).await, 0);
     }
 
@@ -927,7 +978,13 @@ mod tests {
         settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
         report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap();
         let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Completed)).await;
-        for part in ["Outcome: wired", "What changed:", "Checks run: none", "Checks not run: r1 pending", "Next step:"] {
+        for part in [
+            "Outcome: wired",
+            "What changed:",
+            "Checks run: none",
+            "Checks not run: r1 pending",
+            "Next step:",
+        ] {
             assert!(text.contains(part), "{part} missing from {text}");
         }
     }
@@ -963,12 +1020,19 @@ mod tests {
         let goal_id = fx.goal(fx.request(ChannelProvider::Phone, None)).await;
         settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
         assert!(report_settled(&fx.pool, &current, &goal_id).await.unwrap());
-        let notice = tokio::time::timeout(std::time::Duration::from_secs(5), current_notices.recv())
-            .await
-            .expect("the current generation's notice arrives")
-            .expect("the channel is open");
-        assert_eq!((notice.goal_id.as_str(), notice.state), (goal_id.as_str(), RunState::Completed));
-        assert!(ended_notices.try_recv().is_err(), "the ended generation's forwarder heard nothing");
+        let notice =
+            tokio::time::timeout(std::time::Duration::from_secs(5), current_notices.recv())
+                .await
+                .expect("the current generation's notice arrives")
+                .expect("the channel is open");
+        assert_eq!(
+            (notice.goal_id.as_str(), notice.state),
+            (goal_id.as_str(), RunState::Completed)
+        );
+        assert!(
+            ended_notices.try_recv().is_err(),
+            "the ended generation's forwarder heard nothing"
+        );
     }
 
     /// With no generation running, a report is written through the fallback runtime, whose
@@ -977,11 +1041,16 @@ mod tests {
     async fn a_report_written_between_generations_reaches_the_fallback_forwarder() {
         let _current = crate::supervisor::runtime::CURRENT_TESTS.lock().await;
         let fx = fixture().await;
-        let mut forwarded = crate::supervisor::SupervisorRuntime::fallback().reports().subscribe();
+        let mut forwarded = crate::supervisor::SupervisorRuntime::fallback()
+            .reports()
+            .subscribe();
         let goal_id = fx.goal(fx.request(ChannelProvider::Phone, None)).await;
         settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
         let between = crate::supervisor::SupervisorRuntime::current();
-        assert_eq!(between.id(), crate::supervisor::SupervisorRuntime::fallback().id());
+        assert_eq!(
+            between.id(),
+            crate::supervisor::SupervisorRuntime::fallback().id()
+        );
         assert!(report_settled(&fx.pool, &between, &goal_id).await.unwrap());
         let notice = loop {
             let notice = tokio::time::timeout(std::time::Duration::from_secs(5), forwarded.recv())
@@ -1017,11 +1086,18 @@ mod tests {
             let (goal_id, session) = slack_goal(&fx).await;
             settle(&fx.pool, &goal_id, state, Some("detail")).await;
             assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
-            assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap(), "replay after a restart");
+            assert!(
+                !report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap(),
+                "replay after a restart"
+            );
             let texts = outbox_texts(&fx.pool, &session).await;
             assert_eq!(texts.len(), 1, "{texts:?}");
             assert!(texts[0].starts_with(headline), "{}", texts[0]);
-            assert_eq!(transcripts(&fx.pool).await, 0, "the report goes to the thread, not the app");
+            assert_eq!(
+                transcripts(&fx.pool).await,
+                0,
+                "the report goes to the thread, not the app"
+            );
         }
     }
 
@@ -1029,7 +1105,13 @@ mod tests {
     async fn a_second_owner_hold_of_a_new_revision_is_a_new_report() {
         let fx = fixture().await;
         let (goal_id, session) = slack_goal(&fx).await;
-        settle(&fx.pool, &goal_id, RunState::AwaitingOwner, Some("which project?")).await;
+        settle(
+            &fx.pool,
+            &goal_id,
+            RunState::AwaitingOwner,
+            Some("which project?"),
+        )
+        .await;
         assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         sqlx::query("UPDATE supervisor_goals SET revision = 3 WHERE goal_id = ?")
             .bind(&goal_id)
@@ -1062,7 +1144,12 @@ mod tests {
 
     #[cfg(feature = "hub-slack")]
     fn posted(calls: &crate::chat::slack_web::mock::Calls) -> usize {
-        calls.lock().unwrap().iter().filter(|(method, _)| method == "chat.postMessage").count()
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "chat.postMessage")
+            .count()
     }
 
     #[cfg(feature = "hub-slack")]
@@ -1073,20 +1160,29 @@ mod tests {
         let replies = serde_json::json!({"ok": true, "messages": [
             {"ts": "111.222", "text": "Finish the fetch cache"},
             {"ts": "111.333", "text": "completed: Finish the fetch cache\nOutcome: wired"}]});
-        let (base, calls) = crate::chat::slack_web::mock::serve_scripted("B1", vec![("conversations.replies", vec![replies])]).await;
+        let (base, calls) = crate::chat::slack_web::mock::serve_scripted(
+            "B1",
+            vec![("conversations.replies", vec![replies])],
+        )
+        .await;
         crate::chat::slack::with_test_api(base, "xoxb-test".into(), async {
             assert_eq!(reconcile_uncertain(&fx.pool).await.unwrap(), 1);
             assert_eq!(reconcile_uncertain(&fx.pool).await.unwrap(), 0);
         })
         .await;
-        let (delivered, ts): (bool, Option<String>) =
-            sqlx::query_as("SELECT delivered_at IS NOT NULL, posted_ts FROM chat_outbox WHERE id = ?")
-                .bind(outbox)
-                .fetch_one(&fx.pool)
-                .await
-                .unwrap();
+        let (delivered, ts): (bool, Option<String>) = sqlx::query_as(
+            "SELECT delivered_at IS NOT NULL, posted_ts FROM chat_outbox WHERE id = ?",
+        )
+        .bind(outbox)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
         assert_eq!((delivered, ts.as_deref()), (true, Some("111.333")));
-        assert_eq!(posted(&calls), 0, "reconciliation reads the thread and never posts");
+        assert_eq!(
+            posted(&calls),
+            0,
+            "reconciliation reads the thread and never posts"
+        );
     }
 
     #[cfg(feature = "hub-slack")]
@@ -1095,10 +1191,20 @@ mod tests {
         let fx = fixture().await;
         let (_, outbox) = uncertain_report(&fx).await;
         let replies = serde_json::json!({"ok": true, "messages": [{"ts": "111.222", "text": "Finish the fetch cache"}]});
-        let (base, calls) = crate::chat::slack_web::mock::serve_scripted("B1", vec![("conversations.replies", vec![replies])]).await;
+        let (base, calls) = crate::chat::slack_web::mock::serve_scripted(
+            "B1",
+            vec![("conversations.replies", vec![replies])],
+        )
+        .await;
         crate::chat::slack::with_test_api(base, "xoxb-test".into(), async {
             assert_eq!(reconcile_uncertain(&fx.pool).await.unwrap(), 0);
-            let sent = crate::chat::reply::flush_stale(&fx.pool, chrono::Duration::zero(), chrono::Duration::days(1)).await.unwrap();
+            let sent = crate::chat::reply::flush_stale(
+                &fx.pool,
+                chrono::Duration::zero(),
+                chrono::Duration::days(1),
+            )
+            .await
+            .unwrap();
             assert_eq!(sent, 0, "an uncertain row is excluded from the retry");
         })
         .await;
@@ -1107,17 +1213,32 @@ mod tests {
         assert_eq!(posted(&calls), 0);
     }
 
-    const FIVE_PARTS: [&str; 5] =
-        ["Outcome: which project?", "What changed:", "Checks run:", "Checks not run:", "Next step:"];
+    const FIVE_PARTS: [&str; 5] = [
+        "Outcome: which project?",
+        "What changed:",
+        "Checks run:",
+        "Checks not run:",
+        "Next step:",
+    ];
 
     #[tokio::test]
     async fn an_app_needs_owner_settle_posts_one_five_part_report_and_a_replay_adds_none() {
         let fx = fixture().await;
         let goal_id = fx.goal(fx.request(ChannelProvider::Desktop, None)).await;
-        settle(&fx.pool, &goal_id, RunState::AwaitingOwner, Some("which project?")).await;
+        settle(
+            &fx.pool,
+            &goal_id,
+            RunState::AwaitingOwner,
+            Some("which project?"),
+        )
+        .await;
         assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
-        let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::AwaitingOwner)).await;
-        assert!(text.starts_with("needs owner: Finish the fetch cache\n"), "{text}");
+        let text =
+            transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::AwaitingOwner)).await;
+        assert!(
+            text.starts_with("needs owner: Finish the fetch cache\n"),
+            "{text}"
+        );
         for part in FIVE_PARTS {
             assert!(text.contains(part), "{part} missing from {text}");
         }
@@ -1127,14 +1248,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_phone_needs_owner_settle_posts_one_report_and_one_push_notice_and_a_replay_adds_none() {
+    async fn a_phone_needs_owner_settle_posts_one_report_and_one_push_notice_and_a_replay_adds_none(
+    ) {
         let fx = fixture().await;
         let goal_id = fx.goal(fx.request(ChannelProvider::Phone, None)).await;
         let mut notices = fx.rt.reports().subscribe();
-        settle(&fx.pool, &goal_id, RunState::AwaitingOwner, Some("which project?")).await;
+        settle(
+            &fx.pool,
+            &goal_id,
+            RunState::AwaitingOwner,
+            Some("which project?"),
+        )
+        .await;
         assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
         assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
-        let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::AwaitingOwner)).await;
+        let text =
+            transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::AwaitingOwner)).await;
         for part in FIVE_PARTS {
             assert!(text.contains(part), "{part} missing from {text}");
         }
@@ -1145,6 +1274,10 @@ mod tests {
                 mine.push(notice.state);
             }
         }
-        assert_eq!(mine, vec![RunState::AwaitingOwner], "one push notice, none on replay");
+        assert_eq!(
+            mine,
+            vec![RunState::AwaitingOwner],
+            "one push notice, none on replay"
+        );
     }
 }

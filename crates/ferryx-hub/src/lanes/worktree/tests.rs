@@ -241,11 +241,17 @@ fn a_windows_verbatim_path_is_stored_in_its_plain_form() {
         r"\\?\GLOBALROOT\Device\HarddiskVolume2\code\app",
         r"\\?\UNC\host",
     ] {
-        assert_eq!(without_verbatim_prefix(PathBuf::from(kept)), PathBuf::from(kept));
+        assert_eq!(
+            without_verbatim_prefix(PathBuf::from(kept)),
+            PathBuf::from(kept)
+        );
     }
     // So does a path that is valid only with it: longer than MAX_PATH.
     let long = format!(r"\\?\C:\{}", "d".repeat(300));
-    assert_eq!(without_verbatim_prefix(PathBuf::from(&long)), PathBuf::from(&long));
+    assert_eq!(
+        without_verbatim_prefix(PathBuf::from(&long)),
+        PathBuf::from(&long)
+    );
     let fits = format!(r"C:\{}", "d".repeat(256));
     assert_eq!(
         without_verbatim_prefix(PathBuf::from(format!(r"\\?\{fits}"))),

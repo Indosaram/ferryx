@@ -1047,8 +1047,11 @@ mod tests {
         assert!(serde_json::from_str::<MachineTerminalControl>(mirror).is_err());
         let machine = serde_json::from_str::<MachineTerminalControl>(
             r#"{"type":"acknowledgeAgentOutcome","generation":"9"}"#,
-        ).unwrap();
-        assert!(matches!(machine, MachineTerminalControl::AcknowledgeAgentOutcome { generation } if generation.0 == 9));
+        )
+        .unwrap();
+        assert!(
+            matches!(machine, MachineTerminalControl::AcknowledgeAgentOutcome { generation } if generation.0 == 9)
+        );
     }
 
     #[test]
@@ -1068,7 +1071,11 @@ mod tests {
                 payload_sha256: None,
             }
         );
-        assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy, "an older client's frame is unchanged");
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap(),
+            legacy,
+            "an older client's frame is unchanged"
+        );
 
         let sequenced = json!({
             "type": "remoteWrite", "generation": "7", "data": "a",
@@ -1078,7 +1085,11 @@ mod tests {
         let decoded: ClientControlMessage = serde_json::from_value(sequenced.clone()).unwrap();
         assert!(matches!(
             &decoded,
-            ClientControlMessage::RemoteWrite { input_epoch: Some(2), input_seq: Some(9), .. }
+            ClientControlMessage::RemoteWrite {
+                input_epoch: Some(2),
+                input_seq: Some(9),
+                ..
+            }
         ));
         assert_eq!(serde_json::to_value(&decoded).unwrap(), sequenced);
 
@@ -1098,7 +1109,10 @@ mod tests {
             "type": "inputReset", "ptyIncarnation": "inc-2", "nextEpoch": 3, "reason": "handover"
         }))
         .unwrap();
-        assert!(matches!(reset, ServerControlMessage::InputReset { next_epoch: 3, .. }));
+        assert!(matches!(
+            reset,
+            ServerControlMessage::InputReset { next_epoch: 3, .. }
+        ));
         assert!(serde_json::from_value::<ServerControlMessage>(json!({
             "type": "inputAck", "clientInstanceId": "c-1", "inputEpoch": 2
         }))

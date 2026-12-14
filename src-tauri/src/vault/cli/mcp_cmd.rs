@@ -148,7 +148,12 @@ fn write_list(out: &mut dyn Write, rows: &[AgentRegistrationStatus], json: bool)
         }
         let state = state_label(row.state);
         if let Some(code) = &row.error_code {
-            writeln!(out, "{}\t{state}\t{}\t({code})", row.agent, row.config_path.display())?;
+            writeln!(
+                out,
+                "{}\t{state}\t{}\t({code})",
+                row.agent,
+                row.config_path.display()
+            )?;
         } else {
             writeln!(out, "{}\t{state}\t{}", row.agent, row.config_path.display())?;
         }

@@ -18,7 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-use crate::daemon::protocol::{WorkloadWindowAcquireReq, WorkloadWindowReleaseReq, WorkloadWindowResp};
+use crate::daemon::protocol::{
+    WorkloadWindowAcquireReq, WorkloadWindowReleaseReq, WorkloadWindowResp,
+};
 
 pub const HEAVY_WINDOW: &str = "heavy";
 pub const QUIET_WINDOW: &str = "quiet";
@@ -77,7 +79,10 @@ pub struct WindowGrant {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowRefusal {
     /// Another lease holds the capacity; worth asking again after `retry_after_ms`.
-    Busy { retry_after_ms: u64, reason: &'static str },
+    Busy {
+        retry_after_ms: u64,
+        reason: &'static str,
+    },
     /// The request can never be granted as asked.
     Invalid(&'static str),
 }
@@ -109,11 +114,16 @@ pub struct WorkloadWindowManager {
 
 impl Default for WorkloadWindowManager {
     fn default() -> Self {
-        Self::with_limits(DEFAULT_HEAVY_CONCURRENCY, DEFAULT_QUIET_CONCURRENCY, Arc::new(wall_clock_ms))
+        Self::with_limits(
+            DEFAULT_HEAVY_CONCURRENCY,
+            DEFAULT_QUIET_CONCURRENCY,
+            Arc::new(wall_clock_ms),
+        )
     }
 }
 
-static GLOBAL: LazyLock<Arc<WorkloadWindowManager>> = LazyLock::new(|| Arc::new(WorkloadWindowManager::default()));
+static GLOBAL: LazyLock<Arc<WorkloadWindowManager>> =
+    LazyLock::new(|| Arc::new(WorkloadWindowManager::default()));
 
 /// The daemon's one manager: every window on this machine is counted against it.
 pub fn global() -> &'static Arc<WorkloadWindowManager> {
@@ -160,25 +170,38 @@ impl WorkloadWindowManager {
             return Err(WindowRefusal::Invalid("a window needs a request id"));
         }
         if weight == 0 {
-            return Err(WindowRefusal::Invalid("a window needs a weight of at least 1"));
+            return Err(WindowRefusal::Invalid(
+                "a window needs a weight of at least 1",
+            ));
         }
         if ttl_ms == 0 {
             return Err(WindowRefusal::Invalid("a window needs a positive TTL"));
         }
         if weight > self.capacity(kind) {
-            return Err(WindowRefusal::Invalid("the weight exceeds the window's capacity"));
+            return Err(WindowRefusal::Invalid(
+                "the weight exceeds the window's capacity",
+            ));
         }
         let ttl_ms = ttl_ms.min(MAX_TTL_MS);
         let now_ms = (self.clock)();
         let mut leases = self.leases.lock();
         self.expire(&mut leases, now_ms);
-        if let Some((window_id, lease)) = leases.iter_mut().find(|(_, lease)| lease.request_id == request_id) {
+        if let Some((window_id, lease)) = leases
+            .iter_mut()
+            .find(|(_, lease)| lease.request_id == request_id)
+        {
             if lease.kind != kind {
-                return Err(WindowRefusal::Invalid("this request id already holds another window kind"));
+                return Err(WindowRefusal::Invalid(
+                    "this request id already holds another window kind",
+                ));
             }
             lease.ttl_ms = ttl_ms;
             lease.expires_at_ms = now_ms.saturating_add(ttl_ms);
-            return Ok(WindowGrant { window_id: window_id.clone(), kind, expires_at_ms: lease.expires_at_ms });
+            return Ok(WindowGrant {
+                window_id: window_id.clone(),
+                kind,
+                expires_at_ms: lease.expires_at_ms,
+            });
         }
         let retry_after = |of: WindowKind| {
             leases
@@ -188,13 +211,18 @@ impl WorkloadWindowManager {
                 .min()
                 .unwrap_or(0)
         };
-        if kind == WindowKind::Quiet && leases.values().any(|lease| lease.kind == WindowKind::Heavy) {
+        if kind == WindowKind::Quiet && leases.values().any(|lease| lease.kind == WindowKind::Heavy)
+        {
             return Err(WindowRefusal::Busy {
                 retry_after_ms: retry_after(WindowKind::Heavy),
                 reason: "a heavy window is held; quiet work waits",
             });
         }
-        let used: u32 = leases.values().filter(|lease| lease.kind == kind).map(|lease| lease.weight).sum();
+        let used: u32 = leases
+            .values()
+            .filter(|lease| lease.kind == kind)
+            .map(|lease| lease.weight)
+            .sum();
         if used.saturating_add(weight) > self.capacity(kind) {
             return Err(WindowRefusal::Busy {
                 retry_after_ms: retry_after(kind),
@@ -205,9 +233,19 @@ impl WorkloadWindowManager {
         let expires_at_ms = now_ms.saturating_add(ttl_ms);
         leases.insert(
             window_id.clone(),
-            Lease { kind, weight, request_id: request_id.to_string(), ttl_ms, expires_at_ms },
+            Lease {
+                kind,
+                weight,
+                request_id: request_id.to_string(),
+                ttl_ms,
+                expires_at_ms,
+            },
         );
-        Ok(WindowGrant { window_id, kind, expires_at_ms })
+        Ok(WindowGrant {
+            window_id,
+            kind,
+            expires_at_ms,
+        })
     }
 
     /// Waits up to `wait` for a window, woken by every release and expiry. The returned guard
@@ -228,7 +266,11 @@ impl WorkloadWindowManager {
             notified.as_mut().enable();
             let refusal = match self.try_acquire(kind, &request_id, weight, ttl_ms) {
                 Ok(grant) => {
-                    return Ok(WindowGuard { manager: Arc::clone(self), window_id: grant.window_id, kind });
+                    return Ok(WindowGuard {
+                        manager: Arc::clone(self),
+                        window_id: grant.window_id,
+                        kind,
+                    });
                 }
                 Err(refusal @ WindowRefusal::Invalid(_)) => return Err(refusal),
                 Err(refusal) => refusal,
@@ -311,7 +353,10 @@ impl WorkloadWindowManager {
                 retry_after_ms: None,
                 reason: None,
             },
-            Err(WindowRefusal::Busy { retry_after_ms, reason }) => refused(Some(retry_after_ms), reason),
+            Err(WindowRefusal::Busy {
+                retry_after_ms,
+                reason,
+            }) => refused(Some(retry_after_ms), reason),
             Err(WindowRefusal::Invalid(reason)) => refused(None, reason),
         }
     }
@@ -366,7 +411,10 @@ mod tests {
 
     fn manager() -> (Arc<AtomicU64>, Arc<WorkloadWindowManager>) {
         let (now, clock) = manual_clock(1_000_000);
-        (now, Arc::new(WorkloadWindowManager::with_limits(1, 2, clock)))
+        (
+            now,
+            Arc::new(WorkloadWindowManager::with_limits(1, 2, clock)),
+        )
     }
 
     #[tokio::test]
@@ -384,9 +432,17 @@ mod tests {
             .expect("a second heavy job does not run beside the first");
         assert!(matches!(busy, WindowRefusal::Busy { .. }), "{busy:?}");
 
-        let second = windows.acquire(WindowKind::Heavy, 1, DEFAULT_TTL_MS, Duration::from_secs(60));
+        let second = windows.acquire(
+            WindowKind::Heavy,
+            1,
+            DEFAULT_TTL_MS,
+            Duration::from_secs(60),
+        );
         tokio::pin!(second);
-        assert!(futures_util::poll!(&mut second).is_pending(), "the second job waits");
+        assert!(
+            futures_util::poll!(&mut second).is_pending(),
+            "the second job waits"
+        );
         assert_eq!(windows.active(WindowKind::Heavy), 1);
         drop(first);
         let second = tokio::time::timeout(Duration::from_secs(10), second)
@@ -416,44 +472,88 @@ mod tests {
     #[test]
     fn quiet_work_waits_while_a_heavy_window_is_held() {
         let (_, windows) = manager();
-        let quiet = windows.try_acquire(WindowKind::Quiet, "q-1", 1, 5_000).unwrap();
-        let heavy = windows.try_acquire(WindowKind::Heavy, "h-1", 1, 5_000).unwrap();
-        let refused = windows.try_acquire(WindowKind::Quiet, "q-2", 1, 5_000).unwrap_err();
-        assert!(matches!(refused, WindowRefusal::Busy { retry_after_ms: 5_000, .. }), "{refused:?}");
+        let quiet = windows
+            .try_acquire(WindowKind::Quiet, "q-1", 1, 5_000)
+            .unwrap();
+        let heavy = windows
+            .try_acquire(WindowKind::Heavy, "h-1", 1, 5_000)
+            .unwrap();
+        let refused = windows
+            .try_acquire(WindowKind::Quiet, "q-2", 1, 5_000)
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                WindowRefusal::Busy {
+                    retry_after_ms: 5_000,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
         assert!(windows.release(&heavy.window_id));
-        assert!(windows.try_acquire(WindowKind::Quiet, "q-2", 1, 5_000).is_ok());
+        assert!(windows
+            .try_acquire(WindowKind::Quiet, "q-2", 1, 5_000)
+            .is_ok());
         assert!(windows.release(&quiet.window_id));
-        assert!(!windows.release(&quiet.window_id), "a second release is a no-op");
+        assert!(
+            !windows.release(&quiet.window_id),
+            "a second release is a no-op"
+        );
     }
 
     #[test]
     fn an_unrenewed_lease_expires_and_a_heartbeat_keeps_it() {
         let (now, windows) = manager();
-        let first = windows.try_acquire(WindowKind::Heavy, "h-1", 1, 1_000).unwrap();
+        let first = windows
+            .try_acquire(WindowKind::Heavy, "h-1", 1, 1_000)
+            .unwrap();
         now.fetch_add(900, Ordering::SeqCst);
         // The same request id renews the same window: the holder's heartbeat.
-        let renewed = windows.try_acquire(WindowKind::Heavy, "h-1", 1, 1_000).unwrap();
+        let renewed = windows
+            .try_acquire(WindowKind::Heavy, "h-1", 1, 1_000)
+            .unwrap();
         assert_eq!(renewed.window_id, first.window_id);
         now.fetch_add(900, Ordering::SeqCst);
-        assert!(windows.heartbeat(&first.window_id).is_some(), "renewed 900 ms ago");
-        assert!(windows.try_acquire(WindowKind::Heavy, "h-2", 1, 1_000).is_err());
+        assert!(
+            windows.heartbeat(&first.window_id).is_some(),
+            "renewed 900 ms ago"
+        );
+        assert!(windows
+            .try_acquire(WindowKind::Heavy, "h-2", 1, 1_000)
+            .is_err());
         // A holder that exited stops renewing; its lease lapses after the TTL.
         now.fetch_add(1_001, Ordering::SeqCst);
         assert_eq!(windows.heartbeat(&first.window_id), None);
-        assert!(windows.try_acquire(WindowKind::Heavy, "h-2", 1, 1_000).is_ok());
+        assert!(windows
+            .try_acquire(WindowKind::Heavy, "h-2", 1, 1_000)
+            .is_ok());
     }
 
     #[test]
     fn requests_that_can_never_be_granted_are_refused_as_invalid() {
         let (_, windows) = manager();
-        for (request_id, weight, ttl) in [("", 1, 1_000), ("r", 0, 1_000), ("r", 1, 0), ("r", 2, 1_000)] {
+        for (request_id, weight, ttl) in [
+            ("", 1, 1_000),
+            ("r", 0, 1_000),
+            ("r", 1, 0),
+            ("r", 2, 1_000),
+        ] {
             assert!(
-                matches!(windows.try_acquire(WindowKind::Heavy, request_id, weight, ttl), Err(WindowRefusal::Invalid(_))),
+                matches!(
+                    windows.try_acquire(WindowKind::Heavy, request_id, weight, ttl),
+                    Err(WindowRefusal::Invalid(_))
+                ),
                 "{request_id:?} {weight} {ttl}"
             );
         }
-        let quiet = windows.try_acquire(WindowKind::Quiet, "r", 1, 1_000).unwrap();
-        assert!(matches!(windows.try_acquire(WindowKind::Heavy, "r", 1, 1_000), Err(WindowRefusal::Invalid(_))));
+        let quiet = windows
+            .try_acquire(WindowKind::Quiet, "r", 1, 1_000)
+            .unwrap();
+        assert!(matches!(
+            windows.try_acquire(WindowKind::Heavy, "r", 1, 1_000),
+            Err(WindowRefusal::Invalid(_))
+        ));
         assert!(windows.release(&quiet.window_id));
     }
 
@@ -477,7 +577,10 @@ mod tests {
         let unknown = windows.handle_acquire(&acquire("r-3", "build"));
         assert!(!unknown.granted && unknown.retry_after_ms.is_none());
 
-        let release = WorkloadWindowReleaseReq { request_id: "r-1".into(), window_id: window_id.clone() };
+        let release = WorkloadWindowReleaseReq {
+            request_id: "r-1".into(),
+            window_id: window_id.clone(),
+        };
         assert!(windows.handle_release(&release).granted);
         assert!(!windows.handle_release(&release).granted);
         assert!(windows.handle_acquire(&acquire("r-2", "heavy")).granted);

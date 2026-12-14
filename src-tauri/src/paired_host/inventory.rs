@@ -259,7 +259,10 @@ impl std::fmt::Debug for Inventory {
 pub fn normalize_origin(input: &str) -> Result<String> {
     // A self-hosted relay on this machine without TLS is the same opt-in the daemon's own
     // relay client honours (`FERRYX_ALLOW_INSECURE_RELAY`); without it, pairing is HTTPS only.
-    normalize_origin_policy(input, crate::remote::relay_client::is_insecure_relay_allowed())
+    normalize_origin_policy(
+        input,
+        crate::remote::relay_client::is_insecure_relay_allowed(),
+    )
 }
 fn normalize_origin_policy(input: &str, loopback_http: bool) -> Result<String> {
     if input.trim() != input || input.chars().any(char::is_control) {
@@ -645,7 +648,10 @@ impl Inventory {
         let lifted = self.fenced.take();
         if disk == self.disk {
             if let Some(reason) = lifted {
-                tracing::info!(reason, "paired host inventory fence lifted; the file matches memory");
+                tracing::info!(
+                    reason,
+                    "paired host inventory fence lifted; the file matches memory"
+                );
                 self.external.refreshed = true;
             }
             return Ok(false);
@@ -654,7 +660,11 @@ impl Inventory {
             .disk
             .hosts
             .iter()
-            .filter(|(id, old)| disk.hosts.get(*id).is_none_or(|new| !same_authority(old, new)))
+            .filter(|(id, old)| {
+                disk.hosts
+                    .get(*id)
+                    .is_none_or(|new| !same_authority(old, new))
+            })
             .map(|(id, old)| (id.clone(), old.generation))
             .collect();
         for (id, _) in &superseded {
@@ -962,9 +972,15 @@ mod publish_origins_perf_tests {
             .publish_origins(&saved.host_id, saved.generation, origins)
             .unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), before);
-        assert!(!*cancelled.borrow(), "identical publication must not cancel live lease");
+        assert!(
+            !*cancelled.borrow(),
+            "identical publication must not cancel live lease"
+        );
         assert_eq!(lease.token().unwrap(), pairing.device_token);
-        assert!(store.list()[0].online, "identical publication must keep online state");
+        assert!(
+            store.list()[0].online,
+            "identical publication must keep online state"
+        );
         std::fs::remove_dir(&temp).unwrap();
 
         // A real origin change persists via write_disk without cancelling live leases.
@@ -976,7 +992,10 @@ mod publish_origins_perf_tests {
         store
             .publish_origins(&saved.host_id, saved.generation, updated.clone())
             .unwrap();
-        assert!(!*cancelled.borrow(), "changed origins must not cancel live lease");
+        assert!(
+            !*cancelled.borrow(),
+            "changed origins must not cancel live lease"
+        );
         assert!(lease.token().is_ok());
         assert!(store.list()[0].online);
         drop(store);

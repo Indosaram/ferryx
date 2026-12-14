@@ -78,7 +78,9 @@ pub fn snapshot_reference_screen_segments(
         return snapshot_reference_screen(mirror, None);
     };
     let (cols, rows) = mirror.dimensions().map_err(|err| err.to_string())?;
-    mirror.feed_segments(segments).map_err(|err| err.to_string())?;
+    mirror
+        .feed_segments(segments)
+        .map_err(|err| err.to_string())?;
     if mirror.dimensions().map_err(|err| err.to_string())? != (cols, rows) {
         mirror.resize(cols, rows).map_err(|err| err.to_string())?;
     }
@@ -112,8 +114,8 @@ pub fn snapshot_reference_screen(
     let text = render_reference_screen_text(&frame);
     let revision = reference_screen_revision(cols, rows, &text);
     // A whole pane-sized frame always fits: every cell plus one line break per row.
-    let max_chars = REFERENCE_SCREEN_MAX_CHARS
-        .max(usize::from(cols) * usize::from(rows) + usize::from(rows));
+    let max_chars =
+        REFERENCE_SCREEN_MAX_CHARS.max(usize::from(cols) * usize::from(rows) + usize::from(rows));
     let max_lines = REFERENCE_SCREEN_MAX_LINES.max(usize::from(rows));
     let (text, truncated) = bound_reference_screen_text_within(&text, max_lines, max_chars);
 
@@ -463,7 +465,11 @@ mod tests {
                 rows: Some(6),
                 bytes: b"\x1b[1;1H\xed\x95\x9c\xea\xb8\x80\x1b[110GX".to_vec(),
             },
-            HistorySegment { cols: Some(50), rows: Some(6), bytes: b"\x1b[2;1Hnext".to_vec() },
+            HistorySegment {
+                cols: Some(50),
+                rows: Some(6),
+                bytes: b"\x1b[2;1Hnext".to_vec(),
+            },
         ];
         let mut expected = RemoteTerminalMirror::new(50, 6).expect("mirror");
         expected.feed_segments(&segments).expect("feed_segments");
@@ -474,14 +480,17 @@ mod tests {
         let snapshot = snapshot_reference_screen_segments(&mut mirror, Some(&segments))
             .expect("screen snapshot");
 
-        assert_eq!(snapshot.text, expected_text, "history replayed at the wrong geometry");
+        assert_eq!(
+            snapshot.text, expected_text,
+            "history replayed at the wrong geometry"
+        );
         assert_eq!((snapshot.cols, snapshot.rows), (50, 6));
 
         // History that ends at another size is read back at the pane's live geometry.
         let mut mirror = RemoteTerminalMirror::new(50, 6).expect("mirror");
         let wide = &segments[..1];
-        let snapshot = snapshot_reference_screen_segments(&mut mirror, Some(wide))
-            .expect("screen snapshot");
+        let snapshot =
+            snapshot_reference_screen_segments(&mut mirror, Some(wide)).expect("screen snapshot");
         assert_eq!((snapshot.cols, snapshot.rows), (50, 6));
         assert_eq!(mirror.dimensions().expect("dimensions"), (50, 6));
     }

@@ -4,8 +4,8 @@ use serde::Serialize;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Runtime, State};
 use tauri::utils::{config::BundleType, platform::bundle_type};
+use tauri::{AppHandle, Runtime, State};
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -73,7 +73,10 @@ pub fn updater_managed_externally() -> bool {
                 let p = exe.to_string_lossy().to_lowercase();
                 p.contains(r"\windowsapps\")
                     || p.contains("windowsapps")
-                    || exe.parent().map(|d| d.join("msix.marker").exists()).unwrap_or(false)
+                    || exe
+                        .parent()
+                        .map(|d| d.join("msix.marker").exists())
+                        .unwrap_or(false)
             })
             .unwrap_or(false)
 }
@@ -124,13 +127,19 @@ const UPDATER_NO_PENDING_INSTALL: &str = "UPDATER_NO_PENDING_INSTALL";
 #[serde(tag = "event", content = "data", rename_all = "camelCase")]
 pub enum UpdaterDownloadEvent {
     #[serde(rename_all = "camelCase")]
-    Started { content_length: Option<u64> },
+    Started {
+        content_length: Option<u64>,
+    },
     #[serde(rename_all = "camelCase")]
-    Progress { chunk_length: usize },
+    Progress {
+        chunk_length: usize,
+    },
     Finished,
     Cancelled,
     Stalled,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 /// What the download task reports while it runs.
@@ -232,7 +241,9 @@ impl<P> Default for DownloadSlot<P> {
 
 impl<P> DownloadSlot<P> {
     fn lock(&self) -> std::sync::MutexGuard<'_, SlotInner<P>> {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Starts a download, dropping any earlier pending bytes. Refuses a second concurrent one.
@@ -623,9 +634,12 @@ mod tests {
         let cancel = CancellationToken::new();
         let events = std::sync::Arc::new(Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&events);
-        let handle = tokio::spawn(supervise_download(rx, cancel.clone(), WINDOW, move |event| {
-            sink.lock().unwrap().push(event)
-        }));
+        let handle = tokio::spawn(supervise_download(
+            rx,
+            cancel.clone(),
+            WINDOW,
+            move |event| sink.lock().unwrap().push(event),
+        ));
         (tx, cancel, handle, events)
     }
 
@@ -634,12 +648,7 @@ mod tests {
         let slot: DownloadSlot<Vec<u8>> = DownloadSlot::default();
         let ticket = slot.begin().unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
-        let supervisor = tokio::spawn(supervise_download(
-            rx,
-            ticket.token.clone(),
-            WINDOW,
-            |_| {},
-        ));
+        let supervisor = tokio::spawn(supervise_download(rx, ticket.token.clone(), WINDOW, |_| {}));
         tx.send(chunk(100)).unwrap();
         tokio::task::yield_now().await;
         slot.cancel();
@@ -655,7 +664,10 @@ mod tests {
         tx.send(chunk(10)).unwrap();
         tokio::task::yield_now().await;
         tokio::time::advance(WINDOW - Duration::from_millis(1)).await;
-        assert!(!handle.is_finished(), "stalled before the full window elapsed");
+        assert!(
+            !handle.is_finished(),
+            "stalled before the full window elapsed"
+        );
         tokio::time::advance(Duration::from_millis(2)).await;
         assert_eq!(handle.await.unwrap(), DownloadOutcome::Stalled);
         assert_eq!(
@@ -684,7 +696,10 @@ mod tests {
         tokio::time::advance(WINDOW * 3).await;
         assert!(!handle.is_finished());
         tx.send(DownloadSignal::Done(Ok(vec![9; 10]))).unwrap();
-        assert_eq!(handle.await.unwrap(), DownloadOutcome::Completed(vec![9; 10]));
+        assert_eq!(
+            handle.await.unwrap(),
+            DownloadOutcome::Completed(vec![9; 10])
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -740,7 +755,10 @@ mod tests {
     fn managed_externally_returns_typed_error_without_touching_plugin() {
         let touched = std::cell::Cell::new(false);
         let error = gate_updater(true, || touched.set(true)).unwrap_err();
-        assert!(!touched.get(), "the plugin path ran on an externally managed install");
+        assert!(
+            !touched.get(),
+            "the plugin path ran on an externally managed install"
+        );
         let wire = serde_json::to_value(&error).unwrap();
         assert_eq!(wire["code"], UPDATER_MANAGED_EXTERNALLY);
         assert!(gate_updater(false, || touched.set(true)).is_ok());

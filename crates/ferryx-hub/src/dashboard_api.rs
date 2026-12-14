@@ -1814,7 +1814,10 @@ mod tests {
                 .unwrap();
         assert_eq!(delivery, "[]", "delivery follows the new payload");
 
-        assert_eq!(updated["model"], json!(crate::model_policy::background_model()));
+        assert_eq!(
+            updated["model"],
+            json!(crate::model_policy::background_model())
+        );
         assert!(updated["model_override"].is_null());
         let (status, chosen) = call(
             &app,
@@ -1875,7 +1878,10 @@ mod tests {
         )
         .await;
         assert!(cleared["model_override"].is_null());
-        assert_eq!(cleared["model"], json!(crate::model_policy::background_model()));
+        assert_eq!(
+            cleared["model"],
+            json!(crate::model_policy::background_model())
+        );
 
         let (_, paused) = call(&app, "POST", "/api/cron/jobs/daily/pause", None, &[]).await;
         assert_eq!(paused["enabled"], false);
@@ -2051,8 +2057,14 @@ mod tests {
     #[tokio::test]
     async fn session_ws_poll_widens_when_idle_and_wakes_on_message_notify() {
         assert_eq!(session_ws_poll_interval(false, false), SESSION_WS_IDLE_POLL);
-        assert_eq!(session_ws_poll_interval(true, false), SESSION_WS_ACTIVE_POLL);
-        assert_eq!(session_ws_poll_interval(false, true), SESSION_WS_ACTIVE_POLL);
+        assert_eq!(
+            session_ws_poll_interval(true, false),
+            SESSION_WS_ACTIVE_POLL
+        );
+        assert_eq!(
+            session_ws_poll_interval(false, true),
+            SESSION_WS_ACTIVE_POLL
+        );
 
         let notified = messages_changed().notified();
         tokio::pin!(notified);

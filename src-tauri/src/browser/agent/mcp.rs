@@ -37,7 +37,10 @@ fn object_schema(properties: Value, required: &[&str]) -> Value {
 }
 
 fn tab_schema() -> Value {
-    object_schema(json!({ "tab_id": { "type": "string", "description": "Browser tab id from browser_list" } }), &["tab_id"])
+    object_schema(
+        json!({ "tab_id": { "type": "string", "description": "Browser tab id from browser_list" } }),
+        &["tab_id"],
+    )
 }
 
 /// One end of an act `drag`: an observed element ref or a viewport point in CSS pixels.
@@ -498,7 +501,10 @@ fn tools() -> Vec<McpTool> {
         name: "browser_await_approval".into(),
         op: "await",
         description: "Wait until the desktop user resolves an approval",
-        schema: object_schema(json!({ "approval_id": { "type": "string" } }), &["approval_id"]),
+        schema: object_schema(
+            json!({ "approval_id": { "type": "string" } }),
+            &["approval_id"],
+        ),
     });
     tools
 }
@@ -531,8 +537,12 @@ fn tool_result(outcome: Result<Value, CallError>) -> Value {
 }
 
 fn initialize(params: Option<&Value>) -> Value {
-    let requested = params.and_then(|params| params.get("protocolVersion")).and_then(Value::as_str);
-    let version = requested.filter(|version| PROTOCOL_VERSIONS.contains(version)).unwrap_or(PROTOCOL_VERSIONS[0]);
+    let requested = params
+        .and_then(|params| params.get("protocolVersion"))
+        .and_then(Value::as_str);
+    let version = requested
+        .filter(|version| PROTOCOL_VERSIONS.contains(version))
+        .unwrap_or(PROTOCOL_VERSIONS[0]);
     json!({
         "protocolVersion": version,
         "capabilities": { "tools": { "listChanged": false } },
@@ -549,11 +559,19 @@ fn list_tools() -> Value {
 }
 
 async fn call_tool<T: Transport>(transport: &T, id: Value, params: Option<&Value>) -> Value {
-    let Some(name) = params.and_then(|params| params.get("name")).and_then(Value::as_str) else {
+    let Some(name) = params
+        .and_then(|params| params.get("name"))
+        .and_then(Value::as_str)
+    else {
         return rpc_error(id, INVALID_PARAMS, "tools/call needs a tool name", None);
     };
     let Some(tool) = tools().into_iter().find(|tool| tool.name == name) else {
-        return rpc_error(id, INVALID_PARAMS, "unknown tool", Some(json!({ "name": name })));
+        return rpc_error(
+            id,
+            INVALID_PARAMS,
+            "unknown tool",
+            Some(json!({ "name": name })),
+        );
     };
     let arguments = match params.and_then(|params| params.get("arguments")) {
         None | Some(Value::Null) => Map::new(),
@@ -586,14 +604,19 @@ struct InlinePng {
 /// The saved PNG, scaled down to the inline limits and base64 encoded.
 fn inline_png(path: &str) -> Result<InlinePng, String> {
     use base64::Engine as _;
-    let image = image::open(path).map_err(|error| format!("cannot read screenshot {path}: {error}"))?;
+    let image =
+        image::open(path).map_err(|error| format!("cannot read screenshot {path}: {error}"))?;
     let (width, height) = (image.width().max(1), image.height().max(1));
     let edge = f64::from(MAX_IMAGE_EDGE) / f64::from(width.max(height));
     let area = (MAX_IMAGE_PIXELS as f64 / (f64::from(width) * f64::from(height))).sqrt();
     let scale = edge.min(area).min(1.0);
     let image = if scale < 1.0 {
         let fit = |side: u32| ((f64::from(side) * scale).floor() as u32).max(1);
-        image.resize_exact(fit(width), fit(height), image::imageops::FilterType::Triangle)
+        image.resize_exact(
+            fit(width),
+            fit(height),
+            image::imageops::FilterType::Triangle,
+        )
     } else {
         image
     };
@@ -614,8 +637,14 @@ fn inline_png(path: &str) -> Result<InlinePng, String> {
 /// plus the image itself. The capture is always written to a file first (the controller's
 /// agent screenshot folder, or a path a file capability approved) and then inlined.
 async fn screenshot_result(outcome: Result<Value, CallError>) -> Value {
-    let Ok(value) = &outcome else { return tool_result(outcome) };
-    let Some(path) = value.get("path").and_then(Value::as_str).map(str::to_string) else {
+    let Ok(value) = &outcome else {
+        return tool_result(outcome);
+    };
+    let Some(path) = value
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
         return tool_result(outcome);
     };
     let encoded = tokio::task::spawn_blocking(move || inline_png(&path))
@@ -646,7 +675,10 @@ async fn screenshot_result(outcome: Result<Value, CallError>) -> Value {
 }
 
 /// Answers one JSON-RPC message; notifications get no response.
-pub(crate) async fn handle<T: Transport>(transport: &T, frame: Result<Value, FrameError>) -> Option<Value> {
+pub(crate) async fn handle<T: Transport>(
+    transport: &T,
+    frame: Result<Value, FrameError>,
+) -> Option<Value> {
     let message = match frame {
         Ok(message) => message,
         Err(error) => {
@@ -658,16 +690,34 @@ pub(crate) async fn handle<T: Transport>(transport: &T, frame: Result<Value, Fra
                 FrameError::Malformed(_) => "Parse error",
                 FrameError::TooLarge { .. } => "Invalid Request: message too large",
             };
-            return Some(rpc_error(Value::Null, code, message, Some(json!({ "code": error.code() }))));
+            return Some(rpc_error(
+                Value::Null,
+                code,
+                message,
+                Some(json!({ "code": error.code() })),
+            ));
         }
     };
     let Value::Object(message) = message else {
-        return Some(rpc_error(Value::Null, INVALID_REQUEST, "Invalid Request", None));
+        return Some(rpc_error(
+            Value::Null,
+            INVALID_REQUEST,
+            "Invalid Request",
+            None,
+        ));
     };
     let id = message.get("id").cloned();
     let method = message.get("method").and_then(Value::as_str);
-    let (Some(method), true) = (method, message.get("jsonrpc").and_then(Value::as_str) == Some("2.0")) else {
-        return Some(rpc_error(id.unwrap_or(Value::Null), INVALID_REQUEST, "Invalid Request", None));
+    let (Some(method), true) = (
+        method,
+        message.get("jsonrpc").and_then(Value::as_str) == Some("2.0"),
+    ) else {
+        return Some(rpc_error(
+            id.unwrap_or(Value::Null),
+            INVALID_REQUEST,
+            "Invalid Request",
+            None,
+        ));
     };
     // A message without an id is a notification (`notifications/initialized` and others).
     let id = id?;
@@ -682,13 +732,21 @@ pub(crate) async fn handle<T: Transport>(transport: &T, frame: Result<Value, Fra
 }
 
 /// Runs the server over any reader/writer pair until EOF.
-pub(crate) async fn run<T, R, W>(transport: &T, reader: R, writer: W, max: usize) -> std::io::Result<()>
+pub(crate) async fn run<T, R, W>(
+    transport: &T,
+    reader: R,
+    writer: W,
+    max: usize,
+) -> std::io::Result<()>
 where
     T: Transport,
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    pipe::serve(reader, writer, max, move |frame| async move { handle(transport, frame).await }).await
+    pipe::serve(reader, writer, max, move |frame| async move {
+        handle(transport, frame).await
+    })
+    .await
 }
 
 /// `ferryx browser mcp`: serves stdin/stdout as the selected controller.
@@ -707,7 +765,9 @@ mod tests {
     use crate::browser::agent::wire::AgentRequest;
 
     async fn exchange(transport: &impl Transport, message: Value) -> Value {
-        handle(transport, Ok(message)).await.expect("a request gets a response")
+        handle(transport, Ok(message))
+            .await
+            .expect("a request gets a response")
     }
 
     fn call(id: u64, name: &str, arguments: Value) -> Value {
@@ -724,7 +784,10 @@ mod tests {
         assert_eq!(response["result"]["serverInfo"]["name"], "ferryx-browser");
         assert!(response["result"]["capabilities"]["tools"].is_object());
         let unknown = json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": { "protocolVersion": "1999-01-01" } });
-        assert_eq!(exchange(&fake, unknown).await["result"]["protocolVersion"], PROTOCOL_VERSIONS[0]);
+        assert_eq!(
+            exchange(&fake, unknown).await["result"]["protocolVersion"],
+            PROTOCOL_VERSIONS[0]
+        );
     }
 
     #[tokio::test]
@@ -737,14 +800,27 @@ mod tests {
     #[tokio::test]
     async fn tools_list_advertises_catalog_tools_with_object_schemas() {
         let fake = FakeTransport::default();
-        let response = exchange(&fake, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await;
+        let response = exchange(
+            &fake,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        )
+        .await;
         let tools = response["result"]["tools"].as_array().expect("tools array");
-        let names: Vec<&str> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
         let mut unique = names.clone();
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), names.len(), "tool names are unique: {names:?}");
-        assert!(names.iter().all(|name| name.chars().all(|c| c.is_ascii_lowercase() || c == '_')));
+        assert_eq!(
+            unique.len(),
+            names.len(),
+            "tool names are unique: {names:?}"
+        );
+        assert!(names
+            .iter()
+            .all(|name| name.chars().all(|c| c.is_ascii_lowercase() || c == '_')));
         for expected in [
             "browser_list",
             "browser_snapshot",
@@ -784,35 +860,59 @@ mod tests {
             "browser_open",
             "browser_close",
         ] {
-            assert!(names.contains(&expected), "{expected} is advertised: {names:?}");
+            assert!(
+                names.contains(&expected),
+                "{expected} is advertised: {names:?}"
+            );
         }
-        assert!(tools.iter().all(|tool| tool["inputSchema"]["type"] == "object"));
+        assert!(tools
+            .iter()
+            .all(|tool| tool["inputSchema"]["type"] == "object"));
     }
 
     /// Sample arguments that satisfy each advertised tool's schema.
     fn sample_arguments(name: &str) -> Value {
         match name {
-            "browser_list" | "browser_download_list" | "browser_identify" | "browser_extensions_read"
+            "browser_list"
+            | "browser_download_list"
+            | "browser_identify"
+            | "browser_extensions_read"
             | "browser_tab_new" => json!({}),
             "browser_open" => json!({ "url": "https://a.test/" }),
             "browser_snapshot" => json!({ "tab_id": "t1", "mode": "text", "max_chars": 10 }),
-            "browser_act" => json!({ "tab_id": "t1", "generation": 1, "action": { "kind": "click", "ref": "e1" } }),
+            "browser_act" => {
+                json!({ "tab_id": "t1", "generation": 1, "action": { "kind": "click", "ref": "e1" } })
+            }
             "browser_navigate" => json!({ "tab_id": "t1", "url": "https://a.test/" }),
             "browser_wait" => json!({ "tab_id": "t1", "condition": { "text": "done" } }),
             "browser_eval" => json!({ "tab_id": "t1", "script": "1" }),
-            "browser_upload" => json!({ "tab_id": "t1", "path": "/tmp/f.txt", "ref": "e1", "generation": 1 }),
-            "browser_native_input" => json!({ "tab_id": "t1", "action": { "kind": "key", "key": "Enter" } }),
+            "browser_upload" => {
+                json!({ "tab_id": "t1", "path": "/tmp/f.txt", "ref": "e1", "generation": 1 })
+            }
+            "browser_native_input" => {
+                json!({ "tab_id": "t1", "action": { "kind": "key", "key": "Enter" } })
+            }
             "browser_console" => json!({ "tab_id": "t1", "errors_only": true }),
             "browser_storage_read" => json!({ "tab_id": "t1", "kind": "session" }),
             "browser_dialog_respond" => json!({ "tab_id": "t1", "action": "accept" }),
-            "browser_cookies_write" => json!({ "tab_id": "t1", "action": "set", "name": "n", "value": "v" }),
-            "browser_storage_write" => json!({ "tab_id": "t1", "action": "set", "key": "k", "value": "v" }),
+            "browser_cookies_write" => {
+                json!({ "tab_id": "t1", "action": "set", "name": "n", "value": "v" })
+            }
+            "browser_storage_write" => {
+                json!({ "tab_id": "t1", "action": "set", "key": "k", "value": "v" })
+            }
             "browser_dialog_policy" => json!({ "tab_id": "t1", "policy": "auto-dismiss" }),
-            "browser_download_start" => json!({ "tab_id": "t1", "url": "https://a.test/f", "path": "/tmp/f" }),
+            "browser_download_start" => {
+                json!({ "tab_id": "t1", "url": "https://a.test/f", "path": "/tmp/f" })
+            }
             "browser_download_cancel" => json!({ "id": "d1" }),
             "browser_highlight" => json!({ "tab_id": "t1", "selector": "h1" }),
-            "browser_wait_function" => json!({ "tab_id": "t1", "script": "window.ready", "timeout_ms": 500 }),
-            "browser_state_export" | "browser_state_import" => json!({ "tab_id": "t1", "path": "/tmp/state.json" }),
+            "browser_wait_function" => {
+                json!({ "tab_id": "t1", "script": "window.ready", "timeout_ms": 500 })
+            }
+            "browser_state_export" | "browser_state_import" => {
+                json!({ "tab_id": "t1", "path": "/tmp/state.json" })
+            }
             "browser_request_grant" => json!({ "origin": "*.example.com", "scopes": ["read"] }),
             "browser_request_capability" => json!({ "tool": "browser_focus" }),
             "browser_await_approval" => json!({ "approval_id": "a1" }),
@@ -826,19 +926,24 @@ mod tests {
     /// classifies as that same catalog tool, so MCP can never reach a tool under another name.
     #[test]
     fn every_catalog_tool_translates_to_a_request_classified_as_itself() {
-        use crate::browser::agent::pipe::Call;
         use crate::browser::agent::classify_cli;
+        use crate::browser::agent::pipe::Call;
         for tool in tools() {
             let arguments = sample_arguments(&tool.name);
             let call = pipe::translate(tool.op, arguments.as_object().expect("object"))
                 .unwrap_or_else(|error| panic!("{}: {error:?}", tool.name));
-            let expected = ToolId::ALL.iter().find(|id| id.as_str().replace('.', "_") == tool.name);
+            let expected = ToolId::ALL
+                .iter()
+                .find(|id| id.as_str().replace('.', "_") == tool.name);
             match call {
                 Call::Browser(request) => {
-                    let classified = classify_cli(&request).unwrap_or_else(|error| panic!("{}: {error}", tool.name)).tool;
+                    let classified = classify_cli(&request)
+                        .unwrap_or_else(|error| panic!("{}: {error}", tool.name))
+                        .tool;
                     let expected = match tool.name.as_str() {
                         "browser_tab_new" => ToolId::Open,
-                        _ => *expected.unwrap_or_else(|| panic!("{} names a catalog tool", tool.name)),
+                        _ => *expected
+                            .unwrap_or_else(|| panic!("{} names a catalog tool", tool.name)),
                     };
                     assert_eq!(classified, expected, "{}", tool.name);
                 }
@@ -854,9 +959,13 @@ mod tests {
         use crate::browser::agent::pipe::Call;
         use crate::browser::model::BrowserWaitCondition;
         use crate::ipc::browser_cli::BrowserCliRequest as R;
-        let translate = |op: &str, args: Value| pipe::translate(op, args.as_object().expect("object"));
+        let translate =
+            |op: &str, args: Value| pipe::translate(op, args.as_object().expect("object"));
         assert_eq!(
-            translate("cookies_write", json!({ "tab_id": "t1", "action": "clear", "name": "sid" })),
+            translate(
+                "cookies_write",
+                json!({ "tab_id": "t1", "action": "clear", "name": "sid" })
+            ),
             Ok(Call::Browser(R::Cookies {
                 browser_id: "t1".into(),
                 action: "clear".into(),
@@ -867,7 +976,10 @@ mod tests {
             }))
         );
         assert_eq!(
-            translate("storage_write", json!({ "tab_id": "t1", "kind": "session", "action": "clear", "all": true })),
+            translate(
+                "storage_write",
+                json!({ "tab_id": "t1", "kind": "session", "action": "clear", "all": true })
+            ),
             Ok(Call::Browser(R::Storage {
                 browser_id: "t1".into(),
                 kind: "session".into(),
@@ -880,21 +992,35 @@ mod tests {
             }))
         );
         assert_eq!(
-            translate("wait_function", json!({ "tab_id": "t1", "script": "ok()", "timeout_ms": 900 })),
+            translate(
+                "wait_function",
+                json!({ "tab_id": "t1", "script": "ok()", "timeout_ms": 900 })
+            ),
             Ok(Call::Browser(R::Wait {
                 browser_id: "t1".into(),
                 condition: BrowserWaitCondition::WithTimeout {
-                    inner: Box::new(BrowserWaitCondition::Function { script: "ok()".into() }),
+                    inner: Box::new(BrowserWaitCondition::Function {
+                        script: "ok()".into()
+                    }),
                     timeout_ms: 900,
                 },
             }))
         );
         assert_eq!(
-            translate("state_export", json!({ "tab_id": "t1", "path": "/tmp/s.json" })),
-            Ok(Call::Browser(R::StateSave { browser_id: "t1".into(), out_path: "/tmp/s.json".into() }))
+            translate(
+                "state_export",
+                json!({ "tab_id": "t1", "path": "/tmp/s.json" })
+            ),
+            Ok(Call::Browser(R::StateSave {
+                browser_id: "t1".into(),
+                out_path: "/tmp/s.json".into()
+            }))
         );
         assert_eq!(
-            translate("download_start", json!({ "tab_id": "t1", "url": "https://a.test/f", "path": "/tmp/f" })),
+            translate(
+                "download_start",
+                json!({ "tab_id": "t1", "url": "https://a.test/f", "path": "/tmp/f" })
+            ),
             Ok(Call::Browser(R::Download {
                 browser_id: Some("t1".into()),
                 url: Some("https://a.test/f".into()),
@@ -905,27 +1031,63 @@ mod tests {
         );
         assert_eq!(
             translate("tab_activate", json!({ "index": 2 })),
-            Ok(Call::Browser(R::TabSwitch { browser_id: None, index: Some(2) }))
+            Ok(Call::Browser(R::TabSwitch {
+                browser_id: None,
+                index: Some(2)
+            }))
         );
         assert_eq!(
             translate("close", json!({ "index": 0 })),
-            Ok(Call::Browser(R::TabClose { browser_id: None, index: Some(0) }))
+            Ok(Call::Browser(R::TabClose {
+                browser_id: None,
+                index: Some(0)
+            }))
         );
-        assert_eq!(translate("close", json!({ "tab_id": "t1" })), Ok(Call::Browser(R::Close { browser_id: "t1".into() })));
+        assert_eq!(
+            translate("close", json!({ "tab_id": "t1" })),
+            Ok(Call::Browser(R::Close {
+                browser_id: "t1".into()
+            }))
+        );
         assert_eq!(
             translate("tab_new", json!({})),
-            Ok(Call::Browser(R::TabNew { url: None, workspace_id: None, worktree_path: None }))
+            Ok(Call::Browser(R::TabNew {
+                url: None,
+                workspace_id: None,
+                worktree_path: None
+            }))
         );
         // Malformed arguments are refused before anything is sent.
         for (op, args) in [
-            ("cookies_write", json!({ "tab_id": "t1", "action": "set", "name": "n" })),
-            ("cookies_write", json!({ "tab_id": "t1", "action": "list", "name": "n" })),
-            ("storage_write", json!({ "tab_id": "t1", "action": "clear", "key": "k", "all": true })),
-            ("storage_write", json!({ "tab_id": "t1", "action": "clear" })),
-            ("storage_write", json!({ "tab_id": "t1", "kind": "cookie", "action": "set", "key": "k", "value": "v" })),
-            ("dialog_policy", json!({ "tab_id": "t1", "policy": "accept-everything" })),
+            (
+                "cookies_write",
+                json!({ "tab_id": "t1", "action": "set", "name": "n" }),
+            ),
+            (
+                "cookies_write",
+                json!({ "tab_id": "t1", "action": "list", "name": "n" }),
+            ),
+            (
+                "storage_write",
+                json!({ "tab_id": "t1", "action": "clear", "key": "k", "all": true }),
+            ),
+            (
+                "storage_write",
+                json!({ "tab_id": "t1", "action": "clear" }),
+            ),
+            (
+                "storage_write",
+                json!({ "tab_id": "t1", "kind": "cookie", "action": "set", "key": "k", "value": "v" }),
+            ),
+            (
+                "dialog_policy",
+                json!({ "tab_id": "t1", "policy": "accept-everything" }),
+            ),
             ("download_cancel", json!({})),
-            ("wait_function", json!({ "tab_id": "t1", "script": "x", "timeout_ms": -1 })),
+            (
+                "wait_function",
+                json!({ "tab_id": "t1", "script": "x", "timeout_ms": -1 }),
+            ),
             ("state_import", json!({ "tab_id": "t1" })),
             ("close", json!({})),
             ("close", json!({ "tab_id": "t1", "index": 1 })),
@@ -942,7 +1104,11 @@ mod tests {
         for origin in ["*.example.com", "*", "https://docs.example.com"] {
             let pending = exchange(
                 &fake,
-                call(1, "browser_request_grant", json!({ "origin": origin, "scopes": ["read", "eval"] })),
+                call(
+                    1,
+                    "browser_request_grant",
+                    json!({ "origin": origin, "scopes": ["read", "eval"] }),
+                ),
             )
             .await;
             assert_eq!(pending["result"]["isError"], false, "{pending}");
@@ -952,14 +1118,25 @@ mod tests {
             seen[1],
             AgentRequest::Grant {
                 origin: Some("*".into()),
-                scopes: vec![crate::browser::agent::GrantScope::Read, crate::browser::agent::GrantScope::Eval],
+                scopes: vec![
+                    crate::browser::agent::GrantScope::Read,
+                    crate::browser::agent::GrantScope::Eval
+                ],
                 tool: None,
                 path: None,
             }
         );
         let listed = list_tools();
-        let grant = listed["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "browser_request_grant").unwrap();
-        assert!(grant["description"].as_str().unwrap().contains("*.example.com"));
+        let grant = listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "browser_request_grant")
+            .unwrap();
+        assert!(grant["description"]
+            .as_str()
+            .unwrap()
+            .contains("*.example.com"));
     }
 
     #[tokio::test]
@@ -968,9 +1145,16 @@ mod tests {
         let listed = exchange(&fake, call(1, "browser_list", json!({}))).await;
         assert_eq!(listed["result"]["isError"], false);
         assert_eq!(listed["result"]["structuredContent"]["type"], "list");
-        let refused = exchange(&fake, call(2, "browser_snapshot", json!({ "tab_id": "t1" }))).await;
+        let refused = exchange(
+            &fake,
+            call(2, "browser_snapshot", json!({ "tab_id": "t1" })),
+        )
+        .await;
         assert_eq!(refused["result"]["isError"], true);
-        assert_eq!(refused["result"]["structuredContent"]["code"], "BROWSER_FORBIDDEN");
+        assert_eq!(
+            refused["result"]["structuredContent"]["code"],
+            "BROWSER_FORBIDDEN"
+        );
         let invalid = exchange(&fake, call(3, "browser_snapshot", json!({}))).await;
         assert_eq!(invalid["result"]["isError"], true);
         assert_eq!(fake.seen.borrow().len(), 2, "an invalid call is not sent");
@@ -982,10 +1166,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let fake = FakeTransport::default();
         *fake.screenshot_dir.borrow_mut() = Some(dir.path().to_path_buf());
-        let shot = exchange(&fake, call(1, "browser_screenshot", json!({ "tab_id": "t1" }))).await;
+        let shot = exchange(
+            &fake,
+            call(1, "browser_screenshot", json!({ "tab_id": "t1" })),
+        )
+        .await;
         assert_eq!(shot["result"]["isError"], false, "{shot}");
         let content = shot["result"]["content"].as_array().expect("content");
-        let image = content.iter().find(|block| block["type"] == "image").expect("image block");
+        let image = content
+            .iter()
+            .find(|block| block["type"] == "image")
+            .expect("image block");
         assert_eq!(image["mimeType"], "image/png");
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(image["data"].as_str().expect("base64 data"))
@@ -995,8 +1186,17 @@ mod tests {
         assert_eq!((decoded.width(), decoded.height()), (2048, 682));
         let metadata = &shot["result"]["structuredContent"]["image"];
         assert_eq!(metadata["mimeType"], "image/png");
-        assert_eq!((metadata["width"].as_u64(), metadata["height"].as_u64()), (Some(2048), Some(682)));
-        assert_eq!((metadata["originalWidth"].as_u64(), metadata["originalHeight"].as_u64()), (Some(3000), Some(1000)));
+        assert_eq!(
+            (metadata["width"].as_u64(), metadata["height"].as_u64()),
+            (Some(2048), Some(682))
+        );
+        assert_eq!(
+            (
+                metadata["originalWidth"].as_u64(),
+                metadata["originalHeight"].as_u64()
+            ),
+            (Some(3000), Some(1000))
+        );
         assert_eq!(
             shot["result"]["structuredContent"]["path"],
             dir.path().join("fresh.png").to_string_lossy().as_ref()
@@ -1008,10 +1208,17 @@ mod tests {
         let fake = FakeTransport::default();
         let pending = exchange(
             &fake,
-            call(1, "browser_request_capability", json!({ "tool": "browser_screenshot", "path": "/tmp/s.png" })),
+            call(
+                1,
+                "browser_request_capability",
+                json!({ "tool": "browser_screenshot", "path": "/tmp/s.png" }),
+            ),
         )
         .await;
-        assert_eq!(pending["result"]["structuredContent"]["approvalId"], "a1", "{pending}");
+        assert_eq!(
+            pending["result"]["structuredContent"]["approvalId"], "a1",
+            "{pending}"
+        );
         assert_eq!(
             *fake.agent_seen.borrow(),
             vec![AgentRequest::Grant {
@@ -1028,14 +1235,22 @@ mod tests {
         let fake = FakeTransport::default();
         let unknown_tool = exchange(&fake, call(1, "browser_teleport", json!({}))).await;
         assert_eq!(unknown_tool["error"]["code"], INVALID_PARAMS);
-        let unknown_method = exchange(&fake, json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" })).await;
+        let unknown_method = exchange(
+            &fake,
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" }),
+        )
+        .await;
         assert_eq!(unknown_method["error"]["code"], METHOD_NOT_FOUND);
         let not_rpc = exchange(&fake, json!({ "id": 3, "method": "ping" })).await;
         assert_eq!(not_rpc["error"]["code"], INVALID_REQUEST);
-        let malformed = handle(&fake, Err(FrameError::Malformed("eof".into()))).await.expect("answered");
+        let malformed = handle(&fake, Err(FrameError::Malformed("eof".into())))
+            .await
+            .expect("answered");
         assert_eq!(malformed["id"], Value::Null);
         assert_eq!(malformed["error"]["code"], PARSE_ERROR);
-        let oversized = handle(&fake, Err(FrameError::TooLarge { max: 1 })).await.expect("answered");
+        let oversized = handle(&fake, Err(FrameError::TooLarge { max: 1 }))
+            .await
+            .expect("answered");
         assert_eq!(oversized["error"]["code"], INVALID_REQUEST);
         assert!(fake.seen.borrow().is_empty());
     }
@@ -1050,7 +1265,9 @@ mod tests {
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_list\"}}\n",
         );
         let mut output = Vec::new();
-        run(&fake, input.as_bytes(), &mut output, MAX_FRAME_BYTES).await.expect("server runs to EOF");
+        run(&fake, input.as_bytes(), &mut output, MAX_FRAME_BYTES)
+            .await
+            .expect("server runs to EOF");
         let ids: Vec<Value> = String::from_utf8(output)
             .expect("utf-8 output")
             .lines()
@@ -1061,7 +1278,10 @@ mod tests {
 
     /// The MCP adapter against the real browser CLI server: calls are admitted by the same
     /// controller authority as `ferryx browser <cmd>`, and a revoked controller is refused.
-    #[cfg(all(feature = "desktop", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+        feature = "desktop",
+        any(target_os = "windows", target_os = "macos", target_os = "linux")
+    ))]
     mod through_policy {
         use super::*;
         use crate::browser::agent::authority::AuthorityState;
@@ -1083,10 +1303,17 @@ mod tests {
         }
 
         impl Transport for ServerTransport {
-            async fn browser(&self, request: BrowserCliRequest) -> Result<BrowserCliResponse, String> {
-                crate::ipc::browser_cli::send_browser_cli_request_for_test(request, &self.endpoint, self.auth.clone())
-                    .await
-                    .map_err(|error| error.to_string())
+            async fn browser(
+                &self,
+                request: BrowserCliRequest,
+            ) -> Result<BrowserCliResponse, String> {
+                crate::ipc::browser_cli::send_browser_cli_request_for_test(
+                    request,
+                    &self.endpoint,
+                    self.auth.clone(),
+                )
+                .await
+                .map_err(|error| error.to_string())
             }
 
             async fn agent(&self, _request: AgentRequest) -> Result<AgentResponse, String> {
@@ -1101,15 +1328,23 @@ mod tests {
         fn pair(state: &mut AuthorityState) -> ControllerId {
             let now = Instant::now();
             let id = ControllerId::generate();
-            let pairing = state.request_pairing(id, "mcp-policy", SECRET, now).expect("pairing request");
-            state.resolve(pairing, ApprovalResolution::ApproveOnce, now).expect("pairing approved");
+            let pairing = state
+                .request_pairing(id, "mcp-policy", SECRET, now)
+                .expect("pairing request");
+            state
+                .resolve(pairing, ApprovalResolution::ApproveOnce, now)
+                .expect("pairing approved");
             id
         }
 
         fn grant_interact(state: &mut AuthorityState, id: ControllerId) {
             let now = Instant::now();
-            let grant = state.request_origin_grant(id, ORIGIN, &[GrantScope::Interact], now).expect("grant request");
-            state.resolve(grant, ApprovalResolution::ApproveOnce, now).expect("grant approved");
+            let grant = state
+                .request_origin_grant(id, ORIGIN, &[GrantScope::Interact], now)
+                .expect("grant request");
+            state
+                .resolve(grant, ApprovalResolution::ApproveOnce, now)
+                .expect("grant approved");
         }
 
         fn tool_code(response: &Value) -> Option<&str> {
@@ -1136,24 +1371,46 @@ mod tests {
                 .expect("register session");
             let temp_dir = tempfile::tempdir().expect("tempdir");
             let endpoint = temp_dir.path().join("browser.sock");
-            crate::ipc::browser_cli::start_browser_cli_server_for_test(app.handle().clone(), Arc::clone(&manager), &endpoint)
-                .expect("start browser CLI server");
+            crate::ipc::browser_cli::start_browser_cli_server_for_test(
+                app.handle().clone(),
+                Arc::clone(&manager),
+                &endpoint,
+            )
+            .expect("start browser CLI server");
 
             let id = with_state_for_test(pair);
             let controller = ServerTransport {
                 endpoint,
-                auth: Some(ControllerAuth { id: id.to_string(), secret: SECRET.into() }),
+                auth: Some(ControllerAuth {
+                    id: id.to_string(),
+                    secret: SECRET.into(),
+                }),
             };
             let tab = session.browser_id;
 
             // Policy runs: a paired controller without a grant sees no tabs and may not observe.
             let listed = exchange(&controller, call(1, "browser_list", json!({}))).await;
             assert_eq!(listed["result"]["isError"], false, "{listed}");
-            let sessions = listed["result"]["structuredContent"]["sessions"].as_array().expect("sessions");
-            assert!(sessions.iter().all(|summary| summary["browserId"] != json!(tab)), "{listed}");
-            let observed = exchange(&controller, call(2, "browser_snapshot", json!({ "tab_id": tab }))).await;
+            let sessions = listed["result"]["structuredContent"]["sessions"]
+                .as_array()
+                .expect("sessions");
+            assert!(
+                sessions
+                    .iter()
+                    .all(|summary| summary["browserId"] != json!(tab)),
+                "{listed}"
+            );
+            let observed = exchange(
+                &controller,
+                call(2, "browser_snapshot", json!({ "tab_id": tab })),
+            )
+            .await;
             assert_eq!(observed["result"]["isError"], true, "{observed}");
-            assert_eq!(tool_code(&observed), Some("BROWSER_FORBIDDEN"), "{observed}");
+            assert_eq!(
+                tool_code(&observed),
+                Some("BROWSER_FORBIDDEN"),
+                "{observed}"
+            );
 
             // With an interact grant the act is admitted; it then fails at the page (the ref
             // was never observed), not at the authority.
@@ -1162,17 +1419,31 @@ mod tests {
             let act = json!({ "tab_id": tab, "generation": generation, "action": { "kind": "click", "ref": "d1.1" } });
             let admitted = exchange(&controller, call(3, "browser_act", act.clone())).await;
             let admitted_code = tool_code(&admitted);
-            for refusal in ["BROWSER_CONTROLLER_REVOKED", "BROWSER_FORBIDDEN", "BROWSER_CONTROLLER_PAIRING_REQUIRED"] {
+            for refusal in [
+                "BROWSER_CONTROLLER_REVOKED",
+                "BROWSER_FORBIDDEN",
+                "BROWSER_CONTROLLER_PAIRING_REQUIRED",
+            ] {
                 assert_ne!(admitted_code, Some(refusal), "{admitted}");
             }
 
             // Revoked: every call, act included, is refused by the authority.
-            assert!(with_state_for_test(|state| state.revoke(&id, Instant::now())));
+            assert!(with_state_for_test(
+                |state| state.revoke(&id, Instant::now())
+            ));
             let revoked = exchange(&controller, call(4, "browser_act", act)).await;
             assert_eq!(revoked["result"]["isError"], true, "{revoked}");
-            assert_eq!(tool_code(&revoked), Some("BROWSER_CONTROLLER_REVOKED"), "{revoked}");
+            assert_eq!(
+                tool_code(&revoked),
+                Some("BROWSER_CONTROLLER_REVOKED"),
+                "{revoked}"
+            );
             let revoked_list = exchange(&controller, call(5, "browser_list", json!({}))).await;
-            assert_eq!(tool_code(&revoked_list), Some("BROWSER_CONTROLLER_REVOKED"), "{revoked_list}");
+            assert_eq!(
+                tool_code(&revoked_list),
+                Some("BROWSER_CONTROLLER_REVOKED"),
+                "{revoked_list}"
+            );
         }
     }
 }

@@ -122,10 +122,7 @@ esac"#,
     );
     assert!(items.len() >= 2, "{items:?}");
     let log = std::fs::read_to_string(&calls).unwrap();
-    for call in [
-        "imsg watch --json",
-        "imsg chats",
-    ] {
+    for call in ["imsg watch --json", "imsg chats"] {
         assert!(log.contains(call), "{call} not run: {log}");
     }
     let decided: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbox_decisions")

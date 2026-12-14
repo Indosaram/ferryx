@@ -343,12 +343,7 @@ pub async fn cmd_layout_put(
     tabs: Vec<crate::remote::machine_protocol::SharedTab>,
 ) -> Result<crate::remote::machine_protocol::LayoutPutOutcome, IpcError> {
     daemon_client
-        .layout_put(
-            &workspace_id,
-            worktree_key.as_deref(),
-            base_revision,
-            tabs,
-        )
+        .layout_put(&workspace_id, worktree_key.as_deref(), base_revision, tabs)
         .await
 }
 

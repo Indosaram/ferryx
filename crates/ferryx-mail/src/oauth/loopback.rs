@@ -175,7 +175,9 @@ fn run_callback_listener(
     expected_state: String,
 ) {
     let result = match &listener {
-        LoopbackListenerHandle::Owned(listener) => accept_and_complete_owned(listener, &expected_state),
+        LoopbackListenerHandle::Owned(listener) => {
+            accept_and_complete_owned(listener, &expected_state)
+        }
         #[cfg(target_os = "linux")]
         LoopbackListenerHandle::Shared(listener) => accept_and_complete(listener, &expected_state),
     };
@@ -269,19 +271,23 @@ fn accept_and_complete(listener: &TcpListener, expected_state: &str) -> Result<S
                 return finish_oauth_request(stream, &request, expected_state);
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                return Err(MailFfiError::OAuth("dispatch channel disconnected".to_string()));
+                return Err(MailFfiError::OAuth(
+                    "dispatch channel disconnected".to_string(),
+                ));
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
 
         match listener.accept() {
             Ok((mut stream, _)) => {
-                stream
-                    .set_nonblocking(false)
-                    .map_err(|e| MailFfiError::OAuth(format!("failed to set stream blocking: {e}")))?;
+                stream.set_nonblocking(false).map_err(|e| {
+                    MailFfiError::OAuth(format!("failed to set stream blocking: {e}"))
+                })?;
                 stream
                     .set_read_timeout(Some(CONNECTION_READ_TIMEOUT))
-                    .map_err(|e| MailFfiError::OAuth(format!("callback set_read_timeout failed: {e}")))?;
+                    .map_err(|e| {
+                        MailFfiError::OAuth(format!("callback set_read_timeout failed: {e}"))
+                    })?;
 
                 let request = match read_http_request(&mut stream) {
                     Ok(request) => request,
@@ -343,12 +349,14 @@ fn accept_and_complete_owned(listener: &TcpListener, expected_state: &str) -> Re
 
         match listener.accept() {
             Ok((mut stream, _)) => {
-                stream
-                    .set_nonblocking(false)
-                    .map_err(|e| MailFfiError::OAuth(format!("failed to set stream blocking: {e}")))?;
+                stream.set_nonblocking(false).map_err(|e| {
+                    MailFfiError::OAuth(format!("failed to set stream blocking: {e}"))
+                })?;
                 stream
                     .set_read_timeout(Some(CONNECTION_READ_TIMEOUT))
-                    .map_err(|e| MailFfiError::OAuth(format!("callback set_read_timeout failed: {e}")))?;
+                    .map_err(|e| {
+                        MailFfiError::OAuth(format!("callback set_read_timeout failed: {e}"))
+                    })?;
 
                 let request = match read_http_request(&mut stream) {
                     Ok(request) => request,
@@ -529,7 +537,9 @@ fn read_http_request<R: std::io::Read>(reader: &mut R) -> Result<String> {
         }
         data.extend_from_slice(&buf[..n]);
         let scan_start = data.len().saturating_sub(n + 3);
-        if data[scan_start..].windows(4).any(|w| w == b"\r\n\r\n") || data.len() >= MAX_REQUEST_BYTES {
+        if data[scan_start..].windows(4).any(|w| w == b"\r\n\r\n")
+            || data.len() >= MAX_REQUEST_BYTES
+        {
             break;
         }
     }

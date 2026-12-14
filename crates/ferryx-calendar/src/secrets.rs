@@ -78,7 +78,9 @@ impl FileSecretStore {
                 .chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | ':'));
         if !safe {
-            return Err(CalendarError::Invalid(format!("`{account}` is not a valid secret account")));
+            return Err(CalendarError::Invalid(format!(
+                "`{account}` is not a valid secret account"
+            )));
         }
         Ok(self.dir.join(account.replace(':', "_")))
     }
@@ -150,13 +152,17 @@ mod tests {
 
     #[test]
     fn file_secrets_round_trip_privately_and_refuse_odd_accounts() {
-        let dir = std::env::temp_dir().join(format!("ferryx-calendar-secrets-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-calendar-secrets-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = FileSecretStore::new(&dir);
         assert_eq!(store.load("calendar:google-1").unwrap(), None);
         store.store("calendar:google-1", b"tok").unwrap();
         store.store("calendar:google-1", b"tok2").unwrap();
-        assert_eq!(store.load("calendar:google-1").unwrap().as_deref(), Some(&b"tok2"[..]));
+        assert_eq!(
+            store.load("calendar:google-1").unwrap().as_deref(),
+            Some(&b"tok2"[..])
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

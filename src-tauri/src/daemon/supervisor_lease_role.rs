@@ -236,14 +236,26 @@ pub enum Event {
     RelayUnreachableAtBoot,
     /// A relay control session is up; `lease_capable` = it advertised
     /// `supervisorLeaseV1`.
-    SessionOpened { lease_capable: bool },
+    SessionOpened {
+        lease_capable: bool,
+    },
     SessionClosed,
-    AcquireAck { sent_at: Now, ack: LeaseAck },
-    RenewAck { sent_at: Now, ack: LeaseAck },
+    AcquireAck {
+        sent_at: Now,
+        ack: LeaseAck,
+    },
+    RenewAck {
+        sent_at: Now,
+        ack: LeaseAck,
+    },
     /// Answer to an [`Action::SendQuery`].
-    QueryAck { ack: LeaseAck },
+    QueryAck {
+        ack: LeaseAck,
+    },
     Tick,
-    AcquireRequested { force: bool },
+    AcquireRequested {
+        force: bool,
+    },
     ReleaseRequested,
     /// The relay acknowledged a release the client sent itself (a move's
     /// `reserved_for` release): the role effect of [`Event::ReleaseRequested`]
@@ -268,10 +280,18 @@ pub enum StandDownReason {
 pub enum Action {
     StartHub,
     /// Stop the hub; this is the stand-down event.
-    StopHub { reason: StandDownReason },
-    SendAcquire { force: bool },
-    SendRenew { fence: u64 },
-    SendRelease { fence: u64 },
+    StopHub {
+        reason: StandDownReason,
+    },
+    SendAcquire {
+        force: bool,
+    },
+    SendRenew {
+        fence: u64,
+    },
+    SendRelease {
+        fence: u64,
+    },
     /// Ask the relay who holds the lease (auto-acquire paused after a release).
     SendQuery,
     Persist(PersistedLease),
@@ -382,16 +402,19 @@ impl RoleMachine {
     ) -> (Self, Vec<Action>) {
         let snapshot = persisted.unwrap_or_default();
         let leased = account_bound && snapshot.lease_capable;
-        let held_fence = (leased
-            && snapshot.last_role == LastRole::Holder
-            && snapshot.last_fence > 0)
-            .then_some(snapshot.last_fence);
+        let held_fence =
+            (leased && snapshot.last_role == LastRole::Holder && snapshot.last_fence > 0)
+                .then_some(snapshot.last_fence);
         let role = if leased {
             Role::standby_unknown()
         } else {
             Role::Holder { fence: 0 }
         };
-        let actions = if leased { Vec::new() } else { vec![Action::StartHub] };
+        let actions = if leased {
+            Vec::new()
+        } else {
+            vec![Action::StartHub]
+        };
         let machine = Self {
             cfg,
             self_machine_id: self_machine_id.into(),
@@ -513,12 +536,14 @@ impl RoleMachine {
     /// Provisional. `None` when only an event (a session, an ack, a command) changes anything.
     /// A wall-clock deadline or jump has no monotonic instant; the caller bounds its sleep.
     pub fn next_tick_at(&self) -> Option<Instant> {
-        let attempt = (self.leased() && !matches!(self.role, Role::Unleased { .. }) && self.can_send())
-            .then(|| self.next_attempt.unwrap_or(self.last_obs.mono));
+        let attempt =
+            (self.leased() && !matches!(self.role, Role::Unleased { .. }) && self.can_send())
+                .then(|| self.next_attempt.unwrap_or(self.last_obs.mono));
         let expiry = match self.role {
-            Role::Holder { fence } if fence > 0 => {
-                Some(self.deadline.map_or(self.last_obs.mono, |deadline| deadline.mono))
-            }
+            Role::Holder { fence } if fence > 0 => Some(
+                self.deadline
+                    .map_or(self.last_obs.mono, |deadline| deadline.mono),
+            ),
             Role::Provisional => self.provisional_until,
             _ => None,
         };
@@ -604,11 +629,17 @@ impl RoleMachine {
             Role::Holder { fence } if fence > 0 => {
                 self.deadline.is_none_or(|deadline| passed(deadline, now))
             }
-            Role::Provisional => self.provisional_until.is_some_and(|until| now.mono >= until),
+            Role::Provisional => self
+                .provisional_until
+                .is_some_and(|until| now.mono >= until),
             _ => false,
         };
         if expired {
-            self.stand_down(Role::standby_unknown(), StandDownReason::DeadlineReached, out);
+            self.stand_down(
+                Role::standby_unknown(),
+                StandDownReason::DeadlineReached,
+                out,
+            );
         }
     }
 
@@ -672,7 +703,14 @@ impl RoleMachine {
 
     /// `renew`: the ack answers a renew. A renew carries the fence held before a release, so
     /// one sent at the release instant or earlier is stale.
-    fn on_ack(&mut self, sent_at: Now, ack: LeaseAck, renew: bool, now: Now, out: &mut Vec<Action>) {
+    fn on_ack(
+        &mut self,
+        sent_at: Now,
+        ack: LeaseAck,
+        renew: bool,
+        now: Now,
+        out: &mut Vec<Action>,
+    ) {
         if !self.leased() || matches!(self.role, Role::Unleased { .. }) {
             return;
         }
@@ -682,8 +720,7 @@ impl RoleMachine {
                 fence,
                 account_machine_count,
             } => {
-                let released_renew =
-                    renew && self.released_at.is_some_and(|at| sent_at.mono <= at);
+                let released_renew = renew && self.released_at.is_some_and(|at| sent_at.mono <= at);
                 if stale(self.released_at) || released_renew {
                     return;
                 }
@@ -791,7 +828,9 @@ impl RoleMachine {
                 _ => return,
             };
             if holder == self.self_machine_id
-                || self.released_fence.is_some_and(|released| fence <= released)
+                || self
+                    .released_fence
+                    .is_some_and(|released| fence <= released)
             {
                 return;
             }
@@ -801,7 +840,8 @@ impl RoleMachine {
             let snapshot = PersistedLease {
                 last_role: LastRole::Standby,
                 last_fence: fence,
-                account_machine_count: account_machine_count.or(self.snapshot.account_machine_count),
+                account_machine_count: account_machine_count
+                    .or(self.snapshot.account_machine_count),
                 holder_machine_id: named.clone(),
                 lease_capable: true,
             };
@@ -839,7 +879,11 @@ impl RoleMachine {
                 };
                 self.set_snapshot(snapshot, out);
             }
-            LeaseAck::Released { .. } | LeaseAck::Refused { holder_machine_id: None, .. } => {
+            LeaseAck::Released { .. }
+            | LeaseAck::Refused {
+                holder_machine_id: None,
+                ..
+            } => {
                 let snapshot = PersistedLease {
                     last_role: LastRole::Standby,
                     holder_machine_id: None,
@@ -869,7 +913,10 @@ impl RoleMachine {
         // A renew (or acquire) queued in this same burst, e.g. by a clock jump observed just
         // before the release, must not go out after it and re-grant the released fence.
         out.retain(|action| {
-            !matches!(action, Action::SendRenew { .. } | Action::SendAcquire { .. } | Action::SendQuery)
+            !matches!(
+                action,
+                Action::SendRenew { .. } | Action::SendAcquire { .. } | Action::SendQuery
+            )
         });
         let held = self.held_fence.take();
         self.released_fence = Some(held.unwrap_or(self.snapshot.last_fence));
@@ -984,7 +1031,12 @@ mod tests {
             clock.at(0),
         );
         assert!(out.is_empty());
-        let open = m.handle(Event::SessionOpened { lease_capable: true }, clock.at(0));
+        let open = m.handle(
+            Event::SessionOpened {
+                lease_capable: true,
+            },
+            clock.at(0),
+        );
         assert_eq!(open, vec![Action::SendAcquire { force: false }]);
         m
     }
@@ -1011,7 +1063,12 @@ mod tests {
             RoleMachine::new(RoleConfig::default(), "mach-a", false, None, clock.at(0));
         assert_eq!(out, vec![Action::StartHub]);
         assert_eq!(m.fence(), Some(0));
-        let opened = m.handle(Event::SessionOpened { lease_capable: true }, clock.at(1));
+        let opened = m.handle(
+            Event::SessionOpened {
+                lease_capable: true,
+            },
+            clock.at(1),
+        );
         assert!(opened.is_empty());
         assert!(m.handle(Event::Tick, clock.at(10_000)).is_empty());
         assert!(m.is_holder_now(clock.skewed(10_000, 99_999)));
@@ -1022,15 +1079,32 @@ mod tests {
         let clock = Clock::new();
         let (selfhost, _) =
             RoleMachine::new(RoleConfig::default(), "mach-a", false, None, clock.at(0));
-        assert_eq!(selfhost.next_tick_at(), None, "an unleased hub has nothing timed");
+        assert_eq!(
+            selfhost.next_tick_at(),
+            None,
+            "an unleased hub has nothing timed"
+        );
         let mut m = holder(&clock);
-        assert_eq!(m.next_tick_at(), Some(clock.at(lease::RENEW_SECS).mono), "the renew comes first");
+        assert_eq!(
+            m.next_tick_at(),
+            Some(clock.at(lease::RENEW_SECS).mono),
+            "the renew comes first"
+        );
         // Without a session no renew can go out: only the grant's deadline is timed.
         m.handle(Event::SessionClosed, clock.at(1));
         assert_eq!(m.next_tick_at(), Some(clock.at(TTL_LESS_MARGIN).mono));
         let out = m.handle(Event::Tick, clock.at(TTL_LESS_MARGIN));
-        assert!(has(&out, &Action::StopHub { reason: StandDownReason::DeadlineReached }));
-        assert_eq!(m.next_tick_at(), None, "a standby without a session waits for events");
+        assert!(has(
+            &out,
+            &Action::StopHub {
+                reason: StandDownReason::DeadlineReached
+            }
+        ));
+        assert_eq!(
+            m.next_tick_at(),
+            None,
+            "a standby without a session waits for events"
+        );
     }
 
     #[test]
@@ -1039,7 +1113,12 @@ mod tests {
         let (mut m, out) =
             RoleMachine::new(RoleConfig::default(), "mach-a", true, None, clock.at(0));
         assert_eq!(out, vec![Action::StartHub]);
-        let opened = m.handle(Event::SessionOpened { lease_capable: false }, clock.at(1));
+        let opened = m.handle(
+            Event::SessionOpened {
+                lease_capable: false,
+            },
+            clock.at(1),
+        );
         assert!(opened.is_empty());
         assert!(m.handle(Event::Tick, clock.at(500)).is_empty());
         assert_eq!(m.role(), &Role::Holder { fence: 0 });
@@ -1049,9 +1128,13 @@ mod tests {
     #[test]
     fn first_capability_latches_and_acquires_without_stopping_the_hub() {
         let clock = Clock::new();
-        let (mut m, _) =
-            RoleMachine::new(RoleConfig::default(), "mach-a", true, None, clock.at(0));
-        let out = m.handle(Event::SessionOpened { lease_capable: true }, clock.at(1));
+        let (mut m, _) = RoleMachine::new(RoleConfig::default(), "mach-a", true, None, clock.at(0));
+        let out = m.handle(
+            Event::SessionOpened {
+                lease_capable: true,
+            },
+            clock.at(1),
+        );
         assert_eq!(out.len(), 2);
         assert!(matches!(&out[0], Action::Persist(p) if p.lease_capable));
         assert_eq!(out[1], Action::SendAcquire { force: false });
@@ -1287,7 +1370,12 @@ mod tests {
         let clock = Clock::new();
         let mut m = holder(&clock);
         m.handle(Event::SessionClosed, clock.at(5));
-        let out = m.handle(Event::SessionOpened { lease_capable: false }, clock.at(6));
+        let out = m.handle(
+            Event::SessionOpened {
+                lease_capable: false,
+            },
+            clock.at(6),
+        );
         assert_eq!(
             out,
             vec![Action::StopHub {
@@ -1317,7 +1405,12 @@ mod tests {
             clock.at(0),
         );
         assert!(out.is_empty());
-        let opened = m.handle(Event::SessionOpened { lease_capable: false }, clock.at(0));
+        let opened = m.handle(
+            Event::SessionOpened {
+                lease_capable: false,
+            },
+            clock.at(0),
+        );
         assert!(opened.is_empty());
         assert!(matches!(m.role(), Role::Unleased { .. }));
     }
@@ -1350,7 +1443,12 @@ mod tests {
         let clock = Clock::new();
         let mut m = holder(&clock);
         m.handle(Event::SessionClosed, clock.at(1));
-        m.handle(Event::SessionOpened { lease_capable: false }, clock.at(2));
+        m.handle(
+            Event::SessionOpened {
+                lease_capable: false,
+            },
+            clock.at(2),
+        );
         let out = m.handle(Event::CapabilityReset, clock.at(3));
         assert!(matches!(&out[0], Action::Persist(p) if !p.lease_capable));
         assert!(has(&out, &Action::StartHub));
@@ -1378,7 +1476,12 @@ mod tests {
         assert!(!m.is_holder_now(clock.at(1)));
         // A later capable session renews the persisted fence first.
         assert_eq!(
-            m.handle(Event::SessionOpened { lease_capable: true }, clock.at(50)),
+            m.handle(
+                Event::SessionOpened {
+                    lease_capable: true
+                },
+                clock.at(50)
+            ),
             vec![Action::SendRenew { fence: 5 }]
         );
     }
@@ -1398,7 +1501,9 @@ mod tests {
                 Some(persisted.clone()),
                 clock.at(0),
             );
-            assert!(m.handle(Event::RelayUnreachableAtBoot, clock.at(1)).is_empty());
+            assert!(m
+                .handle(Event::RelayUnreachableAtBoot, clock.at(1))
+                .is_empty());
             assert_eq!(m.role(), &Role::standby_unknown(), "{persisted:?}");
         }
     }
@@ -1406,7 +1511,10 @@ mod tests {
     #[test]
     fn only_account_less_unlatched_boots_skip_the_lease() {
         assert!(!boot_requires_lease(false, None));
-        assert!(!boot_requires_lease(false, Some(&PersistedLease::default())));
+        assert!(!boot_requires_lease(
+            false,
+            Some(&PersistedLease::default())
+        ));
         assert!(boot_requires_lease(true, None));
         assert!(boot_requires_lease(
             false,
@@ -1446,7 +1554,12 @@ mod tests {
         assert!(m.is_holder_now(clock.at(59)));
         assert!(!m.is_holder_now(clock.at(60)));
         assert_eq!(
-            m.handle(Event::SessionOpened { lease_capable: true }, clock.at(1)),
+            m.handle(
+                Event::SessionOpened {
+                    lease_capable: true
+                },
+                clock.at(1)
+            ),
             vec![Action::SendRenew { fence: 5 }]
         );
     }
@@ -1487,7 +1600,10 @@ mod tests {
                 reason: StandDownReason::Released
             }
         );
-        assert_eq!(m.handle(Event::Tick, clock.at(100)), vec![Action::SendQuery]);
+        assert_eq!(
+            m.handle(Event::Tick, clock.at(100)),
+            vec![Action::SendQuery]
+        );
         // A grant for a request sent before the release is ignored.
         let late = m.handle(
             Event::RenewAck {
@@ -1513,7 +1629,8 @@ mod tests {
         let at = clock.skewed(5, 5 + 3600);
         let out = m.handle(Event::ReleaseRequested, at);
         assert!(
-            !out.iter().any(|a| matches!(a, Action::SendRenew { .. } | Action::SendAcquire { .. })),
+            !out.iter()
+                .any(|a| matches!(a, Action::SendRenew { .. } | Action::SendAcquire { .. })),
             "{out:?}"
         );
         assert!(has(&out, &Action::SendRelease { fence: 5 }));
@@ -1551,7 +1668,12 @@ mod tests {
         // The relay is reachable: the renew of the persisted fence goes unanswered.
         let opened_at = 10_001;
         assert_eq!(
-            m.handle(Event::SessionOpened { lease_capable: true }, clock.at(opened_at)),
+            m.handle(
+                Event::SessionOpened {
+                    lease_capable: true
+                },
+                clock.at(opened_at)
+            ),
             vec![Action::SendRenew { fence: 5 }]
         );
         assert!(m.may_act_now(clock.at(opened_at + valid - 1)));
@@ -1559,12 +1681,20 @@ mod tests {
         for t in opened_at + 1..=opened_at + valid {
             stopped.extend(m.handle(Event::Tick, clock.at(t)));
         }
-        assert!(has(&stopped, &Action::StopHub { reason: StandDownReason::DeadlineReached }));
+        assert!(has(
+            &stopped,
+            &Action::StopHub {
+                reason: StandDownReason::DeadlineReached
+            }
+        ));
         assert_eq!(m.role(), &Role::standby_unknown());
         assert!(!m.may_act_now(clock.at(opened_at + valid)));
         // From here the normal way: a grant makes it holder again.
         let out = m.handle(
-            Event::RenewAck { sent_at: clock.at(opened_at + valid), ack: granted(5) },
+            Event::RenewAck {
+                sent_at: clock.at(opened_at + valid),
+                ack: granted(5),
+            },
             clock.at(opened_at + valid),
         );
         assert!(has(&out, &Action::StartHub));
@@ -1583,12 +1713,27 @@ mod tests {
             clock.at(0),
         );
         m.handle(Event::RelayUnreachableAtBoot, clock.at(1));
-        m.handle(Event::SessionOpened { lease_capable: true }, clock.at(10));
+        m.handle(
+            Event::SessionOpened {
+                lease_capable: true,
+            },
+            clock.at(10),
+        );
         m.handle(Event::SessionClosed, clock.at(50));
-        m.handle(Event::SessionOpened { lease_capable: true }, clock.at(60));
+        m.handle(
+            Event::SessionOpened {
+                lease_capable: true,
+            },
+            clock.at(60),
+        );
         // Counted from the first reachable session, not restarted by the reconnect.
         let out = m.handle(Event::Tick, clock.at(10 + valid));
-        assert!(has(&out, &Action::StopHub { reason: StandDownReason::DeadlineReached }));
+        assert!(has(
+            &out,
+            &Action::StopHub {
+                reason: StandDownReason::DeadlineReached
+            }
+        ));
         assert_eq!(m.role(), &Role::standby_unknown());
     }
 
@@ -1597,11 +1742,16 @@ mod tests {
         let clock = Clock::new();
         let mut m = holder(&clock);
         assert_eq!(m.releasable_fence(clock.at(1)), Some(5));
-        assert_eq!(m.releasable_fence(clock.at(TTL_LESS_MARGIN)), None, "past the deadline");
+        assert_eq!(
+            m.releasable_fence(clock.at(TTL_LESS_MARGIN)),
+            None,
+            "past the deadline"
+        );
         m.handle(Event::SessionClosed, clock.at(2));
         assert_eq!(m.releasable_fence(clock.at(2)), None, "no session");
         assert_eq!(m.role(), &Role::Holder { fence: 5 });
-        let (selfhost, _) = RoleMachine::new(RoleConfig::default(), "mach-a", false, None, clock.at(0));
+        let (selfhost, _) =
+            RoleMachine::new(RoleConfig::default(), "mach-a", false, None, clock.at(0));
         assert_eq!(selfhost.releasable_fence(clock.at(1)), None, "unleased");
     }
 
@@ -1611,11 +1761,19 @@ mod tests {
         let mut m = holder(&clock);
         let out = m.handle(Event::ReleaseAcknowledged, clock.at(5));
         assert!(!out.iter().any(|a| matches!(a, Action::SendRelease { .. })));
-        assert!(has(&out, &Action::StopHub { reason: StandDownReason::Released }));
+        assert!(has(
+            &out,
+            &Action::StopHub {
+                reason: StandDownReason::Released
+            }
+        ));
         assert_eq!(m.role(), &Role::standby_unknown());
         assert_eq!(m.snapshot().last_role, LastRole::Standby);
         // Auto-acquire paused, as for any release: the cadence only asks who holds the lease.
-        assert_eq!(m.handle(Event::Tick, clock.at(100)), vec![Action::SendQuery]);
+        assert_eq!(
+            m.handle(Event::Tick, clock.at(100)),
+            vec![Action::SendQuery]
+        );
     }
 
     fn held_by(machine: &str, fence: u64) -> LeaseAck {
@@ -1633,9 +1791,19 @@ mod tests {
         let clock = Clock::new();
         let mut m = holder(&clock);
         m.handle(Event::ReleaseAcknowledged, clock.at(5));
-        assert_eq!(m.handle(Event::Tick, clock.at(100)), vec![Action::SendQuery]);
-        let out = m.handle(Event::QueryAck { ack: held_by("mach-b", 6) }, clock.at(100));
-        assert!(!out.iter().any(|a| matches!(a, Action::StopHub { .. } | Action::StartHub)));
+        assert_eq!(
+            m.handle(Event::Tick, clock.at(100)),
+            vec![Action::SendQuery]
+        );
+        let out = m.handle(
+            Event::QueryAck {
+                ack: held_by("mach-b", 6),
+            },
+            clock.at(100),
+        );
+        assert!(!out
+            .iter()
+            .any(|a| matches!(a, Action::StopHub { .. } | Action::StartHub)));
         assert_eq!(
             m.role(),
             &Role::Standby {
@@ -1646,7 +1814,10 @@ mod tests {
         );
         assert_eq!(m.snapshot().holder_machine_id.as_deref(), Some("mach-b"));
         assert_eq!(m.snapshot().last_fence, 6);
-        assert_eq!(m.handle(Event::Tick, clock.at(120)), vec![Action::SendAcquire { force: false }]);
+        assert_eq!(
+            m.handle(Event::Tick, clock.at(120)),
+            vec![Action::SendAcquire { force: false }]
+        );
     }
 
     #[test]
@@ -1657,18 +1828,31 @@ mod tests {
         for ack in [
             released_by("mach-a", 5),
             released_by("mach-b", 5),
-            LeaseAck::Released { holder_machine_id: None, fence: None },
+            LeaseAck::Released {
+                holder_machine_id: None,
+                fence: None,
+            },
             held_by("mach-b", 5),
             held_by("mach-a", 6),
         ] {
-            assert!(m.handle(Event::QueryAck { ack: ack.clone() }, clock.at(100)).is_empty(), "{ack:?}");
+            assert!(
+                m.handle(Event::QueryAck { ack: ack.clone() }, clock.at(100))
+                    .is_empty(),
+                "{ack:?}"
+            );
             assert_eq!(m.role(), &Role::standby_unknown(), "{ack:?}");
         }
-        assert_eq!(m.handle(Event::Tick, clock.at(100)), vec![Action::SendQuery]);
+        assert_eq!(
+            m.handle(Event::Tick, clock.at(100)),
+            vec![Action::SendQuery]
+        );
     }
 
     fn released_by(machine: &str, fence: u64) -> LeaseAck {
-        LeaseAck::Released { holder_machine_id: Some(machine.into()), fence: Some(fence) }
+        LeaseAck::Released {
+            holder_machine_id: Some(machine.into()),
+            fence: Some(fence),
+        }
     }
 
     /// A failed move: the target took the reservation (fence 6) and released it back. The old
@@ -1678,12 +1862,22 @@ mod tests {
         let clock = Clock::new();
         let mut m = holder(&clock);
         m.handle(Event::ReleaseAcknowledged, clock.at(5));
-        let out = m.handle(Event::QueryAck { ack: released_by("mach-b", 6) }, clock.at(100));
-        assert!(!out.iter().any(|a| matches!(a, Action::StopHub { .. } | Action::StartHub)));
+        let out = m.handle(
+            Event::QueryAck {
+                ack: released_by("mach-b", 6),
+            },
+            clock.at(100),
+        );
+        assert!(!out
+            .iter()
+            .any(|a| matches!(a, Action::StopHub { .. } | Action::StartHub)));
         assert_eq!(m.role(), &Role::standby_unknown());
         assert_eq!(m.snapshot().holder_machine_id, None);
         assert_eq!(m.snapshot().last_fence, 6);
-        assert_eq!(m.handle(Event::Tick, clock.at(120)), vec![Action::SendAcquire { force: false }]);
+        assert_eq!(
+            m.handle(Event::Tick, clock.at(120)),
+            vec![Action::SendAcquire { force: false }]
+        );
     }
 
     #[test]
@@ -1696,11 +1890,24 @@ mod tests {
             holder_machine_id: None,
             lease_capable: true,
         };
-        let (mut m, _) = RoleMachine::new(RoleConfig::default(), "mach-a", true, Some(persisted), clock.at(0));
+        let (mut m, _) = RoleMachine::new(
+            RoleConfig::default(),
+            "mach-a",
+            true,
+            Some(persisted),
+            clock.at(0),
+        );
         assert_eq!(m.role(), &Role::standby_unknown());
 
-        let out = m.handle(Event::QueryAck { ack: held_by("mach-b", 4) }, clock.at(5));
-        assert!(!out.iter().any(|a| matches!(a, Action::StartHub | Action::StopHub { .. })));
+        let out = m.handle(
+            Event::QueryAck {
+                ack: held_by("mach-b", 4),
+            },
+            clock.at(5),
+        );
+        assert!(!out
+            .iter()
+            .any(|a| matches!(a, Action::StartHub | Action::StopHub { .. })));
         assert_eq!(
             m.role(),
             &Role::Standby {
@@ -1712,7 +1919,12 @@ mod tests {
         assert_eq!(m.snapshot().holder_machine_id.as_deref(), Some("mach-b"));
 
         let cleared = m.handle(
-            Event::QueryAck { ack: LeaseAck::Released { holder_machine_id: None, fence: None } },
+            Event::QueryAck {
+                ack: LeaseAck::Released {
+                    holder_machine_id: None,
+                    fence: None,
+                },
+            },
             clock.at(10),
         );
         assert!(!cleared.iter().any(|a| matches!(a, Action::StartHub)));
@@ -1801,6 +2013,9 @@ mod tests {
         assert!(!parsed.lease_capable);
         let lease = latched(LastRole::Standby, 3, Some(2));
         let text = serde_json::to_string(&lease).unwrap();
-        assert_eq!(serde_json::from_str::<PersistedLease>(&text).unwrap(), lease);
+        assert_eq!(
+            serde_json::from_str::<PersistedLease>(&text).unwrap(),
+            lease
+        );
     }
 }

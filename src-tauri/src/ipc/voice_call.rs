@@ -30,7 +30,12 @@ fn refusal(code: &str, message: impl Into<String>) -> IpcError {
 ///
 /// Kept as a pure function of the settings' flags so the three reasons are testable without a
 /// provider, and so the Discord wording in `VoiceSettings::unavailable_reason` is never shown here.
-fn unavailability(built: bool, enabled: bool, has_stt: bool, has_codex: bool) -> Option<&'static str> {
+fn unavailability(
+    built: bool,
+    enabled: bool,
+    has_stt: bool,
+    has_codex: bool,
+) -> Option<&'static str> {
     if !built {
         return Some("This build has no speech support. Type the request instead.");
     }
@@ -54,7 +59,9 @@ fn speak_unavailability(built: bool, enabled: bool, has_codex: bool) -> Option<&
         return Some("Voice is switched off. Set OMON_VOICE_ENABLED=1 to talk to the supervisor.");
     }
     if !has_codex {
-        return Some("Spoken replies use the realtime voice on your Codex sign-in. Run `codex login`.");
+        return Some(
+            "Spoken replies use the realtime voice on your Codex sign-in. Run `codex login`.",
+        );
     }
     None
 }
@@ -86,17 +93,17 @@ fn decode_wav(wav_base64: &str) -> Result<Vec<u8>, IpcError> {
     if wav_base64.len() > MAX_WAV_BYTES / 3 * 4 + 4 {
         return Err(refusal(
             INPUT_INVALID,
-            format!("The recording is larger than {} MiB.", MAX_WAV_BYTES / (1024 * 1024)),
+            format!(
+                "The recording is larger than {} MiB.",
+                MAX_WAV_BYTES / (1024 * 1024)
+            ),
         ));
     }
     let bytes = STANDARD
         .decode(wav_base64.as_bytes())
         .map_err(|_| refusal(INPUT_INVALID, "The recording was not valid base64."))?;
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err(refusal(
-            INPUT_INVALID,
-            "The recording was not a WAV file.",
-        ));
+        return Err(refusal(INPUT_INVALID, "The recording was not a WAV file."));
     }
     Ok(bytes)
 }
@@ -164,7 +171,11 @@ mod live {
             "a real clip is expected, got {} base64 bytes",
             spoken.audio_base64.len()
         );
-        assert!(spoken.duration_ms > 500, "clip was {} ms", spoken.duration_ms);
+        assert!(
+            spoken.duration_ms > 500,
+            "clip was {} ms",
+            spoken.duration_ms
+        );
 
         let heard = cmd_voice_call_transcribe(spoken.audio_base64.clone())
             .await
@@ -181,11 +192,8 @@ mod live {
 pub fn cmd_voice_call_status() -> VoiceCallStatus {
     let settings = settings();
     let codex = codex_dictation_available();
-    let speak_reason = speak_unavailability(
-        cfg!(feature = "hub-voice"),
-        voice_enabled(&settings),
-        codex,
-    );
+    let speak_reason =
+        speak_unavailability(cfg!(feature = "hub-voice"), voice_enabled(&settings), codex);
     let reason = unavailability(
         cfg!(feature = "hub-voice"),
         voice_enabled(&settings),
@@ -250,13 +258,25 @@ pub async fn cmd_voice_call_key_state() -> Result<SpeechKeyState, IpcError> {
 
 fn speech_key_state() -> SpeechKeyState {
     let file = ferryx_hub::hub_env::read_file_env();
-    if file.get(SPEECH_KEY_VAR).is_some_and(|value| !value.trim().is_empty()) {
-        return SpeechKeyState { saved: true, source: Some("file") };
+    if file
+        .get(SPEECH_KEY_VAR)
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return SpeechKeyState {
+            saved: true,
+            source: Some("file"),
+        };
     }
     if std::env::var(SPEECH_KEY_VAR).is_ok_and(|value| !value.trim().is_empty()) {
-        return SpeechKeyState { saved: true, source: Some("environment") };
+        return SpeechKeyState {
+            saved: true,
+            source: Some("environment"),
+        };
     }
-    SpeechKeyState { saved: false, source: None }
+    SpeechKeyState {
+        saved: false,
+        source: None,
+    }
 }
 
 /// Saves the owner's speech key for the next call. An empty key removes it.
@@ -463,7 +483,9 @@ mod tests {
         });
         assert!(!settings.enabled());
         // With no key and no sign-in the reason is the key, not a stale "switched off" line.
-        assert!(unavailability(true, false, false, false).unwrap().contains("OMON_VOICE_ENABLED"));
+        assert!(unavailability(true, false, false, false)
+            .unwrap()
+            .contains("OMON_VOICE_ENABLED"));
     }
 
     #[test]
@@ -509,7 +531,8 @@ mod tests {
 
     #[test]
     fn a_non_wav_upload_is_refused() {
-        let error = decode_wav(&STANDARD.encode(b"not a wave file at all, definitely not")).unwrap_err();
+        let error =
+            decode_wav(&STANDARD.encode(b"not a wave file at all, definitely not")).unwrap_err();
         assert_eq!(error.code, IpcErrorCode::Custom(INPUT_INVALID.to_owned()));
     }
 
@@ -540,4 +563,3 @@ mod tests {
         assert_eq!(decoded, wav);
     }
 }
-

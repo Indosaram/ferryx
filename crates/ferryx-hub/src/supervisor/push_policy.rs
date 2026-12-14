@@ -21,7 +21,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Batch window for decision pushes: the hub's own `lanes::dispatch::BATCH_WINDOW_SECS`.
-pub const DECISION_BATCH_WINDOW: Duration = Duration::from_secs(crate::lanes::dispatch::BATCH_WINDOW_SECS as u64);
+pub const DECISION_BATCH_WINDOW: Duration =
+    Duration::from_secs(crate::lanes::dispatch::BATCH_WINDOW_SECS as u64);
 
 /// How long a "this client shows the panel" report stays believed. Clients re-report on a
 /// shorter heartbeat, so a crashed or backgrounded client cannot silence pushes forever.
@@ -39,7 +40,9 @@ const TRACKED_SESSIONS: usize = 1024;
 const TRACKED_SURFACES: usize = 4096;
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The path a decision push opens: the panel on that session's card. `session_ref` is
@@ -138,11 +141,15 @@ pub enum SuppressReason {
 /// The one surface an alert episode takes on one subscription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertSurface {
-    Suppress { reason: SuppressReason },
+    Suppress {
+        reason: SuppressReason,
+    },
     /// An in-app chip on the recipient's foreground app; no OS notification.
     ForegroundChip,
     /// An OS notification at `loudness`.
-    BackgroundPush { loudness: AlertLoudness },
+    BackgroundPush {
+        loudness: AlertLoudness,
+    },
 }
 
 /// Picks the single surface for one alert on one subscription. Suppression wins first (muted,
@@ -173,7 +180,9 @@ pub fn arbitrate_alert_surface(
     if presence.foreground {
         return AlertSurface::ForegroundChip;
     }
-    AlertSurface::BackgroundPush { loudness: presence.loudness.unwrap_or(kind.default_loudness()) }
+    AlertSurface::BackgroundPush {
+        loudness: presence.loudness.unwrap_or(kind.default_loudness()),
+    }
 }
 
 /// A session's attention edge that may alert: a finished-unread turn or an error demand.
@@ -192,7 +201,9 @@ pub struct AttentionEdge {
 /// read is [`AlertKind::Finished`]. Frames without attention axes or an episode (older peers),
 /// or whose outer `sessionRef` names another session, never alert.
 pub fn classify_attention_edge(frame: &Value) -> Option<AttentionEdge> {
-    use super::panel_contract::{AttentionAxes, AttentionCompletion, AttentionDemand, AttentionRead};
+    use super::panel_contract::{
+        AttentionAxes, AttentionCompletion, AttentionDemand, AttentionRead,
+    };
     if frame.get("type").and_then(Value::as_str) != Some("panel.session") {
         return None;
     }
@@ -201,10 +212,16 @@ pub fn classify_attention_edge(frame: &Value) -> Option<AttentionEdge> {
         .get("sessionRef")
         .and_then(Value::as_str)
         .filter(|raw| SessionRef::parse(raw).is_ok())?;
-    if frame.get("sessionRef").and_then(Value::as_str).is_some_and(|outer| outer != session_ref) {
+    if frame
+        .get("sessionRef")
+        .and_then(Value::as_str)
+        .is_some_and(|outer| outer != session_ref)
+    {
         return None;
     }
-    let axes = serde_json::from_value::<AttentionAxes>(session.get("attention")?.get("axes")?.clone()).ok()?;
+    let axes =
+        serde_json::from_value::<AttentionAxes>(session.get("attention")?.get("axes")?.clone())
+            .ok()?;
     let episode_id = session
         .get("episodeId")
         .and_then(Value::as_str)
@@ -248,7 +265,10 @@ pub enum PanelFrame {
     /// The card left the panel (answered, withdrawn): its next escalation is new again.
     Resolved { session_ref: String },
     /// An escalation appeared for `session_ref`.
-    Decision { session_ref: String, prompt_id: String },
+    Decision {
+        session_ref: String,
+        prompt_id: String,
+    },
     /// The session left `needsYou` (acknowledged, answered, handed to the supervisor): a push
     /// still held for it must not go out.
     LeftNeedsYou { session_ref: String },
@@ -260,9 +280,13 @@ pub enum PanelFrame {
 /// group; an older peer's frame without one is ignored.
 pub fn classify_frame(frame: &Value) -> PanelFrame {
     if frame.get("type").and_then(Value::as_str) == Some("panel.sessionRemoved") {
-        return frame.get("sessionRef").and_then(Value::as_str)
+        return frame
+            .get("sessionRef")
+            .and_then(Value::as_str)
             .filter(|raw| SessionRef::parse(raw).is_ok())
-            .map(|raw| PanelFrame::LeftNeedsYou { session_ref: raw.to_owned() })
+            .map(|raw| PanelFrame::LeftNeedsYou {
+                session_ref: raw.to_owned(),
+            })
             .unwrap_or(PanelFrame::Ignore);
     }
     if frame.get("type").and_then(Value::as_str) == Some("panel.session") {
@@ -279,7 +303,9 @@ pub fn classify_frame(frame: &Value) -> PanelFrame {
         return PanelFrame::Ignore;
     };
     let Some(decision) = frame.get("decision").filter(|value| !value.is_null()) else {
-        return PanelFrame::Resolved { session_ref: session_ref.to_string() };
+        return PanelFrame::Resolved {
+            session_ref: session_ref.to_string(),
+        };
     };
     match serde_json::from_value::<Escalation>(decision.clone()) {
         Ok(escalation) if escalation.session_ref.as_str() == session_ref => PanelFrame::Decision {
@@ -294,15 +320,24 @@ pub fn classify_frame(frame: &Value) -> PanelFrame {
 fn session_removed_cancels_a_held_push_without_admitting_a_push() {
     let gate = DecisionGate::default();
     let now = Instant::now();
-    assert_eq!(gate.admit("mac:first", "p1", false, false, now), Admission::Send);
-    assert!(matches!(gate.admit("mac:removed", "p2", false, false, now), Admission::Held { .. }));
+    assert_eq!(
+        gate.admit("mac:first", "p1", false, false, now),
+        Admission::Send
+    );
+    assert!(matches!(
+        gate.admit("mac:removed", "p2", false, false, now),
+        Admission::Held { .. }
+    ));
     let frame = serde_json::json!({ "type": "panel.sessionRemoved", "sessionRef": "mac:removed" });
     match classify_frame(&frame) {
         PanelFrame::LeftNeedsYou { session_ref } => assert!(gate.left_needs_you(&session_ref)),
         other => panic!("removal must only cancel: {other:?}"),
     }
     assert!(!gate.left_needs_you("mac:removed"));
-    assert_eq!(classify_frame(&serde_json::json!({ "type": "panel.sessionRemoved" })), PanelFrame::Ignore);
+    assert_eq!(
+        classify_frame(&serde_json::json!({ "type": "panel.sessionRemoved" })),
+        PanelFrame::Ignore
+    );
 }
 
 fn classify_session_frame(frame: &Value) -> PanelFrame {
@@ -328,9 +363,9 @@ fn classify_session_frame(frame: &Value) -> PanelFrame {
         .and_then(|attention| attention.get("group"))
         .and_then(|group| serde_json::from_value::<AttentionGroup>(group.clone()).ok());
     match group {
-        Some(group) if group != AttentionGroup::NeedsYou => {
-            PanelFrame::LeftNeedsYou { session_ref: session_ref.to_string() }
-        }
+        Some(group) if group != AttentionGroup::NeedsYou => PanelFrame::LeftNeedsYou {
+            session_ref: session_ref.to_string(),
+        },
         _ => PanelFrame::Ignore,
     }
 }
@@ -346,7 +381,10 @@ pub struct ReportPush {
 
 /// Whether and what to push for `notice`: nothing while a client already shows the panel (the
 /// report is in front of the owner), otherwise one push naming the outcome and the goal title.
-pub fn report_push(notice: &super::goal_report::ReportNotice, panel_shown: bool) -> Option<ReportPush> {
+pub fn report_push(
+    notice: &super::goal_report::ReportNotice,
+    panel_shown: bool,
+) -> Option<ReportPush> {
     if panel_shown {
         return None;
     }
@@ -364,7 +402,11 @@ pub fn report_push(notice: &super::goal_report::ReportNotice, panel_shown: bool)
         | super::RunState::DeliveryUncertain
         | super::RunState::Cancelled => return None,
     };
-    Some(ReportPush { title: title.to_owned(), body: notice.title.clone(), url: PANEL_DEEP_LINK })
+    Some(ReportPush {
+        title: title.to_owned(),
+        body: notice.title.clone(),
+        url: PANEL_DEEP_LINK,
+    })
 }
 
 /// What the window does with a decision that passed every other check.
@@ -449,13 +491,19 @@ impl DecisionGate {
     /// True when `prompt_id` is a card this session has not announced yet; records it.
     pub fn is_new_card(&self, session_ref: &str, prompt_id: &str) -> bool {
         let mut inner = locked(&self.inner);
-        if inner.announced.get(session_ref).is_some_and(|last| last == prompt_id) {
+        if inner
+            .announced
+            .get(session_ref)
+            .is_some_and(|last| last == prompt_id)
+        {
             return false;
         }
         if !inner.announced.contains_key(session_ref) && inner.announced.len() >= TRACKED_SESSIONS {
             inner.announced.clear();
         }
-        inner.announced.insert(session_ref.to_string(), prompt_id.to_string());
+        inner
+            .announced
+            .insert(session_ref.to_string(), prompt_id.to_string());
         true
     }
 
@@ -492,7 +540,9 @@ impl DecisionGate {
                     return WindowVerdict::Held { flush_in: None };
                 }
                 inner.held.push(session_ref.to_string());
-                WindowVerdict::Held { flush_in: (inner.held.len() == 1).then_some(left) }
+                WindowVerdict::Held {
+                    flush_in: (inner.held.len() == 1).then_some(left),
+                }
             }
         }
     }
@@ -509,7 +559,12 @@ impl DecisionGate {
 
     /// The cards to push at flush time: held ones, minus sessions muted meanwhile, none at all
     /// while a client shows the panel.
-    pub fn flush(&self, now: Instant, is_muted: impl Fn(&str) -> bool, panel_shown: bool) -> Vec<String> {
+    pub fn flush(
+        &self,
+        now: Instant,
+        is_muted: impl Fn(&str) -> bool,
+        panel_shown: bool,
+    ) -> Vec<String> {
         let mut held = self.take_held(now);
         held.retain(|session_ref| !is_muted(session_ref));
         if panel_shown {
@@ -559,28 +614,47 @@ impl DecisionGate {
     /// The [`DECISION_BATCH_WINDOW`] for finished and error pushes, per subscription: the first
     /// background push goes out, later ones within the window are held (an episode once) and
     /// the first held one owns the flush.
-    pub fn alert_window(&self, subscription_id: &str, alert: HeldAlert, now: Instant) -> WindowVerdict {
+    pub fn alert_window(
+        &self,
+        subscription_id: &str,
+        alert: HeldAlert,
+        now: Instant,
+    ) -> WindowVerdict {
         let mut inner = locked(&self.inner);
         let open = inner
             .alert_last_sent
             .get(subscription_id)
-            .and_then(|sent| DECISION_BATCH_WINDOW.checked_sub(now.saturating_duration_since(*sent)))
+            .and_then(|sent| {
+                DECISION_BATCH_WINDOW.checked_sub(now.saturating_duration_since(*sent))
+            })
             .filter(|left| !left.is_zero());
         match open {
             None => {
                 if inner.alert_last_sent.len() >= TRACKED_SESSIONS {
-                    inner.alert_last_sent.retain(|_, sent| now.saturating_duration_since(*sent) < DECISION_BATCH_WINDOW);
+                    inner.alert_last_sent.retain(|_, sent| {
+                        now.saturating_duration_since(*sent) < DECISION_BATCH_WINDOW
+                    });
                 }
-                inner.alert_last_sent.insert(subscription_id.to_owned(), now);
+                inner
+                    .alert_last_sent
+                    .insert(subscription_id.to_owned(), now);
                 WindowVerdict::Send
             }
             Some(left) => {
-                let held = inner.alert_held.entry(subscription_id.to_owned()).or_default();
-                if held.iter().any(|existing| existing.episode_id == alert.episode_id) {
+                let held = inner
+                    .alert_held
+                    .entry(subscription_id.to_owned())
+                    .or_default();
+                if held
+                    .iter()
+                    .any(|existing| existing.episode_id == alert.episode_id)
+                {
                     return WindowVerdict::Held { flush_in: None };
                 }
                 held.push(alert);
-                WindowVerdict::Held { flush_in: (held.len() == 1).then_some(left) }
+                WindowVerdict::Held {
+                    flush_in: (held.len() == 1).then_some(left),
+                }
             }
         }
     }
@@ -591,7 +665,9 @@ impl DecisionGate {
         let mut inner = locked(&self.inner);
         let held = inner.alert_held.remove(subscription_id).unwrap_or_default();
         if !held.is_empty() {
-            inner.alert_last_sent.insert(subscription_id.to_owned(), now);
+            inner
+                .alert_last_sent
+                .insert(subscription_id.to_owned(), now);
         }
         held
     }
@@ -681,7 +757,10 @@ mod tests {
 
     #[test]
     fn the_batch_window_is_the_hubs_own_thirty_seconds() {
-        assert_eq!(DECISION_BATCH_WINDOW.as_secs() as i64, crate::lanes::dispatch::BATCH_WINDOW_SECS);
+        assert_eq!(
+            DECISION_BATCH_WINDOW.as_secs() as i64,
+            crate::lanes::dispatch::BATCH_WINDOW_SECS
+        );
         assert_eq!(DECISION_BATCH_WINDOW, Duration::from_secs(30));
     }
 
@@ -689,10 +768,18 @@ mod tests {
     fn only_a_decision_frame_with_a_matching_escalation_can_push() {
         assert_eq!(
             classify_frame(&frame("mac:s1", "p1")),
-            PanelFrame::Decision { session_ref: "mac:s1".into(), prompt_id: "p1".into() }
+            PanelFrame::Decision {
+                session_ref: "mac:s1".into(),
+                prompt_id: "p1".into()
+            }
         );
         // Recovery retries, finished sessions, rules and unknown frames never push.
-        for kind in ["panel.action", "panel.session", "panel.rules", "supervisorChanged"] {
+        for kind in [
+            "panel.action",
+            "panel.session",
+            "panel.rules",
+            "supervisorChanged",
+        ] {
             let mut other = frame("mac:s1", "p1");
             other["type"] = json!(kind);
             assert_eq!(classify_frame(&other), PanelFrame::Ignore, "{kind}");
@@ -708,15 +795,25 @@ mod tests {
         assert_eq!(classify_frame(&unusable), PanelFrame::Ignore);
         // A withdrawn card re-arms its session.
         assert_eq!(
-            classify_frame(&json!({"type": "panel.decision", "sessionRef": "mac:s1", "decision": null})),
-            PanelFrame::Resolved { session_ref: "mac:s1".into() }
+            classify_frame(
+                &json!({"type": "panel.decision", "sessionRef": "mac:s1", "decision": null})
+            ),
+            PanelFrame::Resolved {
+                session_ref: "mac:s1".into()
+            }
         );
     }
 
     #[test]
     fn the_deep_link_names_the_card_and_survives_colons_and_spaces() {
-        assert_eq!(decision_deep_link("mac:s1"), "/?panel=decision&session=mac%3As1");
-        assert_eq!(decision_deep_link("a b:c&d"), "/?panel=decision&session=a+b%3Ac%26d");
+        assert_eq!(
+            decision_deep_link("mac:s1"),
+            "/?panel=decision&session=mac%3As1"
+        );
+        assert_eq!(
+            decision_deep_link("a b:c&d"),
+            "/?panel=decision&session=a+b%3Ac%26d"
+        );
         assert_eq!(PANEL_DEEP_LINK, "/?panel=decision");
     }
 
@@ -737,14 +834,25 @@ mod tests {
         for group in ["unread", "working", "seen"] {
             assert_eq!(
                 classify_frame(&session_frame("mac:s1", Some(group))),
-                PanelFrame::LeftNeedsYou { session_ref: "mac:s1".into() },
+                PanelFrame::LeftNeedsYou {
+                    session_ref: "mac:s1".into()
+                },
                 "{group}"
             );
         }
-        assert_eq!(classify_frame(&session_frame("mac:s1", Some("needsYou"))), PanelFrame::Ignore);
+        assert_eq!(
+            classify_frame(&session_frame("mac:s1", Some("needsYou"))),
+            PanelFrame::Ignore
+        );
         // An older peer sends no attention: nothing to judge, nothing withdrawn.
-        assert_eq!(classify_frame(&session_frame("mac:s1", None)), PanelFrame::Ignore);
-        assert_eq!(classify_frame(&session_frame("no-colon", Some("seen"))), PanelFrame::Ignore);
+        assert_eq!(
+            classify_frame(&session_frame("mac:s1", None)),
+            PanelFrame::Ignore
+        );
+        assert_eq!(
+            classify_frame(&session_frame("no-colon", Some("seen"))),
+            PanelFrame::Ignore
+        );
         let mut crossed = session_frame("mac:s1", Some("seen"));
         crossed["sessionRef"] = json!("mac:s2");
         assert_eq!(classify_frame(&crossed), PanelFrame::Ignore);
@@ -758,14 +866,23 @@ mod tests {
         let gate = DecisionGate::default();
         let t0 = Instant::now();
         assert_eq!(gate.admit("a", "p", false, false, t0), Admission::Send);
-        assert!(matches!(gate.admit("b", "p", false, false, t0 + Duration::from_secs(1)), Admission::Held { .. }));
-        assert!(matches!(gate.admit("c", "p", false, false, t0 + Duration::from_secs(2)), Admission::Held { .. }));
+        assert!(matches!(
+            gate.admit("b", "p", false, false, t0 + Duration::from_secs(1)),
+            Admission::Held { .. }
+        ));
+        assert!(matches!(
+            gate.admit("c", "p", false, false, t0 + Duration::from_secs(2)),
+            Admission::Held { .. }
+        ));
 
         // The owner acknowledged b: its held push is withdrawn, c still goes out.
         assert!(gate.left_needs_you("b"));
         assert!(!gate.left_needs_you("b"), "nothing left to withdraw");
         assert!(!gate.left_needs_you("a"), "a sent card is not held");
-        assert_eq!(gate.flush(t0 + DECISION_BATCH_WINDOW, |_| false, false), vec!["c".to_string()]);
+        assert_eq!(
+            gate.flush(t0 + DECISION_BATCH_WINDOW, |_| false, false),
+            vec!["c".to_string()]
+        );
 
         // Acknowledging never re-arms the open prompt: the same card does not push again.
         assert_eq!(
@@ -773,43 +890,77 @@ mod tests {
             Admission::Skipped(Skip::NotNew)
         );
         // A new prompt is a new card.
-        assert_eq!(gate.admit("b", "p2", false, false, t0 + DECISION_BATCH_WINDOW * 3), Admission::Send);
+        assert_eq!(
+            gate.admit("b", "p2", false, false, t0 + DECISION_BATCH_WINDOW * 3),
+            Admission::Send
+        );
     }
 
     #[test]
     fn a_muted_session_never_pushes_and_is_not_marked_announced() {
         let gate = DecisionGate::default();
         let t0 = Instant::now();
-        assert_eq!(gate.admit("mac:s1", "p1", true, false, t0), Admission::Skipped(Skip::Muted));
+        assert_eq!(
+            gate.admit("mac:s1", "p1", true, false, t0),
+            Admission::Skipped(Skip::Muted)
+        );
         // Unmuted, the same card is still new: the mute must not have consumed it.
-        assert_eq!(gate.admit("mac:s1", "p1", false, false, t0), Admission::Send);
+        assert_eq!(
+            gate.admit("mac:s1", "p1", false, false, t0),
+            Admission::Send
+        );
         // The mute is per session.
-        assert_eq!(gate.admit("mac:s2", "p1", true, false, t0), Admission::Skipped(Skip::Muted));
+        assert_eq!(
+            gate.admit("mac:s2", "p1", true, false, t0),
+            Admission::Skipped(Skip::Muted)
+        );
     }
 
     #[test]
     fn a_repeated_card_is_not_new_until_it_resolves() {
         let gate = DecisionGate::default();
         let t0 = Instant::now();
-        assert_eq!(gate.admit("mac:s1", "p1", false, false, t0), Admission::Send);
+        assert_eq!(
+            gate.admit("mac:s1", "p1", false, false, t0),
+            Admission::Send
+        );
         let later = t0 + DECISION_BATCH_WINDOW * 2;
-        assert_eq!(gate.admit("mac:s1", "p1", false, false, later), Admission::Skipped(Skip::NotNew));
-        assert_eq!(gate.admit("mac:s1", "p2", false, false, later), Admission::Send, "a new prompt is a new card");
+        assert_eq!(
+            gate.admit("mac:s1", "p1", false, false, later),
+            Admission::Skipped(Skip::NotNew)
+        );
+        assert_eq!(
+            gate.admit("mac:s1", "p2", false, false, later),
+            Admission::Send,
+            "a new prompt is a new card"
+        );
         gate.resolved("mac:s1");
         let much_later = later + DECISION_BATCH_WINDOW * 2;
-        assert_eq!(gate.admit("mac:s1", "p2", false, false, much_later), Admission::Send);
+        assert_eq!(
+            gate.admit("mac:s1", "p2", false, false, much_later),
+            Admission::Send
+        );
     }
 
     #[test]
     fn a_shown_panel_suppresses_the_card_for_good() {
         let gate = DecisionGate::default();
         let t0 = Instant::now();
-        assert_eq!(gate.admit("mac:s1", "p1", false, true, t0), Admission::Skipped(Skip::PanelShown));
+        assert_eq!(
+            gate.admit("mac:s1", "p1", false, true, t0),
+            Admission::Skipped(Skip::PanelShown)
+        );
         // The card was seen on the panel: showing the panel does not queue it, and leaving the
         // panel later does not resurrect it as a push.
-        assert_eq!(gate.admit("mac:s1", "p1", false, false, t0), Admission::Skipped(Skip::NotNew));
+        assert_eq!(
+            gate.admit("mac:s1", "p1", false, false, t0),
+            Admission::Skipped(Skip::NotNew)
+        );
         // A suppressed card does not open the batch window for the next one.
-        assert_eq!(gate.admit("mac:s2", "p1", false, false, t0), Admission::Send);
+        assert_eq!(
+            gate.admit("mac:s2", "p1", false, false, t0),
+            Admission::Send
+        );
     }
 
     #[test]
@@ -819,7 +970,9 @@ mod tests {
         assert_eq!(gate.admit("a", "p", false, false, t0), Admission::Send);
         assert_eq!(
             gate.admit("b", "p", false, false, t0 + Duration::from_secs(5)),
-            Admission::Held { flush_in: Some(Duration::from_secs(25)) }
+            Admission::Held {
+                flush_in: Some(Duration::from_secs(25))
+            }
         );
         assert_eq!(
             gate.admit("c", "p", false, false, t0 + Duration::from_secs(6)),
@@ -829,10 +982,19 @@ mod tests {
         let flushed = gate.flush(t0 + Duration::from_secs(30), |_| false, false);
         assert_eq!(flushed, vec!["b".to_string(), "c".to_string()]);
         // The flush opened a new window.
-        assert!(matches!(gate.window("d", t0 + Duration::from_secs(31)), WindowVerdict::Held { .. }));
-        assert_eq!(gate.take_held(t0 + Duration::from_secs(62)), vec!["d".to_string()]);
+        assert!(matches!(
+            gate.window("d", t0 + Duration::from_secs(31)),
+            WindowVerdict::Held { .. }
+        ));
+        assert_eq!(
+            gate.take_held(t0 + Duration::from_secs(62)),
+            vec!["d".to_string()]
+        );
         // Quiet for a whole window: the next card goes straight out.
-        assert_eq!(gate.window("e", t0 + Duration::from_secs(93)), WindowVerdict::Send);
+        assert_eq!(
+            gate.window("e", t0 + Duration::from_secs(93)),
+            WindowVerdict::Send
+        );
     }
 
     #[test]
@@ -840,9 +1002,18 @@ mod tests {
         let gate = DecisionGate::default();
         let t0 = Instant::now();
         assert_eq!(gate.window("a", t0), WindowVerdict::Send);
-        assert!(matches!(gate.window("b", t0 + Duration::from_secs(1)), WindowVerdict::Held { flush_in: Some(_) }));
-        assert_eq!(gate.window("b", t0 + Duration::from_secs(2)), WindowVerdict::Held { flush_in: None });
-        assert_eq!(gate.take_held(t0 + DECISION_BATCH_WINDOW), vec!["b".to_string()]);
+        assert!(matches!(
+            gate.window("b", t0 + Duration::from_secs(1)),
+            WindowVerdict::Held { flush_in: Some(_) }
+        ));
+        assert_eq!(
+            gate.window("b", t0 + Duration::from_secs(2)),
+            WindowVerdict::Held { flush_in: None }
+        );
+        assert_eq!(
+            gate.take_held(t0 + DECISION_BATCH_WINDOW),
+            vec!["b".to_string()]
+        );
     }
 
     #[test]
@@ -862,8 +1033,13 @@ mod tests {
 
         let shown = DecisionGate::default();
         hold(&shown);
-        assert!(shown.flush(t0 + DECISION_BATCH_WINDOW, |_| false, true).is_empty());
-        assert!(shown.take_held(t0 + DECISION_BATCH_WINDOW).is_empty(), "the held cards were consumed");
+        assert!(shown
+            .flush(t0 + DECISION_BATCH_WINDOW, |_| false, true)
+            .is_empty());
+        assert!(
+            shown.take_held(t0 + DECISION_BATCH_WINDOW).is_empty(),
+            "the held cards were consumed"
+        );
     }
 
     #[test]
@@ -881,7 +1057,8 @@ mod tests {
         assert!(!presence.shown(t0 + Duration::from_secs(15)));
         // A client that stops heartbeating stops counting.
         presence.report("phone", true, t0 + Duration::from_secs(20));
-        assert!(presence.shown(t0 + Duration::from_secs(20) + PANEL_PRESENCE_STALE - Duration::from_secs(1)));
+        assert!(presence
+            .shown(t0 + Duration::from_secs(20) + PANEL_PRESENCE_STALE - Duration::from_secs(1)));
         assert!(!presence.shown(t0 + Duration::from_secs(20) + PANEL_PRESENCE_STALE));
     }
 
@@ -889,30 +1066,72 @@ mod tests {
     fn a_settled_goal_pushes_once_per_outcome_and_never_over_a_shown_panel() {
         use crate::supervisor::goal_report::ReportNotice;
         use crate::supervisor::RunState;
-        let notice = |state| ReportNotice { goal_id: "g".into(), state, title: "Fix cache".into() };
+        let notice = |state| ReportNotice {
+            goal_id: "g".into(),
+            state,
+            title: "Fix cache".into(),
+        };
         let done = report_push(&notice(RunState::Completed), false).unwrap();
-        assert_eq!((done.title.as_str(), done.body.as_str(), done.url), ("Goal completed", "Fix cache", PANEL_DEEP_LINK));
-        assert_eq!(report_push(&notice(RunState::Degraded), false).unwrap().title, "Goal failed");
-        assert_eq!(report_push(&notice(RunState::AwaitingOwner), false).unwrap().title, "Goal needs you");
-        assert_eq!(report_push(&notice(RunState::Running), false), None, "not a settle");
-        assert_eq!(report_push(&notice(RunState::Completed), true), None, "the panel is in front of the owner");
+        assert_eq!(
+            (done.title.as_str(), done.body.as_str(), done.url),
+            ("Goal completed", "Fix cache", PANEL_DEEP_LINK)
+        );
+        assert_eq!(
+            report_push(&notice(RunState::Degraded), false)
+                .unwrap()
+                .title,
+            "Goal failed"
+        );
+        assert_eq!(
+            report_push(&notice(RunState::AwaitingOwner), false)
+                .unwrap()
+                .title,
+            "Goal needs you"
+        );
+        assert_eq!(
+            report_push(&notice(RunState::Running), false),
+            None,
+            "not a settle"
+        );
+        assert_eq!(
+            report_push(&notice(RunState::Completed), true),
+            None,
+            "the panel is in front of the owner"
+        );
     }
 
     #[test]
     fn loudness_is_decoupled_from_severity_and_maps_to_interruption_levels() {
-        assert_eq!(AlertKind::Decision.default_loudness(), AlertLoudness::TimeSensitive);
+        assert_eq!(
+            AlertKind::Decision.default_loudness(),
+            AlertLoudness::TimeSensitive
+        );
         assert_eq!(AlertKind::Error.default_loudness(), AlertLoudness::Active);
-        assert_eq!(AlertKind::Finished.default_loudness(), AlertLoudness::Passive);
+        assert_eq!(
+            AlertKind::Finished.default_loudness(),
+            AlertLoudness::Passive
+        );
         assert_eq!(AlertLoudness::Passive.interruption_level(), "passive");
         assert_eq!(AlertLoudness::Active.interruption_level(), "active");
-        assert_eq!(AlertLoudness::TimeSensitive.interruption_level(), "time-sensitive");
+        assert_eq!(
+            AlertLoudness::TimeSensitive.interruption_level(),
+            "time-sensitive"
+        );
         // The owner's choice changes loudness only; the kind (severity) stays what it was.
-        let quiet = RecipientPresence { loudness: Some(AlertLoudness::Passive), ..Default::default() };
+        let quiet = RecipientPresence {
+            loudness: Some(AlertLoudness::Passive),
+            ..Default::default()
+        };
         assert_eq!(
             arbitrate_alert_surface(&quiet, false, AlertKind::Error, false),
-            AlertSurface::BackgroundPush { loudness: AlertLoudness::Passive }
+            AlertSurface::BackgroundPush {
+                loudness: AlertLoudness::Passive
+            }
         );
-        assert_eq!(serde_json::to_value(AlertLoudness::TimeSensitive).unwrap(), json!("timeSensitive"));
+        assert_eq!(
+            serde_json::to_value(AlertLoudness::TimeSensitive).unwrap(),
+            json!("timeSensitive")
+        );
     }
 
     #[test]
@@ -920,26 +1139,46 @@ mod tests {
         let kinds = [AlertKind::Decision, AlertKind::Finished, AlertKind::Error];
         for foreground in [false, true] {
             for kind in kinds {
-                let base = RecipientPresence { foreground, ..Default::default() };
-                let captured = RecipientPresence { screen_captured: true, ..base };
+                let base = RecipientPresence {
+                    foreground,
+                    ..Default::default()
+                };
+                let captured = RecipientPresence {
+                    screen_captured: true,
+                    ..base
+                };
                 assert_eq!(
                     arbitrate_alert_surface(&captured, false, kind, false),
-                    AlertSurface::Suppress { reason: SuppressReason::ScreenCaptured },
+                    AlertSurface::Suppress {
+                        reason: SuppressReason::ScreenCaptured
+                    },
                     "{kind:?} foreground={foreground}"
                 );
-                let silenced = RecipientPresence { privacy_silence: true, ..base };
+                let silenced = RecipientPresence {
+                    privacy_silence: true,
+                    ..base
+                };
                 assert_eq!(
                     arbitrate_alert_surface(&silenced, false, kind, false),
-                    AlertSurface::Suppress { reason: SuppressReason::PrivacySilence }
+                    AlertSurface::Suppress {
+                        reason: SuppressReason::PrivacySilence
+                    }
                 );
-                let muted = RecipientPresence { muted: true, ..base };
+                let muted = RecipientPresence {
+                    muted: true,
+                    ..base
+                };
                 assert_eq!(
                     arbitrate_alert_surface(&muted, false, kind, false),
-                    AlertSurface::Suppress { reason: SuppressReason::Muted }
+                    AlertSurface::Suppress {
+                        reason: SuppressReason::Muted
+                    }
                 );
                 assert_eq!(
                     arbitrate_alert_surface(&base, false, kind, true),
-                    AlertSurface::Suppress { reason: SuppressReason::AlreadyDispatched }
+                    AlertSurface::Suppress {
+                        reason: SuppressReason::AlreadyDispatched
+                    }
                 );
             }
         }
@@ -950,24 +1189,39 @@ mod tests {
         let away = RecipientPresence::default();
         assert_eq!(
             arbitrate_alert_surface(&away, true, AlertKind::Finished, false),
-            AlertSurface::Suppress { reason: SuppressReason::DesktopFocused }
+            AlertSurface::Suppress {
+                reason: SuppressReason::DesktopFocused
+            }
         );
         assert_eq!(
             arbitrate_alert_surface(&away, true, AlertKind::Error, false),
-            AlertSurface::BackgroundPush { loudness: AlertLoudness::Active }
+            AlertSurface::BackgroundPush {
+                loudness: AlertLoudness::Active
+            }
         );
         assert_eq!(
             arbitrate_alert_surface(&away, false, AlertKind::Finished, false),
-            AlertSurface::BackgroundPush { loudness: AlertLoudness::Passive }
+            AlertSurface::BackgroundPush {
+                loudness: AlertLoudness::Passive
+            }
         );
-        let shown = RecipientPresence { foreground: true, ..Default::default() };
-        assert_eq!(arbitrate_alert_surface(&shown, false, AlertKind::Decision, false), AlertSurface::ForegroundChip);
+        let shown = RecipientPresence {
+            foreground: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            arbitrate_alert_surface(&shown, false, AlertKind::Decision, false),
+            AlertSurface::ForegroundChip
+        );
     }
 
     #[test]
     fn one_episode_takes_one_surface_per_subscription_across_a_foreground_background_race() {
         let gate = DecisionGate::default();
-        let foreground = RecipientPresence { foreground: true, ..Default::default() };
+        let foreground = RecipientPresence {
+            foreground: true,
+            ..Default::default()
+        };
         let background = RecipientPresence::default();
         assert_eq!(
             gate.claim_alert_surface("ep-1", "sub-a", &foreground, false, AlertKind::Error),
@@ -976,20 +1230,32 @@ mod tests {
         // The app backgrounded right after: the same episode must not also push.
         assert_eq!(
             gate.claim_alert_surface("ep-1", "sub-a", &background, false, AlertKind::Error),
-            AlertSurface::Suppress { reason: SuppressReason::AlreadyDispatched }
+            AlertSurface::Suppress {
+                reason: SuppressReason::AlreadyDispatched
+            }
         );
-        assert_eq!(gate.alert_surface("ep-1", "sub-a"), Some(AlertSurface::ForegroundChip));
+        assert_eq!(
+            gate.alert_surface("ep-1", "sub-a"),
+            Some(AlertSurface::ForegroundChip)
+        );
         // Another subscription and another episode are independent.
         assert_eq!(
             gate.claim_alert_surface("ep-1", "sub-b", &background, false, AlertKind::Error),
-            AlertSurface::BackgroundPush { loudness: AlertLoudness::Active }
+            AlertSurface::BackgroundPush {
+                loudness: AlertLoudness::Active
+            }
         );
         assert_eq!(
             gate.claim_alert_surface("ep-2", "sub-a", &background, false, AlertKind::Error),
-            AlertSurface::BackgroundPush { loudness: AlertLoudness::Active }
+            AlertSurface::BackgroundPush {
+                loudness: AlertLoudness::Active
+            }
         );
         // A suppression surfaces nothing, so it is not remembered as a surface.
-        let captured = RecipientPresence { screen_captured: true, ..Default::default() };
+        let captured = RecipientPresence {
+            screen_captured: true,
+            ..Default::default()
+        };
         assert!(matches!(
             gate.claim_alert_surface("ep-3", "sub-a", &captured, false, AlertKind::Finished),
             AlertSurface::Suppress { .. }
@@ -1006,9 +1272,18 @@ mod tests {
                 let gate = std::sync::Arc::clone(&gate);
                 let surfaced = std::sync::Arc::clone(&surfaced);
                 std::thread::spawn(move || {
-                    let presence = RecipientPresence { foreground: index % 2 == 0, ..Default::default() };
+                    let presence = RecipientPresence {
+                        foreground: index % 2 == 0,
+                        ..Default::default()
+                    };
                     if !matches!(
-                        gate.claim_alert_surface("ep", "sub", &presence, false, AlertKind::Finished),
+                        gate.claim_alert_surface(
+                            "ep",
+                            "sub",
+                            &presence,
+                            false,
+                            AlertKind::Finished
+                        ),
                         AlertSurface::Suppress { .. }
                     ) {
                         surfaced.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1032,16 +1307,35 @@ mod tests {
             kind: AlertKind::Finished,
             turn_duration_ms: None,
         };
-        assert_eq!(gate.alert_window("sub", alert("e1"), t0), WindowVerdict::Send);
+        assert_eq!(
+            gate.alert_window("sub", alert("e1"), t0),
+            WindowVerdict::Send
+        );
         assert_eq!(
             gate.alert_window("sub", alert("e2"), t0 + Duration::from_secs(5)),
-            WindowVerdict::Held { flush_in: Some(Duration::from_secs(25)) }
+            WindowVerdict::Held {
+                flush_in: Some(Duration::from_secs(25))
+            }
         );
-        assert_eq!(gate.alert_window("sub", alert("e2"), t0 + Duration::from_secs(6)), WindowVerdict::Held { flush_in: None });
-        assert_eq!(gate.alert_window("other", alert("e2"), t0 + Duration::from_secs(6)), WindowVerdict::Send);
-        assert_eq!(gate.take_held_alerts("sub", t0 + DECISION_BATCH_WINDOW), vec![alert("e2")]);
-        assert!(gate.take_held_alerts("sub", t0 + DECISION_BATCH_WINDOW).is_empty());
-        assert_eq!(gate.alert_window("sub", alert("e3"), t0 + DECISION_BATCH_WINDOW * 3), WindowVerdict::Send);
+        assert_eq!(
+            gate.alert_window("sub", alert("e2"), t0 + Duration::from_secs(6)),
+            WindowVerdict::Held { flush_in: None }
+        );
+        assert_eq!(
+            gate.alert_window("other", alert("e2"), t0 + Duration::from_secs(6)),
+            WindowVerdict::Send
+        );
+        assert_eq!(
+            gate.take_held_alerts("sub", t0 + DECISION_BATCH_WINDOW),
+            vec![alert("e2")]
+        );
+        assert!(gate
+            .take_held_alerts("sub", t0 + DECISION_BATCH_WINDOW)
+            .is_empty());
+        assert_eq!(
+            gate.alert_window("sub", alert("e3"), t0 + DECISION_BATCH_WINDOW * 3),
+            WindowVerdict::Send
+        );
     }
 
     fn edge_frame(axes: Value, episode: Option<&str>, outcome: Option<&str>) -> Value {
@@ -1061,7 +1355,11 @@ mod tests {
 
     #[test]
     fn attention_edges_alert_for_unread_completions_and_errors_only() {
-        let mut finished = edge_frame(axes("none", "reported", "unread"), Some("done:1"), Some("done"));
+        let mut finished = edge_frame(
+            axes("none", "reported", "unread"),
+            Some("done:1"),
+            Some("done"),
+        );
         finished["session"]["turnDurationMs"] = json!(90_000);
         assert_eq!(
             classify_attention_edge(&finished),
@@ -1073,18 +1371,52 @@ mod tests {
             })
         );
         let error = edge_frame(axes("error", "none", "unread"), Some("err:2"), None);
-        assert_eq!(classify_attention_edge(&error).map(|edge| edge.kind), Some(AlertKind::Error));
-        let failed_turn = edge_frame(axes("none", "reported", "unread"), Some("done:3"), Some("error"));
-        assert_eq!(classify_attention_edge(&failed_turn).map(|edge| edge.kind), Some(AlertKind::Error));
+        assert_eq!(
+            classify_attention_edge(&error).map(|edge| edge.kind),
+            Some(AlertKind::Error)
+        );
+        let failed_turn = edge_frame(
+            axes("none", "reported", "unread"),
+            Some("done:3"),
+            Some("error"),
+        );
+        assert_eq!(
+            classify_attention_edge(&failed_turn).map(|edge| edge.kind),
+            Some(AlertKind::Error)
+        );
         // Read, still working, asking a question, no episode, a crossed ref: no edge.
-        assert_eq!(classify_attention_edge(&edge_frame(axes("none", "reported", "read"), Some("e"), None)), None);
-        assert_eq!(classify_attention_edge(&edge_frame(axes("none", "none", "unread"), Some("e"), None)), None);
-        assert_eq!(classify_attention_edge(&edge_frame(axes("question", "reported", "unread"), Some("e"), None)), None);
-        assert_eq!(classify_attention_edge(&edge_frame(axes("none", "reported", "unread"), None, None)), None);
+        assert_eq!(
+            classify_attention_edge(&edge_frame(
+                axes("none", "reported", "read"),
+                Some("e"),
+                None
+            )),
+            None
+        );
+        assert_eq!(
+            classify_attention_edge(&edge_frame(axes("none", "none", "unread"), Some("e"), None)),
+            None
+        );
+        assert_eq!(
+            classify_attention_edge(&edge_frame(
+                axes("question", "reported", "unread"),
+                Some("e"),
+                None
+            )),
+            None
+        );
+        assert_eq!(
+            classify_attention_edge(&edge_frame(axes("none", "reported", "unread"), None, None)),
+            None
+        );
         let mut crossed = finished.clone();
         crossed["sessionRef"] = json!("mac:s2");
         assert_eq!(classify_attention_edge(&crossed), None);
-        assert_eq!(classify_attention_edge(&frame("mac:s1", "p1")), None, "a decision frame is not an edge");
+        assert_eq!(
+            classify_attention_edge(&frame("mac:s1", "p1")),
+            None,
+            "a decision frame is not an edge"
+        );
     }
 
     #[test]
@@ -1096,22 +1428,40 @@ mod tests {
         assert!(!presence.viewer_shown("tablet", t0));
         assert!(!presence.viewer_shown("phone", t0 + PANEL_PRESENCE_STALE));
 
-        let both = PresenceFlags { screen_captured: true, privacy_silence: true };
+        let both = PresenceFlags {
+            screen_captured: true,
+            privacy_silence: true,
+        };
         presence.report_flags("phone", both);
         assert_eq!(presence.flags("phone"), both);
         // A backgrounded app stops heartbeating while it keeps recording: both flags outlive
         // the presence report until the client clears them.
         assert!(!presence.viewer_shown("phone", t0 + PANEL_PRESENCE_STALE + Duration::from_secs(1)));
         assert_eq!(presence.flags("phone"), both);
-        presence.report_flags("phone", PresenceFlags { screen_captured: false, privacy_silence: true });
-        assert_eq!(presence.flags("phone"), PresenceFlags { screen_captured: false, privacy_silence: true });
+        presence.report_flags(
+            "phone",
+            PresenceFlags {
+                screen_captured: false,
+                privacy_silence: true,
+            },
+        );
+        assert_eq!(
+            presence.flags("phone"),
+            PresenceFlags {
+                screen_captured: false,
+                privacy_silence: true
+            }
+        );
         presence.report_flags("phone", PresenceFlags::default());
         assert_eq!(presence.flags("phone"), PresenceFlags::default());
     }
 
     #[test]
     fn session_links_use_the_decision_link_encoding() {
-        assert_eq!(session_deep_link("mac:s1"), "/?panel=session&session=mac%3As1");
+        assert_eq!(
+            session_deep_link("mac:s1"),
+            "/?panel=session&session=mac%3As1"
+        );
         assert_eq!(SESSION_PANEL_DEEP_LINK, "/?panel=session");
     }
 }

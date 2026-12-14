@@ -61,9 +61,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::budget::Charge;
 use crate::endpoint::Endpoint;
 use crate::error::{KeeperError, KeeperErrorCode, KeeperResult};
-use crate::budget::Charge;
 use crate::keeper::{
     base64_len, Keeper, OutputTapRegistration, OutputWaker, SessionSignal, SpawnRequest,
     REPLY_FRAME_OVERHEAD_BYTES, REPLY_PAGE_BYTES,
@@ -110,7 +110,10 @@ pub struct ConnectionLimiter {
 
 impl ConnectionLimiter {
     pub fn new(limit: usize) -> Self {
-        Self { live: Arc::new(AtomicUsize::new(0)), limit }
+        Self {
+            live: Arc::new(AtomicUsize::new(0)),
+            limit,
+        }
     }
 
     /// A slot, or `None` when the keeper is already serving `limit` peers. Never blocks: refusing a
@@ -128,7 +131,11 @@ impl ConnectionLimiter {
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             ) {
-                Ok(_) => return Some(ConnectionGuard { live: Arc::clone(&self.live) }),
+                Ok(_) => {
+                    return Some(ConnectionGuard {
+                        live: Arc::clone(&self.live),
+                    })
+                }
                 Err(actual) => current = actual,
             }
         }
@@ -184,15 +191,19 @@ fn optional_str(payload: &serde_json::Value, key: &str) -> KeeperResult<Option<S
     match payload.get(key) {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::String(text)) => Ok(Some(text.clone())),
-        Some(_) => Err(bad(format!("payload field {key} must be a string when present"))),
+        Some(_) => Err(bad(format!(
+            "payload field {key} must be a string when present"
+        ))),
     }
 }
 
 fn required_u64(payload: &serde_json::Value, key: &str) -> KeeperResult<u64> {
     match payload.get(key) {
-        Some(value) => value
-            .as_u64()
-            .ok_or_else(|| bad(format!("payload field {key} must be a non-negative integer"))),
+        Some(value) => value.as_u64().ok_or_else(|| {
+            bad(format!(
+                "payload field {key} must be a non-negative integer"
+            ))
+        }),
         None => Err(bad(format!("payload needs a {key}"))),
     }
 }
@@ -200,10 +211,11 @@ fn required_u64(payload: &serde_json::Value, key: &str) -> KeeperResult<u64> {
 fn optional_u64(payload: &serde_json::Value, key: &str) -> KeeperResult<Option<u64>> {
     match payload.get(key) {
         None | Some(serde_json::Value::Null) => Ok(None),
-        Some(value) => value
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| bad(format!("payload field {key} must be a non-negative integer"))),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+            bad(format!(
+                "payload field {key} must be a non-negative integer"
+            ))
+        }),
     }
 }
 
@@ -221,7 +233,9 @@ fn optional_bool(payload: &serde_json::Value, key: &str) -> KeeperResult<Option<
     match payload.get(key) {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::Bool(value)) => Ok(Some(*value)),
-        Some(_) => Err(bad(format!("payload field {key} must be a boolean when present"))),
+        Some(_) => Err(bad(format!(
+            "payload field {key} must be a boolean when present"
+        ))),
     }
 }
 
@@ -317,7 +331,11 @@ fn fenced_epoch(
 }
 
 fn error_frame(request_id: &str, seq: u64, error: KeeperError) -> Frame {
-    let KeeperError { code, message, offset } = error;
+    let KeeperError {
+        code,
+        message,
+        offset,
+    } = error;
     Frame::new(
         Kind::Error,
         request_id.to_owned(),
@@ -332,7 +350,12 @@ fn error_frame(request_id: &str, seq: u64, error: KeeperError) -> Frame {
 
 /// The reply for a kind that has no dedicated ack: the request kind, echoed with what was applied.
 fn acked(frame: &Frame, payload: serde_json::Value) -> Frame {
-    Frame::new(frame.kind, frame.request_id.clone(), frame.frame_sequence, payload)
+    Frame::new(
+        frame.kind,
+        frame.request_id.clone(),
+        frame.frame_sequence,
+        payload,
+    )
 }
 
 /// A `CHECKPOINT_FETCH` page: one slice of the committed checkpoint, bound to the identity the
@@ -538,8 +561,8 @@ fn dispatch_verb(state: &ServerState, frame: &Frame) -> KeeperResult<Reply> {
         Kind::Write => {
             let session_id = required_str(&frame.payload, "sessionId")?;
             let epoch = required_u64(&frame.payload, "epoch")?;
-            let data = bytes_at(&frame.payload, "data")?
-                .ok_or_else(|| bad("write needs base64 data"))?;
+            let data =
+                bytes_at(&frame.payload, "data")?.ok_or_else(|| bad("write needs base64 data"))?;
             // `WRITE` has no dedicated ack kind and this crate does not own the numbering, so the
             // answer echoes the request kind with the applied count.
             let written = keeper.write(&session_id, epoch, &data)?;
@@ -784,9 +807,11 @@ fn dispatch_verb(state: &ServerState, frame: &Frame) -> KeeperResult<Reply> {
                             crate::checkpoint::MAX_CHECKPOINT_BYTES
                         )));
                     }
-                    Some(crate::handoff::read_shared(fd, total as usize).map_err(|error| {
-                        bad(format!("the checkpoint descriptor is unreadable: {error}"))
-                    })?)
+                    Some(
+                        crate::handoff::read_shared(fd, total as usize).map_err(|error| {
+                            bad(format!("the checkpoint descriptor is unreadable: {error}"))
+                        })?,
+                    )
                 }
                 None => bytes_at(&frame.payload, "data")?,
             };
@@ -795,16 +820,14 @@ fn dispatch_verb(state: &ServerState, frame: &Frame) -> KeeperResult<Reply> {
                 // bytes carried is passed through rather than corrected, so the store's typed
                 // `CHECKPOINT_CHUNK_MISMATCH` is what the peer sees instead of a silent rewrite of
                 // the size it asked for.
-                Some(bytes) => {
-                    keeper.install_checkpoint(
-                        &session_id,
-                        &checkpoint_id,
-                        sequence_offset,
-                        total_bytes.unwrap_or(bytes.len() as u64),
-                        bytes,
-                        epoch,
-                    )?
-                }
+                Some(bytes) => keeper.install_checkpoint(
+                    &session_id,
+                    &checkpoint_id,
+                    sequence_offset,
+                    total_bytes.unwrap_or(bytes.len() as u64),
+                    bytes,
+                    epoch,
+                )?,
                 // No data: open the chunked upload and answer with its progress so far.
                 None => {
                     let progress = keeper.begin_checkpoint(
@@ -899,8 +922,8 @@ fn dispatch_verb(state: &ServerState, frame: &Frame) -> KeeperResult<Reply> {
             let checkpoint_id = required_str(&frame.payload, "checkpointId")?;
             let sequence_offset = required_u64(&frame.payload, "sequenceOffset")?;
             let from_byte = optional_u64(&frame.payload, "fromByte")?.unwrap_or(0);
-            let requested = optional_u64(&frame.payload, "maxBytes")?
-                .unwrap_or(CHECKPOINT_FETCH_PAGE_BYTES);
+            let requested =
+                optional_u64(&frame.payload, "maxBytes")?.unwrap_or(CHECKPOINT_FETCH_PAGE_BYTES);
             let epoch = fenced_epoch(state, &session_id, &frame.payload)?;
             checkpoint_fetch_run(
                 keeper,
@@ -942,10 +965,9 @@ fn dispatch_verb(state: &ServerState, frame: &Frame) -> KeeperResult<Reply> {
 
         // `ACQUIRE_PTY` / `RELEASE_PTY` belong to the connection that sent them (the PTY returns to the
         // keeper when that connection closes), so `serve_connection` answers them, never `dispatch`.
-        Kind::AcquirePty | Kind::ReleasePty => Err(bad(format!(
-            "{:?} is served per connection",
-            frame.kind
-        ))),
+        Kind::AcquirePty | Kind::ReleasePty => {
+            Err(bad(format!("{:?} is served per connection", frame.kind)))
+        }
 
         // A kind that only the keeper may originate is a peer bug, and it is named rather than
         // silently dropped so a version skew shows up in the daemon's log.
@@ -995,11 +1017,17 @@ pub struct Reply {
 
 impl Reply {
     pub fn free(frames: Vec<Frame>) -> Self {
-        Self { frames, charge: None }
+        Self {
+            frames,
+            charge: None,
+        }
     }
 
     pub fn charged(frames: Vec<Frame>, charge: Charge) -> Self {
-        Self { frames, charge: Some(charge) }
+        Self {
+            frames,
+            charge: Some(charge),
+        }
     }
 
     pub fn frames(&self) -> &[Frame] {
@@ -1220,8 +1248,16 @@ fn wait_ready(
         Some(timeout) => timeout.as_millis().min(i32::MAX as u128) as libc::c_int,
     };
     let mut poll_fds = [
-        libc::pollfd { fd: client_fd, events: libc::POLLIN, revents: 0 },
-        libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+        libc::pollfd {
+            fd: client_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_fd.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        },
     ];
     let nfds: libc::nfds_t = if wake_fd.is_some() { 2 } else { 1 };
     loop {
@@ -1297,7 +1333,12 @@ fn next_attachment(
             // A peer that did not ask for live output gets its one answer and nothing more: the
             // current daemon client reads exactly one frame per request and correlates strictly by
             // request id, so an unsolicited `OUTPUT` would be read as the next verb's reply.
-            if reply.payload.get("liveOutput").and_then(|value| value.as_bool()) != Some(true) {
+            if reply
+                .payload
+                .get("liveOutput")
+                .and_then(|value| value.as_bool())
+                != Some(true)
+            {
                 return None;
             }
             // A run's end frame reports how far its page actually reached; the ack's
@@ -1334,7 +1375,11 @@ fn next_attachment(
         Kind::Replay => {
             let mut tap = current?;
             let end = replies.last()?;
-            if end.payload.get("sessionId").and_then(|value| value.as_str()) != Some(&tap.session_id)
+            if end
+                .payload
+                .get("sessionId")
+                .and_then(|value| value.as_str())
+                != Some(&tap.session_id)
             {
                 return Some(tap);
             }
@@ -1395,7 +1440,10 @@ struct OpenUpload {
 
 impl<'a> OpenUploads<'a> {
     fn new(keeper: &'a Keeper) -> Self {
-        Self { keeper, ids: Vec::new() }
+        Self {
+            keeper,
+            ids: Vec::new(),
+        }
     }
 
     /// Follows one answered request: an install that only opens an upload is recorded, and an
@@ -1405,7 +1453,10 @@ impl<'a> OpenUploads<'a> {
         if reply.frames().first().map(|frame| frame.kind) == Some(Kind::Error) {
             return;
         }
-        let Some(session_id) = request.payload.get("sessionId").and_then(|value| value.as_str())
+        let Some(session_id) = request
+            .payload
+            .get("sessionId")
+            .and_then(|value| value.as_str())
         else {
             return;
         };
@@ -1431,7 +1482,11 @@ impl<'a> OpenUploads<'a> {
                 // The epoch the install presented is the upload's, and answering it succeeded, so it
                 // is the newest one in force for the session. The token comes from the reply, because
                 // only the store issued it.
-                let Some(epoch) = request.payload.get("epoch").and_then(|value| value.as_u64()) else {
+                let Some(epoch) = request
+                    .payload
+                    .get("epoch")
+                    .and_then(|value| value.as_u64())
+                else {
                     return;
                 };
                 let Some(token) = reply
@@ -1565,13 +1620,13 @@ fn output_run(keeper: &Keeper, tap: &mut Attachment) -> KeeperResult<Option<Char
     );
     let bytes = encode(&frame)?;
     tap.sent = at.saturating_add(take as u64);
-    Ok(Some(ChargedWrite { frames: vec![bytes], _charge: charge }))
+    Ok(Some(ChargedWrite {
+        frames: vec![bytes],
+        _charge: charge,
+    }))
 }
 
-fn serve_connection(
-    state: Arc<ServerState>,
-    stream: UnixStream,
-) -> io::Result<()> {
+fn serve_connection(state: Arc<ServerState>, stream: UnixStream) -> io::Result<()> {
     let fd = stream.as_raw_fd();
     protocol::set_send_timeout(fd, SEND_TIMEOUT)?;
     // A peer that sends a header and then stalls must not hold this connection -- and its slot --
@@ -1940,7 +1995,10 @@ mod tests {
 
         // Every byte value, including the ones that exercise each 6-bit group.
         let all: Vec<u8> = (0u8..=255).collect();
-        assert_eq!(base64_decode(&base64_encode(&all)).expect("round trip"), all);
+        assert_eq!(
+            base64_decode(&base64_encode(&all)).expect("round trip"),
+            all
+        );
         assert_eq!(
             base64_decode(&base64_encode(b"\x1b[0m\xe4\xb8\xad")).expect("round trip"),
             &b"\x1b[0m\xe4\xb8\xad"[..]
@@ -2036,11 +2094,20 @@ mod tests {
     fn every_session_verb_on_an_unknown_session_reports_unknown_session() {
         let state = state();
         for (kind, payload) in [
-            (Kind::Attach, serde_json::json!({ "sessionId": "nope", "epoch": 1 })),
+            (
+                Kind::Attach,
+                serde_json::json!({ "sessionId": "nope", "epoch": 1 }),
+            ),
             (Kind::Head, serde_json::json!({ "sessionId": "nope" })),
             (Kind::Replay, serde_json::json!({ "sessionId": "nope" })),
-            (Kind::Kill, serde_json::json!({ "sessionId": "nope", "epoch": 1 })),
-            (Kind::Detach, serde_json::json!({ "sessionId": "nope", "epoch": 1 })),
+            (
+                Kind::Kill,
+                serde_json::json!({ "sessionId": "nope", "epoch": 1 }),
+            ),
+            (
+                Kind::Detach,
+                serde_json::json!({ "sessionId": "nope", "epoch": 1 }),
+            ),
             (
                 Kind::Resize,
                 serde_json::json!({ "sessionId": "nope", "epoch": 1, "cols": 80, "rows": 24 }),
@@ -2053,7 +2120,10 @@ mod tests {
                 Kind::Write,
                 serde_json::json!({ "sessionId": "nope", "epoch": 1, "data": base64_encode(b"x") }),
             ),
-            (Kind::CheckpointQuery, serde_json::json!({ "sessionId": "nope" })),
+            (
+                Kind::CheckpointQuery,
+                serde_json::json!({ "sessionId": "nope" }),
+            ),
             (
                 Kind::CheckpointFetch,
                 serde_json::json!({
@@ -2085,9 +2155,21 @@ mod tests {
         let state = state();
         for (kind, payload, expected) in [
             (Kind::Attach, serde_json::json!({}), "sessionId"),
-            (Kind::Write, serde_json::json!({ "sessionId": "s", "epoch": 1 }), "data"),
-            (Kind::Resize, serde_json::json!({ "sessionId": "s", "epoch": 1 }), "cols"),
-            (Kind::Signal, serde_json::json!({ "sessionId": "s", "epoch": 1 }), "signal"),
+            (
+                Kind::Write,
+                serde_json::json!({ "sessionId": "s", "epoch": 1 }),
+                "data",
+            ),
+            (
+                Kind::Resize,
+                serde_json::json!({ "sessionId": "s", "epoch": 1 }),
+                "cols",
+            ),
+            (
+                Kind::Signal,
+                serde_json::json!({ "sessionId": "s", "epoch": 1 }),
+                "signal",
+            ),
             (Kind::Spawn, serde_json::json!({}), "sessionId"),
             (
                 Kind::CheckpointInstall,
@@ -2153,10 +2235,7 @@ mod tests {
 
     #[test]
     fn a_keeper_originated_frame_is_named_rather_than_served() {
-        let reply = only(
-            &state(),
-            &frame(Kind::Output, 1, serde_json::json!({})),
-        );
+        let reply = only(&state(), &frame(Kind::Output, 1, serde_json::json!({})));
         assert_eq!(reply.kind, Kind::Error);
         assert_eq!(reply.payload["code"], "BAD_FRAME");
         assert!(reply.payload["message"]
@@ -2190,7 +2269,9 @@ mod tests {
             ]
         );
 
-        assert!(pairs(&serde_json::json!({}), "env").expect("absent").is_empty());
+        assert!(pairs(&serde_json::json!({}), "env")
+            .expect("absent")
+            .is_empty());
     }
 
     #[test]
@@ -2312,8 +2393,13 @@ mod tests {
         assert_eq!(frames.last().expect("end").kind, Kind::ReplayEnd);
         assert!(frames.len() <= protocol::MAX_INFLIGHT_FRAMES);
 
-        let first = frames[0].payload["sequenceOffset"].as_u64().expect("offset");
-        assert_eq!(first, from, "the run starts at the cursor the reader asked for");
+        let first = frames[0].payload["sequenceOffset"]
+            .as_u64()
+            .expect("offset");
+        assert_eq!(
+            first, from,
+            "the run starts at the cursor the reader asked for"
+        );
         let mut cursor = first;
         for frame in &frames {
             if frame.kind != Kind::ReplayChunk {
@@ -2398,8 +2484,13 @@ mod tests {
         let head = from + backlog.len() as u64;
 
         let frames = replay_run("req", 1, "s1", head, from, true, page_data);
-        let first = frames[0].payload["sequenceOffset"].as_u64().expect("offset");
-        assert_eq!(first, from, "the page starts at the cursor, not at `head - len`");
+        let first = frames[0].payload["sequenceOffset"]
+            .as_u64()
+            .expect("offset");
+        assert_eq!(
+            first, from,
+            "the page starts at the cursor, not at `head - len`"
+        );
 
         let end = frames.last().expect("end");
         assert_eq!(end.kind, Kind::ReplayEnd);
@@ -2408,8 +2499,16 @@ mod tests {
             Some(from + 1000),
             "the run ends where its own bytes end, so the next page resumes there"
         );
-        assert_eq!(end.payload["head"].as_u64(), Some(head), "the head is still reported");
-        assert_eq!(end.payload["more"], serde_json::json!(true), "the backlog continues");
+        assert_eq!(
+            end.payload["head"].as_u64(),
+            Some(head),
+            "the head is still reported"
+        );
+        assert_eq!(
+            end.payload["more"],
+            serde_json::json!(true),
+            "the backlog continues"
+        );
     }
 
     #[test]
@@ -2441,7 +2540,14 @@ mod tests {
     fn keeper_with_a_checkpoint(bytes: &[u8], offset: u64) -> (Arc<Keeper>, String) {
         let (keeper, session_id) = spawned_keeper();
         keeper
-            .install_checkpoint(&session_id, "cp-1", offset, bytes.len() as u64, bytes.to_vec(), 1)
+            .install_checkpoint(
+                &session_id,
+                "cp-1",
+                offset,
+                bytes.len() as u64,
+                bytes.to_vec(),
+                1,
+            )
             .expect("install");
         (keeper, session_id)
     }
@@ -2503,8 +2609,8 @@ mod tests {
                     chunk.payload["fromByte"].as_u64(),
                     Some(reassembled.len() as u64)
                 );
-                let bytes = base64_decode(chunk.payload["data"].as_str().expect("data"))
-                    .expect("base64");
+                let bytes =
+                    base64_decode(chunk.payload["data"].as_str().expect("data")).expect("base64");
                 assert!(bytes.len() <= CHECKPOINT_FETCH_CHUNK_BYTES);
                 reassembled.extend_from_slice(&bytes);
             }
@@ -2515,7 +2621,10 @@ mod tests {
             assert_eq!(end.payload["complete"], serde_json::json!(false));
         }
 
-        assert_eq!(reassembled, payload, "every committed byte must arrive once");
+        assert_eq!(
+            reassembled, payload,
+            "every committed byte must arrive once"
+        );
         assert_eq!(offset, payload.len() as u64);
         keeper.kill(&session_id).expect("kill");
     }
@@ -2543,7 +2652,10 @@ mod tests {
         );
         assert_eq!(reply.kind, Kind::Error);
         assert_eq!(reply.payload["code"], "STALE_CHECKPOINT");
-        assert_eq!(reply.payload["offset"], 9, "the committed offset is reported");
+        assert_eq!(
+            reply.payload["offset"], 9,
+            "the committed offset is reported"
+        );
         keeper.kill(&session_id).expect("kill");
     }
 
@@ -2644,8 +2756,14 @@ mod tests {
         assert_eq!(replies[0].payload["liveOutput"], serde_json::json!(true));
         let tap = next_attachment(None, &request, &replies).expect("tap armed");
         assert_eq!(tap.session_id, session_id);
-        assert_eq!(tap.epoch, 2, "the ack's epoch, which the tap then fences every read with");
-        assert_eq!(tap.sent, replies[0].payload["sequenceOffset"].as_u64().expect("head"));
+        assert_eq!(
+            tap.epoch, 2,
+            "the ack's epoch, which the tap then fences every read with"
+        );
+        assert_eq!(
+            tap.sent,
+            replies[0].payload["sequenceOffset"].as_u64().expect("head")
+        );
     }
 
     #[test]
@@ -2717,12 +2835,29 @@ mod tests {
 
     #[test]
     fn detach_ends_the_tap_and_replying_with_an_error_keeps_it() {
-        let tap = Attachment { session_id: "s1".to_owned(), epoch: 1, sent: 40 };
-        let detach = frame(Kind::Detach, 1, serde_json::json!({ "sessionId": "s1", "epoch": 1 }));
-        let ack = Frame::new(Kind::Detach, "req", 1, serde_json::json!({ "sessionId": "s1" }));
+        let tap = Attachment {
+            session_id: "s1".to_owned(),
+            epoch: 1,
+            sent: 40,
+        };
+        let detach = frame(
+            Kind::Detach,
+            1,
+            serde_json::json!({ "sessionId": "s1", "epoch": 1 }),
+        );
+        let ack = Frame::new(
+            Kind::Detach,
+            "req",
+            1,
+            serde_json::json!({ "sessionId": "s1" }),
+        );
         assert!(next_attachment(Some(tap.clone()), &detach, &[ack]).is_none());
 
-        let write = frame(Kind::Write, 2, serde_json::json!({ "sessionId": "s1", "epoch": 1 }));
+        let write = frame(
+            Kind::Write,
+            2,
+            serde_json::json!({ "sessionId": "s1", "epoch": 1 }),
+        );
         let refused = Frame::new(
             Kind::Error,
             "req",
@@ -2755,7 +2890,10 @@ mod tests {
         assert_eq!(reply.kind, Kind::Error);
         assert_eq!(reply.payload["code"], "CHECKPOINT_CHUNK_MISMATCH");
         assert_eq!(
-            keeper.checkpoint_info(&session_id).expect("info").checkpoint_id,
+            keeper
+                .checkpoint_info(&session_id)
+                .expect("info")
+                .checkpoint_id,
             "cp-1",
             "a refused install leaves the previous recovery point in place"
         );
@@ -2778,20 +2916,37 @@ mod tests {
                     "epoch": 1,
                 }),
             )
-            .with_fds(vec![crate::handoff::shared_copy(&bytes).expect("shared copy")])
+            .with_fds(vec![
+                crate::handoff::shared_copy(&bytes).expect("shared copy")
+            ])
         };
         // A declaration past what the object holds is refused, and the previous point is kept. (The
         // object is page-rounded on macOS, so the overrun is well past any page.)
-        let refused = only(&state, &install(bytes.len() as u64 + 1024 * 1024, "cp-too-long"));
+        let refused = only(
+            &state,
+            &install(bytes.len() as u64 + 1024 * 1024, "cp-too-long"),
+        );
         assert_eq!(refused.kind, Kind::Error, "{refused:?}");
-        assert_eq!(keeper.checkpoint_info(&session_id).expect("info").checkpoint_id, "cp-1");
+        assert_eq!(
+            keeper
+                .checkpoint_info(&session_id)
+                .expect("info")
+                .checkpoint_id,
+            "cp-1"
+        );
 
         let ack = only(&state, &install(bytes.len() as u64, "cp-fd"));
         assert_eq!(ack.kind, Kind::CheckpointAck, "{ack:?}");
         assert_eq!(ack.payload["storedBytes"], bytes.len() as u64);
         let info = keeper.checkpoint_info(&session_id).expect("info");
-        assert_eq!((info.checkpoint_id.as_str(), info.sequence_offset), ("cp-fd", 7));
-        assert_eq!(keeper.checkpoint_bytes(&session_id).expect("committed"), bytes);
+        assert_eq!(
+            (info.checkpoint_id.as_str(), info.sequence_offset),
+            ("cp-fd", 7)
+        );
+        assert_eq!(
+            keeper.checkpoint_bytes(&session_id).expect("committed"),
+            bytes
+        );
     }
 
     #[test]
@@ -2836,12 +2991,20 @@ mod tests {
             ),
         )
         .into_frames();
-        assert_eq!(replay.len(), 1, "an empty page answers with its end frame alone: {replay:?}");
+        assert_eq!(
+            replay.len(),
+            1,
+            "an empty page answers with its end frame alone: {replay:?}"
+        );
         let end = replay.remove(0);
         assert_eq!(end.kind, Kind::ReplayEnd, "{:?}", end.payload);
         let head = only(
             &state,
-            &frame(Kind::Head, 1, serde_json::json!({ "sessionId": session_id })),
+            &frame(
+                Kind::Head,
+                1,
+                serde_json::json!({ "sessionId": session_id }),
+            ),
         );
         assert_eq!(head.kind, Kind::HeadAck, "{:?}", head.payload);
         assert_eq!(head.payload["sequenceOffset"], 0);
@@ -2866,8 +3029,14 @@ mod tests {
         let used = keeper.budget().used();
 
         for (kind, payload) in [
-            (Kind::Attach, serde_json::json!({ "sessionId": session_id, "epoch": 1 })),
-            (Kind::Head, serde_json::json!({ "sessionId": session_id, "epoch": 1 })),
+            (
+                Kind::Attach,
+                serde_json::json!({ "sessionId": session_id, "epoch": 1 }),
+            ),
+            (
+                Kind::Head,
+                serde_json::json!({ "sessionId": session_id, "epoch": 1 }),
+            ),
             (
                 Kind::Replay,
                 serde_json::json!({ "sessionId": session_id, "epoch": 1, "fromSequence": 0 }),
@@ -2888,8 +3057,14 @@ mod tests {
                 Kind::Signal,
                 serde_json::json!({ "sessionId": session_id, "epoch": 1, "signal": "interrupt" }),
             ),
-            (Kind::Detach, serde_json::json!({ "sessionId": session_id, "epoch": 1 })),
-            (Kind::Kill, serde_json::json!({ "sessionId": session_id, "epoch": 1 })),
+            (
+                Kind::Detach,
+                serde_json::json!({ "sessionId": session_id, "epoch": 1 }),
+            ),
+            (
+                Kind::Kill,
+                serde_json::json!({ "sessionId": session_id, "epoch": 1 }),
+            ),
             (
                 Kind::CheckpointInstall,
                 serde_json::json!({
@@ -2944,19 +3119,32 @@ mod tests {
             ),
         ] {
             let reply = only(&state, &frame(kind, 3, payload));
-            assert_eq!(reply.kind, Kind::Error, "{kind:?} must refuse a stale epoch");
+            assert_eq!(
+                reply.kind,
+                Kind::Error,
+                "{kind:?} must refuse a stale epoch"
+            );
             assert_eq!(reply.payload["code"], "EPOCH_MISMATCH", "{kind:?}");
         }
 
         // And nothing the stale wall refused left a mark.
-        assert!(keeper.contains(&session_id), "no stale verb retired the session");
+        assert!(
+            keeper.contains(&session_id),
+            "no stale verb retired the session"
+        );
         assert_eq!(
-            keeper.checkpoint_info(&session_id).expect("info").checkpoint_id,
+            keeper
+                .checkpoint_info(&session_id)
+                .expect("info")
+                .checkpoint_id,
             "cp-1",
             "no stale checkpoint verb replaced the committed one"
         );
         assert_eq!(
-            keeper.checkpoint_info(&session_id).expect("info").sequence_offset,
+            keeper
+                .checkpoint_info(&session_id)
+                .expect("info")
+                .sequence_offset,
             4
         );
         assert_eq!(
@@ -2964,7 +3152,11 @@ mod tests {
             0,
             "the refused chunked install opened no upload"
         );
-        assert_eq!(keeper.budget().used(), used, "no stale verb charged or released anything");
+        assert_eq!(
+            keeper.budget().used(),
+            used,
+            "no stale verb charged or released anything"
+        );
         keeper.kill(&session_id).expect("kill");
     }
 
@@ -3101,7 +3293,10 @@ mod tests {
 
         let committed = keeper.budget().checkpoint_committed_bytes();
         assert_eq!(
-            keeper.checkpoint_info(&session_id).expect("info").checkpoint_id,
+            keeper
+                .checkpoint_info(&session_id)
+                .expect("info")
+                .checkpoint_id,
             "cp-1",
             "a committed checkpoint survives the connection that installed it"
         );
@@ -3254,7 +3449,10 @@ mod tests {
             tap.sent, 624_288,
             "the cursor is the end of the page the ack delivered, not the session head"
         );
-        assert!(tap.sent < 900_000, "the head would have skipped the remainder");
+        assert!(
+            tap.sent < 900_000,
+            "the head would have skipped the remainder"
+        );
     }
 
     #[test]
@@ -3265,30 +3463,54 @@ mod tests {
         let waker = OutputWaker::new().expect("wake pipe");
 
         assert_eq!(
-            wait_ready(client.as_raw_fd(), Some(waker.read_fd()), Some(Duration::ZERO))
-                .expect("idle poll"),
-            PollReady { client: false, wake: false }
+            wait_ready(
+                client.as_raw_fd(),
+                Some(waker.read_fd()),
+                Some(Duration::ZERO)
+            )
+            .expect("idle poll"),
+            PollReady {
+                client: false,
+                wake: false
+            }
         );
 
         waker.wake();
         waker.wake();
         assert_eq!(
             wait_ready(client.as_raw_fd(), Some(waker.read_fd()), None).expect("woken poll"),
-            PollReady { client: false, wake: true }
+            PollReady {
+                client: false,
+                wake: true
+            }
         );
 
         waker.clear();
         assert_eq!(
-            wait_ready(client.as_raw_fd(), Some(waker.read_fd()), Some(Duration::ZERO))
-                .expect("cleared poll"),
-            PollReady { client: false, wake: false }
+            wait_ready(
+                client.as_raw_fd(),
+                Some(waker.read_fd()),
+                Some(Duration::ZERO)
+            )
+            .expect("cleared poll"),
+            PollReady {
+                client: false,
+                wake: false
+            }
         );
 
         peer.write_all(b"x").expect("write client byte");
         assert_eq!(
-            wait_ready(client.as_raw_fd(), Some(waker.read_fd()), Some(Duration::ZERO))
-                .expect("client ready"),
-            PollReady { client: true, wake: false }
+            wait_ready(
+                client.as_raw_fd(),
+                Some(waker.read_fd()),
+                Some(Duration::ZERO)
+            )
+            .expect("client ready"),
+            PollReady {
+                client: true,
+                wake: false
+            }
         );
     }
 
@@ -3315,10 +3537,16 @@ mod tests {
             })
             .expect("spawn");
 
-        let state = Arc::new(ServerState::new(Arc::clone(&keeper), unsafe { libc::getuid() }));
+        let state = Arc::new(ServerState::new(Arc::clone(&keeper), unsafe {
+            libc::getuid()
+        }));
         let (client, server) = UnixStream::pair().expect("socketpair");
-        client.set_read_timeout(Some(Duration::from_secs(15))).expect("read timeout");
-        client.set_write_timeout(Some(Duration::from_secs(15))).expect("write timeout");
+        client
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("read timeout");
+        client
+            .set_write_timeout(Some(Duration::from_secs(15)))
+            .expect("write timeout");
         let conn_state = Arc::clone(&state);
         let server_thread = std::thread::spawn(move || serve_connection(conn_state, server));
 
@@ -3357,16 +3585,18 @@ mod tests {
                 Kind::Write => write_acked = true,
                 Kind::Output => {
                     output_frames += 1;
-                    let chunk = base64_decode(
-                        incoming.payload["data"].as_str().expect("output data"),
-                    )
-                    .expect("base64");
+                    let chunk =
+                        base64_decode(incoming.payload["data"].as_str().expect("output data"))
+                            .expect("base64");
                     received_a += chunk.iter().filter(|&&b| b == b'A').count();
                 }
                 other => panic!("unexpected frame while streaming live output: {other:?}"),
             }
         }
-        assert!(output_frames >= 3, "96 KiB must span at least 3 OUTPUT_CHUNK_BYTES frames");
+        assert!(
+            output_frames >= 3,
+            "96 KiB must span at least 3 OUTPUT_CHUNK_BYTES frames"
+        );
         assert_eq!(received_a, expected_bytes);
 
         // Control verbs remain responsive after streaming.
@@ -3397,7 +3627,10 @@ mod tests {
         assert_eq!(detach_ack.kind, Kind::Detach);
 
         drop(client);
-        server_thread.join().expect("server thread").expect("clean exit");
+        server_thread
+            .join()
+            .expect("server thread")
+            .expect("clean exit");
         keeper.kill(&session_id).expect("kill");
         assert_eq!(keeper.budget().used(), 0);
     }
@@ -3413,8 +3646,13 @@ mod tests {
 
         let keeper = Arc::new(Keeper::with_default_budget("test-generation"));
         let session_id = "s-old-poller".to_owned();
-        let expected: Vec<u8> = (1..=100_000u32).flat_map(|n| format!("{n}\n").into_bytes()).collect();
-        assert!(expected.len() > RESPONSE_BYTES_PER_REQUEST, "the output must span pages");
+        let expected: Vec<u8> = (1..=100_000u32)
+            .flat_map(|n| format!("{n}\n").into_bytes())
+            .collect();
+        assert!(
+            expected.len() > RESPONSE_BYTES_PER_REQUEST,
+            "the output must span pages"
+        );
         keeper
             .spawn(SpawnRequest {
                 session_id: session_id.clone(),
@@ -3435,12 +3673,16 @@ mod tests {
             .expect("spawn");
 
         let (client, server) = UnixStream::pair().expect("socketpair");
-        client.set_read_timeout(Some(Duration::from_secs(15))).expect("read timeout");
+        client
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("read timeout");
 
         // Wait for the whole burst on the session's own output wakeups: each pump push wakes the
         // pipe, and clearing it before reading the head means no push can be missed.
         let waker = Arc::new(OutputWaker::new().expect("wake pipe"));
-        let registration = keeper.register_output_waker(&session_id, &waker).expect("register");
+        let registration = keeper
+            .register_output_waker(&session_id, &waker)
+            .expect("register");
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             waker.clear();
@@ -3453,7 +3695,9 @@ mod tests {
         }
         drop(registration);
 
-        let state = Arc::new(ServerState::new(Arc::clone(&keeper), unsafe { libc::getuid() }));
+        let state = Arc::new(ServerState::new(Arc::clone(&keeper), unsafe {
+            libc::getuid()
+        }));
         let server_thread = std::thread::spawn(move || serve_connection(state, server));
         let mut seq = 0u64;
         let mut call = |kind: Kind, payload: serde_json::Value| -> (String, Frame) {
@@ -3461,7 +3705,10 @@ mod tests {
             let request = frame(kind, seq, payload);
             protocol::send_frame(client.as_raw_fd(), &request).expect("send");
             let reply = protocol::recv_frame(client.as_raw_fd()).expect("reply");
-            assert_eq!(reply.request_id, request.request_id, "an old client reads replies only: {reply:?}");
+            assert_eq!(
+                reply.request_id, request.request_id,
+                "an old client reads replies only: {reply:?}"
+            );
             (request.request_id, reply)
         };
         let read_run = |request_id: &str, data: &mut Vec<u8>| -> serde_json::Value {
@@ -3470,7 +3717,8 @@ mod tests {
                 assert_eq!(frame.request_id, request_id, "{frame:?}");
                 match frame.kind {
                     Kind::ReplayChunk => data.extend(
-                        base64_decode(frame.payload["data"].as_str().expect("data")).expect("base64"),
+                        base64_decode(frame.payload["data"].as_str().expect("data"))
+                            .expect("base64"),
                     ),
                     Kind::ReplayEnd => return frame.payload,
                     other => panic!("an old poller got {other:?}: {:?}", frame.payload),
@@ -3490,12 +3738,20 @@ mod tests {
             serde_json::json!({ "sessionId": session_id, "epoch": 2, "afterSequence": 0, "chunked": true, "liveOutput": false }),
         );
         assert_eq!(ack.kind, Kind::AttachAck, "{:?}", ack.payload);
-        assert!(ack.payload.get("replayGap").is_none_or(|gap| gap.is_null()), "{:?}", ack.payload);
+        assert!(
+            ack.payload.get("replayGap").is_none_or(|gap| gap.is_null()),
+            "{:?}",
+            ack.payload
+        );
         let mut fenced = Vec::new();
         let mut cursor = if ack.payload["dataChunked"] == serde_json::json!(true) {
-            read_run(&attach_id, &mut fenced)["sequenceOffset"].as_u64().expect("run end")
+            read_run(&attach_id, &mut fenced)["sequenceOffset"]
+                .as_u64()
+                .expect("run end")
         } else {
-            fenced.extend(base64_decode(ack.payload["data"].as_str().expect("data")).expect("base64"));
+            fenced.extend(
+                base64_decode(ack.payload["data"].as_str().expect("data")).expect("base64"),
+            );
             fenced.len() as u64
         };
         // `replay_page`: fenced pages from the cursor until the keeper says there is no more.
@@ -3517,7 +3773,12 @@ mod tests {
             assert!(pages < 64, "paging must terminate");
         }
         assert_eq!(cursor, expected.len() as u64);
-        assert!(fenced == expected, "fenced pages returned {} bytes, not the {} written", fenced.len(), expected.len());
+        assert!(
+            fenced == expected,
+            "fenced pages returned {} bytes, not the {} written",
+            fenced.len(),
+            expected.len()
+        );
 
         // The oldest form carries no epoch at all and is still answered from the same log.
         let mut unfenced = Vec::new();
@@ -3536,10 +3797,18 @@ mod tests {
                 break;
             }
         }
-        assert!(unfenced == expected, "unfenced pages returned {} bytes, not the {} written", unfenced.len(), expected.len());
+        assert!(
+            unfenced == expected,
+            "unfenced pages returned {} bytes, not the {} written",
+            unfenced.len(),
+            expected.len()
+        );
 
         drop(client);
-        server_thread.join().expect("server thread").expect("clean exit");
+        server_thread
+            .join()
+            .expect("server thread")
+            .expect("clean exit");
         keeper.kill(&session_id).expect("kill");
         assert_eq!(keeper.budget().used(), 0);
     }

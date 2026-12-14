@@ -74,9 +74,18 @@ impl BudgetRefusal {
     /// The requested and available byte counts, for a log line that names the numbers.
     pub fn figures(self) -> (u64, u64) {
         match self {
-            Self::Memory { requested, available }
-            | Self::Replay { requested, available }
-            | Self::Checkpoint { requested, available } => (requested, available),
+            Self::Memory {
+                requested,
+                available,
+            }
+            | Self::Replay {
+                requested,
+                available,
+            }
+            | Self::Checkpoint {
+                requested,
+                available,
+            } => (requested, available),
         }
     }
 
@@ -104,7 +113,10 @@ impl fmt::Display for BudgetRefusal {
             Self::Replay { .. } => "replay",
             Self::Checkpoint { .. } => "checkpoint",
         };
-        write!(f, "{what} budget refused {requested} bytes ({available} available)")
+        write!(
+            f,
+            "{what} budget refused {requested} bytes ({available} available)"
+        )
     }
 }
 
@@ -222,11 +234,17 @@ impl MemoryBudget {
     pub fn try_reserve_replay(&mut self, bytes: u64) -> Result<(), BudgetRefusal> {
         let replay_available = self.replay_available();
         if bytes > replay_available {
-            return Err(BudgetRefusal::Replay { requested: bytes, available: replay_available });
+            return Err(BudgetRefusal::Replay {
+                requested: bytes,
+                available: replay_available,
+            });
         }
         let available = self.available();
         if bytes > available {
-            return Err(BudgetRefusal::Memory { requested: bytes, available });
+            return Err(BudgetRefusal::Memory {
+                requested: bytes,
+                available,
+            });
         }
         self.replay_bytes = self.replay_bytes.saturating_add(bytes);
         Ok(())
@@ -242,7 +260,10 @@ impl MemoryBudget {
         let requested = bytes as u64;
         let available = self.available();
         if requested > available {
-            return Err(BudgetRefusal::Checkpoint { requested, available });
+            return Err(BudgetRefusal::Checkpoint {
+                requested,
+                available,
+            });
         }
         self.checkpoint_pending = self.checkpoint_pending.saturating_add(requested);
         Ok(())
@@ -363,7 +384,10 @@ mod tests {
         assert_eq!(budget.total(), BUDGET_AGGREGATE_BYTES as u64);
         assert_eq!(budget.replay_limit(), REPLAY_AGGREGATE_BYTES as u64);
         assert_eq!(budget.available(), budget.total());
-        assert_eq!(MemoryBudget::default().total(), BUDGET_AGGREGATE_BYTES as u64);
+        assert_eq!(
+            MemoryBudget::default().total(),
+            BUDGET_AGGREGATE_BYTES as u64
+        );
     }
 
     #[test]
@@ -372,13 +396,27 @@ mod tests {
         budget.try_reserve_replay(12).expect("12 of 16 fits");
         assert_eq!(budget.replay_bytes(), 12);
 
-        let refusal = budget.try_reserve_replay(8).expect_err("the replay sub-cap must refuse");
-        assert_eq!(refusal, BudgetRefusal::Replay { requested: 8, available: 4 });
+        let refusal = budget
+            .try_reserve_replay(8)
+            .expect_err("the replay sub-cap must refuse");
+        assert_eq!(
+            refusal,
+            BudgetRefusal::Replay {
+                requested: 8,
+                available: 4
+            }
+        );
         assert_eq!(refusal.code(), KeeperErrorCode::ReplayBudgetExhausted);
-        assert_eq!(budget.replay_bytes(), 12, "a refusal never partially charges");
+        assert_eq!(
+            budget.replay_bytes(),
+            12,
+            "a refusal never partially charges"
+        );
 
         budget.release_replay(12);
-        budget.try_reserve_replay(16).expect("the sub-cap reopens after a release");
+        budget
+            .try_reserve_replay(16)
+            .expect("the sub-cap reopens after a release");
     }
 
     #[test]
@@ -387,8 +425,16 @@ mod tests {
         // allowed 56, so the aggregate cap is what refuses.
         let mut budget = MemoryBudget::with_limits(64, 64);
         assert!(budget.try_reserve(16), "session reservation fits");
-        let refusal = budget.try_reserve_replay(56).expect_err("the aggregate cap must refuse");
-        assert_eq!(refusal, BudgetRefusal::Memory { requested: 56, available: 48 });
+        let refusal = budget
+            .try_reserve_replay(56)
+            .expect_err("the aggregate cap must refuse");
+        assert_eq!(
+            refusal,
+            BudgetRefusal::Memory {
+                requested: 56,
+                available: 48
+            }
+        );
         assert_eq!(refusal.code(), KeeperErrorCode::MemoryBudgetExhausted);
         assert_eq!(budget.replay_bytes(), 0);
     }
@@ -396,15 +442,26 @@ mod tests {
     #[test]
     fn a_chunk_allocation_is_refused_when_the_aggregate_cap_is_full() {
         let mut budget = MemoryBudget::with_limits(1024, 512);
-        budget.try_reserve_checkpoint_chunk(768).expect("the first chunk fits");
+        budget
+            .try_reserve_checkpoint_chunk(768)
+            .expect("the first chunk fits");
         let refusal = budget
             .try_reserve_checkpoint_chunk(512)
             .expect_err("a chunk beyond the cap must be refused");
-        assert_eq!(refusal, BudgetRefusal::Checkpoint { requested: 512, available: 256 });
+        assert_eq!(
+            refusal,
+            BudgetRefusal::Checkpoint {
+                requested: 512,
+                available: 256
+            }
+        );
         assert_eq!(refusal.code(), KeeperErrorCode::CheckpointBudgetExhausted);
         assert_eq!(budget.checkpoint_pending_bytes(), 768);
         assert_eq!(budget.checkpoint_committed_bytes(), 0);
-        assert!(refusal.as_error("checkpoint cp1").message.contains("checkpoint budget"));
+        assert!(refusal
+            .as_error("checkpoint cp1")
+            .message
+            .contains("checkpoint budget"));
     }
 
     #[test]
@@ -415,14 +472,18 @@ mod tests {
         budget.abort_checkpoint_chunk(1000);
         assert_eq!(budget.checkpoint_pending_bytes(), 0);
         assert_eq!(budget.available(), 1024);
-        budget.try_reserve_checkpoint_chunk(1000).expect("capacity is available again");
+        budget
+            .try_reserve_checkpoint_chunk(1000)
+            .expect("capacity is available again");
     }
 
     #[test]
     fn a_committed_chunk_stays_charged_and_session_release_returns_the_rest() {
         let mut budget = MemoryBudget::with_limits(1024, 512);
         assert!(budget.try_reserve(64), "session reservation");
-        budget.try_reserve_checkpoint_chunk(128).expect("chunk fits");
+        budget
+            .try_reserve_checkpoint_chunk(128)
+            .expect("chunk fits");
         budget.commit_checkpoint_chunk(128);
         assert_eq!(budget.checkpoint_pending_bytes(), 0);
         assert_eq!(budget.checkpoint_committed_bytes(), 128);
@@ -450,9 +511,15 @@ mod tests {
         // smaller figure is the point: silently clamping here would leave committed bytes the store
         // really holds outside the cap it is supposed to respect.
         let mut budget = MemoryBudget::with_limits(4096, 512);
-        budget.try_reserve_checkpoint_chunk(128).expect("chunk fits");
+        budget
+            .try_reserve_checkpoint_chunk(128)
+            .expect("chunk fits");
         budget.commit_checkpoint_chunk(256);
-        assert_eq!(budget.checkpoint_pending_bytes(), 0, "the bucket floors at zero");
+        assert_eq!(
+            budget.checkpoint_pending_bytes(),
+            0,
+            "the bucket floors at zero"
+        );
         assert_eq!(
             budget.checkpoint_committed_bytes(),
             256,
@@ -477,7 +544,10 @@ mod tests {
 
         let mut charge = Charge::empty(Arc::clone(&budget));
         assert!(charge.grow(512));
-        assert!(!charge.grow(1024), "a charge that does not fit grows by nothing");
+        assert!(
+            !charge.grow(1024),
+            "a charge that does not fit grows by nothing"
+        );
         assert_eq!(charge.bytes(), 512, "the refused growth charged nothing");
         charge.release(256);
         assert_eq!(charge.bytes(), 256);

@@ -156,8 +156,10 @@ impl TestDaemonClient {
     async fn describe_session(
         &mut self,
         session_id: &str,
-    ) -> Result<ferryx_lib::daemon::protocol::DaemonSessionDetails, Box<dyn std::error::Error + Send + Sync>>
-    {
+    ) -> Result<
+        ferryx_lib::daemon::protocol::DaemonSessionDetails,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         let resp = self
             .send_request(&DaemonRequest::DescribeSession {
                 session_id: session_id.to_string(),
@@ -216,7 +218,8 @@ impl TestAttachStream {
         let mut line = String::new();
         timeout(Duration::from_secs(5), reader.read_line(&mut line)).await??;
         let hs_resp: DaemonResponse = serde_json::from_str(line.trim())?;
-        if !matches!(hs_resp, DaemonResponse::HandshakeOk { pid, version, .. } if pid == expected_pid && version == DAEMON_PROTOCOL_VERSION) {
+        if !matches!(hs_resp, DaemonResponse::HandshakeOk { pid, version, .. } if pid == expected_pid && version == DAEMON_PROTOCOL_VERSION)
+        {
             return Err(format!("Expected HandshakeOk, got {hs_resp:?}").into());
         }
 
@@ -252,7 +255,9 @@ impl TestAttachStream {
         max_duration: Duration,
     ) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
         let mut accumulated = match &self.attach_resp {
-            DaemonResponse::AttachOk { history, .. } => String::from_utf8_lossy(history).to_string(),
+            DaemonResponse::AttachOk { history, .. } => {
+                String::from_utf8_lossy(history).to_string()
+            }
             _ => String::new(),
         };
         let start = std::time::Instant::now();
@@ -262,7 +267,7 @@ impl TestAttachStream {
             }
             if start.elapsed() >= max_duration {
                 return Err(
-                    format!("shell never reported its pid; accumulated: {accumulated:?}").into()
+                    format!("shell never reported its pid; accumulated: {accumulated:?}").into(),
                 );
             }
             let rem = max_duration.saturating_sub(start.elapsed());
@@ -467,7 +472,12 @@ impl PrivateDaemons {
                         .await
                         .expect("watcher ended")
                         .expect("watch error");
-                    if TestDaemonClient::connect(&self.socket(), self.pid(index)).await.is_ok() { break }
+                    if TestDaemonClient::connect(&self.socket(), self.pid(index))
+                        .await
+                        .is_ok()
+                    {
+                        break;
+                    }
                 }
             })
             .await
@@ -527,7 +537,14 @@ async fn run_v5_handover_case(v5_flag: Option<&'static str>) {
         .expect("register ws on D1");
 
     let s1 = client1
-        .spawn_with_shell("req-v5-s1", ws_id, 80, 24, Some("/bin/sh"), Some(&canonical_repo))
+        .spawn_with_shell(
+            "req-v5-s1",
+            ws_id,
+            80,
+            24,
+            Some("/bin/sh"),
+            Some(&canonical_repo),
+        )
         .await
         .expect("spawn s1 on D1");
 
@@ -623,7 +640,10 @@ async fn run_v5_handover_case(v5_flag: Option<&'static str>) {
     .await
     .unwrap_or(false);
 
-    assert!(exited, "Predecessor daemon D1 must exit immediately after v5 commit");
+    assert!(
+        exited,
+        "Predecessor daemon D1 must exit immediately after v5 commit"
+    );
 
     // A session that only LOOKS preserved is not preserved. Retained history is served from the
     // hub snapshot even when the child is gone, so liveness and a fresh round-trip are the real
@@ -716,7 +736,10 @@ async fn run_v5_handover_case(v5_flag: Option<&'static str>) {
     );
 
     let routes_file = daemons.root.path().join("runtime/handover_routes.json");
-    assert!(!routes_file.exists(), "handover_routes.json must NOT exist on v5 path");
+    assert!(
+        !routes_file.exists(),
+        "handover_routes.json must NOT exist on v5 path"
+    );
 }
 
 #[tokio::test]
@@ -892,13 +915,19 @@ async fn a_session_exported_to_a_slow_successor_survives_and_returns_on_abort() 
         .expect("assembled marker must appear after D1 resumes reading");
 
     // 9. after = list_sessions(). Sort both and assert they are equal.
-    let mut after = client1.list_sessions().await.expect("list_sessions after abort");
+    let mut after = client1
+        .list_sessions()
+        .await
+        .expect("list_sessions after abort");
     let mut before_sorted = before.clone();
     before_sorted.sort();
     after.sort();
     assert_eq!(before_sorted, after);
     eprintln!("C6_SESSION_IDS case=slow-successor-abort before={before_sorted:?} after={after:?}");
-    assert!(process_is_alive(child_pid), "child process must remain alive");
+    assert!(
+        process_is_alive(child_pid),
+        "child process must remain alive"
+    );
 }
 
 /// True when a fresh open file description cannot take an exclusive flock on path, exactly as
@@ -963,7 +992,9 @@ async fn a_v5_successor_adopts_the_public_socket_and_locks_without_a_gap() {
         .await
         .expect("PrepareHandover")
     {
-        DaemonResponse::PrepareHandoverOk { legacy_socket_path, .. } => legacy_socket_path,
+        DaemonResponse::PrepareHandoverOk {
+            legacy_socket_path, ..
+        } => legacy_socket_path,
         other => panic!("Expected PrepareHandoverOk, got {other:?}"),
     };
     assert_authority_held(&daemons, "prepared");
@@ -1078,7 +1109,10 @@ async fn before_commit_hello_names_the_predecessor_and_the_candidate_accepts_not
         .send_request(&DaemonRequest::AbortHandover)
         .await
         .expect("AbortHandover");
-    assert!(matches!(abort, DaemonResponse::AbortHandoverOk), "{abort:?}");
+    assert!(
+        matches!(abort, DaemonResponse::AbortHandoverOk),
+        "{abort:?}"
+    );
     TestDaemonClient::connect(&socket_path, pid_d1)
         .await
         .expect("the predecessor keeps serving after the abort");
@@ -1098,26 +1132,48 @@ fn owner_record_pid(runtime: &Path) -> Option<u64> {
 async fn owner_publication_failures_do_not_stop_the_successor_serving() {
     use notify::Watcher;
     let mut daemons = PrivateDaemons::with_v5_flag(None);
-    daemons.successor_env.push(("FERRYX_QA_OWNER_PUBLISH_FAILURES", "3"));
+    daemons
+        .successor_env
+        .push(("FERRYX_QA_OWNER_PUBLISH_FAILURES", "3"));
     // Deterministic gate: every publication attempt fails while this file exists, so the
     // unpublished window below is always exercised, not only when the retry task is slow.
     let hold = daemons.root.path().join("owner-publish.hold");
     std::fs::write(&hold, b"").expect("arm the owner publication hold");
     let hold_env: &'static str = Box::leak(hold.to_string_lossy().into_owned().into_boxed_str());
-    daemons.successor_env.push(("FERRYX_QA_OWNER_PUBLISH_HOLD", hold_env));
+    daemons
+        .successor_env
+        .push(("FERRYX_QA_OWNER_PUBLISH_HOLD", hold_env));
     let socket_path = daemons.socket();
     let runtime = daemons.root.path().join("runtime");
     let d1 = daemons.launch(None).await;
     let pid_d1 = daemons.pid(d1);
     let repo = daemons.repo();
-    let mut client1 = TestDaemonClient::connect(&socket_path, pid_d1).await.expect("connect D1");
-    client1.register_workspace("ws-owner-retry", &repo).await.expect("register ws");
+    let mut client1 = TestDaemonClient::connect(&socket_path, pid_d1)
+        .await
+        .expect("connect D1");
+    client1
+        .register_workspace("ws-owner-retry", &repo)
+        .await
+        .expect("register ws");
     let session = client1
-        .spawn_with_shell("req-owner-retry", "ws-owner-retry", 80, 24, Some("/bin/sh"), Some(&repo))
+        .spawn_with_shell(
+            "req-owner-retry",
+            "ws-owner-retry",
+            80,
+            24,
+            Some("/bin/sh"),
+            Some(&repo),
+        )
         .await
         .expect("spawn on D1");
-    let legacy = match client1.send_request(&DaemonRequest::PrepareHandover).await.expect("prepare") {
-        DaemonResponse::PrepareHandoverOk { legacy_socket_path, .. } => legacy_socket_path,
+    let legacy = match client1
+        .send_request(&DaemonRequest::PrepareHandover)
+        .await
+        .expect("prepare")
+    {
+        DaemonResponse::PrepareHandoverOk {
+            legacy_socket_path, ..
+        } => legacy_socket_path,
         other => panic!("Expected PrepareHandoverOk, got {other:?}"),
     };
 
@@ -1132,12 +1188,18 @@ async fn owner_publication_failures_do_not_stop_the_successor_serving() {
 
     let d2 = daemons.launch(Some(Path::new(&legacy))).await;
     let pid_d2 = daemons.pid(d2);
-    let mut client2 = TestDaemonClient::connect(&socket_path, pid_d2).await.expect("connect D2");
+    let mut client2 = TestDaemonClient::connect(&socket_path, pid_d2)
+        .await
+        .expect("connect D2");
     let mut attach = TestAttachStream::attach(&socket_path, pid_d2, &session, None)
         .await
         .expect("attach on D2");
     // The hold is armed, so owner.json cannot name the successor yet.
-    assert_ne!(owner_record_pid(&runtime), Some(u64::from(pid_d2)), "owner.json published through the hold");
+    assert_ne!(
+        owner_record_pid(&runtime),
+        Some(u64::from(pid_d2)),
+        "owner.json published through the hold"
+    );
     // Still unpublished: the transferred PTY is served anyway.
     client2
         .write_input(&session, b"printf 'OWNER_%s\\n' 'RETRY_SERVED'\n")
@@ -1147,7 +1209,11 @@ async fn owner_publication_failures_do_not_stop_the_successor_serving() {
         .await_pattern_in_history_or_stream("OWNER_RETRY_SERVED", Duration::from_secs(10))
         .await
         .expect("output continues while owner.json is unpublished");
-    assert_ne!(owner_record_pid(&runtime), Some(u64::from(pid_d2)), "owner.json published through the hold");
+    assert_ne!(
+        owner_record_pid(&runtime),
+        Some(u64::from(pid_d2)),
+        "owner.json published through the hold"
+    );
     std::fs::remove_file(&hold).expect("release the owner publication hold");
     timeout(Duration::from_secs(30), async {
         while owner_record_pid(&runtime) != Some(u64::from(pid_d2)) {
@@ -1175,7 +1241,13 @@ fn own_start_time() -> u64 {
     let mut info = unsafe { std::mem::zeroed::<libc::proc_bsdinfo>() };
     let size = std::mem::size_of_val(&info) as i32;
     let read = unsafe {
-        libc::proc_pidinfo(std::process::id() as i32, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size)
+        libc::proc_pidinfo(
+            std::process::id() as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
     };
     assert_eq!(read, size, "proc_pidinfo");
     info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
@@ -1184,7 +1256,12 @@ fn own_start_time() -> u64 {
 #[cfg(target_os = "linux")]
 fn own_start_time() -> u64 {
     let stat = std::fs::read_to_string("/proc/self/stat").expect("/proc/self/stat");
-    stat[stat.rfind(')').expect("comm") + 1..].split_whitespace().nth(19).expect("starttime").parse().expect("starttime")
+    stat[stat.rfind(')').expect("comm") + 1..]
+        .split_whitespace()
+        .nth(19)
+        .expect("starttime")
+        .parse()
+        .expect("starttime")
 }
 
 /// todo 8: a HandoverCandidate admitted by a real handover request whose expiry passes
@@ -1209,9 +1286,18 @@ async fn a_candidate_whose_request_expires_mid_transfer_aborts_and_exits_zero() 
     }
 
     // The predecessor's authority: the legacy lock held and the public socket bound.
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(runtime.join("daemon.lock")).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(runtime.join("daemon.lock"))
+        .unwrap();
     // SAFETY: lock stays open for the whole test.
-    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
     let public = std::os::unix::net::UnixListener::bind(runtime.join("daemon.sock")).unwrap();
 
     // The fake predecessor on its legacy socket. TransferSessions is never answered.
@@ -1233,11 +1319,19 @@ async fn a_candidate_whose_request_expires_mid_transfer_aborts_and_exits_zero() 
                         let request: DaemonRequest = serde_json::from_str(&line).expect("request");
                         let reply = match request {
                             DaemonRequest::Handshake { .. } => DaemonResponse::HandshakeOk {
-                                version: DAEMON_PROTOCOL_VERSION, pid: std::process::id(), epoch: 7,
-                                binary_path: None, binary_mtime_ms: None, daemon_version: None,
-                                capabilities: Vec::new(), admission_time_unix_ms: None,
+                                version: DAEMON_PROTOCOL_VERSION,
+                                pid: std::process::id(),
+                                epoch: 7,
+                                binary_path: None,
+                                binary_mtime_ms: None,
+                                daemon_version: None,
+                                capabilities: Vec::new(),
+                                admission_time_unix_ms: None,
                             },
-                            DaemonRequest::ListSessions => DaemonResponse::ListSessionsOk { epoch: 7, sessions: Vec::new() },
+                            DaemonRequest::ListSessions => DaemonResponse::ListSessionsOk {
+                                epoch: 7,
+                                sessions: Vec::new(),
+                            },
                             DaemonRequest::TransferSessions { .. } => {
                                 seen.lock().unwrap().push("transferSessions".into());
                                 // Hold the connection open and never answer.
@@ -1246,17 +1340,25 @@ async fn a_candidate_whose_request_expires_mid_transfer_aborts_and_exits_zero() 
                             }
                             DaemonRequest::AbortHandover => {
                                 seen.lock().unwrap().push("abortHandover".into());
-                                if let Some(tx) = abort_tx.lock().unwrap().take() { let _ = tx.send(()); }
+                                if let Some(tx) = abort_tx.lock().unwrap().take() {
+                                    let _ = tx.send(());
+                                }
                                 DaemonResponse::AbortHandoverOk
                             }
                             other => {
                                 seen.lock().unwrap().push(format!("{other:?}"));
-                                DaemonResponse::Error { message: "unexpected".into(), code: None, details: None }
+                                DaemonResponse::Error {
+                                    message: "unexpected".into(),
+                                    code: None,
+                                    details: None,
+                                }
                             }
                         };
                         let mut json = serde_json::to_string(&reply).unwrap();
                         json.push('\n');
-                        if write.write_all(json.as_bytes()).await.is_err() { return; }
+                        if write.write_all(json.as_bytes()).await.is_err() {
+                            return;
+                        }
                     }
                 }));
             }
@@ -1269,25 +1371,58 @@ async fn a_candidate_whose_request_expires_mid_transfer_aborts_and_exits_zero() 
     if std::fs::hard_link(env!("CARGO_BIN_EXE_ferryx"), &staged).is_err() {
         std::fs::copy(env!("CARGO_BIN_EXE_ferryx"), &staged).unwrap();
     }
-    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
     let request = serde_json::json!({
         "legacy_socket_path": legacy, "predecessor_pid": std::process::id(),
         "predecessor_start_time": own_start_time(), "predecessor_epoch": 7, "generation_key": KEY,
         "staged_executable": staged, "nonce": "00".repeat(32),
         "expires_at_unix_ms": now_ms + TTL.as_millis() as u64,
     });
-    std::fs::write(runtime.join("handover-request.json"), serde_json::to_vec(&request).unwrap()).unwrap();
+    std::fs::write(
+        runtime.join("handover-request.json"),
+        serde_json::to_vec(&request).unwrap(),
+    )
+    .unwrap();
 
-    let mut candidate = daemons.command_for(&staged).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn candidate");
-    timeout(TTL + Duration::from_secs(30), abort_rx).await.expect("the candidate never sent AbortHandover").unwrap();
-    let status = tokio::task::spawn_blocking(move || candidate.wait()).await.unwrap().expect("wait");
-    assert_eq!(status.code(), Some(0), "the candidate exits 0 after the expiry abort");
+    let mut candidate = daemons
+        .command_for(&staged)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn candidate");
+    timeout(TTL + Duration::from_secs(30), abort_rx)
+        .await
+        .expect("the candidate never sent AbortHandover")
+        .unwrap();
+    let status = tokio::task::spawn_blocking(move || candidate.wait())
+        .await
+        .unwrap()
+        .expect("wait");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the candidate exits 0 after the expiry abort"
+    );
     fake.abort();
 
-    assert_eq!(*seen.lock().unwrap(), vec!["transferSessions".to_string(), "abortHandover".to_string()], "the candidate never commits");
-    assert!(!runtime.join("handover-request.json").exists(), "the request authorizes one start only");
-    assert!(lock_held_elsewhere(&runtime.join("daemon.lock")), "the predecessor still holds the daemon lock");
-    std::os::unix::net::UnixStream::connect(runtime.join("daemon.sock")).expect("the public socket still reaches the predecessor");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["transferSessions".to_string(), "abortHandover".to_string()],
+        "the candidate never commits"
+    );
+    assert!(
+        !runtime.join("handover-request.json").exists(),
+        "the request authorizes one start only"
+    );
+    assert!(
+        lock_held_elsewhere(&runtime.join("daemon.lock")),
+        "the predecessor still holds the daemon lock"
+    );
+    std::os::unix::net::UnixStream::connect(runtime.join("daemon.sock"))
+        .expect("the public socket still reaches the predecessor");
     drop(public);
 }
 
@@ -1382,7 +1517,10 @@ async fn a_multi_session_v5_handover_preserves_every_session_id() {
         .await
         .expect("Connect to D2");
 
-    let after = client_d2.list_sessions().await.expect("list_sessions on D2");
+    let after = client_d2
+        .list_sessions()
+        .await
+        .expect("list_sessions on D2");
 
     // 4. Assert the sorted sets are equal and print eprintln!("C6_SESSION_IDS case=multi-session-commit before={before:?} after={after:?}")
     let mut before_sorted = before.clone();
@@ -1390,7 +1528,9 @@ async fn a_multi_session_v5_handover_preserves_every_session_id() {
     let mut after_sorted = after.clone();
     after_sorted.sort();
     assert_eq!(before_sorted, after_sorted);
-    eprintln!("C6_SESSION_IDS case=multi-session-commit before={before_sorted:?} after={after_sorted:?}");
+    eprintln!(
+        "C6_SESSION_IDS case=multi-session-commit before={before_sorted:?} after={after_sorted:?}"
+    );
 
     // 5. Wait for D1 to exit, reusing the try_wait loop pattern.
     let d1_child = &mut daemons.children[d1];
@@ -1406,7 +1546,10 @@ async fn a_multi_session_v5_handover_preserves_every_session_id() {
     .await
     .unwrap_or(false);
 
-    assert!(exited, "Predecessor daemon D1 must exit immediately after v5 commit");
+    assert!(
+        exited,
+        "Predecessor daemon D1 must exit immediately after v5 commit"
+    );
 
     // 6. For EVERY session: D2 describe_session reports running, process_is_alive(pid),
     // and a split-nonce round trip through a D2 attach is executed exactly once.
@@ -1615,13 +1758,19 @@ async fn an_upgrade_binary_request_hands_every_session_to_the_new_daemon() {
     })
     .await
     .unwrap_or(false);
-    assert!(exited, "Predecessor daemon D1 must exit after UpgradeBinary handover");
+    assert!(
+        exited,
+        "Predecessor daemon D1 must exit after UpgradeBinary handover"
+    );
 
     // 7. Connect to successor, list sessions, print C6_SESSION_IDS, and assert equality
     let mut client_d2 = TestDaemonClient::connect(&socket_path, pid_d2)
         .await
         .expect("connect to the successor");
-    let after = client_d2.list_sessions().await.expect("list_sessions on D2");
+    let after = client_d2
+        .list_sessions()
+        .await
+        .expect("list_sessions on D2");
     let mut after_sorted = after.clone();
     after_sorted.sort();
 
@@ -1689,7 +1838,6 @@ async fn an_upgrade_binary_request_hands_every_session_to_the_new_daemon() {
     }
 }
 
-
 /// The delivery shortfall a lossy predecessor presents to the successor's commit verdict.
 #[derive(Debug, Clone, Copy)]
 enum DeliveryShortfall {
@@ -1702,12 +1850,14 @@ enum DeliveryShortfall {
 }
 
 #[tokio::test]
-async fn a_successor_that_receives_fewer_sessions_than_offered_aborts_and_the_predecessor_keeps_them() {
+async fn a_successor_that_receives_fewer_sessions_than_offered_aborts_and_the_predecessor_keeps_them(
+) {
     run_delivery_shortfall_case(DeliveryShortfall::Offered).await;
 }
 
 #[tokio::test]
-async fn a_successor_that_receives_fewer_sessions_than_owned_aborts_and_the_predecessor_keeps_them() {
+async fn a_successor_that_receives_fewer_sessions_than_owned_aborts_and_the_predecessor_keeps_them()
+{
     run_delivery_shortfall_case(DeliveryShortfall::Owned).await;
 }
 
@@ -1719,7 +1869,10 @@ async fn forward_line(
     up_lines: &mut UpstreamLines,
     line: &str,
 ) -> String {
-    up_write.write_all(format!("{line}\n").as_bytes()).await.expect("forward to predecessor");
+    up_write
+        .write_all(format!("{line}\n").as_bytes())
+        .await
+        .expect("forward to predecessor");
     up_write.flush().await.expect("flush to predecessor");
     up_lines
         .next_line()
@@ -1745,9 +1898,13 @@ async fn deliver_one_session_short(
     let own_path = runtime.join("handover-lossy-forwarder.sock");
     let listener = HandoverSocketListener::bind(&own_path).expect("bind forwarder handover socket");
     let drain = tokio::task::spawn_blocking(move || {
-        let (stream, _creds) = listener.accept().expect("predecessor connects to the forwarder");
+        let (stream, _creds) = listener
+            .accept()
+            .expect("predecessor connects to the forwarder");
         let mut exports = Vec::new();
-        while let Some(frame) = recv_session_with_owner(&stream).expect("receive predecessor export") {
+        while let Some(frame) =
+            recv_session_with_owner(&stream).expect("receive predecessor export")
+        {
             exports.push(frame);
         }
         (stream, exports)
@@ -1755,9 +1912,17 @@ async fn deliver_one_session_short(
     let request = DaemonRequest::TransferSessions {
         handover_socket_path: own_path.to_string_lossy().into_owned(),
     };
-    let answer = forward_line(up_write, up_lines, &serde_json::to_string(&request).unwrap()).await;
+    let answer = forward_line(
+        up_write,
+        up_lines,
+        &serde_json::to_string(&request).unwrap(),
+    )
+    .await;
     match serde_json::from_str::<DaemonResponse>(&answer).expect("TransferSessions answer") {
-        DaemonResponse::TransferSessionsOk { transferred_count: 2, requested_count: 2 } => {}
+        DaemonResponse::TransferSessionsOk {
+            transferred_count: 2,
+            requested_count: 2,
+        } => {}
         other => panic!("the predecessor must export both sessions to the forwarder: {other:?}"),
     }
     let (predecessor_stream, mut exports) = drain.await.expect("drain worker");
@@ -1766,8 +1931,8 @@ async fn deliver_one_session_short(
     let withheld = exports.pop().expect("withheld export");
     tokio::task::spawn_blocking(move || {
         const TRANSFER_ID: &str = "00000000-0000-4000-8000-00000000d0d0";
-        let (stream, _creds) =
-            connect_handover_socket(&successor_socket).expect("connect the successor's handover socket");
+        let (stream, _creds) = connect_handover_socket(&successor_socket)
+            .expect("connect the successor's handover socket");
         let mut seq = 1;
         for (export, owner) in exports {
             send_session(&stream, TRANSFER_ID, seq, export, owner).expect("deliver one session");
@@ -1783,7 +1948,11 @@ async fn deliver_one_session_short(
         DeliveryShortfall::Offered => (2, 0),
         DeliveryShortfall::Owned => (1, 2),
     };
-    serde_json::to_string(&DaemonResponse::TransferSessionsOk { transferred_count, requested_count }).unwrap()
+    serde_json::to_string(&DaemonResponse::TransferSessionsOk {
+        transferred_count,
+        requested_count,
+    })
+    .unwrap()
 }
 
 /// One successor connection to the lossy forwarder. Every request is relayed to the real
@@ -1798,13 +1967,17 @@ async fn forward_lossy_connection(
 ) {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
-    let upstream = UnixStream::connect(&predecessor_legacy).await.expect("connect predecessor legacy socket");
+    let upstream = UnixStream::connect(&predecessor_legacy)
+        .await
+        .expect("connect predecessor legacy socket");
     let (up_read, mut up_write) = upstream.into_split();
     let mut up_lines = BufReader::new(up_read).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let request: DaemonRequest = serde_json::from_str(&line).expect("successor request");
         let reply = match request {
-            DaemonRequest::TransferSessions { handover_socket_path } => {
+            DaemonRequest::TransferSessions {
+                handover_socket_path,
+            } => {
                 seen.lock().unwrap().push("transferSessions".into());
                 deliver_one_session_short(
                     &mut up_write,
@@ -1831,7 +2004,11 @@ async fn forward_lossy_connection(
                 forward_line(&mut up_write, &mut up_lines, &line).await
             }
         };
-        if write.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+        if write
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .is_err()
+        {
             return;
         }
     }
@@ -1874,7 +2051,10 @@ async fn run_delivery_shortfall_case(shortfall: DeliveryShortfall) {
         let mut attach = TestAttachStream::attach(&socket_path, pid_d1, &session_id, None)
             .await
             .expect("attach to session on D1");
-        client1.write_input(&session_id, b"stty -echo\n").await.expect("disable echo");
+        client1
+            .write_input(&session_id, b"stty -echo\n")
+            .await
+            .expect("disable echo");
         client1
             .write_input(&session_id, b"printf 'V5_CHILD_PID=%s\\n' \"$$\"\n")
             .await
@@ -1893,9 +2073,15 @@ async fn run_delivery_shortfall_case(shortfall: DeliveryShortfall) {
         .await
         .expect("PrepareHandover on D1")
     {
-        DaemonResponse::PrepareHandoverOk { legacy_socket_path, active_sessions } => {
+        DaemonResponse::PrepareHandoverOk {
+            legacy_socket_path,
+            active_sessions,
+        } => {
             for (session_id, _) in &sessions {
-                assert!(active_sessions.contains(session_id), "active_sessions must include {session_id}");
+                assert!(
+                    active_sessions.contains(session_id),
+                    "active_sessions must include {session_id}"
+                );
             }
             PathBuf::from(legacy_socket_path)
         }
@@ -1932,9 +2118,16 @@ async fn run_delivery_shortfall_case(shortfall: DeliveryShortfall) {
         .spawn()
         .expect("spawn successor");
     let successor_pid = successor.id();
-    match timeout(DAEMON_READY_BUDGET, tokio::task::spawn_blocking(move || successor.wait())).await {
+    match timeout(
+        DAEMON_READY_BUDGET,
+        tokio::task::spawn_blocking(move || successor.wait()),
+    )
+    .await
+    {
         Ok(waited) => {
-            let _status = waited.expect("successor wait worker").expect("wait for successor");
+            let _status = waited
+                .expect("successor wait worker")
+                .expect("wait for successor");
         }
         Err(_) => {
             // SAFETY: signalling the successor this test spawned.
@@ -1945,7 +2138,10 @@ async fn run_delivery_shortfall_case(shortfall: DeliveryShortfall) {
     forwarder.abort();
 
     let seen = seen.lock().unwrap().clone();
-    assert!(seen.iter().any(|s| s == "transferSessions"), "the successor must reach the transfer: {seen:?}");
+    assert!(
+        seen.iter().any(|s| s == "transferSessions"),
+        "the successor must reach the transfer: {seen:?}"
+    );
     assert!(
         !seen.iter().any(|s| s == "commitHandover"),
         "the delivery verdict must stop the successor before CommitHandover ({shortfall:?}): {seen:?}"
@@ -1954,24 +2150,40 @@ async fn run_delivery_shortfall_case(shortfall: DeliveryShortfall) {
         seen.iter().any(|s| s == "abortHandover"),
         "the successor must abort the handover so the predecessor resumes: {seen:?}"
     );
-    let log = std::fs::read_to_string(daemons.root.path().join("data/logs/daemon.log")).unwrap_or_default();
+    let log = std::fs::read_to_string(daemons.root.path().join("data/logs/daemon.log"))
+        .unwrap_or_default();
     let verdict = match shortfall {
         DeliveryShortfall::Offered => "predecessor offered 2 session(s) but delivered 1",
         DeliveryShortfall::Owned => "predecessor owned 2 session(s) but only 1 survived",
     };
-    assert!(log.contains(verdict), "the abort must come from the delivery verdict ({verdict}); log:\n{log}");
+    assert!(
+        log.contains(verdict),
+        "the abort must come from the delivery verdict ({verdict}); log:\n{log}"
+    );
 
     // Every predecessor session stays readable and writable on D1.
     let mut client1 = TestDaemonClient::connect(&socket_path, pid_d1)
         .await
         .expect("D1 still owns the public socket");
-    let mut after = client1.list_sessions().await.expect("list_sessions after abort");
+    let mut after = client1
+        .list_sessions()
+        .await
+        .expect("list_sessions after abort");
     after.sort();
     assert_eq!(before, after, "the predecessor must keep every session");
     for (session_id, child_pid) in &sessions {
-        assert!(process_is_alive(*child_pid), "session child {child_pid} must survive the refused handover");
-        let described = client1.describe_session(session_id).await.expect("describe on D1");
-        assert!(described.running, "{session_id} must still run on D1: {described:?}");
+        assert!(
+            process_is_alive(*child_pid),
+            "session child {child_pid} must survive the refused handover"
+        );
+        let described = client1
+            .describe_session(session_id)
+            .await
+            .expect("describe on D1");
+        assert!(
+            described.running,
+            "{session_id} must still run on D1: {described:?}"
+        );
         let mut attach = TestAttachStream::attach(&socket_path, pid_d1, session_id, None)
             .await
             .expect("session readable on D1 after the refused handover");

@@ -17,8 +17,10 @@ use super::engine::sync_once;
 use super::keys::{self, EnableOutcome};
 use super::model::{TabEntry, TabSpace, TabsRecord};
 use super::transport::{HttpSyncServer, KeyBroker, KeySlot, SyncServer, WriteFailure};
-use crate::account::browser_sync::{SyncChange, SyncChanges, SyncMeta, SyncWriteBatch, SyncWriteResult};
 use super::{now_ms, SyncContext, SyncError};
+use crate::account::browser_sync::{
+    SyncChange, SyncChanges, SyncMeta, SyncWriteBatch, SyncWriteResult,
+};
 use crate::account::mailer::FileMailer;
 use crate::account::service::{router, AccountState};
 use crate::account::store::{now_secs, random_token, token_hash, SessionRecord, UserRecord};
@@ -61,8 +63,14 @@ impl KeyBroker for FakeBroker {
     }
 
     fn seal(&self, account_id: &str, key: &SyncKey) -> Result<Vec<SealedSyncKey>, SyncError> {
-        seal_for_devices(&self.identity, &self.vault.devices(), account_id, &key.key_id(), key.bytes())
-            .map_err(|error| SyncError::Vault(error.to_string()))
+        seal_for_devices(
+            &self.identity,
+            &self.vault.devices(),
+            account_id,
+            &key.key_id(),
+            key.bytes(),
+        )
+        .map_err(|error| SyncError::Vault(error.to_string()))
     }
 
     fn unseal(&self, account_id: &str, sealed: &SealedSyncKey) -> Result<SyncKey, SyncError> {
@@ -79,11 +87,19 @@ struct MemorySlot {
 
 impl KeySlot for MemorySlot {
     fn load(&self, account_id: &str) -> Result<Option<SyncKey>, SyncError> {
-        Ok(self.keys.lock().unwrap().get(account_id).map(|bytes| SyncKey::from_bytes(*bytes)))
+        Ok(self
+            .keys
+            .lock()
+            .unwrap()
+            .get(account_id)
+            .map(|bytes| SyncKey::from_bytes(*bytes)))
     }
 
     fn store(&self, account_id: &str, key: &SyncKey) -> Result<(), SyncError> {
-        self.keys.lock().unwrap().insert(account_id.to_string(), *key.bytes());
+        self.keys
+            .lock()
+            .unwrap()
+            .insert(account_id.to_string(), *key.bytes());
         Ok(())
     }
 
@@ -155,21 +171,33 @@ impl Server {
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        Self { dir, url, state, task }
+        Self {
+            dir,
+            url,
+            state,
+            task,
+        }
     }
 
     fn session(&self, user_id: &str) -> String {
         let token = random_token();
         self.state
             .mutate(|store| {
-                store.users.entry(user_id.into()).or_insert_with(|| UserRecord {
-                    user_id: user_id.into(),
-                    email: format!("{user_id}@test.local"),
-                    created_at: 1,
-                });
                 store
-                    .sessions
-                    .insert(token_hash(&token), SessionRecord { user_id: user_id.into(), expires_at: now_secs() + 3600 });
+                    .users
+                    .entry(user_id.into())
+                    .or_insert_with(|| UserRecord {
+                        user_id: user_id.into(),
+                        email: format!("{user_id}@test.local"),
+                        created_at: 1,
+                    });
+                store.sessions.insert(
+                    token_hash(&token),
+                    SessionRecord {
+                        user_id: user_id.into(),
+                        expires_at: now_secs() + 3600,
+                    },
+                );
                 Ok(())
             })
             .unwrap();
@@ -178,9 +206,14 @@ impl Server {
 
     /// Every stored ciphertext, as the operator of the service would see it.
     fn stored_blobs(&self) -> Vec<Vec<u8>> {
-        let conn = crate::account::store::store_sqlite::open_sqlite_connection(self.dir.path()).unwrap();
+        let conn =
+            crate::account::store::store_sqlite::open_sqlite_connection(self.dir.path()).unwrap();
         let mut statement = conn.prepare("SELECT ciphertext FROM sync_records").unwrap();
-        statement.query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
     }
 }
 
@@ -200,22 +233,33 @@ impl Client {
             data_dir: dir.path().to_path_buf(),
             library: Arc::new(BrowserLibrary::new(dir.path())),
             server: Arc::new(HttpSyncServer::new(&server.url, token).unwrap()),
-            broker: Arc::new(FakeBroker { identity, vault: Arc::clone(vault) }),
+            broker: Arc::new(FakeBroker {
+                identity,
+                vault: Arc::clone(vault),
+            }),
             key_slot: Arc::new(MemorySlot::default()),
         };
         Self { _dir: dir, ctx }
     }
 
-    async fn run<T: Send + 'static>(&self, f: impl FnOnce(&SyncContext) -> T + Send + 'static) -> T {
+    async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&SyncContext) -> T + Send + 'static,
+    ) -> T {
         let ctx = self.ctx.clone();
-        tokio::time::timeout(std::time::Duration::from_secs(30), tokio::task::spawn_blocking(move || f(&ctx)))
-            .await
-            .expect("sync call timed out")
-            .unwrap()
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || f(&ctx)),
+        )
+        .await
+        .expect("sync call timed out")
+        .unwrap()
     }
 
     async fn enable(&self, name: &'static str, origin: String) -> EnableOutcome {
-        self.run(move |ctx| keys::enable(ctx, name, &origin)).await.unwrap()
+        self.run(move |ctx| keys::enable(ctx, name, &origin))
+            .await
+            .unwrap()
     }
 
     async fn sync(&self) -> super::SyncReport {
@@ -226,7 +270,14 @@ impl Client {
         let mut titles: Vec<String> = self
             .ctx
             .library
-            .with_bookmarks(|store| Ok(store.tree().bookmarks.iter().map(|b| b.title.clone()).collect()))
+            .with_bookmarks(|store| {
+                Ok(store
+                    .tree()
+                    .bookmarks
+                    .iter()
+                    .map(|b| b.title.clone())
+                    .collect())
+            })
             .unwrap();
         titles.sort();
         titles
@@ -248,7 +299,10 @@ impl Client {
 }
 
 fn settings(pairs: &[(&str, Value)]) -> Map<String, Value> {
-    pairs.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect()
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), value.clone()))
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -259,7 +313,9 @@ async fn two_devices_share_the_key_through_the_vault_and_converge() {
     let laptop = Client::new(&server, &token, &vault, true);
     let desktop = Client::new(&server, &token, &vault, true);
 
-    let EnableOutcome::Created { recovery_secret } = laptop.enable("Laptop", server.url.clone()).await else {
+    let EnableOutcome::Created { recovery_secret } =
+        laptop.enable("Laptop", server.url.clone()).await
+    else {
         panic!("the first device creates the key");
     };
     assert!(recovery_secret.starts_with("FXS1-"));
@@ -277,12 +333,20 @@ async fn two_devices_share_the_key_through_the_vault_and_converge() {
     laptop
         .ctx
         .library
-        .with_history(|history| history.record_visit("https://news.example/", Some("News"), now_ms(), false).map(|_| ()))
+        .with_history(|history| {
+            history
+                .record_visit("https://news.example/", Some("News"), now_ms(), false)
+                .map(|_| ())
+        })
         .unwrap();
     let laptop_state = laptop.ctx.state().unwrap();
     let defaults = settings(&[("homePage", json!("about:blank"))]);
     assert!(laptop_state
-        .publish_settings(&settings(&[("homePage", json!("https://home.example/"))]), &defaults, now_ms())
+        .publish_settings(
+            &settings(&[("homePage", json!("https://home.example/"))]),
+            &defaults,
+            now_ms()
+        )
         .unwrap());
     let laptop_device = laptop_state.config().unwrap().device_id;
     laptop_state
@@ -295,30 +359,64 @@ async fn two_devices_share_the_key_through_the_vault_and_converge() {
                 name: "Personal".into(),
                 color: "#6C8CFF".into(),
                 icon: None,
-                tabs: vec![TabEntry { url: "https://tab.example/".into(), title: "Tab".into(), section: "today".into() }],
+                tabs: vec![TabEntry {
+                    url: "https://tab.example/".into(),
+                    title: "Tab".into(),
+                    section: "today".into(),
+                }],
             }],
             deleted: false,
         })
         .unwrap();
 
     // The desktop joins before the laptop has shared the key: it waits for it.
-    assert_eq!(desktop.enable("Desktop", server.url.clone()).await, EnableOutcome::NeedsKey);
-    assert_eq!(desktop.run(sync_once).await.unwrap_err(), SyncError::NeedsKey);
+    assert_eq!(
+        desktop.enable("Desktop", server.url.clone()).await,
+        EnableOutcome::NeedsKey
+    );
+    assert_eq!(
+        desktop.run(sync_once).await.unwrap_err(),
+        SyncError::NeedsKey
+    );
 
     let report = laptop.sync().await;
     assert!(report.uploaded >= 5, "{report:?}");
-    assert_eq!(report.keys_shared, 1, "sealed to the one other vault device: {report:?}");
+    assert_eq!(
+        report.keys_shared, 1,
+        "sealed to the one other vault device: {report:?}"
+    );
 
     assert!(desktop.run(keys::try_sealed_copy).await.unwrap());
     let report = desktop.sync().await;
-    assert!(report.bookmarks_changed && report.history_changed && report.settings_changed && report.tabs_changed);
+    assert!(
+        report.bookmarks_changed
+            && report.history_changed
+            && report.settings_changed
+            && report.tabs_changed
+    );
     assert_eq!(desktop.titles(), vec!["Docs".to_string()]);
-    let folder_names: Vec<String> =
-        desktop.ctx.library.with_bookmarks(|store| Ok(store.tree().folders.iter().map(|f| f.name.clone()).collect())).unwrap();
+    let folder_names: Vec<String> = desktop
+        .ctx
+        .library
+        .with_bookmarks(|store| {
+            Ok(store
+                .tree()
+                .folders
+                .iter()
+                .map(|f| f.name.clone())
+                .collect())
+        })
+        .unwrap();
     assert_eq!(folder_names, vec!["Work".to_string()]);
-    assert_eq!(desktop.history_urls(), vec!["https://news.example/".to_string()]);
+    assert_eq!(
+        desktop.history_urls(),
+        vec!["https://news.example/".to_string()]
+    );
     let desktop_state = desktop.ctx.state().unwrap();
-    assert_eq!(desktop_state.settings_object().unwrap()["homePage"], json!("https://home.example/"));
+    assert_eq!(
+        desktop_state.settings_object().unwrap()["homePage"],
+        json!("https://home.example/")
+    );
     let remote_tabs = desktop_state.remote_tabs().unwrap();
     assert_eq!(remote_tabs.len(), 1);
     assert_eq!(remote_tabs[0].device_id, laptop_device);
@@ -332,8 +430,17 @@ async fn two_devices_share_the_key_through_the_vault_and_converge() {
     let blobs = server.stored_blobs();
     assert!(!blobs.is_empty());
     for blob in &blobs {
-        for secret in [&b"docs.example"[..], b"news.example", b"home.example", b"tab.example", b"Work"] {
-            assert!(!blob.windows(secret.len()).any(|window| window == secret), "plaintext leaked to the server");
+        for secret in [
+            &b"docs.example"[..],
+            b"news.example",
+            b"home.example",
+            b"tab.example",
+            b"Work",
+        ] {
+            assert!(
+                !blob.windows(secret.len()).any(|window| window == secret),
+                "plaintext leaked to the server"
+            );
         }
     }
 }
@@ -360,7 +467,10 @@ async fn concurrent_edits_conflict_merge_and_deletes_propagate() {
     a.sync().await;
     assert!(b.run(keys::try_sealed_copy).await.unwrap());
     b.sync().await;
-    assert_eq!(b.titles(), vec!["Doomed".to_string(), "Original".to_string()]);
+    assert_eq!(
+        b.titles(),
+        vec!["Doomed".to_string(), "Original".to_string()]
+    );
 
     // Both edit the same bookmark.
     let rename = |client: &Client, title: &'static str| {
@@ -390,15 +500,30 @@ async fn concurrent_edits_conflict_merge_and_deletes_propagate() {
     let report = b.run(move |_| sync_once(&racing)).await.unwrap();
     assert_eq!(report.conflicts_retried, 1, "{report:?}");
     a.sync().await;
-    assert_eq!(a.titles(), b.titles(), "both devices converge on the last writer");
-    let winner = a.titles().into_iter().find(|title| title.starts_with("From ")).unwrap();
+    assert_eq!(
+        a.titles(),
+        b.titles(),
+        "both devices converge on the last writer"
+    );
+    let winner = a
+        .titles()
+        .into_iter()
+        .find(|title| title.starts_with("From "))
+        .unwrap();
     assert!(winner == "From A" || winner == "From B");
 
     // A delete on B reaches A as a tombstone.
     b.ctx
         .library
         .with_bookmarks(|store| {
-            let doomed = store.tree().bookmarks.iter().find(|mark| mark.title == "Doomed").unwrap().id.clone();
+            let doomed = store
+                .tree()
+                .bookmarks
+                .iter()
+                .find(|mark| mark.title == "Doomed")
+                .unwrap()
+                .id
+                .clone();
             store.delete(&doomed)?;
             store.save()
         })
@@ -411,12 +536,22 @@ async fn concurrent_edits_conflict_merge_and_deletes_propagate() {
     // A history delete on A reaches B and is not resurrected by B's copy of the visit.
     a.ctx
         .library
-        .with_history(|history| history.record_visit("https://visited.example/", None, now_ms(), false).map(|_| ()))
+        .with_history(|history| {
+            history
+                .record_visit("https://visited.example/", None, now_ms(), false)
+                .map(|_| ())
+        })
         .unwrap();
     a.sync().await;
     b.sync().await;
-    assert_eq!(b.history_urls(), vec!["https://visited.example/".to_string()]);
-    a.ctx.library.with_history(|history| history.delete_url("https://visited.example/").map(|_| ())).unwrap();
+    assert_eq!(
+        b.history_urls(),
+        vec!["https://visited.example/".to_string()]
+    );
+    a.ctx
+        .library
+        .with_history(|history| history.delete_url("https://visited.example/").map(|_| ()))
+        .unwrap();
     a.sync().await;
     b.sync().await;
     a.sync().await;
@@ -431,7 +566,9 @@ async fn a_device_outside_the_vault_joins_with_the_recovery_secret() {
     let vault = Arc::new(Vault::default());
     let first = Client::new(&server, &token, &vault, true);
     let stranger = Client::new(&server, &token, &vault, false);
-    let EnableOutcome::Created { recovery_secret } = first.enable("First", server.url.clone()).await else {
+    let EnableOutcome::Created { recovery_secret } =
+        first.enable("First", server.url.clone()).await
+    else {
         panic!("the first device creates the key");
     };
     first
@@ -444,24 +581,48 @@ async fn a_device_outside_the_vault_joins_with_the_recovery_secret() {
         .unwrap();
     first.sync().await;
 
-    assert_eq!(stranger.enable("Stranger", server.url.clone()).await, EnableOutcome::NeedsKey);
-    assert!(!stranger.run(keys::try_sealed_copy).await.unwrap(), "no copy is sealed to a device outside the vault");
     assert_eq!(
-        stranger.run(|ctx| keys::recover(ctx, "FXS1-NOT-A-SECRET")).await.unwrap_err(),
+        stranger.enable("Stranger", server.url.clone()).await,
+        EnableOutcome::NeedsKey
+    );
+    assert!(
+        !stranger.run(keys::try_sealed_copy).await.unwrap(),
+        "no copy is sealed to a device outside the vault"
+    );
+    assert_eq!(
+        stranger
+            .run(|ctx| keys::recover(ctx, "FXS1-NOT-A-SECRET"))
+            .await
+            .unwrap_err(),
         SyncError::InvalidRecoverySecret
     );
     let other = SyncKey::generate().recovery_secret();
-    assert_eq!(stranger.run(move |ctx| keys::recover(ctx, &other)).await.unwrap_err(), SyncError::RecoveryMismatch);
-    stranger.run(move |ctx| keys::recover(ctx, &recovery_secret)).await.unwrap();
+    assert_eq!(
+        stranger
+            .run(move |ctx| keys::recover(ctx, &other))
+            .await
+            .unwrap_err(),
+        SyncError::RecoveryMismatch
+    );
+    stranger
+        .run(move |ctx| keys::recover(ctx, &recovery_secret))
+        .await
+        .unwrap();
     stranger.sync().await;
     assert_eq!(stranger.titles(), vec!["Kept".to_string()]);
 
     // Resetting the key on the first device locks the stranger out until it gets the new one.
     let fresh = first.run(keys::reset_key).await.unwrap();
     first.sync().await;
-    assert_eq!(stranger.run(sync_once).await.unwrap_err(), SyncError::KeyChanged);
+    assert_eq!(
+        stranger.run(sync_once).await.unwrap_err(),
+        SyncError::KeyChanged
+    );
     assert!(!stranger.run(keys::follow_key_change).await.unwrap());
-    stranger.run(move |ctx| keys::recover(ctx, &fresh)).await.unwrap();
+    stranger
+        .run(move |ctx| keys::recover(ctx, &fresh))
+        .await
+        .unwrap();
     stranger.sync().await;
     assert_eq!(stranger.titles(), vec!["Kept".to_string()]);
 }

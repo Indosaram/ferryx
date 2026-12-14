@@ -13,12 +13,20 @@ fn main() {
     }
     // Agent lifecycle hooks run this once per event, so it stays ahead of every other setup step
     // and never fails: the reporter always exits 0.
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == ferryx_lib::cli::agent_hook::AGENT_HOOK_SUBCOMMAND) {
-        std::process::exit(ferryx_lib::cli::agent_hook::run(std::env::args_os().skip(2)));
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == ferryx_lib::cli::agent_hook::AGENT_HOOK_SUBCOMMAND)
+    {
+        std::process::exit(ferryx_lib::cli::agent_hook::run(
+            std::env::args_os().skip(2),
+        ));
     }
     // Internal, like `agent-hook`: the managed git hooks ask it for the commit owner on every
     // commit, so it runs before any other setup.
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == ferryx_lib::cli::why::COMMIT_OWNER_SUBCOMMAND) {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == ferryx_lib::cli::why::COMMIT_OWNER_SUBCOMMAND)
+    {
         let args: Vec<String> = std::env::args().collect();
         std::process::exit(ferryx_lib::cli::why::run_commit_owner_cli(&args));
     }
@@ -34,7 +42,9 @@ fn main() {
     // The pane commands answer exactly as `ferryx-cli` does: same parsers, same exit codes.
     match args.get(1).map(String::as_str) {
         Some("ask") => std::process::exit(ferryx_lib::cli::ask::run_ask_cli(&args)),
-        Some(ferryx_lib::cli::why::WHY_SUBCOMMAND) => std::process::exit(ferryx_lib::cli::why::run_why_cli(&args)),
+        Some(ferryx_lib::cli::why::WHY_SUBCOMMAND) => {
+            std::process::exit(ferryx_lib::cli::why::run_why_cli(&args))
+        }
         Some(ferryx_lib::cli::run_window::RUN_SUBCOMMAND) => {
             std::process::exit(ferryx_lib::cli::run_window::run_window_cli(&args))
         }
@@ -70,7 +80,11 @@ fn main() {
     if args.get(1).is_some_and(|arg| arg == "qa-exact-pid-probe") {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         if args.len() == 3 {
-            if let Some(pid) = args[2].parse::<u32>().ok().filter(|pid| *pid > 0 && *pid <= i32::MAX as u32) {
+            if let Some(pid) = args[2]
+                .parse::<u32>()
+                .ok()
+                .filter(|pid| *pid > 0 && *pid <= i32::MAX as u32)
+            {
                 std::process::exit(ferryx_lib::terminal::run_exact_pid_probe(pid));
             }
         }
@@ -81,11 +95,16 @@ fn main() {
     // dispatch, BEFORE any GUI/daemon routing. Explicit argv only:
     // `ferryx diagnostic-classifier --headless`.
     // Invalid invocations MUST NOT fall through to GUI.
-    if args.get(1).is_some_and(|arg| arg == "diagnostic-classifier") {
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == "diagnostic-classifier")
+    {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         {
             if args.len() == 3 && args.get(2).map(String::as_str) == Some("--headless") {
-                std::process::exit(ferryx_lib::ipc::qa_barrier::run_diagnostic_classifier_headless());
+                std::process::exit(
+                    ferryx_lib::ipc::qa_barrier::run_diagnostic_classifier_headless(),
+                );
             } else {
                 eprintln!(
                     "INVALID_QA_INVOCATION: expected exactly `ferryx diagnostic-classifier --headless`"
@@ -200,7 +219,9 @@ fn main() {
             if let Some(url) = ferryx_lib::browser::default_browser::inbound_url_from_args(&args) {
                 match forward_inbound_url(url.clone()) {
                     Ok(()) => return,
-                    Err(error) => eprintln!("no running Ferryx took the link, starting one: {error}"),
+                    Err(error) => {
+                        eprintln!("no running Ferryx took the link, starting one: {error}")
+                    }
                 }
                 ferryx_lib::browser::default_browser::queue_inbound_url(url);
                 let _ = raised_limit;

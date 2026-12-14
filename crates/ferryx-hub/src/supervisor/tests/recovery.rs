@@ -97,7 +97,15 @@ async fn admit_source(pool: &SqlitePool) -> Box<AdmittedWork> {
         operations: OperationClass::BASELINE.to_vec(),
         turn_limit: None,
     };
-    match submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() {
+    match submit_work(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor,
+        &work,
+    )
+    .await
+    .unwrap()
+    {
         SubmitOutcome::Admitted(work) => work,
         other => panic!("expected an admitted goal, got {other:?}"),
     }
@@ -105,7 +113,8 @@ async fn admit_source(pool: &SqlitePool) -> Box<AdmittedWork> {
 
 fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
     Dispatcher::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         control,
         Arc::new(FixedLauncher::new(PANE)),
         HOST,
@@ -162,7 +171,14 @@ async fn dispatch_state(pool: &SqlitePool, request_id: &str) -> (String, Option<
 
 /// Goal-scheduler tick on a fresh scheduler (its cursor is durable) at `now`.
 async fn fresh_tick(pool: &SqlitePool) {
-    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), Arc::new(StateHandler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread())));
+    let scheduler = WakeScheduler::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        Arc::new(StateHandler::new(
+            pool.clone(),
+            crate::supervisor::SupervisorRuntime::of_test_thread(),
+        )),
+    );
     scheduler.tick(Utc::now()).await.unwrap();
 }
 
@@ -253,13 +269,15 @@ async fn replay_does_not_dispatch_twice_while_the_first_receipt_is_in_flight() {
         release_receipt: Notify::new(),
     });
     let worker = Dispatcher::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new(PANE)),
         HOST,
     );
     let contender = Dispatcher::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new(PANE)),
         HOST,
@@ -273,7 +291,10 @@ async fn replay_does_not_dispatch_twice_while_the_first_receipt_is_in_flight() {
             assert!(replay.duplicate);
             assert_eq!(replay.receipt.goal_id, goal_id);
             assert_eq!(replay.receipt.dispatch_request_id, request_id);
-            assert!(contender.drain().await.is_empty(), "no second intent to claim");
+            assert!(
+                contender.drain().await.is_empty(),
+                "no second intent to claim"
+            );
             control.release_receipt.notify_one();
         })
     })
@@ -290,11 +311,23 @@ async fn replay_does_not_dispatch_twice_while_the_first_receipt_is_in_flight() {
 async fn a_crash_after_claim_is_uncertain_and_never_resent() {
     let pool = owner_pool().await;
     let (goal_id, request_id) = admit(&pool).await;
-    claim_dispatch(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, 1).await.unwrap();
+    claim_dispatch(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
     // The confirm passed: from here the bytes may have left.
-    confirm_claim_before_transmit(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id)
-        .await
-        .unwrap();
+    confirm_claim_before_transmit(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+    )
+    .await
+    .unwrap();
     let control = Arc::new(RecordingControl::observing());
     assert_eq!(restart(&pool, control.clone()).await, 0);
     assert_eq!(
@@ -323,19 +356,54 @@ async fn a_standby_claims_no_dispatch_and_records_no_receipt() {
     let standby: crate::holder::HolderGate = Arc::new(|| false);
     let (claimed, receipt, reconciled) = crate::holder::scope(standby, async {
         (
-            claim_dispatch(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, 1).await,
-            record_receipt(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &Receipt::Accepted).await,
-            reconcile_claims_after_restart(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread()).await,
+            claim_dispatch(
+                &pool,
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                &request_id,
+                1,
+                1,
+            )
+            .await,
+            record_receipt(
+                &pool,
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                &request_id,
+                1,
+                &Receipt::Accepted,
+            )
+            .await,
+            reconcile_claims_after_restart(
+                &pool,
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            )
+            .await,
         )
     })
     .await;
-    assert_eq!(claimed.unwrap_err().code(), crate::holder::SUPERVISOR_STANDBY);
-    assert_eq!(receipt.unwrap_err().code(), crate::holder::SUPERVISOR_STANDBY);
-    assert_eq!(reconciled.unwrap_err().code(), crate::holder::SUPERVISOR_STANDBY);
+    assert_eq!(
+        claimed.unwrap_err().code(),
+        crate::holder::SUPERVISOR_STANDBY
+    );
+    assert_eq!(
+        receipt.unwrap_err().code(),
+        crate::holder::SUPERVISOR_STANDBY
+    );
+    assert_eq!(
+        reconciled.unwrap_err().code(),
+        crate::holder::SUPERVISOR_STANDBY
+    );
     assert_eq!(goal_state(&pool, &goal_id).await, goal_before);
     assert_eq!(dispatch_state(&pool, &request_id).await, dispatch_before);
     // The holder claims the very same dispatch.
-    claim_dispatch(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, 1).await.unwrap();
+    claim_dispatch(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
     assert_eq!(dispatch_state(&pool, &request_id).await.0, "claimed");
 }
 
@@ -351,15 +419,31 @@ async fn a_crash_after_send_before_the_start_receipt_is_uncertain_and_a_late_sta
     crate::supervisor::attach_session(&pool, &goal_id, generation, PANE)
         .await
         .unwrap();
-    claim_dispatch(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, generation)
-        .await
-        .unwrap();
-    confirm_claim_before_transmit(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id)
-        .await
-        .unwrap();
-    record_receipt(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, generation, &Receipt::Accepted)
-        .await
-        .unwrap();
+    claim_dispatch(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        1,
+        generation,
+    )
+    .await
+    .unwrap();
+    confirm_claim_before_transmit(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+    )
+    .await
+    .unwrap();
+    record_receipt(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        generation,
+        &Receipt::Accepted,
+    )
+    .await
+    .unwrap();
     // Crash: the target took the bytes; its start receipt never reached the store.
     let control = Arc::new(RecordingControl::observing());
     assert_eq!(restart(&pool, control.clone()).await, 0);
@@ -386,12 +470,19 @@ async fn a_crash_after_send_before_the_start_receipt_is_uncertain_and_a_late_sta
         run_id: run.clone(),
         provider_session_id: PANE.into(),
     };
-    record_receipt(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, generation, &started)
-        .await
-        .unwrap();
+    record_receipt(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        generation,
+        &started,
+    )
+    .await
+    .unwrap();
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
     transition_goal(
-        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal_id,
         goal.revision,
         RunState::DeliveryUncertain,
@@ -414,19 +505,42 @@ async fn a_crash_after_send_before_the_start_receipt_is_uncertain_and_a_late_sta
 async fn a_crash_between_an_uncertain_receipt_and_the_goal_move_does_not_strand_the_goal() {
     let pool = owner_pool().await;
     let (goal_id, request_id) = admit(&pool).await;
-    claim_dispatch(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, 1).await.unwrap();
-    confirm_claim_before_transmit(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id)
-        .await
-        .unwrap();
+    claim_dispatch(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
+    confirm_claim_before_transmit(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+    )
+    .await
+    .unwrap();
     let uncertain = Receipt::Uncertain {
         code: "TURN_NOT_OBSERVED".into(),
     };
-    record_receipt(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &uncertain)
-        .await
-        .unwrap();
+    record_receipt(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        1,
+        &uncertain,
+    )
+    .await
+    .unwrap();
     // Crash before the dispatcher moved the goal out of dispatching.
     assert_eq!(goal_state(&pool, &goal_id).await.0, RunState::Dispatching);
-    reconcile_claims_after_restart(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread()).await.unwrap();
+    reconcile_claims_after_restart(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         goal_state(&pool, &goal_id).await,
         (
@@ -458,26 +572,45 @@ async fn a_crash_after_start_keeps_the_run_and_the_new_daemon_settles_it() {
     assert_eq!(sends(&control), 1);
     // The old epoch's sequences cannot be ordered against the new observer's.
     assert!(matches!(
-        record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, PANE, NEW_EPOCH, 1)
-            .await
-            .unwrap(),
+        record_pty_settle(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            HOST,
+            PANE,
+            NEW_EPOCH,
+            1
+        )
+        .await
+        .unwrap(),
         PtySettle::OtherEpoch { .. }
     ));
     // Every reading of the new epoch was taken after the restart, so after the run's start.
-    let PtySettle::Settled(settled) =
-        record_pty_settle_across_restart(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, PANE, NEW_EPOCH, 1)
-            .await
-            .unwrap()
-    else {
+    let PtySettle::Settled(settled) = record_pty_settle_across_restart(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        HOST,
+        PANE,
+        NEW_EPOCH,
+        1,
+    )
+    .await
+    .unwrap() else {
         panic!("the new daemon's idle reading ends the predecessor's run");
     };
     assert_eq!(settled.request_id, request_id);
     assert_eq!(settled.run_id.as_deref(), Some(run.as_str()));
     // A second reading has nothing left to settle.
     assert_eq!(
-        record_pty_settle_across_restart(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, PANE, NEW_EPOCH, 2)
-            .await
-            .unwrap(),
+        record_pty_settle_across_restart(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            HOST,
+            PANE,
+            NEW_EPOCH,
+            2
+        )
+        .await
+        .unwrap(),
         PtySettle::Ignored
     );
     fresh_tick(&pool).await;
@@ -495,9 +628,16 @@ async fn a_crash_after_settle_resumes_the_goal_from_the_durable_cursor_without_r
     let (goal_id, request_id) = admit(&pool).await;
     let control = Arc::new(RecordingControl::observing());
     assert_eq!(restart(&pool, control.clone()).await, 1);
-    let settled = record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, PANE, OLD_EPOCH, 2)
-        .await
-        .unwrap();
+    let settled = record_pty_settle(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        HOST,
+        PANE,
+        OLD_EPOCH,
+        2,
+    )
+    .await
+    .unwrap();
     let PtySettle::Settled(_) = settled else {
         panic!("the run settles");
     };
@@ -525,9 +665,15 @@ async fn a_predecessor_completion_after_a_new_generation_is_ignored() {
         run_id: run,
         provider_session_id: PANE.into(),
     };
-    let refused = record_receipt(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &late)
-        .await
-        .unwrap_err();
+    let refused = record_receipt(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        1,
+        &late,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code(), "STALE_GENERATION");
     assert_eq!(
         dispatch_state(&pool, &request_id).await.0,
@@ -535,9 +681,16 @@ async fn a_predecessor_completion_after_a_new_generation_is_ignored() {
         "nothing recorded"
     );
     assert_eq!(
-        record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, PANE, OLD_EPOCH, 9)
-            .await
-            .unwrap(),
+        record_pty_settle(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            HOST,
+            PANE,
+            OLD_EPOCH,
+            9
+        )
+        .await
+        .unwrap(),
         PtySettle::Ignored,
         "the old pane no longer belongs to the goal"
     );
@@ -586,7 +739,8 @@ async fn a_degraded_goal_gets_no_model_call_over_an_hour_of_reports() {
     let (goal_id, _) = admit(&pool).await;
     let degraded = Some("MHC_CAPABILITY_MISSING");
     transition_goal(
-        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal_id,
         1,
         RunState::Ready,
@@ -608,7 +762,12 @@ async fn a_degraded_goal_gets_no_model_call_over_an_hour_of_reports() {
         .unwrap();
     }
     let counting = Arc::new(Counting::default());
-    let scheduler = WakeScheduler::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), counting.clone()).with_judge(counting.clone());
+    let scheduler = WakeScheduler::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        counting.clone(),
+    )
+    .with_judge(counting.clone());
     // Virtual time: one tick per minute for an hour, all of it past the batch window.
     for minute in 1..=60 {
         let tick = scheduler
@@ -648,7 +807,12 @@ async fn a_goal_stranded_dispatching_with_a_started_run_is_repaired_to_running()
         .execute(&pool)
         .await
         .unwrap();
-    reconcile_claims_after_restart(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread()).await.unwrap();
+    reconcile_claims_after_restart(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+    )
+    .await
+    .unwrap();
     assert_eq!(goal_state(&pool, &goal_id).await, (RunState::Running, None));
     assert_eq!(dispatch_state(&pool, &request_id).await.0, "started");
     assert_eq!(sends(&control), 1, "never resent");
@@ -667,19 +831,36 @@ async fn a_goal_stranded_dispatching_with_nothing_in_flight_is_repaired_to_ready
         .unwrap()
         .unwrap()
         .generation;
-    claim_dispatch(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, revision, generation)
-        .await
-        .unwrap();
+    claim_dispatch(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        revision,
+        generation,
+    )
+    .await
+    .unwrap();
     sqlx::query("UPDATE supervisor_dispatches SET state = 'released' WHERE request_id = ?")
         .bind(&request_id)
         .execute(&pool)
         .await
         .unwrap();
     let again = "Create result.txt again.";
-    let next = crate::supervisor::enqueue_dispatch(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, revision, again)
-        .await
-        .unwrap();
-    reconcile_claims_after_restart(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread()).await.unwrap();
+    let next = crate::supervisor::enqueue_dispatch(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &goal_id,
+        revision,
+        again,
+    )
+    .await
+    .unwrap();
+    reconcile_claims_after_restart(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+    )
+    .await
+    .unwrap();
     assert_eq!(goal_state(&pool, &goal_id).await, (RunState::Ready, None));
     let control = Arc::new(RecordingControl::observing());
     assert_eq!(restart(&pool, control.clone()).await, 1);
@@ -709,7 +890,8 @@ async fn started_run(pool: &SqlitePool, dispatcher_host: &str) -> (String, Strin
     // retries on a 1s backoff and cannot act before the test's census; the test runtime then
     // drops it. Only the census's watch, on its own control, is observed.
     let first = Dispatcher::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         Arc::new(RecordingControl::observing()),
         Arc::new(FixedLauncher::new(PANE)),
         dispatcher_host,
@@ -777,7 +959,8 @@ async fn the_restart_census_rewatches_a_paired_run_and_records_its_settle() {
     });
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
     let restarted = Dispatcher::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new(PANE)),
         LOCAL_HOST_ID,
@@ -816,7 +999,8 @@ async fn the_restart_census_holds_a_paired_run_whose_host_observer_restarted() {
     });
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
     let restarted = Dispatcher::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new(PANE)),
         LOCAL_HOST_ID,

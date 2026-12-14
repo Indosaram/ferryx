@@ -78,7 +78,10 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
         }
     };
     println!("source {}", source.display());
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("runtime: {error}");
@@ -93,8 +96,19 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        let path = config.database_path.clone().unwrap_or_else(ferryx_hub::hub::default_database_path);
-        match ferryx_hub::import::open_and_migrate(&path, &source, dry, cwd.as_deref(), record_as.as_deref()).await {
+        let path = config
+            .database_path
+            .clone()
+            .unwrap_or_else(ferryx_hub::hub::default_database_path);
+        match ferryx_hub::import::open_and_migrate(
+            &path,
+            &source,
+            dry,
+            cwd.as_deref(),
+            record_as.as_deref(),
+        )
+        .await
+        {
             Ok(report) => {
                 println!("dry_run {dry}");
                 println!("cron_jobs {}", report.cron_jobs);
@@ -151,11 +165,18 @@ pub(super) fn hub_cron_cli(args: &[String]) -> i32 {
         List,
         Model(String, Option<String>),
     }
-    let op = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+    let op = match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
         ["list"] => Op::List,
         ["approve-rerun", id] => {
             return match id.parse::<i64>() {
-                Ok(problem) => hub_control(ferryx_hub::control::ControlOp::ApproveRerun(problem), false),
+                Ok(problem) => {
+                    hub_control(ferryx_hub::control::ControlOp::ApproveRerun(problem), false)
+                }
                 Err(_) => {
                     eprintln!("{USAGE}");
                     2
@@ -171,7 +192,10 @@ pub(super) fn hub_cron_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("runtime: {error}");
@@ -180,7 +204,10 @@ pub(super) fn hub_cron_cli(args: &[String]) -> i32 {
     };
     runtime.block_on(async move {
         let config = HubConfig::load().unwrap_or_default();
-        let path = config.database_path.clone().unwrap_or_else(ferryx_hub::hub::default_database_path);
+        let path = config
+            .database_path
+            .clone()
+            .unwrap_or_else(ferryx_hub::hub::default_database_path);
         if !path.exists() {
             eprintln!("hub database not found at {}", path.display());
             return 1;
@@ -209,7 +236,8 @@ pub(super) fn hub_cron_cli(args: &[String]) -> i32 {
                 0
             }
             Op::Model(id, model) => {
-                match ferryx_hub::cron_exec::set_model_override(&pool, &id, model.as_deref()).await {
+                match ferryx_hub::cron_exec::set_model_override(&pool, &id, model.as_deref()).await
+                {
                     Ok(Some(now)) => {
                         println!("{id} {now}");
                         0
@@ -269,7 +297,8 @@ impl RunNow {
 
 /// Longest wait for a run-now receipt. A cron goal's verifier is itself bounded at 120 s.
 #[cfg(unix)]
-pub(super) const RUN_NOW_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+pub(super) const RUN_NOW_RECEIPT_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(30 * 60);
 
 /// Prints the outcome of one run-now receipt line and returns the exit code: 0 only when the
 /// run succeeded (and delivered, when it delivers), 1 otherwise. `--json` prints
@@ -332,7 +361,10 @@ pub(super) fn hub_cron_run_now(request: &RunNow) -> i32 {
 /// Sends `request` to the run-now socket at `socket` and reads the one receipt line the hub
 /// writes once the run finished.
 #[cfg(unix)]
-pub(super) fn run_now_over_socket(socket: &std::path::Path, request: &RunNow) -> Result<String, String> {
+pub(super) fn run_now_over_socket(
+    socket: &std::path::Path,
+    request: &RunNow,
+) -> Result<String, String> {
     use std::io::{BufRead, Write};
     let mut stream = std::os::unix::net::UnixStream::connect(socket)
         .map_err(|error| format!("the hub is not reachable at {}: {error}", socket.display()))?;
@@ -355,7 +387,10 @@ pub(super) fn run_now_over_socket(socket: &std::path::Path, request: &RunNow) ->
 /// Runs the job in this process on the hub database at `database` (targets without the unix
 /// socket), recording `started_by` like the socket does, and returns the receipt line.
 #[cfg_attr(unix, allow(dead_code))]
-pub(super) fn run_now_in_process(database: &std::path::Path, request: &RunNow) -> Result<String, String> {
+pub(super) fn run_now_in_process(
+    database: &std::path::Path,
+    request: &RunNow,
+) -> Result<String, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -407,7 +442,10 @@ pub(super) fn hub_lease_cli(args: &[String]) -> i32 {
             };
             match reset_capability_latch(&path) {
                 Ok(()) => {
-                    println!("supervisor lease capability latch cleared ({})", path.display());
+                    println!(
+                        "supervisor lease capability latch cleared ({})",
+                        path.display()
+                    );
                     0
                 }
                 Err(error) => {
@@ -457,14 +495,20 @@ pub(super) fn hub_move_here_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("runtime: {error}");
             return 1;
         }
     };
-    let request = DaemonRequest::SupervisorMoveHere { force: force && confirm, replace_local };
+    let request = DaemonRequest::SupervisorMoveHere {
+        force: force && confirm,
+        replace_local,
+    };
     match runtime.block_on(DaemonClient::new().send_request(request)) {
         Ok(DaemonResponse::SupervisorMoveHereOk { moved: true }) => {
             println!("the supervisor runs on this machine now");
@@ -601,22 +645,39 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
                 }
             }
         }
-        ["clear-token"] => match ferryx_hub::config::remove_secret_at(ferryx_hub::chat::telegram::TOKEN_KEY, &home) {
-            Ok(removed) => {
-                println!("{}", if removed { "removed the Telegram bot token" } else { "no stored Telegram bot token" });
-                if ferryx_hub::hub_env::var(ferryx_hub::chat::telegram::TOKEN_KEY).is_ok()
-                    || ferryx_hub::hub_env::var(&format!("{}_FILE", ferryx_hub::chat::telegram::TOKEN_KEY)).is_ok()
-                {
-                    println!("{} is still set in the environment or the hub env file", ferryx_hub::chat::telegram::TOKEN_KEY);
+        ["clear-token"] => {
+            match ferryx_hub::config::remove_secret_at(ferryx_hub::chat::telegram::TOKEN_KEY, &home)
+            {
+                Ok(removed) => {
+                    println!(
+                        "{}",
+                        if removed {
+                            "removed the Telegram bot token"
+                        } else {
+                            "no stored Telegram bot token"
+                        }
+                    );
+                    if ferryx_hub::hub_env::var(ferryx_hub::chat::telegram::TOKEN_KEY).is_ok()
+                        || ferryx_hub::hub_env::var(&format!(
+                            "{}_FILE",
+                            ferryx_hub::chat::telegram::TOKEN_KEY
+                        ))
+                        .is_ok()
+                    {
+                        println!(
+                            "{} is still set in the environment or the hub env file",
+                            ferryx_hub::chat::telegram::TOKEN_KEY
+                        );
+                    }
+                    println!("{TELEGRAM_RESTART_NOTE}");
+                    0
                 }
-                println!("{TELEGRAM_RESTART_NOTE}");
-                0
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
             }
-            Err(error) => {
-                eprintln!("{error}");
-                1
-            }
-        },
+        }
         ["set-owner", id, rest @ ..] if rest.is_empty() || rest == ["--home"] => {
             let entries = match telegram_owner_entries(id, rest == ["--home"]) {
                 Ok(entries) => entries,
@@ -650,7 +711,10 @@ pub(super) const TELEGRAM_RESTART_NOTE: &str = "apply it with `ferryx hub stop` 
 
 /// Checks a pasted bot token's shape and stores it as the hub secret. The error never quotes
 /// the value.
-pub(super) fn store_telegram_token(raw: &str, home: &std::path::Path) -> Result<std::path::PathBuf, String> {
+pub(super) fn store_telegram_token(
+    raw: &str,
+    home: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
     let token = raw.trim();
     if token.is_empty() {
         return Err("no token on stdin; nothing was stored".to_owned());
@@ -664,11 +728,18 @@ pub(super) fn store_telegram_token(raw: &str, home: &std::path::Path) -> Result<
 
 /// The hub env entries `set-owner` writes: the owner's numeric id, and with `home` the home
 /// platform.
-pub(super) fn telegram_owner_entries(id: &str, home: bool) -> Result<std::collections::BTreeMap<String, String>, String> {
+pub(super) fn telegram_owner_entries(
+    id: &str,
+    home: bool,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
     let Some(id) = ferryx_hub::config::telegram_owner_from(id) else {
-        return Err("the owner is a numeric Telegram user id (ask @userinfobot); nothing was set".to_owned());
+        return Err(
+            "the owner is a numeric Telegram user id (ask @userinfobot); nothing was set"
+                .to_owned(),
+        );
     };
-    let mut entries = std::collections::BTreeMap::from([("FERRYX_HUB_TELEGRAM_OWNER".to_owned(), id)]);
+    let mut entries =
+        std::collections::BTreeMap::from([("FERRYX_HUB_TELEGRAM_OWNER".to_owned(), id)]);
     if home {
         entries.insert("OMON_HOME_PLATFORM".to_owned(), "telegram".to_owned());
     }
@@ -699,7 +770,10 @@ pub(super) fn hub_control(op: ferryx_hub::control::ControlOp, check: bool) -> i3
     let path = ferryx_hub::control::control_socket(&home);
     #[cfg(unix)]
     {
-        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
             Ok(runtime) => runtime,
             Err(error) => {
                 eprintln!("runtime: {error}");
@@ -722,7 +796,9 @@ pub(super) fn hub_control(op: ferryx_hub::control::ControlOp, check: bool) -> i3
                 }
                 Err(error) => {
                     eprintln!("hub control: {error}");
-                    eprintln!("the daemon was not restarted, so live PTY sessions were left running");
+                    eprintln!(
+                        "the daemon was not restarted, so live PTY sessions were left running"
+                    );
                     1
                 }
             }
@@ -775,21 +851,34 @@ pub fn start_hub_over_control_socket() -> Result<bool, HubControlStartError> {
             .build()
             .map_err(|error| HubControlStartError::Unreachable(error.to_string()))?;
         runtime.block_on(async move {
-            let unreachable = |error: HubError| HubControlStartError::Unreachable(error.to_string());
-            let status = send_control(&path, ControlOp::Status).await.map_err(unreachable)?;
+            let unreachable =
+                |error: HubError| HubControlStartError::Unreachable(error.to_string());
+            let status = send_control(&path, ControlOp::Status)
+                .await
+                .map_err(unreachable)?;
             let was_running = serde_json::from_str::<Value>(status.trim())
                 .ok()
                 .and_then(|value| value.get("running").and_then(Value::as_bool))
                 .unwrap_or(false);
-            let reply = send_control(&path, ControlOp::Start).await.map_err(unreachable)?;
+            let reply = send_control(&path, ControlOp::Start)
+                .await
+                .map_err(unreachable)?;
             if !reply_ok(&reply) {
                 let message = serde_json::from_str::<Value>(reply.trim())
                     .ok()
-                    .and_then(|value| value.get("error").and_then(Value::as_str).map(str::to_owned))
+                    .and_then(|value| {
+                        value
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
                     .unwrap_or_else(|| "the hub refused to start".to_owned());
                 return Err(HubControlStartError::Refused(message));
             }
-            tracing::info!(started = !was_running, "supervisor hub start requested by the desktop");
+            tracing::info!(
+                started = !was_running,
+                "supervisor hub start requested by the desktop"
+            );
             Ok(!was_running)
         })
     }
@@ -810,13 +899,19 @@ pub(super) fn status_hint_line(op: ferryx_hub::control::ControlOp, reply: &str) 
     let hint = ferryx_hub::control::reply_status_hint(reply)?;
     let value = serde_json::from_str::<Value>(reply.trim()).ok();
     let field = |key: &str| {
-        value.as_ref().and_then(|value| value["supervisor_lease"][key].as_str().map(str::to_owned))
+        value
+            .as_ref()
+            .and_then(|value| value["supervisor_lease"][key].as_str().map(str::to_owned))
     };
-    Some(match (field("holderPairing"), field("holderPairingReason")) {
-        (Some(pairing), Some(reason)) => format!("status_hint {hint}; holder pairing: {pairing} ({reason})"),
-        (Some(pairing), None) => format!("status_hint {hint}; holder pairing: {pairing}"),
-        _ => format!("status_hint {hint}"),
-    })
+    Some(
+        match (field("holderPairing"), field("holderPairingReason")) {
+            (Some(pairing), Some(reason)) => {
+                format!("status_hint {hint}; holder pairing: {pairing} ({reason})")
+            }
+            (Some(pairing), None) => format!("status_hint {hint}; holder pairing: {pairing}"),
+            _ => format!("status_hint {hint}"),
+        },
+    )
 }
 
 /// The `status` reply with `pairing` (see [`holder_pairing_state`]) next to
@@ -824,7 +919,10 @@ pub(super) fn status_hint_line(op: ferryx_hub::control::ControlOp, reply: &str) 
 /// (see [`holder_pairing_reason`]).
 #[cfg(any(unix, test))]
 pub(super) fn with_holder_pairing(mut report: Value, pairing: &str, reason: Option<&str>) -> Value {
-    if let Some(lease) = report.get_mut("supervisor_lease").and_then(Value::as_object_mut) {
+    if let Some(lease) = report
+        .get_mut("supervisor_lease")
+        .and_then(Value::as_object_mut)
+    {
         lease.insert("holderPairing".into(), json!(pairing));
         if let Some(reason) = reason {
             lease.insert("holderPairingReason".into(), json!(reason));
@@ -844,7 +942,10 @@ pub(super) fn hub_adopt_archived_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("runtime: {error}");

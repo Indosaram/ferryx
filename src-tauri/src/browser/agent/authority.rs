@@ -42,7 +42,10 @@ pub fn agent_screenshot_dir(root: &Path, controller: Option<&ControllerId>) -> P
 /// in it. Runs in the CLI or adapter process, before the request is sent.
 pub fn new_agent_screenshot_path(controller: Option<&str>) -> Result<String, String> {
     let root = agent_screenshot_root().ok_or("no Ferryx data directory for agent screenshots")?;
-    let controller = controller.map(ControllerId::parse).transpose().map_err(|error| error.to_string())?;
+    let controller = controller
+        .map(ControllerId::parse)
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let dir = agent_screenshot_dir(&root, controller.as_ref());
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -54,7 +57,10 @@ pub fn new_agent_screenshot_path(controller: Option<&str>) -> Result<String, Str
     builder
         .create(&dir)
         .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
-    Ok(dir.join(format!("{}.png", uuid::Uuid::new_v4())).to_string_lossy().into_owned())
+    Ok(dir
+        .join(format!("{}.png", uuid::Uuid::new_v4()))
+        .to_string_lossy()
+        .into_owned())
 }
 
 /// Whether `path` names a `.png` directly inside the controller's screenshot directory.
@@ -70,7 +76,10 @@ fn is_agent_screenshot_path(root: &Path, controller: &ControllerId, path: &str) 
         Err(_) => return false,
     };
     path.is_absolute()
-        && matches!((rest.next(), rest.next()), (Some(Component::Normal(_)), None))
+        && matches!(
+            (rest.next(), rest.next()),
+            (Some(Component::Normal(_)), None)
+        )
         && path.extension().is_some_and(|extension| extension == "png")
 }
 
@@ -88,12 +97,19 @@ impl Origin {
             reason: "agents can only be granted exact http(s) origins without credentials",
         };
         let url = url::Url::parse(raw.trim()).map_err(|_| refused.clone())?;
-        if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
             return Err(refused);
         }
         let host = url.host_str().ok_or_else(|| refused.clone())?;
         let port = url.port_or_known_default().ok_or(refused)?;
-        Ok(Self(format!("{}://{}:{port}", url.scheme(), host.to_ascii_lowercase())))
+        Ok(Self(format!(
+            "{}://{}:{port}",
+            url.scheme(),
+            host.to_ascii_lowercase()
+        )))
     }
 
     pub fn as_str(&self) -> &str {
@@ -116,7 +132,10 @@ fn digest(secret: &str) -> [u8; 32] {
 }
 
 fn digests_match(left: &[u8; 32], right: &[u8; 32]) -> bool {
-    left.iter().zip(right.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    left.iter()
+        .zip(right.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
 }
 
 /// Minimum accepted secret length (hex of 32 random bytes is 64).
@@ -247,7 +266,9 @@ impl ControllerDirectory for AuthorityState {
         match self.controllers.get(id) {
             None => ControllerStanding::Unpaired,
             Some(record) if record.revoked => ControllerStanding::Revoked,
-            Some(record) => ControllerStanding::Active { session_epoch: SessionEpoch(record.epoch) },
+            Some(record) => ControllerStanding::Active {
+                session_epoch: SessionEpoch(record.epoch),
+            },
         }
     }
 }
@@ -261,7 +282,9 @@ impl AuthorityState {
             }
         }
         for (id, entry) in persisted.grants {
-            let Ok(id) = ControllerId::parse(&id) else { continue };
+            let Ok(id) = ControllerId::parse(&id) else {
+                continue;
+            };
             let target = match GrantTarget::parse(&entry.origin) {
                 Ok(target) => target,
                 Err(error) => {
@@ -269,14 +292,24 @@ impl AuthorityState {
                     continue;
                 }
             };
-            state.grants.entry(id).or_default().entry(target).or_default().persistent.extend(entry.scopes);
+            state
+                .grants
+                .entry(id)
+                .or_default()
+                .entry(target)
+                .or_default()
+                .persistent
+                .extend(entry.scopes);
         }
         state
     }
 
     pub fn to_persisted(&self) -> PersistedRegistry {
-        let mut controllers: Vec<_> =
-            self.controllers.iter().map(|(id, record)| (id.to_string(), record.clone())).collect();
+        let mut controllers: Vec<_> = self
+            .controllers
+            .iter()
+            .map(|(id, record)| (id.to_string(), record.clone()))
+            .collect();
         controllers.sort_by(|a, b| a.0.cmp(&b.0));
         let mut grants: Vec<_> = self
             .grants
@@ -284,22 +317,28 @@ impl AuthorityState {
             .flat_map(|(id, origins)| {
                 // Only the scopes approved to persist are written; approve-once scopes end
                 // with this GUI session even when the same origin also holds kept ones.
-                origins.iter().filter(|(_, scopes)| !scopes.persistent.is_empty()).map(move |(origin, scopes)| {
-                    let kept = sorted(&scopes.persistent);
-                    (
-                        id.to_string(),
-                        PersistedGrant {
-                            origin: origin.canonical(),
-                            scopes: kept.clone(),
-                            persistent: true,
-                            persistent_scopes: kept,
-                        },
-                    )
-                })
+                origins
+                    .iter()
+                    .filter(|(_, scopes)| !scopes.persistent.is_empty())
+                    .map(move |(origin, scopes)| {
+                        let kept = sorted(&scopes.persistent);
+                        (
+                            id.to_string(),
+                            PersistedGrant {
+                                origin: origin.canonical(),
+                                scopes: kept.clone(),
+                                persistent: true,
+                                persistent_scopes: kept,
+                            },
+                        )
+                    })
             })
             .collect();
         grants.sort_by(|a, b| (&a.0, &a.1.origin).cmp(&(&b.0, &b.1.origin)));
-        PersistedRegistry { controllers, grants }
+        PersistedRegistry {
+            controllers,
+            grants,
+        }
     }
 
     fn expire(&mut self, now: Instant) {
@@ -310,7 +349,9 @@ impl AuthorityState {
             }
         }
         self.pending.retain(|_, pending| {
-            pending.settled_at.is_none_or(|at| now.saturating_duration_since(at) < RESOLVED_APPROVAL_RETENTION)
+            pending
+                .settled_at
+                .is_none_or(|at| now.saturating_duration_since(at) < RESOLVED_APPROVAL_RETENTION)
         });
         self.leases.retain(|_, lease| now < lease.expires);
     }
@@ -318,7 +359,9 @@ impl AuthorityState {
     fn pending_for(&self, controller: &ControllerId) -> usize {
         self.pending
             .values()
-            .filter(|pending| pending.resolution.is_none() && approval_controller(&pending.kind) == controller)
+            .filter(|pending| {
+                pending.resolution.is_none() && approval_controller(&pending.kind) == controller
+            })
             .count()
     }
 
@@ -330,11 +373,9 @@ impl AuthorityState {
     ) -> Result<ApprovalId, AuthorityError> {
         self.expire(now);
         // A repeated request coalesces with the one still waiting.
-        if let Some((id, _)) = self
-            .pending
-            .iter()
-            .find(|(_, pending)| pending.resolution.is_none() && pending.kind == kind && pending.digest == digest)
-        {
+        if let Some((id, _)) = self.pending.iter().find(|(_, pending)| {
+            pending.resolution.is_none() && pending.kind == kind && pending.digest == digest
+        }) {
             return Ok(*id);
         }
         if self.pending_for(approval_controller(&kind)) >= MAX_PENDING_APPROVALS_PER_CONTROLLER {
@@ -348,7 +389,8 @@ impl AuthorityState {
                 .pending
                 .values()
                 .filter(|pending| {
-                    pending.resolution.is_none() && matches!(pending.kind, ApprovalKind::PairController { .. })
+                    pending.resolution.is_none()
+                        && matches!(pending.kind, ApprovalKind::PairController { .. })
                 })
                 .count()
                 >= MAX_PENDING_PAIRINGS
@@ -361,7 +403,13 @@ impl AuthorityState {
         let id = ApprovalId::generate();
         self.pending.insert(
             id,
-            Pending { kind, digest, expires: now + PAIRING_APPROVAL_TTL, resolution: None, settled_at: None },
+            Pending {
+                kind,
+                digest,
+                expires: now + PAIRING_APPROVAL_TTL,
+                resolution: None,
+                settled_at: None,
+            },
         );
         Ok(id)
     }
@@ -375,14 +423,32 @@ impl AuthorityState {
         now: Instant,
     ) -> Result<ApprovalId, AuthorityError> {
         if secret.len() < MIN_SECRET_LEN {
-            return Err(AuthorityError::Forbidden { tool: None, reason: "controller secret is too short" });
+            return Err(AuthorityError::Forbidden {
+                tool: None,
+                reason: "controller secret is too short",
+            });
         }
-        if self.controllers.get(&controller).is_some_and(|record| !record.revoked) {
-            return Err(AuthorityError::Forbidden { tool: None, reason: "this controller id is already paired" });
+        if self
+            .controllers
+            .get(&controller)
+            .is_some_and(|record| !record.revoked)
+        {
+            return Err(AuthorityError::Forbidden {
+                tool: None,
+                reason: "this controller id is already paired",
+            });
         }
         let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
-        let label = if label.trim().is_empty() { "unnamed controller".to_string() } else { label };
-        self.open_approval(ApprovalKind::PairController { controller, label }, Some(digest(secret)), now)
+        let label = if label.trim().is_empty() {
+            "unnamed controller".to_string()
+        } else {
+            label
+        };
+        self.open_approval(
+            ApprovalKind::PairController { controller, label },
+            Some(digest(secret)),
+            now,
+        )
     }
 
     /// Opens a grant request for a paired controller: an exact origin, a `*.<domain>` pattern
@@ -399,10 +465,18 @@ impl AuthorityState {
         scopes.sort_by_key(|scope| *scope as u8);
         scopes.dedup();
         if scopes.is_empty() {
-            return Err(AuthorityError::Forbidden { tool: None, reason: "a grant needs at least one scope" });
+            return Err(AuthorityError::Forbidden {
+                tool: None,
+                reason: "a grant needs at least one scope",
+            });
         }
         self.open_approval(
-            ApprovalKind::OriginGrant { controller, origin: target.canonical(), breadth: target.breadth(), scopes },
+            ApprovalKind::OriginGrant {
+                controller,
+                origin: target.canonical(),
+                breadth: target.breadth(),
+                scopes,
+            },
             None,
             now,
         )
@@ -419,11 +493,17 @@ impl AuthorityState {
     ) -> Result<ApprovalId, AuthorityError> {
         let kind = match tool.spec().scope {
             super::catalog::Scope::File => {
-                let path = path.map(str::trim).filter(|path| !path.is_empty()).ok_or(AuthorityError::Forbidden {
-                    tool: Some(tool),
-                    reason: "a file capability names the one path it may use (--path)",
-                })?;
-                ApprovalKind::FileCapability { controller, tool, path: path.to_string() }
+                let path = path.map(str::trim).filter(|path| !path.is_empty()).ok_or(
+                    AuthorityError::Forbidden {
+                        tool: Some(tool),
+                        reason: "a file capability names the one path it may use (--path)",
+                    },
+                )?;
+                ApprovalKind::FileCapability {
+                    controller,
+                    tool,
+                    path: path.to_string(),
+                }
             }
             super::catalog::Scope::Native => ApprovalKind::NativeCapability { controller, tool },
             _ => {
@@ -445,8 +525,14 @@ impl AuthorityState {
         now: Instant,
     ) -> Result<ApprovalKind, AuthorityError> {
         self.expire(now);
-        let not_open = AuthorityError::Forbidden { tool: None, reason: "this approval request is no longer open" };
-        let pending = self.pending.get_mut(&approval).ok_or_else(|| not_open.clone())?;
+        let not_open = AuthorityError::Forbidden {
+            tool: None,
+            reason: "this approval request is no longer open",
+        };
+        let pending = self
+            .pending
+            .get_mut(&approval)
+            .ok_or_else(|| not_open.clone())?;
         if pending.resolution.is_some() || resolution == ApprovalResolution::Expired {
             return Err(not_open);
         }
@@ -467,7 +553,10 @@ impl AuthorityState {
         let persistent = resolution == ApprovalResolution::ApprovePersistent;
         match &kind {
             ApprovalKind::PairController { controller, label } => {
-                let epoch = self.controllers.get(controller).map_or(1, |record| record.epoch + 1);
+                let epoch = self
+                    .controllers
+                    .get(controller)
+                    .map_or(1, |record| record.epoch + 1);
                 self.controllers.insert(
                     *controller,
                     ControllerRecord {
@@ -478,25 +567,51 @@ impl AuthorityState {
                     },
                 );
             }
-            ApprovalKind::OriginGrant { controller, origin, scopes, .. } => {
+            ApprovalKind::OriginGrant {
+                controller,
+                origin,
+                scopes,
+                ..
+            } => {
                 // Opened from a parsed target, so its canonical form parses again.
                 let target = GrantTarget::parse(origin).map_err(|_| not_open.clone())?;
-                let entry = self.grants.entry(*controller).or_default().entry(target).or_default();
+                let entry = self
+                    .grants
+                    .entry(*controller)
+                    .or_default()
+                    .entry(target)
+                    .or_default();
                 if persistent {
                     entry.persistent.extend(scopes.iter().copied());
                 } else {
                     entry.session.extend(scopes.iter().copied());
                 }
             }
-            ApprovalKind::FileCapability { controller, tool, path } => {
-                self.one_shot.entry(*controller).or_default().insert((*tool, Some(path.clone())));
+            ApprovalKind::FileCapability {
+                controller,
+                tool,
+                path,
+            } => {
+                self.one_shot
+                    .entry(*controller)
+                    .or_default()
+                    .insert((*tool, Some(path.clone())));
             }
             ApprovalKind::NativeCapability { controller, tool } => {
                 if resolution == ApprovalResolution::ApproveForSession {
-                    let epoch = self.controllers.get(controller).map_or(0, |record| record.epoch);
-                    self.session_native.entry(*controller).or_default().insert((*tool, epoch));
+                    let epoch = self
+                        .controllers
+                        .get(controller)
+                        .map_or(0, |record| record.epoch);
+                    self.session_native
+                        .entry(*controller)
+                        .or_default()
+                        .insert((*tool, epoch));
                 } else {
-                    self.one_shot.entry(*controller).or_default().insert((*tool, None));
+                    self.one_shot
+                        .entry(*controller)
+                        .or_default()
+                        .insert((*tool, None));
                 }
             }
         }
@@ -506,7 +621,9 @@ impl AuthorityState {
     /// The outcome of an approval once it is resolved (or expired), else `None`.
     pub fn resolution(&mut self, approval: ApprovalId, now: Instant) -> Option<ApprovalResolution> {
         self.expire(now);
-        self.pending.get(&approval).and_then(|pending| pending.resolution)
+        self.pending
+            .get(&approval)
+            .and_then(|pending| pending.resolution)
     }
 
     /// Forgets a resolved approval once its requester has read the outcome.
@@ -531,16 +648,26 @@ impl AuthorityState {
     }
 
     /// Checks a presented credential and returns the host-constructed principal.
-    pub fn authenticate(&self, controller: &str, secret: &str) -> Result<Principal, AuthorityError> {
+    pub fn authenticate(
+        &self,
+        controller: &str,
+        secret: &str,
+    ) -> Result<Principal, AuthorityError> {
         let id = ControllerId::parse(controller)?;
-        let record = self.controllers.get(&id).ok_or(AuthorityError::PairingRequired)?;
+        let record = self
+            .controllers
+            .get(&id)
+            .ok_or(AuthorityError::PairingRequired)?;
         if !digests_match(&record.digest, &digest(secret)) {
             return Err(AuthorityError::PairingRequired);
         }
         if record.revoked {
             return Err(AuthorityError::Revoked { controller: id });
         }
-        Ok(Principal::LocalController { id, session_epoch: SessionEpoch(record.epoch) })
+        Ok(Principal::LocalController {
+            id,
+            session_epoch: SessionEpoch(record.epoch),
+        })
     }
 
     /// Revokes a controller: its credential, sessions, leases, grants, one-shot capabilities
@@ -554,7 +681,8 @@ impl AuthorityState {
         self.grants.remove(controller);
         self.one_shot.remove(controller);
         self.session_native.remove(controller);
-        self.leases.retain(|_, lease| lease.controller != *controller);
+        self.leases
+            .retain(|_, lease| lease.controller != *controller);
         for pending in self.pending.values_mut() {
             if pending.resolution.is_none() && approval_controller(&pending.kind) == controller {
                 pending.resolution = Some(ApprovalResolution::Deny);
@@ -567,8 +695,12 @@ impl AuthorityState {
     /// Withdraws one grant from a controller: an exact origin, a domain pattern or `*`, in any
     /// spelling [`GrantTarget::parse`] accepts.
     pub fn revoke_grant(&mut self, controller: &ControllerId, origin: &str) -> bool {
-        let Ok(target) = GrantTarget::parse(origin) else { return false };
-        self.grants.get_mut(controller).is_some_and(|targets| targets.remove(&target).is_some())
+        let Ok(target) = GrantTarget::parse(origin) else {
+            return false;
+        };
+        self.grants
+            .get_mut(controller)
+            .is_some_and(|targets| targets.remove(&target).is_some())
     }
 
     /// Whether any grant the controller holds (exact, domain or all-sites) gives `scope` on the
@@ -583,8 +715,16 @@ impl AuthorityState {
         self.grant_matches(controller, url, scope, false)
     }
 
-    fn grant_matches(&self, controller: &ControllerId, url: &str, scope: GrantScope, broad: bool) -> bool {
-        let Ok(origin) = Origin::parse(url) else { return false };
+    fn grant_matches(
+        &self,
+        controller: &ControllerId,
+        url: &str,
+        scope: GrantScope,
+        broad: bool,
+    ) -> bool {
+        let Ok(origin) = Origin::parse(url) else {
+            return false;
+        };
         self.grants.get(controller).is_some_and(|targets| {
             targets.iter().any(|(target, scopes)| {
                 (broad || !target.is_broad())
@@ -606,11 +746,14 @@ impl AuthorityState {
     /// prove which controller they act for. Fail closed: any eval grant on the origin blocks
     /// vault fills, because eval can read back page-world values after a fill.
     pub fn any_eval_grant_on_origin(&self, origin: &str) -> bool {
-        let Ok(origin) = Origin::parse(origin) else { return true };
+        let Ok(origin) = Origin::parse(origin) else {
+            return true;
+        };
         self.grants.values().any(|targets| {
             targets.iter().any(|(target, scopes)| {
                 target.covers(&origin)
-                    && (scopes.session.contains(&GrantScope::Eval) || scopes.persistent.contains(&GrantScope::Eval))
+                    && (scopes.session.contains(&GrantScope::Eval)
+                        || scopes.persistent.contains(&GrantScope::Eval))
             })
         })
     }
@@ -632,7 +775,13 @@ impl AuthorityState {
                             .map(|(origin, scopes)| OriginGrantEntry {
                                 origin: origin.clone(),
                                 breadth: origin.breadth(),
-                                scopes: sorted(&scopes.session.union(&scopes.persistent).copied().collect::<HashSet<_>>()),
+                                scopes: sorted(
+                                    &scopes
+                                        .session
+                                        .union(&scopes.persistent)
+                                        .copied()
+                                        .collect::<HashSet<_>>(),
+                                ),
                                 persistent: !scopes.persistent.is_empty(),
                                 persistent_scopes: sorted(&scopes.persistent),
                             })
@@ -643,7 +792,11 @@ impl AuthorityState {
                     .unwrap_or_default(),
             })
             .collect();
-        list.sort_by(|a, b| a.label.cmp(&b.label).then(a.id.as_uuid().cmp(b.id.as_uuid())));
+        list.sort_by(|a, b| {
+            a.label
+                .cmp(&b.label)
+                .then(a.id.as_uuid().cmp(b.id.as_uuid()))
+        });
         list
     }
 
@@ -663,7 +816,12 @@ impl AuthorityState {
         self.reclaimed.remove(browser_id);
     }
 
-    fn take_lease(&mut self, controller: ControllerId, browser_id: &str, now: Instant) -> Result<(), AuthorityError> {
+    fn take_lease(
+        &mut self,
+        controller: ControllerId,
+        browser_id: &str,
+        now: Instant,
+    ) -> Result<(), AuthorityError> {
         if self.reclaimed.contains(browser_id) {
             return Err(AuthorityError::Forbidden {
                 tool: None,
@@ -683,7 +841,11 @@ impl AuthorityState {
                 self.next_lease_epoch += 1;
                 self.leases.insert(
                     browser_id.to_string(),
-                    Lease { controller, epoch: self.next_lease_epoch, expires: now + TAB_LEASE_TTL },
+                    Lease {
+                        controller,
+                        epoch: self.next_lease_epoch,
+                        expires: now + TAB_LEASE_TTL,
+                    },
                 );
                 Ok(())
             }
@@ -722,20 +884,43 @@ impl AuthorityState {
         secret: &str,
     ) -> Result<(), AuthorityError> {
         if secret.len() < MIN_SECRET_LEN {
-            return Err(AuthorityError::Forbidden { tool: None, reason: "controller secret is too short" });
+            return Err(AuthorityError::Forbidden {
+                tool: None,
+                reason: "controller secret is too short",
+            });
         }
         if self.controllers.contains_key(&controller) {
-            return Err(AuthorityError::Forbidden { tool: None, reason: "this controller id is already paired" });
+            return Err(AuthorityError::Forbidden {
+                tool: None,
+                reason: "this controller id is already paired",
+            });
         }
         let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
-        let label = if label.trim().is_empty() { "attached agent".to_string() } else { label };
-        self.controllers.insert(controller, ControllerRecord { label, digest: digest(secret), epoch: 1, revoked: false });
+        let label = if label.trim().is_empty() {
+            "attached agent".to_string()
+        } else {
+            label
+        };
+        self.controllers.insert(
+            controller,
+            ControllerRecord {
+                label,
+                digest: digest(secret),
+                epoch: 1,
+                revoked: false,
+            },
+        );
         Ok(())
     }
 
     /// The desktop user hands a tab to one controller: a reclaim mark the user set is lifted
     /// and the controller takes the tab's lease, replacing whichever controller held it.
-    pub fn hand_lease(&mut self, controller: ControllerId, browser_id: &str, now: Instant) -> Result<(), AuthorityError> {
+    pub fn hand_lease(
+        &mut self,
+        controller: ControllerId,
+        browser_id: &str,
+        now: Instant,
+    ) -> Result<(), AuthorityError> {
         match self.standing(&controller) {
             ControllerStanding::Active { .. } => {}
             ControllerStanding::Revoked => return Err(AuthorityError::Revoked { controller }),
@@ -766,15 +951,25 @@ impl AuthorityState {
             return Ok(());
         };
         match self.standing(id) {
-            ControllerStanding::Active { session_epoch: current } if current == *session_epoch => {}
-            ControllerStanding::Active { session_epoch: current } => {
-                return Err(AuthorityError::StaleSession { presented: *session_epoch, current })
+            ControllerStanding::Active {
+                session_epoch: current,
+            } if current == *session_epoch => {}
+            ControllerStanding::Active {
+                session_epoch: current,
+            } => {
+                return Err(AuthorityError::StaleSession {
+                    presented: *session_epoch,
+                    current,
+                })
             }
             ControllerStanding::Revoked => return Err(AuthorityError::Revoked { controller: *id }),
             ControllerStanding::Unpaired => return Err(AuthorityError::PairingRequired),
         }
         let tool = authorization.tool;
-        let missing = |reason: &'static str| AuthorityError::Forbidden { tool: Some(tool), reason };
+        let missing = |reason: &'static str| AuthorityError::Forbidden {
+            tool: Some(tool),
+            reason,
+        };
         for obligation in &authorization.obligations {
             match obligation {
                 Obligation::OriginGrant { scope } => {
@@ -802,7 +997,9 @@ impl AuthorityState {
                     self.take_lease(*id, tab.browser_id, now)?;
                 }
                 Obligation::FileCapability { path } => {
-                    let path = path.as_ref().ok_or_else(|| missing("this file tool needs a path"))?;
+                    let path = path
+                        .as_ref()
+                        .ok_or_else(|| missing("this file tool needs a path"))?;
                     // A screenshot into the controller's own agent directory needs no approval.
                     let root = self.screenshot_root.clone().or_else(agent_screenshot_root);
                     if tool == ToolId::Screenshot
@@ -811,7 +1008,10 @@ impl AuthorityState {
                         continue;
                     }
                     let key = (tool, Some(path.clone()));
-                    let granted = self.one_shot.get_mut(id).is_some_and(|tools| tools.remove(&key));
+                    let granted = self
+                        .one_shot
+                        .get_mut(id)
+                        .is_some_and(|tools| tools.remove(&key));
                     if !granted {
                         return Err(missing(
                             "this tool needs a one-time approval from the desktop user for this exact path",
@@ -826,10 +1026,14 @@ impl AuthorityState {
                     {
                         continue;
                     }
-                    let granted =
-                        self.one_shot.get_mut(id).is_some_and(|tools| tools.remove(&(tool, None::<String>)));
+                    let granted = self
+                        .one_shot
+                        .get_mut(id)
+                        .is_some_and(|tools| tools.remove(&(tool, None::<String>)));
                     if !granted {
-                        return Err(missing("this tool needs a one-time approval from the desktop user"));
+                        return Err(missing(
+                            "this tool needs a one-time approval from the desktop user",
+                        ));
                     }
                 }
                 // Listing filters and the remaining kinds are applied by the dispatcher.
@@ -847,7 +1051,10 @@ impl AuthorityState {
     pub fn may_list(&self, controller: &ControllerId, browser_id: &str, url: &str) -> bool {
         is_blank(url)
             || self.has_grant(controller, url, GrantScope::Read)
-            || self.leases.get(browser_id).is_some_and(|lease| lease.controller == *controller)
+            || self
+                .leases
+                .get(browser_id)
+                .is_some_and(|lease| lease.controller == *controller)
     }
 
     /// Test seam: where path-free agent screenshots are admitted.
@@ -887,7 +1094,9 @@ fn approval_controller(kind: &ApprovalKind) -> &ControllerId {
 mod tests {
     use super::super::catalog::Platform;
     use super::super::policy::{authorize_cli, Caller, PolicyContext};
-    use super::super::protocol::{BROWSER_CONTROLLER_PAIRING_REQUIRED, BROWSER_CONTROLLER_REVOKED, BROWSER_FORBIDDEN};
+    use super::super::protocol::{
+        BROWSER_CONTROLLER_PAIRING_REQUIRED, BROWSER_CONTROLLER_REVOKED, BROWSER_FORBIDDEN,
+    };
     use super::*;
     use crate::browser::model::{BrowserAutomationAction, BrowserAutomationRequest};
     use crate::ipc::browser_cli::BrowserCliRequest;
@@ -898,14 +1107,18 @@ mod tests {
     fn paired(state: &mut AuthorityState, now: Instant) -> (ControllerId, Principal) {
         let id = ControllerId::generate();
         let approval = state.request_pairing(id, "qa-a", SECRET, now).unwrap();
-        state.resolve(approval, ApprovalResolution::ApproveOnce, now).unwrap();
+        state
+            .resolve(approval, ApprovalResolution::ApproveOnce, now)
+            .unwrap();
         let principal = state.authenticate(&id.to_string(), SECRET).unwrap();
         (id, principal)
     }
 
     fn grant(state: &mut AuthorityState, id: ControllerId, scopes: &[GrantScope], now: Instant) {
         let approval = state.request_origin_grant(id, ORIGIN, scopes, now).unwrap();
-        state.resolve(approval, ApprovalResolution::ApproveOnce, now).unwrap();
+        state
+            .resolve(approval, ApprovalResolution::ApproveOnce, now)
+            .unwrap();
     }
 
     fn click(browser_id: &str) -> BrowserCliRequest {
@@ -914,26 +1127,61 @@ mod tests {
                 postcondition: None,
                 browser_id: browser_id.into(),
                 generation: 1,
-                action: BrowserAutomationAction::Click { reference: "e1".into() },
+                action: BrowserAutomationAction::Click {
+                    reference: "e1".into(),
+                },
             },
         }
     }
 
-    fn act(state: &mut AuthorityState, principal: &Principal, url: &str, now: Instant) -> Result<(), AuthorityError> {
+    fn act(
+        state: &mut AuthorityState,
+        principal: &Principal,
+        url: &str,
+        now: Instant,
+    ) -> Result<(), AuthorityError> {
         let request = click("b1");
         let authorization = {
-            let ctx = PolicyContext { controllers: &*state, platform: Platform::MacOs };
+            let ctx = PolicyContext {
+                controllers: &*state,
+                platform: Platform::MacOs,
+            };
             authorize_cli(&Caller::Principal(principal.clone()), &request, &ctx)?
         };
-        state.enforce(principal, &authorization, Some(TabFacts { browser_id: "b1", url }), now)
+        state.enforce(
+            principal,
+            &authorization,
+            Some(TabFacts {
+                browser_id: "b1",
+                url,
+            }),
+            now,
+        )
     }
 
     #[test]
     fn origins_are_exact_and_opaque_or_credentialed_urls_are_refused() {
-        assert_eq!(Origin::parse("https://A.test/x?y").unwrap().as_str(), "https://a.test:443");
-        assert_eq!(Origin::parse("http://127.0.0.1:18761/form").unwrap().as_str(), ORIGIN);
-        assert_ne!(Origin::parse("http://127.0.0.1:18762/").unwrap().as_str(), ORIGIN);
-        for raw in ["data:text/html,hi", "file:///etc/passwd", "about:blank", "https://u:p@a.test/", "*.a.test"] {
+        assert_eq!(
+            Origin::parse("https://A.test/x?y").unwrap().as_str(),
+            "https://a.test:443"
+        );
+        assert_eq!(
+            Origin::parse("http://127.0.0.1:18761/form")
+                .unwrap()
+                .as_str(),
+            ORIGIN
+        );
+        assert_ne!(
+            Origin::parse("http://127.0.0.1:18762/").unwrap().as_str(),
+            ORIGIN
+        );
+        for raw in [
+            "data:text/html,hi",
+            "file:///etc/passwd",
+            "about:blank",
+            "https://u:p@a.test/",
+            "*.a.test",
+        ] {
             assert!(Origin::parse(raw).is_err(), "{raw}");
         }
     }
@@ -944,14 +1192,26 @@ mod tests {
         let mut state = AuthorityState::default();
         let id = ControllerId::generate();
         let approval = state.request_pairing(id, "qa-a", SECRET, now).unwrap();
-        assert_eq!(state.authenticate(&id.to_string(), SECRET), Err(AuthorityError::PairingRequired));
+        assert_eq!(
+            state.authenticate(&id.to_string(), SECRET),
+            Err(AuthorityError::PairingRequired)
+        );
         // A duplicate request coalesces.
-        assert_eq!(state.request_pairing(id, "qa-a", SECRET, now).unwrap(), approval);
-        state.resolve(approval, ApprovalResolution::ApproveOnce, now).unwrap();
+        assert_eq!(
+            state.request_pairing(id, "qa-a", SECRET, now).unwrap(),
+            approval
+        );
+        state
+            .resolve(approval, ApprovalResolution::ApproveOnce, now)
+            .unwrap();
         assert!(state.authenticate(&id.to_string(), SECRET).is_ok());
-        let wrong = state.authenticate(&id.to_string(), &SECRET.replace('0', "1")).unwrap_err();
+        let wrong = state
+            .authenticate(&id.to_string(), &SECRET.replace('0', "1"))
+            .unwrap_err();
         assert_eq!(wrong.code(), BROWSER_CONTROLLER_PAIRING_REQUIRED);
-        assert!(state.request_pairing(ControllerId::generate(), "x", "short", now).is_err());
+        assert!(state
+            .request_pairing(ControllerId::generate(), "x", "short", now)
+            .is_err());
     }
 
     #[test]
@@ -961,13 +1221,25 @@ mod tests {
         let id = ControllerId::generate();
         let approval = state.request_pairing(id, "qa-a", SECRET, now).unwrap();
         let later = now + PAIRING_APPROVAL_TTL + Duration::from_millis(1);
-        assert_eq!(state.resolution(approval, later), Some(ApprovalResolution::Expired));
-        assert!(state.resolve(approval, ApprovalResolution::ApproveOnce, later).is_err());
-        assert_eq!(state.authenticate(&id.to_string(), SECRET), Err(AuthorityError::PairingRequired));
+        assert_eq!(
+            state.resolution(approval, later),
+            Some(ApprovalResolution::Expired)
+        );
+        assert!(state
+            .resolve(approval, ApprovalResolution::ApproveOnce, later)
+            .is_err());
+        assert_eq!(
+            state.authenticate(&id.to_string(), SECRET),
+            Err(AuthorityError::PairingRequired)
+        );
 
         let denied = state.request_pairing(id, "qa-a", SECRET, later).unwrap();
-        state.resolve(denied, ApprovalResolution::Deny, later).unwrap();
-        assert!(state.resolve(denied, ApprovalResolution::ApproveOnce, later).is_err());
+        state
+            .resolve(denied, ApprovalResolution::Deny, later)
+            .unwrap();
+        assert!(state
+            .resolve(denied, ApprovalResolution::ApproveOnce, later)
+            .is_err());
         assert!(state.pending_approvals(later).is_empty());
     }
 
@@ -978,10 +1250,17 @@ mod tests {
         let (id, _) = paired(&mut state, now);
         for port in 0..MAX_PENDING_APPROVALS_PER_CONTROLLER {
             state
-                .request_origin_grant(id, &format!("http://127.0.0.1:{}", 20000 + port), &[GrantScope::Read], now)
+                .request_origin_grant(
+                    id,
+                    &format!("http://127.0.0.1:{}", 20000 + port),
+                    &[GrantScope::Read],
+                    now,
+                )
                 .unwrap();
         }
-        let error = state.request_origin_grant(id, "http://127.0.0.1:30000", &[GrantScope::Read], now).unwrap_err();
+        let error = state
+            .request_origin_grant(id, "http://127.0.0.1:30000", &[GrantScope::Read], now)
+            .unwrap_err();
         assert_eq!(error.code(), BROWSER_FORBIDDEN);
     }
 
@@ -991,9 +1270,15 @@ mod tests {
         let mut state = AuthorityState::default();
         let (id, principal) = paired(&mut state, now);
         let page = "http://127.0.0.1:18761/form";
-        assert_eq!(act(&mut state, &principal, page, now).unwrap_err().code(), BROWSER_FORBIDDEN);
+        assert_eq!(
+            act(&mut state, &principal, page, now).unwrap_err().code(),
+            BROWSER_FORBIDDEN
+        );
         grant(&mut state, id, &[GrantScope::Read], now);
-        assert_eq!(act(&mut state, &principal, page, now).unwrap_err().code(), BROWSER_FORBIDDEN);
+        assert_eq!(
+            act(&mut state, &principal, page, now).unwrap_err().code(),
+            BROWSER_FORBIDDEN
+        );
         grant(&mut state, id, &[GrantScope::Interact], now);
         act(&mut state, &principal, page, now).unwrap();
         // Another port is another origin.
@@ -1005,7 +1290,12 @@ mod tests {
         let now = Instant::now();
         let mut state = AuthorityState::default();
         let (id, principal) = paired(&mut state, now);
-        grant(&mut state, id, &[GrantScope::Read, GrantScope::Interact], now);
+        grant(
+            &mut state,
+            id,
+            &[GrantScope::Read, GrantScope::Interact],
+            now,
+        );
         let page = "http://127.0.0.1:18761/form";
         act(&mut state, &principal, page, now).unwrap();
         assert!(state.revoke_grant(&id, page));
@@ -1021,17 +1311,27 @@ mod tests {
         grant(&mut state, id, &[GrantScope::Interact], now);
         act(&mut state, &principal, "http://127.0.0.1:18761/", now).unwrap();
         assert!(state.lease_epoch("b1").is_some());
-        let waiting = state.request_origin_grant(id, "https://b.test", &[GrantScope::Read], now).unwrap();
+        let waiting = state
+            .request_origin_grant(id, "https://b.test", &[GrantScope::Read], now)
+            .unwrap();
         assert!(state.revoke(&id, now));
         assert_eq!(state.lease_epoch("b1"), None);
-        assert_eq!(state.resolution(waiting, now), Some(ApprovalResolution::Deny));
         assert_eq!(
-            state.authenticate(&id.to_string(), SECRET).unwrap_err().code(),
+            state.resolution(waiting, now),
+            Some(ApprovalResolution::Deny)
+        );
+        assert_eq!(
+            state
+                .authenticate(&id.to_string(), SECRET)
+                .unwrap_err()
+                .code(),
             BROWSER_CONTROLLER_REVOKED
         );
         // A session authenticated before the revocation is refused too.
         assert_eq!(
-            act(&mut state, &principal, "http://127.0.0.1:18761/", now).unwrap_err().code(),
+            act(&mut state, &principal, "http://127.0.0.1:18761/", now)
+                .unwrap_err()
+                .code(),
             BROWSER_CONTROLLER_REVOKED
         );
     }
@@ -1046,7 +1346,10 @@ mod tests {
         grant(&mut state, b, &[GrantScope::Interact], now);
         let page = "http://127.0.0.1:18761/";
         act(&mut state, &first, page, now).unwrap();
-        assert_eq!(act(&mut state, &second, page, now).unwrap_err().code(), BROWSER_FORBIDDEN);
+        assert_eq!(
+            act(&mut state, &second, page, now).unwrap_err().code(),
+            BROWSER_FORBIDDEN
+        );
         let expired = now + TAB_LEASE_TTL + Duration::from_millis(1);
         act(&mut state, &second, page, expired).unwrap();
 
@@ -1062,19 +1365,36 @@ mod tests {
         let mut state = AuthorityState::default();
         let (id, principal) = paired(&mut state, now);
         grant(&mut state, id, &[GrantScope::Read], now);
-        let request = BrowserCliRequest::Screenshot { browser_id: "b1".into(), out_path: "/tmp/x.png".into() };
+        let request = BrowserCliRequest::Screenshot {
+            browser_id: "b1".into(),
+            out_path: "/tmp/x.png".into(),
+        };
         let authorization = {
-            let ctx = PolicyContext { controllers: &state, platform: Platform::MacOs };
+            let ctx = PolicyContext {
+                controllers: &state,
+                platform: Platform::MacOs,
+            };
             authorize_cli(&Caller::Principal(principal.clone()), &request, &ctx).unwrap()
         };
-        let tab = Some(TabFacts { browser_id: "b1", url: ORIGIN });
+        let tab = Some(TabFacts {
+            browser_id: "b1",
+            url: ORIGIN,
+        });
         assert!(state.enforce(&principal, &authorization, tab, now).is_err());
-        let approval = state.request_capability(id, ToolId::Screenshot, Some("/tmp/x.png"), now).unwrap();
-        state.resolve(approval, ApprovalResolution::ApproveOnce, now).unwrap();
+        let approval = state
+            .request_capability(id, ToolId::Screenshot, Some("/tmp/x.png"), now)
+            .unwrap();
+        state
+            .resolve(approval, ApprovalResolution::ApproveOnce, now)
+            .unwrap();
         state.enforce(&principal, &authorization, tab, now).unwrap();
         assert!(state.enforce(&principal, &authorization, tab, now).is_err());
-        assert!(state.request_capability(id, ToolId::Act, None, now).is_err());
-        assert!(state.request_capability(id, ToolId::Screenshot, None, now).is_err());
+        assert!(state
+            .request_capability(id, ToolId::Act, None, now)
+            .is_err());
+        assert!(state
+            .request_capability(id, ToolId::Screenshot, None, now)
+            .is_err());
     }
 
     #[test]
@@ -1083,24 +1403,50 @@ mod tests {
         let mut state = AuthorityState::default();
         let (id, principal) = paired(&mut state, now);
         grant(&mut state, id, &[GrantScope::Read], now);
-        let tab = Some(TabFacts { browser_id: "b1", url: ORIGIN });
-        let shot = |path: &str| BrowserCliRequest::Screenshot { browser_id: "b1".into(), out_path: path.into() };
+        let tab = Some(TabFacts {
+            browser_id: "b1",
+            url: ORIGIN,
+        });
+        let shot = |path: &str| BrowserCliRequest::Screenshot {
+            browser_id: "b1".into(),
+            out_path: path.into(),
+        };
         let authorize = |state: &AuthorityState, request: &BrowserCliRequest| {
-            let ctx = PolicyContext { controllers: state, platform: Platform::MacOs };
+            let ctx = PolicyContext {
+                controllers: state,
+                platform: Platform::MacOs,
+            };
             authorize_cli(&Caller::Principal(principal.clone()), request, &ctx).unwrap()
         };
-        let approval = state.request_capability(id, ToolId::Screenshot, Some("/tmp/a.png"), now).unwrap();
-        state.resolve(approval, ApprovalResolution::ApproveOnce, now).unwrap();
+        let approval = state
+            .request_capability(id, ToolId::Screenshot, Some("/tmp/a.png"), now)
+            .unwrap();
+        state
+            .resolve(approval, ApprovalResolution::ApproveOnce, now)
+            .unwrap();
 
         let other = authorize(&state, &shot("/tmp/b.png"));
-        assert_eq!(state.enforce(&principal, &other, tab, now).unwrap_err().code(), BROWSER_FORBIDDEN);
+        assert_eq!(
+            state
+                .enforce(&principal, &other, tab, now)
+                .unwrap_err()
+                .code(),
+            BROWSER_FORBIDDEN
+        );
         let approved = authorize(&state, &shot("/tmp/a.png"));
         state.enforce(&principal, &approved, tab, now).unwrap();
-        assert!(state.enforce(&principal, &approved, tab, now).is_err(), "consumed once");
+        assert!(
+            state.enforce(&principal, &approved, tab, now).is_err(),
+            "consumed once"
+        );
 
         // A file obligation without a path never consumes a capability.
-        let approval = state.request_capability(id, ToolId::Screenshot, Some("/tmp/a.png"), now).unwrap();
-        state.resolve(approval, ApprovalResolution::ApproveOnce, now).unwrap();
+        let approval = state
+            .request_capability(id, ToolId::Screenshot, Some("/tmp/a.png"), now)
+            .unwrap();
+        state
+            .resolve(approval, ApprovalResolution::ApproveOnce, now)
+            .unwrap();
         let pathless = Authorization {
             principal: None,
             tool: ToolId::Screenshot,
@@ -1119,11 +1465,20 @@ mod tests {
         let (id, principal) = paired(&mut state, now);
         let (other, _) = paired(&mut state, now);
         grant(&mut state, id, &[GrantScope::Read], now);
-        let tab = Some(TabFacts { browser_id: "b1", url: ORIGIN });
+        let tab = Some(TabFacts {
+            browser_id: "b1",
+            url: ORIGIN,
+        });
         let enforce = |state: &mut AuthorityState, path: &str| {
-            let request = BrowserCliRequest::Screenshot { browser_id: "b1".into(), out_path: path.into() };
+            let request = BrowserCliRequest::Screenshot {
+                browser_id: "b1".into(),
+                out_path: path.into(),
+            };
             let authorization = {
-                let ctx = PolicyContext { controllers: &*state, platform: Platform::MacOs };
+                let ctx = PolicyContext {
+                    controllers: &*state,
+                    platform: Platform::MacOs,
+                };
                 authorize_cli(&Caller::Principal(principal.clone()), &request, &ctx).unwrap()
             };
             state.enforce(&principal, &authorization, tab, now)
@@ -1131,7 +1486,8 @@ mod tests {
         let own = agent_screenshot_dir(&root, Some(&id));
         let fresh = own.join("0b6f3d2e.png");
         enforce(&mut state, fresh.to_str().unwrap()).expect("own agent dir is admitted");
-        enforce(&mut state, fresh.to_str().unwrap()).expect("and stays admitted (no one-shot consumed)");
+        enforce(&mut state, fresh.to_str().unwrap())
+            .expect("and stays admitted (no one-shot consumed)");
         let refused = [
             own.join("..").join(other.to_string()).join("x.png"),
             agent_screenshot_dir(&root, Some(&other)).join("x.png"),
@@ -1140,19 +1496,32 @@ mod tests {
             std::env::temp_dir().join("x.png"),
         ];
         for path in refused {
-            let error = enforce(&mut state, path.to_str().unwrap()).expect_err("outside the agent dir");
+            let error =
+                enforce(&mut state, path.to_str().unwrap()).expect_err("outside the agent dir");
             assert_eq!(error.code(), BROWSER_FORBIDDEN, "{}", path.display());
         }
         assert!(!is_agent_screenshot_path(&root, &id, "relative/x.png"));
         // A data directory spelled with `..` (Codemagic's TMPDIR is `<clone>/../ferryx-ci-tmp`)
         // still admits its own files and still refuses an escape below it.
-        let dotted = std::env::temp_dir().join("a").join("..").join("ferryx-agent-shots-test");
+        let dotted = std::env::temp_dir()
+            .join("a")
+            .join("..")
+            .join("ferryx-agent-shots-test");
         let dotted_own = agent_screenshot_dir(&dotted, Some(&id));
-        assert!(is_agent_screenshot_path(&dotted, &id, dotted_own.join("y.png").to_str().unwrap()));
+        assert!(is_agent_screenshot_path(
+            &dotted,
+            &id,
+            dotted_own.join("y.png").to_str().unwrap()
+        ));
         assert!(!is_agent_screenshot_path(
             &dotted,
             &id,
-            dotted_own.join("..").join(other.to_string()).join("y.png").to_str().unwrap()
+            dotted_own
+                .join("..")
+                .join(other.to_string())
+                .join("y.png")
+                .to_str()
+                .unwrap()
         ));
     }
 
@@ -1162,28 +1531,56 @@ mod tests {
         let mut state = AuthorityState::default();
         let (id, principal) = paired(&mut state, now);
         let focus = |state: &mut AuthorityState, principal: &Principal| {
-            let request = BrowserCliRequest::Focus { browser_id: "b1".into() };
+            let request = BrowserCliRequest::Focus {
+                browser_id: "b1".into(),
+            };
             let authorization = {
-                let ctx = PolicyContext { controllers: &*state, platform: Platform::MacOs };
+                let ctx = PolicyContext {
+                    controllers: &*state,
+                    platform: Platform::MacOs,
+                };
                 authorize_cli(&Caller::Principal(principal.clone()), &request, &ctx)?
             };
-            state.enforce(principal, &authorization, Some(TabFacts { browser_id: "b1", url: ORIGIN }), now)
+            state.enforce(
+                principal,
+                &authorization,
+                Some(TabFacts {
+                    browser_id: "b1",
+                    url: ORIGIN,
+                }),
+                now,
+            )
         };
         assert!(focus(&mut state, &principal).is_err());
-        let approval = state.request_capability(id, ToolId::Focus, None, now).unwrap();
-        state.resolve(approval, ApprovalResolution::ApproveForSession, now).unwrap();
+        let approval = state
+            .request_capability(id, ToolId::Focus, None, now)
+            .unwrap();
+        state
+            .resolve(approval, ApprovalResolution::ApproveForSession, now)
+            .unwrap();
         focus(&mut state, &principal).expect("first focus");
         focus(&mut state, &principal).expect("kept for the session");
         // A file capability cannot be kept for a session, and the request stays open.
-        let file = state.request_capability(id, ToolId::Screenshot, Some("/tmp/s.png"), now).unwrap();
-        assert!(state.resolve(file, ApprovalResolution::ApproveForSession, now).is_err());
-        state.resolve(file, ApprovalResolution::ApproveOnce, now).unwrap();
+        let file = state
+            .request_capability(id, ToolId::Screenshot, Some("/tmp/s.png"), now)
+            .unwrap();
+        assert!(state
+            .resolve(file, ApprovalResolution::ApproveForSession, now)
+            .is_err());
+        state
+            .resolve(file, ApprovalResolution::ApproveOnce, now)
+            .unwrap();
         // Revoking ends the session; pairing the id again starts a new one without the grant.
         assert!(state.revoke(&id, now));
         let again = state.request_pairing(id, "qa-a", SECRET, now).unwrap();
-        state.resolve(again, ApprovalResolution::ApproveOnce, now).unwrap();
+        state
+            .resolve(again, ApprovalResolution::ApproveOnce, now)
+            .unwrap();
         let renewed = state.authenticate(&id.to_string(), SECRET).unwrap();
-        assert_eq!(focus(&mut state, &renewed).unwrap_err().code(), BROWSER_FORBIDDEN);
+        assert_eq!(
+            focus(&mut state, &renewed).unwrap_err().code(),
+            BROWSER_FORBIDDEN
+        );
     }
 
     #[test]
@@ -1191,23 +1588,49 @@ mod tests {
         let now = Instant::now();
         let mut state = AuthorityState::default();
         let (id, _) = paired(&mut state, now);
-        let approval = state.request_origin_grant(id, ORIGIN, &[GrantScope::Read], now).unwrap();
-        state.resolve(approval, ApprovalResolution::Deny, now).unwrap();
+        let approval = state
+            .request_origin_grant(id, ORIGIN, &[GrantScope::Read], now)
+            .unwrap();
+        state
+            .resolve(approval, ApprovalResolution::Deny, now)
+            .unwrap();
         let before = now + RESOLVED_APPROVAL_RETENTION - Duration::from_millis(1);
-        assert_eq!(state.resolution(approval, before), Some(ApprovalResolution::Deny));
-        assert_eq!(state.resolution(approval, now + RESOLVED_APPROVAL_RETENTION), None);
+        assert_eq!(
+            state.resolution(approval, before),
+            Some(ApprovalResolution::Deny)
+        );
+        assert_eq!(
+            state.resolution(approval, now + RESOLVED_APPROVAL_RETENTION),
+            None
+        );
 
         // An expired request is kept for the retention after its expiry, then dropped.
-        let waiting = state.request_origin_grant(id, ORIGIN, &[GrantScope::Interact], now).unwrap();
+        let waiting = state
+            .request_origin_grant(id, ORIGIN, &[GrantScope::Interact], now)
+            .unwrap();
         let expired = now + PAIRING_APPROVAL_TTL;
-        assert_eq!(state.resolution(waiting, expired), Some(ApprovalResolution::Expired));
-        assert_eq!(state.resolution(waiting, expired + RESOLVED_APPROVAL_RETENTION), None);
+        assert_eq!(
+            state.resolution(waiting, expired),
+            Some(ApprovalResolution::Expired)
+        );
+        assert_eq!(
+            state.resolution(waiting, expired + RESOLVED_APPROVAL_RETENTION),
+            None
+        );
 
         // A request a revocation denied, likewise.
-        let denied = state.request_origin_grant(id, "https://b.test", &[GrantScope::Read], now).unwrap();
+        let denied = state
+            .request_origin_grant(id, "https://b.test", &[GrantScope::Read], now)
+            .unwrap();
         state.revoke(&id, now);
-        assert_eq!(state.resolution(denied, before), Some(ApprovalResolution::Deny));
-        assert_eq!(state.resolution(denied, now + RESOLVED_APPROVAL_RETENTION), None);
+        assert_eq!(
+            state.resolution(denied, before),
+            Some(ApprovalResolution::Deny)
+        );
+        assert_eq!(
+            state.resolution(denied, now + RESOLVED_APPROVAL_RETENTION),
+            None
+        );
     }
 
     #[test]
@@ -1215,13 +1638,19 @@ mod tests {
         let now = Instant::now();
         let mut state = AuthorityState::default();
         for _ in 0..MAX_PENDING_PAIRINGS {
-            state.request_pairing(ControllerId::generate(), "qa", SECRET, now).unwrap();
+            state
+                .request_pairing(ControllerId::generate(), "qa", SECRET, now)
+                .unwrap();
         }
-        let error = state.request_pairing(ControllerId::generate(), "qa", SECRET, now).unwrap_err();
+        let error = state
+            .request_pairing(ControllerId::generate(), "qa", SECRET, now)
+            .unwrap_err();
         assert_eq!(error.code(), BROWSER_FORBIDDEN);
         // Once they expire, pairing is possible again.
         let later = now + PAIRING_APPROVAL_TTL;
-        state.request_pairing(ControllerId::generate(), "qa", SECRET, later).unwrap();
+        state
+            .request_pairing(ControllerId::generate(), "qa", SECRET, later)
+            .unwrap();
     }
 
     #[test]
@@ -1231,8 +1660,12 @@ mod tests {
         let mut state = AuthorityState::default();
         let (id, _) = paired(&mut state, now);
         grant(&mut state, id, &[GrantScope::Read], now);
-        let keep = state.request_origin_grant(id, ORIGIN, &[GrantScope::Interact], now).unwrap();
-        state.resolve(keep, ApprovalResolution::ApprovePersistent, now).unwrap();
+        let keep = state
+            .request_origin_grant(id, ORIGIN, &[GrantScope::Interact], now)
+            .unwrap();
+        state
+            .resolve(keep, ApprovalResolution::ApprovePersistent, now)
+            .unwrap();
         assert!(state.has_grant(&id, ORIGIN, GrantScope::Read));
         let summary = &state.controllers()[0].grants[0];
         assert_eq!(summary.scopes, vec![GrantScope::Read, GrantScope::Interact]);
@@ -1245,8 +1678,12 @@ mod tests {
         // Persistent first, then once on the same origin.
         let mut state = AuthorityState::default();
         let (id, _) = paired(&mut state, now);
-        let keep = state.request_origin_grant(id, ORIGIN, &[GrantScope::Interact], now).unwrap();
-        state.resolve(keep, ApprovalResolution::ApprovePersistent, now).unwrap();
+        let keep = state
+            .request_origin_grant(id, ORIGIN, &[GrantScope::Interact], now)
+            .unwrap();
+        state
+            .resolve(keep, ApprovalResolution::ApprovePersistent, now)
+            .unwrap();
         grant(&mut state, id, &[GrantScope::Eval], now);
         let restored = AuthorityState::from_persisted(state.to_persisted());
         assert!(restored.has_grant(&id, ORIGIN, GrantScope::Interact));
@@ -1258,8 +1695,12 @@ mod tests {
         grant(&mut state, id, &[GrantScope::Read], now);
         assert!(state.to_persisted().grants.is_empty());
         // Revoking the origin removes both kinds.
-        let keep = state.request_origin_grant(id, ORIGIN, &[GrantScope::Interact], now).unwrap();
-        state.resolve(keep, ApprovalResolution::ApprovePersistent, now).unwrap();
+        let keep = state
+            .request_origin_grant(id, ORIGIN, &[GrantScope::Interact], now)
+            .unwrap();
+        state
+            .resolve(keep, ApprovalResolution::ApprovePersistent, now)
+            .unwrap();
         assert!(state.revoke_grant(&id, ORIGIN));
         assert!(!state.has_grant(&id, ORIGIN, GrantScope::Read));
         assert!(!state.has_grant(&id, ORIGIN, GrantScope::Interact));
@@ -1273,13 +1714,30 @@ mod tests {
         let now = Instant::now();
         let mut state = AuthorityState::default();
         let (id, _) = paired(&mut state, now);
-        grant(&mut state, id, &[GrantScope::Read, GrantScope::Interact], now);
-        assert!(!state.eval_blocks_vault(&id, ORIGIN), "read+interact alone must not block the vault");
+        grant(
+            &mut state,
+            id,
+            &[GrantScope::Read, GrantScope::Interact],
+            now,
+        );
+        assert!(
+            !state.eval_blocks_vault(&id, ORIGIN),
+            "read+interact alone must not block the vault"
+        );
         grant(&mut state, id, &[GrantScope::Eval], now);
-        assert!(state.eval_blocks_vault(&id, ORIGIN), "an eval grant on the same origin must block the vault");
-        assert!(!state.eval_blocks_vault(&id, "https://b.test"), "the exclusion is per origin");
+        assert!(
+            state.eval_blocks_vault(&id, ORIGIN),
+            "an eval grant on the same origin must block the vault"
+        );
+        assert!(
+            !state.eval_blocks_vault(&id, "https://b.test"),
+            "the exclusion is per origin"
+        );
         assert!(state.revoke_grant(&id, ORIGIN));
-        assert!(!state.eval_blocks_vault(&id, ORIGIN), "revoking the origin grant clears the exclusion");
+        assert!(
+            !state.eval_blocks_vault(&id, ORIGIN),
+            "revoking the origin grant clears the exclusion"
+        );
     }
 
     #[test]
@@ -1301,8 +1759,12 @@ mod tests {
         let mut state = AuthorityState::default();
         let (id, principal) = paired(&mut state, now);
         grant(&mut state, id, &[GrantScope::Read], now);
-        let keep = state.request_origin_grant(id, "https://keep.test", &[GrantScope::Interact], now).unwrap();
-        state.resolve(keep, ApprovalResolution::ApprovePersistent, now).unwrap();
+        let keep = state
+            .request_origin_grant(id, "https://keep.test", &[GrantScope::Interact], now)
+            .unwrap();
+        state
+            .resolve(keep, ApprovalResolution::ApprovePersistent, now)
+            .unwrap();
         act(&mut state, &principal, "about:blank", now).unwrap();
 
         let json = serde_json::to_string(&state.to_persisted()).unwrap();
@@ -1314,9 +1776,20 @@ mod tests {
         assert_eq!(restored.lease_epoch("b1"), None);
     }
 
-    fn grant_target(state: &mut AuthorityState, id: ControllerId, target: &str, scopes: &[GrantScope], keep: bool, now: Instant) {
+    fn grant_target(
+        state: &mut AuthorityState,
+        id: ControllerId,
+        target: &str,
+        scopes: &[GrantScope],
+        keep: bool,
+        now: Instant,
+    ) {
         let approval = state.request_origin_grant(id, target, scopes, now).unwrap();
-        let resolution = if keep { ApprovalResolution::ApprovePersistent } else { ApprovalResolution::ApproveOnce };
+        let resolution = if keep {
+            ApprovalResolution::ApprovePersistent
+        } else {
+            ApprovalResolution::ApproveOnce
+        };
         state.resolve(approval, resolution, now).unwrap();
     }
 
@@ -1328,10 +1801,21 @@ mod tests {
         now: Instant,
     ) -> Result<(), AuthorityError> {
         let authorization = {
-            let ctx = PolicyContext { controllers: &*state, platform: Platform::MacOs };
+            let ctx = PolicyContext {
+                controllers: &*state,
+                platform: Platform::MacOs,
+            };
             authorize_cli(&Caller::Principal(principal.clone()), request, &ctx)?
         };
-        state.enforce(principal, &authorization, Some(TabFacts { browser_id: "b1", url }), now)
+        state.enforce(
+            principal,
+            &authorization,
+            Some(TabFacts {
+                browser_id: "b1",
+                url,
+            }),
+            now,
+        )
     }
 
     #[test]
@@ -1339,9 +1823,17 @@ mod tests {
         let now = Instant::now();
         let mut state = AuthorityState::default();
         let (id, _) = paired(&mut state, now);
-        state.request_origin_grant(id, "*.Example.com", &[GrantScope::Read], now).unwrap();
-        state.request_origin_grant(id, "*", &[GrantScope::Eval], now).unwrap();
-        let kinds: Vec<_> = state.pending_approvals(now).into_iter().map(|pending| pending.kind).collect();
+        state
+            .request_origin_grant(id, "*.Example.com", &[GrantScope::Read], now)
+            .unwrap();
+        state
+            .request_origin_grant(id, "*", &[GrantScope::Eval], now)
+            .unwrap();
+        let kinds: Vec<_> = state
+            .pending_approvals(now)
+            .into_iter()
+            .map(|pending| pending.kind)
+            .collect();
         assert!(kinds.contains(&ApprovalKind::OriginGrant {
             controller: id,
             origin: "https://*.example.com:443".into(),
@@ -1355,10 +1847,17 @@ mod tests {
             scopes: vec![GrantScope::Eval],
         }));
         let json = serde_json::to_value(state.pending_approvals(now)).unwrap();
-        assert!(json.as_array().unwrap().iter().any(|item| item["breadth"] == "allSites" && item["origin"] == "*"));
+        assert!(json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["breadth"] == "allSites" && item["origin"] == "*"));
         for refused in ["*.com", "*.co.uk", "*.127.0.0.1", "ftp://*.a.test"] {
             assert_eq!(
-                state.request_origin_grant(id, refused, &[GrantScope::Read], now).unwrap_err().code(),
+                state
+                    .request_origin_grant(id, refused, &[GrantScope::Read], now)
+                    .unwrap_err()
+                    .code(),
                 BROWSER_FORBIDDEN,
                 "{refused}"
             );
@@ -1370,7 +1869,14 @@ mod tests {
         let now = Instant::now();
         let mut state = AuthorityState::default();
         let (id, principal) = paired(&mut state, now);
-        grant_target(&mut state, id, "*.example.com", &[GrantScope::Interact], false, now);
+        grant_target(
+            &mut state,
+            id,
+            "*.example.com",
+            &[GrantScope::Interact],
+            false,
+            now,
+        );
         act(&mut state, &principal, "https://example.com/", now).unwrap();
         let later = now + TAB_LEASE_TTL + Duration::from_millis(1);
         act(&mut state, &principal, "https://docs.example.com/a", later).unwrap();
@@ -1381,10 +1887,26 @@ mod tests {
             "https://docs.example.com:8443/",
             "https://docs.example.com./",
         ] {
-            assert_eq!(act(&mut state, &principal, refused, later).unwrap_err().code(), BROWSER_FORBIDDEN, "{refused}");
+            assert_eq!(
+                act(&mut state, &principal, refused, later)
+                    .unwrap_err()
+                    .code(),
+                BROWSER_FORBIDDEN,
+                "{refused}"
+            );
         }
-        assert!(state.may_list(&id, "b2", "https://x.example.com/") == false, "interact alone does not list");
-        grant_target(&mut state, id, "*.example.com", &[GrantScope::Read], false, now);
+        assert!(
+            state.may_list(&id, "b2", "https://x.example.com/") == false,
+            "interact alone does not list"
+        );
+        grant_target(
+            &mut state,
+            id,
+            "*.example.com",
+            &[GrantScope::Read],
+            false,
+            now,
+        );
         assert!(state.may_list(&id, "b2", "https://x.example.com/"));
         assert!(!state.may_list(&id, "b2", "https://x.example.org/"));
         assert!(state.revoke_grant(&id, "https://*.example.com:443"));
@@ -1398,13 +1920,21 @@ mod tests {
         let (id, principal) = paired(&mut state, now);
         grant_target(&mut state, id, "*", &[GrantScope::Interact], false, now);
         let mut at = now;
-        for page in ["https://a.test/", "http://localhost:3000/", "http://10.0.0.1/", "https://b.example.co.uk/"] {
+        for page in [
+            "https://a.test/",
+            "http://localhost:3000/",
+            "http://10.0.0.1/",
+            "https://b.example.co.uk/",
+        ] {
             at += TAB_LEASE_TTL + Duration::from_millis(1);
             act(&mut state, &principal, page, at).unwrap_or_else(|error| panic!("{page}: {error}"));
         }
         assert!(!state.has_grant(&id, "file:///etc/passwd", GrantScope::Interact));
         assert!(!state.has_grant(&id, "data:text/html,x", GrantScope::Interact));
-        assert!(!state.has_grant(&id, "https://a.test/", GrantScope::Eval), "scopes stay separate");
+        assert!(
+            !state.has_grant(&id, "https://a.test/", GrantScope::Eval),
+            "scopes stay separate"
+        );
     }
 
     #[test]
@@ -1412,8 +1942,22 @@ mod tests {
         let now = Instant::now();
         let mut state = AuthorityState::default();
         let (id, principal) = paired(&mut state, now);
-        grant_target(&mut state, id, "*", &[GrantScope::Read, GrantScope::Interact, GrantScope::Eval], false, now);
-        grant_target(&mut state, id, "*.example.com", &[GrantScope::Read, GrantScope::Interact, GrantScope::Eval], false, now);
+        grant_target(
+            &mut state,
+            id,
+            "*",
+            &[GrantScope::Read, GrantScope::Interact, GrantScope::Eval],
+            false,
+            now,
+        );
+        grant_target(
+            &mut state,
+            id,
+            "*.example.com",
+            &[GrantScope::Read, GrantScope::Interact, GrantScope::Eval],
+            false,
+            now,
+        );
         let page = "https://shop.example.com/login";
         let cookies = BrowserCliRequest::Cookies {
             browser_id: "b1".into(),
@@ -1442,12 +1986,29 @@ mod tests {
             assert_eq!(error.code(), BROWSER_FORBIDDEN, "{request:?}");
         }
         // Eval itself is covered by the all-sites eval grant.
-        let eval = BrowserCliRequest::Eval { browser_id: "b1".into(), script: "1".into() };
+        let eval = BrowserCliRequest::Eval {
+            browser_id: "b1".into(),
+            script: "1".into(),
+        };
         enforce_cli(&mut state, &principal, &eval, page, now).unwrap();
         // An exact eval grant admits cookies on that origin only.
-        grant_target(&mut state, id, "https://shop.example.com", &[GrantScope::Eval], false, now);
+        grant_target(
+            &mut state,
+            id,
+            "https://shop.example.com",
+            &[GrantScope::Eval],
+            false,
+            now,
+        );
         enforce_cli(&mut state, &principal, &cookies, page, now).unwrap();
-        assert!(enforce_cli(&mut state, &principal, &cookies, "https://www.example.com/", now).is_err());
+        assert!(enforce_cli(
+            &mut state,
+            &principal,
+            &cookies,
+            "https://www.example.com/",
+            now
+        )
+        .is_err());
     }
 
     // F6 with broad grants: an eval grant that covers an origin, however it was granted, blocks
@@ -1457,7 +2018,14 @@ mod tests {
         let now = Instant::now();
         let mut state = AuthorityState::default();
         let (id, _) = paired(&mut state, now);
-        grant_target(&mut state, id, "*.example.com", &[GrantScope::Eval], false, now);
+        grant_target(
+            &mut state,
+            id,
+            "*.example.com",
+            &[GrantScope::Eval],
+            false,
+            now,
+        );
         assert!(state.eval_blocks_vault(&id, "https://login.example.com/"));
         assert!(state.any_eval_grant_on_origin("https://login.example.com"));
         assert!(!state.eval_blocks_vault(&id, "https://login.example.org/"));
@@ -1475,24 +2043,40 @@ mod tests {
         let now = Instant::now();
         let mut state = AuthorityState::default();
         let (id, _) = paired(&mut state, now);
-        grant_target(&mut state, id, "*.example.com", &[GrantScope::Read], true, now);
+        grant_target(
+            &mut state,
+            id,
+            "*.example.com",
+            &[GrantScope::Read],
+            true,
+            now,
+        );
         grant_target(&mut state, id, "*", &[GrantScope::Interact], true, now);
         grant_target(&mut state, id, "*", &[GrantScope::Eval], false, now);
         let summary = &state.controllers()[0].grants;
         assert_eq!(summary[0].origin, GrantTarget::AllSites);
         assert_eq!(summary[0].breadth, GrantBreadth::AllSites);
-        assert_eq!(summary[0].scopes, vec![GrantScope::Interact, GrantScope::Eval]);
+        assert_eq!(
+            summary[0].scopes,
+            vec![GrantScope::Interact, GrantScope::Eval]
+        );
         assert_eq!(summary[0].persistent_scopes, vec![GrantScope::Interact]);
         let summary_json = serde_json::to_value(&state.controllers()[0]).unwrap();
         assert_eq!(summary_json["grants"][0]["origin"], "*");
-        assert_eq!(summary_json["grants"][1]["origin"], "https://*.example.com:443");
+        assert_eq!(
+            summary_json["grants"][1]["origin"],
+            "https://*.example.com:443"
+        );
         assert_eq!(summary_json["grants"][1]["breadth"], "domain");
 
         let json = serde_json::to_string(&state.to_persisted()).unwrap();
         let restored = AuthorityState::from_persisted(serde_json::from_str(&json).unwrap());
         assert!(restored.has_grant(&id, "https://a.example.com/", GrantScope::Read));
         assert!(restored.has_grant(&id, "https://any.test/", GrantScope::Interact));
-        assert!(!restored.has_grant(&id, "https://any.test/", GrantScope::Eval), "approve-once eval-all is not kept");
+        assert!(
+            !restored.has_grant(&id, "https://any.test/", GrantScope::Eval),
+            "approve-once eval-all is not kept"
+        );
         assert_eq!(restored.to_persisted(), state.to_persisted());
     }
 
@@ -1509,7 +2093,10 @@ mod tests {
         });
         let restored = AuthorityState::from_persisted(serde_json::from_value(json).unwrap());
         assert!(restored.has_grant(&id, "https://keep.test/", GrantScope::Read));
-        assert!(restored.has_grant(&id, "https://old.test/", GrantScope::Interact), "older files without the kept-scope fields");
+        assert!(
+            restored.has_grant(&id, "https://old.test/", GrantScope::Interact),
+            "older files without the kept-scope fields"
+        );
         assert!(!restored.has_grant(&id, "https://example.com/", GrantScope::Read));
     }
 
@@ -1520,8 +2107,14 @@ mod tests {
         let id = ControllerId::generate();
         assert!(state.pair_from_desktop(id, "Claude Code", "short").is_err());
         state.pair_from_desktop(id, "Claude Code", SECRET).unwrap();
-        assert!(state.pair_from_desktop(id, "again", SECRET).is_err(), "an id pairs once");
-        assert!(state.pending_approvals(now).is_empty(), "the click is the approval: no card");
+        assert!(
+            state.pair_from_desktop(id, "again", SECRET).is_err(),
+            "an id pairs once"
+        );
+        assert!(
+            state.pending_approvals(now).is_empty(),
+            "the click is the approval: no card"
+        );
         let principal = state.authenticate(&id.to_string(), SECRET).unwrap();
         // Paired, yet an act on the tab's origin is still refused until a grant is approved.
         assert!(act(&mut state, &principal, ORIGIN, now).is_err());
@@ -1539,11 +2132,17 @@ mod tests {
         let id = ControllerId::generate();
         state.pair_from_desktop(id, "Codex", SECRET).unwrap();
         state.hand_lease(id, "b1", now).unwrap();
-        assert_eq!(state.lease_holder("b1", now).map(|(holder, _)| holder), Some(id));
+        assert_eq!(
+            state.lease_holder("b1", now).map(|(holder, _)| holder),
+            Some(id)
+        );
         // A revoked controller (detach) loses the lease and cannot be handed one again.
         assert!(state.revoke(&id, now));
         assert_eq!(state.lease_holder("b1", now), None);
-        assert!(matches!(state.hand_lease(id, "b1", now), Err(AuthorityError::Revoked { .. })));
+        assert!(matches!(
+            state.hand_lease(id, "b1", now),
+            Err(AuthorityError::Revoked { .. })
+        ));
         assert!(matches!(
             state.hand_lease(ControllerId::generate(), "b1", now),
             Err(AuthorityError::PairingRequired)

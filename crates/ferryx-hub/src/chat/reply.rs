@@ -42,7 +42,11 @@ pub async fn chat_reply(
     .execute(pool)
     .await?;
     let id = inserted.last_insert_rowid();
-    if session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM) && !has_test_transport() {
+    if session
+        .platform
+        .eq_ignore_ascii_case(super::telegram::PLATFORM)
+        && !has_test_transport()
+    {
         deliver_telegram(pool, id, session, text).await;
         return Ok(id);
     }
@@ -114,7 +118,11 @@ pub async fn chat_reply_card(
     .execute(pool)
     .await?;
     let id = inserted.last_insert_rowid();
-    if session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM) && !has_test_transport() {
+    if session
+        .platform
+        .eq_ignore_ascii_case(super::telegram::PLATFORM)
+        && !has_test_transport()
+    {
         // The keyboard names only the prompt, the option and the screen revision; the click
         // finds the pane from what is remembered here. The rows stay with the outbox row, so
         // a retry (by part, see `post_slack_chunks`) still carries them.
@@ -161,7 +169,11 @@ async fn publish_posted(session: &SessionKey, text: &str) -> Result<Option<Poste
     if session.platform.eq_ignore_ascii_case("discord") && !has_test_transport() {
         return super::discord::publish_posted(session, text).await;
     }
-    if session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM) && !has_test_transport() {
+    if session
+        .platform
+        .eq_ignore_ascii_case(super::telegram::PLATFORM)
+        && !has_test_transport()
+    {
         return super::telegram::publish_posted(session, text).await;
     }
     Ok(publish(session, text).await?.then(|| PostedMessage {
@@ -190,7 +202,10 @@ async fn publish(session: &SessionKey, text: &str) -> Result<bool> {
     if session.platform.eq_ignore_ascii_case("discord") {
         return super::discord::publish(session, text).await;
     }
-    if session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM) {
+    if session
+        .platform
+        .eq_ignore_ascii_case(super::telegram::PLATFORM)
+    {
         return super::telegram::publish(session, text).await;
     }
     let _ = text;
@@ -255,8 +270,13 @@ pub async fn deliver_stored_posted(
                   WHERE id = ? AND delivered_at IS NULL AND send_claim = ?
                     AND send_uncertain_at IS NULL AND send_inflight IS NULL",
             )
-            .bind(now_rfc3339()).bind(&receipt.channel).bind(&receipt.ts).bind(id).bind(&claim)
-            .execute(pool).await?;
+            .bind(now_rfc3339())
+            .bind(&receipt.channel)
+            .bind(&receipt.ts)
+            .bind(id)
+            .bind(&claim)
+            .execute(pool)
+            .await?;
         }
         // Nothing (more) was posted, or Slack refused it: the row goes back to the retry. An
         // uncertain post stays excluded by `send_uncertain_at`, not by this claim.
@@ -319,15 +339,26 @@ async fn post_claimed(
     claim: &str,
 ) -> Result<Option<PostedMessage>> {
     let chunked = session.platform.eq_ignore_ascii_case("slack")
-        || session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM);
+        || session
+            .platform
+            .eq_ignore_ascii_case(super::telegram::PLATFORM);
     if chunked && !has_test_transport() {
         return post_slack_chunks(pool, id, session, claim).await;
     }
-    let Some(text) = crate::report_gate::prepare_delivery(pool, id).await? else { return Ok(None); };
+    let Some(text) = crate::report_gate::prepare_delivery(pool, id).await? else {
+        return Ok(None);
+    };
     publish_posted(session, &text).await
 }
 
-type ChunkRow = (String, Option<String>, i64, Option<String>, Option<String>, Option<String>);
+type ChunkRow = (
+    String,
+    Option<String>,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     serde_json::from_str(raw).map_err(|error| crate::HubError::message(error.to_string()))
@@ -345,12 +376,16 @@ async fn post_slack_chunks(
     claim: &str,
 ) -> Result<Option<PostedMessage>> {
     use super::slack::SlackSend;
-    let telegram = session.platform.eq_ignore_ascii_case(super::telegram::PLATFORM);
+    let telegram = session
+        .platform
+        .eq_ignore_ascii_case(super::telegram::PLATFORM);
     let (_, stored, done, blocks, channel, ts): ChunkRow = sqlx::query_as(
         "SELECT text, send_chunks_json, send_chunks_done, blocks_json, posted_channel, posted_ts
            FROM chat_outbox WHERE id = ?",
     )
-    .bind(id).fetch_one(pool).await?;
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
     let blocks: Option<serde_json::Value> = blocks.as_deref().map(decode).transpose()?;
     let chunks: Vec<String> = match stored.filter(|_| done > 0) {
         // Part of the row is already in Slack: finish exactly what was started.
@@ -371,9 +406,15 @@ async fn post_slack_chunks(
             }
             let encoded = serde_json::to_string(&chunks)
                 .map_err(|error| crate::HubError::message(error.to_string()))?;
-            sqlx::query("UPDATE chat_outbox SET send_chunks_json = ?, send_chunks_done = 0
-                WHERE id = ? AND send_claim = ?")
-                .bind(encoded).bind(id).bind(claim).execute(pool).await?;
+            sqlx::query(
+                "UPDATE chat_outbox SET send_chunks_json = ?, send_chunks_done = 0
+                WHERE id = ? AND send_claim = ?",
+            )
+            .bind(encoded)
+            .bind(id)
+            .bind(claim)
+            .execute(pool)
+            .await?;
             chunks
         }
     };
@@ -381,14 +422,20 @@ async fn post_slack_chunks(
         channel: channel.unwrap_or_else(|| session.channel_id.clone()),
         ts,
     });
-    for (index, chunk) in chunks.iter().enumerate().skip(usize::try_from(done).unwrap_or(0)) {
+    for (index, chunk) in chunks
+        .iter()
+        .enumerate()
+        .skip(usize::try_from(done).unwrap_or(0))
+    {
         use crate::report_gate::ParentPolicy;
         match crate::report_gate::check_parent_policy(pool, id).await? {
             ParentPolicy::Muted { .. } | ParentPolicy::Cancelled => return Ok(None),
             ParentPolicy::Deferred { .. } => {
                 let due: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM report_digest_deliveries WHERE outbox_id=?) OR COALESCE(julianday(report_not_before)<=julianday(?),0) FROM chat_outbox WHERE id=?")
                     .bind(id).bind(now_rfc3339()).bind(id).fetch_one(pool).await?;
-                if !due { return Ok(None); }
+                if !due {
+                    return Ok(None);
+                }
             }
             ParentPolicy::Allowed | ParentPolicy::Ungated => {}
         }
@@ -403,7 +450,9 @@ async fn post_slack_chunks(
         .execute(pool).await?.rows_affected();
         if marked != 1 {
             uncertain_chunk(pool, id, "chunk claim fence lost before posting").await?;
-            return Err(crate::HubError::message("outbox send claim was lost before posting"));
+            return Err(crate::HubError::message(
+                "outbox send claim was lost before posting",
+            ));
         }
         let sent = if telegram {
             let keyboard = blocks
@@ -436,23 +485,34 @@ async fn post_slack_chunks(
             }
         }
     }
-    let posted = first.unwrap_or_else(|| PostedMessage { channel: session.channel_id.clone(), ts: None });
+    let posted = first.unwrap_or_else(|| PostedMessage {
+        channel: session.channel_id.clone(),
+        ts: None,
+    });
     let recorded = sqlx::query(
         "UPDATE chat_outbox SET delivered_at = ?, posted_channel = ?, posted_ts = ?,
             send_claim = NULL, send_claim_until = NULL
           WHERE id = ? AND delivered_at IS NULL AND send_claim = ?
             AND send_uncertain_at IS NULL AND send_inflight IS NULL AND send_chunks_done = ?",
     )
-    .bind(now_rfc3339()).bind(&posted.channel).bind(&posted.ts).bind(id)
-    .bind(claim).bind(chunks.len() as i64)
-    .execute(pool).await?.rows_affected();
+    .bind(now_rfc3339())
+    .bind(&posted.channel)
+    .bind(&posted.ts)
+    .bind(id)
+    .bind(claim)
+    .bind(chunks.len() as i64)
+    .execute(pool)
+    .await?
+    .rows_affected();
     if recorded != 1 {
         uncertain_chunk(pool, id, "completion fence lost").await?;
         return Err(crate::HubError::message("outbox completion fence lost"));
     }
     if recorded == 1 && !telegram {
         let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id = ?")
-            .bind(id).fetch_one(pool).await?;
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
         super::slack::finish_outbox_post(session, &text, blocks.is_none()).await;
     }
     Ok(Some(posted))
@@ -467,17 +527,32 @@ async fn uncertain_chunk(pool: &SqlitePool, id: i64, error: &str) -> Result<()> 
 }
 
 async fn record_chunk(
-    pool: &SqlitePool, id: i64, claim: &str, index: i64, receipt: &PostedMessage,
+    pool: &SqlitePool,
+    id: i64,
+    claim: &str,
+    index: i64,
+    receipt: &PostedMessage,
 ) -> Result<()> {
     // Receipt and progress share one atomic fence: neither survives without the other.
-    let recorded = sqlx::query("UPDATE chat_outbox SET
+    let recorded = sqlx::query(
+        "UPDATE chat_outbox SET
         posted_channel = CASE WHEN ? = 0 THEN ? ELSE posted_channel END,
         posted_ts = CASE WHEN ? = 0 THEN ? ELSE posted_ts END,
         send_chunks_done = ?, send_inflight = NULL
         WHERE id = ? AND send_claim = ? AND send_inflight = ? AND send_chunks_done = ?
-          AND send_uncertain_at IS NULL AND delivered_at IS NULL")
-        .bind(index).bind(&receipt.channel).bind(index).bind(&receipt.ts).bind(index + 1)
-        .bind(id).bind(claim).bind(index).bind(index).execute(pool).await;
+          AND send_uncertain_at IS NULL AND delivered_at IS NULL",
+    )
+    .bind(index)
+    .bind(&receipt.channel)
+    .bind(index)
+    .bind(&receipt.ts)
+    .bind(index + 1)
+    .bind(id)
+    .bind(claim)
+    .bind(index)
+    .bind(index)
+    .execute(pool)
+    .await;
     match recorded {
         Ok(result) if result.rows_affected() == 1 => Ok(()),
         Ok(_) => {
@@ -492,12 +567,20 @@ async fn record_chunk(
 }
 
 async fn clear_inflight(pool: &SqlitePool, id: i64, claim: &str) -> Result<()> {
-    let cleared = sqlx::query("UPDATE chat_outbox SET send_inflight = NULL
-        WHERE id = ? AND send_claim = ? AND send_uncertain_at IS NULL")
-        .bind(id).bind(claim).execute(pool).await?.rows_affected();
+    let cleared = sqlx::query(
+        "UPDATE chat_outbox SET send_inflight = NULL
+        WHERE id = ? AND send_claim = ? AND send_uncertain_at IS NULL",
+    )
+    .bind(id)
+    .bind(claim)
+    .execute(pool)
+    .await?
+    .rows_affected();
     if cleared != 1 {
         uncertain_chunk(pool, id, "chunk rejection fence lost").await?;
-        return Err(crate::HubError::message("outbox chunk rejection fence lost"));
+        return Err(crate::HubError::message(
+            "outbox chunk rejection fence lost",
+        ));
     }
     Ok(())
 }
@@ -618,13 +701,34 @@ mod tests {
     async fn stored_delivery_obeys_a_mute_received_after_admission() {
         let pool = crate::storage::memory().await.unwrap();
         let session = SessionKey::new("slack", None::<String>, "C1", None::<String>, "U1");
-        let report = crate::report_gate::Report::new("mail", "mail", "inbox:mail",
-            crate::report_gate::Salience::Action, "확인이 필요한 메일입니다.");
+        let report = crate::report_gate::Report::new(
+            "mail",
+            "mail",
+            "inbox:mail",
+            crate::report_gate::Salience::Action,
+            "확인이 필요한 메일입니다.",
+        );
         let id = crate::report_gate::queue(&pool, &session.storage_key(), &report, false)
-            .await.unwrap().1.unwrap();
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         let scope = crate::report_rules::scope_from_alert("mail", None, None, Some("inbox:mail"));
-        crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Mute, "stop", None).await.unwrap();
-        assert!(deliver_stored_posted(&pool, id, &session.storage_key(), &report.body).await.unwrap().is_none());
+        crate::report_rules::record(
+            &pool,
+            &scope,
+            crate::report_rules::Effect::Mute,
+            "stop",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            deliver_stored_posted(&pool, id, &session.storage_key(), &report.body)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let cancelled: bool = sqlx::query_scalar("SELECT cancelled_at IS NOT NULL AND delivered_at IS NULL FROM chat_outbox WHERE id = ?")
             .bind(id).fetch_one(&pool).await.unwrap();
         assert!(cancelled);
@@ -670,7 +774,11 @@ mod tests {
         })
         .await;
         assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(pending(&pool).await.unwrap().len(), 1, "queued for the holder");
+        assert_eq!(
+            pending(&pool).await.unwrap().len(),
+            1,
+            "queued for the holder"
+        );
         let flushed = with_transport(
             transport.clone(),
             crate::holder::scope(holder, flush_pending(&pool)),
@@ -701,7 +809,9 @@ mod tests {
         if method != "chat.postMessage" {
             return axum::Json(serde_json::json!({"ok": true}));
         }
-        slack.posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        slack
+            .posts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = slack.arrived.send(());
         slack.release.acquire().await.unwrap().forget();
         if slack.fail.load(std::sync::atomic::Ordering::SeqCst) {
@@ -743,25 +853,50 @@ mod tests {
     #[cfg(feature = "hub-slack")]
     async fn overlapping_deliveries_of_one_row_post_it_once() {
         let pool = crate::storage::memory().await.unwrap();
-        let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "U1").storage_key();
+        let key =
+            SessionKey::new("slack", None::<String>, "C1", None::<String>, "U1").storage_key();
         let id = stored_row(&pool, &key).await;
         let (base, slack, mut arrivals) = held_slack().await;
-        let first = tokio::spawn(super::super::slack::with_test_api(base.clone(), "xoxb-test".into(), {
-            let (pool, key) = (pool.clone(), key.clone());
-            async move { deliver_stored_posted(&pool, id, &key, "notice").await }
-        }));
-        tokio::time::timeout(HELD_SLACK_WAIT, arrivals.recv()).await
-            .expect("the first post reached Slack").unwrap();
+        let first = tokio::spawn(super::super::slack::with_test_api(
+            base.clone(),
+            "xoxb-test".into(),
+            {
+                let (pool, key) = (pool.clone(), key.clone());
+                async move { deliver_stored_posted(&pool, id, &key, "notice").await }
+            },
+        ));
+        tokio::time::timeout(HELD_SLACK_WAIT, arrivals.recv())
+            .await
+            .expect("the first post reached Slack")
+            .unwrap();
         // The first post is in flight: a retry pass and a direct post both leave the row alone.
-        let overlapping = tokio::time::timeout(HELD_SLACK_WAIT, super::super::slack::with_test_api(base, "xoxb-test".into(), async {
-            (deliver_stored_posted(&pool, id, &key, "notice").await.unwrap(),
-             flush_pending(&pool).await.unwrap())
-        })).await.expect("overlapping senders return without a second HTTP post");
+        let overlapping = tokio::time::timeout(
+            HELD_SLACK_WAIT,
+            super::super::slack::with_test_api(base, "xoxb-test".into(), async {
+                (
+                    deliver_stored_posted(&pool, id, &key, "notice")
+                        .await
+                        .unwrap(),
+                    flush_pending(&pool).await.unwrap(),
+                )
+            }),
+        )
+        .await
+        .expect("overlapping senders return without a second HTTP post");
         assert_eq!(overlapping, (None, 0));
         slack.release.add_permits(1);
-        let posted = tokio::time::timeout(HELD_SLACK_WAIT, first).await
-            .expect("the first post finished").unwrap().unwrap();
-        assert_eq!(posted, Some(PostedMessage { channel: "C1".into(), ts: Some("1.1".into()) }));
+        let posted = tokio::time::timeout(HELD_SLACK_WAIT, first)
+            .await
+            .expect("the first post finished")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            posted,
+            Some(PostedMessage {
+                channel: "C1".into(),
+                ts: Some("1.1".into())
+            })
+        );
         assert_eq!(slack.posts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(pending(&pool).await.unwrap().is_empty());
     }
@@ -770,20 +905,31 @@ mod tests {
     #[cfg(feature = "hub-slack")]
     async fn a_failed_post_releases_the_row_for_retry() {
         let pool = crate::storage::memory().await.unwrap();
-        let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "U1").storage_key();
+        let key =
+            SessionKey::new("slack", None::<String>, "C1", None::<String>, "U1").storage_key();
         let id = stored_row(&pool, &key).await;
         let (base, slack, _arrivals) = held_slack().await;
         slack.fail.store(true, std::sync::atomic::Ordering::SeqCst);
         slack.release.add_permits(2);
         super::super::slack::with_test_api(base, "xoxb-test".into(), async {
-            assert!(deliver_stored_posted(&pool, id, &key, "notice").await.is_err());
-            let claimed: bool = sqlx::query_scalar("SELECT send_claim IS NOT NULL FROM chat_outbox WHERE id = ?")
-                .bind(id).fetch_one(&pool).await.unwrap();
+            assert!(deliver_stored_posted(&pool, id, &key, "notice")
+                .await
+                .is_err());
+            let claimed: bool =
+                sqlx::query_scalar("SELECT send_claim IS NOT NULL FROM chat_outbox WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
             assert!(!claimed);
             assert_eq!(pending(&pool).await.unwrap().len(), 1);
             slack.fail.store(false, std::sync::atomic::Ordering::SeqCst);
-            assert!(deliver_stored_posted(&pool, id, &key, "notice").await.unwrap().is_some());
-        }).await;
+            assert!(deliver_stored_posted(&pool, id, &key, "notice")
+                .await
+                .unwrap()
+                .is_some());
+        })
+        .await;
         assert_eq!(slack.posts.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(pending(&pool).await.unwrap().is_empty());
     }
@@ -795,35 +941,114 @@ mod tests {
         use crate::report_gate::{queue, Decision};
         for source in ["mail", "kakao", "imessage"] {
             let pool = crate::storage::memory().await.unwrap();
-            let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "U1").storage_key();
-            let alert = PendingAlert { item_id: "first".into(), source: source.into(),
-                author: Some("Service <notify@example.com>".into()), title: Some("Your code 483920 for sign-in".into()),
-                snippet: "Your code 483920 for sign-in".into(), link: None,
-                room_type: Some("DirectChat".into()), ..Default::default() };
+            let key =
+                SessionKey::new("slack", None::<String>, "C1", None::<String>, "U1").storage_key();
+            let alert = PendingAlert {
+                item_id: "first".into(),
+                source: source.into(),
+                author: Some("Service <notify@example.com>".into()),
+                title: Some("Your code 483920 for sign-in".into()),
+                snippet: "Your code 483920 for sign-in".into(),
+                link: None,
+                room_type: Some("DirectChat".into()),
+                ..Default::default()
+            };
             let prefilter = crate::inbox_prefilter::PrefilterRules::default();
             // One brief for every source: only mail reads it, and a mail brief that names an
             // action keeps this conversation a live alert rather than a digest line.
-            let brief = crate::mail_brief::Brief { summary: "a sign-in code".into(), action: Some("use the code".into()) };
+            let brief = crate::mail_brief::Brief {
+                summary: "a sign-in code".into(),
+                action: Some("use the code".into()),
+            };
             let report = alert_report(&alert, Some(&brief), &prefilter);
             let (decision, id) = queue(&pool, &key, &report, false).await.unwrap();
             assert_eq!(decision, Decision::Sent);
             let (base, slack, _arrivals) = held_slack().await;
             slack.release.add_permits(1);
-            let posted = tokio::time::timeout(HELD_SLACK_WAIT,
-                super::super::slack::with_test_api(base, "xoxb-test".into(),
-                    deliver_stored_posted(&pool, id.unwrap(), &key, &report.body)))
-                .await.unwrap().unwrap().unwrap();
-            crate::report_feedback::posted_from_outbox(&pool, id.unwrap(), &posted).await.unwrap();
+            let posted = tokio::time::timeout(
+                HELD_SLACK_WAIT,
+                super::super::slack::with_test_api(
+                    base,
+                    "xoxb-test".into(),
+                    deliver_stored_posted(&pool, id.unwrap(), &key, &report.body),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            crate::report_feedback::posted_from_outbox(&pool, id.unwrap(), &posted)
+                .await
+                .unwrap();
             assert_eq!(slack.posts.load(std::sync::atomic::Ordering::SeqCst), 1);
-            crate::report_feedback::handle_owner_message(&pool, &crate::judge::Judge::forced("mute_kind"), "slack",
-                &posted.channel, posted.ts.as_deref(), "이거 그만 보내").await.unwrap().unwrap();
-            let next = PendingAlert { item_id: "second".into(), title: Some("Your code 791362 for sign-in".into()), ..alert.clone() };
-            assert_eq!(queue(&pool, &key, &alert_report(&next, Some(&brief), &prefilter), false).await.unwrap().0, Decision::Muted);
-            let unrelated = PendingAlert { item_id: "payment".into(), title: Some("Payment approval required".into()), ..alert };
-            assert_eq!(queue(&pool, &key, &alert_report(&unrelated, Some(&brief), &prefilter), false).await.unwrap().0, Decision::Sent);
-            crate::report_feedback::handle_owner_message(&pool, &crate::judge::Judge::forced("send_kind"), "slack",
-                &posted.channel, posted.ts.as_deref(), "이건 다시 보내").await.unwrap().unwrap();
-            assert_eq!(queue(&pool, &key, &alert_report(&next, Some(&brief), &prefilter), false).await.unwrap().0, Decision::Sent);
+            crate::report_feedback::handle_owner_message(
+                &pool,
+                &crate::judge::Judge::forced("mute_kind"),
+                "slack",
+                &posted.channel,
+                posted.ts.as_deref(),
+                "이거 그만 보내",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let next = PendingAlert {
+                item_id: "second".into(),
+                title: Some("Your code 791362 for sign-in".into()),
+                ..alert.clone()
+            };
+            assert_eq!(
+                queue(
+                    &pool,
+                    &key,
+                    &alert_report(&next, Some(&brief), &prefilter),
+                    false
+                )
+                .await
+                .unwrap()
+                .0,
+                Decision::Muted
+            );
+            let unrelated = PendingAlert {
+                item_id: "payment".into(),
+                title: Some("Payment approval required".into()),
+                ..alert
+            };
+            assert_eq!(
+                queue(
+                    &pool,
+                    &key,
+                    &alert_report(&unrelated, Some(&brief), &prefilter),
+                    false
+                )
+                .await
+                .unwrap()
+                .0,
+                Decision::Sent
+            );
+            crate::report_feedback::handle_owner_message(
+                &pool,
+                &crate::judge::Judge::forced("send_kind"),
+                "slack",
+                &posted.channel,
+                posted.ts.as_deref(),
+                "이건 다시 보내",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                queue(
+                    &pool,
+                    &key,
+                    &alert_report(&next, Some(&brief), &prefilter),
+                    false
+                )
+                .await
+                .unwrap()
+                .0,
+                Decision::Sent
+            );
         }
     }
 
@@ -831,21 +1056,37 @@ mod tests {
     /// several Slack messages.
     #[cfg(feature = "hub-slack")]
     async fn queued_answer(pool: &SqlitePool, key: &str) -> (i64, String) {
-        let lines: Vec<String> = (0..400).map(|i| format!("{i}번째 항목을 확인했습니다.")).collect();
-        let body = format!("**완료** 자세한 내용은 [문서](https://x.y)를 보세요.\n{}", lines.join("\n"));
-        let mut report = crate::report_gate::Report::new("answer", "slack_turn", "turn:answer",
-            crate::report_gate::Salience::Result, &body);
+        let lines: Vec<String> = (0..400)
+            .map(|i| format!("{i}번째 항목을 확인했습니다."))
+            .collect();
+        let body = format!(
+            "**완료** 자세한 내용은 [문서](https://x.y)를 보세요.\n{}",
+            lines.join("\n")
+        );
+        let mut report = crate::report_gate::Report::new(
+            "answer",
+            "slack_turn",
+            "turn:answer",
+            crate::report_gate::Salience::Result,
+            &body,
+        );
         report.reply_to_owner = true;
-        let (decision, id) = crate::report_gate::queue(pool, key, &report, false).await.unwrap();
+        let (decision, id) = crate::report_gate::queue(pool, key, &report, false)
+            .await
+            .unwrap();
         assert_eq!(decision, crate::report_gate::Decision::Sent);
         (id.unwrap(), body)
     }
 
     #[cfg(feature = "hub-slack")]
     fn chunk_posts(calls: &super::super::slack_web::mock::Calls) -> Vec<serde_json::Value> {
-        calls.lock().unwrap().iter()
+        calls
+            .lock()
+            .unwrap()
+            .iter()
             .filter(|(method, _)| method == "chat.postMessage")
-            .map(|(_, body)| body.clone()).collect()
+            .map(|(_, body)| body.clone())
+            .collect()
     }
 
     #[cfg(feature = "hub-slack")]
@@ -857,19 +1098,37 @@ mod tests {
     #[cfg(feature = "hub-slack")]
     async fn a_gated_answer_posts_as_rendered_mrkdwn_chunks() {
         let pool = crate::storage::memory().await.unwrap();
-        let key = SessionKey::new("slack", None::<String>, "C1", Some("100.1"), "owner").storage_key();
+        let key =
+            SessionKey::new("slack", None::<String>, "C1", Some("100.1"), "owner").storage_key();
         let (id, body) = queued_answer(&pool, &key).await;
         let expected = super::super::mrkdwn::render(&body);
         assert!(expected.len() > 1, "the fixture must need several messages");
         let (base, calls) = super::super::slack_web::mock::serve("B1").await;
-        let posted = super::super::slack::with_test_api(base, "xoxb-test".into(),
-            deliver_stored_posted(&pool, id, &key, &body)).await.unwrap().unwrap();
+        let posted = super::super::slack::with_test_api(
+            base,
+            "xoxb-test".into(),
+            deliver_stored_posted(&pool, id, &key, &body),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let posts = chunk_posts(&calls);
-        let texts: Vec<&str> = posts.iter().map(|post| post["text"].as_str().unwrap()).collect();
+        let texts: Vec<&str> = posts
+            .iter()
+            .map(|post| post["text"].as_str().unwrap())
+            .collect();
         assert_eq!(texts, expected);
-        assert!(texts[0].starts_with("*완료* 자세한 내용은 <https://x.y|문서>"), "{}", texts[0]);
-        assert!(texts.iter().all(|text| text.len() <= super::super::mrkdwn::MESSAGE_LIMIT));
-        assert!(posts.iter().all(|post| post["channel"] == "C1" && post["thread_ts"] == "100.1"));
+        assert!(
+            texts[0].starts_with("*완료* 자세한 내용은 <https://x.y|문서>"),
+            "{}",
+            texts[0]
+        );
+        assert!(texts
+            .iter()
+            .all(|text| text.len() <= super::super::mrkdwn::MESSAGE_LIMIT));
+        assert!(posts
+            .iter()
+            .all(|post| post["channel"] == "C1" && post["thread_ts"] == "100.1"));
         // The receipt names the first message, the one an owner reply or reaction points at.
         assert_eq!(posted.ts.as_deref(), Some("1700000000.000001"));
         let status = crate::control::report_status_reply(&pool, id).await;
@@ -883,15 +1142,24 @@ mod tests {
     #[cfg(feature = "hub-slack")]
     async fn a_rejected_later_chunk_resumes_without_reposting_earlier_chunks() {
         let pool = crate::storage::memory().await.unwrap();
-        let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
+        let key =
+            SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
         let (id, body) = queued_answer(&pool, &key).await;
         let expected = super::super::mrkdwn::render(&body);
         assert!(expected.len() >= 3);
-        let (base, calls) = super::super::slack_web::mock::serve_scripted("B1", vec![("chat.postMessage", vec![
-            ok_post("1.1"), ok_post("1.2"),
-            serde_json::json!({"ok": false, "error": "ratelimited"}),
-            ok_post("1.3"),
-        ])]).await;
+        let (base, calls) = super::super::slack_web::mock::serve_scripted(
+            "B1",
+            vec![(
+                "chat.postMessage",
+                vec![
+                    ok_post("1.1"),
+                    ok_post("1.2"),
+                    serde_json::json!({"ok": false, "error": "ratelimited"}),
+                    ok_post("1.3"),
+                ],
+            )],
+        )
+        .await;
         super::super::slack::with_test_api(base, "xoxb-test".into(), async {
             // Slack refused the third chunk: certainly not posted, so the row stays retryable.
             assert!(deliver_stored_posted(&pool, id, &key, &body).await.is_err());
@@ -899,11 +1167,23 @@ mod tests {
             assert_eq!(status["delivery"], "pending");
             assert_eq!(status["chunks_posted"], 2);
             assert_eq!(status["ts"], "1.1");
-            let retried = deliver_stored_posted(&pool, id, &key, &body).await.unwrap().unwrap();
-            assert_eq!(retried, PostedMessage { channel: "C1".into(), ts: Some("1.1".into()) });
-        }).await;
-        let texts: Vec<String> = chunk_posts(&calls).iter()
-            .map(|post| post["text"].as_str().unwrap().to_owned()).collect();
+            let retried = deliver_stored_posted(&pool, id, &key, &body)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                retried,
+                PostedMessage {
+                    channel: "C1".into(),
+                    ts: Some("1.1".into())
+                }
+            );
+        })
+        .await;
+        let texts: Vec<String> = chunk_posts(&calls)
+            .iter()
+            .map(|post| post["text"].as_str().unwrap().to_owned())
+            .collect();
         // Chunks 0 and 1 once, chunk 2 twice (refused, then posted), the rest once.
         let mut want = expected[..3].to_vec();
         want.extend_from_slice(&expected[2..]);
@@ -918,37 +1198,81 @@ mod tests {
     #[cfg(feature = "hub-slack")]
     async fn a_mute_after_partial_delivery_blocks_remaining_chunks() {
         let pool = crate::storage::memory().await.unwrap();
-        let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
+        let key =
+            SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
         let (id, body) = queued_answer(&pool, &key).await;
-        let (base, calls) = super::super::slack_web::mock::serve_scripted("B1", vec![("chat.postMessage", vec![
-            ok_post("1.1"), serde_json::json!({"ok":false,"error":"ratelimited"}),
-        ])]).await;
+        let (base, calls) = super::super::slack_web::mock::serve_scripted(
+            "B1",
+            vec![(
+                "chat.postMessage",
+                vec![
+                    ok_post("1.1"),
+                    serde_json::json!({"ok":false,"error":"ratelimited"}),
+                ],
+            )],
+        )
+        .await;
         super::super::slack::with_test_api(base, "xoxb-test".into(), async {
             assert!(deliver_stored_posted(&pool, id, &key, &body).await.is_err());
-            let scope = crate::report_rules::scope_from_alert("slack_turn", None, None, Some("turn:answer"));
-            crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Mute, "stop", None).await.unwrap();
-            assert!(deliver_stored_posted(&pool, id, &key, &body).await.unwrap().is_none());
-        }).await;
+            let scope = crate::report_rules::scope_from_alert(
+                "slack_turn",
+                None,
+                None,
+                Some("turn:answer"),
+            );
+            crate::report_rules::record(
+                &pool,
+                &scope,
+                crate::report_rules::Effect::Mute,
+                "stop",
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(deliver_stored_posted(&pool, id, &key, &body)
+                .await
+                .unwrap()
+                .is_none());
+        })
+        .await;
         assert_eq!(chunk_posts(&calls).len(), 2);
     }
 
     #[tokio::test]
     #[cfg(feature = "hub-slack")]
     async fn an_ambiguous_post_is_held_uncertain_and_never_retried() {
-        for ambiguous in [serde_json::json!({"ok": false, "error": "internal_error"}),
-            serde_json::json!({"unexpected": true})] {
+        for ambiguous in [
+            serde_json::json!({"ok": false, "error": "internal_error"}),
+            serde_json::json!({"unexpected": true}),
+        ] {
             let pool = crate::storage::memory().await.unwrap();
-            let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
+            let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner")
+                .storage_key();
             let (id, body) = queued_answer(&pool, &key).await;
-            let (base, calls) = super::super::slack_web::mock::serve_scripted("B1", vec![
-                ("chat.postMessage", vec![ok_post("1.1"), ambiguous, ok_post("1.2")])]).await;
+            let (base, calls) = super::super::slack_web::mock::serve_scripted(
+                "B1",
+                vec![(
+                    "chat.postMessage",
+                    vec![ok_post("1.1"), ambiguous, ok_post("1.2")],
+                )],
+            )
+            .await;
             super::super::slack::with_test_api(base, "xoxb-test".into(), async {
                 assert!(deliver_stored_posted(&pool, id, &key, &body).await.is_err());
                 // Every automatic sender leaves the uncertain row alone.
                 assert_eq!(flush_pending(&pool).await.unwrap(), 0);
-                assert_eq!(flush_stale(&pool, chrono::Duration::zero(), chrono::Duration::days(1)).await.unwrap(), 0);
-                assert!(deliver_stored_posted(&pool, id, &key, &body).await.unwrap().is_none());
-            }).await;
+                assert_eq!(
+                    flush_stale(&pool, chrono::Duration::zero(), chrono::Duration::days(1))
+                        .await
+                        .unwrap(),
+                    0
+                );
+                assert!(deliver_stored_posted(&pool, id, &key, &body)
+                    .await
+                    .unwrap()
+                    .is_none());
+            })
+            .await;
             assert_eq!(chunk_posts(&calls).len(), 2, "no chunk was posted again");
             let status = crate::control::report_status_reply(&pool, id).await;
             assert_eq!(status["delivery"], "uncertain");
@@ -962,19 +1286,26 @@ mod tests {
     #[cfg(feature = "hub-slack")]
     async fn a_refused_connection_never_reached_slack_and_stays_retryable() {
         let pool = crate::storage::memory().await.unwrap();
-        let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
+        let key =
+            SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
         let id = stored_row(&pool, &key).await;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         drop(listener);
         super::super::slack::with_test_api(base, "xoxb-test".into(), async {
-            assert!(deliver_stored_posted(&pool, id, &key, "notice").await.is_err());
-        }).await;
+            assert!(deliver_stored_posted(&pool, id, &key, "notice")
+                .await
+                .is_err());
+        })
+        .await;
         let status = crate::control::report_status_reply(&pool, id).await;
         assert_eq!(status["delivery"], "pending");
-        let (claimed, inflight): (Option<String>, Option<i64>) = sqlx::query_as(
-            "SELECT send_claim, send_inflight FROM chat_outbox WHERE id = ?")
-            .bind(id).fetch_one(&pool).await.unwrap();
+        let (claimed, inflight): (Option<String>, Option<i64>) =
+            sqlx::query_as("SELECT send_claim, send_inflight FROM chat_outbox WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!((claimed, inflight), (None, None));
     }
 
@@ -982,7 +1313,8 @@ mod tests {
     #[cfg(feature = "hub-slack")]
     async fn posted_chunk_with_lost_bookkeeping_is_not_reposted() {
         let pool = crate::storage::memory().await.unwrap();
-        let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
+        let key =
+            SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
         let (id, body) = queued_answer(&pool, &key).await;
         // Fail only the post's bookkeeping, not the uncertainty write.
         sqlx::query("CREATE TRIGGER lose_chunk_bookkeeping BEFORE UPDATE OF send_chunks_done ON chat_outbox
@@ -1002,8 +1334,12 @@ mod tests {
             assert!(deliver_stored_posted(&pool, id, &key, &body).await.unwrap().is_none());
         }).await;
         assert_eq!(chunk_posts(&calls).len(), 1);
-        let unfinished: bool = sqlx::query_scalar("SELECT delivered_at IS NULL FROM chat_outbox WHERE id = ?")
-            .bind(id).fetch_one(&pool).await.unwrap();
+        let unfinished: bool =
+            sqlx::query_scalar("SELECT delivered_at IS NULL FROM chat_outbox WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(unfinished);
     }
 
@@ -1011,23 +1347,44 @@ mod tests {
     #[cfg(feature = "hub-slack")]
     async fn stale_chunk_attempt_cannot_overwrite_newer_state() {
         let pool = crate::storage::memory().await.unwrap();
-        let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
+        let key =
+            SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
         let id = stored_row(&pool, &key).await;
         let old = claim_send(&pool, id).await.unwrap().unwrap();
-        sqlx::query("UPDATE chat_outbox SET send_claim_until = '2000-01-01T00:00:00Z' WHERE id = ?")
-            .bind(id).execute(&pool).await.unwrap();
+        sqlx::query(
+            "UPDATE chat_outbox SET send_claim_until = '2000-01-01T00:00:00Z' WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
         let new = claim_send(&pool, id).await.unwrap().unwrap();
         assert_ne!(old, new);
-        sqlx::query("UPDATE chat_outbox SET send_inflight = 1, send_chunks_done = 1,
-            posted_channel = 'new-channel', posted_ts = 'new-ts' WHERE id = ?")
-            .bind(id).execute(&pool).await.unwrap();
-        let stale = PostedMessage { channel: "old-channel".into(), ts: Some("old-ts".into()) };
+        sqlx::query(
+            "UPDATE chat_outbox SET send_inflight = 1, send_chunks_done = 1,
+            posted_channel = 'new-channel', posted_ts = 'new-ts' WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stale = PostedMessage {
+            channel: "old-channel".into(),
+            ts: Some("old-ts".into()),
+        };
         assert!(record_chunk(&pool, id, &old, 0, &stale).await.is_err());
         let state: (String, i64, i64, String, String, bool, bool) = sqlx::query_as(
             "SELECT send_claim, send_inflight, send_chunks_done, posted_channel, posted_ts,
-             send_uncertain_at IS NOT NULL, delivered_at IS NULL FROM chat_outbox WHERE id = ?")
-            .bind(id).fetch_one(&pool).await.unwrap();
-        assert_eq!(state, (new, 1, 1, "new-channel".into(), "new-ts".into(), true, true));
+             send_uncertain_at IS NOT NULL, delivered_at IS NULL FROM chat_outbox WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            state,
+            (new, 1, 1, "new-channel".into(), "new-ts".into(), true, true)
+        );
     }
 
     #[tokio::test]
@@ -1037,10 +1394,17 @@ mod tests {
         let session = SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner");
         let id = stored_row(&pool, &session.storage_key()).await;
         let claim = claim_send(&pool, id).await.unwrap().unwrap();
-        sqlx::query("UPDATE chat_outbox SET send_chunks_json = '[\"notice\"]', send_chunks_done = 1,
-            send_uncertain_at = '2000-01-01T00:00:00Z' WHERE id = ?")
-            .bind(id).execute(&pool).await.unwrap();
-        assert!(post_slack_chunks(&pool, id, &session, &claim).await.is_err());
+        sqlx::query(
+            "UPDATE chat_outbox SET send_chunks_json = '[\"notice\"]', send_chunks_done = 1,
+            send_uncertain_at = '2000-01-01T00:00:00Z' WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(post_slack_chunks(&pool, id, &session, &claim)
+            .await
+            .is_err());
         let state: (bool, bool, i64) = sqlx::query_as(
             "SELECT send_uncertain_at IS NOT NULL, delivered_at IS NULL, send_chunks_done FROM chat_outbox WHERE id = ?")
             .bind(id).fetch_one(&pool).await.unwrap();
@@ -1051,14 +1415,21 @@ mod tests {
     #[tokio::test]
     async fn a_sender_that_died_mid_post_leaves_the_row_uncertain() {
         let pool = crate::storage::memory().await.unwrap();
-        let key = SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
+        let key =
+            SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner").storage_key();
         let id = sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, 'slack', 'notice', ?)")
             .bind(&key).bind(now_rfc3339()).execute(&pool).await.unwrap().last_insert_rowid();
         let expired = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
         sqlx::query("UPDATE chat_outbox SET send_claim = 'gone', send_claim_until = ?, send_inflight = 0 WHERE id = ?")
             .bind(expired).bind(id).execute(&pool).await.unwrap();
         // The lease expired, but the chunk it was posting has no recorded outcome.
-        assert!(deliver_stored_posted(&pool, id, &key, "notice").await.unwrap().is_none());
-        assert_eq!(crate::control::report_status_reply(&pool, id).await["delivery"], "uncertain");
+        assert!(deliver_stored_posted(&pool, id, &key, "notice")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            crate::control::report_status_reply(&pool, id).await["delivery"],
+            "uncertain"
+        );
     }
 }

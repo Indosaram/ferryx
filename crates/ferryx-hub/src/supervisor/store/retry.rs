@@ -28,9 +28,14 @@ pub(in crate::supervisor) async fn retry_record_in(
 }
 
 /// Why `record` allows no retry at `now`, or `None` when one is due.
-pub(in crate::supervisor) fn retry_refusal(record: &RetryRecord, now: DateTime<Utc>) -> Option<String> {
+pub(in crate::supervisor) fn retry_refusal(
+    record: &RetryRecord,
+    now: DateTime<Utc>,
+) -> Option<String> {
     if record.count >= AUTO_RETRY_LIMIT {
-        return Some(format!("all {AUTO_RETRY_LIMIT} automatic retries were used"));
+        return Some(format!(
+            "all {AUTO_RETRY_LIMIT} automatic retries were used"
+        ));
     }
     let last = record.last_at.as_deref()?;
     match DateTime::parse_from_rfc3339(last) {
@@ -194,7 +199,15 @@ pub(in crate::supervisor) async fn requeue_degraded_in(
         });
     }
     let generation = require_binding(&mut *tx, goal_id).await?.generation;
-    insert_dispatch(&mut *tx, goal_id, goal.revision, generation, &instruction, stamp).await
+    insert_dispatch(
+        &mut *tx,
+        goal_id,
+        goal.revision,
+        generation,
+        &instruction,
+        stamp,
+    )
+    .await
 }
 
 /// A goal held `degraded` because its paired host was unreachable before anything was sent to
@@ -222,8 +235,14 @@ pub async fn requeue_after_host_return(
             why: "the goal is not held for an unreachable paired host".into(),
         });
     }
-    let dispatch =
-        requeue_degraded_in(&mut tx, rt, goal_id, expected_revision, &Utc::now().to_rfc3339()).await?;
+    let dispatch = requeue_degraded_in(
+        &mut tx,
+        rt,
+        goal_id,
+        expected_revision,
+        &Utc::now().to_rfc3339(),
+    )
+    .await?;
     tx.commit().await?;
     rt.changes().announce(goal_id);
     rt.poke_wakes();

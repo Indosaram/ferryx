@@ -64,7 +64,9 @@ pub(super) fn compose_badge_icon(base: &[u8], width: u32, height: u32, count: u3
     if width == 0 || height == 0 || base.len() != (width as usize) * (height as usize) * 4 {
         return out;
     }
-    let diameter = (width.min(height) * 5 / 8).max(GLYPH_HEIGHT + 2).min(width.min(height));
+    let diameter = (width.min(height) * 5 / 8)
+        .max(GLYPH_HEIGHT + 2)
+        .min(width.min(height));
     let left = width - diameter;
     let top = height - diameter;
     let radius = diameter as f32 / 2.0;
@@ -160,7 +162,10 @@ mod tests {
         for (index, px) in badged.chunks(4).enumerate() {
             if px != [0, 0, 0, 0] {
                 let (x, y) = (index as u32 % 32, index as u32 / 32);
-                assert!(x >= 12 && y >= 12, "pixel ({x},{y}) outside the badge corner");
+                assert!(
+                    x >= 12 && y >= 12,
+                    "pixel ({x},{y}) outside the badge corner"
+                );
             }
         }
     }

@@ -19,7 +19,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use super::catalog::GrantScope;
 use super::protocol::BROWSER_CLI_REQUEST_INVALID;
 use super::wire::{AgentRequest, AgentResponse};
-use crate::browser::model::{BrowserAutomationAction, BrowserAutomationRequest, BrowserWaitCondition};
+use crate::browser::model::{
+    BrowserAutomationAction, BrowserAutomationRequest, BrowserWaitCondition,
+};
 use crate::ipc::browser_cli::{BrowserCliRequest, BrowserCliResponse, ControllerAuth};
 
 /// Largest accepted frame, matching the app's per-request limit.
@@ -177,7 +179,10 @@ pub(crate) enum Call {
     /// tab is `BROWSER_NOT_FOUND`).
     TabState(String),
     /// A screenshot; without `out_path` it goes to the controller's agent screenshot directory.
-    Screenshot { browser_id: String, out_path: Option<String> },
+    Screenshot {
+        browser_id: String,
+        out_path: Option<String>,
+    },
 }
 
 /// A refused or failed call: the app's `{code,message,details}` or a local translation error.
@@ -191,7 +196,11 @@ pub(crate) struct CallError {
 
 impl CallError {
     fn new(code: &str, message: impl Into<String>) -> Self {
-        Self { code: code.to_string(), message: message.into(), details: None }
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            details: None,
+        }
     }
 }
 
@@ -242,7 +251,9 @@ fn tab_or_index(args: &Map<String, Value>) -> Result<(Option<String>, Option<usi
         ),
     };
     match (optional_string(args, "tab_id")?, index) {
-        (Some(_), Some(_)) | (None, None) => Err(invalid("pass exactly one of `tab_id` or `index`")),
+        (Some(_), Some(_)) | (None, None) => {
+            Err(invalid("pass exactly one of `tab_id` or `index`"))
+        }
         (tab_id, None) => Ok((tab_id, None)),
         (None, index) => Ok((None, index)),
     }
@@ -256,7 +267,8 @@ fn tab_id(args: &Map<String, Value>) -> Result<String, CallError> {
 }
 
 fn wait_condition(value: &Value, key: &str) -> Result<BrowserWaitCondition, CallError> {
-    serde_json::from_value(value.clone()).map_err(|error| invalid(format!("invalid `{key}`: {error}")))
+    serde_json::from_value(value.clone())
+        .map_err(|error| invalid(format!("invalid `{key}`: {error}")))
 }
 
 /// `action:{kind, ref?, ...}` in the pipe's snake_case shape to the typed act action.
@@ -294,7 +306,9 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
             worktree_path: optional_string(args, "worktree_path")?,
         },
         "observe" => match optional_string(args, "mode")?.as_deref() {
-            None | Some("elements") => R::Snapshot { browser_id: tab_id(args)? },
+            None | Some("elements") => R::Snapshot {
+                browser_id: tab_id(args)?,
+            },
             Some("text") => R::SnapshotText {
                 browser_id: tab_id(args)?,
                 max_chars: match args.get("max_chars") {
@@ -331,20 +345,37 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
                 },
             }
         }
-        "navigate" => R::Navigate { browser_id: tab_id(args)?, url: required_string(args, "url")? },
-        "back" => R::Back { browser_id: tab_id(args)? },
-        "forward" => R::Forward { browser_id: tab_id(args)? },
-        "reload" => R::Reload { browser_id: tab_id(args)? },
+        "navigate" => R::Navigate {
+            browser_id: tab_id(args)?,
+            url: required_string(args, "url")?,
+        },
+        "back" => R::Back {
+            browser_id: tab_id(args)?,
+        },
+        "forward" => R::Forward {
+            browser_id: tab_id(args)?,
+        },
+        "reload" => R::Reload {
+            browser_id: tab_id(args)?,
+        },
         // A tab index (position in browser_list order) selects the tab the way `browser tab close` does.
         "close" => match tab_or_index(args)? {
             (Some(browser_id), None) => R::Close { browser_id },
             (browser_id, index) => R::TabClose { browser_id, index },
         },
         "wait" => {
-            let condition = args.get("condition").ok_or_else(|| invalid("missing `condition`"))?;
-            R::Wait { browser_id: tab_id(args)?, condition: wait_condition(condition, "condition")? }
+            let condition = args
+                .get("condition")
+                .ok_or_else(|| invalid("missing `condition`"))?;
+            R::Wait {
+                browser_id: tab_id(args)?,
+                condition: wait_condition(condition, "condition")?,
+            }
         }
-        "eval" => R::Eval { browser_id: tab_id(args)?, script: required_string(args, "script")? },
+        "eval" => R::Eval {
+            browser_id: tab_id(args)?,
+            script: required_string(args, "script")?,
+        },
         "grant" => {
             let scopes = match args.get("scopes") {
                 None | Some(Value::Null) => Vec::new(),
@@ -359,13 +390,16 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
             }));
         }
         "await" => {
-            return Ok(Call::Agent(AgentRequest::Await { approval_id: required_string(args, "approval_id")? }))
+            return Ok(Call::Agent(AgentRequest::Await {
+                approval_id: required_string(args, "approval_id")?,
+            }))
         }
         "upload" => {
             let reference = match optional_string(args, "ref")? {
                 Some(r) => r,
-                None => optional_string(args, "reference")?
-                    .ok_or_else(|| invalid("missing `ref`"))?,
+                None => {
+                    optional_string(args, "reference")?.ok_or_else(|| invalid("missing `ref`"))?
+                }
             };
             let generation = match args.get("generation") {
                 None | Some(Value::Null) => None,
@@ -429,7 +463,12 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
                 domain: None,
             }
         }
-        "dialog_list" => R::Dialog { browser_id: tab_id(args)?, action: "list".into(), prompt_text: None, policy: None },
+        "dialog_list" => R::Dialog {
+            browser_id: tab_id(args)?,
+            action: "list".into(),
+            prompt_text: None,
+            policy: None,
+        },
         "dialog_respond" => {
             let action = required_string(args, "action")?;
             if action != "accept" && action != "dismiss" {
@@ -442,14 +481,25 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
                 policy: None,
             }
         }
-        "download_list" => R::Download { browser_id: None, url: None, path: None, id: None, action: "list".into() },
-        "focus" => R::Focus { browser_id: tab_id(args)? },
+        "download_list" => R::Download {
+            browser_id: None,
+            url: None,
+            path: None,
+            id: None,
+            action: "list".into(),
+        },
+        "focus" => R::Focus {
+            browser_id: tab_id(args)?,
+        },
         "tab_activate" => {
             let (browser_id, index) = tab_or_index(args)?;
             R::TabSwitch { browser_id, index }
         }
         "screenshot" => {
-            return Ok(Call::Screenshot { browser_id: tab_id(args)?, out_path: optional_string(args, "path")? })
+            return Ok(Call::Screenshot {
+                browser_id: tab_id(args)?,
+                out_path: optional_string(args, "path")?,
+            })
         }
         "network" => R::NetworkList {
             browser_id: tab_id(args)?,
@@ -474,7 +524,9 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
             touch: optional_bool(args, "touch")?,
             user_agent: optional_string(args, "user_agent")?,
         },
-        "viewport_reset" => R::ViewportReset { browser_id: tab_id(args)? },
+        "viewport_reset" => R::ViewportReset {
+            browser_id: tab_id(args)?,
+        },
         "request_capability" => {
             let tool = required_string(args, "tool")?;
             // The catalog name (`browser.screenshot`) or its MCP spelling (`browser_screenshot`).
@@ -561,7 +613,12 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
             if policy != "auto-accept" && policy != "auto-dismiss" {
                 return Err(invalid("`policy` must be `auto-accept` or `auto-dismiss`"));
             }
-            R::Dialog { browser_id: tab_id(args)?, action: "policy".into(), prompt_text: None, policy: Some(policy) }
+            R::Dialog {
+                browser_id: tab_id(args)?,
+                action: "policy".into(),
+                prompt_text: None,
+                policy: Some(policy),
+            }
         }
         "download_start" => R::Download {
             browser_id: Some(tab_id(args)?),
@@ -582,23 +639,44 @@ pub(crate) fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, Cal
             selector: required_string(args, "selector")?,
             duration_ms: match args.get("duration_ms") {
                 None | Some(Value::Null) => None,
-                Some(value) => Some(value.as_u64().ok_or_else(|| invalid("`duration_ms` must be an unsigned integer"))?),
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .ok_or_else(|| invalid("`duration_ms` must be an unsigned integer"))?,
+                ),
             },
         },
         "wait_function" => {
-            let script = BrowserWaitCondition::Function { script: required_string(args, "script")? };
+            let script = BrowserWaitCondition::Function {
+                script: required_string(args, "script")?,
+            };
             let condition = match args.get("timeout_ms") {
                 None | Some(Value::Null) => script,
                 Some(value) => BrowserWaitCondition::WithTimeout {
                     inner: Box::new(script),
-                    timeout_ms: value.as_u64().ok_or_else(|| invalid("`timeout_ms` must be an unsigned integer"))?,
+                    timeout_ms: value
+                        .as_u64()
+                        .ok_or_else(|| invalid("`timeout_ms` must be an unsigned integer"))?,
                 },
             };
-            R::Wait { browser_id: tab_id(args)?, condition }
+            R::Wait {
+                browser_id: tab_id(args)?,
+                condition,
+            }
         }
-        "state_export" => R::StateSave { browser_id: tab_id(args)?, out_path: required_string(args, "path")? },
-        "state_import" => R::StateLoad { browser_id: tab_id(args)?, in_path: required_string(args, "path")? },
-        "extensions" => R::Extensions { action: "list".into(), extension_id: None, profile: optional_string(args, "profile")? },
+        "state_export" => R::StateSave {
+            browser_id: tab_id(args)?,
+            out_path: required_string(args, "path")?,
+        },
+        "state_import" => R::StateLoad {
+            browser_id: tab_id(args)?,
+            in_path: required_string(args, "path")?,
+        },
+        "extensions" => R::Extensions {
+            action: "list".into(),
+            extension_id: None,
+            profile: optional_string(args, "profile")?,
+        },
         other => {
             return Err(CallError::new(
                 "PIPE_UNKNOWN_OP",
@@ -619,30 +697,80 @@ pub(crate) async fn execute<T: Transport>(transport: &T, call: Call) -> Result<V
     let unavailable = |message: String| CallError::new("BROWSER_CLI_UNAVAILABLE", message);
     match call {
         Call::Browser(request) => match transport.browser(request).await.map_err(unavailable)? {
-            BrowserCliResponse::Error { code, message, details } => Err(CallError { code, message, details }),
+            BrowserCliResponse::Error {
+                code,
+                message,
+                details,
+            } => Err(CallError {
+                code,
+                message,
+                details,
+            }),
             response => serialized(&response),
         },
         Call::Agent(request) => match transport.agent(request).await.map_err(unavailable)? {
-            AgentResponse::Error { code, message, details } => Err(CallError { code, message, details }),
+            AgentResponse::Error {
+                code,
+                message,
+                details,
+            } => Err(CallError {
+                code,
+                message,
+                details,
+            }),
             response => serialized(&response),
         },
-        Call::TabState(browser_id) => match transport.browser(BrowserCliRequest::List).await.map_err(unavailable)? {
+        Call::TabState(browser_id) => match transport
+            .browser(BrowserCliRequest::List)
+            .await
+            .map_err(unavailable)?
+        {
             BrowserCliResponse::List { sessions } => sessions
                 .into_iter()
                 .find(|session| session.browser_id == browser_id)
-                .ok_or_else(|| CallError::new("BROWSER_NOT_FOUND", format!("no visible tab `{browser_id}`")))
+                .ok_or_else(|| {
+                    CallError::new(
+                        "BROWSER_NOT_FOUND",
+                        format!("no visible tab `{browser_id}`"),
+                    )
+                })
                 .and_then(|session| serialized(&session)),
-            BrowserCliResponse::Error { code, message, details } => Err(CallError { code, message, details }),
-            other => Err(CallError::new("BROWSER_CLI_RESPONSE_INVALID", format!("unexpected response: {other:?}"))),
+            BrowserCliResponse::Error {
+                code,
+                message,
+                details,
+            } => Err(CallError {
+                code,
+                message,
+                details,
+            }),
+            other => Err(CallError::new(
+                "BROWSER_CLI_RESPONSE_INVALID",
+                format!("unexpected response: {other:?}"),
+            )),
         },
-        Call::Screenshot { browser_id, out_path } => {
+        Call::Screenshot {
+            browser_id,
+            out_path,
+        } => {
             let out_path = match out_path {
                 Some(path) => path,
                 None => transport.screenshot_path().map_err(unavailable)?,
             };
-            let request = BrowserCliRequest::Screenshot { browser_id, out_path };
+            let request = BrowserCliRequest::Screenshot {
+                browser_id,
+                out_path,
+            };
             match transport.browser(request).await.map_err(unavailable)? {
-                BrowserCliResponse::Error { code, message, details } => Err(CallError { code, message, details }),
+                BrowserCliResponse::Error {
+                    code,
+                    message,
+                    details,
+                } => Err(CallError {
+                    code,
+                    message,
+                    details,
+                }),
                 response => serialized(&response),
             }
         }
@@ -661,7 +789,12 @@ fn failure(id: Value, error: &CallError) -> Value {
 pub(crate) async fn handle<T: Transport>(transport: &T, frame: Result<Value, FrameError>) -> Value {
     let request = match frame {
         Ok(request) => request,
-        Err(error) => return failure(Value::Null, &CallError::new(error.code(), error.to_string())),
+        Err(error) => {
+            return failure(
+                Value::Null,
+                &CallError::new(error.code(), error.to_string()),
+            )
+        }
     };
     let Value::Object(request) = request else {
         return failure(Value::Null, &invalid("request must be a JSON object"));
@@ -681,13 +814,21 @@ pub(crate) async fn handle<T: Transport>(transport: &T, frame: Result<Value, Fra
 }
 
 /// Runs the pipe over any reader/writer pair until EOF.
-pub(crate) async fn run<T, R, W>(transport: &T, reader: R, writer: W, max: usize) -> std::io::Result<()>
+pub(crate) async fn run<T, R, W>(
+    transport: &T,
+    reader: R,
+    writer: W,
+    max: usize,
+) -> std::io::Result<()>
 where
     T: Transport,
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    serve(reader, writer, max, move |frame| async move { Some(handle(transport, frame).await) }).await
+    serve(reader, writer, max, move |frame| async move {
+        Some(handle(transport, frame).await)
+    })
+    .await
 }
 
 /// `ferryx browser pipe`: serves stdin/stdout as the selected controller.
@@ -719,13 +860,17 @@ pub(crate) mod tests {
         async fn browser(&self, request: BrowserCliRequest) -> Result<BrowserCliResponse, String> {
             self.seen.borrow_mut().push(request.clone());
             Ok(match request {
-                BrowserCliRequest::List => BrowserCliResponse::List { sessions: Vec::new() },
+                BrowserCliRequest::List => BrowserCliResponse::List {
+                    sessions: Vec::new(),
+                },
                 BrowserCliRequest::Snapshot { .. } => BrowserCliResponse::Error {
                     code: "BROWSER_FORBIDDEN".into(),
                     message: "no grant".into(),
                     details: None,
                 },
-                BrowserCliRequest::Screenshot { out_path, .. } if self.screenshot_dir.borrow().is_some() => {
+                BrowserCliRequest::Screenshot { out_path, .. }
+                    if self.screenshot_dir.borrow().is_some() =>
+                {
                     image::RgbaImage::from_pixel(3000, 1000, image::Rgba([10, 20, 30, 255]))
                         .save(&out_path)
                         .expect("write fake screenshot");
@@ -737,7 +882,9 @@ pub(crate) mod tests {
 
         async fn agent(&self, request: AgentRequest) -> Result<AgentResponse, String> {
             self.agent_seen.borrow_mut().push(request);
-            Ok(AgentResponse::Pending { approval_id: "a1".into() })
+            Ok(AgentResponse::Pending {
+                approval_id: "a1".into(),
+            })
         }
 
         fn screenshot_path(&self) -> Result<String, String> {
@@ -750,7 +897,9 @@ pub(crate) mod tests {
 
     async fn run_lines(fake: &FakeTransport, input: &[u8], max: usize) -> Vec<Value> {
         let mut output = Vec::new();
-        run(fake, input, &mut output, max).await.expect("pipe runs to EOF");
+        run(fake, input, &mut output, max)
+            .await
+            .expect("pipe runs to EOF");
         String::from_utf8(output)
             .expect("utf-8 output")
             .lines()
@@ -789,14 +938,22 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn oversized_frame_is_refused_without_breaking_the_stream() {
         let fake = FakeTransport::default();
-        let mut input = format!("{{\"id\":1,\"op\":\"list\",\"pad\":\"{}\"}}\n", "x".repeat(200)).into_bytes();
+        let mut input = format!(
+            "{{\"id\":1,\"op\":\"list\",\"pad\":\"{}\"}}\n",
+            "x".repeat(200)
+        )
+        .into_bytes();
         input.extend_from_slice(b"{\"id\":2,\"op\":\"list\"}\n");
         let responses = run_lines(&fake, &input, 64).await;
         assert_eq!(responses.len(), 2);
         assert_eq!(responses[0]["id"], Value::Null);
         assert_eq!(error_code(&responses[0]), "PIPE_FRAME_TOO_LARGE");
         assert_eq!(responses[1]["id"], 2);
-        assert_eq!(fake.seen.borrow().len(), 1, "the oversized request is never sent");
+        assert_eq!(
+            fake.seen.borrow().len(),
+            1,
+            "the oversized request is never sent"
+        );
     }
 
     #[tokio::test]
@@ -822,16 +979,26 @@ pub(crate) mod tests {
             "{\"id\":4,\"op\":\"back\",\"tab_id\":\"t1\"}\n",
         );
         let responses = run_lines(&fake, input.as_bytes(), MAX_FRAME_BYTES).await;
-        let ids: Vec<Value> = responses.iter().map(|response| response["id"].clone()).collect();
+        let ids: Vec<Value> = responses
+            .iter()
+            .map(|response| response["id"].clone())
+            .collect();
         assert_eq!(ids, vec![json!(1), json!(2), json!(3), json!(4)]);
         assert_eq!(error_code(&responses[1]), "BROWSER_FORBIDDEN");
         assert_eq!(
             *fake.seen.borrow(),
             vec![
                 BrowserCliRequest::List,
-                BrowserCliRequest::Snapshot { browser_id: "t1".into() },
-                BrowserCliRequest::Navigate { browser_id: "t1".into(), url: "https://example.test/".into() },
-                BrowserCliRequest::Back { browser_id: "t1".into() },
+                BrowserCliRequest::Snapshot {
+                    browser_id: "t1".into()
+                },
+                BrowserCliRequest::Navigate {
+                    browser_id: "t1".into(),
+                    url: "https://example.test/".into()
+                },
+                BrowserCliRequest::Back {
+                    browser_id: "t1".into()
+                },
             ]
         );
     }
@@ -858,8 +1025,12 @@ pub(crate) mod tests {
                 request: BrowserAutomationRequest {
                     browser_id: "t1".into(),
                     generation: 3,
-                    action: BrowserAutomationAction::Click { reference: "d1.2".into() },
-                    postcondition: Some(BrowserWaitCondition::Text { text: "Saved".into() }),
+                    action: BrowserAutomationAction::Click {
+                        reference: "d1.2".into()
+                    },
+                    postcondition: Some(BrowserWaitCondition::Text {
+                        text: "Saved".into()
+                    }),
                 },
             })
         );
@@ -877,10 +1048,19 @@ pub(crate) mod tests {
         };
         assert_eq!(
             request.action,
-            BrowserAutomationAction::Fill { reference: "d1.1".into(), value: "Ferryx".into() }
+            BrowserAutomationAction::Fill {
+                reference: "d1.1".into(),
+                value: "Ferryx".into()
+            }
         );
-        let missing = translate("act", &args(json!({"tab_id": "t1", "action": {"kind": "click", "ref": "d1"}})));
-        assert_eq!(missing.expect_err("generation is required").code, BROWSER_CLI_REQUEST_INVALID);
+        let missing = translate(
+            "act",
+            &args(json!({"tab_id": "t1", "action": {"kind": "click", "ref": "d1"}})),
+        );
+        assert_eq!(
+            missing.expect_err("generation is required").code,
+            BROWSER_CLI_REQUEST_INVALID
+        );
     }
 
     #[test]
@@ -895,21 +1075,35 @@ pub(crate) mod tests {
             })),
         )
         .expect("drag translates");
-        let Call::Browser(BrowserCliRequest::Act { request }) = drag else { panic!("drag is an act") };
+        let Call::Browser(BrowserCliRequest::Act { request }) = drag else {
+            panic!("drag is an act")
+        };
         assert_eq!(
             request.action,
             BrowserAutomationAction::Drag {
-                from: BrowserDragEnd::Element { reference: "f1:d.3".into() },
-                to: BrowserDragEnd::Point { x: 40.into(), y: serde_json::Number::from_f64(60.5).unwrap() },
+                from: BrowserDragEnd::Element {
+                    reference: "f1:d.3".into()
+                },
+                to: BrowserDragEnd::Point {
+                    x: 40.into(),
+                    y: serde_json::Number::from_f64(60.5).unwrap()
+                },
             }
         );
         assert_eq!(
             translate("network", &args(json!({"tab_id": "t1", "limit": 10}))).expect("network"),
-            Call::Browser(BrowserCliRequest::NetworkList { browser_id: "t1".into(), limit: Some(10), clear: None })
+            Call::Browser(BrowserCliRequest::NetworkList {
+                browser_id: "t1".into(),
+                limit: Some(10),
+                clear: None
+            })
         );
         assert_eq!(
-            translate("network_body", &args(json!({"tab_id": "t1", "request_id": "9.4", "max_bytes": 512})))
-                .expect("network body"),
+            translate(
+                "network_body",
+                &args(json!({"tab_id": "t1", "request_id": "9.4", "max_bytes": 512}))
+            )
+            .expect("network body"),
             Call::Browser(BrowserCliRequest::NetworkBody {
                 browser_id: "t1".into(),
                 request_id: "9.4".into(),
@@ -917,8 +1111,11 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(
-            translate("viewport_set", &args(json!({"tab_id": "t1", "width": 390, "height": 844, "mobile": true})))
-                .expect("viewport"),
+            translate(
+                "viewport_set",
+                &args(json!({"tab_id": "t1", "width": 390, "height": 844, "mobile": true}))
+            )
+            .expect("viewport"),
             Call::Browser(BrowserCliRequest::ViewportSet {
                 browser_id: "t1".into(),
                 width: 390,
@@ -930,10 +1127,15 @@ pub(crate) mod tests {
             })
         );
         let missing = translate("viewport_set", &args(json!({"tab_id": "t1", "width": 390})));
-        assert_eq!(missing.expect_err("height is required").code, BROWSER_CLI_REQUEST_INVALID);
+        assert_eq!(
+            missing.expect_err("height is required").code,
+            BROWSER_CLI_REQUEST_INVALID
+        );
         assert_eq!(
             translate("viewport_reset", &args(json!({"tab_id": "t1"}))).expect("reset"),
-            Call::Browser(BrowserCliRequest::ViewportReset { browser_id: "t1".into() })
+            Call::Browser(BrowserCliRequest::ViewportReset {
+                browser_id: "t1".into()
+            })
         );
     }
 
@@ -952,8 +1154,14 @@ pub(crate) mod tests {
                 path: None,
             })
         );
-        let awaited = translate("await", &args(json!({"approval_id": "x"}))).expect("await translates");
-        assert_eq!(awaited, Call::Agent(AgentRequest::Await { approval_id: "x".into() }));
+        let awaited =
+            translate("await", &args(json!({"approval_id": "x"}))).expect("await translates");
+        assert_eq!(
+            awaited,
+            Call::Agent(AgentRequest::Await {
+                approval_id: "x".into()
+            })
+        );
     }
 
     #[tokio::test]
@@ -1021,71 +1229,152 @@ pub(crate) mod tests {
     fn inspection_and_focus_ops_translate_to_their_cli_requests() {
         let tab = json!({ "tab_id": "t1" });
         let translated = |op: &str, value: Value| translate(op, &args(value)).expect(op);
-        assert_eq!(translated("get_state", tab.clone()), Call::TabState("t1".into()));
         assert_eq!(
-            translated("observe", json!({ "tab_id": "t1", "mode": "text", "max_chars": 500 })),
-            Call::Browser(BrowserCliRequest::SnapshotText { browser_id: "t1".into(), max_chars: Some(500) })
+            translated("get_state", tab.clone()),
+            Call::TabState("t1".into())
         );
-        assert!(translate("observe", &args(json!({ "tab_id": "t1", "mode": "pixels" }))).is_err());
+        assert_eq!(
+            translated(
+                "observe",
+                json!({ "tab_id": "t1", "mode": "text", "max_chars": 500 })
+            ),
+            Call::Browser(BrowserCliRequest::SnapshotText {
+                browser_id: "t1".into(),
+                max_chars: Some(500)
+            })
+        );
+        assert!(translate(
+            "observe",
+            &args(json!({ "tab_id": "t1", "mode": "pixels" }))
+        )
+        .is_err());
         assert_eq!(
             translated("console", json!({ "tab_id": "t1", "errors_only": true })),
-            Call::Browser(BrowserCliRequest::Console { browser_id: "t1".into(), errors_only: Some(true), clear: None })
+            Call::Browser(BrowserCliRequest::Console {
+                browser_id: "t1".into(),
+                errors_only: Some(true),
+                clear: None
+            })
         );
-        let Call::Browser(BrowserCliRequest::Cookies { action, .. }) = translated("cookies", tab.clone()) else {
+        let Call::Browser(BrowserCliRequest::Cookies { action, .. }) =
+            translated("cookies", tab.clone())
+        else {
             panic!("cookies is a cookie request");
         };
         assert_eq!(action, "list");
-        let Call::Browser(BrowserCliRequest::Storage { kind, action, key, .. }) =
-            translated("storage", json!({ "tab_id": "t1", "kind": "session", "key": "k" }))
+        let Call::Browser(BrowserCliRequest::Storage {
+            kind, action, key, ..
+        }) = translated(
+            "storage",
+            json!({ "tab_id": "t1", "kind": "session", "key": "k" }),
+        )
         else {
             panic!("storage is a storage request");
         };
-        assert_eq!((kind.as_str(), action.as_str(), key.as_deref()), ("session", "get", Some("k")));
+        assert_eq!(
+            (kind.as_str(), action.as_str(), key.as_deref()),
+            ("session", "get", Some("k"))
+        );
         assert!(translate("storage", &args(json!({ "tab_id": "t1", "kind": "disk" }))).is_err());
-        let Call::Browser(BrowserCliRequest::Dialog { action, .. }) = translated("dialog_list", tab.clone()) else {
+        let Call::Browser(BrowserCliRequest::Dialog { action, .. }) =
+            translated("dialog_list", tab.clone())
+        else {
             panic!("dialog_list is a dialog request");
         };
         assert_eq!(action, "list");
-        let Call::Browser(BrowserCliRequest::Dialog { action, prompt_text, .. }) =
-            translated("dialog_respond", json!({ "tab_id": "t1", "action": "accept", "prompt_text": "y" }))
+        let Call::Browser(BrowserCliRequest::Dialog {
+            action,
+            prompt_text,
+            ..
+        }) = translated(
+            "dialog_respond",
+            json!({ "tab_id": "t1", "action": "accept", "prompt_text": "y" }),
+        )
         else {
             panic!("dialog_respond is a dialog request");
         };
-        assert_eq!((action.as_str(), prompt_text.as_deref()), ("accept", Some("y")));
-        assert!(translate("dialog_respond", &args(json!({ "tab_id": "t1", "action": "policy" }))).is_err());
-        let Call::Browser(BrowserCliRequest::Download { action, .. }) = translated("download_list", json!({})) else {
+        assert_eq!(
+            (action.as_str(), prompt_text.as_deref()),
+            ("accept", Some("y"))
+        );
+        assert!(translate(
+            "dialog_respond",
+            &args(json!({ "tab_id": "t1", "action": "policy" }))
+        )
+        .is_err());
+        let Call::Browser(BrowserCliRequest::Download { action, .. }) =
+            translated("download_list", json!({}))
+        else {
             panic!("download_list is a download request");
         };
         assert_eq!(action, "list");
-        assert_eq!(translated("focus", tab.clone()), Call::Browser(BrowserCliRequest::Focus { browser_id: "t1".into() }));
+        assert_eq!(
+            translated("focus", tab.clone()),
+            Call::Browser(BrowserCliRequest::Focus {
+                browser_id: "t1".into()
+            })
+        );
         assert_eq!(
             translated("tab_activate", tab.clone()),
-            Call::Browser(BrowserCliRequest::TabSwitch { browser_id: Some("t1".into()), index: None })
+            Call::Browser(BrowserCliRequest::TabSwitch {
+                browser_id: Some("t1".into()),
+                index: None
+            })
         );
         assert_eq!(
             translated("screenshot", tab),
-            Call::Screenshot { browser_id: "t1".into(), out_path: None }
+            Call::Screenshot {
+                browser_id: "t1".into(),
+                out_path: None
+            }
         );
         assert_eq!(
             translated("request_capability", json!({ "tool": "browser_focus" })),
-            Call::Agent(AgentRequest::Grant { origin: None, scopes: Vec::new(), tool: Some("browser.focus".into()), path: None })
+            Call::Agent(AgentRequest::Grant {
+                origin: None,
+                scopes: Vec::new(),
+                tool: Some("browser.focus".into()),
+                path: None
+            })
         );
     }
 
     #[tokio::test]
     async fn get_state_reads_only_a_listed_tab_and_screenshot_defaults_its_path() {
         let fake = FakeTransport::default();
-        let missing = execute(&fake, Call::TabState("t1".into())).await.expect_err("not listed");
-        assert_eq!(missing.code, "BROWSER_NOT_FOUND");
-        execute(&fake, Call::Screenshot { browser_id: "t1".into(), out_path: None }).await.expect("sent");
-        execute(&fake, Call::Screenshot { browser_id: "t1".into(), out_path: Some("/tmp/x.png".into()) })
+        let missing = execute(&fake, Call::TabState("t1".into()))
             .await
-            .expect("sent");
+            .expect_err("not listed");
+        assert_eq!(missing.code, "BROWSER_NOT_FOUND");
+        execute(
+            &fake,
+            Call::Screenshot {
+                browser_id: "t1".into(),
+                out_path: None,
+            },
+        )
+        .await
+        .expect("sent");
+        execute(
+            &fake,
+            Call::Screenshot {
+                browser_id: "t1".into(),
+                out_path: Some("/tmp/x.png".into()),
+            },
+        )
+        .await
+        .expect("sent");
         assert_eq!(
             fake.seen.borrow()[1..],
             [
-                BrowserCliRequest::Screenshot { browser_id: "t1".into(), out_path: "/agent-screenshots/local/fresh.png".into() },
-                BrowserCliRequest::Screenshot { browser_id: "t1".into(), out_path: "/tmp/x.png".into() },
+                BrowserCliRequest::Screenshot {
+                    browser_id: "t1".into(),
+                    out_path: "/agent-screenshots/local/fresh.png".into()
+                },
+                BrowserCliRequest::Screenshot {
+                    browser_id: "t1".into(),
+                    out_path: "/tmp/x.png".into()
+                },
             ]
         );
     }

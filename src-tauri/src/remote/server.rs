@@ -784,8 +784,9 @@ impl WorkspaceSnapshotCache {
         const MAX_WORKTREE_SCAN_WORKERS: usize = 6;
         let worker_count = entries.len().min(MAX_WORKTREE_SCAN_WORKERS);
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let slots: Vec<std::sync::Mutex<Option<WorkspaceSnapshot>>> =
-            (0..entries.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let slots: Vec<std::sync::Mutex<Option<WorkspaceSnapshot>>> = (0..entries.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
                 scope.spawn(|| loop {
@@ -1857,12 +1858,14 @@ async fn get_agent_history(
     Query(query): Query<AgentHistoryQuery>,
     headers: HeaderMap,
 ) -> Result<Json<AgentHistoryResponse>, (StatusCode, Json<serde_json::Value>)> {
-    authenticate_bearer_or_cookie(&state, &headers).await.map_err(|_| {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "UNAUTHORIZED" })),
-        )
-    })?;
+    authenticate_bearer_or_cookie(&state, &headers)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "UNAUTHORIZED" })),
+            )
+        })?;
 
     if !crate::agent_transcript::is_valid_session_id(&session_id) {
         return Err((
@@ -2111,71 +2114,71 @@ async fn select_workspace(
         }
     }
 
-    let (worktree_identity, worktree_slug, worktree_label, worktree_path) =
-        if let Some(ref wt) = payload.worktree {
-            if payload.worktree_path.is_some() {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "worktreePath cannot be combined with a managed worktree identity".into(),
-                ));
-            }
-            let (_, resolved_wt) = state
-                .workspace_registry
-                .resolve_worktree(&payload.workspace_id, wt)
-                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-            let label = resolved_wt
-                .branch_short_name()
-                .map(str::to_string)
-                .or_else(|| payload.worktree_label.clone());
-            (Some(wt.clone()), Some(wt.slug.clone()), label, None)
-        } else if let Some(ref slug) = payload.worktree_slug {
-            if payload.worktree_path.is_some() {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "worktreePath cannot be combined with worktreeSlug".into(),
-                ));
-            }
-            let ident = WorktreeIdentity {
-                ws_id: payload.workspace_id.clone(),
-                slug: slug.clone(),
-            };
-            let (_, resolved_wt) = state
-                .workspace_registry
-                .resolve_worktree(&payload.workspace_id, &ident)
-                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-            let label = resolved_wt
-                .branch_short_name()
-                .map(str::to_string)
-                .or_else(|| payload.worktree_label.clone());
-            (Some(ident), Some(slug.clone()), label, None)
-        } else if let Some(ref raw_wt_path) = payload.worktree_path {
-            if raw_wt_path.len() > 4096
-                || raw_wt_path.chars().any(char::is_control)
-                || !std::path::Path::new(raw_wt_path).is_absolute()
-            {
-                return Err((StatusCode::BAD_REQUEST, "Invalid worktreePath".into()));
-            }
-            let mgr = state
-                .workspace_registry
-                .manager(&payload.workspace_id)
-                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-            let candidate = std::path::PathBuf::from(raw_wt_path);
-            let verified = crate::ipc::run_blocking(move || {
-                Ok(mgr.resolve_registered_worktree_path(&candidate))
-            })
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    let (worktree_identity, worktree_slug, worktree_label, worktree_path) = if let Some(ref wt) =
+        payload.worktree
+    {
+        if payload.worktree_path.is_some() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "worktreePath cannot be combined with a managed worktree identity".into(),
+            ));
+        }
+        let (_, resolved_wt) = state
+            .workspace_registry
+            .resolve_worktree(&payload.workspace_id, wt)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-            let normalized = crate::daemon::session_service::normalize_process_cwd(&verified);
-            (
-                None,
-                None,
-                payload.worktree_label.clone(),
-                Some(normalized.to_string_lossy().into_owned()),
-            )
-        } else {
-            (None, None, payload.worktree_label.clone(), None)
+        let label = resolved_wt
+            .branch_short_name()
+            .map(str::to_string)
+            .or_else(|| payload.worktree_label.clone());
+        (Some(wt.clone()), Some(wt.slug.clone()), label, None)
+    } else if let Some(ref slug) = payload.worktree_slug {
+        if payload.worktree_path.is_some() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "worktreePath cannot be combined with worktreeSlug".into(),
+            ));
+        }
+        let ident = WorktreeIdentity {
+            ws_id: payload.workspace_id.clone(),
+            slug: slug.clone(),
         };
+        let (_, resolved_wt) = state
+            .workspace_registry
+            .resolve_worktree(&payload.workspace_id, &ident)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let label = resolved_wt
+            .branch_short_name()
+            .map(str::to_string)
+            .or_else(|| payload.worktree_label.clone());
+        (Some(ident), Some(slug.clone()), label, None)
+    } else if let Some(ref raw_wt_path) = payload.worktree_path {
+        if raw_wt_path.len() > 4096
+            || raw_wt_path.chars().any(char::is_control)
+            || !std::path::Path::new(raw_wt_path).is_absolute()
+        {
+            return Err((StatusCode::BAD_REQUEST, "Invalid worktreePath".into()));
+        }
+        let mgr = state
+            .workspace_registry
+            .manager(&payload.workspace_id)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let candidate = std::path::PathBuf::from(raw_wt_path);
+        let verified =
+            crate::ipc::run_blocking(move || Ok(mgr.resolve_registered_worktree_path(&candidate)))
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let normalized = crate::daemon::session_service::normalize_process_cwd(&verified);
+        (
+            None,
+            None,
+            payload.worktree_label.clone(),
+            Some(normalized.to_string_lossy().into_owned()),
+        )
+    } else {
+        (None, None, payload.worktree_label.clone(), None)
+    };
 
     if let Some(tab_id) = payload.tab_id.as_deref() {
         let selection = state.active_selection();
@@ -3446,7 +3449,9 @@ async fn handle_machine_terminal_socket(
         let (initial_frame, mirror_inst) = {
             let mut m = SharedGridMirror::new(
                 Arc::clone(state.terminal_service.output_hub()),
-                target.session_id.clone(), session.cols, session.rows,
+                target.session_id.clone(),
+                session.cols,
+                session.rows,
             );
             let initial_frame = match m.full_frame() {
                 Ok(frame) => frame,
@@ -4286,7 +4291,10 @@ async fn handle_terminal_socket(
                     });
                     if can_control && !is_outage && !is_ssh {
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
-                        agent_control_service::note_human_keystrokes_bytes(&session_id_clone, &bytes);
+                        agent_control_service::note_human_keystrokes_bytes(
+                            &session_id_clone,
+                            &bytes,
+                        );
                         let _ = session_backend.write_input(&session_id_clone, &bytes).await;
                         // A chat submit right behind these keys waits for the pane to read them.
                         reference_chat_runtime().input.note_raw_input(
@@ -4498,7 +4506,9 @@ pub(super) async fn ssh_control(
         return false;
     }
     match control {
-        ClientControlMessage::RemoteWrite { generation, data, .. } => {
+        ClientControlMessage::RemoteWrite {
+            generation, data, ..
+        } => {
             if let Ok(generation) = generation.parse::<u64>() {
                 return backend
                     .write_generation(id, generation, data.as_bytes())
@@ -4543,9 +4553,12 @@ const SEQUENCED_INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The incarnation of the local PTY behind `session_id`: the session backend's answer, else the
 /// gateway's terminal service, which owns the PTYs the daemon's session router serves locally.
 fn live_pty_incarnation(state: &RemoteGatewayState, session_id: &str) -> Option<String> {
-    state.session_backend.pty_incarnation(session_id).or_else(|| {
-        RemoteSessionBackend::pty_incarnation(state.terminal_service.as_ref(), session_id)
-    })
+    state
+        .session_backend
+        .pty_incarnation(session_id)
+        .or_else(|| {
+            RemoteSessionBackend::pty_incarnation(state.terminal_service.as_ref(), session_id)
+        })
 }
 
 fn server_control_message(control: &crate::remote::protocol::ServerControlMessage) -> Message {
@@ -4736,7 +4749,10 @@ async fn ssh_remote_write(
     let Ok(generation) = generation.parse::<u64>() else {
         return Some(input_error_message("STALE_GENERATION"));
     };
-    let Some(live_generation) = recovery_state.read().as_ref().map(|status| status.generation)
+    let Some(live_generation) = recovery_state
+        .read()
+        .as_ref()
+        .map(|status| status.generation)
     else {
         return Some(input_error_message("SESSION_NOT_FOUND"));
     };
@@ -4746,9 +4762,7 @@ async fn ssh_remote_write(
     if key.pty_incarnation == live_incarnation && generation != live_generation {
         return Some(input_error_message("STALE_GENERATION"));
     }
-    if let Err(answer) =
-        admit_sequenced_write(&key, seq, data, payload_sha256, &live_incarnation)
-    {
+    if let Err(answer) = admit_sequenced_write(&key, seq, data, payload_sha256, &live_incarnation) {
         return answer;
     }
     run_sequenced_write(
@@ -4817,7 +4831,9 @@ async fn local_remote_write(
                 key,
                 *seq,
                 data.len(),
-                state.session_backend.write_input(session_id, data.as_bytes()),
+                state
+                    .session_backend
+                    .write_input(session_id, data.as_bytes()),
             )
             .await
         }
@@ -4902,9 +4918,7 @@ async fn handle_terminal_grid_socket(
 ) {
     let GatewaySocketContext { device, state } = context;
     let TerminalSocketOptions {
-        input_ack,
-        resized,
-        ..
+        input_ack, resized, ..
     } = options;
     let is_ssh = recovery_state.read().is_some();
     if let Ok(Some(outcome)) = state
@@ -4947,7 +4961,8 @@ async fn handle_terminal_grid_socket(
             } else if !snapshot.history.is_empty() && mirror.feed(&snapshot.history).is_err() {
                 return;
             }
-            if mirror.dimensions().ok() != Some((cols, rows)) && mirror.resize(cols, rows).is_err() {
+            if mirror.dimensions().ok() != Some((cols, rows)) && mirror.resize(cols, rows).is_err()
+            {
                 return;
             }
             GridSource::Private(mirror)
@@ -5094,7 +5109,13 @@ async fn handle_terminal_grid_socket(
                         if send_mirror.lock().is_shared() {
                             // The hub already ingested the gap seam into the shared mirror.
                             last_emitted_sequence = Some(chunk.sequence);
-                            if !enqueue_grid_operation(&send_mirror, &send_tx, GridSource::full_frame).await {
+                            if !enqueue_grid_operation(
+                                &send_mirror,
+                                &send_tx,
+                                GridSource::full_frame,
+                            )
+                            .await
+                            {
                                 break;
                             }
                             next_emit = tokio::time::Instant::now() + frame_interval;
@@ -5231,7 +5252,9 @@ async fn handle_terminal_grid_socket(
                         if let Some(end_sequence) = snapshot.history_end_sequence {
                             last_emitted_sequence = Some(end_sequence);
                         }
-                        if !enqueue_grid_operation(&send_mirror, &send_tx, GridSource::full_frame).await {
+                        if !enqueue_grid_operation(&send_mirror, &send_tx, GridSource::full_frame)
+                            .await
+                        {
                             break;
                         }
                         next_emit = tokio::time::Instant::now() + frame_interval;
@@ -5336,7 +5359,10 @@ async fn handle_terminal_grid_socket(
                     });
                     if can_control && !is_outage && !is_ssh {
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
-                        agent_control_service::note_human_keystrokes_bytes(&session_id_clone, &bytes);
+                        agent_control_service::note_human_keystrokes_bytes(
+                            &session_id_clone,
+                            &bytes,
+                        );
                         let _ = session_backend.write_input(&session_id_clone, &bytes).await;
                         // A chat submit right behind these keys waits for the pane to read them.
                         reference_chat_runtime().input.note_raw_input(
@@ -6397,9 +6423,15 @@ mod gateway_capability_name_tests {
     #[test]
     fn only_machine_control_is_told_the_event_socket_carries_panel_sessions() {
         let capability = crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY;
-        assert!(gateway_capability_names(true, true, true, true, false, false).contains(&capability));
-        assert!(!gateway_capability_names(true, true, false, true, false, false).contains(&capability));
-        assert!(!gateway_capability_names(true, false, true, true, true, true).contains(&capability));
+        assert!(
+            gateway_capability_names(true, true, true, true, false, false).contains(&capability)
+        );
+        assert!(
+            !gateway_capability_names(true, true, false, true, false, false).contains(&capability)
+        );
+        assert!(
+            !gateway_capability_names(true, false, true, true, true, true).contains(&capability)
+        );
     }
 
     #[test]
@@ -6416,9 +6448,13 @@ async fn get_capabilities(
 ) -> Result<Response, Refusal> {
     // Authentication precedes even the identity-file lookup. No workspace or
     // session service is probed or advertised until its implementation ships.
-    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(|response| *response)?;
     let identity = load_gateway_identity(Arc::clone(&state)).await?;
-    let device = authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
+    let device = authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(|response| *response)?;
     let browser_caps = state.browser_backend().capabilities().await;
     // The reference-chat host id this host publishes for itself. A mutation target names it;
     // `machineId` is a different value and never stands in for it.
@@ -6959,8 +6995,12 @@ async fn unregister_project_boundary(
 
 /// Authenticates without an admission slot: the layout GET long-polls for 25 s and the layout
 /// PUT only touches an in-memory map, so neither may hold a project read/mutation permit.
-async fn layout_device(state: &RemoteGatewayState, headers: &HeaderMap) -> Result<DeviceInfo, Refusal> {
-    let device = authenticate_machine_request_async(state, headers).await
+async fn layout_device(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+) -> Result<DeviceInfo, Refusal> {
+    let device = authenticate_machine_request_async(state, headers)
+        .await
         .map_err(|response| Refusal::from(*response))?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
@@ -7816,7 +7856,10 @@ fn browser_http_error(err: RemoteBrowserError) -> (StatusCode, String) {
         // A URL policy refusal of one command, not of the lease.
         RemoteBrowserError::SchemeDenied(msg) => (
             StatusCode::FORBIDDEN,
-            format!("BROWSER_URL_SCHEME_DENIED: {}", sanitize_public_string(&msg)),
+            format!(
+                "BROWSER_URL_SCHEME_DENIED: {}",
+                sanitize_public_string(&msg)
+            ),
         ),
         RemoteBrowserError::RateLimited(msg) => (
             StatusCode::TOO_MANY_REQUESTS,
@@ -7872,7 +7915,10 @@ async fn browser_command(
     let (_, inventory) = authorized_browser_inventory(&state)
         .await
         .map_err(browser_http_error)?;
-    if !inventory.iter().any(|session| session.browser_id == body.browser_id) {
+    if !inventory
+        .iter()
+        .any(|session| session.browser_id == body.browser_id)
+    {
         return Err((
             StatusCode::NOT_FOUND,
             "BROWSER_NOT_FOUND: browser is not in the shared desktop inventory".to_string(),
@@ -7955,16 +8001,22 @@ mod paired_browser_command_tests {
     #[test]
     fn a_view_device_cannot_make_driver_lease_calls() {
         for command in ["driverClaim", "driverRelease", "driverHeartbeat"] {
-            let refused =
-                admit_paired_browser_command(&device(DevicePermission::View), true, &mut ctx(command));
+            let refused = admit_paired_browser_command(
+                &device(DevicePermission::View),
+                true,
+                &mut ctx(command),
+            );
             assert_eq!(refused.unwrap_err().0, StatusCode::FORBIDDEN, "{command}");
         }
     }
 
     #[test]
     fn a_device_without_agent_access_cannot_claim() {
-        let refused =
-            admit_paired_browser_command(&device(DevicePermission::Control), false, &mut ctx("driverClaim"));
+        let refused = admit_paired_browser_command(
+            &device(DevicePermission::Control),
+            false,
+            &mut ctx("driverClaim"),
+        );
         let (status, message) = refused.unwrap_err();
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(message.starts_with("BROWSER_FORBIDDEN"));
@@ -7991,10 +8043,12 @@ mod paired_browser_command_tests {
         let (status, body) = browser_http_error(RemoteBrowserError::RateLimited("slow".into()));
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(body.starts_with("RATE_LIMITED:"), "{body}");
-        let (status, body) = browser_http_error(RemoteBrowserError::StaleIdentity("recreated".into()));
+        let (status, body) =
+            browser_http_error(RemoteBrowserError::StaleIdentity("recreated".into()));
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(body.starts_with("BROWSER_STALE_IDENTITY:"), "{body}");
-        let (status, body) = browser_http_error(RemoteBrowserError::StaleGeneration("navigated".into()));
+        let (status, body) =
+            browser_http_error(RemoteBrowserError::StaleGeneration("navigated".into()));
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(body.starts_with("BROWSER_STALE_GENERATION:"), "{body}");
         let (status, body) = browser_http_error(RemoteBrowserError::StaleRef("changed".into()));
@@ -8020,8 +8074,13 @@ mod paired_browser_command_tests {
             Arc::new(crate::terminal::TerminalService::default()),
             crate::worktree::WorkspaceRegistry::new(),
         ));
-        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
-        let (token, _) = state.auth_manager.exchange_pairing_code(&pin, "peer").unwrap();
+        let pin = state
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
+        let (token, _) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "peer")
+            .unwrap();
         let backend = Arc::new(crate::remote::browser_backend::InProcessTestBackend::new());
         backend.sessions.lock().await.push(
             crate::remote::browser_backend::RemoteBrowserSessionSummary {
@@ -8039,7 +8098,10 @@ mod paired_browser_command_tests {
         });
         let call = |browser_id: &str| {
             let mut headers = HeaderMap::new();
-            headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
             let body = BrowserCommandBody {
                 browser_id: browser_id.into(),
                 command: "getState".into(),
@@ -8838,7 +8900,10 @@ impl reference_prompts::ReferenceAnswerScreenReader for ReferenceGatewayScreenRe
     ) -> BoxFuture<'a, Result<reference_types::ReferenceScreenSnapshot, String>> {
         Box::pin(async move {
             self.screens
-                .read(self.backend.as_ref(), target.target.backend_session_id.as_str())
+                .read(
+                    self.backend.as_ref(),
+                    target.target.backend_session_id.as_str(),
+                )
                 .await
                 .map_err(reference_screen_cache::ReferenceScreenReadError::into_message)
         })
@@ -9192,7 +9257,9 @@ async fn reference_chat_read_context_with(
     registry_required: bool,
     require_live: bool,
 ) -> Result<ReferenceChatRead, Refusal> {
-    let device = authenticate_machine_request_async(state, headers).await.map_err(|response| *response)?;
+    let device = authenticate_machine_request_async(state, headers)
+        .await
+        .map_err(|response| *response)?;
     if let Some(named) = query
         .backend_session_id
         .as_deref()
@@ -9260,7 +9327,9 @@ async fn reference_chat_mutation_context<P>(
     session_id: &str,
     body: &ReferenceChatMutation<P>,
 ) -> Result<(DeviceInfo, reference_types::ReferenceTargetRef), Refusal> {
-    let device = authenticate_machine_request_async(state, headers).await.map_err(|response| *response)?;
+    let device = authenticate_machine_request_async(state, headers)
+        .await
+        .map_err(|response| *response)?;
     if body.request_id.trim().is_empty() {
         return Err(reference_chat_error(
             ScopeErrorCode::InvalidRequest,
@@ -9835,7 +9904,9 @@ async fn reference_chat_mutation_body<P: serde::de::DeserializeOwned>(
 ) -> Result<(HeaderMap, P), Refusal> {
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
-    authenticate_machine_request_async(state, &headers).await.map_err(|response| *response)?;
+    authenticate_machine_request_async(state, &headers)
+        .await
+        .map_err(|response| *response)?;
     let bytes = axum::body::to_bytes(body, REFERENCE_CHAT_MUTATION_MAX_BYTES)
         .await
         .map_err(|_| {
@@ -11818,7 +11889,9 @@ async fn structured_chat_admit_mutation(
     state: &Arc<RemoteGatewayState>,
     headers: &HeaderMap,
 ) -> Result<DeviceInfo, Refusal> {
-    let device = authenticate_machine_request_async(state, headers).await.map_err(|response| *response)?;
+    let device = authenticate_machine_request_async(state, headers)
+        .await
+        .map_err(|response| *response)?;
     if device.permission != DevicePermission::Control {
         return Err(machine_error(StatusCode::FORBIDDEN, "FORBIDDEN").into());
     }
@@ -11901,7 +11974,9 @@ async fn structured_chat_list_sessions(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(|response| *response)?;
     let store = structured_chat_store().await?;
     Ok(structured_chat_ok(
         serde_json::json!({"sessions": store.list_sessions().await}),
@@ -11939,7 +12014,9 @@ async fn structured_chat_history(
         axum::extract::rejection::QueryRejection,
     >,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(|response| *response)?;
     let query = structured_chat_query(query)?;
     let store = structured_chat_store().await?;
     let page = store
@@ -11991,7 +12068,9 @@ async fn structured_chat_events(
         axum::extract::rejection::QueryRejection,
     >,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(|response| *response)?;
     let query = structured_chat_query(query)?;
     let store = structured_chat_store().await?;
     let parts = store
@@ -12092,7 +12171,9 @@ async fn structured_chat_capabilities(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(|response| *response)?;
     let store = structured_chat_store().await?;
     let capabilities = store
         .capabilities(&session_id)
@@ -12140,7 +12221,9 @@ async fn structured_chat_commands(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(|response| *response)?;
     let store = structured_chat_store().await?;
     let commands = store
         .commands(&session_id)
@@ -12173,7 +12256,9 @@ async fn structured_chat_tree(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(|response| *response)?;
     let store = structured_chat_store().await?;
     let tree = store
         .tree(&session_id)
@@ -12271,7 +12356,9 @@ async fn structured_chat_stats(
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(|response| *response)?;
     let store = structured_chat_store().await?;
     let stats = store
         .stats(&session_id)
@@ -12305,7 +12392,9 @@ async fn structured_chat_media(
         u32,
     )>,
 ) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers).await.map_err(|response| *response)?;
+    authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(|response| *response)?;
     let store = structured_chat_store().await?;
     let media = store
         .get_media(&session_id, &tool_call_id, content_index)
@@ -12425,7 +12514,9 @@ async fn vault_remote_lease_request(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, Refusal> {
-    let device = authenticate_machine_request_async(&state, &headers).await.map_err(Refusal)?;
+    let device = authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(Refusal)?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
@@ -12522,7 +12613,9 @@ async fn vault_remote_revocations_page(
     headers: HeaderMap,
     query: Result<Query<VaultRevocationPageQuery>, QueryRejection>,
 ) -> Result<Response, Refusal> {
-    let device = authenticate_machine_request_async(&state, &headers).await.map_err(Refusal)?;
+    let device = authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(Refusal)?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
@@ -12550,7 +12643,9 @@ async fn vault_remote_revocations_stream(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    let device = authenticate_machine_request_async(&state, &headers).await.map_err(Refusal)?;
+    let device = authenticate_machine_request_async(&state, &headers)
+        .await
+        .map_err(Refusal)?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
@@ -12661,7 +12756,9 @@ async fn ensure_web_login_service() -> Option<Arc<super::web_login::WebLoginServ
     })
     .await;
     match loaded {
-        Ok(service) => Some(Arc::clone(WEB_LOGIN_SERVICE.get_or_init(|| Arc::new(service)))),
+        Ok(service) => Some(Arc::clone(
+            WEB_LOGIN_SERVICE.get_or_init(|| Arc::new(service)),
+        )),
         Err(error) => {
             tracing::error!(error = %error.message, "Web login key unavailable; browser login is disabled");
             None
@@ -12706,19 +12803,29 @@ pub(super) fn ipc_refusal(error: crate::ipc::IpcError) -> Response {
 }
 
 /// A machine-scoped caller that may control this host: every end-to-end write requires one.
-fn machine_control_device(state: &RemoteGatewayState, headers: &HeaderMap) -> Result<DeviceInfo, Response> {
+fn machine_control_device(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+) -> Result<DeviceInfo, Response> {
     let device = authenticate_machine_request(state, headers).map_err(|response| *response)?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
-        return Err(machine_error(StatusCode::FORBIDDEN, "MACHINE_ACCESS_REQUIRED"));
+        return Err(machine_error(
+            StatusCode::FORBIDDEN,
+            "MACHINE_ACCESS_REQUIRED",
+        ));
     }
     Ok(device)
 }
 
 fn ferryx_data_dir() -> Result<PathBuf, Response> {
-    crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
-        .ok_or_else(|| machine_error(StatusCode::SERVICE_UNAVAILABLE, "MACHINE_SERVICE_UNAVAILABLE"))
+    crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key)).ok_or_else(|| {
+        machine_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MACHINE_SERVICE_UNAVAILABLE",
+        )
+    })
 }
 
 /// Runs one team-machine operation named by an end-to-end REST route: the route's path id is
@@ -12737,18 +12844,27 @@ async fn team_route(
         }
         Json(value)
     });
-    agent_control_service::http_team(State(state), headers, AxumPath(op_name.to_string()), body).await
+    agent_control_service::http_team(State(state), headers, AxumPath(op_name.to_string()), body)
+        .await
 }
 
 type TeamBody = Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>;
 
 /// `POST /api/v1/agent-control/inbox`: one inbox ask.
-async fn inbox_ask_route(State(state): State<Arc<RemoteGatewayState>>, headers: HeaderMap, body: TeamBody) -> Response {
+async fn inbox_ask_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: TeamBody,
+) -> Response {
     team_route(state, headers, "ask", None, body).await
 }
 
 /// `POST /api/v1/agent-control/inbox/secret`: an ask whose answer is sealed to the asker.
-async fn inbox_secret_route(State(state): State<Arc<RemoteGatewayState>>, headers: HeaderMap, body: TeamBody) -> Response {
+async fn inbox_secret_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: TeamBody,
+) -> Response {
     team_route(state, headers, "ask", None, body).await
 }
 
@@ -12779,7 +12895,14 @@ async fn session_triage_route(
     headers: HeaderMap,
     body: TeamBody,
 ) -> Response {
-    team_route(state, headers, "triage", Some(("sessionId", session_id)), body).await
+    team_route(
+        state,
+        headers,
+        "triage",
+        Some(("sessionId", session_id)),
+        body,
+    )
+    .await
 }
 
 /// `POST /api/v1/agent-control/sessions/{sessionId}/scheduled-send`.
@@ -12789,7 +12912,14 @@ async fn session_scheduled_send_route(
     headers: HeaderMap,
     body: TeamBody,
 ) -> Response {
-    team_route(state, headers, "scheduledSend", Some(("sessionId", session_id)), body).await
+    team_route(
+        state,
+        headers,
+        "scheduledSend",
+        Some(("sessionId", session_id)),
+        body,
+    )
+    .await
 }
 
 /// `POST /api/v1/device-logs`: the caller's own diagnostic events, stored under its device id.
@@ -12815,7 +12945,12 @@ async fn device_logs_route(
                 super::device_logs::DeviceLogsError::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
                 super::device_logs::DeviceLogsError::Storage(_) => "INTERNAL_ERROR",
             };
-            machine_error_with_details(error.status(), code, &error.to_string(), serde_json::Map::new())
+            machine_error_with_details(
+                error.status(),
+                code,
+                &error.to_string(),
+                serde_json::Map::new(),
+            )
         }
     }
 }
@@ -12854,16 +12989,18 @@ async fn agent_history_search_route(
         }
     }
     let page = crate::ipc::run_blocking(move || {
-        crate::ipc::agent_history::search_for_remote(crate::agent_history::history::index::IndexedSearchQuery {
-            provider: provider.as_deref(),
-            account_id: None,
-            cwd: None,
-            tags: &tags,
-            human_only,
-            query: &query,
-            cursor: cursor.as_deref(),
-            limit,
-        })
+        crate::ipc::agent_history::search_for_remote(
+            crate::agent_history::history::index::IndexedSearchQuery {
+                provider: provider.as_deref(),
+                account_id: None,
+                cwd: None,
+                tags: &tags,
+                human_only,
+                query: &query,
+                cursor: cursor.as_deref(),
+                limit,
+            },
+        )
     })
     .await;
     match page {
@@ -12896,9 +13033,11 @@ fn worktree_write_target<T: serde::de::DeserializeOwned>(
 async fn companion_store() -> Result<Arc<super::companion_state::CompanionStateStore>, Response> {
     let data_dir = ferryx_data_dir()?;
     crate::ipc::run_blocking(move || {
-        super::companion_state::CompanionStateStore::open(crate::attribution::companion_state_path(&data_dir))
-            .map(Arc::new)
-            .map_err(crate::ipc::IpcError::internal)
+        super::companion_state::CompanionStateStore::open(crate::attribution::companion_state_path(
+            &data_dir,
+        ))
+        .map(Arc::new)
+        .map_err(crate::ipc::IpcError::internal)
     })
     .await
     .map_err(ipc_refusal)
@@ -12921,7 +13060,15 @@ async fn worktree_commit_route(
         Ok(store) => store,
         Err(response) => return response,
     };
-    match crate::ipc::worktree::commit_for_remote(state.workspace_registry.clone(), store, workspace_id, slug, request).await {
+    match crate::ipc::worktree::commit_for_remote(
+        state.workspace_registry.clone(),
+        store,
+        workspace_id,
+        slug,
+        request,
+    )
+    .await
+    {
         Ok(receipt) => ([(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response(),
         Err(error) => ipc_refusal(error),
     }
@@ -12944,7 +13091,15 @@ async fn worktree_push_route(
         Ok(store) => store,
         Err(response) => return response,
     };
-    match crate::ipc::worktree::push_for_remote(state.workspace_registry.clone(), store, workspace_id, slug, request).await {
+    match crate::ipc::worktree::push_for_remote(
+        state.workspace_registry.clone(),
+        store,
+        workspace_id,
+        slug,
+        request,
+    )
+    .await
+    {
         Ok(receipt) => ([(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response(),
         Err(error) => ipc_refusal(error),
     }
@@ -12996,9 +13151,11 @@ fn approval_receipt_store(
         Some(dir) => dir.clone(),
         None => ferryx_data_dir()?,
     };
-    Ok(Arc::new(super::approval_receipts::ApprovalReceiptStore::new(
-        dir.join(super::approval_receipts::APPROVAL_RECEIPTS_FILE),
-    )))
+    Ok(Arc::new(
+        super::approval_receipts::ApprovalReceiptStore::new(
+            dir.join(super::approval_receipts::APPROVAL_RECEIPTS_FILE),
+        ),
+    ))
 }
 
 /// The ledger one phone write route checks its caller's receipt against.
@@ -13088,7 +13245,10 @@ async fn approval_issue_route(
         }
         Ok(Err(error)) => {
             tracing::error!(%error, "approval receipt could not be recorded");
-            machine_error(StatusCode::SERVICE_UNAVAILABLE, "MACHINE_SERVICE_UNAVAILABLE")
+            machine_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "MACHINE_SERVICE_UNAVAILABLE",
+            )
         }
         Err(error) => ipc_refusal(error),
     }
@@ -13132,14 +13292,16 @@ async fn worktree_land_route(
         Ok(device) => device,
         Err(response) => return response,
     };
-    let (workspace_id, slug, request): (_, _, RemoteConfirmedWriteBody) = match worktree_write_target(body) {
-        Ok(target) => target,
-        Err(response) => return response,
-    };
-    let approvals = match phone_approvals(&state, device, super::approval_receipts::ApprovalOp::Land) {
-        Ok(approvals) => approvals,
-        Err(response) => return response,
-    };
+    let (workspace_id, slug, request): (_, _, RemoteConfirmedWriteBody) =
+        match worktree_write_target(body) {
+            Ok(target) => target,
+            Err(response) => return response,
+        };
+    let approvals =
+        match phone_approvals(&state, device, super::approval_receipts::ApprovalOp::Land) {
+            Ok(approvals) => approvals,
+            Err(response) => return response,
+        };
     let store = match companion_store().await {
         Ok(store) => store,
         Err(response) => return response,
@@ -13170,11 +13332,16 @@ async fn github_pr_create_route(
         Ok(device) => device,
         Err(response) => return response,
     };
-    let (workspace_id, slug, request): (_, _, RemotePrCreateBody) = match worktree_write_target(body) {
-        Ok(target) => target,
-        Err(response) => return response,
-    };
-    let approvals = match phone_approvals(&state, device, super::approval_receipts::ApprovalOp::PrCreate) {
+    let (workspace_id, slug, request): (_, _, RemotePrCreateBody) =
+        match worktree_write_target(body) {
+            Ok(target) => target,
+            Err(response) => return response,
+        };
+    let approvals = match phone_approvals(
+        &state,
+        device,
+        super::approval_receipts::ApprovalOp::PrCreate,
+    ) {
         Ok(approvals) => approvals,
         Err(response) => return response,
     };
@@ -13214,11 +13381,16 @@ async fn github_pr_merge_route(
         Ok(device) => device,
         Err(response) => return response,
     };
-    let (workspace_id, slug, request): (_, _, RemoteConfirmedWriteBody) = match worktree_write_target(body) {
-        Ok(target) => target,
-        Err(response) => return response,
-    };
-    let approvals = match phone_approvals(&state, device, super::approval_receipts::ApprovalOp::PrMerge) {
+    let (workspace_id, slug, request): (_, _, RemoteConfirmedWriteBody) =
+        match worktree_write_target(body) {
+            Ok(target) => target,
+            Err(response) => return response,
+        };
+    let approvals = match phone_approvals(
+        &state,
+        device,
+        super::approval_receipts::ApprovalOp::PrMerge,
+    ) {
         Ok(approvals) => approvals,
         Err(response) => return response,
     };
@@ -13261,7 +13433,10 @@ async fn agent_accounts_list_route(
     }
     let listed = crate::ipc::run_blocking(|| {
         let file = crate::agent_accounts::AgentAccountStore::from_env()?.load()?;
-        Ok(crate::ipc::agent_accounts::accounts_view(file, crate::agent_accounts::now_ms()))
+        Ok(crate::ipc::agent_accounts::accounts_view(
+            file,
+            crate::agent_accounts::now_ms(),
+        ))
     })
     .await;
     match listed {
@@ -13279,11 +13454,16 @@ async fn agent_account_toggle_route(
     if let Err(response) = machine_control_device(&state, &headers) {
         return response;
     }
-    let Ok(Json(AccountToggleBody { account_id, enabled })) = body else {
+    let Ok(Json(AccountToggleBody {
+        account_id,
+        enabled,
+    })) = body
+    else {
         return machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
     };
     let toggled = crate::ipc::run_blocking(move || {
-        Ok(crate::agent_accounts::AgentAccountStore::from_env()?.set_enabled(&account_id, enabled)?)
+        Ok(crate::agent_accounts::AgentAccountStore::from_env()?
+            .set_enabled(&account_id, enabled)?)
     })
     .await;
     match toggled {
@@ -13729,15 +13909,19 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route(
             "/api/v1/supervisor/peer/converse",
-            post(supervisor_api::peer::http_peer_converse).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-            )),
+            post(supervisor_api::peer::http_peer_converse).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                ),
+            ),
         )
         .route(
             "/api/v1/supervisor/peer/control",
-            post(supervisor_api::peer::http_peer_control).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-            )),
+            post(supervisor_api::peer::http_peer_control).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                ),
+            ),
         )
         .route(
             "/api/v1/workspace/projects",
@@ -13889,10 +14073,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/cloud/socket",
             get(super::cloud_socket::ws_socket_forward_handler),
         )
-        .route(
-            "/api/v1/exec/stream",
-            get(super::exec_api::ws_exec_handler),
-        )
+        .route("/api/v1/exec/stream", get(super::exec_api::ws_exec_handler))
         .route(
             "/api/v1/tunnel/tcp",
             get(super::tcp_forward::ws_tcp_forward_handler),
@@ -13930,8 +14111,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             post(session_scheduled_send_route)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
-        .route(super::device_logs::DEVICE_LOGS_PATH, post(device_logs_route))
-        .route("/api/v1/agent-history/search", get(agent_history_search_route))
+        .route(
+            super::device_logs::DEVICE_LOGS_PATH,
+            post(device_logs_route),
+        )
+        .route(
+            "/api/v1/agent-history/search",
+            get(agent_history_search_route),
+        )
         .route(
             "/api/v1/worktrees/commit",
             post(worktree_commit_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
@@ -14001,7 +14188,8 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         router = router.merge(super::web_login::web_login_router(
             super::web_login::WebLoginRouteState {
                 service: Arc::clone(service),
-                authority: Arc::clone(&state.auth_manager) as Arc<dyn super::web_login::WebLoginBearerAuthority>,
+                authority: Arc::clone(&state.auth_manager)
+                    as Arc<dyn super::web_login::WebLoginBearerAuthority>,
                 bound_port: state.config.read().port,
             },
         ));
@@ -14123,7 +14311,11 @@ fn web_session_cookie_device(
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .any(|value| value.split(';').any(|pair| pair.trim_start().starts_with(&cookie_prefix)));
+        .any(|value| {
+            value
+                .split(';')
+                .any(|pair| pair.trim_start().starts_with(&cookie_prefix))
+        });
     if !carries_cookie {
         return Ok(None);
     }
@@ -19426,7 +19618,9 @@ mod tests {
             .unwrap();
         });
 
-        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
+        let pin = state
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
         let (_token, device) = state
             .auth_manager
             .exchange_pairing_code(&pin, "Browser")
@@ -19456,11 +19650,19 @@ mod tests {
             .find(|value| value.starts_with(&session_prefix))
             .expect("port-named session cookie")
             .to_owned();
-        assert!(set_cookie.contains("HttpOnly"), "session cookie must be HttpOnly");
-        assert!(set_cookie.contains("SameSite=Strict"), "session cookie must be SameSite=Strict");
+        assert!(
+            set_cookie.contains("HttpOnly"),
+            "session cookie must be HttpOnly"
+        );
+        assert!(
+            set_cookie.contains("SameSite=Strict"),
+            "session cookie must be SameSite=Strict"
+        );
         let cookie = set_cookie.split(';').next().unwrap().to_owned();
         let session: serde_json::Value = exchanged.json().await.unwrap();
-        assert!(session["csrfToken"].as_str().is_some_and(|csrf| !csrf.is_empty()));
+        assert!(session["csrfToken"]
+            .as_str()
+            .is_some_and(|csrf| !csrf.is_empty()));
 
         let capabilities = |cookie: &str| {
             client
@@ -19508,7 +19710,10 @@ mod tests {
         assert_eq!(redeemed.id, device.id);
 
         let cookie_mint = client
-            .post(format!("{base}{}", crate::remote::web_login::WEB_LOGIN_TICKET_PATH))
+            .post(format!(
+                "{base}{}",
+                crate::remote::web_login::WEB_LOGIN_TICKET_PATH
+            ))
             .header(reqwest::header::COOKIE, &cookie)
             .header(reqwest::header::ORIGIN, &base)
             .header(crate::remote::web_login::CSRF_HEADER, &csrf)
@@ -19554,7 +19759,9 @@ mod tests {
         op: super::super::approval_receipts::ApprovalOp,
         receipt_id: &str,
     ) -> StatusCode {
-        let approvals = phone_approvals(state, device.clone(), op).ok().expect("approval ledger");
+        let approvals = phone_approvals(state, device.clone(), op)
+            .ok()
+            .expect("approval ledger");
         match crate::ipc::github_pr_write::authorize_write(
             &crate::ipc::github_pr_write::CallerOrigin::PhoneE2e {
                 approval_receipt_id: receipt_id.into(),
@@ -19601,10 +19808,20 @@ mod tests {
             .await
             .unwrap();
         });
-        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
-        let (token, device) = state.auth_manager.exchange_pairing_code(&pin, "Phone").unwrap();
-        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
-        let (_, other_device) = state.auth_manager.exchange_pairing_code(&pin, "Other").unwrap();
+        let pin = state
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
+        let (token, device) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "Phone")
+            .unwrap();
+        let pin = state
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
+        let (_, other_device) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "Other")
+            .unwrap();
         let digest = merge_confirmation().confirmation_digest;
 
         // No receipt and a forged one are refused before anything is issued.
@@ -19631,11 +19848,17 @@ mod tests {
             reqwest::StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            issue(Some(token.as_str()), "pr_merge", "not-a-digest").await.unwrap().status(),
+            issue(Some(token.as_str()), "pr_merge", "not-a-digest")
+                .await
+                .unwrap()
+                .status(),
             reqwest::StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            issue(Some(token.as_str()), "commit", &digest).await.unwrap().status(),
+            issue(Some(token.as_str()), "commit", &digest)
+                .await
+                .unwrap()
+                .status(),
             reqwest::StatusCode::BAD_REQUEST
         );
         let receipt = |response: reqwest::Response| async move {
@@ -19647,30 +19870,61 @@ mod tests {
         };
 
         // A fresh receipt approves its write once; the replay fails closed.
-        let issued = receipt(issue(Some(token.as_str()), "pr_merge", &digest).await.unwrap()).await;
-        assert_eq!(phone_merge_status(&state, &device, ApprovalOp::PrMerge, &issued), StatusCode::OK);
+        let issued = receipt(
+            issue(Some(token.as_str()), "pr_merge", &digest)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            phone_merge_status(&state, &device, ApprovalOp::PrMerge, &issued),
+            StatusCode::OK
+        );
         assert_eq!(
             phone_merge_status(&state, &device, ApprovalOp::PrMerge, &issued),
             StatusCode::FORBIDDEN
         );
 
         // The confirmation's own action name is accepted as the op.
-        let aliased = receipt(issue(Some(token.as_str()), "prMergeSquash", &digest).await.unwrap()).await;
-        assert_eq!(phone_merge_status(&state, &device, ApprovalOp::PrMerge, &aliased), StatusCode::OK);
+        let aliased = receipt(
+            issue(Some(token.as_str()), "prMergeSquash", &digest)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            phone_merge_status(&state, &device, ApprovalOp::PrMerge, &aliased),
+            StatusCode::OK
+        );
 
         // Another device, another op or another digest never redeems the receipt.
-        let stolen = receipt(issue(Some(token.as_str()), "pr_merge", &digest).await.unwrap()).await;
+        let stolen = receipt(
+            issue(Some(token.as_str()), "pr_merge", &digest)
+                .await
+                .unwrap(),
+        )
+        .await;
         assert_eq!(
             phone_merge_status(&state, &other_device, ApprovalOp::PrMerge, &stolen),
             StatusCode::FORBIDDEN
         );
-        let wrong_op = receipt(issue(Some(token.as_str()), "pr_merge", &digest).await.unwrap()).await;
+        let wrong_op = receipt(
+            issue(Some(token.as_str()), "pr_merge", &digest)
+                .await
+                .unwrap(),
+        )
+        .await;
         assert_eq!(
             phone_merge_status(&state, &device, ApprovalOp::Land, &wrong_op),
             StatusCode::FORBIDDEN
         );
         let other_digest = "f".repeat(64);
-        let wrong_digest = receipt(issue(Some(token.as_str()), "pr_merge", &other_digest).await.unwrap()).await;
+        let wrong_digest = receipt(
+            issue(Some(token.as_str()), "pr_merge", &other_digest)
+                .await
+                .unwrap(),
+        )
+        .await;
         assert_eq!(
             phone_merge_status(&state, &device, ApprovalOp::PrMerge, &wrong_digest),
             StatusCode::FORBIDDEN
@@ -19718,8 +19972,13 @@ mod tests {
             .unwrap();
         });
 
-        let pin = state.auth_manager.create_pairing_code(DevicePermission::Control);
-        let (_token, device) = state.auth_manager.exchange_pairing_code(&pin, "Browser").unwrap();
+        let pin = state
+            .auth_manager
+            .create_pairing_code(DevicePermission::Control);
+        let (_token, device) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "Browser")
+            .unwrap();
         let minted = service.mint_ticket(&device.id, addr.port()).unwrap();
         let base = format!("http://{addr}");
         let client = reqwest::Client::builder()
@@ -19748,7 +20007,10 @@ mod tests {
             .unwrap()
             .to_owned();
         let session: serde_json::Value = exchanged.json().await.unwrap();
-        let csrf = session["csrfToken"].as_str().expect("csrf token").to_owned();
+        let csrf = session["csrfToken"]
+            .as_str()
+            .expect("csrf token")
+            .to_owned();
 
         let post = |path: &str, body: serde_json::Value, with_csrf: bool| {
             let request = client
@@ -19756,11 +20018,19 @@ mod tests {
                 .header(reqwest::header::COOKIE, &cookie)
                 .header(reqwest::header::ORIGIN, &base)
                 .json(&body);
-            let request = if with_csrf { request.header(CSRF_HEADER, &csrf) } else { request };
+            let request = if with_csrf {
+                request.header(CSRF_HEADER, &csrf)
+            } else {
+                request
+            };
             request.send()
         };
         let socket_ticket = |target: &'static str| {
-            let ticket = post("/api/v1/socket-ticket", serde_json::json!({ "target": target }), true);
+            let ticket = post(
+                "/api/v1/socket-ticket",
+                serde_json::json!({ "target": target }),
+                true,
+            );
             async move {
                 let response = ticket.await.unwrap();
                 assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -19773,11 +20043,17 @@ mod tests {
         let digest = "a".repeat(64);
         let approval = serde_json::json!({ "op": "land", "targetDigest": digest });
         assert_eq!(
-            post("/api/v1/approvals/issue", approval.clone(), false).await.unwrap().status(),
+            post("/api/v1/approvals/issue", approval.clone(), false)
+                .await
+                .unwrap()
+                .status(),
             reqwest::StatusCode::FORBIDDEN
         );
         assert_eq!(
-            post("/api/v1/approvals/issue", approval, true).await.unwrap().status(),
+            post("/api/v1/approvals/issue", approval, true)
+                .await
+                .unwrap()
+                .status(),
             reqwest::StatusCode::OK
         );
 
@@ -19788,14 +20064,30 @@ mod tests {
             crate::remote::cloud_socket::SOCKET_FORWARD_TARGET,
         ] {
             let ticket = socket_ticket(target).await;
-            let redeemed = machine_socket_device(&state, &HeaderMap::new(), Some(ticket.as_str()), None, target)
-                .await
-                .expect("a browser-session ticket redeems as its live device");
+            let redeemed = machine_socket_device(
+                &state,
+                &HeaderMap::new(),
+                Some(ticket.as_str()),
+                None,
+                target,
+            )
+            .await
+            .expect("a browser-session ticket redeems as its live device");
             assert_eq!(redeemed.id, device.id, "{target}");
-            let replayed = machine_socket_device(&state, &HeaderMap::new(), Some(ticket.as_str()), None, target)
-                .await
-                .unwrap_err();
-            assert_eq!(replayed.0, StatusCode::UNAUTHORIZED, "{target} ticket replay");
+            let replayed = machine_socket_device(
+                &state,
+                &HeaderMap::new(),
+                Some(ticket.as_str()),
+                None,
+                target,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                replayed.0,
+                StatusCode::UNAUTHORIZED,
+                "{target} ticket replay"
+            );
         }
 
         let pending = socket_ticket(crate::remote::dag_api::DAG_SOCKET_TARGET).await;
@@ -19809,7 +20101,11 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(revoked.0, StatusCode::UNAUTHORIZED, "a revoked device's ticket fails closed");
+        assert_eq!(
+            revoked.0,
+            StatusCode::UNAUTHORIZED,
+            "a revoked device's ticket fails closed"
+        );
 
         server.abort();
     }

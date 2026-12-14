@@ -10,7 +10,10 @@ use serde_json::Value;
 use crate::error::{HubError, Result};
 
 pub const BUTTON_PREFIX: &str = "omon:btn:";
-const NOT_AUTHORIZED: (&str, &str) = ("이 버튼을 누를 권한이 없습니다.", "You are not allowed to press this button.");
+const NOT_AUTHORIZED: (&str, &str) = (
+    "이 버튼을 누를 권한이 없습니다.",
+    "You are not allowed to press this button.",
+);
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +177,10 @@ pub async fn run_button_clicks(
             .iter()
             .any(|id| id == user)
     {
-        return Err(HubError::message(crate::locale::text(NOT_AUTHORIZED.0, NOT_AUTHORIZED.1)));
+        return Err(HubError::message(crate::locale::text(
+            NOT_AUTHORIZED.0,
+            NOT_AUTHORIZED.1,
+        )));
     }
     let channel = payload
         .pointer("/channel/id")
@@ -361,7 +367,10 @@ mod tests {
         );
         crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
             assert_eq!(outcome_text("send", &outcome(true, "", "")), "Done.");
-            assert_eq!(outcome_text("bid", &outcome(false, "", "")), "⚠️ bid failed (exit 1)");
+            assert_eq!(
+                outcome_text("bid", &outcome(false, "", "")),
+                "⚠️ bid failed (exit 1)"
+            );
         });
         let long = outcome_text("send", &outcome(true, &"가".repeat(2000), ""));
         assert_eq!(long.chars().count(), MAX_REPLY_CHARS);

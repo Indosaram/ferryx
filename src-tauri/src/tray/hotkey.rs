@@ -45,8 +45,8 @@ struct SummonHotkeyState(Mutex<Option<Shortcut>>);
 /// True when the session is Wayland. `env` is injected so the check is testable.
 pub fn is_wayland_session(env: impl Fn(&str) -> Option<String>) -> bool {
     let wayland_display = env("WAYLAND_DISPLAY").is_some_and(|value| !value.trim().is_empty());
-    let session_is_wayland = env("XDG_SESSION_TYPE")
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("wayland"));
+    let session_is_wayland =
+        env("XDG_SESSION_TYPE").is_some_and(|value| value.trim().eq_ignore_ascii_case("wayland"));
     wayland_display || session_is_wayland
 }
 
@@ -75,7 +75,10 @@ fn classify_hotkey_message(accelerator: &str, message: &str) -> HotkeyRegistrati
         "HotKey already registered",
         "Unable to register hotkey: RegisterEventHotKey failed",
     ];
-    if CONFLICT_PREFIXES.iter().any(|prefix| message.starts_with(prefix)) {
+    if CONFLICT_PREFIXES
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
+    {
         HotkeyRegistrationStatus::Conflict {
             accelerator: accelerator.to_string(),
         }
@@ -129,7 +132,10 @@ pub fn apply_summon_hotkey<R: Runtime>(
         None => None,
         Some(Ok(parsed)) => Some(parsed),
         Some(Err(error)) => {
-            return HotkeyRegistrationStatus::unavailable(CODE_INVALID_ACCELERATOR, error.to_string())
+            return HotkeyRegistrationStatus::unavailable(
+                CODE_INVALID_ACCELERATOR,
+                error.to_string(),
+            )
         }
     };
     let Some(plugin) = app.try_state::<GlobalShortcut<R>>() else {
@@ -199,8 +205,14 @@ mod tests {
 
     #[test]
     fn wayland_is_detected_from_display_or_session_type() {
-        assert!(is_wayland_session(env_of(&[("WAYLAND_DISPLAY", "wayland-0")])));
-        assert!(is_wayland_session(env_of(&[("XDG_SESSION_TYPE", "Wayland")])));
+        assert!(is_wayland_session(env_of(&[(
+            "WAYLAND_DISPLAY",
+            "wayland-0"
+        )])));
+        assert!(is_wayland_session(env_of(&[(
+            "XDG_SESSION_TYPE",
+            "Wayland"
+        )])));
         assert!(!is_wayland_session(env_of(&[("XDG_SESSION_TYPE", "x11")])));
         assert!(!is_wayland_session(env_of(&[("WAYLAND_DISPLAY", "  ")])));
         assert!(!is_wayland_session(env_of(&[])));
@@ -214,7 +226,10 @@ mod tests {
             "Unable to register hotkey: RegisterEventHotKey failed for Space",
         ] {
             assert_eq!(
-                classify_register_error("CmdOrCtrl+Shift+Space", &Error::GlobalHotkey(message.into())),
+                classify_register_error(
+                    "CmdOrCtrl+Shift+Space",
+                    &Error::GlobalHotkey(message.into())
+                ),
                 HotkeyRegistrationStatus::Conflict {
                     accelerator: "CmdOrCtrl+Shift+Space".into()
                 }
@@ -237,10 +252,8 @@ mod tests {
             }
         );
 
-        let main_thread = classify_register_error(
-            "Alt+K",
-            &Error::RecvError(std::sync::mpsc::RecvError),
-        );
+        let main_thread =
+            classify_register_error("Alt+K", &Error::RecvError(std::sync::mpsc::RecvError));
         assert!(matches!(
             main_thread,
             HotkeyRegistrationStatus::Unavailable { ref code, .. } if code == CODE_MAIN_THREAD_UNAVAILABLE
@@ -256,7 +269,10 @@ mod tests {
     #[test]
     fn clearing_without_plugin_is_unbound() {
         let app = mock_app();
-        assert_eq!(apply_summon_hotkey(app.handle(), None), HotkeyRegistrationStatus::Unbound);
+        assert_eq!(
+            apply_summon_hotkey(app.handle(), None),
+            HotkeyRegistrationStatus::Unbound
+        );
         assert_eq!(
             apply_summon_hotkey(app.handle(), Some("   ")),
             HotkeyRegistrationStatus::Unbound

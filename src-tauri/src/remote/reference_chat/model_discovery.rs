@@ -292,7 +292,9 @@ pub fn parse_codex_model_list(stdout: &str) -> Result<DiscoveredModels, Discover
 
     for frame in &frames {
         let method = text(frame.get("method"));
-        if method.as_deref().is_some_and(|name| name != "model/list") && frame.get("result").is_none() {
+        if method.as_deref().is_some_and(|name| name != "model/list")
+            && frame.get("result").is_none()
+        {
             continue;
         }
         let id = rpc_id(frame.get("id"));
@@ -360,7 +362,10 @@ pub fn parse_grok_models(stdout: &str) -> Result<DiscoveredModels, DiscoveryErro
         return Err(DiscoveryError::Empty);
     }
     let lines: Vec<&str> = ndjson_lines(stdout).collect();
-    let Some(header_at) = lines.iter().position(|line| line.trim() == "Available models:") else {
+    let Some(header_at) = lines
+        .iter()
+        .position(|line| line.trim() == "Available models:")
+    else {
         return Err(DiscoveryError::MissingHeader);
     };
 
@@ -414,7 +419,9 @@ fn bounded(stdout: &str) -> Result<&str, DiscoveryError> {
 }
 
 fn ndjson_lines(stdout: &str) -> impl Iterator<Item = &str> {
-    stdout.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line))
+    stdout
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
 }
 
 fn text(value: Option<&Value>) -> Option<String> {
@@ -443,7 +450,10 @@ fn interpret_claude_response(response: &Value) -> Result<DiscoveredModels, Disco
     if subtype != Some("success") {
         return Err(DiscoveryError::Malformed);
     }
-    let Some(rows) = response.pointer("/response/models").and_then(Value::as_array) else {
+    let Some(rows) = response
+        .pointer("/response/models")
+        .and_then(Value::as_array)
+    else {
         return Err(DiscoveryError::Malformed);
     };
     let default_resolved = rows.iter().find_map(|row| {
@@ -527,7 +537,8 @@ pub fn claude_init_slash_commands(stdout: &str) -> Vec<DiscoveredSlashCommand> {
                 let Some(name) = text(obj.get("name")).or_else(|| text(obj.get("command"))) else {
                     continue;
                 };
-                let description = text(obj.get("description")).map(|value| truncate_chars(&value, 200));
+                let description =
+                    text(obj.get("description")).map(|value| truncate_chars(&value, 200));
                 (name, description)
             } else {
                 continue;
@@ -561,7 +572,11 @@ fn claude_efforts(obj: &serde_json::Map<String, Value>) -> Vec<String> {
     };
     let mut efforts = Vec::new();
     for level in levels {
-        let Some(effort) = level.as_str().map(str::trim).filter(|effort| !effort.is_empty()) else {
+        let Some(effort) = level
+            .as_str()
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty())
+        else {
             continue;
         };
         push_unique(&mut efforts, effort.to_string());
@@ -591,14 +606,20 @@ fn is_method_missing(error: Option<&Value>) -> bool {
     let message = if let Some(text) = error.as_str() {
         text.to_string()
     } else {
-        error.get("message").and_then(Value::as_str).unwrap_or("").to_string()
+        error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
     };
     if error.get("code").and_then(Value::as_i64) == Some(-32601) {
         return true;
     }
     let lower = message.to_ascii_lowercase();
     lower.contains("model/list")
-        && (lower.contains("unsupported") || lower.contains("not found") || lower.contains("unknown"))
+        && (lower.contains("unsupported")
+            || lower.contains("not found")
+            || lower.contains("unknown"))
 }
 
 fn codex_result_is_model_list(result: &Value) -> bool {
@@ -619,7 +640,11 @@ fn codex_result_is_model_list(result: &Value) -> bool {
     })
 }
 
-fn absorb_codex_rows(result: &Value, models: &mut Vec<DiscoveredModel>, current: &mut Option<String>) {
+fn absorb_codex_rows(
+    result: &Value,
+    models: &mut Vec<DiscoveredModel>,
+    current: &mut Option<String>,
+) {
     let Some(rows) = result.get("data").and_then(Value::as_array) else {
         return;
     };
@@ -723,7 +748,10 @@ fn version_match_at(id: &str, index: usize) -> Option<(usize, String)> {
         let stripped = rest.strip_prefix('/')?;
         ("/", stripped)
     };
-    let name_letters = after_delim.bytes().take_while(|byte| byte.is_ascii_alphabetic()).count();
+    let name_letters = after_delim
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphabetic())
+        .count();
     if name_letters == 0 || !after_delim.is_char_boundary(name_letters) {
         return None;
     }
@@ -769,7 +797,11 @@ fn take_dashed_version(text: &str) -> Option<(&str, &str)> {
 
 fn ascii_num_len(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_digit() && bytes[0] != b'0' && bytes[1].is_ascii_digit() {
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_digit()
+        && bytes[0] != b'0'
+        && bytes[1].is_ascii_digit()
+    {
         Some(2)
     } else if bytes.first().is_some_and(|byte| byte.is_ascii_digit()) {
         Some(1)
@@ -779,7 +811,9 @@ fn ascii_num_len(text: &str) -> Option<usize> {
 }
 
 fn is_date_version(version: &str) -> bool {
-    version.split('-').all(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit()))
+    version
+        .split('-')
+        .all(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn rewrite_context_suffix(id: &str) -> String {
@@ -962,11 +996,18 @@ mod tests {
         let parsed = parse_claude_list_models(&stdout).expect("list_models fixture");
         assert_eq!(parsed.current.as_deref(), Some("opus[1m]"));
         assert_eq!(
-            parsed.models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(),
+            parsed
+                .models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["opus[1m]", "sonnet", "haiku"]
         );
         assert_eq!(parsed.models[0].label, "Opus (1M context)");
-        assert_eq!(parsed.models[0].efforts, ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(
+            parsed.models[0].efforts,
+            ["low", "medium", "high", "xhigh", "max"]
+        );
         assert_eq!(parsed.models[2].efforts, Vec::<String>::new());
         assert!(
             parsed.slash_commands.is_empty(),
@@ -1004,12 +1045,18 @@ mod tests {
     #[test]
     fn claude_rejects_malformed_empty_oversize_and_old_cli() {
         assert_eq!(parse_claude_list_models(""), Err(DiscoveryError::Empty));
-        assert_eq!(parse_claude_list_models(" \n\t"), Err(DiscoveryError::Empty));
+        assert_eq!(
+            parse_claude_list_models(" \n\t"),
+            Err(DiscoveryError::Empty)
+        );
         assert_eq!(
             parse_claude_list_models(r#"{"type":"control_response""#),
             Err(DiscoveryError::Malformed)
         );
-        assert_eq!(parse_claude_list_models(&oversized()), Err(DiscoveryError::Oversized));
+        assert_eq!(
+            parse_claude_list_models(&oversized()),
+            Err(DiscoveryError::Oversized)
+        );
         assert_eq!(
             parse_claude_list_models(&"x".repeat(DISCOVERY_STDOUT_LIMIT)),
             Err(DiscoveryError::Malformed)
@@ -1017,14 +1064,18 @@ mod tests {
         let old = format!(
             r#"{{"type":"control_response","response":{{"subtype":"error","request_id":"{CLAUDE_LIST_MODELS_REQUEST_ID}","error":"Unsupported control request subtype: list_models"}}}}"#
         );
-        assert_eq!(parse_claude_list_models(&old), Err(DiscoveryError::UnsupportedVersion));
+        assert_eq!(
+            parse_claude_list_models(&old),
+            Err(DiscoveryError::UnsupportedVersion)
+        );
     }
 
     #[test]
     fn claude_ignores_effort_levels_without_support_and_duplicate_values() {
         let models = r#"[{"value":"haiku","displayName":"Haiku","supportedEffortLevels":["low","high"]},{"value":"sonnet","displayName":"Sonnet"},{"value":"sonnet","displayName":"Sonnet again"}]"#;
-        let parsed = parse_claude_list_models(&claude_response(CLAUDE_LIST_MODELS_REQUEST_ID, models))
-            .expect("deduped");
+        let parsed =
+            parse_claude_list_models(&claude_response(CLAUDE_LIST_MODELS_REQUEST_ID, models))
+                .expect("deduped");
         assert_eq!(parsed.models.len(), 2);
         assert_eq!(parsed.models[0].efforts, Vec::<String>::new());
     }
@@ -1053,7 +1104,10 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":8,"result":{"data":[{"id":"gpt-live","displayName":"GPT Live","isDefault":true}]}}"#,
             "\n",
         );
-        assert_eq!(parse_codex_model_list(stdout), Err(DiscoveryError::MismatchedRequest));
+        assert_eq!(
+            parse_codex_model_list(stdout),
+            Err(DiscoveryError::MismatchedRequest)
+        );
 
         let missing = concat!(
             r#"{"jsonrpc":"2.0","id":7,"method":"model/list","params":{}}"#,
@@ -1061,18 +1115,27 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"Method not found: model/list"}}"#,
             "\n",
         );
-        assert_eq!(parse_codex_model_list(missing), Err(DiscoveryError::UnsupportedVersion));
+        assert_eq!(
+            parse_codex_model_list(missing),
+            Err(DiscoveryError::UnsupportedVersion)
+        );
     }
 
     #[test]
     fn codex_rejects_malformed_empty_and_oversize() {
         assert_eq!(parse_codex_model_list(""), Err(DiscoveryError::Empty));
-        assert_eq!(parse_codex_model_list("{not json"), Err(DiscoveryError::Malformed));
+        assert_eq!(
+            parse_codex_model_list("{not json"),
+            Err(DiscoveryError::Malformed)
+        );
         assert_eq!(
             parse_codex_model_list(r#"{"jsonrpc":"2.0","id":1,"result":{"data":[]}}"#),
             Err(DiscoveryError::Empty)
         );
-        assert_eq!(parse_codex_model_list(&oversized()), Err(DiscoveryError::Oversized));
+        assert_eq!(
+            parse_codex_model_list(&oversized()),
+            Err(DiscoveryError::Oversized)
+        );
     }
 
     #[test]
@@ -1098,20 +1161,29 @@ mod tests {
             Err(DiscoveryError::MissingHeader)
         );
         assert_eq!(parse_grok_models(""), Err(DiscoveryError::Empty));
-        assert_eq!(parse_grok_models(&oversized()), Err(DiscoveryError::Oversized));
-        assert_eq!(parse_grok_models("Available models:\n"), Err(DiscoveryError::Empty));
+        assert_eq!(
+            parse_grok_models(&oversized()),
+            Err(DiscoveryError::Oversized)
+        );
+        assert_eq!(
+            parse_grok_models("Available models:\n"),
+            Err(DiscoveryError::Empty)
+        );
 
-        let unmarked = parse_grok_models("Available models:\r\n  * grok-4.5\r\n  * grok-build (beta)\r\n")
-            .expect("unmarked");
+        let unmarked =
+            parse_grok_models("Available models:\r\n  * grok-4.5\r\n  * grok-build (beta)\r\n")
+                .expect("unmarked");
         assert_eq!(unmarked.current, None);
         assert_eq!(unmarked.models[1].id, "grok-build");
 
-        let repeated = parse_grok_models("Available models:\n  * grok-4.5\n  * grok-4.5 (default)\n")
-            .expect("repeated marker");
+        let repeated =
+            parse_grok_models("Available models:\n  * grok-4.5\n  * grok-4.5 (default)\n")
+                .expect("repeated marker");
         assert_eq!(repeated.models.len(), 1);
         assert_eq!(repeated.current.as_deref(), Some("grok-4.5"));
 
-        let dated = parse_grok_models("Available models:\n  * grok-4.5-fast-2026.07.19\n").expect("dated");
+        let dated =
+            parse_grok_models("Available models:\n  * grok-4.5-fast-2026.07.19\n").expect("dated");
         assert_eq!(dated.models[0].label, "Grok 4.5 Fast 2026.07.19");
     }
 
@@ -1128,7 +1200,10 @@ mod tests {
         assert_eq!(
             parsed.slash_commands,
             vec![
-                DiscoveredSlashCommand { name: "compact".into(), description: None },
+                DiscoveredSlashCommand {
+                    name: "compact".into(),
+                    description: None
+                },
                 DiscoveredSlashCommand {
                     name: "review".into(),
                     description: Some("Review the diff".into()),
@@ -1152,9 +1227,15 @@ mod tests {
         assert_eq!(maho.models[0].id, "mahoquot/claude-opus-5-5");
         assert_eq!(maho.models[0].efforts.len(), 7);
         assert_eq!(maho.models[1].id, "openai/gpt-5");
-        assert_eq!(parse_maho_list_models("No models available. Run mhc auth login.\n"), Err(DiscoveryError::Empty));
+        assert_eq!(
+            parse_maho_list_models("No models available. Run mhc auth login.\n"),
+            Err(DiscoveryError::Empty)
+        );
         assert_eq!(parse_maho_list_models(""), Err(DiscoveryError::Empty));
-        assert_eq!(parse_maho_list_models(&oversized()), Err(DiscoveryError::Oversized));
+        assert_eq!(
+            parse_maho_list_models(&oversized()),
+            Err(DiscoveryError::Oversized)
+        );
 
         let oc_out = "anthropic/claude-sonnet-4\nopenai/gpt-5\nnot-a-model-header\n";
         let oc = parse_opencode_models(oc_out).expect("opencode models");
@@ -1162,6 +1243,9 @@ mod tests {
         assert_eq!(oc.models[0].id, "anthropic/claude-sonnet-4");
         assert_eq!(oc.models[1].id, "openai/gpt-5");
         assert_eq!(parse_opencode_models(""), Err(DiscoveryError::Empty));
-        assert_eq!(parse_opencode_models(&oversized()), Err(DiscoveryError::Oversized));
+        assert_eq!(
+            parse_opencode_models(&oversized()),
+            Err(DiscoveryError::Oversized)
+        );
     }
 }

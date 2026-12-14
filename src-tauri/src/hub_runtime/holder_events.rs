@@ -30,7 +30,9 @@ use super::holder_link::{self, Holder};
 use super::holder_refs::HolderNames;
 use crate::paired_host::client::{MachineClient, PairedEventsStream};
 use crate::paired_host::service::PairedHostService;
-use crate::remote::server::agent_control_service::{SUPERVISOR_CHANGED_EVENT, SUPERVISOR_CHANGED_MACHINE_EVENT};
+use crate::remote::server::agent_control_service::{
+    SUPERVISOR_CHANGED_EVENT, SUPERVISOR_CHANGED_MACHINE_EVENT,
+};
 
 /// The first reconnect delay, and the delay after a socket that opened and later closed.
 pub(crate) const BACKOFF_FIRST: Duration = Duration::from_secs(1);
@@ -67,7 +69,10 @@ pub(crate) type DesktopSink = dyn Fn(&'static str, Value) + Send + Sync;
 pub(crate) async fn relay_holder_events(service: PairedHostService, desktop: Arc<DesktopSink>) {
     let (holders_tx, holders) = watch::channel(None);
     let source = PairedEvents(service);
-    tokio::join!(follow_lease_holder(holders_tx), relay(holders, &source, &*desktop));
+    tokio::join!(
+        follow_lease_holder(holders_tx),
+        relay(holders, &source, &*desktop)
+    );
 }
 
 /// The holder this standby follows, from the lease client's role (the role [`super::standby_holder`]
@@ -85,7 +90,10 @@ async fn follow_lease_holder(holders: watch::Sender<Option<Holder>>) {
         first.await;
     }
     let own_machine_id = super::lease_machine_id().await;
-    let clients = LeaseClients { current: || super::lease_handle().map(|handle| handle.subscribe()), installed };
+    let clients = LeaseClients {
+        current: || super::lease_handle().map(|handle| handle.subscribe()),
+        installed,
+    };
     follow_roles(&holders, &own_machine_id, &clients).await;
 }
 
@@ -97,8 +105,11 @@ pub(crate) struct LeaseClients<'a, F> {
 
 /// Publishes the holder each lease client's role names. A client whose role sender ended
 /// leaves no holder (nothing is relayed for a role nobody reports) until the next is installed.
-pub(crate) async fn follow_roles<F>(holders: &watch::Sender<Option<Holder>>, own_machine_id: &str, clients: &LeaseClients<'_, F>)
-where
+pub(crate) async fn follow_roles<F>(
+    holders: &watch::Sender<Option<Holder>>,
+    own_machine_id: &str,
+    clients: &LeaseClients<'_, F>,
+) where
     F: Fn() -> Option<watch::Receiver<crate::daemon::supervisor_lease_role::Role>>,
 {
     let publish = |holder: Option<Holder>| {
@@ -145,7 +156,11 @@ where
 
 /// Follows `holders` and relays the socket `source` opens for each to `desktop`, until the
 /// holder sender is gone.
-pub(crate) async fn relay(mut holders: watch::Receiver<Option<Holder>>, source: &dyn HolderEventSource, desktop: &DesktopSink) {
+pub(crate) async fn relay(
+    mut holders: watch::Receiver<Option<Holder>>,
+    source: &dyn HolderEventSource,
+    desktop: &DesktopSink,
+) {
     let mut backoff = BACKOFF_FIRST;
     // Whether the desktop was already told this holder cannot be reached: said once per outage.
     let mut told_unreachable = false;
@@ -174,7 +189,10 @@ pub(crate) async fn relay(mut holders: watch::Receiver<Option<Holder>>, source: 
             Ok(events) => {
                 backoff = BACKOFF_FIRST;
                 told_unreachable = false;
-                desktop(SUPERVISOR_PANEL_EVENT, json!({ "type": "panel.resync", "reason": "holderConnected" }));
+                desktop(
+                    SUPERVISOR_PANEL_EVENT,
+                    json!({ "type": "panel.resync", "reason": "holderConnected" }),
+                );
                 // A holder change drops the socket (and its frames) before anything else is relayed.
                 tokio::select! { biased;
                     changed = holders.changed() => {
@@ -190,7 +208,10 @@ pub(crate) async fn relay(mut holders: watch::Receiver<Option<Holder>>, source: 
                 tracing::debug!(code = %failure.code, "holder events socket not opened");
                 if !told_unreachable {
                     told_unreachable = true;
-                    desktop(SUPERVISOR_PANEL_EVENT, json!({ "type": "panel.resync", "reason": "holderUnreachable" }));
+                    desktop(
+                        SUPERVISOR_PANEL_EVENT,
+                        json!({ "type": "panel.resync", "reason": "holderUnreachable" }),
+                    );
                 }
             }
         }
@@ -235,7 +256,10 @@ pub(crate) fn relayed(names: &HolderNames, frame: &str) -> Option<(&'static str,
     let mut value: Value = serde_json::from_str(frame).ok()?;
     let kind = value.get("type").and_then(Value::as_str)?.to_owned();
     if kind == SUPERVISOR_CHANGED_MACHINE_EVENT {
-        let mut payload = value.get_mut("payload").map(Value::take).unwrap_or(Value::Null);
+        let mut payload = value
+            .get_mut("payload")
+            .map(Value::take)
+            .unwrap_or(Value::Null);
         names.localize(&mut payload);
         return Some((SUPERVISOR_CHANGED_EVENT, payload));
     }
@@ -257,7 +281,8 @@ pub(crate) fn relayed(names: &HolderNames, frame: &str) -> Option<(&'static str,
 /// panes by ([`crate::remote::reference_chat::files::reference_host_id`]), or `local`, the name
 /// [`HolderNames::localize`] gives it.
 fn is_own_host(host: &str) -> bool {
-    host == ferryx_hub::agent_control::LOCAL_HOST_ID || host == crate::remote::reference_chat::files::reference_host_id()
+    host == ferryx_hub::agent_control::LOCAL_HOST_ID
+        || host == crate::remote::reference_chat::files::reference_host_id()
 }
 
 /// The holder's events socket over this daemon's paired-host service. The names come from a
@@ -268,40 +293,55 @@ struct PairedEvents(PairedHostService);
 impl HolderEventSource for PairedEvents {
     async fn open(&self, holder: &Holder) -> Result<HolderEvents, RequestFailure> {
         let hosts = holder_link::ServicePairedHosts(self.0.clone());
-        let route =
-            HolderRoute { link: &holder_link::LINK, holder, hosts: &hosts, account: &holder_link::AccountService };
+        let route = HolderRoute {
+            link: &holder_link::LINK,
+            holder,
+            hosts: &hosts,
+            account: &holder_link::AccountService,
+        };
         let names = read_holder_snapshot(&route).await?.names;
         let host = holder_link::LINK
             .holder_host(holder, &hosts, &holder_link::AccountService)
             .await
-            .ok_or_else(|| ferryx_hub::holder::standby_failure(holder.machine_id.as_deref(), holder.label.as_deref()))?;
+            .ok_or_else(|| {
+                ferryx_hub::holder::standby_failure(
+                    holder.machine_id.as_deref(),
+                    holder.label.as_deref(),
+                )
+            })?;
         let PairedEventsStream { socket, lease } = MachineClient::new()
             .open_supervisor_events(&self.0, host.host_id, host.generation)
             .await
             .map_err(|error| holder_link::failure_of(error, holder, false))?;
         let (sink, stream) = socket.split();
-        let ping = tokio::time::interval_at(tokio::time::Instant::now() + HOLDER_EVENTS_PING, HOLDER_EVENTS_PING);
+        let ping = tokio::time::interval_at(
+            tokio::time::Instant::now() + HOLDER_EVENTS_PING,
+            HOLDER_EVENTS_PING,
+        );
         // The lease rides with the stream, keeping it bound to the generation that opened it.
-        let frames = futures_util::stream::unfold((sink, stream, ping, lease), |(mut sink, mut stream, mut ping, lease)| async move {
-            use tokio_tungstenite::tungstenite::Message;
-            loop {
-                tokio::select! {
-                    _ = ping.tick() => {
-                        if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
-                            return None;
+        let frames = futures_util::stream::unfold(
+            (sink, stream, ping, lease),
+            |(mut sink, mut stream, mut ping, lease)| async move {
+                use tokio_tungstenite::tungstenite::Message;
+                loop {
+                    tokio::select! {
+                        _ = ping.tick() => {
+                            if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                return None;
+                            }
+                        }
+                        message = stream.next() => {
+                            let item = match message? {
+                                Ok(Message::Text(text)) => Some(text.as_str().to_owned()),
+                                Ok(Message::Close(_)) | Err(_) => return None,
+                                Ok(_) => None,
+                            };
+                            return Some((item, (sink, stream, ping, lease)));
                         }
                     }
-                    message = stream.next() => {
-                        let item = match message? {
-                            Ok(Message::Text(text)) => Some(text.as_str().to_owned()),
-                            Ok(Message::Close(_)) | Err(_) => return None,
-                            Ok(_) => None,
-                        };
-                        return Some((item, (sink, stream, ping, lease)));
-                    }
                 }
-            }
-        })
+            },
+        )
         .boxed();
         Ok(HolderEvents { names, frames })
     }

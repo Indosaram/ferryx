@@ -318,8 +318,13 @@ fn build_tray_icon<R: Runtime>(
     icon: Image<'static>,
 ) -> tauri::Result<TrayHandles<R>> {
     let toggle = MenuItem::with_id(app, MENU_TOGGLE_ID, "Show/Hide Ferryx", true, None::<&str>)?;
-    let attention_item =
-        MenuItem::with_id(app, MENU_ATTENTION_ID, attention_label(0), false, None::<&str>)?;
+    let attention_item = MenuItem::with_id(
+        app,
+        MENU_ATTENTION_ID,
+        attention_label(0),
+        false,
+        None::<&str>,
+    )?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, MENU_QUIT_ID, "Quit Ferryx", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&toggle, &attention_item, &separator, &quit])?;
@@ -460,7 +465,10 @@ mod tests {
 
         let updated = set_attention_count(app.handle(), 9);
         assert!(!updated.supported);
-        assert_eq!(updated.reason.as_deref(), Some(REASON_LINUX_INDICATOR_UNAVAILABLE));
+        assert_eq!(
+            updated.reason.as_deref(),
+            Some(REASON_LINUX_INDICATOR_UNAVAILABLE)
+        );
         assert_eq!(updated.count, 9);
     }
 
@@ -470,7 +478,10 @@ mod tests {
         controller(app.handle()).mark_unavailable(REASON_LINUX_INDICATOR_UNAVAILABLE);
         // No OS tray is touched: the decided backend is returned as is.
         let status = install(app.handle());
-        assert_eq!(status.reason.as_deref(), Some(REASON_LINUX_INDICATOR_UNAVAILABLE));
+        assert_eq!(
+            status.reason.as_deref(),
+            Some(REASON_LINUX_INDICATOR_UNAVAILABLE)
+        );
         assert_eq!(install(app.handle()), status);
     }
 

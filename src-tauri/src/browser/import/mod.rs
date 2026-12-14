@@ -29,7 +29,12 @@ pub enum ImportDataType {
 }
 
 impl ImportDataType {
-    pub const ALL: [Self; 4] = [Self::Bookmarks, Self::History, Self::Cookies, Self::Passwords];
+    pub const ALL: [Self; 4] = [
+        Self::Bookmarks,
+        Self::History,
+        Self::Cookies,
+        Self::Passwords,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -144,7 +149,10 @@ pub struct ImportReport {
 
 impl ImportTypeError {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
-        Self { code: code.to_string(), message: message.into() }
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+        }
     }
 
     pub fn from_import(error: &ImportError) -> Self {

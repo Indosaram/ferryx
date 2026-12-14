@@ -238,10 +238,7 @@ where
 }
 
 #[cfg(test)]
-fn apply_ndjson_line(
-    broker: &RemoteVaultBroker,
-    raw_line: &[u8],
-) -> Result<(), RemoteLeaseError> {
+fn apply_ndjson_line(broker: &RemoteVaultBroker, raw_line: &[u8]) -> Result<(), RemoteLeaseError> {
     let trimmed = raw_line.trim_ascii();
     if trimmed.is_empty() {
         return Ok(());

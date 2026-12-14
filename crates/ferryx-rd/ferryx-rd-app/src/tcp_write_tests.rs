@@ -170,7 +170,9 @@ fn coalesced_samples_share_one_input_datagram() {
     let (header, payload) = cipher.open_datagram(&buffer[..length]).unwrap();
     assert_eq!(header.packet_type, PacketType::InputBatch);
     assert_eq!(
-        ferryx_rd_proto::InputBatch::decode(&payload).unwrap().samples,
+        ferryx_rd_proto::InputBatch::decode(&payload)
+            .unwrap()
+            .samples,
         events
     );
     _udp.set_nonblocking(true).unwrap();
@@ -190,8 +192,10 @@ fn oversized_coalesced_group_is_split_at_mtu_with_reliable_checkpoint() {
     } = fixture_with_capabilities(
         Capabilities::AUTHENTICATED_UDP_REGISTRATION | Capabilities::UDP_INPUT,
     );
-    let events =
-        vec![input(ferryx_rd_proto::InputEventType::MouseMove); ferryx_rd_proto::MAX_INPUT_SAMPLES + 1];
+    let events = vec![
+        input(ferryx_rd_proto::InputEventType::MouseMove);
+        ferryx_rd_proto::MAX_INPUT_SAMPLES + 1
+    ];
     session.send_inputs(&events).unwrap();
     let mut buffer = [0; 2048];
     let salt = session.state.lock().unwrap().session_salt.unwrap();

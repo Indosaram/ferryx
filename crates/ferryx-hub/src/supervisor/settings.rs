@@ -169,6 +169,9 @@ mod tests {
         assert_eq!(load(&pool).await.unwrap(), saved);
         set_remove_all(&pool, true).await.unwrap();
         let after = load(&pool).await.unwrap();
-        assert!(after.remove_all && after.enabled, "the two switches are independent");
+        assert!(
+            after.remove_all && after.enabled,
+            "the two switches are independent"
+        );
     }
 }

@@ -77,7 +77,8 @@ impl CatalogRow {
 
     /// The instant this machine goes idle (stops earning its keep without being used).
     pub fn idle_deadline(&self) -> i64 {
-        self.last_used_at.saturating_add(seconds_to_ms(self.ttl_seconds))
+        self.last_used_at
+            .saturating_add(seconds_to_ms(self.ttl_seconds))
     }
 
     /// Idle past its window: the sweep stops it.
@@ -106,7 +107,10 @@ fn current_version() -> u32 {
 
 impl Default for Catalog {
     fn default() -> Self {
-        Self { version: CATALOG_VERSION, rows: Vec::new() }
+        Self {
+            version: CATALOG_VERSION,
+            rows: Vec::new(),
+        }
     }
 }
 
@@ -124,7 +128,11 @@ impl Catalog {
 
     /// Insert or replace by name. Returns the row as stored.
     pub fn upsert(&mut self, row: CatalogRow) -> CatalogRow {
-        match self.rows.iter_mut().find(|existing| existing.name == row.name) {
+        match self
+            .rows
+            .iter_mut()
+            .find(|existing| existing.name == row.name)
+        {
             Some(existing) => *existing = row.clone(),
             None => self.rows.push(row.clone()),
         }
@@ -174,7 +182,10 @@ impl CatalogStore {
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .ok_or_else(|| {
-                IpcError::new(IpcErrorCode::IoError, "cannot resolve the home directory for the cloud catalog")
+                IpcError::new(
+                    IpcErrorCode::IoError,
+                    "cannot resolve the home directory for the cloud catalog",
+                )
             })?;
         Ok(Self::at(location_in(Path::new(&home))))
     }
@@ -240,7 +251,10 @@ fn read_catalog(path: &Path) -> Result<Catalog, IpcError> {
 
 fn write_catalog(path: &Path, catalog: &Catalog) -> Result<(), IpcError> {
     let bytes = serde_json::to_vec_pretty(catalog).map_err(|error| {
-        IpcError::new(IpcErrorCode::ParseError, format!("cannot serialize the cloud catalog: {error}"))
+        IpcError::new(
+            IpcErrorCode::ParseError,
+            format!("cannot serialize the cloud catalog: {error}"),
+        )
     })?;
     write_private_atomically(path, &bytes).map_err(|error| {
         IpcError::new(
@@ -258,9 +272,15 @@ fn write_catalog(path: &Path, catalog: &Catalog) -> Result<(), IpcError> {
 fn write_private_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the catalog path has no parent directory")
-    })?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the catalog path has no parent directory",
+            )
+        })?;
     std::fs::create_dir_all(parent)?;
     // `~/.ferryx` holds the daemon's secrets and this catalog; only this user may traverse it.
     let _ = restrict(parent, 0o700);
@@ -336,11 +356,17 @@ mod tests {
     #[tokio::test]
     async fn a_missing_file_loads_as_an_empty_catalog() {
         let dir = tempfile::tempdir().unwrap();
-        let catalog = store_in(&dir).load().await.expect("a missing catalog is empty");
+        let catalog = store_in(&dir)
+            .load()
+            .await
+            .expect("a missing catalog is empty");
         assert_eq!(catalog.version, CATALOG_VERSION);
         assert!(catalog.rows.is_empty());
         assert!(!catalog.has_live());
-        assert!(!store_in(&dir).path().exists(), "loading must not create the file");
+        assert!(
+            !store_in(&dir).path().exists(),
+            "loading must not create the file"
+        );
     }
 
     #[tokio::test]
@@ -358,7 +384,12 @@ mod tests {
         let loaded = store.load().await.expect("load");
         assert_eq!(loaded, catalog);
         assert_eq!(loaded.row("fx-a"), Some(&first));
-        assert_eq!(loaded.row_for_sandbox("fake-fx-b").map(|row| row.name.as_str()), Some("fx-b"));
+        assert_eq!(
+            loaded
+                .row_for_sandbox("fake-fx-b")
+                .map(|row| row.name.as_str()),
+            Some("fx-b")
+        );
     }
 
     #[tokio::test]
@@ -375,8 +406,20 @@ mod tests {
         catalog.upsert(row("fx-a", SandboxState::Ready));
         store.save(&catalog).await.expect("save");
 
-        assert_eq!(mode_of(store.path()), 0o600, "the catalog must be owner-only after a write");
-        assert_eq!(store.load().await.expect("reload").row("fx-a").map(|row| row.name.clone()), Some("fx-a".to_string()));
+        assert_eq!(
+            mode_of(store.path()),
+            0o600,
+            "the catalog must be owner-only after a write"
+        );
+        assert_eq!(
+            store
+                .load()
+                .await
+                .expect("reload")
+                .row("fx-a")
+                .map(|row| row.name.clone()),
+            Some("fx-a".to_string())
+        );
     }
 
     #[tokio::test]
@@ -386,9 +429,16 @@ mod tests {
         std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
         std::fs::write(store.path(), b"{not json").unwrap();
 
-        let error = store.load().await.expect_err("a corrupt catalog must not read as empty");
+        let error = store
+            .load()
+            .await
+            .expect_err("a corrupt catalog must not read as empty");
         assert_eq!(error.code, IpcErrorCode::ParseError);
-        assert_eq!(std::fs::read(store.path()).unwrap(), b"{not json", "the file is never clobbered");
+        assert_eq!(
+            std::fs::read(store.path()).unwrap(),
+            b"{not json",
+            "the file is never clobbered"
+        );
     }
 
     #[tokio::test]
@@ -396,7 +446,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = store_in(&dir);
         std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
-        std::fs::write(store.path(), format!("{{\"version\":{},\"rows\":[]}}", CATALOG_VERSION + 1)).unwrap();
+        std::fs::write(
+            store.path(),
+            format!("{{\"version\":{},\"rows\":[]}}", CATALOG_VERSION + 1),
+        )
+        .unwrap();
 
         let error = store.load().await.expect_err("a newer schema is refused");
         assert_eq!(error.code, IpcErrorCode::ParseError);
@@ -427,7 +481,14 @@ mod tests {
         let mut catalog = Catalog::default();
         catalog.upsert(row("fx-z", SandboxState::Ready));
         catalog.upsert(row("fx-a", SandboxState::Ready));
-        assert_eq!(catalog.rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), vec!["fx-a", "fx-z"]);
+        assert_eq!(
+            catalog
+                .rows
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fx-a", "fx-z"]
+        );
 
         let mut replacement = row("fx-a", SandboxState::Stopped);
         replacement.last_used_at += 1_000;
@@ -443,9 +504,22 @@ mod tests {
     async fn no_row_carries_a_credential() {
         let mut catalog = Catalog::default();
         catalog.upsert(row("fx-a", SandboxState::Ready));
-        let json = serde_json::to_string_pretty(&catalog).unwrap().to_lowercase();
-        for forbidden in ["token", "secret", "api_key", "apikey", "authorization", "password", "private_key"] {
-            assert!(!json.contains(forbidden), "the catalog must never carry {forbidden}: {json}");
+        let json = serde_json::to_string_pretty(&catalog)
+            .unwrap()
+            .to_lowercase();
+        for forbidden in [
+            "token",
+            "secret",
+            "api_key",
+            "apikey",
+            "authorization",
+            "password",
+            "private_key",
+        ] {
+            assert!(
+                !json.contains(forbidden),
+                "the catalog must never carry {forbidden}: {json}"
+            );
         }
     }
 

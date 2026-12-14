@@ -29,7 +29,15 @@ pub struct ResizeLease {
 impl ResizeLease {
     pub fn new(cols: u16, rows: u16) -> Self {
         let (cols, rows) = normalize_size(cols, rows);
-        ResizeLease { applied: Applied { epoch: 0, seq: 0, cols, rows }, ..Default::default() }
+        ResizeLease {
+            applied: Applied {
+                epoch: 0,
+                seq: 0,
+                cols,
+                rows,
+            },
+            ..Default::default()
+        }
     }
 
     pub fn current(&self) -> (u64, Option<Holder>) {
@@ -77,18 +85,36 @@ impl ResizeLease {
         if self.holder.is_some_and(|h| h != who) && !self.revokees.contains(&who) {
             self.revokees.push(who);
         }
-        (false, if self.holder.is_some() { self.epoch } else { 0 }, self.applied)
+        (
+            false,
+            if self.holder.is_some() { self.epoch } else { 0 },
+            self.applied,
+        )
     }
 
-    pub fn resize(&mut self, who: Holder, epoch: u64, seq: u64, cols: u16, rows: u16) -> Result<Applied, ResizeError> {
+    pub fn resize(
+        &mut self,
+        who: Holder,
+        epoch: u64,
+        seq: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Applied, ResizeError> {
         if epoch != self.epoch || self.holder != Some(who) {
-            return Err(ResizeError::StaleLease { current_epoch: if self.holder.is_some() { self.epoch } else { 0 } });
+            return Err(ResizeError::StaleLease {
+                current_epoch: if self.holder.is_some() { self.epoch } else { 0 },
+            });
         }
         if (epoch, seq) <= (self.applied.epoch, self.applied.seq) {
             return Err(ResizeError::StaleResize(self.applied));
         }
         let (cols, rows) = normalize_size(cols, rows);
-        self.applied = Applied { epoch, seq, cols, rows };
+        self.applied = Applied {
+            epoch,
+            seq,
+            cols,
+            rows,
+        };
         Ok(self.applied)
     }
 }

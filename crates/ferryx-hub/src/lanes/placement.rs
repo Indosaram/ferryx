@@ -159,7 +159,8 @@ impl Default for SeatReservationLedger {
     }
 }
 
-static LEDGER: LazyLock<Arc<SeatReservationLedger>> = LazyLock::new(|| Arc::new(SeatReservationLedger::default()));
+static LEDGER: LazyLock<Arc<SeatReservationLedger>> =
+    LazyLock::new(|| Arc::new(SeatReservationLedger::default()));
 
 /// The hub's one ledger: every placement on this machine reserves against it.
 pub fn seat_ledger() -> Arc<SeatReservationLedger> {
@@ -176,7 +177,10 @@ pub struct Candidate {
 
 impl SeatReservationLedger {
     pub fn with_ttl(ttl: Duration) -> Self {
-        Self { held: Mutex::new((0, HashMap::new())), ttl }
+        Self {
+            held: Mutex::new((0, HashMap::new())),
+            ttl,
+        }
     }
 
     fn live(reservations: &mut Vec<Reservation>, now: Instant) -> u32 {
@@ -187,7 +191,9 @@ impl SeatReservationLedger {
     /// Live reservations on `host`.
     pub fn reserved(&self, host: &str) -> u32 {
         let mut held = self.held.lock().expect("seat ledger");
-        held.1.get_mut(host).map_or(0, |reservations| Self::live(reservations, Instant::now()))
+        held.1
+            .get_mut(host)
+            .map_or(0, |reservations| Self::live(reservations, Instant::now()))
     }
 
     /// Scores every candidate with its reserved seats counted as working, reserves one seat on
@@ -208,8 +214,16 @@ impl SeatReservationLedger {
                 .get_mut(&candidate.host)
                 .map_or(0, |reservations| Self::live(reservations, now));
             let working = candidate.working_agents.saturating_add(reserved);
-            match score(&candidate.sample, working, candidate.sample.held_cores, now_ms, disk_free_min_gb) {
-                Ok(value) if best.is_none_or(|(_, top)| value > top) => best = Some((candidate, value)),
+            match score(
+                &candidate.sample,
+                working,
+                candidate.sample.held_cores,
+                now_ms,
+                disk_free_min_gb,
+            ) {
+                Ok(value) if best.is_none_or(|(_, top)| value > top) => {
+                    best = Some((candidate, value))
+                }
                 Ok(_) => {}
                 Err(reason) => rejected.push((candidate.host.clone(), reason)),
             }
@@ -222,9 +236,16 @@ impl SeatReservationLedger {
         held.1
             .entry(winner.host.clone())
             .or_default()
-            .push(Reservation { id, expires_at: now + self.ttl });
-        let reservation =
-            SeatReservation { ledger: Arc::clone(self), host: winner.host.clone(), id, score: top_score };
+            .push(Reservation {
+                id,
+                expires_at: now + self.ttl,
+            });
+        let reservation = SeatReservation {
+            ledger: Arc::clone(self),
+            host: winner.host.clone(),
+            id,
+            score: top_score,
+        };
         (Some(reservation), rejected)
     }
 
@@ -306,7 +327,8 @@ async fn read_host(control: &dyn AgentControl, host: &str) -> Result<Candidate, 
     let Ok((Ok(list), Ok(resources))) = tokio::time::timeout(HOST_TIMEOUT, both).await else {
         return Err(PlacementReject::Unreachable);
     };
-    let sample = serde_json::from_value::<ResourceSample>(resources).map_err(|_| PlacementReject::InvalidSample)?;
+    let sample = serde_json::from_value::<ResourceSample>(resources)
+        .map_err(|_| PlacementReject::InvalidSample)?;
     Ok(Candidate {
         host: host.to_owned(),
         sample,
@@ -336,7 +358,10 @@ pub async fn idle_host(
     for (host, reason) in &unread {
         tracing::info!(host = %host, reason = reason.code(), "paired host skipped for lane placement");
     }
-    PlacementOutcome { reservation, rejected: unread }
+    PlacementOutcome {
+        reservation,
+        rejected: unread,
+    }
 }
 
 #[cfg(test)]
@@ -391,40 +416,98 @@ mod tests {
         let value = score(&healthy(4), 0, 9.0, NOW, 50).unwrap();
         assert!((value - 12.0).abs() < 1e-9, "{value}");
         // An older host's utilization stands in for the idle share.
-        let older = ResourceSample { cpu_idle_ratio: None, cpu_utilization: Some(0.75), ..healthy(8) };
+        let older = ResourceSample {
+            cpu_idle_ratio: None,
+            cpu_utilization: Some(0.75),
+            ..healthy(8)
+        };
         let value = score(&older, 0, 0.0, NOW, 50).unwrap();
         assert!((value - (2.0 + 24.0)).abs() < 1e-9, "{value}");
     }
 
     #[test]
     fn a_high_load_average_with_idle_cpu_is_still_admitted() {
-        let busy_queue = ResourceSample { load_average_1m: Some(99.0), ..healthy(8) };
-        assert_eq!(score(&busy_queue, 0, 0.0, NOW, 50), score(&healthy(8), 0, 0.0, NOW, 50));
+        let busy_queue = ResourceSample {
+            load_average_1m: Some(99.0),
+            ..healthy(8)
+        };
+        assert_eq!(
+            score(&busy_queue, 0, 0.0, NOW, 50),
+            score(&healthy(8), 0, 0.0, NOW, 50)
+        );
         assert!(score(&busy_queue, 0, 0.0, NOW, 50).is_ok());
     }
 
     #[test]
     fn stale_low_disk_critical_memory_and_full_hosts_are_refused() {
-        let stale = ResourceSample { sampled_at_ms: NOW - 90_001, ..healthy(8) };
-        assert_eq!(score(&stale, 0, 0.0, NOW, 50), Err(PlacementReject::StaleSample));
-        let edge = ResourceSample { sampled_at_ms: NOW - 90_000, ..healthy(8) };
-        assert!(score(&edge, 0, 0.0, NOW, 50).is_ok(), "exactly 90 s is still fresh");
-        let future = ResourceSample { sampled_at_ms: NOW + 90_001, ..healthy(8) };
-        assert_eq!(score(&future, 0, 0.0, NOW, 50), Err(PlacementReject::StaleSample));
-        let skew_edge = ResourceSample { sampled_at_ms: NOW + 90_000, ..healthy(8) };
-        assert!(score(&skew_edge, 0, 0.0, NOW, 50).is_ok(), "90 s of clock skew is tolerated");
+        let stale = ResourceSample {
+            sampled_at_ms: NOW - 90_001,
+            ..healthy(8)
+        };
+        assert_eq!(
+            score(&stale, 0, 0.0, NOW, 50),
+            Err(PlacementReject::StaleSample)
+        );
+        let edge = ResourceSample {
+            sampled_at_ms: NOW - 90_000,
+            ..healthy(8)
+        };
+        assert!(
+            score(&edge, 0, 0.0, NOW, 50).is_ok(),
+            "exactly 90 s is still fresh"
+        );
+        let future = ResourceSample {
+            sampled_at_ms: NOW + 90_001,
+            ..healthy(8)
+        };
+        assert_eq!(
+            score(&future, 0, 0.0, NOW, 50),
+            Err(PlacementReject::StaleSample)
+        );
+        let skew_edge = ResourceSample {
+            sampled_at_ms: NOW + 90_000,
+            ..healthy(8)
+        };
+        assert!(
+            score(&skew_edge, 0, 0.0, NOW, 50).is_ok(),
+            "90 s of clock skew is tolerated"
+        );
 
-        let low_disk = ResourceSample { disk_free_bytes: Some(50 * GIB - 1), ..healthy(8) };
-        assert_eq!(score(&low_disk, 0, 0.0, NOW, 50), Err(PlacementReject::InsufficientDisk));
-        let no_disk = ResourceSample { disk_free_bytes: None, ..healthy(8) };
-        assert_eq!(score(&no_disk, 0, 0.0, NOW, 50), Err(PlacementReject::InsufficientDisk));
+        let low_disk = ResourceSample {
+            disk_free_bytes: Some(50 * GIB - 1),
+            ..healthy(8)
+        };
+        assert_eq!(
+            score(&low_disk, 0, 0.0, NOW, 50),
+            Err(PlacementReject::InsufficientDisk)
+        );
+        let no_disk = ResourceSample {
+            disk_free_bytes: None,
+            ..healthy(8)
+        };
+        assert_eq!(
+            score(&no_disk, 0, 0.0, NOW, 50),
+            Err(PlacementReject::InsufficientDisk)
+        );
 
-        let critical = ResourceSample { memory_pressure: Some(MemoryPressure::Critical), ..healthy(8) };
-        assert_eq!(score(&critical, 0, 0.0, NOW, 50), Err(PlacementReject::CriticalMemoryPressure));
-        let warning = ResourceSample { memory_pressure: Some(MemoryPressure::Warning), ..healthy(8) };
+        let critical = ResourceSample {
+            memory_pressure: Some(MemoryPressure::Critical),
+            ..healthy(8)
+        };
+        assert_eq!(
+            score(&critical, 0, 0.0, NOW, 50),
+            Err(PlacementReject::CriticalMemoryPressure)
+        );
+        let warning = ResourceSample {
+            memory_pressure: Some(MemoryPressure::Warning),
+            ..healthy(8)
+        };
         assert!(score(&warning, 0, 0.0, NOW, 50).is_ok());
 
-        assert_eq!(score(&healthy(8), 12, 0.0, NOW, 50), Err(PlacementReject::NoOpenSeats));
+        assert_eq!(
+            score(&healthy(8), 12, 0.0, NOW, 50),
+            Err(PlacementReject::NoOpenSeats)
+        );
         assert!(score(&healthy(8), 11, 0.0, NOW, 50).is_ok());
     }
 
@@ -442,14 +525,20 @@ mod tests {
         assert_eq!(sample.memory_free_pct(), Some(60));
         assert_eq!(sample.idle_ratio(), Some(0.75));
         // A host that could not read its pressure leaves the field out.
-        let sample: ResourceSample =
-            serde_json::from_value(json!({"sampledAtMs": 1, "cpuCount": 2, "unavailable": ["memory_pressure"]})).unwrap();
+        let sample: ResourceSample = serde_json::from_value(
+            json!({"sampledAtMs": 1, "cpuCount": 2, "unavailable": ["memory_pressure"]}),
+        )
+        .unwrap();
         assert_eq!(sample.memory_pressure, None);
     }
 
     fn candidate(host: &str, working_agents: u32) -> Candidate {
         // 2 cores: 4 seats.
-        Candidate { host: host.into(), sample: healthy(2), working_agents }
+        Candidate {
+            host: host.into(),
+            sample: healthy(2),
+            working_agents,
+        }
     }
 
     #[test]
@@ -460,7 +549,11 @@ mod tests {
         let placed: Vec<String> = std::thread::scope(|scope| {
             let launches: Vec<_> = (0..2)
                 .map(|_| {
-                    let (ledger, candidates, barrier) = (Arc::clone(&ledger), candidates.clone(), Arc::clone(&barrier));
+                    let (ledger, candidates, barrier) = (
+                        Arc::clone(&ledger),
+                        candidates.clone(),
+                        Arc::clone(&barrier),
+                    );
                     scope.spawn(move || {
                         barrier.wait();
                         let (reservation, _) = ledger.place(&candidates, NOW, 50);
@@ -471,24 +564,41 @@ mod tests {
                     })
                 })
                 .collect();
-            launches.into_iter().map(|launch| launch.join().unwrap()).collect()
+            launches
+                .into_iter()
+                .map(|launch| launch.join().unwrap())
+                .collect()
         });
         let mut hosts = placed.clone();
         hosts.sort();
-        assert_eq!(hosts, vec!["linux".to_owned(), "mac".to_owned()], "{placed:?}");
-        assert_eq!(ledger.reserved("mac") + ledger.reserved("linux"), 0, "dropped seats are released");
+        assert_eq!(
+            hosts,
+            vec!["linux".to_owned(), "mac".to_owned()],
+            "{placed:?}"
+        );
+        assert_eq!(
+            ledger.reserved("mac") + ledger.reserved("linux"),
+            0,
+            "dropped seats are released"
+        );
 
         // With both last seats promised, a third placement finds none.
         let (first, _) = ledger.place(&candidates, NOW, 50);
         let (second, _) = ledger.place(&candidates, NOW, 50);
         let (third, rejected) = ledger.place(&candidates, NOW, 50);
         assert!(first.is_some() && second.is_some() && third.is_none());
-        assert_eq!(rejected, vec![
-            ("mac".to_owned(), PlacementReject::NoOpenSeats),
-            ("linux".to_owned(), PlacementReject::NoOpenSeats),
-        ]);
+        assert_eq!(
+            rejected,
+            vec![
+                ("mac".to_owned(), PlacementReject::NoOpenSeats),
+                ("linux".to_owned(), PlacementReject::NoOpenSeats),
+            ]
+        );
         drop(first);
-        assert!(ledger.place(&candidates, NOW, 50).0.is_some(), "a released seat is free again");
+        assert!(
+            ledger.place(&candidates, NOW, 50).0.is_some(),
+            "a released seat is free again"
+        );
     }
 
     #[test]
@@ -528,25 +638,42 @@ mod tests {
     #[tokio::test]
     async fn idle_host_scores_fresh_samples_and_reports_why_hosts_were_skipped() {
         let mut hosts = HashMap::new();
-        hosts.insert("busy".to_owned(), (sessions(3), serde_json::to_value(healthy(2)).unwrap()));
-        hosts.insert("roomy".to_owned(), (sessions(0), serde_json::to_value(healthy(8)).unwrap()));
-        let stale = ResourceSample { sampled_at_ms: NOW - 90_001, ..healthy(16) };
-        hosts.insert("stale".to_owned(), (sessions(0), serde_json::to_value(stale).unwrap()));
+        hosts.insert(
+            "busy".to_owned(),
+            (sessions(3), serde_json::to_value(healthy(2)).unwrap()),
+        );
+        hosts.insert(
+            "roomy".to_owned(),
+            (sessions(0), serde_json::to_value(healthy(8)).unwrap()),
+        );
+        let stale = ResourceSample {
+            sampled_at_ms: NOW - 90_001,
+            ..healthy(16)
+        };
+        hosts.insert(
+            "stale".to_owned(),
+            (sessions(0), serde_json::to_value(stale).unwrap()),
+        );
         hosts.insert("garbled".to_owned(), (sessions(0), json!({"sessions": []})));
         let control = FleetControl { hosts };
         let ledger = Arc::new(SeatReservationLedger::default());
-        let names: Vec<String> =
-            ["down", "busy", "stale", "garbled", "roomy"].iter().map(|name| (*name).to_owned()).collect();
+        let names: Vec<String> = ["down", "busy", "stale", "garbled", "roomy"]
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
         let outcome = idle_host(&control, &names, &ledger, NOW, 50).await;
         let reservation = outcome.reservation.expect("a host has room");
         assert_eq!(reservation.host(), "roomy");
         assert_eq!(ledger.reserved("roomy"), 1);
         // Unreadable hosts are reported first, then the ones the scorer refused.
-        assert_eq!(outcome.rejected, vec![
-            ("down".to_owned(), PlacementReject::Unreachable),
-            ("garbled".to_owned(), PlacementReject::InvalidSample),
-            ("stale".to_owned(), PlacementReject::StaleSample),
-        ]);
+        assert_eq!(
+            outcome.rejected,
+            vec![
+                ("down".to_owned(), PlacementReject::Unreachable),
+                ("garbled".to_owned(), PlacementReject::InvalidSample),
+                ("stale".to_owned(), PlacementReject::StaleSample),
+            ]
+        );
         drop(reservation);
         assert_eq!(ledger.reserved("roomy"), 0);
     }
@@ -558,16 +685,22 @@ mod tests {
             {"state": "working"}, {"state": "idle"}, {"state": "working"}
         ]});
         control.fail_hosts.lock().unwrap().insert("down".into());
-        let full = ResourceSample { memory_pressure: Some(MemoryPressure::Critical), ..healthy(2) };
+        let full = ResourceSample {
+            memory_pressure: Some(MemoryPressure::Critical),
+            ..healthy(2)
+        };
         *control.host_resources.lock().unwrap() = Some(serde_json::to_value(full).unwrap());
         let hosts = vec!["down".to_owned(), "busy".to_owned()];
         let ledger = Arc::new(SeatReservationLedger::default());
         let outcome = idle_host(&control, &hosts, &ledger, NOW, 50).await;
         assert!(outcome.reservation.is_none());
-        assert_eq!(outcome.rejected, vec![
-            ("down".to_owned(), PlacementReject::Unreachable),
-            ("busy".to_owned(), PlacementReject::CriticalMemoryPressure),
-        ]);
+        assert_eq!(
+            outcome.rejected,
+            vec![
+                ("down".to_owned(), PlacementReject::Unreachable),
+                ("busy".to_owned(), PlacementReject::CriticalMemoryPressure),
+            ]
+        );
         assert_eq!(working_agents(&json!({})), 0);
     }
 }

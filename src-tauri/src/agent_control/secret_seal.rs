@@ -118,7 +118,8 @@ fn agree(secret: &StaticSecret, peer_public: &[u8; 32]) -> Result<Zeroizing<[u8;
 }
 
 fn hmac_sha256(key: &[u8], message: &[u8]) -> Zeroizing<[u8; 32]> {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts a key of any length");
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts a key of any length");
     mac.update(message);
     let mut tag = mac.finalize().into_bytes();
     let mut out = Zeroizing::new([0u8; 32]);
@@ -150,7 +151,13 @@ fn seal_with(
     let key = derive_seal_key(&shared, &aad);
     drop(shared);
     let ciphertext = XChaCha20Poly1305::new(Key::from_slice(key.as_ref()))
-        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
         .map_err(|_| SealError::InvalidEnvelope)?;
     Ok(SealedSecretEnvelope {
         version: SEAL_VERSION,
@@ -201,7 +208,9 @@ pub fn open(
         .ok()
         .filter(|nonce| nonce.len() == NONCE_LEN)
         .ok_or(SealError::InvalidEnvelope)?;
-    let ciphertext = STANDARD.decode(&envelope.ciphertext_b64).map_err(|_| SealError::InvalidEnvelope)?;
+    let ciphertext = STANDARD
+        .decode(&envelope.ciphertext_b64)
+        .map_err(|_| SealError::InvalidEnvelope)?;
     let aad = canonical_secret_aad(machine_attach_pubkey, item_id, secret_name);
     if envelope.aad_sha256 != aad_sha256_hex(&aad) {
         return Err(SealError::AadMismatch);
@@ -210,7 +219,13 @@ pub fn open(
     let key = derive_seal_key(&shared, &aad);
     drop(shared);
     XChaCha20Poly1305::new(Key::from_slice(key.as_ref()))
-        .decrypt(XNonce::from_slice(&nonce), Payload { msg: &ciphertext, aad: &aad })
+        .decrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &ciphertext,
+                aad: &aad,
+            },
+        )
         .map(Zeroizing::new)
         .map_err(|_| SealError::Decrypt)
 }
@@ -222,9 +237,11 @@ pub(crate) mod golden {
     pub const MACHINE_ATTACH_PUBKEY_B64: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
     pub const ITEM_ID: &str = "inbox-item-0001";
     pub const SECRET_NAME: &str = "GITHUB_TOKEN";
-    pub const RECIPIENT_SECRET_HEX: &str = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
+    pub const RECIPIENT_SECRET_HEX: &str =
+        "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
     pub const RECIPIENT_PUBLIC_B64: &str = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=";
-    pub const SENDER_SECRET_HEX: &str = "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb";
+    pub const SENDER_SECRET_HEX: &str =
+        "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb";
     pub const SENDER_PUBLIC_B64: &str = "3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=";
     pub const NONCE_B64: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX";
     pub const PLAINTEXT: &str = "ferryx-golden-secret-value";
@@ -286,7 +303,11 @@ mod tests {
 
     #[test]
     fn the_key_schedule_matches_the_golden_intermediates() {
-        let shared = agree(&StaticSecret::from(hex32(SENDER_SECRET_HEX)), &recipient().public_bytes()).unwrap();
+        let shared = agree(
+            &StaticSecret::from(hex32(SENDER_SECRET_HEX)),
+            &recipient().public_bytes(),
+        )
+        .unwrap();
         assert_eq!(to_hex(shared.as_ref()), SHARED_HEX);
         let aad = canonical_secret_aad(&machine(), ITEM_ID, SECRET_NAME);
         assert_eq!(aad_sha256_hex(&aad), AAD_SHA256);
@@ -311,9 +332,20 @@ mod tests {
         let key = RecipientKey::generate();
         let first = seal(&machine(), "item-a", "TOKEN", &key.public_bytes(), b"value").unwrap();
         let second = seal(&machine(), "item-a", "TOKEN", &key.public_bytes(), b"value").unwrap();
-        assert_ne!(first.nonce_b64, second.nonce_b64, "the nonce comes from the CSPRNG");
-        assert_ne!(first.sender_ephemeral_pubkey_b64, second.sender_ephemeral_pubkey_b64);
-        assert_eq!(open(&first, &machine(), "item-a", "TOKEN", &key).unwrap().as_slice(), b"value");
+        assert_ne!(
+            first.nonce_b64, second.nonce_b64,
+            "the nonce comes from the CSPRNG"
+        );
+        assert_ne!(
+            first.sender_ephemeral_pubkey_b64,
+            second.sender_ephemeral_pubkey_b64
+        );
+        assert_eq!(
+            open(&first, &machine(), "item-a", "TOKEN", &key)
+                .unwrap()
+                .as_slice(),
+            b"value"
+        );
     }
 
     #[test]
@@ -326,11 +358,17 @@ mod tests {
             (machine(), "inbox-item-0002", SECRET_NAME),
             (machine(), ITEM_ID, "OTHER_TOKEN"),
         ] {
-            assert_eq!(open(&envelope, &machine_key, item_id, name, &recipient()).err(), Some(SealError::AadMismatch));
+            assert_eq!(
+                open(&envelope, &machine_key, item_id, name, &recipient()).err(),
+                Some(SealError::AadMismatch)
+            );
             // A relay that also rewrites the digest still cannot pass the AEAD check.
             let mut forged = envelope.clone();
             forged.aad_sha256 = aad_sha256_hex(&canonical_secret_aad(&machine_key, item_id, name));
-            assert_eq!(open(&forged, &machine_key, item_id, name, &recipient()).err(), Some(SealError::Decrypt));
+            assert_eq!(
+                open(&forged, &machine_key, item_id, name, &recipient()).err(),
+                Some(SealError::Decrypt)
+            );
         }
     }
 
@@ -340,30 +378,52 @@ mod tests {
         let mut bytes = STANDARD.decode(&envelope.ciphertext_b64).unwrap();
         bytes[0] ^= 0x80;
         envelope.ciphertext_b64 = STANDARD.encode(bytes);
-        assert_eq!(open(&envelope, &machine(), ITEM_ID, SECRET_NAME, &recipient()).err(), Some(SealError::Decrypt));
+        assert_eq!(
+            open(&envelope, &machine(), ITEM_ID, SECRET_NAME, &recipient()).err(),
+            Some(SealError::Decrypt)
+        );
         let stranger = RecipientKey::generate();
         assert_eq!(
-            open(&golden_envelope(), &machine(), ITEM_ID, SECRET_NAME, &stranger).err(),
+            open(
+                &golden_envelope(),
+                &machine(),
+                ITEM_ID,
+                SECRET_NAME,
+                &stranger
+            )
+            .err(),
             Some(SealError::Decrypt)
         );
     }
 
     #[test]
     fn a_low_order_public_key_is_refused_both_ways() {
-        assert_eq!(seal(&machine(), ITEM_ID, SECRET_NAME, &[0; 32], b"x").err(), Some(SealError::LowOrderPoint));
+        assert_eq!(
+            seal(&machine(), ITEM_ID, SECRET_NAME, &[0; 32], b"x").err(),
+            Some(SealError::LowOrderPoint)
+        );
         let mut envelope = golden_envelope();
         envelope.sender_ephemeral_pubkey_b64 = STANDARD.encode([0u8; 32]);
-        assert_eq!(open(&envelope, &machine(), ITEM_ID, SECRET_NAME, &recipient()).err(), Some(SealError::LowOrderPoint));
+        assert_eq!(
+            open(&envelope, &machine(), ITEM_ID, SECRET_NAME, &recipient()).err(),
+            Some(SealError::LowOrderPoint)
+        );
     }
 
     #[test]
     fn an_unknown_version_or_malformed_field_is_refused() {
         let mut envelope = golden_envelope();
         envelope.version = 2;
-        assert_eq!(open(&envelope, &machine(), ITEM_ID, SECRET_NAME, &recipient()).err(), Some(SealError::UnsupportedVersion));
+        assert_eq!(
+            open(&envelope, &machine(), ITEM_ID, SECRET_NAME, &recipient()).err(),
+            Some(SealError::UnsupportedVersion)
+        );
         let mut envelope = golden_envelope();
         envelope.nonce_b64 = STANDARD.encode([0u8; 12]);
-        assert_eq!(open(&envelope, &machine(), ITEM_ID, SECRET_NAME, &recipient()).err(), Some(SealError::InvalidEnvelope));
+        assert_eq!(
+            open(&envelope, &machine(), ITEM_ID, SECRET_NAME, &recipient()).err(),
+            Some(SealError::InvalidEnvelope)
+        );
         assert_eq!(decode_key_b64("AQID").err(), Some(SealError::InvalidKey));
     }
 }

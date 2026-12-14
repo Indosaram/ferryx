@@ -200,7 +200,10 @@ fn unavailable() -> ApiError {
     )
 }
 
-fn account_row(conn: &Connection, user_id: &str) -> Result<(Option<String>, i64, u64, u64), ApiError> {
+fn account_row(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<(Option<String>, i64, u64, u64), ApiError> {
     Ok(conn
         .query_row(
             "SELECT key_id, seq, used_bytes, record_count FROM sync_accounts WHERE user_id = ?1",
@@ -273,9 +276,16 @@ fn wipe(tx: &Transaction<'_>, user_id: &str) -> Result<(), ApiError> {
 
 /// Compare-and-set of the account's key id. Replacing an existing key deletes every record:
 /// they were encrypted to the old key and no device holding the new one can read them.
-pub fn put_key(tx: &Transaction<'_>, user_id: &str, request: &PutSyncKey) -> Result<SyncMeta, ApiError> {
+pub fn put_key(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    request: &PutSyncKey,
+) -> Result<SyncMeta, ApiError> {
     if !valid_token(&request.key_id, MAX_KEY_ID_LEN) {
-        return Err(bad_request("INVALID_SYNC_KEY_ID", "keyId must be a short token"));
+        return Err(bad_request(
+            "INVALID_SYNC_KEY_ID",
+            "keyId must be a short token",
+        ));
     }
     ensure_account_row(tx, user_id)?;
     let (current, ..) = account_row(tx, user_id)?;
@@ -305,8 +315,11 @@ pub fn delete_all(tx: &Transaction<'_>, user_id: &str) -> Result<(), ApiError> {
     wipe(tx, user_id)?;
     tx.execute("DELETE FROM sync_devices WHERE user_id = ?1", [user_id])
         .map_err(sql_error("Failed to delete sync devices"))?;
-    tx.execute("UPDATE sync_accounts SET key_id = NULL WHERE user_id = ?1", [user_id])
-        .map_err(sql_error("Failed to clear sync key"))?;
+    tx.execute(
+        "UPDATE sync_accounts SET key_id = NULL WHERE user_id = ?1",
+        [user_id],
+    )
+    .map_err(sql_error("Failed to clear sync key"))?;
     Ok(())
 }
 
@@ -319,9 +332,17 @@ pub fn put_device(
     now: u64,
 ) -> Result<SyncDeviceView, ApiError> {
     if !valid_token(device_id, MAX_ID_LEN) {
-        return Err(bad_request("INVALID_SYNC_DEVICE", "device id must be a short token"));
+        return Err(bad_request(
+            "INVALID_SYNC_DEVICE",
+            "device id must be a short token",
+        ));
     }
-    let name: String = request.name.trim().chars().take(MAX_DEVICE_NAME_LEN).collect();
+    let name: String = request
+        .name
+        .trim()
+        .chars()
+        .take(MAX_DEVICE_NAME_LEN)
+        .collect();
     if name.is_empty() {
         return Err(bad_request("INVALID_SYNC_DEVICE", "device name is empty"));
     }
@@ -343,12 +364,21 @@ pub fn put_device(
         params![user_id, device_id, name, created_at, now],
     )
     .map_err(sql_error("Failed to register sync device"))?;
-    Ok(SyncDeviceView { device_id: device_id.to_string(), name, created_at, last_seen_at: now })
+    Ok(SyncDeviceView {
+        device_id: device_id.to_string(),
+        name,
+        created_at,
+        last_seen_at: now,
+    })
 }
 
 /// Forgets a device and its sealed key copy. Its tabs record stays until a device rewrites it;
 /// clients show tabs only for devices still listed.
-pub fn delete_device(tx: &Transaction<'_>, user_id: &str, device_id: &str) -> Result<bool, ApiError> {
+pub fn delete_device(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    device_id: &str,
+) -> Result<bool, ApiError> {
     let removed = tx
         .execute(
             "DELETE FROM sync_devices WHERE user_id = ?1 AND device_id = ?2",
@@ -399,7 +429,11 @@ pub fn write_batch(
     ensure_account_row(tx, user_id)?;
     let (current_key, mut seq, used_bytes, record_count) = account_row(tx, user_id)?;
     let Some(current_key) = current_key else {
-        return Err(ApiError::new(StatusCode::CONFLICT, "SYNC_KEY_UNSET", "set a sync key first"));
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "SYNC_KEY_UNSET",
+            "set a sync key first",
+        ));
     };
     if key_id != Some(current_key.as_str()) {
         return Err(ApiError::new(
@@ -414,16 +448,28 @@ pub fn write_batch(
     let mut seen = std::collections::BTreeSet::new();
     for record in &batch.records {
         if !SYNC_COLLECTIONS.contains(&record.collection.as_str()) {
-            return Err(bad_request("INVALID_SYNC_COLLECTION", format!("unknown collection {}", record.collection)));
+            return Err(bad_request(
+                "INVALID_SYNC_COLLECTION",
+                format!("unknown collection {}", record.collection),
+            ));
         }
         if !valid_token(&record.id, MAX_ID_LEN) {
-            return Err(bad_request("INVALID_SYNC_RECORD", "record id must be a short token"));
+            return Err(bad_request(
+                "INVALID_SYNC_RECORD",
+                "record id must be a short token",
+            ));
         }
         if !seen.insert((record.collection.as_str(), record.id.as_str())) {
-            return Err(bad_request("INVALID_SYNC_RECORD", "a batch names each record once"));
+            return Err(bad_request(
+                "INVALID_SYNC_RECORD",
+                "a batch names each record once",
+            ));
         }
         if record.expected_version < 0 {
-            return Err(bad_request("INVALID_SYNC_RECORD", "expectedVersion must be nonnegative"));
+            return Err(bad_request(
+                "INVALID_SYNC_RECORD",
+                "expectedVersion must be nonnegative",
+            ));
         }
         let bytes = BASE64
             .decode(record.ciphertext.as_bytes())
@@ -479,8 +525,14 @@ pub fn write_batch(
         )
         .with_details(serde_json::json!({ "conflicts": conflicts })));
     }
-    let next_bytes = i64::try_from(used_bytes).unwrap_or(i64::MAX).saturating_add(bytes_delta).max(0);
-    let next_records = i64::try_from(record_count).unwrap_or(i64::MAX).saturating_add(records_delta).max(0);
+    let next_bytes = i64::try_from(used_bytes)
+        .unwrap_or(i64::MAX)
+        .saturating_add(bytes_delta)
+        .max(0);
+    let next_records = i64::try_from(record_count)
+        .unwrap_or(i64::MAX)
+        .saturating_add(records_delta)
+        .max(0);
     let (quota_bytes, quota_records) = (quota_bytes(), quota_records());
     if (bytes_delta > 0 && u64::try_from(next_bytes).unwrap_or(u64::MAX) > quota_bytes)
         || (records_delta > 0 && u64::try_from(next_records).unwrap_or(u64::MAX) > quota_records)
@@ -510,19 +562,32 @@ pub fn write_batch(
             params![user_id, record.collection, record.id, version, seq, bytes, now],
         )
         .map_err(sql_error("Failed to write sync record"))?;
-        written.push(SyncWritten { collection: record.collection.clone(), id: record.id.clone(), version, seq });
+        written.push(SyncWritten {
+            collection: record.collection.clone(),
+            id: record.id.clone(),
+            version,
+            seq,
+        });
     }
     tx.execute(
         "UPDATE sync_accounts SET seq = ?2, used_bytes = ?3, record_count = ?4 WHERE user_id = ?1",
         params![user_id, seq, next_bytes, next_records],
     )
     .map_err(sql_error("Failed to update sync account"))?;
-    Ok(SyncWriteResult { cursor: seq, written })
+    Ok(SyncWriteResult {
+        cursor: seq,
+        written,
+    })
 }
 
 /// One page of the change feed after `since`, oldest first. Each record appears once, at its
 /// latest version: a record rewritten twice after `since` is sent once.
-pub fn changes(conn: &Connection, user_id: &str, since: i64, limit: usize) -> Result<SyncChanges, ApiError> {
+pub fn changes(
+    conn: &Connection,
+    user_id: &str,
+    since: i64,
+    limit: usize,
+) -> Result<SyncChanges, ApiError> {
     if !tables_ready(conn)? {
         return Err(unavailable());
     }
@@ -534,16 +599,19 @@ pub fn changes(conn: &Connection, user_id: &str, since: i64, limit: usize) -> Re
         )
         .map_err(sql_error("Failed to read sync changes"))?;
     let rows = statement
-        .query_map(params![user_id, since, i64::try_from(limit + 1).unwrap_or(i64::MAX)], |row| {
-            let bytes: Vec<u8> = row.get(4)?;
-            Ok(SyncChange {
-                collection: row.get(0)?,
-                id: row.get(1)?,
-                version: row.get(2)?,
-                seq: row.get(3)?,
-                ciphertext: BASE64.encode(bytes),
-            })
-        })
+        .query_map(
+            params![user_id, since, i64::try_from(limit + 1).unwrap_or(i64::MAX)],
+            |row| {
+                let bytes: Vec<u8> = row.get(4)?;
+                Ok(SyncChange {
+                    collection: row.get(0)?,
+                    id: row.get(1)?,
+                    version: row.get(2)?,
+                    seq: row.get(3)?,
+                    ciphertext: BASE64.encode(bytes),
+                })
+            },
+        )
         .map_err(sql_error("Failed to read sync changes"))?;
     let mut changes = rows
         .collect::<Result<Vec<_>, _>>()
@@ -554,7 +622,11 @@ pub fn changes(conn: &Connection, user_id: &str, since: i64, limit: usize) -> Re
         Some(last) => last.seq,
         None => account_row(conn, user_id)?.1.max(since),
     };
-    Ok(SyncChanges { changes, cursor, more })
+    Ok(SyncChanges {
+        changes,
+        cursor,
+        more,
+    })
 }
 
 /// One record at its current version, or `None`. A new device reads its sealed key this way.
@@ -656,10 +728,18 @@ pub async fn delete_device_route(
 ) -> Result<StatusCode, ApiError> {
     run_account_blocking(move || {
         let user = authenticate_user(&state, &headers)?;
-        store_sqlite::lease_transaction(&state.data_dir, |tx| delete_device(tx, &user.user_id, &device_id))
+        store_sqlite::lease_transaction(&state.data_dir, |tx| {
+            delete_device(tx, &user.user_id, &device_id)
+        })
     })
     .await
-    .map(|removed| if removed { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND })
+    .map(|removed| {
+        if removed {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::NOT_FOUND
+        }
+    })
 }
 
 pub async fn get_changes(
@@ -670,7 +750,12 @@ pub async fn get_changes(
     run_account_blocking(move || {
         let user = authenticate_user(&state, &headers)?;
         store_sqlite::lease_read(&state.data_dir, |conn| {
-            changes(conn, &user.user_id, query.since.max(0), query.limit.unwrap_or(MAX_FEED_PAGE))
+            changes(
+                conn,
+                &user.user_id,
+                query.since.max(0),
+                query.limit.unwrap_or(MAX_FEED_PAGE),
+            )
         })
     })
     .await
@@ -684,8 +769,16 @@ pub async fn get_record(
 ) -> Result<Json<SyncChange>, ApiError> {
     run_account_blocking(move || {
         let user = authenticate_user(&state, &headers)?;
-        store_sqlite::lease_read(&state.data_dir, |conn| read_record(conn, &user.user_id, &collection, &id))?
-            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "SYNC_RECORD_NOT_FOUND", "no such sync record"))
+        store_sqlite::lease_read(&state.data_dir, |conn| {
+            read_record(conn, &user.user_id, &collection, &id)
+        })?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "SYNC_RECORD_NOT_FOUND",
+                "no such sync record",
+            )
+        })
     })
     .await
     .map(Json)
@@ -713,7 +806,10 @@ pub fn routes() -> axum::Router<Arc<AccountState>> {
     use axum::extract::DefaultBodyLimit;
     use axum::routing::{get, post, put};
     axum::Router::new()
-        .route("/api/account/v1/sync", axum::routing::delete(delete_all_route))
+        .route(
+            "/api/account/v1/sync",
+            axum::routing::delete(delete_all_route),
+        )
         .route("/api/account/v1/sync/meta", get(get_meta))
         .route("/api/account/v1/sync/key", put(put_key_route))
         .route(
@@ -721,7 +817,10 @@ pub fn routes() -> axum::Router<Arc<AccountState>> {
             put(put_device_route).delete(delete_device_route),
         )
         .route("/api/account/v1/sync/changes", get(get_changes))
-        .route("/api/account/v1/sync/records/{collection}/{id}", get(get_record))
+        .route(
+            "/api/account/v1/sync/records/{collection}/{id}",
+            get(get_record),
+        )
         .route(
             "/api/account/v1/sync/records",
             post(post_records).layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES)),

@@ -9,8 +9,8 @@ use ferryx_lib::native_terminal::composition::{CellMetrics, LogicalBounds};
 use ferryx_lib::native_terminal::surface_host::{
     NativeTerminalBoundsRequest, NativeTerminalSurfaceHostState,
 };
-use std::sync::Arc;
 use std::io::BufRead;
+use std::sync::Arc;
 use tauri::Manager;
 
 const QA_HISTORY: &[u8] = b"\x1b[?25l\x1b[32mFerryx GPU worker QA\x1b[0m\r\nNative surface: render / resize / retire\r\n0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n";
@@ -35,12 +35,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `RUST_LOG=ferryx_lib::native_terminal=debug` exposes the renderer release/rebuild traces.
     let filter: tracing_subscriber::filter::Targets = match std::env::var("RUST_LOG") {
         Ok(directives) => format!("warn,{directives}").parse()?,
-        Err(_) => tracing_subscriber::filter::Targets::new()
-            .with_default(tracing::Level::WARN),
+        Err(_) => tracing_subscriber::filter::Targets::new().with_default(tracing::Level::WARN),
     };
     use tracing_subscriber::prelude::*;
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_filter(filter))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_filter(filter),
+        )
         .init();
     let runtime = tokio::runtime::Runtime::new()?;
     tauri::async_runtime::set(runtime.handle().clone());
@@ -70,7 +73,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             setup_state.prepare_session_layout(
                 request.clone(),
-                CellMetrics { width_px: 10, height_px: 20 },
+                CellMetrics {
+                    width_px: 10,
+                    height_px: 20,
+                },
             )?;
             let (sender, messages) = tokio::sync::mpsc::channel(8);
             let stream_task = tokio::spawn(async move {
@@ -114,52 +120,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let window = control_window.clone();
                     let state = Arc::clone(&control_state);
                     let app = control_app.clone();
-                    let _ = control_window.run_on_main_thread(move || {
-                        match command.trim() {
-                            "show" => {
-                                window.set_always_on_top(true).expect("QA foreground");
-                                window.show().expect("QA show");
-                                println!("QA_SHOW");
-                            }
-                            "resize" => {
-                                let _ = window.set_size(tauri::LogicalSize::new(640.0, 360.0));
-                                println!("QA_RESIZE_REQUESTED");
-                            }
-                            "detach" => {
-                                state.detach_session("isolated-native-qa");
-                                println!("QA_DETACHED");
-                            }
-                            "back" => {
-                                let size = window.inner_size().expect("QA window size");
-                                let scale = window.scale_factor().expect("QA window scale");
-                                let bounds = LogicalBounds {
-                                    x: 0.0,
-                                    y: 0.0,
-                                    width: size.width as f64 / scale,
-                                    height: size.height as f64 / scale,
-                                    scale_factor: scale,
-                                };
-                                state.reattach_existing_session_with_bounds(
-                                    "isolated-native-qa", Some(bounds),
-                                ).expect("QA warm reattach");
-                                println!("QA_BACK {:?}", state.render(&window,
-                                    NativeTerminalBoundsRequest {
-                                        session_id: "isolated-native-qa".into(), bounds,
-                                    }));
-                            }
-                            "render" => {
-                                println!("QA_RENDER {:?}", state.render_current(&window, "isolated-native-qa"));
-                            }
-                            "quit" => {
-                                state.detach_session("isolated-native-qa");
-                                app.exit(0);
-                            }
-                            _ => eprintln!("QA_UNKNOWN_COMMAND"),
+                    let _ = control_window.run_on_main_thread(move || match command.trim() {
+                        "show" => {
+                            window.set_always_on_top(true).expect("QA foreground");
+                            window.show().expect("QA show");
+                            println!("QA_SHOW");
                         }
+                        "resize" => {
+                            let _ = window.set_size(tauri::LogicalSize::new(640.0, 360.0));
+                            println!("QA_RESIZE_REQUESTED");
+                        }
+                        "detach" => {
+                            state.detach_session("isolated-native-qa");
+                            println!("QA_DETACHED");
+                        }
+                        "back" => {
+                            let size = window.inner_size().expect("QA window size");
+                            let scale = window.scale_factor().expect("QA window scale");
+                            let bounds = LogicalBounds {
+                                x: 0.0,
+                                y: 0.0,
+                                width: size.width as f64 / scale,
+                                height: size.height as f64 / scale,
+                                scale_factor: scale,
+                            };
+                            state
+                                .reattach_existing_session_with_bounds(
+                                    "isolated-native-qa",
+                                    Some(bounds),
+                                )
+                                .expect("QA warm reattach");
+                            println!(
+                                "QA_BACK {:?}",
+                                state.render(
+                                    &window,
+                                    NativeTerminalBoundsRequest {
+                                        session_id: "isolated-native-qa".into(),
+                                        bounds,
+                                    }
+                                )
+                            );
+                        }
+                        "render" => {
+                            println!(
+                                "QA_RENDER {:?}",
+                                state.render_current(&window, "isolated-native-qa")
+                            );
+                        }
+                        "quit" => {
+                            state.detach_session("isolated-native-qa");
+                            app.exit(0);
+                        }
+                        _ => eprintln!("QA_UNKNOWN_COMMAND"),
                     });
                 }
             });
-            println!("QA_WINDOW_READY pid={} visible={}", std::process::id(), window.is_visible()?);
+            println!(
+                "QA_WINDOW_READY pid={} visible={}",
+                std::process::id(),
+                window.is_visible()?
+            );
             Ok(())
         })
         .build(tauri::test::mock_context(tauri::test::noop_assets()))?;
@@ -182,11 +202,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Err(error) = state.render(&window, request) {
                             eprintln!("QA_RESIZE_ERROR {error}");
                         }
-                        if let Ok(Some(snapshot)) = state.snapshot_for_session("isolated-native-qa") {
-                            let lines: Vec<String> = snapshot.grid.iter().map(|row| {
-                                row.iter().map(|cell| cell.text.as_str()).collect::<String>()
-                            }).filter(|line| !line.trim().is_empty()).collect();
-                            println!("QA_RESIZED {}x{} lines={lines:?}", snapshot.cols, snapshot.rows);
+                        if let Ok(Some(snapshot)) = state.snapshot_for_session("isolated-native-qa")
+                        {
+                            let lines: Vec<String> = snapshot
+                                .grid
+                                .iter()
+                                .map(|row| {
+                                    row.iter()
+                                        .map(|cell| cell.text.as_str())
+                                        .collect::<String>()
+                                })
+                                .filter(|line| !line.trim().is_empty())
+                                .collect();
+                            println!(
+                                "QA_RESIZED {}x{} lines={lines:?}",
+                                snapshot.cols, snapshot.rows
+                            );
                         }
                     }
                 }

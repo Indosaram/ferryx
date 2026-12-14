@@ -30,7 +30,10 @@ impl SharedOutput {
 
 /// Client stdin that never delivers a byte or EOF while the returned sender is alive: the
 /// state of an SSH channel whose client vanished without the server noticing.
-struct SilentInput(std::sync::mpsc::Receiver<Vec<u8>>, std::collections::VecDeque<u8>);
+struct SilentInput(
+    std::sync::mpsc::Receiver<Vec<u8>>,
+    std::collections::VecDeque<u8>,
+);
 
 impl Read for SilentInput {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -137,24 +140,33 @@ fn ssh_bridge_idle_timeout_waits_for_in_flight_request() {
     let root = dir.path().to_path_buf();
     let (client, input) = silent_input();
     let mut frame = Vec::new();
-    write_frame(&mut frame, &json!({"protocol":1,"op":"pty.read","params":{}})).unwrap();
+    write_frame(
+        &mut frame,
+        &json!({"protocol":1,"op":"pty.read","params":{}}),
+    )
+    .unwrap();
     client.send(frame).unwrap();
     let output = SharedOutput::default();
     let idle = std::time::Duration::from_millis(100);
     let bridge_output = output.clone();
-    let bridge = std::thread::spawn(move || {
-        bridge_with_idle_timeout(&root, input, bridge_output, idle)
-    });
+    let bridge =
+        std::thread::spawn(move || bridge_with_idle_timeout(&root, input, bridge_output, idle));
 
     std::thread::sleep(idle * 3);
-    assert!(!bridge.is_finished(), "an in-flight request must hold the bridge open");
+    assert!(
+        !bridge.is_finished(),
+        "an in-flight request must hold the bridge open"
+    );
     answer.send(()).unwrap();
     let result = finishes_within(std::time::Duration::from_secs(10), move || bridge.join());
     assert!(
         matches!(result, Ok(Err(ref error)) if error.starts_with("REMOTE_IDLE_TIMEOUT")),
         "{result:?}"
     );
-    assert_eq!(output.frames(), vec![json!({"ok":true,"data":{"op":"pty.read"}})]);
+    assert_eq!(
+        output.frames(),
+        vec![json!({"ok":true,"data":{"op":"pty.read"}})]
+    );
     drop(client);
     daemon.join().unwrap();
 }
@@ -241,7 +253,10 @@ fn ssh_reconnect_spawned_helper_real_exit_still_fails() {
     let dir = private_tempdir();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let outcome = wait_for_spawned_helper(dir.path(), "qa-exit", deadline, || {
-        Some("REMOTE_RUNTIME_EXITED: helper daemon exited (exit status: 1): FORBIDDEN: bad root".into())
+        Some(
+            "REMOTE_RUNTIME_EXITED: helper daemon exited (exit status: 1): FORBIDDEN: bad root"
+                .into(),
+        )
     });
     assert!(matches!(outcome, SpawnWait::Exited(ref message) if message.contains("FORBIDDEN")));
 }
@@ -342,7 +357,12 @@ fn ssh_process_survival_agent_state_survives_bridge_eof() {
         &json!({"protocol":1,"op":"handshake","params":{}}),
     )
     .unwrap();
-    bridge(dir.path(), std::io::Cursor::new(input), SharedOutput::default()).unwrap();
+    bridge(
+        dir.path(),
+        std::io::Cursor::new(input),
+        SharedOutput::default(),
+    )
+    .unwrap();
     worker.join().unwrap();
 
     let server_port = runtime.agent_state_server().unwrap().port();
@@ -413,7 +433,10 @@ fn ssh_helper_unit_launch_args_forward_env_and_drop_connection_vars() {
     // Launch and lookup must agree on the unit for the same host and root.
     assert!(text.contains(&format!(
         "--unit={}",
-        helper_unit_name("ssh-omarchy", std::path::Path::new("/home/u/.ferryx/helper/ssh-omarchy"))
+        helper_unit_name(
+            "ssh-omarchy",
+            std::path::Path::new("/home/u/.ferryx/helper/ssh-omarchy")
+        )
     )));
 }
 
@@ -453,7 +476,6 @@ fn ssh_helper_unit_name_is_deterministic_and_scoped_to_the_root() {
     }
 }
 
-
 #[cfg(unix)]
 #[test]
 fn ssh_helper_journals_accept_failures_and_keeps_serving() {
@@ -466,11 +488,15 @@ fn ssh_helper_journals_accept_failures_and_keeps_serving() {
     let mut backoff = AcceptBackoff::default();
     let record = |event: &str| journal.record(event);
     backoff.failed(&std::io::Error::from_raw_os_error(libc::EMFILE), &record);
-    backoff.failed(&std::io::Error::from_raw_os_error(libc::ECONNABORTED), &record);
+    backoff.failed(
+        &std::io::Error::from_raw_os_error(libc::ECONNABORTED),
+        &record,
+    );
     let loop_journal = journal.clone();
-    bound
-        .runtime
-        .listen(bound.listener, Box::new(move |event: &str| loop_journal.record(event)));
+    bound.runtime.listen(
+        bound.listener,
+        Box::new(move |event: &str| loop_journal.record(event)),
+    );
 
     let auth = endpoint(dir.path()).unwrap();
     let mut stream = std::os::unix::net::UnixStream::connect(&auth.address).unwrap();

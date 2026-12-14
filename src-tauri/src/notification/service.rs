@@ -308,7 +308,10 @@ impl NotificationService {
         let key = request.target.as_ref().map(target_key);
         if let Some(key) = &key {
             let targets = fence.targets.lock();
-            if targets.get(key).is_some_and(|entry| seq <= entry.watermark()) {
+            if targets
+                .get(key)
+                .is_some_and(|entry| seq <= entry.watermark())
+            {
                 return DispatchNotificationResult::suppressed();
             }
         }
@@ -897,10 +900,7 @@ mod tests {
         let seq1 = fence.next_seq();
         let seq2 = fence.next_seq();
 
-        assert_eq!(
-            service.withdraw_sequenced(&target, &fence, seq2),
-            Ok(())
-        );
+        assert_eq!(service.withdraw_sequenced(&target, &fence, seq2), Ok(()));
         let stale = service.dispatch_sequenced(&request, &fence, seq1);
 
         assert_eq!(stale, DispatchNotificationResult::suppressed());
@@ -996,7 +996,11 @@ mod tests {
         let result = service.dispatch_sequenced(&request, &fence, seq);
 
         assert!(result.submitted, "a withdrawn dispatch is not a failure");
-        assert_eq!(shown.load(Ordering::SeqCst), 0, "the banner was never shown");
+        assert_eq!(
+            shown.load(Ordering::SeqCst),
+            0,
+            "the banner was never shown"
+        );
     }
 
     #[test]
@@ -1008,7 +1012,8 @@ mod tests {
         );
         let fence = NotificationOrderFence::default();
 
-        let result = service.dispatch_sequenced(&targeted_request("ws-1", "fe-1"), &fence, fence.next_seq());
+        let result =
+            service.dispatch_sequenced(&targeted_request("ws-1", "fe-1"), &fence, fence.next_seq());
 
         assert!(result.submitted);
         assert_eq!(backend.count(), 1, "the default seam forwards to submit");
@@ -1068,7 +1073,10 @@ mod tests {
 
         fence_entry(&mut targets, ("ws-new".to_string(), "fe".to_string()));
 
-        assert_eq!(targets.get(&withdrawn_key).map(|e| e.last_withdrawn_seq), Some(9_999));
+        assert_eq!(
+            targets.get(&withdrawn_key).map(|e| e.last_withdrawn_seq),
+            Some(9_999)
+        );
         assert_eq!(targets.len(), 2);
     }
 }

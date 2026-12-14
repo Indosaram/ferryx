@@ -57,9 +57,15 @@ impl std::fmt::Debug for ApnsCredentials {
 impl ApnsCredentials {
     /// Reads the three variables. `Ok(None)` when none is set.
     pub fn from_env() -> Result<Option<Self>, ApnsError> {
-        let file = std::env::var("FERRYX_APNS_KEY_FILE").ok().filter(|v| !v.trim().is_empty());
-        let key_id = std::env::var("FERRYX_APNS_KEY_ID").ok().filter(|v| !v.trim().is_empty());
-        let team_id = std::env::var("FERRYX_APNS_TEAM_ID").ok().filter(|v| !v.trim().is_empty());
+        let file = std::env::var("FERRYX_APNS_KEY_FILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let key_id = std::env::var("FERRYX_APNS_KEY_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let team_id = std::env::var("FERRYX_APNS_TEAM_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         match (file, key_id, team_id) {
             (None, None, None) => Ok(None),
             (Some(file), Some(key_id), Some(team_id)) => {
@@ -74,16 +80,25 @@ impl ApnsCredentials {
     /// Test-only: credentials from a PEM already in memory, so a test needs no `.p8` on disk.
     #[cfg(test)]
     pub(crate) fn for_test(key_pem: String, key_id: &str, team_id: &str) -> Self {
-        Self { key_pem, key_id: key_id.to_string(), team_id: team_id.to_string() }
+        Self {
+            key_pem,
+            key_id: key_id.to_string(),
+            team_id: team_id.to_string(),
+        }
     }
 
     /// Reads the key at `path`. Call from a blocking worker: it touches disk.
     pub fn from_parts(path: PathBuf, key_id: String, team_id: String) -> Result<Self, ApnsError> {
         let key_pem = std::fs::read_to_string(&path).map_err(|error| {
-            ApnsError::NotConfigured(format!("APNs key {} is unreadable: {error}", path.display()))
+            ApnsError::NotConfigured(format!(
+                "APNs key {} is unreadable: {error}",
+                path.display()
+            ))
         })?;
         if !key_pem.contains("PRIVATE KEY") {
-            return Err(ApnsError::Credentials("the APNs key file is not a PKCS#8 private key".into()));
+            return Err(ApnsError::Credentials(
+                "the APNs key file is not a PKCS#8 private key".into(),
+            ));
         }
         // Both ids are ten alphanumeric characters; Apple answers anything else with an
         // uninformative 403, so reject it locally.
@@ -94,7 +109,11 @@ impl ApnsCredentials {
                 )));
             }
         }
-        Ok(Self { key_pem, key_id, team_id })
+        Ok(Self {
+            key_pem,
+            key_id,
+            team_id,
+        })
     }
 
     /// The ES256 provider token: `{"alg":"ES256","kid":<key id>}` and
@@ -103,8 +122,9 @@ impl ApnsCredentials {
         use jwt_simple::algorithms::ES256KeyPair;
         use jwt_simple::claims::{JWTClaims, NoCustomClaims};
         use jwt_simple::prelude::*;
-        let key = ES256KeyPair::from_pem(&self.key_pem)
-            .map_err(|error| ApnsError::Credentials(format!("the APNs key was rejected: {error}")))?;
+        let key = ES256KeyPair::from_pem(&self.key_pem).map_err(|error| {
+            ApnsError::Credentials(format!("the APNs key was rejected: {error}"))
+        })?;
         // `jwt-simple` takes the key id on the key and writes it as the header's `kid`.
         let key = key.with_key_id(&self.key_id);
         let claims = JWTClaims::<NoCustomClaims> {
@@ -120,8 +140,9 @@ impl ApnsCredentials {
             nonce: None,
             custom: NoCustomClaims {},
         };
-        key.sign(claims)
-            .map_err(|error| ApnsError::Credentials(format!("the APNs token was not signed: {error}")))
+        key.sign(claims).map_err(|error| {
+            ApnsError::Credentials(format!("the APNs token was not signed: {error}"))
+        })
     }
 }
 
@@ -133,7 +154,10 @@ pub struct ApnsTokenCache {
 
 impl ApnsTokenCache {
     pub fn new(credentials: ApnsCredentials) -> Self {
-        Self { credentials, token: tokio::sync::Mutex::new(None) }
+        Self {
+            credentials,
+            token: tokio::sync::Mutex::new(None),
+        }
     }
 
     /// A token valid for at least the next request, reusing the cached one while it is young.
@@ -145,7 +169,10 @@ impl ApnsTokenCache {
                 return Ok(token.clone());
             }
         }
-        let seconds = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let seconds = now
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let token = self.credentials.provider_token(seconds)?;
         *slot = Some((token.clone(), now));
         Ok(token)
@@ -243,7 +270,11 @@ pub struct Aps {
     pub thread_id: Option<String>,
     /// How hard the alert interrupts (`passive`, `active`, `time-sensitive`), decoupled from the
     /// alert's severity.
-    #[serde(rename = "interruption-level", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "interruption-level",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub interruption_level: Option<String>,
 }
 
@@ -255,8 +286,19 @@ pub struct ApsAlert {
 
 impl ApnsPayload {
     /// A decision alert: time-sensitive by default.
-    pub fn decision(title: &str, body: &str, url: Option<String>, agent_id: Option<String>) -> Self {
-        Self::alert(title, body, url, agent_id, crate::remote::push::AlertLoudness::TimeSensitive)
+    pub fn decision(
+        title: &str,
+        body: &str,
+        url: Option<String>,
+        agent_id: Option<String>,
+    ) -> Self {
+        Self::alert(
+            title,
+            body,
+            url,
+            agent_id,
+            crate::remote::push::AlertLoudness::TimeSensitive,
+        )
     }
 
     /// Any alert at `loudness`. `url` is the canonical deep link the Web Push payload carries.
@@ -270,7 +312,10 @@ impl ApnsPayload {
         let passive = loudness == crate::remote::push::AlertLoudness::Passive;
         Self {
             aps: Aps {
-                alert: ApsAlert { title: title.to_string(), body: body.to_string() },
+                alert: ApsAlert {
+                    title: title.to_string(),
+                    body: body.to_string(),
+                },
                 sound: (!passive).then(|| "default".to_string()),
                 thread_id: agent_id.clone(),
                 interruption_level: Some(loudness.interruption_level().to_string()),
@@ -438,7 +483,10 @@ pub fn redact_token(token: &str) -> String {
 }
 
 fn apns_expiration() -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     (now + u64::from(APNS_EXPIRY_SECS)).to_string()
 }
 
@@ -459,7 +507,11 @@ mod tests {
     }
 
     fn credentials() -> ApnsCredentials {
-        ApnsCredentials { key_pem: test_key_pem(), key_id: KEY_ID.into(), team_id: TEAM.into() }
+        ApnsCredentials {
+            key_pem: test_key_pem(),
+            key_id: KEY_ID.into(),
+            team_id: TEAM.into(),
+        }
     }
 
     #[test]
@@ -486,7 +538,10 @@ mod tests {
         let pair = ES256KeyPair::from_pem(&credentials.key_pem).unwrap();
         let public = ES256PublicKey::from_bytes(&pair.public_key().to_bytes()).unwrap();
         let verified = public.verify_token::<NoCustomClaims>(&token, None);
-        assert!(verified.is_ok(), "the provider token must verify: {verified:?}");
+        assert!(
+            verified.is_ok(),
+            "the provider token must verify: {verified:?}"
+        );
     }
 
     #[test]
@@ -510,7 +565,8 @@ mod tests {
     fn a_key_file_without_pem_is_refused() {
         let path = std::env::temp_dir().join(format!("ferryx-apns-bad-{}.p8", std::process::id()));
         std::fs::write(&path, "not a key").unwrap();
-        let error = ApnsCredentials::from_parts(path.clone(), KEY_ID.into(), TEAM.into()).unwrap_err();
+        let error =
+            ApnsCredentials::from_parts(path.clone(), KEY_ID.into(), TEAM.into()).unwrap_err();
         assert!(error.to_string().contains("PKCS#8"), "{error}");
         let _ = std::fs::remove_file(&path);
     }
@@ -547,7 +603,11 @@ mod tests {
         for (loudness, level, sound) in [
             (AlertLoudness::Passive, "passive", None),
             (AlertLoudness::Active, "active", Some("default")),
-            (AlertLoudness::TimeSensitive, "time-sensitive", Some("default")),
+            (
+                AlertLoudness::TimeSensitive,
+                "time-sensitive",
+                Some("default"),
+            ),
         ] {
             let payload = ApnsPayload::alert(
                 "Turn finished",
@@ -556,23 +616,37 @@ mod tests {
                 Some("mac:s1".into()),
                 loudness,
             );
-            let json: serde_json::Value = serde_json::from_str(&payload.to_json().unwrap()).unwrap();
+            let json: serde_json::Value =
+                serde_json::from_str(&payload.to_json().unwrap()).unwrap();
             assert_eq!(json["aps"]["interruption-level"], level);
             assert_eq!(json["aps"]["sound"].as_str(), sound);
             assert_eq!(json["url"], "/?panel=session&session=mac%3As1");
         }
-        assert_eq!(PushKind::Decision.default_loudness(), AlertLoudness::TimeSensitive);
+        assert_eq!(
+            PushKind::Decision.default_loudness(),
+            AlertLoudness::TimeSensitive
+        );
         assert_eq!(PushKind::Error.default_loudness(), AlertLoudness::Active);
-        assert_eq!(PushKind::Finished.default_loudness(), AlertLoudness::Passive);
+        assert_eq!(
+            PushKind::Finished.default_loudness(),
+            AlertLoudness::Passive
+        );
     }
 
     #[test]
     fn an_older_stored_registration_gains_the_default_alert_switches() {
         let stored: ApnsSubscription =
-            serde_json::from_value(serde_json::json!({"deviceId": "d", "token": "ab".repeat(32)})).unwrap();
+            serde_json::from_value(serde_json::json!({"deviceId": "d", "token": "ab".repeat(32)}))
+                .unwrap();
         assert!(stored.needs_input && stored.error_enabled);
-        assert_eq!(stored.finished_mode, crate::remote::push::FinishedMode::LongTurns);
-        assert_eq!(stored.loudness, crate::remote::push::LoudnessOverrides::default());
+        assert_eq!(
+            stored.finished_mode,
+            crate::remote::push::FinishedMode::LongTurns
+        );
+        assert_eq!(
+            stored.loudness,
+            crate::remote::push::LoudnessOverrides::default()
+        );
     }
 
     #[test]
@@ -580,7 +654,10 @@ mod tests {
         let token = format!("abcd{}wxyz", "0".repeat(56));
         let redacted = redact_token(&token);
         assert_eq!(redacted, "abcd...wxyz");
-        assert!(!redacted.contains(&token[4..60]), "the middle of the token never reaches a log");
+        assert!(
+            !redacted.contains(&token[4..60]),
+            "the middle of the token never reaches a log"
+        );
         // A value too short to redact by halves is masked whole rather than printed.
         assert_eq!(redact_token("abcd1234"), "********");
         assert_eq!(redact_token(""), "");
@@ -604,12 +681,18 @@ mod tests {
         let raw = format!("APNs request failed: {error}");
         let message = send_error_message(error);
         assert!(raw.contains(&token), "reqwest names the request url: {raw}");
-        assert!(!message.contains(&token), "a send error must not name the token: {message}");
+        assert!(
+            !message.contains(&token),
+            "a send error must not name the token: {message}"
+        );
     }
 
     #[test]
     fn sandbox_and_production_are_different_hosts() {
-        assert_ne!(ApnsEnvironment::Production.host(), ApnsEnvironment::Sandbox.host());
+        assert_ne!(
+            ApnsEnvironment::Production.host(),
+            ApnsEnvironment::Sandbox.host()
+        );
         assert!(ApnsEnvironment::Sandbox.host().contains("sandbox"));
         // A development build's token is only valid on the sandbox; the default must be
         // production so an unset field never silently misroutes a release build's token.
@@ -639,7 +722,11 @@ mod tests {
         }
         let fresh = cache.token().await.unwrap();
         assert_ne!(fresh, "stale-token", "an expired token must be replaced");
-        assert_eq!(fresh.split('.').count(), 3, "the replacement is a signed JWT");
+        assert_eq!(
+            fresh.split('.').count(),
+            3,
+            "the replacement is a signed JWT"
+        );
     }
 
     // APNs rejects a token it will not honour with `ExpiredProviderToken`. The cache still thinks
@@ -654,17 +741,30 @@ mod tests {
             // Fresh enough to be reused: only invalidation can displace it.
             *slot = Some(("rejected-token".to_string(), SystemTime::now()));
         }
-        assert_eq!(cache.token().await.unwrap(), "rejected-token", "it starts out cached");
+        assert_eq!(
+            cache.token().await.unwrap(),
+            "rejected-token",
+            "it starts out cached"
+        );
 
         cache.invalidate().await;
 
         let fresh = cache.token().await.unwrap();
-        assert_ne!(fresh, "rejected-token", "a rejected token must not be served again");
-        assert_eq!(fresh.split('.').count(), 3, "the replacement is a signed JWT");
+        assert_ne!(
+            fresh, "rejected-token",
+            "a rejected token must not be served again"
+        );
+        assert_eq!(
+            fresh.split('.').count(),
+            3,
+            "the replacement is a signed JWT"
+        );
     }
 
     fn base64_url_decode(input: &str) -> Vec<u8> {
         use base64::Engine;
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(input).unwrap()
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(input)
+            .unwrap()
     }
 }

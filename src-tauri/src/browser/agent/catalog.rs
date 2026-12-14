@@ -401,9 +401,15 @@ mod tests {
 
     #[test]
     fn network_bodies_need_an_eval_grant_and_viewport_changes_hold_the_lease() {
-        assert_eq!(ToolId::NetworkList.spec().origin_grant, Some(GrantScope::Read));
+        assert_eq!(
+            ToolId::NetworkList.spec().origin_grant,
+            Some(GrantScope::Read)
+        );
         assert!(ToolId::NetworkList.spec().sensitive);
-        assert_eq!(ToolId::NetworkBody.spec().origin_grant, Some(GrantScope::Eval));
+        assert_eq!(
+            ToolId::NetworkBody.spec().origin_grant,
+            Some(GrantScope::Eval)
+        );
         assert!(ToolId::NetworkBody.spec().sensitive);
         for tool in [ToolId::ViewportSet, ToolId::ViewportReset] {
             assert_eq!(tool.spec().origin_grant, Some(GrantScope::Interact));

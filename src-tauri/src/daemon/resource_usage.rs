@@ -181,7 +181,11 @@ impl ResourceSampler {
         std::thread::sleep(MIN_CPU_DELTA);
     }
 
-    fn sample_reading(&self, probes: &[SessionProbe], reading: PlatformReading) -> HostResourceSnapshot {
+    fn sample_reading(
+        &self,
+        probes: &[SessionProbe],
+        reading: PlatformReading,
+    ) -> HostResourceSnapshot {
         let mut unavailable = Vec::new();
         let now = Instant::now();
         let utilization = {
@@ -322,7 +326,9 @@ fn admission_from(memory: MemoryReading, disk_free_bytes: Option<u64>) -> Admiss
     };
     AdmissionReading {
         disk_free_bytes,
-        memory_total_bytes: memory.total_bytes.filter(|_| memory_available_bytes.is_some()),
+        memory_total_bytes: memory
+            .total_bytes
+            .filter(|_| memory_available_bytes.is_some()),
         memory_available_bytes,
     }
 }
@@ -344,7 +350,9 @@ pub fn cpu_idle_ratio(utilization: f32) -> f64 {
 /// A kernel built without PSI has no file (or refuses the read), and a line without a readable
 /// `avg10` is `None`.
 pub fn parse_linux_psi_memory(text: &str) -> Option<MemoryPressureLevel> {
-    let line = text.lines().find(|line| line.split_whitespace().next() == Some("some"))?;
+    let line = text
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some("some"))?;
     let avg10 = line
         .split_whitespace()
         .find_map(|field| field.strip_prefix("avg10="))?
@@ -551,9 +559,16 @@ pub fn parse_meminfo(text: &str) -> MemoryReading {
         }
     }
     let available = parse_meminfo_available(text);
-    if let (Some(total), Some(available)) = (reading.total_bytes, available.or_else(|| {
-        free.map(|free| free.saturating_add(buffers).saturating_add(cached).saturating_add(reclaimable))
-    })) {
+    if let (Some(total), Some(available)) = (
+        reading.total_bytes,
+        available.or_else(|| {
+            free.map(|free| {
+                free.saturating_add(buffers)
+                    .saturating_add(cached)
+                    .saturating_add(reclaimable)
+            })
+        }),
+    ) {
         reading.used_bytes = Some(total.saturating_sub(available));
     }
     if let (Some(total), Some(used)) = (reading.swap_total_bytes, reading.swap_used_bytes) {
@@ -586,12 +601,16 @@ pub struct ProcPidStat {
 impl ProcPidStat {
     /// `uptime_ticks` is the host uptime in the same clock ticks as `start_ticks`.
     pub fn to_row(self, ticks_per_second: u64, page_size: u64, uptime_ticks: u64) -> ProcessRow {
-        let cpu_time_ns = (u128::from(self.cpu_ticks) * 1_000_000_000 / u128::from(ticks_per_second.max(1))) as u64;
+        let cpu_time_ns = (u128::from(self.cpu_ticks) * 1_000_000_000
+            / u128::from(ticks_per_second.max(1))) as u64;
         ProcessRow {
             pid: self.pid,
             parent: self.parent,
             resident_bytes: self.rss_pages.saturating_mul(page_size),
-            cpu_percent: lifetime_cpu_percent(self.cpu_ticks, uptime_ticks.saturating_sub(self.start_ticks)),
+            cpu_percent: lifetime_cpu_percent(
+                self.cpu_ticks,
+                uptime_ticks.saturating_sub(self.start_ticks),
+            ),
             cpu_time_ns: Some(cpu_time_ns),
         }
     }
@@ -636,7 +655,13 @@ pub fn cpu_counters_from_ticks(ticks: &[u32]) -> Option<CpuCounters> {
 
 /// Free, inactive and speculative pages are all reclaimable and count as available; purgeable
 /// pages overlap with those, so including them would count the same page twice.
-pub fn vm_used_bytes(total_bytes: u64, page_size: u64, free: u32, inactive: u32, speculative: u32) -> u64 {
+pub fn vm_used_bytes(
+    total_bytes: u64,
+    page_size: u64,
+    free: u32,
+    inactive: u32,
+    speculative: u32,
+) -> u64 {
     let available_pages = u64::from(free) + u64::from(inactive) + u64::from(speculative);
     total_bytes.saturating_sub(available_pages.saturating_mul(page_size))
 }
@@ -651,7 +676,12 @@ pub fn windows_cpu_counters(idle: u64, kernel: u64, user: u64) -> CpuCounters {
 
 /// `GlobalMemoryStatusEx` figures. Swap is the commit limit and its free part, the same
 /// quantities `Win32_OperatingSystem` reports as total and free virtual memory.
-pub fn windows_memory(total_phys: u64, avail_phys: u64, total_page_file: u64, avail_page_file: u64) -> MemoryReading {
+pub fn windows_memory(
+    total_phys: u64,
+    avail_phys: u64,
+    total_page_file: u64,
+    avail_page_file: u64,
+) -> MemoryReading {
     MemoryReading {
         total_bytes: Some(total_phys),
         used_bytes: Some(total_phys.saturating_sub(avail_phys)),
@@ -666,7 +696,13 @@ pub fn parse_linux_loadavg(text: &str) -> Option<f32> {
 
 /// macOS prints this as `{ sec = 1759..., usec = 0 } Thu Jan  1 ...`.
 pub fn parse_boottime_secs(text: &str) -> Option<u64> {
-    text.split("sec = ").nth(1)?.split(',').next()?.trim().parse::<u64>().ok()
+    text.split("sec = ")
+        .nth(1)?
+        .split(',')
+        .next()?
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 pub fn parse_proc_uptime(text: &str) -> Option<u64> {
@@ -743,7 +779,11 @@ mod platform {
                 .and_then(|text| parse_linux_loadavg(&text)),
             uptime_seconds,
             disk: unix_disk_usage(disk_path),
-            processes: if with_processes { process_table(uptime_seconds) } else { None },
+            processes: if with_processes {
+                process_table(uptime_seconds)
+            } else {
+                None
+            },
             process_cpu: true,
         }
     }
@@ -758,7 +798,12 @@ mod platform {
     /// listing means `/proc` is unreadable (this daemon is always in it), which is a gap.
     fn process_table(uptime_seconds: Option<u64>) -> Option<Vec<ProcessRow>> {
         // SAFETY: `sysconf` only reads a configuration value.
-        let (ticks, page_size) = unsafe { (libc::sysconf(libc::_SC_CLK_TCK), libc::sysconf(libc::_SC_PAGESIZE)) };
+        let (ticks, page_size) = unsafe {
+            (
+                libc::sysconf(libc::_SC_CLK_TCK),
+                libc::sysconf(libc::_SC_PAGESIZE),
+            )
+        };
         let (ticks, page_size) = (u64::try_from(ticks).ok()?, u64::try_from(page_size).ok()?);
         let uptime_ticks = uptime_seconds?.saturating_mul(ticks);
         let pids = crate::terminal::session::all_process_ids();
@@ -834,7 +879,11 @@ mod platform {
             load_average_1m: load_average_1m(),
             uptime_seconds: uptime_from_boot(),
             disk: unix_disk_usage(disk_path),
-            processes: if with_processes { process_table() } else { None },
+            processes: if with_processes {
+                process_table()
+            } else {
+                None
+            },
             process_cpu: true,
         }
     }
@@ -864,7 +913,13 @@ mod platform {
         let mut size = std::mem::size_of::<T>();
         // SAFETY: `value` is writable for `size` bytes and no new value is set.
         let result = unsafe {
-            libc::sysctlbyname(name.as_ptr(), value.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0)
+            libc::sysctlbyname(
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
         };
         // SAFETY: the kernel filled all `size_of::<T>()` bytes.
         (result == 0 && size == std::mem::size_of::<T>()).then(|| unsafe { value.assume_init() })
@@ -931,7 +986,12 @@ mod platform {
             .unwrap_or(0);
         let timebase = timebase();
         let (entries, _) = table.as_chunks::<KINFO_PROC_SIZE>();
-        Some(entries.iter().map(|entry| process_row(entry, now_ns, timebase)).collect())
+        Some(
+            entries
+                .iter()
+                .map(|entry| process_row(entry, now_ns, timebase))
+                .collect(),
+        )
     }
 
     fn kinfo_proc_table() -> Option<Vec<u8>> {
@@ -941,7 +1001,14 @@ mod platform {
             let mut len = 0usize;
             // SAFETY: a size query: no buffer is passed and nothing is set.
             let sized = unsafe {
-                libc::sysctl(mib.as_mut_ptr(), mib.len() as u32, std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0)
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as u32,
+                    std::ptr::null_mut(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
             };
             if sized != 0 {
                 return None;
@@ -951,7 +1018,14 @@ mod platform {
             // SAFETY: `table` is writable for `len` bytes, and the kernel stores in `len` how many
             // it wrote.
             let read = unsafe {
-                libc::sysctl(mib.as_mut_ptr(), mib.len() as u32, table.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as u32,
+                    table.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
             };
             if read == 0 {
                 table.truncate(len - len % KINFO_PROC_SIZE);
@@ -972,7 +1046,11 @@ mod platform {
 
     /// Another user's process does not expose its task info to this daemon; it is listed with its
     /// parent link but no memory or CPU.
-    fn process_row(entry: &[u8; KINFO_PROC_SIZE], now_ns: u64, timebase: MachTimebase) -> ProcessRow {
+    fn process_row(
+        entry: &[u8; KINFO_PROC_SIZE],
+        now_ns: u64,
+        timebase: MachTimebase,
+    ) -> ProcessRow {
         let pid = read_i32(entry, P_PID);
         let mut row = ProcessRow {
             pid: pid as u32,
@@ -986,19 +1064,30 @@ mod platform {
         let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
         // SAFETY: `info` is writable for `size` bytes.
         let read = unsafe {
-            libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, (&mut info as *mut libc::proc_taskinfo).cast(), size)
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&mut info as *mut libc::proc_taskinfo).cast(),
+                size,
+            )
         };
         if read != size {
             return row;
         }
         let ticks = info.pti_total_user.saturating_add(info.pti_total_system);
-        let cpu_time_ns = (u128::from(ticks) * u128::from(timebase.numer) / u128::from(timebase.denom)) as u64;
+        let cpu_time_ns =
+            (u128::from(ticks) * u128::from(timebase.numer) / u128::from(timebase.denom)) as u64;
         let mut start_sec = [0u8; 8];
         start_sec.copy_from_slice(&entry[P_STARTTIME_SEC..P_STARTTIME_SEC + 8]);
         let start_ns = u64::try_from(i64::from_ne_bytes(start_sec))
             .unwrap_or(0)
             .saturating_mul(1_000_000_000)
-            .saturating_add(u64::try_from(read_i32(entry, P_STARTTIME_USEC)).unwrap_or(0).saturating_mul(1_000));
+            .saturating_add(
+                u64::try_from(read_i32(entry, P_STARTTIME_USEC))
+                    .unwrap_or(0)
+                    .saturating_mul(1_000),
+            );
         row.resident_bytes = info.pti_resident_size;
         row.cpu_percent = lifetime_cpu_percent(cpu_time_ns, now_ns.saturating_sub(start_ns));
         row.cpu_time_ns = Some(cpu_time_ns);
@@ -1014,11 +1103,16 @@ mod platform {
     use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    use windows_sys::Win32::System::Threading::{GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
 
     pub(super) fn physical_memory() -> Option<u64> {
         memory().0.total_bytes
@@ -1039,7 +1133,11 @@ mod platform {
             load_average_1m: None,
             uptime_seconds: uptime_from_boot(),
             disk: disk_usage(disk_path),
-            processes: if with_processes { process_table() } else { None },
+            processes: if with_processes {
+                process_table()
+            } else {
+                None
+            },
             // Per-process CPU would need a second reading per process; the tree reports `None`
             // rather than a fabricated share.
             process_cpu: false,
@@ -1051,13 +1149,20 @@ mod platform {
     }
 
     pub(super) fn cpu_counters() -> Option<CpuCounters> {
-        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
         let (mut idle, mut kernel, mut user) = (zero, zero, zero);
         // SAFETY: three valid out-pointers for the duration of the call.
         if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
             return None;
         }
-        Some(windows_cpu_counters(filetime(idle), filetime(kernel), filetime(user)))
+        Some(windows_cpu_counters(
+            filetime(idle),
+            filetime(kernel),
+            filetime(user),
+        ))
     }
 
     fn memory() -> (MemoryReading, Option<MemoryPressureLevel>) {
@@ -1069,16 +1174,26 @@ mod platform {
             return (MemoryReading::default(), None);
         }
         (
-            windows_memory(status.ullTotalPhys, status.ullAvailPhys, status.ullTotalPageFile, status.ullAvailPageFile),
+            windows_memory(
+                status.ullTotalPhys,
+                status.ullAvailPhys,
+                status.ullTotalPageFile,
+                status.ullAvailPageFile,
+            ),
             windows_pressure_level(status.dwMemoryLoad),
         )
     }
 
     fn disk_usage(path: &Path) -> (Option<u64>, Option<u64>) {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
         // SAFETY: `wide` is NUL-terminated and outlives the call; the three out-pointers are valid.
-        if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) } == 0 {
+        if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) } == 0
+        {
             return (None, None);
         }
         (Some(total), Some(available))
@@ -1225,7 +1340,8 @@ mod tests {
             total: 2_000,
             idle: 1_300,
         };
-        let utilization = utilization_from_counters(previous, current, Duration::from_secs(1)).unwrap();
+        let utilization =
+            utilization_from_counters(previous, current, Duration::from_secs(1)).unwrap();
         assert!((utilization - 0.6).abs() < 0.0001, "got {utilization}");
     }
 
@@ -1235,10 +1351,7 @@ mod tests {
             total: 1_000,
             idle: 900,
         };
-        let reset = CpuCounters {
-            total: 10,
-            idle: 1,
-        };
+        let reset = CpuCounters { total: 10, idle: 1 };
         assert_eq!(
             utilization_from_counters(previous, reset, Duration::from_secs(1)),
             None
@@ -1292,11 +1405,18 @@ SReclaimable:     100000 kB
     #[test]
     fn proc_files_missing_fields_report_gaps_instead_of_zeros() {
         let reading = parse_meminfo("MemFree: 1000 kB\nMemAvailable: 2000 kB\nSwapFree: 10 kB\n");
-        assert_eq!(reading, MemoryReading::default(), "no MemTotal or SwapTotal: nothing to report");
+        assert_eq!(
+            reading,
+            MemoryReading::default(),
+            "no MemTotal or SwapTotal: nothing to report"
+        );
         let reading = parse_meminfo("MemTotal: 4000 kB\nSwapTotal: garbage kB\nSwapFree: 10 kB\n");
         assert_eq!(reading.total_bytes, Some(4_000 * 1024));
         assert_eq!(reading.used_bytes, None, "neither MemAvailable nor MemFree");
-        assert_eq!((reading.swap_total_bytes, reading.swap_used_bytes), (None, None));
+        assert_eq!(
+            (reading.swap_total_bytes, reading.swap_used_bytes),
+            (None, None)
+        );
         assert_eq!(parse_proc_stat("intr 1 2 3\ncpu0 1 2 3 4\n"), None);
         assert_eq!(parse_proc_stat("cpu  1 2 3\n"), None);
         assert_eq!(parse_proc_uptime(""), None);
@@ -1307,13 +1427,23 @@ SReclaimable:     100000 kB
     fn vm_statistics_count_free_inactive_and_speculative_as_available() {
         let total = 64 * 1024 * 1024 * 1024u64;
         let available = (10_000 + 20_000 + 5_000) * 16_384u64;
-        assert_eq!(vm_used_bytes(total, 16_384, 10_000, 20_000, 5_000), total - available);
-        assert_eq!(vm_used_bytes(1024, 16_384, 10, 0, 0), 0, "available beyond total saturates");
+        assert_eq!(
+            vm_used_bytes(total, 16_384, 10_000, 20_000, 5_000),
+            total - available
+        );
+        assert_eq!(
+            vm_used_bytes(1024, 16_384, 10, 0, 0),
+            0,
+            "available beyond total saturates"
+        );
     }
 
     #[test]
     fn load_average_boottime_and_uptime_parsers() {
-        assert_eq!(parse_linux_loadavg("0.42 0.30 0.20 1/400 12345"), Some(0.42));
+        assert_eq!(
+            parse_linux_loadavg("0.42 0.30 0.20 1/400 12345"),
+            Some(0.42)
+        );
         assert_eq!(
             parse_boottime_secs("{ sec = 1759000000, usec = 0 } Thu Jan  1 00:00:00 2026"),
             Some(1_759_000_000)
@@ -1337,7 +1467,12 @@ SReclaimable:     100000 kB
 
     #[test]
     fn session_usage_sums_the_whole_process_tree() {
-        let table = rows(&[(100, 1, 1000, 0.5), (101, 100, 2000, 1.0), (102, 101, 500, 0.25), (999, 1, 8000, 9.0)]);
+        let table = rows(&[
+            (100, 1, 1000, 0.5),
+            (101, 100, 2000, 1.0),
+            (102, 101, 500, 0.25),
+            (999, 1, 8000, 9.0),
+        ]);
         let usage = session_usage(&probes()[0], &table, true);
         assert_eq!(usage.process_count, Some(3));
         assert_eq!(usage.resident_bytes, Some((1000 + 2000 + 500) * 1024));
@@ -1366,13 +1501,24 @@ SReclaimable:     100000 kB
     #[test]
     fn sampler_names_every_metric_it_could_not_read() {
         let sampler = ResourceSampler::new();
-        let snapshot = sampler.sample_reading(&probes(), PlatformReading {
-            counters: None, memory: MemoryReading::default(), memory_pressure: None,
-            load_average_1m: None, uptime_seconds: None, disk: (None, None),
-            processes: None, process_cpu: false,
-        });
+        let snapshot = sampler.sample_reading(
+            &probes(),
+            PlatformReading {
+                counters: None,
+                memory: MemoryReading::default(),
+                memory_pressure: None,
+                load_average_1m: None,
+                uptime_seconds: None,
+                disk: (None, None),
+                processes: None,
+                process_cpu: false,
+            },
+        );
         assert!(snapshot.unavailable.contains(&"cpuUtilization".to_string()));
-        assert_eq!(snapshot.cpu_idle_ratio, None, "no utilization, no idle share");
+        assert_eq!(
+            snapshot.cpu_idle_ratio, None,
+            "no utilization, no idle share"
+        );
         assert_eq!(snapshot.sessions.len(), 2);
         assert_eq!(snapshot.sessions[1].session_id, "s2");
         assert_eq!(snapshot.sessions[1].pid, None);
@@ -1383,8 +1529,14 @@ SReclaimable:     100000 kB
     fn consecutive_samples_report_utilization_once_counters_exist() {
         let sampler = ResourceSampler::new();
         let reading = |total, idle| PlatformReading {
-            counters: Some(CpuCounters { total, idle }), memory: MemoryReading::default(), memory_pressure: None,
-            load_average_1m: None, uptime_seconds: None, disk: (None, None), processes: None, process_cpu: false,
+            counters: Some(CpuCounters { total, idle }),
+            memory: MemoryReading::default(),
+            memory_pressure: None,
+            load_average_1m: None,
+            uptime_seconds: None,
+            disk: (None, None),
+            processes: None,
+            process_cpu: false,
         };
         let first = sampler.sample_reading(&probes(), reading(100, 50));
         assert!(first.cpu_utilization.is_none());
@@ -1393,7 +1545,9 @@ SReclaimable:     100000 kB
         match second.cpu_utilization {
             Some(value) => {
                 assert!((0.0..=1.0).contains(&value));
-                let idle = second.cpu_idle_ratio.expect("idle share beside utilization");
+                let idle = second
+                    .cpu_idle_ratio
+                    .expect("idle share beside utilization");
                 assert!((idle - (1.0 - f64::from(value))).abs() < 1e-6);
             }
             None => assert!(second.unavailable.contains(&"cpuUtilization".to_string())),
@@ -1405,14 +1559,35 @@ SReclaimable:     100000 kB
         let psi = |avg10: &str| {
             format!("some avg10={avg10} avg60=1.00 avg300=0.50 total=1234\nfull avg10=99.00 avg60=0.00 avg300=0.00 total=1\n")
         };
-        assert_eq!(parse_linux_psi_memory(&psi("0.00")), Some(MemoryPressureLevel::Nominal));
-        assert_eq!(parse_linux_psi_memory(&psi("9.99")), Some(MemoryPressureLevel::Nominal));
-        assert_eq!(parse_linux_psi_memory(&psi("10.00")), Some(MemoryPressureLevel::Warning));
-        assert_eq!(parse_linux_psi_memory(&psi("39.99")), Some(MemoryPressureLevel::Warning));
-        assert_eq!(parse_linux_psi_memory(&psi("40.00")), Some(MemoryPressureLevel::Critical));
-        assert_eq!(parse_linux_psi_memory(&psi("88.10")), Some(MemoryPressureLevel::Critical));
+        assert_eq!(
+            parse_linux_psi_memory(&psi("0.00")),
+            Some(MemoryPressureLevel::Nominal)
+        );
+        assert_eq!(
+            parse_linux_psi_memory(&psi("9.99")),
+            Some(MemoryPressureLevel::Nominal)
+        );
+        assert_eq!(
+            parse_linux_psi_memory(&psi("10.00")),
+            Some(MemoryPressureLevel::Warning)
+        );
+        assert_eq!(
+            parse_linux_psi_memory(&psi("39.99")),
+            Some(MemoryPressureLevel::Warning)
+        );
+        assert_eq!(
+            parse_linux_psi_memory(&psi("40.00")),
+            Some(MemoryPressureLevel::Critical)
+        );
+        assert_eq!(
+            parse_linux_psi_memory(&psi("88.10")),
+            Some(MemoryPressureLevel::Critical)
+        );
         // The `full` line never stands in for a missing `some` line.
-        assert_eq!(parse_linux_psi_memory("full avg10=99.00 avg60=0.00 avg300=0.00 total=1\n"), None);
+        assert_eq!(
+            parse_linux_psi_memory("full avg10=99.00 avg60=0.00 avg300=0.00 total=1\n"),
+            None
+        );
         assert_eq!(parse_linux_psi_memory(&psi("garbage")), None);
         assert_eq!(parse_linux_psi_memory(&psi("-1.0")), None);
         assert_eq!(parse_linux_psi_memory(&psi("NaN")), None);
@@ -1427,12 +1602,30 @@ SReclaimable:     100000 kB
         for unknown in [0, 3, 8] {
             assert_eq!(macos_pressure_level(unknown), None, "level {unknown}");
         }
-        assert_eq!(windows_pressure_level(0), Some(MemoryPressureLevel::Nominal));
-        assert_eq!(windows_pressure_level(74), Some(MemoryPressureLevel::Nominal));
-        assert_eq!(windows_pressure_level(75), Some(MemoryPressureLevel::Warning));
-        assert_eq!(windows_pressure_level(89), Some(MemoryPressureLevel::Warning));
-        assert_eq!(windows_pressure_level(90), Some(MemoryPressureLevel::Critical));
-        assert_eq!(windows_pressure_level(100), Some(MemoryPressureLevel::Critical));
+        assert_eq!(
+            windows_pressure_level(0),
+            Some(MemoryPressureLevel::Nominal)
+        );
+        assert_eq!(
+            windows_pressure_level(74),
+            Some(MemoryPressureLevel::Nominal)
+        );
+        assert_eq!(
+            windows_pressure_level(75),
+            Some(MemoryPressureLevel::Warning)
+        );
+        assert_eq!(
+            windows_pressure_level(89),
+            Some(MemoryPressureLevel::Warning)
+        );
+        assert_eq!(
+            windows_pressure_level(90),
+            Some(MemoryPressureLevel::Critical)
+        );
+        assert_eq!(
+            windows_pressure_level(100),
+            Some(MemoryPressureLevel::Critical)
+        );
         assert_eq!(windows_pressure_level(101), None);
     }
 
@@ -1440,20 +1633,38 @@ SReclaimable:     100000 kB
     fn a_host_without_a_pressure_reading_names_the_gap_instead_of_reporting_nominal() {
         let sampler = ResourceSampler::new();
         let reading = |memory_pressure| PlatformReading {
-            counters: None, memory: MemoryReading::default(), memory_pressure,
-            load_average_1m: None, uptime_seconds: None, disk: (None, None), processes: None, process_cpu: false,
+            counters: None,
+            memory: MemoryReading::default(),
+            memory_pressure,
+            load_average_1m: None,
+            uptime_seconds: None,
+            disk: (None, None),
+            processes: None,
+            process_cpu: false,
         };
         // A kernel without PSI: `parse_linux_psi_memory` never ran, so nothing was read.
         let missing = sampler.sample_reading(&[], reading(None));
         assert_eq!(missing.memory_pressure, None);
-        assert!(missing.unavailable.iter().any(|name| name == MEMORY_PRESSURE_UNAVAILABLE));
+        assert!(missing
+            .unavailable
+            .iter()
+            .any(|name| name == MEMORY_PRESSURE_UNAVAILABLE));
         let wire = serde_json::to_value(&missing).unwrap();
-        assert!(wire.get("memoryPressure").is_none(), "an absent level stays off the wire");
+        assert!(
+            wire.get("memoryPressure").is_none(),
+            "an absent level stays off the wire"
+        );
         assert!(wire.get("cpuIdleRatio").is_none());
 
         let critical = sampler.sample_reading(&[], reading(Some(MemoryPressureLevel::Critical)));
-        assert_eq!(critical.memory_pressure, Some(MemoryPressureLevel::Critical));
-        assert!(!critical.unavailable.iter().any(|name| name == MEMORY_PRESSURE_UNAVAILABLE));
+        assert_eq!(
+            critical.memory_pressure,
+            Some(MemoryPressureLevel::Critical)
+        );
+        assert!(!critical
+            .unavailable
+            .iter()
+            .any(|name| name == MEMORY_PRESSURE_UNAVAILABLE));
         let wire = serde_json::to_value(&critical).unwrap();
         assert_eq!(wire["memoryPressure"], "Critical");
 
@@ -1479,12 +1690,22 @@ SReclaimable:     100000 kB
         let stat = parse_proc_pid_stat(PID_STAT).unwrap();
         assert_eq!(
             stat,
-            ProcPidStat { pid: 4242, parent: 4241, cpu_ticks: 200, start_ticks: 9_000, rss_pages: 2_048 }
+            ProcPidStat {
+                pid: 4242,
+                parent: 4241,
+                cpu_ticks: 200,
+                start_ticks: 9_000,
+                rss_pages: 2_048
+            }
         );
         let row = stat.to_row(100, 4096, 10_000);
         assert_eq!(row.resident_bytes, 2_048 * 4096);
         assert_eq!(row.cpu_time_ns, Some(2_000_000_000));
-        assert!((row.cpu_percent - 20.0).abs() < 0.001, "200 ticks over 1000: {}", row.cpu_percent);
+        assert!(
+            (row.cpu_percent - 20.0).abs() < 0.001,
+            "200 ticks over 1000: {}",
+            row.cpu_percent
+        );
     }
 
     #[test]
@@ -1502,16 +1723,33 @@ SReclaimable:     100000 kB
     fn a_process_started_this_tick_reports_no_lifetime_cpu() {
         assert_eq!(lifetime_cpu_percent(5, 0), 0.0);
         let stat = parse_proc_pid_stat(PID_STAT).unwrap();
-        assert_eq!(stat.to_row(100, 4096, 1).cpu_percent, 0.0, "uptime before start saturates");
+        assert_eq!(
+            stat.to_row(100, 4096, 1).cpu_percent,
+            0.0,
+            "uptime before start saturates"
+        );
     }
 
     #[test]
     fn host_counters_from_mach_ticks_and_windows_times() {
         let counters = cpu_counters_from_ticks(&[100, 50, 800, 50]).unwrap();
-        assert_eq!(counters, CpuCounters { total: 1_000, idle: 800 });
+        assert_eq!(
+            counters,
+            CpuCounters {
+                total: 1_000,
+                idle: 800
+            }
+        );
         assert_eq!(cpu_counters_from_ticks(&[100, 50]), None);
         let windows = windows_cpu_counters(700, 900, 100);
-        assert_eq!(windows, CpuCounters { total: 1_000, idle: 700 }, "kernel time includes idle");
+        assert_eq!(
+            windows,
+            CpuCounters {
+                total: 1_000,
+                idle: 700
+            },
+            "kernel time includes idle"
+        );
     }
 
     #[test]
@@ -1523,28 +1761,47 @@ SReclaimable:     100000 kB
     }
 
     fn timed_row(pid: u32, cpu_percent: f32, cpu_time_ns: u64) -> ProcessRow {
-        ProcessRow { pid, parent: 1, resident_bytes: 0, cpu_percent, cpu_time_ns: Some(cpu_time_ns) }
+        ProcessRow {
+            pid,
+            parent: 1,
+            resident_bytes: 0,
+            cpu_percent,
+            cpu_time_ns: Some(cpu_time_ns),
+        }
     }
 
     #[test]
     fn process_cpu_is_the_rate_since_the_previous_sample() {
         let mut state = SampleState::default();
         let start = Instant::now();
-        let mut first = vec![timed_row(10, 3.0, 1_000_000_000), timed_row(11, 7.0, 5_000_000_000)];
+        let mut first = vec![
+            timed_row(10, 3.0, 1_000_000_000),
+            timed_row(11, 7.0, 5_000_000_000),
+        ];
         apply_process_cpu_deltas(&mut state, &mut first, start);
-        assert_eq!(first[0].cpu_percent, 3.0, "first sight keeps the lifetime average");
+        assert_eq!(
+            first[0].cpu_percent, 3.0,
+            "first sight keeps the lifetime average"
+        );
 
         // 10: +500ms over 1s; 11: CPU time went backwards, so the pid was reused.
         let mut second = vec![timed_row(10, 3.0, 1_500_000_000), timed_row(11, 9.0, 1_000)];
         apply_process_cpu_deltas(&mut state, &mut second, start + Duration::from_secs(1));
-        assert!((second[0].cpu_percent - 50.0).abs() < 0.001, "got {}", second[0].cpu_percent);
+        assert!(
+            (second[0].cpu_percent - 50.0).abs() < 0.001,
+            "got {}",
+            second[0].cpu_percent
+        );
         assert_eq!(second[1].cpu_percent, 9.0);
 
         // Too soon after the baseline: repeat the last rate and keep the baseline.
         let mut third = vec![timed_row(10, 3.0, 1_600_000_000)];
         apply_process_cpu_deltas(&mut state, &mut third, start + Duration::from_millis(1_100));
         assert!((third[0].cpu_percent - 50.0).abs() < 0.001);
-        assert_eq!(state.processes_sampled_at, Some(start + Duration::from_secs(1)));
+        assert_eq!(
+            state.processes_sampled_at,
+            Some(start + Duration::from_secs(1))
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -1556,9 +1813,16 @@ SReclaimable:     100000 kB
         assert!(reading.counters.is_some());
         assert!(reading.disk.0.is_some_and(|total| total > 0));
         let rows = reading.processes.expect("process table");
-        let own = rows.iter().find(|row| row.pid == std::process::id()).expect("own pid listed");
+        let own = rows
+            .iter()
+            .find(|row| row.pid == std::process::id())
+            .expect("own pid listed");
         assert!(own.resident_bytes > 0);
         #[cfg(unix)]
-        assert_eq!(own.parent, std::os::unix::process::parent_id(), "parent link of this process");
+        assert_eq!(
+            own.parent,
+            std::os::unix::process::parent_id(),
+            "parent link of this process"
+        );
     }
 }

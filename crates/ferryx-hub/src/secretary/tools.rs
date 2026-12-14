@@ -98,7 +98,11 @@ impl PrUntil {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WatchCondition {
     /// A GitHub pull request, read with the owner's `gh` sign-in.
-    Pr { repo: String, number: u64, until: PrUntil },
+    Pr {
+        repo: String,
+        number: u64,
+        until: PrUntil,
+    },
     /// An http(s) URL: fires when the status equals `status` and/or the body contains
     /// `body_contains` (both when both are given).
     Url {
@@ -223,7 +227,11 @@ impl SecretaryCall {
         digest.update([0u8]);
         digest.update(format!("{self:?}").as_bytes());
         let hash = digest.finalize();
-        let hex: String = hash.iter().take(5).map(|byte| format!("{byte:02x}")).collect();
+        let hex: String = hash
+            .iter()
+            .take(5)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         Some(format!("{prefix}-{hex}"))
     }
 }
@@ -550,7 +558,11 @@ fn parse_watch(payload: WatchPayload) -> Result<SecretaryCall, WorkToolRejection
             )))
         }
     };
-    if let Some(stray) = payload.given().into_iter().find(|name| !allowed.contains(name)) {
+    if let Some(stray) = payload
+        .given()
+        .into_iter()
+        .find(|name| !allowed.contains(name))
+    {
         return Err(invalid(format!("{stray} does not apply to a {kind} watch")));
     }
     if let Some(every) = payload.every_seconds {
@@ -562,7 +574,9 @@ fn parse_watch(payload: WatchPayload) -> Result<SecretaryCall, WorkToolRejection
     }
     if let Some(hours) = payload.expires_in_hours {
         if hours == 0 || hours > MAX_WATCH_HOURS {
-            return Err(invalid(format!("expiresInHours must be 1 to {MAX_WATCH_HOURS}")));
+            return Err(invalid(format!(
+                "expiresInHours must be 1 to {MAX_WATCH_HOURS}"
+            )));
         }
     }
     let condition = match kind.as_str() {
@@ -579,14 +593,11 @@ fn parse_watch(payload: WatchPayload) -> Result<SecretaryCall, WorkToolRejection
             if !valid_repo {
                 return Err(invalid("repo must be owner/name"));
             }
-            let number = payload.number.filter(|number| *number > 0).ok_or_else(|| {
-                invalid("number must be the pull request number")
-            })?;
-            let until = payload
-                .until
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("merged");
+            let number = payload
+                .number
+                .filter(|number| *number > 0)
+                .ok_or_else(|| invalid("number must be the pull request number"))?;
+            let until = payload.until.as_deref().map(str::trim).unwrap_or("merged");
             let until = PrUntil::parse(until).ok_or_else(|| {
                 invalid("until must be merged, closed, ci_passed, ci_failed or ci_finished")
             })?;
@@ -632,8 +643,13 @@ fn parse_watch(payload: WatchPayload) -> Result<SecretaryCall, WorkToolRejection
             if argv[0].trim().is_empty() {
                 return Err(invalid("argv[0] must name a program"));
             }
-            if argv.iter().any(|arg| arg.len() > MAX_ARG || arg.contains('\0')) {
-                return Err(invalid(format!("every argv word must be at most {MAX_ARG} bytes")));
+            if argv
+                .iter()
+                .any(|arg| arg.len() > MAX_ARG || arg.contains('\0'))
+            {
+                return Err(invalid(format!(
+                    "every argv word must be at most {MAX_ARG} bytes"
+                )));
             }
             let cwd = optional_bounded("cwd", payload.cwd, 4096)?;
             if cwd
@@ -749,7 +765,11 @@ pub struct NewJob {
 }
 
 /// The cron's next run after `after` in `tz`.
-pub fn cron_next(cron: &str, tz: Tz, after: DateTime<Utc>) -> Result<DateTime<Utc>, WorkToolRejection> {
+pub fn cron_next(
+    cron: &str,
+    tz: Tz,
+    after: DateTime<Utc>,
+) -> Result<DateTime<Utc>, WorkToolRejection> {
     crate::schedule::next_run_tz(cron, after, Some(tz.name()))
         .map_err(|error| invalid(error.to_string()))
 }
@@ -777,8 +797,10 @@ pub fn plan(
                 })?,
                 (None, Some(seconds)) => {
                     let seconds = i64::try_from(*seconds).unwrap_or(i64::MAX);
-                    now.checked_add_signed(TimeDelta::try_seconds(seconds).unwrap_or(TimeDelta::MAX))
-                        .ok_or_else(|| invalid("inSeconds is too large"))?
+                    now.checked_add_signed(
+                        TimeDelta::try_seconds(seconds).unwrap_or(TimeDelta::MAX),
+                    )
+                    .ok_or_else(|| invalid("inSeconds is too large"))?
                 }
                 (None, None) => return Err(invalid("a reminder needs at or inSeconds")),
             };
@@ -953,11 +975,23 @@ mod tests {
     #[test]
     fn a_reminder_needs_exactly_one_time() {
         assert!(parse("remind", json!({"text": "call mom"})).is_err());
-        assert!(parse("remind", json!({"text": "x", "at": "2026-12-10 09:00", "inSeconds": 5})).is_err());
+        assert!(parse(
+            "remind",
+            json!({"text": "x", "at": "2026-12-10 09:00", "inSeconds": 5})
+        )
+        .is_err());
         assert!(parse("remind", json!({"text": " ", "inSeconds": 5})).is_err());
         assert!(parse("remind", json!({"text": "x", "inSeconds": 0})).is_err());
-        assert!(parse("remind", json!({"text": "x", "inSeconds": 5, "channel": "C1"})).is_err());
-        let call = parse("supervisor_remind", json!({"text": " call mom ", "inSeconds": 600})).unwrap();
+        assert!(parse(
+            "remind",
+            json!({"text": "x", "inSeconds": 5, "channel": "C1"})
+        )
+        .is_err());
+        let call = parse(
+            "supervisor_remind",
+            json!({"text": " call mom ", "inSeconds": 600}),
+        )
+        .unwrap();
         assert_eq!(
             call,
             SecretaryCall::Remind {
@@ -971,10 +1005,20 @@ mod tests {
     #[test]
     fn a_local_reminder_time_is_read_in_the_owner_zone() {
         // 09:00 in Seoul is 00:00 UTC, exactly now: not in the future.
-        let call = parse("remind", json!({"text": "standup", "at": "2026-12-10 09:00"})).unwrap();
+        let call = parse(
+            "remind",
+            json!({"text": "standup", "at": "2026-12-10 09:00"}),
+        )
+        .unwrap();
         assert!(plan(&call, "slack:C1/1.2", now(), seoul()).is_err());
-        let call = parse("remind", json!({"text": "standup", "at": "2026-12-10T09:30"})).unwrap();
-        let job = plan(&call, "slack:C1/1.2", now(), seoul()).unwrap().unwrap();
+        let call = parse(
+            "remind",
+            json!({"text": "standup", "at": "2026-12-10T09:30"}),
+        )
+        .unwrap();
+        let job = plan(&call, "slack:C1/1.2", now(), seoul())
+            .unwrap()
+            .unwrap();
         assert_eq!(job.next_at, unstamp("2026-12-10T00:30:00Z").unwrap());
         assert_eq!(job.kind, JobKind::Remind);
         assert_eq!(job.spec["text"], "standup");
@@ -996,7 +1040,11 @@ mod tests {
         let call = parse("remind", json!({"text": "x", "inSeconds": 60})).unwrap();
         assert_eq!(call.job_id("m1"), call.job_id("m1"));
         assert_ne!(call.job_id("m1"), call.job_id("m2"));
-        assert!(SecretaryCall::ListJobs { include_finished: false }.job_id("m1").is_none());
+        assert!(SecretaryCall::ListJobs {
+            include_finished: false
+        }
+        .job_id("m1")
+        .is_none());
     }
 
     #[test]
@@ -1006,36 +1054,132 @@ mod tests {
             json!({"title": "t", "kind": "pr", "repo": "a/b", "number": 3, "url": "https://x"}),
         )
         .unwrap_err();
-        assert!(error.message.contains("url does not apply"), "{}", error.message);
+        assert!(
+            error.message.contains("url does not apply"),
+            "{}",
+            error.message
+        );
         assert!(parse("watch", json!({"title": "t", "kind": "weather"})).is_err());
-        assert!(parse("watch", json!({"title": "t", "kind": "pr", "repo": "nope", "number": 3})).is_err());
+        assert!(parse(
+            "watch",
+            json!({"title": "t", "kind": "pr", "repo": "nope", "number": 3})
+        )
+        .is_err());
         assert!(parse("watch", json!({"title": "t", "kind": "pr", "repo": "a/b"})).is_err());
-        assert!(parse("watch", json!({"title": "t", "kind": "pr", "repo": "a/b", "number": 3, "until": "approved"})).is_err());
+        assert!(parse(
+            "watch",
+            json!({"title": "t", "kind": "pr", "repo": "a/b", "number": 3, "until": "approved"})
+        )
+        .is_err());
     }
 
     #[test]
     fn each_watch_kind_parses_with_its_defaults() {
-        let pr = parse("watch", json!({"title": "release PR", "kind": "pr", "repo": "Indosaram/ferryx", "number": 42})).unwrap();
-        assert!(matches!(pr, SecretaryCall::Watch { condition: WatchCondition::Pr { until: PrUntil::Merged, number: 42, .. }, .. }));
+        let pr = parse(
+            "watch",
+            json!({"title": "release PR", "kind": "pr", "repo": "Indosaram/ferryx", "number": 42}),
+        )
+        .unwrap();
+        assert!(matches!(
+            pr,
+            SecretaryCall::Watch {
+                condition: WatchCondition::Pr {
+                    until: PrUntil::Merged,
+                    number: 42,
+                    ..
+                },
+                ..
+            }
+        ));
         let url = parse("watch", json!({"title": "site", "kind": "url", "url": "https://example.com/health", "status": 200})).unwrap();
-        assert!(matches!(url, SecretaryCall::Watch { condition: WatchCondition::Url { status: Some(200), .. }, .. }));
-        assert!(parse("watch", json!({"title": "site", "kind": "url", "url": "ftp://example.com", "status": 200})).is_err());
-        assert!(parse("watch", json!({"title": "site", "kind": "url", "url": "https://example.com"})).is_err());
-        assert!(parse("watch", json!({"title": "f", "kind": "file", "path": "relative/file"})).is_err());
-        let command = parse("watch", json!({"title": "c", "kind": "command", "argv": ["test", "-f", "/tmp/x"]})).unwrap();
-        assert!(matches!(command, SecretaryCall::Watch { condition: WatchCondition::Command { exit_code: 0, .. }, .. }));
-        assert!(parse("watch", json!({"title": "c", "kind": "command", "argv": []})).is_err());
-        let mail = parse("watch", json!({"title": "m", "kind": "mail", "from": "boss@example.com"})).unwrap();
-        assert!(matches!(mail, SecretaryCall::Watch { condition: WatchCondition::Mail { .. }, .. }));
-        let calendar = parse("watch", json!({"title": "next meeting", "kind": "calendar"})).unwrap();
-        assert!(matches!(calendar, SecretaryCall::Watch { condition: WatchCondition::Calendar { within_minutes: 15, .. }, .. }));
-        assert!(parse("watch", json!({"title": "x", "kind": "calendar", "everySeconds": 10})).is_err());
-        assert!(parse("watch", json!({"title": "x", "kind": "calendar", "expiresInHours": 10000})).is_err());
+        assert!(matches!(
+            url,
+            SecretaryCall::Watch {
+                condition: WatchCondition::Url {
+                    status: Some(200),
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(parse(
+            "watch",
+            json!({"title": "site", "kind": "url", "url": "ftp://example.com", "status": 200})
+        )
+        .is_err());
+        assert!(parse(
+            "watch",
+            json!({"title": "site", "kind": "url", "url": "https://example.com"})
+        )
+        .is_err());
+        assert!(parse(
+            "watch",
+            json!({"title": "f", "kind": "file", "path": "relative/file"})
+        )
+        .is_err());
+        let command = parse(
+            "watch",
+            json!({"title": "c", "kind": "command", "argv": ["test", "-f", "/tmp/x"]}),
+        )
+        .unwrap();
+        assert!(matches!(
+            command,
+            SecretaryCall::Watch {
+                condition: WatchCondition::Command { exit_code: 0, .. },
+                ..
+            }
+        ));
+        assert!(parse(
+            "watch",
+            json!({"title": "c", "kind": "command", "argv": []})
+        )
+        .is_err());
+        let mail = parse(
+            "watch",
+            json!({"title": "m", "kind": "mail", "from": "boss@example.com"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            mail,
+            SecretaryCall::Watch {
+                condition: WatchCondition::Mail { .. },
+                ..
+            }
+        ));
+        let calendar = parse(
+            "watch",
+            json!({"title": "next meeting", "kind": "calendar"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            calendar,
+            SecretaryCall::Watch {
+                condition: WatchCondition::Calendar {
+                    within_minutes: 15,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(parse(
+            "watch",
+            json!({"title": "x", "kind": "calendar", "everySeconds": 10})
+        )
+        .is_err());
+        assert!(parse(
+            "watch",
+            json!({"title": "x", "kind": "calendar", "expiresInHours": 10000})
+        )
+        .is_err());
     }
 
     #[test]
     fn a_watch_looks_at_once_and_expires_by_default_after_a_week() {
-        let call = parse("watch", json!({"title": "m", "kind": "mail", "from": "a@b.c"})).unwrap();
+        let call = parse(
+            "watch",
+            json!({"title": "m", "kind": "mail", "from": "a@b.c"}),
+        )
+        .unwrap();
         let job = plan(&call, "m", now(), seoul()).unwrap().unwrap();
         assert_eq!(job.next_at, now());
         assert_eq!(job.spec["everySeconds"], DEFAULT_POLL_SECS);
@@ -1045,24 +1189,48 @@ mod tests {
 
     #[test]
     fn a_schedule_takes_the_owner_zone_and_refuses_a_tight_cron() {
-        let call = parse("schedule", json!({"title": "standup note", "cron": "0 9 * * 1-5", "post": "Standup in 5"})).unwrap();
+        let call = parse(
+            "schedule",
+            json!({"title": "standup note", "cron": "0 9 * * 1-5", "post": "Standup in 5"}),
+        )
+        .unwrap();
         let job = plan(&call, "m", now(), seoul()).unwrap().unwrap();
         // Thursday 2026-12-10 09:00 KST = 00:00 UTC, which is not after now; next is Friday.
         assert_eq!(job.next_at, unstamp("2026-12-11T00:00:00Z").unwrap());
         assert_eq!(job.spec["timezone"], "Asia/Seoul");
         let tight = parse("schedule", json!({"title": "t", "cron": "*/10 * * * *", "goal": {"title": "g", "requirements": ["r | check: pr_merged acme/app#1"]}})).unwrap();
         assert!(plan(&tight, "m", now(), seoul()).is_err());
-        let ok_post = parse("schedule", json!({"title": "t", "cron": "*/10 * * * *", "post": "p"})).unwrap();
+        let ok_post = parse(
+            "schedule",
+            json!({"title": "t", "cron": "*/10 * * * *", "post": "p"}),
+        )
+        .unwrap();
         assert!(plan(&ok_post, "m", now(), seoul()).is_ok());
-        assert!(parse("schedule", json!({"title": "t", "cron": "once:2026-12-10T00:00:00Z", "post": "p"})).is_err());
+        assert!(parse(
+            "schedule",
+            json!({"title": "t", "cron": "once:2026-12-10T00:00:00Z", "post": "p"})
+        )
+        .is_err());
         assert!(parse("schedule", json!({"title": "t", "cron": "0 9 * * *"})).is_err());
         assert!(parse("schedule", json!({"title": "t", "cron": "0 9 * * *", "post": "p", "goal": {"title": "g", "requirements": ["r"]}})).is_err());
-        assert!(parse("schedule", json!({"title": "t", "cron": "0 9 * * *", "goal": {"title": "g", "requirements": []}})).is_err());
+        assert!(parse(
+            "schedule",
+            json!({"title": "t", "cron": "0 9 * * *", "goal": {"title": "g", "requirements": []}})
+        )
+        .is_err());
         // A requirement with no check Ferryx can run is refused when the job is scheduled.
         assert!(parse("schedule", json!({"title": "t", "cron": "0 9 * * *", "goal": {"title": "g", "requirements": ["r"]}})).is_err());
-        let zone = parse("schedule", json!({"title": "t", "cron": "0 9 * * *", "post": "p", "timezone": "Mars/Base"})).unwrap();
+        let zone = parse(
+            "schedule",
+            json!({"title": "t", "cron": "0 9 * * *", "post": "p", "timezone": "Mars/Base"}),
+        )
+        .unwrap();
         assert!(plan(&zone, "m", now(), seoul()).is_err());
-        let bad = parse("schedule", json!({"title": "t", "cron": "61 9 * * *", "post": "p"})).unwrap();
+        let bad = parse(
+            "schedule",
+            json!({"title": "t", "cron": "61 9 * * *", "post": "p"}),
+        )
+        .unwrap();
         assert!(plan(&bad, "m", now(), seoul()).is_err());
     }
 
@@ -1077,7 +1245,10 @@ mod tests {
         assert_eq!(job.state, "pending_approval");
         assert_eq!(job.kind, JobKind::CalendarProposal);
         assert_eq!(job.next_at, now() + PROPOSAL_TTL);
-        assert_eq!(job.spec["draft"]["start"], json!(unstamp("2026-12-11T06:00:00Z").unwrap()));
+        assert_eq!(
+            job.spec["draft"]["start"],
+            json!(unstamp("2026-12-11T06:00:00Z").unwrap())
+        );
         let backwards = parse(
             "calendar_propose_event",
             json!({"title": "x", "start": "2026-12-11 16:00", "end": "2026-12-11 15:00"}),
@@ -1094,29 +1265,61 @@ mod tests {
 
     #[test]
     fn list_cancel_calendar_and_decide_payloads_are_closed() {
-        assert_eq!(parse("list_jobs", Value::Null).unwrap(), SecretaryCall::ListJobs { include_finished: false });
+        assert_eq!(
+            parse("list_jobs", Value::Null).unwrap(),
+            SecretaryCall::ListJobs {
+                include_finished: false
+            }
+        );
         assert!(parse("cancel_job", json!({})).is_err());
         assert!(parse("calendar_list", json!({"days": 0})).is_err());
         assert!(parse("calendar_list", json!({"days": 40})).is_err());
         assert_eq!(
             parse("calendar_list", json!({"days": 2, "freeBusy": true})).unwrap(),
-            SecretaryCall::CalendarList { from: None, days: Some(2), free_busy: true }
+            SecretaryCall::CalendarList {
+                from: None,
+                days: Some(2),
+                free_busy: true
+            }
         );
-        assert!(parse("calendar_decide", json!({"proposalId": "cal-1", "decision": "maybe"})).is_err());
+        assert!(parse(
+            "calendar_decide",
+            json!({"proposalId": "cal-1", "decision": "maybe"})
+        )
+        .is_err());
         assert_eq!(
-            parse("calendar_decide", json!({"proposalId": "cal-1", "decision": "approve"})).unwrap(),
-            SecretaryCall::CalendarDecide { proposal_id: "cal-1".into(), approve: true }
+            parse(
+                "calendar_decide",
+                json!({"proposalId": "cal-1", "decision": "approve"})
+            )
+            .unwrap(),
+            SecretaryCall::CalendarDecide {
+                proposal_id: "cal-1".into(),
+                approve: true
+            }
         );
     }
 
     #[test]
     fn local_times_dates_and_offsets_are_read() {
         let tz = seoul();
-        assert_eq!(parse_when("2026-12-10T09:00:00+09:00", tz), unstamp("2026-12-10T00:00:00Z"));
-        assert_eq!(parse_when("2026-12-10 09:00", tz), unstamp("2026-12-10T00:00:00Z"));
-        assert_eq!(parse_when("2026-12-10", tz), unstamp("2026-12-09T15:00:00Z"));
+        assert_eq!(
+            parse_when("2026-12-10T09:00:00+09:00", tz),
+            unstamp("2026-12-10T00:00:00Z")
+        );
+        assert_eq!(
+            parse_when("2026-12-10 09:00", tz),
+            unstamp("2026-12-10T00:00:00Z")
+        );
+        assert_eq!(
+            parse_when("2026-12-10", tz),
+            unstamp("2026-12-09T15:00:00Z")
+        );
         assert_eq!(parse_when("next tuesday", tz), None);
         // A wall time inside a DST gap does not exist.
-        assert_eq!(parse_when("2026-03-08 02:30", chrono_tz::America::New_York), None);
+        assert_eq!(
+            parse_when("2026-03-08 02:30", chrono_tz::America::New_York),
+            None
+        );
     }
 }

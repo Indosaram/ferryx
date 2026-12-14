@@ -120,7 +120,11 @@ impl PendingPrompts {
         // One open prompt per tab: a newer submission replaces the older one.
         entries.retain(|_, pending| pending.browser_id != browser_id);
         while entries.len() >= MAX_PENDING {
-            let Some(oldest) = entries.iter().min_by_key(|(_, pending)| pending.created).map(|(id, _)| id.clone()) else {
+            let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, pending)| pending.created)
+                .map(|(id, _)| id.clone())
+            else {
                 break;
             };
             entries.remove(&oldest);
@@ -134,7 +138,12 @@ impl PendingPrompts {
         };
         entries.insert(
             prompt.prompt_id.clone(),
-            Pending { browser_id: browser_id.to_string(), login, created: now, saving: false },
+            Pending {
+                browser_id: browser_id.to_string(),
+                login,
+                created: now,
+                saving: false,
+            },
         );
         Ok(Some(prompt))
     }
@@ -144,16 +153,27 @@ impl PendingPrompts {
     /// nothing and keeps the prompt open so Save can be tried again until it expires; any other
     /// failure, or a failed read-back after the write, uses it up. A second Save while one is
     /// running, and an unknown or expired id, are errors.
-    pub fn accept(&self, store: &VaultStore, prompt_id: &str, now: Instant) -> Result<VaultItemSummary, VaultError> {
+    pub fn accept(
+        &self,
+        store: &VaultStore,
+        prompt_id: &str,
+        now: Instant,
+    ) -> Result<VaultItemSummary, VaultError> {
         let (origin, username, password) = {
             let mut entries = self.entries.lock();
             let pending = open_prompt(&mut entries, prompt_id, now)?;
             if pending.saving {
-                return Err(VaultError::InvalidArgument("this password is already being saved".into()));
+                return Err(VaultError::InvalidArgument(
+                    "this password is already being saved".into(),
+                ));
             }
             pending.saving = true;
             let login = &pending.login;
-            (login.origin.as_str().to_string(), login.username.clone(), login.password.clone())
+            (
+                login.origin.as_str().to_string(),
+                login.username.clone(),
+                login.password.clone(),
+            )
         };
         let written = store.write_login(&origin, &username, &password);
         {
@@ -182,7 +202,9 @@ impl PendingPrompts {
 
     /// Drops a closed tab's prompt.
     pub fn forget_browser(&self, browser_id: &str) {
-        self.entries.lock().retain(|_, pending| pending.browser_id != browser_id);
+        self.entries
+            .lock()
+            .retain(|_, pending| pending.browser_id != browser_id);
     }
 }
 
@@ -192,7 +214,10 @@ fn open_prompt<'a>(
     prompt_id: &str,
     now: Instant,
 ) -> Result<&'a mut Pending, VaultError> {
-    if entries.get(prompt_id).is_some_and(|pending| now.duration_since(pending.created) >= PROMPT_TTL) {
+    if entries
+        .get(prompt_id)
+        .is_some_and(|pending| now.duration_since(pending.created) >= PROMPT_TTL)
+    {
         entries.remove(prompt_id);
     }
     entries.get_mut(prompt_id).ok_or(VaultError::PromptExpired)
@@ -215,11 +240,20 @@ pub fn fill_script(origin: &CredentialOrigin, username: &str, password: &str) ->
 /// The fill script for a saved credential on the tab showing `page_url`, or an error when the
 /// page is not exactly the credential's origin (another scheme, host or port). An https login
 /// is never sent to an http page. The page re-checks its own origin before it fills.
-pub fn fill_for_page(credential: &VaultCredential, page_url: &str) -> Result<Zeroizing<String>, VaultError> {
+pub fn fill_for_page(
+    credential: &VaultCredential,
+    page_url: &str,
+) -> Result<Zeroizing<String>, VaultError> {
     if !credential_origin_matches(credential.origin.as_str(), page_url) {
-        return Err(VaultError::InvalidArgument("this login is for another site".into()));
+        return Err(VaultError::InvalidArgument(
+            "this login is for another site".into(),
+        ));
     }
-    Ok(fill_script(&credential.origin, &credential.username, &credential.password))
+    Ok(fill_script(
+        &credential.origin,
+        &credential.username,
+        &credential.password,
+    ))
 }
 
 #[cfg(test)]
@@ -239,13 +273,29 @@ mod tests {
         assert_eq!(login.username.as_str(), "alice");
         assert!(parse_submission(&raw, "http://example.com/login").is_none());
         assert!(parse_submission(&raw, "https://sub.example.com/").is_none());
-        assert!(parse_submission(&envelope("https://evil.test", "a", "pw"), "https://example.com/").is_none());
-        assert!(parse_submission(&envelope("https://example.com", "a", ""), "https://example.com/").is_none());
-        assert!(parse_submission(r#"{"v":2,"kind":"formSubmitted","origin":"https://example.com","password":"x"}"#, "https://example.com/").is_none());
+        assert!(parse_submission(
+            &envelope("https://evil.test", "a", "pw"),
+            "https://example.com/"
+        )
+        .is_none());
+        assert!(parse_submission(
+            &envelope("https://example.com", "a", ""),
+            "https://example.com/"
+        )
+        .is_none());
+        assert!(parse_submission(
+            r#"{"v":2,"kind":"formSubmitted","origin":"https://example.com","password":"x"}"#,
+            "https://example.com/"
+        )
+        .is_none());
         assert!(parse_submission(r#"{"v":1,"kind":"formSubmitted","origin":"https://example.com","password":"x","extra":1}"#, "https://example.com/").is_none());
-        assert!(parse_submission(&"x".repeat(MAX_ENVELOPE_BYTES + 1), "https://example.com/").is_none());
+        assert!(
+            parse_submission(&"x".repeat(MAX_ENVELOPE_BYTES + 1), "https://example.com/").is_none()
+        );
         assert!(is_capture_envelope(&raw));
-        assert!(!is_capture_envelope(r#"{"v":1,"kind":"link","url":"https://a.test/"}"#));
+        assert!(!is_capture_envelope(
+            r#"{"v":1,"kind":"link","url":"https://a.test/"}"#
+        ));
     }
 
     #[test]
@@ -255,22 +305,49 @@ mod tests {
         let store = VaultStore::open(dir.path(), &keystore).unwrap();
         let prompts = PendingPrompts::default();
         let now = Instant::now();
-        let submit = |password: &str| parse_submission(&envelope("https://example.com", "alice", password), "https://example.com/").unwrap();
+        let submit = |password: &str| {
+            parse_submission(
+                &envelope("https://example.com", "alice", password),
+                "https://example.com/",
+            )
+            .unwrap()
+        };
 
-        let prompt = prompts.offer(&store, "b1", submit("pw-1"), now).unwrap().unwrap();
+        let prompt = prompts
+            .offer(&store, "b1", submit("pw-1"), now)
+            .unwrap()
+            .unwrap();
         assert!(!prompt.update);
         assert_eq!(prompt.username, "alice");
         let saved = prompts.accept(&store, &prompt.prompt_id, now).unwrap();
-        assert!(matches!(prompts.accept(&store, &prompt.prompt_id, now), Err(VaultError::PromptExpired)));
+        assert!(matches!(
+            prompts.accept(&store, &prompt.prompt_id, now),
+            Err(VaultError::PromptExpired)
+        ));
 
-        assert!(prompts.offer(&store, "b1", submit("pw-1"), now).unwrap().is_none());
-        let update = prompts.offer(&store, "b1", submit("pw-2"), now).unwrap().unwrap();
+        assert!(prompts
+            .offer(&store, "b1", submit("pw-1"), now)
+            .unwrap()
+            .is_none());
+        let update = prompts
+            .offer(&store, "b1", submit("pw-2"), now)
+            .unwrap()
+            .unwrap();
         assert!(update.update);
-        assert_eq!(prompts.accept(&store, &update.prompt_id, now).unwrap().id, saved.id);
+        assert_eq!(
+            prompts.accept(&store, &update.prompt_id, now).unwrap().id,
+            saved.id
+        );
 
-        let dismissed = prompts.offer(&store, "b1", submit("pw-3"), now).unwrap().unwrap();
+        let dismissed = prompts
+            .offer(&store, "b1", submit("pw-3"), now)
+            .unwrap()
+            .unwrap();
         prompts.dismiss(&dismissed.prompt_id, now).unwrap();
-        assert_eq!(store.credential(&saved.id).unwrap().password.as_str(), "pw-2");
+        assert_eq!(
+            store.credential(&saved.id).unwrap().password.as_str(),
+            "pw-2"
+        );
     }
 
     #[test]
@@ -290,31 +367,68 @@ mod tests {
         let store = broker.store();
         let prompts = PendingPrompts::default();
         let now = Instant::now();
-        let submit = |user: &str| parse_submission(&envelope("https://example.com", user, "pw"), "https://example.com/").unwrap();
+        let submit = |user: &str| {
+            parse_submission(
+                &envelope("https://example.com", user, "pw"),
+                "https://example.com/",
+            )
+            .unwrap()
+        };
 
         // Refused, then Save again: the same prompt saves, and only then is it used up.
-        let prompt = prompts.offer(&store, "b1", submit("alice"), now).unwrap().unwrap();
-        assert!(matches!(prompts.accept(&store, &prompt.prompt_id, now), Err(VaultError::PresenceRefused(_))));
+        let prompt = prompts
+            .offer(&store, "b1", submit("alice"), now)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            prompts.accept(&store, &prompt.prompt_id, now),
+            Err(VaultError::PresenceRefused(_))
+        ));
         let saved = prompts.accept(&store, &prompt.prompt_id, now).unwrap();
         assert_eq!(saved.username, "alice");
-        assert!(matches!(prompts.accept(&store, &prompt.prompt_id, now), Err(VaultError::PromptExpired)));
+        assert!(matches!(
+            prompts.accept(&store, &prompt.prompt_id, now),
+            Err(VaultError::PromptExpired)
+        ));
 
         // A refused prompt still expires.
-        let expiring = prompts.offer(&store, "b1", submit("bob"), now).unwrap().unwrap();
-        assert!(matches!(prompts.accept(&store, &expiring.prompt_id, now), Err(VaultError::PresenceRefused(_))));
+        let expiring = prompts
+            .offer(&store, "b1", submit("bob"), now)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            prompts.accept(&store, &expiring.prompt_id, now),
+            Err(VaultError::PresenceRefused(_))
+        ));
         let calls = broker.presence_calls();
         assert!(matches!(
             prompts.accept(&store, &expiring.prompt_id, now + PROMPT_TTL),
             Err(VaultError::PromptExpired)
         ));
-        assert!(matches!(prompts.dismiss(&expiring.prompt_id, now), Err(VaultError::PromptExpired)));
+        assert!(matches!(
+            prompts.dismiss(&expiring.prompt_id, now),
+            Err(VaultError::PromptExpired)
+        ));
 
         // A refused prompt can be dismissed, which uses it up.
-        let dismissed = prompts.offer(&store, "b1", submit("carol"), now).unwrap().unwrap();
-        assert!(matches!(prompts.accept(&store, &dismissed.prompt_id, now), Err(VaultError::PresenceRefused(_))));
+        let dismissed = prompts
+            .offer(&store, "b1", submit("carol"), now)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            prompts.accept(&store, &dismissed.prompt_id, now),
+            Err(VaultError::PresenceRefused(_))
+        ));
         prompts.dismiss(&dismissed.prompt_id, now).unwrap();
-        assert!(matches!(prompts.accept(&store, &dismissed.prompt_id, now), Err(VaultError::PromptExpired)));
-        assert_eq!(broker.presence_calls(), calls + 1, "an expired or dismissed prompt never asks for presence");
+        assert!(matches!(
+            prompts.accept(&store, &dismissed.prompt_id, now),
+            Err(VaultError::PromptExpired)
+        ));
+        assert_eq!(
+            broker.presence_calls(),
+            calls + 1,
+            "an expired or dismissed prompt never asks for presence"
+        );
         assert_eq!(store.list(None).len(), 1, "refused saves write nothing");
     }
 
@@ -332,7 +446,11 @@ mod tests {
     use super::super::owner_client::OwnerTransport;
 
     impl OwnerTransport for Faulty {
-        fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, VaultError> {
+        fn call(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> Result<serde_json::Value, VaultError> {
             use std::sync::atomic::Ordering;
             let (failing, after_write) = self.fail;
             if method == failing && (!after_write || self.wrote.load(Ordering::SeqCst)) {
@@ -380,39 +498,93 @@ mod tests {
         let prompts = PendingPrompts::default();
         let now = Instant::now();
         let submit = |user: &str, password: &str| {
-            parse_submission(&envelope("https://example.com", user, password), "https://example.com/").unwrap()
+            parse_submission(
+                &envelope("https://example.com", user, password),
+                "https://example.com/",
+            )
+            .unwrap()
         };
 
         // The login was written, then reading it back failed: a retry must not ask again.
-        let store = faulty_store(&broker, ("items.list", true), || VaultError::Corrupted("list failed".into()));
-        let prompt = prompts.offer(&store, "b1", submit("alice", "pw"), now).unwrap().unwrap();
+        let store = faulty_store(&broker, ("items.list", true), || {
+            VaultError::Corrupted("list failed".into())
+        });
+        let prompt = prompts
+            .offer(&store, "b1", submit("alice", "pw"), now)
+            .unwrap()
+            .unwrap();
         let calls = broker.presence_calls();
-        assert!(matches!(prompts.accept(&store, &prompt.prompt_id, now), Err(VaultError::Corrupted(_))));
-        assert!(matches!(prompts.accept(&store, &prompt.prompt_id, now), Err(VaultError::PromptExpired)));
-        assert_eq!(broker.presence_calls(), calls + 1, "the written login is not saved twice");
+        assert!(matches!(
+            prompts.accept(&store, &prompt.prompt_id, now),
+            Err(VaultError::Corrupted(_))
+        ));
+        assert!(matches!(
+            prompts.accept(&store, &prompt.prompt_id, now),
+            Err(VaultError::PromptExpired)
+        ));
+        assert_eq!(
+            broker.presence_calls(),
+            calls + 1,
+            "the written login is not saved twice"
+        );
         assert_eq!(broker.store().list(None).len(), 1);
 
         // A login the store rejects outright never saves.
         let store = broker.store();
         let too_long = "x".repeat(2000);
-        let rejected = prompts.offer(&store, "b1", submit("bob", &too_long), now).unwrap().unwrap();
-        assert!(matches!(prompts.accept(&store, &rejected.prompt_id, now), Err(VaultError::InvalidArgument(_))));
-        assert!(matches!(prompts.dismiss(&rejected.prompt_id, now), Err(VaultError::PromptExpired)));
+        let rejected = prompts
+            .offer(&store, "b1", submit("bob", &too_long), now)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            prompts.accept(&store, &rejected.prompt_id, now),
+            Err(VaultError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            prompts.dismiss(&rejected.prompt_id, now),
+            Err(VaultError::PromptExpired)
+        ));
 
         // A broken store write is not retried either.
-        let store = faulty_store(&broker, ("item.add", false), || VaultError::Corrupted("store failed".into()));
-        let broken = prompts.offer(&store, "b1", submit("carol", "pw"), now).unwrap().unwrap();
-        assert!(matches!(prompts.accept(&store, &broken.prompt_id, now), Err(VaultError::Corrupted(_))));
-        assert!(matches!(prompts.dismiss(&broken.prompt_id, now), Err(VaultError::PromptExpired)));
+        let store = faulty_store(&broker, ("item.add", false), || {
+            VaultError::Corrupted("store failed".into())
+        });
+        let broken = prompts
+            .offer(&store, "b1", submit("carol", "pw"), now)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            prompts.accept(&store, &broken.prompt_id, now),
+            Err(VaultError::Corrupted(_))
+        ));
+        assert!(matches!(
+            prompts.dismiss(&broken.prompt_id, now),
+            Err(VaultError::PromptExpired)
+        ));
 
         // A broker that went away may already have applied the write, so the prompt is used up
         // rather than asking for presence again.
-        let store = faulty_store_with(&broker, ("item.add", false), true, || VaultError::Unavailable("daemon gone".into()));
-        let unreachable = prompts.offer(&store, "b1", submit("dave", "pw"), now).unwrap().unwrap();
+        let store = faulty_store_with(&broker, ("item.add", false), true, || {
+            VaultError::Unavailable("daemon gone".into())
+        });
+        let unreachable = prompts
+            .offer(&store, "b1", submit("dave", "pw"), now)
+            .unwrap()
+            .unwrap();
         let calls = broker.presence_calls();
-        assert!(matches!(prompts.accept(&store, &unreachable.prompt_id, now), Err(VaultError::Unavailable(_))));
-        assert!(matches!(prompts.accept(&broker.store(), &unreachable.prompt_id, now), Err(VaultError::PromptExpired)));
-        assert_eq!(broker.presence_calls(), calls + 1, "a lost reply never asks for presence twice");
+        assert!(matches!(
+            prompts.accept(&store, &unreachable.prompt_id, now),
+            Err(VaultError::Unavailable(_))
+        ));
+        assert!(matches!(
+            prompts.accept(&broker.store(), &unreachable.prompt_id, now),
+            Err(VaultError::PromptExpired)
+        ));
+        assert_eq!(
+            broker.presence_calls(),
+            calls + 1,
+            "a lost reply never asks for presence twice"
+        );
     }
 
     #[test]
@@ -422,17 +594,38 @@ mod tests {
         let store = VaultStore::open(dir.path(), &keystore).unwrap();
         let prompts = PendingPrompts::default();
         let now = Instant::now();
-        let submit = |user: &str| parse_submission(&envelope("https://example.com", user, "pw"), "https://example.com/").unwrap();
-        let first = prompts.offer(&store, "b1", submit("a"), now).unwrap().unwrap();
-        let second = prompts.offer(&store, "b1", submit("b"), now).unwrap().unwrap();
-        assert!(matches!(prompts.dismiss(&first.prompt_id, now), Err(VaultError::PromptExpired)));
+        let submit = |user: &str| {
+            parse_submission(
+                &envelope("https://example.com", user, "pw"),
+                "https://example.com/",
+            )
+            .unwrap()
+        };
+        let first = prompts
+            .offer(&store, "b1", submit("a"), now)
+            .unwrap()
+            .unwrap();
+        let second = prompts
+            .offer(&store, "b1", submit("b"), now)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            prompts.dismiss(&first.prompt_id, now),
+            Err(VaultError::PromptExpired)
+        ));
         assert!(matches!(
             prompts.accept(&store, &second.prompt_id, now + PROMPT_TTL),
             Err(VaultError::PromptExpired)
         ));
-        let third = prompts.offer(&store, "b2", submit("c"), now).unwrap().unwrap();
+        let third = prompts
+            .offer(&store, "b2", submit("c"), now)
+            .unwrap()
+            .unwrap();
         prompts.forget_browser("b2");
-        assert!(matches!(prompts.dismiss(&third.prompt_id, now), Err(VaultError::PromptExpired)));
+        assert!(matches!(
+            prompts.dismiss(&third.prompt_id, now),
+            Err(VaultError::PromptExpired)
+        ));
     }
 
     #[test]
@@ -471,7 +664,10 @@ mod tests {
             "file:///tmp/login.html",
         ] {
             assert!(
-                matches!(fill_for_page(&saved, page), Err(VaultError::InvalidArgument(_))),
+                matches!(
+                    fill_for_page(&saved, page),
+                    Err(VaultError::InvalidArgument(_))
+                ),
                 "{page} must not receive the https://example.com login"
             );
         }
@@ -484,10 +680,15 @@ mod tests {
     fn the_fill_script_survives_the_engine_line_protocol() {
         // The Chromium engine joins a command onto one line, so a `//` comment would swallow
         // the rest of the script there.
-        assert!(!FILL_SCRIPT.lines().any(|line| line.trim_start().starts_with("//")));
+        assert!(!FILL_SCRIPT
+            .lines()
+            .any(|line| line.trim_start().starts_with("//")));
         let origin = origin_of_page("https://example.com/").unwrap();
         let script = fill_script(&origin, "ada", "line\nbreak");
-        let fill = ferryx_browser_engine_protocol::Command::Fill { tab: "b1".into(), script: script.to_string() };
+        let fill = ferryx_browser_engine_protocol::Command::Fill {
+            tab: "b1".into(),
+            script: script.to_string(),
+        };
         let ferryx_browser_engine_protocol::Command::Fill { script: sent, .. } =
             ferryx_browser_engine_protocol::Command::parse(&fill.to_line()).unwrap()
         else {

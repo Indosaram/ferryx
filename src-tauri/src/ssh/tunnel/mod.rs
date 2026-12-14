@@ -210,10 +210,20 @@ pub fn validate_spec(spec: &TunnelSpec) -> Result<(), IpcError> {
         return Err(error("remotePort"));
     }
     let host = &spec.remote_host;
-    let dns = host.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
-    let ipv6 = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-    if host.contains('/') || host.contains('\0') || host.chars().any(char::is_whitespace)
+    let dns = host
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    let ipv6 = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.contains('/')
+        || host.contains('\0')
+        || host.chars().any(char::is_whitespace)
         || !(dns || ipv6.parse::<Ipv6Addr>().is_ok())
     {
         return Err(error("remoteHost"));
@@ -242,7 +252,10 @@ pub fn validate_specs_for_host(specs: &[TunnelSpec]) -> Vec<SpecError> {
     let mut errors = Vec::new();
     for (index, spec) in specs.iter().enumerate() {
         if !ids.insert(&spec.id) {
-            errors.push(SpecError::DuplicateId { index, id: spec.id.clone() });
+            errors.push(SpecError::DuplicateId {
+                index,
+                id: spec.id.clone(),
+            });
         }
         if let Some(local_port) = spec.local_port {
             if !ports.insert(local_port) {

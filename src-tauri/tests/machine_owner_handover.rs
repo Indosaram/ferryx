@@ -20,12 +20,29 @@ async fn reply(request: reqwest::RequestBuilder, status: u16) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn original_target_remains_running_when_gateway_hands_over() {
-    if supervisor::run("original_target_remains_running_when_gateway_hands_over").await { return; }
+    if supervisor::run("original_target_remains_running_when_gateway_hands_over").await {
+        return;
+    }
     // Given: all process-global library state resolves below a private supervisor root.
     let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("private HOME"));
-    assert!(home.parent().and_then(|p| p.file_name()).and_then(|p| p.to_str()).is_some_and(|name| name.starts_with("a10-owner-")), "run using the private supervisor");
-    for key in ["FERRYX_RUNTIME_DIR", "FERRYX_DATA_DIR", "FERRYX_SESSION_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR"] {
-        assert!(std::path::PathBuf::from(std::env::var_os(key).expect(key)).starts_with(home.parent().expect("supervisor")));
+    assert!(
+        home.parent()
+            .and_then(|p| p.file_name())
+            .and_then(|p| p.to_str())
+            .is_some_and(|name| name.starts_with("a10-owner-")),
+        "run using the private supervisor"
+    );
+    for key in [
+        "FERRYX_RUNTIME_DIR",
+        "FERRYX_DATA_DIR",
+        "FERRYX_SESSION_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "TMPDIR",
+    ] {
+        assert!(std::path::PathBuf::from(std::env::var_os(key).expect(key))
+            .starts_with(home.parent().expect("supervisor")));
     }
     let root = tempfile::tempdir().expect("private fixture");
     let path = root.path().to_owned();
@@ -40,12 +57,20 @@ async fn original_target_remains_running_when_gateway_hands_over() {
         Arc::new(DaemonServer::new_with_paths(Some(path.join("config")), Some(path.join("auth"))))
     }).await.expect("owner initialization");
     let (retired_tx, mut retired_rx) = tokio::sync::watch::channel(false);
-    old.handover_manager.set_retirement_action(move || { retired_tx.send_replace(true); });
+    old.handover_manager.set_retirement_action(move || {
+        retired_tx.send_replace(true);
+    });
     let mut tasks = tokio::task::JoinSet::new();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("old gateway");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("old gateway");
     let old_addr = listener.local_addr().expect("old address");
     let router = create_remote_router(old.remote_state().clone());
-    tasks.spawn(async move { axum::serve(listener, router).await.expect("old HTTP server"); });
+    tasks.spawn(async move {
+        axum::serve(listener, router)
+            .await
+            .expect("old HTTP server");
+    });
     let result = std::panic::AssertUnwindSafe(async {
         let client = reqwest::Client::builder().no_proxy().timeout(DEADLINE).build().expect("HTTP client");
         let base = format!("http://{old_addr}");
@@ -154,24 +179,40 @@ async fn original_target_remains_running_when_gateway_hands_over() {
         drop(routed);
     }).catch_unwind().await;
     for id in old.terminal_service().list_sessions() {
-        let pty = old.terminal_service().get_session(&id).expect("cleanup PTY");
-        old.terminal_service().close_session(&id).await.expect("close owned PTY");
+        let pty = old
+            .terminal_service()
+            .get_session(&id)
+            .expect("cleanup PTY");
+        old.terminal_service()
+            .close_session(&id)
+            .await
+            .expect("close owned PTY");
         assert!(pty.is_reaped());
         eprintln!("A10 owner cleanup reaped pid={:?}", pty.pid());
     }
     tasks.abort_all();
     while let Some(result) = tasks.join_next().await {
-        if let Err(error) = result { assert!(error.is_cancelled(), "{error}"); }
+        if let Err(error) = result {
+            assert!(error.is_cancelled(), "{error}");
+        }
     }
     if old.handover_manager.status() != ferryx_lib::daemon::handover::HandoverStatus::Active {
-        old.handover_manager.check_retirement_if_empty(old.terminal_service());
+        old.handover_manager
+            .check_retirement_if_empty(old.terminal_service());
         tokio::time::timeout(DEADLINE, retired_rx.wait_for(|retired| *retired))
-            .await.expect("bounded retirement cleanup").expect("retirement action observed");
-        assert_eq!(old.handover_manager.status(), ferryx_lib::daemon::handover::HandoverStatus::Retired);
+            .await
+            .expect("bounded retirement cleanup")
+            .expect("retirement action observed");
+        assert_eq!(
+            old.handover_manager.status(),
+            ferryx_lib::daemon::handover::HandoverStatus::Retired
+        );
         eprintln!("A10 owner retirement action observed after route cleanup");
     }
     drop(old);
     root.close().expect("remove fixture root");
     eprintln!("A10 owner cleanup gateway/legacy tasks joined; PTYs reaped; fixture root removed");
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }

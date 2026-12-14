@@ -39,7 +39,11 @@ fn set_delay(ctx: &AppCtx, value: &str) {
 
 fn status(ctx: &AppCtx, id: &str) -> String {
     ctx.with_db(|conn| {
-        Ok(conn.query_row("SELECT status FROM agent_send_queue WHERE id = ?1", [id], |r| r.get(0))?)
+        Ok(conn.query_row(
+            "SELECT status FROM agent_send_queue WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )?)
     })
     .unwrap()
 }
@@ -51,11 +55,17 @@ struct FakeTransport {
 
 impl FakeTransport {
     fn new(fail: bool) -> Arc<Self> {
-        Arc::new(Self { sent: AtomicUsize::new(0), fail })
+        Arc::new(Self {
+            sent: AtomicUsize::new(0),
+            fail,
+        })
     }
     fn send(
         self: &Arc<Self>,
-    ) -> impl Fn(Arc<AppCtx>, ComposeEmailRequest) -> std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send>> {
+    ) -> impl Fn(
+        Arc<AppCtx>,
+        ComposeEmailRequest,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send>> {
         let me = self.clone();
         move |_ctx, _req| {
             let me = me.clone();
@@ -81,7 +91,10 @@ fn block_on<T>(f: impl Future<Output = T>) -> T {
 #[test]
 fn agent_send_delay_defaults_to_thirty_and_never_below_the_floor() {
     let ctx = fixture();
-    assert_eq!(ctx.with_db(|c| Ok(configured_delay_seconds(c))).unwrap(), DEFAULT_DELAY_SECONDS);
+    assert_eq!(
+        ctx.with_db(|c| Ok(configured_delay_seconds(c))).unwrap(),
+        DEFAULT_DELAY_SECONDS
+    );
     for (raw, expected) in [
         ("10", 10),
         ("20", 20),
@@ -96,7 +109,11 @@ fn agent_send_delay_defaults_to_thirty_and_never_below_the_floor() {
         ("600", DEFAULT_DELAY_SECONDS),
     ] {
         set_delay(&ctx, raw);
-        assert_eq!(ctx.with_db(|c| Ok(configured_delay_seconds(c))).unwrap(), expected, "{raw}");
+        assert_eq!(
+            ctx.with_db(|c| Ok(configured_delay_seconds(c))).unwrap(),
+            expected,
+            "{raw}"
+        );
     }
 }
 
@@ -104,12 +121,20 @@ fn agent_send_delay_defaults_to_thirty_and_never_below_the_floor() {
 fn agent_send_delay_cancel_within_window_is_never_sent() {
     let ctx = fixture();
     let transport = FakeTransport::new(false);
-    let queued = ctx.with_db(|c| enqueue(c, &request("cancel me"), 10, T0)).unwrap();
+    let queued = ctx
+        .with_db(|c| enqueue(c, &request("cancel me"), 10, T0))
+        .unwrap();
     assert_eq!(queued.status, "queued");
     assert_eq!(queued.send_at_ms, T0 + 10_000);
 
-    assert!(ctx.with_db(|c| cancel(c, &queued.id)).unwrap(), "cancel inside window succeeds");
-    assert!(!ctx.with_db(|c| cancel(c, &queued.id)).unwrap(), "second cancel is a no-op");
+    assert!(
+        ctx.with_db(|c| cancel(c, &queued.id)).unwrap(),
+        "cancel inside window succeeds"
+    );
+    assert!(
+        !ctx.with_db(|c| cancel(c, &queued.id)).unwrap(),
+        "second cancel is a no-op"
+    );
 
     let delivered = block_on(run_due_with(&ctx, T0 + 60_000, transport.send())).unwrap();
     assert_eq!(delivered, 0);
@@ -122,22 +147,48 @@ fn agent_send_delay_cancel_within_window_is_never_sent() {
 fn agent_send_delay_no_cancel_sends_once_after_window_never_twice() {
     let ctx = fixture();
     let transport = FakeTransport::new(false);
-    let queued = ctx.with_db(|c| enqueue(c, &request("send me"), 20, T0)).unwrap();
+    let queued = ctx
+        .with_db(|c| enqueue(c, &request("send me"), 20, T0))
+        .unwrap();
     assert_eq!(ctx.with_db(list_pending).unwrap().len(), 1);
 
     // Before the deadline nothing goes out.
-    assert_eq!(block_on(run_due_with(&ctx, T0 + 19_999, transport.send())).unwrap(), 0);
-    assert!(!block_on(deliver_if_due(&ctx, &queued.id, T0 + 19_999, transport.send())).unwrap());
+    assert_eq!(
+        block_on(run_due_with(&ctx, T0 + 19_999, transport.send())).unwrap(),
+        0
+    );
+    assert!(!block_on(deliver_if_due(
+        &ctx,
+        &queued.id,
+        T0 + 19_999,
+        transport.send()
+    ))
+    .unwrap());
     assert_eq!(transport.count(), 0);
     assert_eq!(status(&ctx, &queued.id), "pending");
 
     // At the deadline: exactly one delivery, then every other path is a no-op.
-    assert_eq!(block_on(run_due_with(&ctx, T0 + 20_000, transport.send())).unwrap(), 1);
-    assert_eq!(block_on(run_due_with(&ctx, T0 + 90_000, transport.send())).unwrap(), 0);
-    assert!(!block_on(deliver_if_due(&ctx, &queued.id, T0 + 90_000, transport.send())).unwrap());
+    assert_eq!(
+        block_on(run_due_with(&ctx, T0 + 20_000, transport.send())).unwrap(),
+        1
+    );
+    assert_eq!(
+        block_on(run_due_with(&ctx, T0 + 90_000, transport.send())).unwrap(),
+        0
+    );
+    assert!(!block_on(deliver_if_due(
+        &ctx,
+        &queued.id,
+        T0 + 90_000,
+        transport.send()
+    ))
+    .unwrap());
     assert_eq!(transport.count(), 1);
     assert_eq!(status(&ctx, &queued.id), "sent");
-    assert!(!ctx.with_db(|c| cancel(c, &queued.id)).unwrap(), "cannot cancel after send");
+    assert!(
+        !ctx.with_db(|c| cancel(c, &queued.id)).unwrap(),
+        "cannot cancel after send"
+    );
 }
 
 #[test]
@@ -145,7 +196,8 @@ fn agent_send_delay_concurrent_sweeps_deliver_exactly_once() {
     let ctx = fixture();
     let transport = FakeTransport::new(false);
     for i in 0..5 {
-        ctx.with_db(|c| enqueue(c, &request(&format!("m{i}")), 10, T0)).unwrap();
+        ctx.with_db(|c| enqueue(c, &request(&format!("m{i}")), 10, T0))
+            .unwrap();
     }
     let rt = crate::runtime::runtime().unwrap();
     let handles: Vec<_> = (0..4)
@@ -170,10 +222,21 @@ fn agent_send_delay_concurrent_sweeps_deliver_exactly_once() {
 fn agent_send_delay_failed_send_is_recorded_not_retried() {
     let ctx = fixture();
     let transport = FakeTransport::new(true);
-    let queued = ctx.with_db(|c| enqueue(c, &request("fails"), 10, T0)).unwrap();
-    assert!(block_on(deliver_if_due(&ctx, &queued.id, T0 + 10_000, transport.send())).unwrap());
+    let queued = ctx
+        .with_db(|c| enqueue(c, &request("fails"), 10, T0))
+        .unwrap();
+    assert!(block_on(deliver_if_due(
+        &ctx,
+        &queued.id,
+        T0 + 10_000,
+        transport.send()
+    ))
+    .unwrap());
     assert_eq!(status(&ctx, &queued.id), "failed");
-    assert_eq!(block_on(run_due_with(&ctx, T0 + 99_000, transport.send())).unwrap(), 0);
+    assert_eq!(
+        block_on(run_due_with(&ctx, T0 + 99_000, transport.send())).unwrap(),
+        0
+    );
     assert_eq!(transport.count(), 1);
 }
 
@@ -181,11 +244,18 @@ fn agent_send_delay_failed_send_is_recorded_not_retried() {
 fn agent_send_delay_restart_resends_pending_but_never_replays_interrupted() {
     let ctx = fixture();
     let transport = FakeTransport::new(false);
-    let pending = ctx.with_db(|c| enqueue(c, &request("survives crash"), 30, T0)).unwrap();
-    let interrupted = ctx.with_db(|c| enqueue(c, &request("mid-smtp"), 10, T0)).unwrap();
+    let pending = ctx
+        .with_db(|c| enqueue(c, &request("survives crash"), 30, T0))
+        .unwrap();
+    let interrupted = ctx
+        .with_db(|c| enqueue(c, &request("mid-smtp"), 10, T0))
+        .unwrap();
     // Simulate a crash during SMTP for `interrupted`: it was claimed, never finished.
     ctx.with_db(|c| {
-        c.execute("UPDATE agent_send_queue SET status = 'sending' WHERE id = ?1", [&interrupted.id])?;
+        c.execute(
+            "UPDATE agent_send_queue SET status = 'sending' WHERE id = ?1",
+            [&interrupted.id],
+        )?;
         Ok(())
     })
     .unwrap();
@@ -195,8 +265,14 @@ fn agent_send_delay_restart_resends_pending_but_never_replays_interrupted() {
     assert_eq!(status(&ctx, &interrupted.id), "uncertain");
 
     // Restarted after the deadline already passed: sent once, immediately.
-    assert_eq!(block_on(run_due_with(&ctx, T0 + 3_600_000, transport.send())).unwrap(), 1);
-    assert_eq!(block_on(run_due_with(&ctx, T0 + 3_600_001, transport.send())).unwrap(), 0);
+    assert_eq!(
+        block_on(run_due_with(&ctx, T0 + 3_600_000, transport.send())).unwrap(),
+        1
+    );
+    assert_eq!(
+        block_on(run_due_with(&ctx, T0 + 3_600_001, transport.send())).unwrap(),
+        0
+    );
     assert_eq!(transport.count(), 1);
     assert_eq!(status(&ctx, &pending.id), "sent");
     assert_eq!(status(&ctx, &interrupted.id), "uncertain");
@@ -219,13 +295,36 @@ fn agent_send_delay_enabled_returns_queued_and_toast_cancel_stops_it() {
 
 #[test]
 fn agent_send_delay_override_can_only_lengthen() {
-    assert_eq!(delay_override_from_json(r#"{"agent_send_delay_seconds":30}"#), Some(30));
+    assert_eq!(
+        delay_override_from_json(r#"{"agent_send_delay_seconds":30}"#),
+        Some(30)
+    );
     assert_eq!(delay_override_from_json(r#"{"to":[]}"#), None);
-    assert_eq!(effective_delay_seconds(30, Some(0)), 30, "zero override ignored");
-    assert_eq!(effective_delay_seconds(30, Some(10)), 30, "shorter override ignored");
-    assert_eq!(effective_delay_seconds(30, Some(45)), 30, "non-option override ignored");
-    assert_eq!(effective_delay_seconds(10, Some(60)), 60, "longer override wins");
-    assert_eq!(effective_delay_seconds(0, None), MIN_DELAY_SECONDS, "floor holds");
+    assert_eq!(
+        effective_delay_seconds(30, Some(0)),
+        30,
+        "zero override ignored"
+    );
+    assert_eq!(
+        effective_delay_seconds(30, Some(10)),
+        30,
+        "shorter override ignored"
+    );
+    assert_eq!(
+        effective_delay_seconds(30, Some(45)),
+        30,
+        "non-option override ignored"
+    );
+    assert_eq!(
+        effective_delay_seconds(10, Some(60)),
+        60,
+        "longer override wins"
+    );
+    assert_eq!(
+        effective_delay_seconds(0, None),
+        MIN_DELAY_SECONDS,
+        "floor holds"
+    );
 
     let ctx = fixture();
     // Setting missing => 30 s default; a 20 s override cannot shorten it.
@@ -233,15 +332,22 @@ fn agent_send_delay_override_can_only_lengthen() {
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(value["status"], "queued");
     assert_eq!(value["delay_seconds"], 30);
-    assert!(value.get("account_id").is_none(), "wire result shape unchanged");
-    assert!(ctx.with_db(|c| cancel(c, value["id"].as_str().unwrap())).unwrap());
+    assert!(
+        value.get("account_id").is_none(),
+        "wire result shape unchanged"
+    );
+    assert!(ctx
+        .with_db(|c| cancel(c, value["id"].as_str().unwrap()))
+        .unwrap());
 
     // A 0 override (the old "send now") still queues.
     let json = block_on(agent_send(ctx.clone(), request("zero"), Some(0))).unwrap();
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(value["status"], "queued");
     assert_eq!(value["delay_seconds"], 30);
-    assert!(ctx.with_db(|c| cancel(c, value["id"].as_str().unwrap())).unwrap());
+    assert!(ctx
+        .with_db(|c| cancel(c, value["id"].as_str().unwrap()))
+        .unwrap());
 }
 
 #[test]
@@ -252,13 +358,17 @@ fn agent_send_delay_legacy_zero_setting_still_queues() {
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(value["status"], "queued");
     assert_eq!(value["delay_seconds"], MIN_DELAY_SECONDS);
-    assert!(ctx.with_db(|c| cancel(c, value["id"].as_str().unwrap())).unwrap());
+    assert!(ctx
+        .with_db(|c| cancel(c, value["id"].as_str().unwrap()))
+        .unwrap());
 }
 
 #[test]
 fn agent_send_delay_outbox_fallback_is_not_recorded_as_sent() {
     let ctx = fixture();
-    let queued = ctx.with_db(|c| enqueue(c, &request("offline"), 10, T0)).unwrap();
+    let queued = ctx
+        .with_db(|c| enqueue(c, &request("offline"), 10, T0))
+        .unwrap();
     let send = |_ctx, _req| async { Ok::<_, MailFfiError>(r#"{"status":"queued"}"#.to_string()) };
     assert!(block_on(deliver_if_due(&ctx, &queued.id, T0 + 10_000, send)).unwrap());
     assert_eq!(status(&ctx, &queued.id), "outboxed");

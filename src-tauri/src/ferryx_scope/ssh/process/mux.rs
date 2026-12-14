@@ -100,7 +100,9 @@ pub fn read_mux_frame(reader: &mut impl Read) -> Result<Option<MuxFrame>, String
         Ok(_) => {}
         Err(error) => return Err(error.to_string()),
     }
-    reader.read_exact(&mut len[1..]).map_err(|e| e.to_string())?;
+    reader
+        .read_exact(&mut len[1..])
+        .map_err(|e| e.to_string())?;
     let len = checked_mux_len(len)?;
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).map_err(|e| e.to_string())?;
@@ -110,7 +112,9 @@ pub fn read_mux_frame(reader: &mut impl Read) -> Result<Option<MuxFrame>, String
 fn checked_mux_len(header: [u8; 4]) -> Result<usize, String> {
     let len = u32::from_be_bytes(header) as usize;
     if !(5..=MAX_MUX_FRAME).contains(&len) {
-        return Err(format!("PROTOCOL_ERROR: mux frame length {len} out of range"));
+        return Err(format!(
+            "PROTOCOL_ERROR: mux frame length {len} out of range"
+        ));
     }
     Ok(len)
 }
@@ -119,7 +123,11 @@ fn frame_from_body(body: &[u8]) -> Result<MuxFrame, String> {
     let channel = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
     let kind = Kind::from_u8(body[4])
         .ok_or_else(|| format!("PROTOCOL_ERROR: unknown mux frame kind {}", body[4]))?;
-    Ok(MuxFrame { channel, kind, payload: body[5..].to_vec() })
+    Ok(MuxFrame {
+        channel,
+        kind,
+        payload: body[5..].to_vec(),
+    })
 }
 
 /// Splits one mux frame off the front of `buf`: the frame and the bytes it used.
@@ -155,7 +163,11 @@ impl Outbox {
 
     pub(crate) fn push_data(&mut self, channel: u32, bytes: &[u8]) {
         for segment in bytes.chunks(MUX_SEGMENT) {
-            self.push(MuxFrame { channel, kind: Kind::Data, payload: segment.to_vec() });
+            self.push(MuxFrame {
+                channel,
+                kind: Kind::Data,
+                payload: segment.to_vec(),
+            });
         }
     }
 
@@ -228,7 +240,9 @@ struct Shared {
 
 impl Shared {
     fn state(&self) -> MutexGuard<'_, MuxState> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Records the first reason the mux ends; later reasons are consequences of it.
@@ -285,7 +299,10 @@ where
     let mut to_daemon = daemon.try_clone().map_err(|e| e.to_string())?;
     let mut from_daemon = daemon.try_clone().map_err(|e| e.to_string())?;
     let shared = Arc::new(Shared {
-        state: Mutex::new(MuxState { last_frame: Instant::now(), end: None }),
+        state: Mutex::new(MuxState {
+            last_frame: Instant::now(),
+            end: None,
+        }),
         changed: Condvar::new(),
     });
 

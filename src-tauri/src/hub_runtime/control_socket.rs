@@ -2,7 +2,8 @@ use super::*;
 
 /// Whether this daemon's hub control listener was started; it runs once and outlives a parked hub.
 #[cfg(unix)]
-pub(super) static CONTROL_SERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) static CONTROL_SERVED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Serves `control.sock` for the hub, open or parked: `hub start` opens a parked hub first.
 /// Started once per daemon; a handover commit aborts it with the other hub tasks.
@@ -68,15 +69,20 @@ pub(super) async fn control_reply(
 ) -> String {
     if hub_parked() {
         match &parsed {
-            Ok(ferryx_hub::control::ControlOp::Stop) => return "{\"status\":\"ok\",\"op\":\"stop\"}\n".to_owned(),
-            Ok(ferryx_hub::control::ControlOp::Status) => return format!("{}\n", parked_status().await),
+            Ok(ferryx_hub::control::ControlOp::Stop) => {
+                return "{\"status\":\"ok\",\"op\":\"stop\"}\n".to_owned()
+            }
+            Ok(ferryx_hub::control::ControlOp::Status) => {
+                return format!("{}\n", parked_status().await)
+            }
             Ok(_) => ensure_open_now().await,
             Err(_) => return CONTROL_USAGE.to_owned(),
         }
     }
     // A promotion may have reopened the hub on an imported database since the last line.
     let (Some((_, running)), Some(launch)) = (supervisor_view(), supervisor_launch()) else {
-        return "{\"status\":\"failed\",\"error\":\"the hub is not open in this daemon\"}\n".to_owned();
+        return "{\"status\":\"failed\",\"error\":\"the hub is not open in this daemon\"}\n"
+            .to_owned();
     };
     let reply = match parsed {
         Ok(ferryx_hub::control::ControlOp::Stop) => {
@@ -157,17 +163,23 @@ pub(super) async fn control_reply(
 /// once (a fresh install's empty state when there is no database), with no hub tasks running.
 #[cfg(unix)]
 pub(super) async fn parked_status() -> Value {
-    let config = slot_get(&HUB_INPUTS).map(|inputs| inputs.config).unwrap_or_default();
+    let config = slot_get(&HUB_INPUTS)
+        .map(|inputs| inputs.config)
+        .unwrap_or_default();
     let pool = match existing_pool(&hub_database(&config)).await {
         Some(pool) => pool,
         None => match ferryx_hub::storage::memory().await {
             Ok(pool) => pool,
-            Err(error) => return json!({ "status": "failed", "error": format!("hub status was not read: {error}") }),
+            Err(error) => {
+                return json!({ "status": "failed", "error": format!("hub status was not read: {error}") })
+            }
         },
     };
     let lease = live_lease(Some(&pool)).await;
     let telegram = telegram_setup(config.owner_telegram_id.clone()).await;
-    let report = ferryx_hub::control::status_report(&pool, &live_hub(false, &config, lease, &telegram)).await;
+    let report =
+        ferryx_hub::control::status_report(&pool, &live_hub(false, &config, lease, &telegram))
+            .await;
     ferryx_hub::storage::close_fully(&pool).await;
     with_holder_pairing(report, holder_pairing_state(), holder_pairing_reason())
 }

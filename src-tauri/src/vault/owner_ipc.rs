@@ -817,7 +817,8 @@ fn dispatch_browser_sync_key(
                 .map_err(|_| invalid())?,
         );
         let key: &[u8; SYNC_KEY_LEN] = raw.as_slice().try_into().map_err(|_| invalid())?;
-        let sealed = seal_for_devices(identity, devices, account_id, key_id, key).map_err(refusal)?;
+        let sealed =
+            seal_for_devices(identity, devices, account_id, key_id, key).map_err(refusal)?;
         return Ok(json!({ "sealed": sealed }));
     }
     let sealed: SealedSyncKey = params
