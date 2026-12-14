@@ -2092,10 +2092,23 @@ impl PtyHandoff {
         let mut connection = self.client.lock();
         if !fenced {
             if let HandoffConnection::Open(client) = &mut *connection {
-                if let Err(error) = client.release(pty.session_id()) {
-                    tracing::warn!(session_id = pty.session_id(), %error, "RELEASE_PTY failed");
-                    // Its reply may still arrive and be read as the answer to the next call.
-                    self.poison(&mut connection);
+                match client.release(pty.session_id()) {
+                    Ok(_) => {}
+                    // `close` sends `KILL` while this reader still holds the PTY, so the keeper
+                    // retires the session before the reader sees the hang-up and gives the PTY
+                    // back. Nothing is left to take back, and the refusal was read as the answer
+                    // to this call, so the connection is still in step and stays open.
+                    Err(error) if release_found_session_retired(&error) => {
+                        tracing::debug!(
+                            session_id = pty.session_id(),
+                            "RELEASE_PTY after the keeper retired the session; nothing to give back"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(session_id = pty.session_id(), %error, "RELEASE_PTY failed");
+                        // Its reply may still arrive and be read as the answer to the next call.
+                        self.poison(&mut connection);
+                    }
                 }
             }
         }
@@ -2534,6 +2547,15 @@ fn close_clears_runtime(result: &Result<(), KeeperSessionError>) -> bool {
         Ok(()) => true,
         Err(error) => keeper_reports_session_gone(error),
     }
+}
+
+/// Whether a `RELEASE_PTY` was refused only because the keeper already retired the session.
+///
+/// That is the normal end of a closed pane: the keeper's `KILL` removes the session before its
+/// direct reader can give the PTY back. Treating it like a broken call poisoned the handoff
+/// connection and told every other direct reader to give its PTY back as well.
+fn release_found_session_retired(error: &ferryx_ptykeeper::handoff::HandoffError) -> bool {
+    error.code() == Some(KEEPER_CODE_UNKNOWN_SESSION)
 }
 
 /// Whether a poll failed because the keeper no longer holds this session at all.
@@ -4479,7 +4501,7 @@ mod direct_read_tests {
     /// it back.
     fn desyncing_keeper(dir: &Path, grants: usize) -> std::sync::mpsc::Receiver<std::os::unix::net::UnixStream> {
         use ferryx_ptykeeper::protocol::{self, Frame, Kind};
-        use std::os::fd::{AsRawFd, OwnedFd};
+        use std::os::fd::AsRawFd;
         let listener = std::os::unix::net::UnixListener::bind(KeeperClient::socket_path(dir)).expect("bind");
         let (conn_tx, conn_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -4492,17 +4514,68 @@ mod direct_read_tests {
             let mut held = Vec::new();
             while let Ok(request) = protocol::recv_frame(fd) {
                 let reply = if request.kind == Kind::AcquirePty && held.len() < grants {
-                    let mut log = ferryx_ptykeeper::bytelog::ByteLog::create(ferryx_ptykeeper::rawlog::MIN_CAPACITY)
-                        .expect("log");
-                    log.raw_mut().release_writer().expect("the daemon claims the writer role");
-                    let shared = log.raw().shm_fd().expect("shared log").try_clone_to_owned().expect("dup log");
-                    let (master, peer) = std::os::unix::net::UnixStream::pair().expect("master stand-in");
-                    let reply = Frame::new(Kind::AcquirePtyAck, request.request_id, request.frame_sequence, serde_json::json!({}))
-                        .with_fds(vec![OwnedFd::from(master), shared]);
-                    held.push((log, peer));
-                    reply
+                    grant_acquire(request, &mut held)
                 } else {
                     Frame::new(request.kind, "late-reply-to-a-timed-out-call", request.frame_sequence, serde_json::json!({}))
+                };
+                if protocol::send_frame(fd, &reply).is_err() {
+                    break;
+                }
+            }
+        });
+        conn_rx
+    }
+
+    /// Grants one `ACQUIRE_PTY` with a fresh shared log and a socket standing in for the master;
+    /// `held` keeps the keeper's ends alive for as long as the stand-in serves.
+    fn grant_acquire(
+        request: ferryx_ptykeeper::protocol::Frame,
+        held: &mut Vec<(ferryx_ptykeeper::bytelog::ByteLog, std::os::unix::net::UnixStream)>,
+    ) -> ferryx_ptykeeper::protocol::Frame {
+        use ferryx_ptykeeper::protocol::{Frame, Kind};
+        use std::os::fd::OwnedFd;
+        let mut log = ferryx_ptykeeper::bytelog::ByteLog::create(ferryx_ptykeeper::rawlog::MIN_CAPACITY)
+            .expect("log");
+        log.raw_mut().release_writer().expect("the daemon claims the writer role");
+        let shared = log.raw().shm_fd().expect("shared log").try_clone_to_owned().expect("dup log");
+        let (master, peer) = std::os::unix::net::UnixStream::pair().expect("master stand-in");
+        let reply = Frame::new(Kind::AcquirePtyAck, request.request_id, request.frame_sequence, serde_json::json!({}))
+            .with_fds(vec![OwnedFd::from(master), shared]);
+        held.push((log, peer));
+        reply
+    }
+
+    /// A stand-in keeper on `dir`'s socket that grants every `ACQUIRE_PTY` and answers every
+    /// `RELEASE_PTY` as a real keeper does once `KILL` retired the session: `UNKNOWN_SESSION`, under
+    /// the request's own id. Hands over a duplicate of its end of the connection, like
+    /// [`desyncing_keeper`].
+    fn retiring_keeper(dir: &Path) -> std::sync::mpsc::Receiver<std::os::unix::net::UnixStream> {
+        use ferryx_ptykeeper::protocol::{self, Frame, Kind};
+        use std::os::fd::AsRawFd;
+        let listener = std::os::unix::net::UnixListener::bind(KeeperClient::socket_path(dir)).expect("bind");
+        let (conn_tx, conn_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            conn_tx.send(stream.try_clone().expect("dup")).expect("hand the connection over");
+            let fd = stream.as_raw_fd();
+            let hello = protocol::recv_frame(fd).expect("hello");
+            let capabilities = serde_json::json!({ "capabilities": [ferryx_ptykeeper::CAPABILITY_FD_HANDOFF] });
+            protocol::send_frame(fd, &Frame::new(Kind::HelloAck, hello.request_id, 0, capabilities)).expect("hello ack");
+            let mut held = Vec::new();
+            while let Ok(request) = protocol::recv_frame(fd) {
+                let reply = if request.kind == Kind::AcquirePty {
+                    grant_acquire(request, &mut held)
+                } else {
+                    let message = format!(
+                        "session {} is not owned by this keeper",
+                        request.payload["sessionId"].as_str().unwrap_or_default()
+                    );
+                    Frame::new(
+                        Kind::Error,
+                        request.request_id,
+                        request.frame_sequence,
+                        serde_json::json!({ "code": KEEPER_CODE_UNKNOWN_SESSION, "message": message }),
+                    )
                 };
                 if protocol::send_frame(fd, &reply).is_err() {
                     break;
@@ -4568,5 +4641,31 @@ mod direct_read_tests {
         assert!(stop_requested(&handoff), "the remaining reader is told to give its PTY back");
         handoff.release(second, false);
         assert!(keeper_saw_eof(&keeper, Some(WAIT)));
+    }
+
+    /// Air 2026-12-14: closing a pane sends `KILL` while its direct reader still holds the PTY, so
+    /// the keeper answers that reader's `RELEASE_PTY` with `UNKNOWN_SESSION`. The answer is in step
+    /// with the call: it must neither stop the other direct readers nor close the connection they
+    /// hold their PTYs on.
+    #[test]
+    fn a_release_after_the_keeper_retired_the_session_keeps_the_connection_and_the_other_readers() {
+        let dir = tempfile::tempdir().expect("runtime dir");
+        let keeper = retiring_keeper(dir.path());
+        let handoff = PtyHandoff::new(dir.path());
+        let closed = handoff.acquire("closed-pane", 1).expect("first acquire");
+        let keeper = keeper.recv_timeout(WAIT).expect("the handoff connected");
+        let live = handoff.acquire("live-pane", 1).expect("second acquire");
+        handoff.release(closed, false);
+        assert!(!stop_requested(&handoff), "the live pane's reader is not told to give its PTY back");
+        assert!(!keeper_saw_eof(&keeper, None), "the connection closed under a live direct reader");
+        assert!(
+            matches!(*handoff.client.lock(), HandoffConnection::Open(_)),
+            "the connection is still in step and stays open"
+        );
+        let next = handoff.acquire("next-pane", 1).expect("later acquires still use the connection");
+        handoff.release(next, false);
+        handoff.release(live, false);
+        assert!(!stop_requested(&handoff));
+        assert_eq!(*handoff.active.lock(), 0);
     }
 }

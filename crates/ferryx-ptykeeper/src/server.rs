@@ -1700,8 +1700,15 @@ impl<'a> PtyHandoffs<'a> {
     fn serve_verb(&mut self, frame: &Frame) -> KeeperResult<Frame> {
         let session_id = required_str(&frame.payload, "sessionId")?;
         if frame.kind == Kind::ReleasePty {
-            let gap_written = self.keeper.release_pty(&session_id, self.holder)?;
-            self.sessions.retain(|held| *held != session_id);
+            let released = self.keeper.release_pty(&session_id, self.holder);
+            // A session `KILL` retired while this connection held its PTY is gone from the
+            // registry, so there is nothing to take back. Its id is forgotten either way: the
+            // daemon's connection lives as long as the daemon, and every pane closed on it would
+            // otherwise leave an id here for the connection's `Drop` to release in vain.
+            if matches!(&released, Ok(_) | Err(KeeperError { code: KeeperErrorCode::UnknownSession, .. })) {
+                self.sessions.retain(|held| *held != session_id);
+            }
+            let gap_written = released?;
             return Ok(acked(
                 frame,
                 serde_json::json!({ "sessionId": session_id, "gapWritten": gap_written }),
@@ -3528,5 +3535,45 @@ mod tests {
         server_thread.join().expect("server thread").expect("clean exit");
         keeper.kill(&session_id).expect("kill");
         assert_eq!(keeper.budget().used(), 0);
+    }
+
+    /// Air 2026-12-14: closing a pane sends `KILL` while the daemon's direct reader still holds the
+    /// PTY, so that reader's `RELEASE_PTY` reaches a keeper that already retired the session. The
+    /// answer stays `UNKNOWN_SESSION`, and the connection forgets the id instead of keeping it for
+    /// the rest of the daemon's life.
+    #[test]
+    fn a_release_after_kill_retired_the_held_session_is_unknown_and_forgets_the_id() {
+        let keeper = Keeper::with_default_budget("test-generation");
+        keeper
+            .spawn(SpawnRequest {
+                session_id: "closed-pane".to_owned(),
+                request_id: "request-closed-pane".to_owned(),
+                argv: vec!["/bin/cat".to_owned()],
+                env: Vec::new(),
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                epoch: 1,
+            })
+            .expect("spawn");
+        keeper.attach("closed-pane", 2, 0).expect("attach");
+        let mut handoffs = PtyHandoffs::new(&keeper);
+        let acquired = handoffs.serve(&frame(
+            Kind::AcquirePty,
+            1,
+            serde_json::json!({ "sessionId": "closed-pane", "epoch": 2 }),
+        ));
+        assert_eq!(acquired.kind, Kind::AcquirePtyAck, "{:?}", acquired.payload);
+        assert_eq!(handoffs.sessions, vec!["closed-pane".to_owned()]);
+
+        keeper.kill("closed-pane").expect("KILL retires a session whose PTY a daemon holds");
+        let released = handoffs.serve(&frame(
+            Kind::ReleasePty,
+            2,
+            serde_json::json!({ "sessionId": "closed-pane" }),
+        ));
+        assert_eq!(released.kind, Kind::Error);
+        assert_eq!(released.payload["code"], "UNKNOWN_SESSION");
+        assert!(handoffs.sessions.is_empty(), "the retired id is forgotten: {:?}", handoffs.sessions);
     }
 }
