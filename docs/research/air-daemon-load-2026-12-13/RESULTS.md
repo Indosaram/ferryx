@@ -6,8 +6,9 @@
 - Target machine: indos-MacBook-Air, which ran Ferryx 2026.1213.1 with four daemon generations alive.
 - Evidence: `.omo/evidence/air-daemon-load-20261213/` in the integration worktree. It is not committed. File names below
   refer to that directory.
-- Status on 2026-12-14: todos 13, 14, 15, 19 and 20 are still open. This document records what has been measured so
-  far. The Air re-measurement and the Retire step are marked PENDING below; no numbers are filled in for them.
+- Status on 2026-12-14: the Air re-measurement at 2026.1213.91 passed every todo 14 window criterion (section 5), but
+  its session accounting is unproven. Todo 15 retire was withheld, so two daemon generations remain; the idle CPU
+  target passed and the burst measurement was not run (section 6).
 
 ## 1. What shipped
 
@@ -189,28 +190,109 @@ Notes:
 | 2026-12-14T03:38 | evidence-annotation | F1-6 | `rc=1 passed=0` on the `ui_test_*` steps is a step-parser misread. The raw vitest output (388/423/34 passed) is authoritative. |
 | 2026-12-14T03:40 | final-verdict | F2 delta | APPROVE at `584ac94f6`, 0.85. |
 
-## 5. PENDING (todo 14 remeasure): Air at 2026.1213.91
+## 5. Air re-measurement (todo 14, 2026.1213.91)
 
-Not measured yet. To fill in from the rerun of todo 14 (e)-(f) with a dev build that contains rows 19 and 20:
+Sources: `task-14-after.txt`, `task-14-after-1213.90.txt` (the first run, section 3), `task-14-air-raw3/`
+(`analysis.txt`, `handover.txt`, `sample-20190.txt`), `task-14-session-accounting.md`.
 
-- whether a dev daemon took over, from `daemon.log` handover lines (`retained=`, `predecessors=`, "Cooperatively
-  drained") and whether the row 19 retry was needed;
-- the same before/after table as section 3, over 20 windows: `terminal_remote_status` emits, retry/ack,
-  `cmd_switch_debug_log*` invokes, `daemon.perf` (`screen_whole_shortcut + screen_legacy_throttled >= screen_whole`),
-  `app.perf.recovery`, the `MACHINE_OFFLINE` delta, and summed daemon CPU;
-- attribution from `daemon.perf` and `app.perf.recovery` (which caller drives attaches, which sessions drive retries);
-- the `codesign -dv` output of the rebuilt bundle.
+### Setup
+- Build: 2026.1213.91 from `build/air-dev-20261214` at `a5e4c3975`, which includes rows 19 and 20. It is ad-hoc
+  signed without the hardened runtime.
+- Installed at 2026-12-14T08:47:42Z. GUI pid 25207 was alive 60 of 60 s. Measured from 08:52:08Z to 09:02:08Z.
+- Starting state differs from section 3. The Air had restarted about 6 h earlier, and only one daemon was running:
+  2026.1213.90-f817de56, pid 1094. It owned the socket with 48 sessions.
 
-## 6. PENDING (todo 15): Retire results
+### Handover
+- The successor 2026.1213.91 (pid 20190) was started with `--handover-from` the legacy socket of 1094, as a child of
+  1094.
+- 20190 was serving the canonical socket by 08:52:07Z, and from 09:02:08Z it was the only socket owner.
+- The handover succeeded on the first attempt. No `handover-outcome-*.json` was found, and no `HANDOVER_BUSY` line
+  appeared in the daemon.log tail.
+- 1094 is still alive with 2 local sessions. `predecessor_retire` logs `code="PREDECESSOR_HAS_LOCAL_SESSIONS"`
+  every 60 s.
 
-Not run yet. The owner presses Retire for each generation. To fill in:
+### Before and after
+"Before" is the first run (2026.1213.90 GUI against the unfixed 2026.1213.1 daemon, section 3). "After" is the last
+20 windows of this run.
 
-- per generation (2026.1213.1 if drain left sessions, then 2026.1212.1, 2026.1207.1, 2026.1208.2): consent, `ps -p`
-  gone, per-session results (`drained`/`restored`/`failed`, refusal codes), and that the affected tabs reconnected;
-- idle: summed daemon CPU every 60 s for 10 minutes, target < 20% in >= 8 of 10 samples;
-- burst (`seq 1 3000000` in one SSH tab): `top` every 5 s for 60 s, target < 80% in >= 10 of 12 samples;
-- daemon generations alive (target 1);
-- whether the daemon memory question (1.5-2.0 GB RSS per generation, section 3) remains after the CPU fixes.
+| Measure (per 30 s window) | Threshold | Before (1213.90 run) | After (1213.91) | Verdict |
+|---|---|---|---|---|
+| `terminal_remote_status` emits | <= 50 in >= 18/20 | 4234..5656 (0/20) | 0 in 20/20 | PASS |
+| `cmd_terminal_remote_retry` and `cmd_agent_acknowledge_outcome` | <= 2 in >= 18/20 | 19/20 | 20/20 | PASS |
+| `cmd_switch_debug_log*` invokes | <= 30 in >= 18/20 | 45..67 (0/20) | 0..4 (20/20) | PASS |
+| `daemon.perf` lines | present | 0 | 29 | PASS (`screen_whole=0`, so `shortcut + throttled >= whole` holds trivially) |
+| `app.perf.recovery` lines | present | 4 | 2 | PASS |
+| `MACHINE_OFFLINE` | delta | 0 | 0 new lines in the tail during the window | PASS |
+| Summed daemon CPU (`top`, 60 s samples) | report (the < 20% target is todo 15) | 88.6..196.9 | 20190 at 14.1..19.0 plus 1094 at 1.7..2.8, about 16..21 | see todo 15 |
+
+Notes:
+- The per-sample CPU table in `task-14-after.txt` sums only the runtime-dir daemon (1094, 1.7..2.8). The 20190 values
+  come from `task-14-air-raw3/top.txt`, because 20190 runs from `/Applications`, not from a runtime dir.
+- `sample-20190.txt` (5 s): physical footprint 291.9M.
+- `daemon.perf` attribution, sample windows: `remote_event_status_suppressed` 3702..3910 per 30 s,
+  `legacy_status_forwarded=0`, `legacy_attach_snapshot=0/0`, `legacy_attach_stream=0`, `screen_unchanged` 357..416,
+  `screen_delta` 85..127, `screen_discontinuous` 225..249. Legacy-peer traffic is 0 because 20190 owns every remote
+  session.
+- `app.perf.recovery`: one session (`7931d37a`) stayed at `lastState: "missing"` and reached `paused: 1`. It was
+  already missing in the 12-13 run.
+- The `daemon.log*` total for `MACHINE_OFFLINE` fell from 8339 to 5487 because of log rotation, not because of fewer
+  refusals.
+
+### Session accounting: UNPROVEN
+The data neither proves that no session was lost nor shows a session that the handover dropped.
+- There is no pre-install id list. `pre.txt` recorded only a count (48), and the measurement script saved only
+  `len()`. The only exact list is the after list (43 ids at 09:05Z).
+- `/tmp/ferryx-501/handover-successor.log` and `pty-admission.log` are 0 bytes, and `daemon.log` has no
+  `Transferred` or `Received session exports` lines for 08:47..09:03Z. So no per-id export or accept record exists.
+- A concurrent `2026.1214.2-23f151cf` runtime dir was created at 08:43:48Z, before this install, and `pre.txt`
+  already listed socket owners `1094 20190` at 08:47:40Z. The baseline of 48 may count a transient state.
+- Counts: 48 before, 42 at 08:52, 43 at 09:02. The 2 sessions 1094 keeps are inside the 43, so the like-for-like gap
+  is 5.
+- What is known:
+  - All 13 session ids that were active in `daemon.log` from 08:30 to 08:47:41Z are in the after list.
+  - The other candidate ids are stale GUI records, ownership records with no log lines, or `7931d37a`, which was
+    missing before.
+  - `172bb370` was created about 6 min after the handover and ended 9 s later with keeper `RELEASE_PTY ...
+    UNKNOWN_SESSION`.
+
+## 6. Todo 15: retire withheld, idle measurement
+
+Sources: `task-15-after.txt`, `task-15-raw/`.
+
+- **Retire was not run.** The owner did not answer the retire question within 30 min. Also, 1094 (2026.1213.90)
+  holds 2 live local tabs (`863d5ca0`, `e5413761`), which retire refuses with `PREDECESSOR_HAS_LOCAL_SESSIONS`. No
+  retire request was sent and no tab was touched.
+
+| Criterion | Threshold | Result | Verdict |
+|---|---|---|---|
+| Daemon generations alive | == 1 | 2: 20190 (2026.1213.91) and 1094 (2026.1213.90, 2 local sessions) | NOT MET (retire withheld) |
+| Idle summed daemon CPU | < 20% in >= 8/10 | 10/10 below 20%, range 7.4..13.4 (20190 6.3..11.7, 1094 1.1..2.2) | PASS |
+| Burst summed daemon CPU | < 80% in >= 10/12 | not run: `agents spawn --agent bash` was refused with `UNSUPPORTED` "no agent is named bash" (exit 4), and no existing pane was used | NOT RUN |
+| Affected tabs reconnected | all | no retire, so no tab was affected; both 1094 tabs are still listed | N/A |
+
+- Idle was sampled 09:38:49Z..09:47:50Z, using the second sample of `top -l 2 -s 5`.
+- **Session diff.** Comparing 09:06:55Z (43 ids) with about 09:49Z (42 ids): none added, and `8c8f31e8` (owned by
+  20190) was removed.
+  - Its last `panel_latency` line was at 09:16:39Z.
+  - At 09:18:30Z the keeper answered `RELEASE_PTY failed ... UNKNOWN_SESSION` and the pump ended. The poller saw the
+    removal at 09:18:39Z.
+  - This is the same pattern as `172bb370`. The cause is undetermined: a natural shell exit followed by a keeper
+    reap, or a keeper-side drop.
+- The retire-watch poller wrote 82 lines from 09:07:07Z. 1094 stayed alive throughout.
+
+### 6.1 Follow-ups from the re-measurement and todo 15
+1. Typed `HandoverRejected.code` field (section 7, item 1).
+2. Find out why `handover-successor.log` (and `pty-admission.log`) stay empty, so that the next handover logs a
+   per-id export and accept.
+3. Keeper `RELEASE_PTY` `UNKNOWN_SESSION` for `172bb370` and `8c8f31e8`: decide whether the keeper reaped an
+   exited shell or dropped a live PTY.
+4. The measurement harness must save a pre-install session-id snapshot (`ferryx-cli session list --json`), not only a
+   count.
+5. macOS ad-hoc `--options runtime` turns on library validation and breaks FFmpeg dylib loading (section 7, item 2).
+6. The build-host picker has no OS selector. The relay host at priority 100 is always chosen first, so win32 hosts
+   are starved.
+7. `cargo fmt --check` fails across the tree (section 7, item 7).
+8. The burst measurement needs a plain-shell spawn path. `agents spawn` requires a registered agent name.
 
 ## 7. Follow-ups
 
