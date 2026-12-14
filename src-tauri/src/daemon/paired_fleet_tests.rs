@@ -206,18 +206,25 @@ async fn a_lagging_desktop_subscriber_is_told_to_resync() {
     tokio::spawn(Arc::clone(&server).handle_client(daemon_side));
     let (read_half, mut write_half) = tokio::io::split(client);
     let mut reader = BufReader::new(read_half);
-    let mut line = serde_json::to_string(&DaemonRequest::SubscribeRemoteEvents).unwrap();
-    line.push('\n');
-    write_half.write_all(line.as_bytes()).await.unwrap();
-    line.clear();
+    // On loopback transports (Windows) the first frame must carry the server's transport token;
+    // Unix authenticates by socket ownership and sends the bare request.
+    let mut frame = serde_json::to_value(&DaemonRequest::SubscribeRemoteEvents).unwrap();
+    if let (Some(token), Value::Object(map)) = (server.transport_token(), &mut frame) {
+        map.insert("token".into(), token.into());
+    }
+    write_half.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+    let mut line = String::new();
     tokio::time::timeout(WAIT, reader.read_line(&mut line))
         .await
         .expect("the subscription answer")
         .expect("read the answer");
-    assert!(matches!(
-        serde_json::from_str::<DaemonResponse>(line.trim()).unwrap(),
-        DaemonResponse::SubscribeRemoteEventsOk
-    ));
+    assert!(
+        matches!(
+            serde_json::from_str::<DaemonResponse>(line.trim()).unwrap(),
+            DaemonResponse::SubscribeRemoteEventsOk
+        ),
+        "first response is not SubscribeRemoteEventsOk: {line}"
+    );
 
     // The test runtime has one thread, so the subscriber cannot drain while this burst, larger
     // than the channel, is sent: it lags. The sentinel is the last event and survives the lag.
