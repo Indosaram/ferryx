@@ -2205,6 +2205,10 @@ struct KeeperPump {
     /// since the last attempt, or that attempt left something to retry. A direct reader arms a
     /// timer only while it is set, so a quiet session sleeps without one.
     checkpoint_armed: bool,
+    /// Set when the pump ended because the keeper answered `UNKNOWN_SESSION`: the child exited and
+    /// the keeper retired it, so this runtime must stop serving the session (see
+    /// [`forget_ended_session`]).
+    session_gone: bool,
 }
 
 impl KeeperPump {
@@ -2360,6 +2364,7 @@ impl KeeperPump {
                     %error,
                     "keeper no longer holds this session; ending its pump"
                 );
+                self.session_gone = true;
                 None
             }
             // A dropped pooled connection says nothing about the session: the next poll
@@ -2535,6 +2540,31 @@ fn checkpoint_to_fetch(
         .checkpoint_id
         .as_deref()
         .map(|checkpoint_id| (checkpoint_id, reply.checkpoint_sequence_offset))
+}
+
+/// Drops the runtime entries of a session whose pump ended on the keeper's `UNKNOWN_SESSION`, the
+/// same entries a confirmed `close` drops, or whose pump thread never started. Without this an exited shell stayed in `statuses`, so
+/// `owns` kept routing to it, `list_sessions` kept listing it and `describe_live_sessions` kept
+/// reporting a live local terminal, which held a predecessor generation alive until the tab was
+/// closed by hand. Entries a newer pump installed for the same id (a reattach at a later epoch)
+/// are left alone.
+fn forget_ended_session(
+    pump_epochs: &parking_lot::Mutex<BTreeMap<String, u64>>,
+    wakes: &parking_lot::Mutex<BTreeMap<String, PumpWake>>,
+    statuses: &parking_lot::Mutex<BTreeMap<String, KeeperSessionStatus>>,
+    session_id: &str,
+    epoch: u64,
+) {
+    let mut epochs = pump_epochs.lock();
+    if epochs.get(session_id).is_some_and(|current| *current != epoch) {
+        return;
+    }
+    epochs.remove(session_id);
+    wakes.lock().remove(session_id);
+    let mut statuses = statuses.lock();
+    if statuses.get(session_id).is_some_and(|status| status.epoch == epoch) {
+        statuses.remove(session_id);
+    }
 }
 
 /// Whether a close may drop the runtime's entries for a session.
@@ -2772,7 +2802,7 @@ impl KeeperRuntime {
 
     /// Registers a status without a keeper behind it, so `describe_live_sessions` can be driven
     /// through its real keeper loop. Test-only: production inserts a status exactly when
-    /// `start_pump` returns one.
+    /// `start_pump` starts a pump.
     #[cfg(test)]
     pub(crate) fn install_status_for_test(&self, status: KeeperSessionStatus) {
         self.statuses.lock().insert(status.session_id.clone(), status);
@@ -2793,14 +2823,13 @@ impl KeeperRuntime {
             .host
             .spawn(self.ownership.store(), spec, self.ownership.next_epoch())?;
         let (tx, rx) = tokio::sync::mpsc::channel::<KeeperOutput>(KEEPER_OUTPUT_CAPACITY);
-        let (_, status) = self.start_pump(
+        self.start_pump(
             &record.session_id,
             record.checkpoint_offset,
             record.pid,
             record.process_start_time,
             PumpSink(tx),
         )?;
-        self.statuses.lock().insert(record.session_id.clone(), status);
         Ok((record, rx))
     }
 
@@ -2855,14 +2884,13 @@ impl KeeperRuntime {
         // separates. One ordered channel is what makes that ordering structural rather than a race
         // between the pump thread and the task draining this channel.
         let (tx, rx) = tokio::sync::mpsc::channel::<KeeperOutput>(KEEPER_OUTPUT_CAPACITY);
-        let (recovered, status) = self.start_pump(
+        let recovered = self.start_pump(
             session_id,
             self.resume_offset(session_id, stored.checkpoint_offset),
             stored.pid,
             stored.process_start_time,
             PumpSink(tx),
         )?;
-        self.statuses.lock().insert(session_id.to_string(), status);
         Ok((recovered, rx))
     }
 
@@ -2988,7 +3016,8 @@ impl KeeperRuntime {
     /// The attach is what fences the epoch: the keeper refuses anything at or below the newest one
     /// it has seen, so this single call is what makes this runtime the session's reader. The attach
     /// asks for no live tap, so its connection returns to the shared pool and the pump drains output
-    /// with fenced `REPLAY` pages from then on.
+    /// with fenced `REPLAY` pages from then on. The session's status is recorded here, before the
+    /// pump runs, and the pump drops it again if the keeper retires the session.
     fn start_pump(
         &self,
         session_id: &str,
@@ -2996,7 +3025,7 @@ impl KeeperRuntime {
         pid: u32,
         process_start_time: Option<u64>,
         sink: PumpSink,
-    ) -> Result<(RecoveredSession, KeeperSessionStatus), KeeperSessionError> {
+    ) -> Result<RecoveredSession, KeeperSessionError> {
         let epoch = self.ownership.next_epoch();
         // How much history one recovery may read: the receiver's ring, which is the most a client
         // attach can be handed in one snapshot.
@@ -3030,7 +3059,7 @@ impl KeeperRuntime {
         pid: u32,
         process_start_time: Option<u64>,
         sink: PumpSink,
-    ) -> Result<(RecoveredSession, KeeperSessionStatus), KeeperSessionError> {
+    ) -> Result<RecoveredSession, KeeperSessionError> {
         let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (closed_tx, closed_rx) = std::os::unix::net::UnixStream::pair()
             .map_err(|error| KeeperSessionError::Incompatible(format!("no close channel for {session_id}: {error}")))?;
@@ -3083,6 +3112,19 @@ impl KeeperRuntime {
             self.ownership
                 .checkpoint_anchor(session_id, keeper_base, Instant::now());
         }
+        // Installed before the pump thread exists, so a child that exits at once cannot have its
+        // pump forget the session before its status is recorded and leave that status behind.
+        self.statuses.lock().insert(
+            session_id.to_string(),
+            KeeperSessionStatus {
+                session_id: session_id.to_string(),
+                epoch,
+                parser_reset_required: gap.is_some(),
+                sequence_offset: delivered,
+                pid,
+                process_start_time,
+            },
+        );
         let pump = KeeperPump {
             session_id: session_id.to_string(),
             epoch,
@@ -3097,33 +3139,33 @@ impl KeeperRuntime {
             offset: delivered,
             // Whatever was recovered may postdate the keeper's checkpoint: one interval attempt.
             checkpoint_armed: true,
+            session_gone: false,
         };
         let handoff = Arc::clone(&self.handoff);
-        std::thread::Builder::new()
+        let pump_epochs = Arc::clone(&self.pump_epochs);
+        let wakes = Arc::clone(&self.wakes);
+        let spawned = std::thread::Builder::new()
             .name(format!("ferryx-keeper-replay-{session_id}"))
             .spawn(move || {
                 let mut pump = pump;
                 pump.run(&wake_rx, &closed_rx, &handoff);
+                if pump.session_gone {
+                    forget_ended_session(&pump_epochs, &wakes, &pump.statuses, &pump.session_id, pump.epoch);
+                }
                 // This pump is the only publisher for the session, so its end is the seam where the
                 // cadence state can no longer advance: dropping it keeps a later attach from
                 // inheriting a stale backoff or a committed offset belonging to a dead pump.
                 pump.ownership.forget(&pump.session_id);
-            })
-            .map_err(|error| KeeperSessionError::Incompatible(error.to_string()))?;
-        Ok((
-            RecoveredSession {
-                replayed: Vec::new(),
-                ..recovered
-            },
-            KeeperSessionStatus {
-                session_id: session_id.to_string(),
-                epoch,
-                parser_reset_required: gap.is_some(),
-                sequence_offset: delivered,
-                pid,
-                process_start_time,
-            },
-        ))
+            });
+        if let Err(error) = spawned {
+            // No pump will ever serve the entries installed above for this epoch.
+            forget_ended_session(&self.pump_epochs, &self.wakes, &self.statuses, session_id, epoch);
+            return Err(KeeperSessionError::Incompatible(error.to_string()));
+        }
+        Ok(RecoveredSession {
+            replayed: Vec::new(),
+            ..recovered
+        })
     }
 
 }
@@ -3696,6 +3738,37 @@ mod tests {
         // still holds; refusing locally would be a guess.
         runtime.pump_epochs.lock().remove("s-1");
         assert!(matches!(runtime.current_epoch("s-1"), Ok(7)));
+    }
+
+    /// An ended pump forgets only the entries of its own epoch: a reattach that installed a newer
+    /// pump for the same id keeps serving it.
+    #[test]
+    fn an_ended_pump_never_erases_the_entries_of_a_newer_pump() {
+        let (_dir, runtime) = runtime_without_a_keeper();
+        let wake = || {
+            let (nudge, _) = std::sync::mpsc::sync_channel::<()>(1);
+            let (closed, _) = std::os::unix::net::UnixStream::pair().expect("pair");
+            PumpWake { nudge, _closed: closed }
+        };
+        runtime.statuses.lock().insert("s-1".into(), server_status("s-1", 9));
+        runtime.pump_epochs.lock().insert("s-1".into(), 9);
+        runtime.wakes.lock().insert("s-1".into(), wake());
+
+        forget_ended_session(&runtime.pump_epochs, &runtime.wakes, &runtime.statuses, "s-1", 7);
+        assert!(runtime.owns("s-1"), "a stale pump erased a newer pump's status");
+        assert_eq!(runtime.pump_epochs.lock().get("s-1"), Some(&9));
+        assert!(runtime.wakes.lock().contains_key("s-1"));
+
+        // With no pump epoch left, the status still names its own epoch and is kept for a stale one.
+        runtime.pump_epochs.lock().remove("s-1");
+        forget_ended_session(&runtime.pump_epochs, &runtime.wakes, &runtime.statuses, "s-1", 7);
+        assert!(runtime.owns("s-1"));
+
+        runtime.pump_epochs.lock().insert("s-1".into(), 9);
+        forget_ended_session(&runtime.pump_epochs, &runtime.wakes, &runtime.statuses, "s-1", 9);
+        assert!(!runtime.owns("s-1"));
+        assert!(runtime.pump_epochs.lock().is_empty());
+        assert!(runtime.wakes.lock().is_empty());
     }
 
     #[test]
@@ -4492,6 +4565,54 @@ mod direct_read_tests {
         runtime.wakes.lock().remove("idle-1");
         await_direct_readers(&runtime, 0);
         runtime.close("idle-1").expect("close");
+    }
+
+    /// Air 2026-12-14: a shell that exited normally left its runtime entries behind once its pump
+    /// ended on `UNKNOWN_SESSION`, so the daemon kept serving, listing and describing it as a live
+    /// local terminal and a predecessor generation could not retire until the tab was closed.
+    #[test]
+    fn a_session_whose_child_exited_is_no_longer_served_once_its_pump_ends() {
+        let dir = tempfile::tempdir().expect("runtime dir");
+        start_keeper(dir.path());
+        let ownership = Arc::new(KeeperOwnership::new(
+            OwnershipStore::in_runtime_dir(dir.path()),
+            CheckpointCadence::default(),
+        ));
+        let runtime = KeeperRuntime::new(KeeperSessionHost::new(dir.path()), ownership);
+        let spec = KeeperSpawnSpec {
+            session_id: "exits-1".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "printf READY; read line".into()],
+            env: Vec::new(),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            request_id: "exits-1-spawn".into(),
+        };
+        let (_record, mut rx) = runtime.spawn(&spec).expect("spawn");
+        let mut seen = Vec::new();
+        await_bytes(&mut rx, &mut seen, b"READY");
+        assert!(runtime.owns("exits-1"));
+
+        // The shell reads one line and exits normally.
+        runtime.write_input("exits-1", b"\n").expect("write");
+        // The pump drops its sender only after it forgot the session, so the receiver's end is the
+        // event that proves the cleanup ran.
+        let (ended, ended_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while rx.blocking_recv().is_some() {}
+            let _ = ended.send(());
+        });
+        ended_rx
+            .recv_timeout(WAIT)
+            .expect("the pump of an exited child never ended");
+
+        assert!(!runtime.owns("exits-1"), "an exited child is still served as a live session");
+        assert!(runtime.statuses().is_empty(), "an exited child is still reported live");
+        assert!(runtime.owned_sessions().is_empty(), "an exited child is still listed");
+        assert!(matches!(
+            runtime.current_epoch("exits-1"),
+            Err(KeeperSessionError::NotKeeperOwned { .. })
+        ));
     }
 
     /// A stand-in keeper on `dir`'s socket: it grants the first `grants` `ACQUIRE_PTY`s and answers
