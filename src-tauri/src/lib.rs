@@ -2940,6 +2940,16 @@ mod tests {
                 return Some((event, None));
             }
         }
+        // Cmd+Ctrl+1..5 selects an activity mode; it joined the default table after todo 18
+        // (57f27c13d, cbee5e48c), so the legacy chain gains the same predicate in table order.
+        if flags.contains(objc2_app_kit::NSEventModifierFlags::Command) {
+            let ctrl_only = flags.difference(objc2_app_kit::NSEventModifierFlags::Command);
+            if let Some(digit) =
+                ctrl_digit(ctrl_only, chars, key_code).filter(|digit| (1..=5).contains(digit))
+            {
+                return Some(("menu_select_activity_mode", Some(digit)));
+            }
+        }
         None
     }
 

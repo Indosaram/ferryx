@@ -3590,39 +3590,16 @@ mod persistence_tests {
     #[tokio::test]
     async fn test_p03_begin_transaction_runtime_io_failure_propagates_storage_error() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let ro_dir = temp_dir.path().join("readonly");
-        std::fs::create_dir_all(&ro_dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        }
-        let auth_path = ro_dir.join("remote-auth.json");
-        #[cfg(windows)]
-        let lock_path = auth_path.with_extension("tx.lock");
-        #[cfg(windows)]
-        let original_perms = {
-            std::fs::File::create(&lock_path).unwrap();
-            let mut perms = std::fs::metadata(&lock_path).unwrap().permissions();
-            let original = perms.clone();
-            perms.set_readonly(true);
-            std::fs::set_permissions(&lock_path, perms).unwrap();
-            original
-        };
+        let auth_path = temp_dir.path().join("remote-auth.json");
+        // A directory squatting on the transaction lock path makes opening the lock fail on every
+        // platform and for every user. Permission bits are not a reliable injection: root, an
+        // inherited ACL or a volume that ignores ownership still lets a 0o500 directory take a
+        // new file, and then the lock opens and the call fails later as Unauthorized.
+        std::fs::create_dir(auth_path.with_extension("tx.lock")).unwrap();
 
         let manager = AuthManager::with_persistence(Some(auth_path));
 
         let result = manager.validate_token("any-token");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700));
-        }
-        #[cfg(windows)]
-        {
-            let _ = std::fs::set_permissions(&lock_path, original_perms);
-        }
 
         assert!(
             result.is_err(),
