@@ -1437,10 +1437,26 @@ async fn remote_ssh_first_spawn_provisions_qualified_helper_child() {
         expected_sha256,
         "the provisioned helper must be the verified bundled asset"
     );
+    // The raw `provision` fallback installs to `default_location` and starts the helper in its
+    // legacy runtime root, so that root is the platform-independent evidence of a fallback.
     assert!(
-        !Path::new(&legacy.executable).exists(),
-        "provisioning must never fall back to a raw default-location executable"
+        !Path::new(&legacy.root).exists(),
+        "provisioning must never fall back to the raw default-location runtime root"
     );
+    if cfg!(target_os = "macos") {
+        // TCC keys a bare helper binary by its absolute path, so a macOS host keeps the
+        // qualified executable at the stable `~/.ferryx/bin` path the legacy layout also used
+        // (`qualified_location`); only the runtime root above can tell the two apart there.
+        assert_eq!(
+            qualified.executable, legacy.executable,
+            "a macOS host must keep the TCC-stable helper executable path"
+        );
+    } else {
+        assert!(
+            !Path::new(&legacy.executable).exists(),
+            "provisioning must never fall back to a raw default-location executable"
+        );
+    }
 
     wait_remote_connected(&daemon, &session_id).await;
     daemon.handle_close(&session_id).await.unwrap();
