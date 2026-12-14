@@ -363,6 +363,29 @@ fn open_handover_log() -> io::Result<(std::fs::File, std::path::PathBuf)> {
     open_private(crate::daemon::server::get_runtime_dir().join(HANDOVER_LOG_FILE))
 }
 
+/// Opens [`HANDOVER_LOG_FILE`] at `path` as a successor's stdout: append-only, created 0600, and,
+/// like [`open_private`], refusing a symlink or non-file. It stays blocking because the child
+/// inherits it.
+pub(crate) fn open_successor_stdout(path: &std::path::Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("handover log must be a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 /// Opens `path` for bounded appends, creating it 0600 and refusing a symlink or non-file.
 fn open_private(path: std::path::PathBuf) -> io::Result<(std::fs::File, std::path::PathBuf)> {
     let mut options = std::fs::OpenOptions::new();
@@ -512,6 +535,28 @@ mod tests {
         file.seek(io::SeekFrom::Start(0)).unwrap();
         file.write_all(marker.as_bytes()).unwrap();
         file.set_len(MAX_BYTES).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successor_stdout_is_private_and_refuses_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, _path, _file) = fixture_log();
+        let log = dir.path().join(HANDOVER_LOG_FILE);
+        std::fs::write(&log, b"earlier\n").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut file = open_successor_stdout(&log).unwrap();
+        file.write_all(b"later\n").unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), b"earlier\nlater\n", "appends, never truncates");
+        assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let fresh = dir.path().join("fresh.log");
+        open_successor_stdout(&fresh).unwrap();
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let link = dir.path().join("link.log");
+        std::os::unix::fs::symlink(&log, &link).unwrap();
+        assert!(open_successor_stdout(&link).is_err(), "a symlinked log is refused");
     }
 
     #[test]

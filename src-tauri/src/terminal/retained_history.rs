@@ -649,15 +649,19 @@ mod tests {
         }
         assert_eq!(retained.text.len(), 4, "one record per published chunk");
         let (closed, open) = (retained.text.range(..3), retained.text.back().unwrap());
+        // The allocator may round a shrink up, so this bounds the spare capacity rather than
+        // pinning it to zero.
         for record in closed {
             assert_eq!(record.bytes.len(), chunk.len());
-            assert_eq!(record.bytes.capacity(), record.bytes.len());
+            assert!(record.bytes.capacity() < 2 * record.bytes.len());
         }
         assert!(open.open);
+        let capacity_before = open.bytes.capacity();
 
         retained.seal();
         let sealed = retained.text.back().unwrap();
-        assert_eq!(sealed.bytes.capacity(), sealed.bytes.len());
+        assert!(sealed.bytes.capacity() < capacity_before, "sealing shrinks the open record");
+        assert!(sealed.bytes.capacity() < 2 * sealed.bytes.len());
         assert_eq!(retained.replay(), chunk.repeat(4));
     }
 

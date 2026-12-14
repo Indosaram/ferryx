@@ -12250,13 +12250,7 @@ impl DaemonServer {
             let successor_log = Some(get_runtime_dir().join(super::logging::HANDOVER_LOG_FILE));
             let successor_stdout = successor_log
                 .as_ref()
-                .and_then(|path| {
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(path)
-                        .ok()
-                })
+                .and_then(|path| super::logging::open_successor_stdout(path).ok())
                 .map(std::process::Stdio::from);
             let mut cmd = std::process::Command::new(exe);
             cmd.arg("--daemon")
