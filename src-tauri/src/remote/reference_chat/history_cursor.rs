@@ -293,7 +293,6 @@ mod tests {
             [ReferencePart::Text {
                 text: "Hi! What are you working on in `opencode-inflearn`, and what would you like me to help with?".into(),
                 phase: None,
-            
                 id: None,
             }]
         );

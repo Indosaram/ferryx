@@ -298,11 +298,12 @@ struct DeviceBudget {
     updated: Instant,
     slots: Arc<tokio::sync::Semaphore>,
 }
+#[cfg(test)]
+type BrowseProbeTx = tokio::sync::mpsc::UnboundedSender<(&'static str, bool)>;
+
 pub(crate) struct BrowseLimits(
     parking_lot::Mutex<HashMap<String, DeviceBudget>>,
-    #[cfg(test)]
-    pub(super) 
-        parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedSender<(&'static str, bool)>>>,
+    #[cfg(test)] pub(super) parking_lot::Mutex<Option<BrowseProbeTx>>,
     Arc<tokio::sync::Semaphore>,
     #[cfg(test)] pub(super) parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)] pub(super) parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
