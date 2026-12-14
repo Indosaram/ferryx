@@ -395,6 +395,15 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_LANE_LIFECYCLE_CAPABILITY);
             }
+            // get_capabilities appends these after the named set, for a machine Control device,
+            // on the same predicates.
+            if server.remote_state.machine_services.is_some() && server.remote_state.vault_remote_lease_ready() {
+                capabilities.push(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
+            }
+            #[cfg(feature = "remote-desktop")]
+            if server.remote_state.remote_desktop.is_capable().await {
+                capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
+            }
             serde_json::json!(capabilities)
         } else if machine_terminal_ready {
             serde_json::json!([
