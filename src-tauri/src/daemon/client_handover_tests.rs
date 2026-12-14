@@ -303,10 +303,17 @@ async fn a_list_sessions_failure_leaves_the_upgrade_retriable() {
             client.upgrade_rpc_client(),
             client.clone(),
             control_dir,
-            Some("2026.1.1".into()),
-            None,
-            None,
-            || async { Err::<crate::daemon::runtime_stage::StagedRuntime, String>("not staged".into()) },
+            StaleDaemon {
+                version: Some("2026.1.1".into()),
+                ..StaleDaemon::default()
+            },
+            || async {
+                Err::<crate::daemon::runtime_stage::StagedRuntime, String>("not staged".into())
+            },
+            UpgradeRetryPolicy {
+                busy_retry_delays: &[],
+                result_window: Duration::ZERO,
+            },
         ),
     )
     .await
@@ -365,14 +372,19 @@ async fn an_upgrade_refused_for_now_stays_retriable() {
                 client.upgrade_rpc_client(),
                 client.clone(),
                 control_dir,
-                Some("2026.1.1".into()),
-                None,
-                None,
+                StaleDaemon {
+                    version: Some("2026.1.1".into()),
+                    ..StaleDaemon::default()
+                },
                 || async {
                     Ok(crate::daemon::runtime_stage::StagedRuntime {
                         key: "gen-new".into(),
                         executable: PathBuf::from("/staged/gen-new/ferryx"),
                     })
+                },
+                UpgradeRetryPolicy {
+                    busy_retry_delays: &[],
+                    result_window: Duration::ZERO,
                 },
             ),
         )
@@ -387,21 +399,158 @@ async fn an_upgrade_refused_for_now_stays_retriable() {
     }
 }
 
+/// An accepted RequestUpgrade whose candidate recorded the predecessor's HANDOVER_BUSY commit
+/// refusal is asked again (Air, 2026-12-13: 2026.1213.1 refused the commit and the GUI never
+/// retried). Any other recorded code ends the attempt after one request. The control daemon here
+/// records the outcome before it answers UpgradeAccepted, and answers Hello as the new generation
+/// after a second request, so nothing waits on time.
+#[tokio::test]
+async fn a_commit_refused_handover_busy_is_requested_again() {
+    use crate::daemon::control::{self, ControlReply, HelloReply};
+    use crate::daemon::handover_request::{write_outcome, CandidateOutcome, OUTCOME_ABORTED};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    for (first_code, expected_requests) in [
+        (crate::daemon::handover::HANDOVER_BUSY, 2),
+        (OUTCOME_ABORTED, 1),
+    ] {
+        let daemon = FakeDaemon::start(Arc::new(
+            |_: usize, request: &DaemonRequest| match request {
+                DaemonRequest::Handshake { .. } => Reply::Send(Box::new(handshake_ok())),
+                DaemonRequest::ListSessions => {
+                    Reply::Send(Box::new(DaemonResponse::ListSessionsOk {
+                        epoch: 1,
+                        sessions: Vec::new(),
+                    }))
+                }
+                _ => Reply::Close,
+            },
+        ));
+        let control_dir = daemon.socket.parent().unwrap().to_path_buf();
+        let listener = UnixListener::bind(control_dir.join(control::CONTROL_SOCKET_FILE)).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let took_over = Arc::new(AtomicBool::new(false));
+        let server = {
+            let (requests, took_over, dir) = (
+                Arc::clone(&requests),
+                Arc::clone(&took_over),
+                control_dir.clone(),
+            );
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let (requests, took_over, dir) =
+                        (Arc::clone(&requests), Arc::clone(&took_over), dir.clone());
+                    tokio::spawn(async move {
+                        let (read, mut write) = stream.into_split();
+                        let mut lines = BufReader::new(read).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let reply = match control::decode_request(&line).unwrap() {
+                                control::ControlRequest::Hello => ControlReply::Hello(HelloReply {
+                                    daemon_version: "2026.1.1".into(),
+                                    protocol_version: DAEMON_PROTOCOL_VERSION,
+                                    pid: 1,
+                                    start_time: 1,
+                                    generation_key: took_over
+                                        .load(Ordering::SeqCst)
+                                        .then(|| "gen-new".to_string()),
+                                    epoch: 1,
+                                    ops: ["Hello", "RequestUpgrade", "handover-v1"]
+                                        .map(String::from)
+                                        .to_vec(),
+                                }),
+                                control::ControlRequest::RequestUpgrade { .. } => {
+                                    if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                                        write_outcome(
+                                            &dir,
+                                            &CandidateOutcome {
+                                                generation_key: "gen-new".into(),
+                                                code: first_code.into(),
+                                                request_expires_at_unix_ms:
+                                                    crate::daemon::owner_admission::unix_now_ms()
+                                                        + 30_000,
+                                            },
+                                        )
+                                        .unwrap();
+                                    } else {
+                                        took_over.store(true, Ordering::SeqCst);
+                                    }
+                                    ControlReply::UpgradeAccepted
+                                }
+                                _ => ControlReply::Failed(control::ControlFailure::code(
+                                    control::CODE_BAD_REQUEST,
+                                )),
+                            };
+                            let frame = control::to_line(&control::encode_reply(&reply));
+                            write.write_all(frame.as_bytes()).await.unwrap();
+                        }
+                    });
+                }
+            })
+        };
+        let client = daemon.client();
+        assert!(client.admit_upgrade_attempt());
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            DaemonClient::run_upgrade_attempt(
+                client.upgrade_rpc_client(),
+                client.clone(),
+                control_dir,
+                StaleDaemon {
+                    version: Some("2026.1.1".into()),
+                    ..StaleDaemon::default()
+                },
+                || async {
+                    Ok(crate::daemon::runtime_stage::StagedRuntime {
+                        key: "gen-new".into(),
+                        executable: PathBuf::from("/staged/gen-new/ferryx"),
+                    })
+                },
+                UpgradeRetryPolicy {
+                    busy_retry_delays: &[Duration::ZERO; 3],
+                    result_window: Duration::from_secs(5),
+                },
+            ),
+        )
+        .await
+        .expect("upgrade attempt settles");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            expected_requests,
+            "{first_code}"
+        );
+        assert_eq!(
+            took_over.load(Ordering::SeqCst),
+            expected_requests == 2,
+            "{first_code}"
+        );
+        server.abort();
+    }
+}
+
 #[tokio::test]
 async fn a_second_local_write_on_the_same_session_sends_no_classification() {
-    let daemon = FakeDaemon::start(Arc::new(|_: usize, request: &DaemonRequest| match request {
-        DaemonRequest::Handshake { .. } => Reply::Send(Box::new(handshake_ok())),
-        DaemonRequest::RemoteSessionDetails { .. } => Reply::Send(Box::new(local_details())),
-        DaemonRequest::Write { .. } => Reply::Send(Box::new(DaemonResponse::WriteOk)),
-        _ => Reply::Close,
-    }));
+    let daemon = FakeDaemon::start(Arc::new(
+        |_: usize, request: &DaemonRequest| match request {
+            DaemonRequest::Handshake { .. } => Reply::Send(Box::new(handshake_ok())),
+            DaemonRequest::RemoteSessionDetails { .. } => Reply::Send(Box::new(local_details())),
+            DaemonRequest::Write { .. } => Reply::Send(Box::new(DaemonResponse::WriteOk)),
+            _ => Reply::Close,
+        },
+    ));
     let client = daemon.client();
     for chunk in [b"a".to_vec(), b"b".to_vec()] {
-        tokio::time::timeout(Duration::from_secs(5), client.write_terminal("local", chunk))
-            .await
-            .expect("write settles")
-            .expect("local write");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            client.write_terminal("local", chunk),
+        )
+        .await
+        .expect("write settles")
+        .expect("local write");
     }
     assert_eq!(daemon.count(is_write), 2);
-    assert_eq!(daemon.count(is_details), 1, "the local classification is cached");
+    assert_eq!(
+        daemon.count(is_details),
+        1,
+        "the local classification is cached"
+    );
 }

@@ -9,6 +9,8 @@ import type { SwitchDebugEntry } from "./switchDebug";
 // general switch-debug tracing.
 const EVENT = "worktree.select";
 const DROP_WARNING = "[ferryx:switch] log sink dropped: queue full";
+const FLUSH_DELAY_MS = 1000;
+const WINDOW_MS = 30_000;
 
 type BatchArgs = { entries: SwitchDebugEntry[] };
 
@@ -37,7 +39,7 @@ describe("switchDebug batched sink", () => {
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   });
 
-  it("sends 100 entries in at most 4 invokes and keeps their order", async () => {
+  it("sends 100 entries in one invoke and keeps their order", async () => {
     invoke.mockResolvedValue(undefined);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { switchDebug } = await loadSwitchDebug();
@@ -50,11 +52,10 @@ describe("switchDebug batched sink", () => {
       // Let each completed flush settle, as a real webview does between bursts.
       await vi.advanceTimersByTimeAsync(0);
     }
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(FLUSH_DELAY_MS);
 
     const batches = batchCalls();
-    expect(batches.length).toBeGreaterThan(0);
-    expect(batches.length).toBeLessThanOrEqual(4);
+    expect(batches).toHaveLength(1);
     expect(batches.flat().map((entry) => entry.sequence)).toEqual(sent);
     expect(batches.flat().map((entry) => entry.details.index)).toEqual(
       Array.from({ length: 100 }, (_, index) => index),
@@ -62,7 +63,7 @@ describe("switchDebug batched sink", () => {
     expect(warn).not.toHaveBeenCalledWith(DROP_WARNING);
   });
 
-  it("drops entries past 64 buffered or in flight with the queue-full warning", async () => {
+  it("drops entries past 1024 buffered or in flight with the queue-full warning", async () => {
     let release: () => void = () => {};
     invoke.mockImplementation(
       () => new Promise<void>((resolve) => { release = resolve; }),
@@ -70,26 +71,27 @@ describe("switchDebug batched sink", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { switchDebug } = await loadSwitchDebug();
 
-    for (let index = 0; index < 70; index += 1) switchDebug(EVENT, { index });
+    for (let index = 0; index < 1030; index += 1) switchDebug(EVENT, { index });
     await vi.advanceTimersByTimeAsync(0);
 
     const dropWarnings = warn.mock.calls.filter(([message]) => message === DROP_WARNING);
     expect(dropWarnings).toHaveLength(6);
-    // The first batch is stuck in flight; the second waits behind it on the chain.
-    expect(batchCalls().map((entries) => entries.length)).toEqual([32]);
+    // The first full batch is stuck in flight; the other three wait behind it on the chain.
+    expect(batchCalls().map((entries) => entries.length)).toEqual([256]);
 
-    release();
-    await vi.advanceTimersByTimeAsync(0);
-    release();
-    await vi.advanceTimersByTimeAsync(0);
+    for (let batch = 0; batch < 4; batch += 1) {
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(batchCalls().map((entries) => entries.length)).toEqual([256, 256, 256, 256]);
     expect(batchCalls().flat().map((entry) => entry.details.index)).toEqual(
-      Array.from({ length: 64 }, (_, index) => index),
+      Array.from({ length: 1024 }, (_, index) => index),
     );
 
     // Once the backlog drains, new entries are accepted again.
-    switchDebug(EVENT, { index: 70 });
-    await vi.advanceTimersByTimeAsync(250);
-    expect(batchCalls()).toHaveLength(3);
+    switchDebug(EVENT, { index: 1030 });
+    await vi.advanceTimersByTimeAsync(FLUSH_DELAY_MS);
+    expect(batchCalls()).toHaveLength(5);
     expect(warn.mock.calls.filter(([message]) => message === DROP_WARNING)).toHaveLength(6);
   });
 
@@ -110,8 +112,58 @@ describe("switchDebug batched sink", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(batchCalls().map((entries) => entries.length)).toEqual([2, 1]);
 
-    // Nothing is left for the 250 ms timer to send.
-    await vi.advanceTimersByTimeAsync(250);
+    // Nothing is left for the flush timer to send.
+    await vi.advanceTimersByTimeAsync(FLUSH_DELAY_MS);
     expect(batchCalls()).toHaveLength(2);
+  });
+
+  it("delivers a 300-entry startup burst in two invokes without dropping any", async () => {
+    invoke.mockResolvedValue(undefined);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { switchDebug } = await loadSwitchDebug();
+
+    for (let index = 0; index < 300; index += 1) switchDebug(EVENT, { index });
+    await vi.advanceTimersByTimeAsync(0);
+    // A full batch goes out at once; the remainder waits for the timer.
+    expect(batchCalls().map((entries) => entries.length)).toEqual([256]);
+
+    await vi.advanceTimersByTimeAsync(FLUSH_DELAY_MS);
+    expect(batchCalls().map((entries) => entries.length)).toEqual([256, 44]);
+    expect(batchCalls().flat().map((entry) => entry.details.index)).toEqual(
+      Array.from({ length: 300 }, (_, index) => index),
+    );
+    expect(warn).not.toHaveBeenCalledWith(DROP_WARNING);
+  });
+
+  // todo 14 on the Air: the dev GUI traced about 8.2 entries/s (2981 sequence numbers in 363 s)
+  // in clusters that the old 250 ms window turned into 45-67 invokes per 30 s. The acceptance is
+  // at most 30 `cmd_switch_debug_log*` invokes per 30 s window.
+  it.each([
+    { cadence: "clusters of 5 every 610 ms (observed on the Air)", stepMs: 610, perStep: 5 },
+    { cadence: "one entry every 600 ms", stepMs: 600, perStep: 1 },
+    { cadence: "one entry every 100 ms", stepMs: 100, perStep: 1 },
+  ])("keeps steady traffic at <= 30 invokes per 30 s: $cadence", async ({ stepMs, perStep }) => {
+    invoke.mockResolvedValue(undefined);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { switchDebug } = await loadSwitchDebug();
+
+    let next = 0;
+    for (let elapsed = 0; elapsed < WINDOW_MS; elapsed += stepMs) {
+      for (let entry = 0; entry < perStep; entry += 1) {
+        switchDebug(EVENT, { index: next });
+        next += 1;
+      }
+      await vi.advanceTimersByTimeAsync(Math.min(stepMs, WINDOW_MS - elapsed));
+    }
+
+    expect(batchCalls().length).toBeGreaterThan(0);
+    expect(batchCalls().length).toBeLessThanOrEqual(30);
+
+    // Lossless: once the last window closes, every entry has arrived once, in order.
+    await vi.advanceTimersByTimeAsync(FLUSH_DELAY_MS);
+    expect(batchCalls().flat().map((entry) => entry.details.index)).toEqual(
+      Array.from({ length: next }, (_, index) => index),
+    );
+    expect(warn).not.toHaveBeenCalledWith(DROP_WARNING);
   });
 });

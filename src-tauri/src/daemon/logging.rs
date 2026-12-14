@@ -1,13 +1,14 @@
 //! Headless daemon log: private, bounded, and independent of stderr pipes.
 //!
 //! The daemon's stderr is not durable anywhere: the desktop spawns it with a pipe it never
-//! drains, and a handover successor inherits that dead pipe while the spawner points its stdout
-//! at `/dev/null`. This file is therefore the only surface that can carry a daemon death, a
-//! refused transfer, or an unexpected second handover, so it admits every record at INFO or
-//! below -- not only agent-state diagnostics.
+//! drains, and a handover successor inherits that dead pipe while its stdout, which the spawner
+//! points at `handover-successor.log`, receives nothing. This file is therefore the only surface
+//! that can carry a daemon death, a refused transfer, or an unexpected second handover, so it
+//! admits every record at INFO or below -- not only agent-state diagnostics. Handover lifecycle
+//! records ([`HANDOVER_TARGET`]) are also copied into `handover-successor.log`.
 use std::io::{self, Seek, Write};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 use tokio::sync::mpsc;
@@ -41,25 +42,143 @@ impl Write for Writer {
 }
 
 pub(crate) struct DaemonLogging {
+    daemon: Sink,
+    handover: Sink,
+}
+
+/// Target of the handover lifecycle records: a successor's start, the sessions it received and
+/// adopted, its commit or abort, the moment it serves, and the error it exits with. They go to
+/// `daemon.log` like every other record and are also copied into [`HANDOVER_LOG_FILE`].
+pub(crate) const HANDOVER_TARGET: &str = "ferryx::handover";
+
+/// The successor's own handover record, in the runtime dir. The predecessor also points the
+/// successor's stdout at it, but the successor prints nothing there (its readiness line is
+/// suppressed and every record goes to `daemon.log`), which is why the file stayed empty after the
+/// 2026-12-14 1213.90 -> 1213.91 handover. The successor now writes its [`HANDOVER_TARGET`]
+/// records here itself, whichever way it was started.
+pub(crate) const HANDOVER_LOG_FILE: &str = "handover-successor.log";
+
+/// Set once this process starts as a handover successor, so the error it may exit with is
+/// recorded as a handover record too.
+static HANDOVER_SUCCESSOR: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn mark_handover_successor() {
+    HANDOVER_SUCCESSOR.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn is_handover_successor() -> bool {
+    HANDOVER_SUCCESSOR.load(Ordering::Relaxed)
+}
+
+/// One file fed by its own worker task, so no record is written on the thread that logged it.
+struct Sink {
     tx: mpsc::Sender<Message>,
     task: tokio::task::JoinHandle<()>,
 }
 
-impl DaemonLogging {
-    pub(crate) async fn start() -> anyhow::Result<Self> {
-        let (file, path) = crate::ipc::run_blocking(|| {
-            open_log().map_err(|e| {
-                crate::ipc::error::IpcError::internal(format!("daemon log initialization: {e}"))
-            })
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+impl Sink {
+    /// Starts the worker. `opened` is the file when it is already open; otherwise `open` is tried
+    /// again for each record until it succeeds. With `report`, a failed write is reported on
+    /// stderr once per run of failures.
+    fn start(
+        opened: Option<(std::fs::File, std::path::PathBuf)>,
+        open: fn() -> io::Result<(std::fs::File, std::path::PathBuf)>,
+        report: bool,
+    ) -> (Self, Writer) {
         let (tx, mut rx) = mpsc::channel(256);
         let dropped = Arc::new(AtomicUsize::new(0));
         let writer = Writer {
             tx: tx.clone(),
             dropped: dropped.clone(),
         };
+        let task = tokio::spawn(async move {
+            let mut target = opened;
+            // A failed write (a full disk) drops its record and is reported once; the next
+            // record tries again, so the log resumes once space is back instead of ending.
+            let mut reported = false;
+            while let Some(message) = rx.recv().await {
+                let (mut bytes, stop) = match message {
+                    Message::Record(bytes) => (bytes, false),
+                    Message::Stop => (Vec::new(), true),
+                };
+                let lost = dropped.swap(0, Ordering::Relaxed);
+                if lost != 0 {
+                    bytes.extend_from_slice(
+                        format!("daemon_log_dropped_records={lost}\n").as_bytes(),
+                    );
+                }
+                if !bytes.is_empty() {
+                    let written = crate::ipc::run_blocking(move || {
+                        let mut target = target;
+                        let result = append_to(&mut target, open, &bytes);
+                        Ok((target, result))
+                    })
+                    .await;
+                    let result;
+                    (target, result) = match written {
+                        Ok(state) => state,
+                        Err(error) => {
+                            if report {
+                                report_failure(&anyhow::anyhow!("{error:?}"));
+                            }
+                            return;
+                        }
+                    };
+                    if let Err(error) = result {
+                        dropped.fetch_add(lost + usize::from(!stop), Ordering::Relaxed);
+                        if report && !reported {
+                            reported = true;
+                            report_failure(&anyhow::anyhow!("daemon log write: {error}"));
+                        }
+                    } else {
+                        reported = false;
+                    }
+                }
+                if stop {
+                    break;
+                }
+            }
+        });
+        (Self { tx, task }, writer)
+    }
+
+    async fn finish(self) -> anyhow::Result<()> {
+        // Stop follows all already-queued records; await the actual disk writes, not a delay.
+        // A closed receiver means the worker already reported a write failure.
+        let _closed_or_sent = self.tx.send(Message::Stop).await;
+        self.task.await?;
+        Ok(())
+    }
+}
+
+/// Appends `bytes` to `target`, opening it with `open` first when it is not open yet.
+fn append_to(
+    target: &mut Option<(std::fs::File, std::path::PathBuf)>,
+    open: fn() -> io::Result<(std::fs::File, std::path::PathBuf)>,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if target.is_none() {
+        *target = Some(open()?);
+    }
+    let Some((file, path)) = target else {
+        return Ok(());
+    };
+    append_bounded(file, path, bytes)
+}
+
+impl DaemonLogging {
+    pub(crate) async fn start() -> anyhow::Result<Self> {
+        let opened = crate::ipc::run_blocking(|| {
+            open_log().map_err(|e| {
+                crate::ipc::error::IpcError::internal(format!("daemon log initialization: {e}"))
+            })
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let (daemon, writer) = Sink::start(Some(opened), open_log, true);
+        // Opened on its first record: only a successor writes one, and by then its runtime dir
+        // exists. A record this file cannot take still reaches `daemon.log` through its own layer.
+        let (handover, handover_writer) = Sink::start(None, open_handover_log, false);
         use tracing_subscriber::prelude::*;
         tracing_subscriber::registry()
             .with(
@@ -75,60 +194,22 @@ impl DaemonLogging {
                         *meta.level() <= tracing::Level::INFO
                     })),
             )
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || handover_writer.clone())
+                    .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                        meta.target() == HANDOVER_TARGET
+                    })),
+            )
             .try_init()?;
-        let task = tokio::spawn(async move {
-            let (mut file, mut path) = (file, path);
-            // A failed write (a full disk) drops its record and is reported once; the next
-            // record tries again, so the log resumes once space is back instead of ending.
-            let mut reported = false;
-            while let Some(message) = rx.recv().await {
-                let (mut bytes, stop) = match message {
-                    Message::Record(bytes) => (bytes, false),
-                    Message::Stop => (Vec::new(), true),
-                };
-                let lost = dropped.swap(0, Ordering::Relaxed);
-                if lost != 0 {
-                    bytes.extend_from_slice(
-                        format!("daemon_log_dropped_records={lost}\n").as_bytes(),
-                    );
-                }
-                let records = usize::from(!bytes.is_empty());
-                let written = crate::ipc::run_blocking(move || {
-                    let result = append_bounded(&mut file, &path, &bytes);
-                    Ok((file, path, result))
-                })
-                .await;
-                let result;
-                (file, path, result) = match written {
-                    Ok(state) => state,
-                    Err(error) => {
-                        report_failure(&anyhow::anyhow!("{error:?}"));
-                        return;
-                    }
-                };
-                if let Err(error) = result {
-                    dropped.fetch_add(lost + records, Ordering::Relaxed);
-                    if !reported {
-                        reported = true;
-                        report_failure(&anyhow::anyhow!("daemon log write: {error}"));
-                    }
-                } else {
-                    reported = false;
-                }
-                if stop {
-                    break;
-                }
-            }
-        });
-        Ok(Self { tx, task })
+        Ok(Self { daemon, handover })
     }
 
     pub(crate) async fn finish(self) -> anyhow::Result<()> {
-        // Stop follows all already-queued records; await the actual disk writes, not a delay.
-        // A closed receiver means the worker already reported a write failure.
-        let _closed_or_sent = self.tx.send(Message::Stop).await;
-        self.task.await?;
-        Ok(())
+        let handover = self.handover.finish().await;
+        self.daemon.finish().await?;
+        handover
     }
 }
 
@@ -273,7 +354,36 @@ pub(crate) fn logs_dir() -> io::Result<std::path::PathBuf> {
 
 /// Opens `daemon.log` in [`logs_dir`], creating it 0600 and refusing a symlink or non-file.
 fn open_log() -> io::Result<(std::fs::File, std::path::PathBuf)> {
-    let dir = logs_dir()?;
+    open_private(logs_dir()?.join("daemon.log"))
+}
+
+/// Opens [`HANDOVER_LOG_FILE`] in the runtime dir the same way. A missing runtime dir is an error
+/// here, never created: the daemon creates it, with its own checks, before it can hand over.
+fn open_handover_log() -> io::Result<(std::fs::File, std::path::PathBuf)> {
+    open_private(crate::daemon::server::get_runtime_dir().join(HANDOVER_LOG_FILE))
+}
+
+/// Opens [`HANDOVER_LOG_FILE`] at `path` as a successor's stdout: append-only, created 0600, and,
+/// like [`open_private`], refusing a symlink or non-file. It stays blocking because the child
+/// inherits it. Unix only: only the Unix handover spawns a successor.
+#[cfg(unix)]
+pub(crate) fn open_successor_stdout(path: &std::path::Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("handover log must be a regular file"));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+/// Opens `path` for bounded appends, creating it 0600 and refusing a symlink or non-file.
+fn open_private(path: std::path::PathBuf) -> io::Result<(std::fs::File, std::path::PathBuf)> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).read(true).write(true);
     #[cfg(unix)]
@@ -283,7 +393,6 @@ fn open_log() -> io::Result<(std::fs::File, std::path::PathBuf)> {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let path = dir.join("daemon.log");
     let file = options.open(&path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("daemon log must be a regular file"));
@@ -422,6 +531,41 @@ mod tests {
         file.seek(io::SeekFrom::Start(0)).unwrap();
         file.write_all(marker.as_bytes()).unwrap();
         file.set_len(MAX_BYTES).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successor_stdout_is_private_and_refuses_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, _path, _file) = fixture_log();
+        let log = dir.path().join(HANDOVER_LOG_FILE);
+        std::fs::write(&log, b"earlier\n").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut file = open_successor_stdout(&log).unwrap();
+        file.write_all(b"later\n").unwrap();
+        assert_eq!(
+            std::fs::read(&log).unwrap(),
+            b"earlier\nlater\n",
+            "appends, never truncates"
+        );
+        assert_eq!(
+            std::fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let fresh = dir.path().join("fresh.log");
+        open_successor_stdout(&fresh).unwrap();
+        assert_eq!(
+            std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let link = dir.path().join("link.log");
+        std::os::unix::fs::symlink(&log, &link).unwrap();
+        assert!(
+            open_successor_stdout(&link).is_err(),
+            "a symlinked log is refused"
+        );
     }
 
     #[test]

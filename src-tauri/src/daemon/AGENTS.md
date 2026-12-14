@@ -52,6 +52,8 @@ Standalone background daemon managing persistent terminal PTY processes, session
   the keeper sees EOF and takes every PTY back. A handover releases them first (`RELEASE_PTY`).
   A live daemon never closes it while a direct reader holds a PTY: a broken or desynchronised
   connection is poisoned, every reader is stopped, and the last one to give its PTY back closes it.
+  A `RELEASE_PTY` answered `UNKNOWN_SESSION` is not a broken call: `close` sent `KILL` while the
+  reader held the PTY, the keeper retired the session, and the connection stays open.
 - A direct reader waits on readiness only (the master, the handoff stop channel, the session's
   close); its one timer is a pending checkpoint, so an idle keeper session costs no wakeups.
 - Checkpoints are produced here (the daemon parses; the keeper never does): one per 2 MiB of

@@ -249,7 +249,7 @@ where
     }
     if let Some(upgrade) = upgrade {
         match upgrade.await {
-            Ok(ControlUpgradeOutcome::Accepted) => {
+            Ok(ControlUpgradeOutcome::Accepted { .. }) => {
                 if let Ok(mut accepted) = upgrade_accepted().lock() {
                     accepted.insert(runtime_dir.to_path_buf(), std::time::Instant::now());
                 }

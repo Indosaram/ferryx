@@ -152,17 +152,18 @@ impl HandoffClient {
             if reply.request_id == protocol::NO_REQUEST_ID && reply.kind != Kind::Error {
                 continue;
             }
+            // A refusal is the answer only when it names this request, like any other reply.
+            if reply.request_id != request_id {
+                return Err(HandoffError::Protocol(format!(
+                    "{:?} reply to {:?} while {request_id:?} was outstanding",
+                    reply.kind, reply.request_id
+                )));
+            }
             if reply.kind == Kind::Error {
                 return Err(HandoffError::Refused {
                     code: reply.payload["code"].as_str().unwrap_or_default().to_owned(),
                     message: reply.payload["message"].as_str().unwrap_or_default().to_owned(),
                 });
-            }
-            if reply.request_id != request_id {
-                return Err(HandoffError::Protocol(format!(
-                    "reply to {:?} while {request_id:?} was outstanding",
-                    reply.request_id
-                )));
             }
             return Ok(reply);
         }
@@ -401,5 +402,59 @@ fn fenced_or(error: RawLogError) -> Result<DirectRead, RawLogError> {
     match error {
         RawLogError::Fenced { .. } | RawLogError::NotWriter => Ok(DirectRead::Fenced),
         other => Err(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sends one request through a client whose keeper answers it with an `ERROR` frame carrying
+    /// the request id `reply_id` picks from the request's own.
+    fn refused_with(reply_id: impl FnOnce(&str) -> String + Send + 'static) -> HandoffError {
+        let (ours, keeper) = UnixStream::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let request = protocol::recv_frame(keeper.as_raw_fd()).unwrap();
+            let error = Frame::new(
+                Kind::Error,
+                reply_id(&request.request_id),
+                0,
+                json!({ "code": "UNKNOWN_SESSION", "message": "no such session" }),
+            );
+            protocol::send_frame(keeper.as_raw_fd(), &error).unwrap();
+        });
+        let mut client = HandoffClient {
+            stream: ours,
+            next_sequence: 0,
+            capabilities: Vec::new(),
+        };
+        let error = client.call(Kind::Hello, json!({})).unwrap_err();
+        peer.join().unwrap();
+        error
+    }
+
+    #[test]
+    fn an_error_frame_for_the_outstanding_request_is_a_refusal() {
+        let error = refused_with(str::to_owned);
+        assert_eq!(error.code(), Some("UNKNOWN_SESSION"), "{error}");
+    }
+
+    #[test]
+    fn an_error_frame_for_another_request_is_a_protocol_error() {
+        for (label, error) in [
+            (
+                "another request",
+                refused_with(|_| uuid::Uuid::new_v4().to_string()),
+            ),
+            (
+                "no request",
+                refused_with(|_| protocol::NO_REQUEST_ID.to_owned()),
+            ),
+        ] {
+            assert!(
+                matches!(error, HandoffError::Protocol(_)),
+                "{label}: {error}"
+            );
+        }
     }
 }
