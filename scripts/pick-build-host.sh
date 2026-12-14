@@ -41,7 +41,8 @@ fi
 # so a high-priority host of another OS can no longer win every pick.
 WANT_OS=${FERRYX_BUILD_OS:-}
 if [ "${1:-}" = "--os" ]; then
-  [ $# -eq 2 ] || { echo "usage: $0 --os <linux|darwin|win32>" >&2; exit 2; }
+  # An explicit empty value is a usage error, never a silently disabled filter.
+  [ $# -eq 2 ] && [ -n "$2" ] || { echo "usage: $0 --os <linux|darwin|win32>" >&2; exit 2; }
   WANT_OS=$2
 fi
 case "$WANT_OS" in
@@ -165,7 +166,7 @@ while read -r h transport target f4 f5 _rest; do
   fx_roster_fields ${f4:-} ${f5:-} ${_rest:-}
   md=$MD; mr=$MR; prio=$PRIO; nslots=$SLOTS
   if [ -n "$WANT_OS" ]; then
-    hos=$(fx_roster_os "$transport" ${f4:-} ${f5:-} ${_rest:-})
+    hos=$(fx_roster_os "$h" "$transport" ${f4:-} ${f5:-} ${_rest:-})
     if [ "$hos" != "$WANT_OS" ]; then
       echo "$h: os=${hos:-unknown}, skipped for --os $WANT_OS" >&2
       continue

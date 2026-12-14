@@ -18,7 +18,8 @@ MSG
 
 pick_os=""
 if [ "${1:-}" = "--os" ]; then
-  [ $# -ge 2 ] || usage
+  # An explicit empty value is a usage error, never a silently disabled filter.
+  [ $# -ge 2 ] && [ -n "$2" ] || usage
   pick_os=$2; shift 2
 fi
 [ $# -ge 3 ] || usage

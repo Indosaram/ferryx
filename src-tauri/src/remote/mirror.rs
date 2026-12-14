@@ -212,7 +212,8 @@ impl RemoteTerminalMirror {
     /// `TerminalOutputHub::SCREEN_MIRROR_MAX_SCROLLBACK_BYTES`) instead of the 50,000-line,
     /// 64 MiB default a scrollable viewer gets, because the cache keeps one per polled session
     /// for a minute after its last read. A resize only pulls rows back from the bottom of
-    /// scrollback, so the screen such a read renders is unchanged.
+    /// scrollback, so the screen such a read renders is unchanged. This assumes every pane is
+    /// shorter than that 2,000-row scrollback cap.
     pub fn for_screen_reads(cols: u16, rows: u16) -> Result<Self, NativeTerminalError> {
         let mut mirror = Self::new(cols, rows)?;
         mirror.engine.set_scrollback_limit_lines(Some(

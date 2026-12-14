@@ -559,8 +559,8 @@ function remoteSandbox(t, mode) {
     "esac",
   ].join("\n"));
   chmodSync(join(bin, "ssh"), 0o755);
-  const invoke = (extraEnv = {}, pre = []) => new Promise(resolve => {
-    const child = spawn("bash", [join(scripts, "build-remote.sh"), ...pre, "s", "--", "true"], {
+  const invoke = (extraEnv = {}, pre = [], tail = ["s", "--", "true"]) => new Promise(resolve => {
+    const child = spawn("bash", [join(scripts, "build-remote.sh"), ...pre, ...tail], {
       env: {
         ...process.env,
         PATH: `${bin}:${process.env.PATH}`,
@@ -891,10 +891,20 @@ test("fx_roster_os maps transports to an OS and honours an os= field", async () 
     ["ssh-unix os=darwin", "darwin"], ["relay os=beos", ""],
   ];
   for (const [line, os] of cases) {
-    const r = await run("/nonexistent", `fx_roster_os ${line}`);
+    const r = await run("/nonexistent", `fx_roster_os h ${line}`);
     assert.equal(r.code, 0, r.err);
     assert.equal(r.out, `${os}\n`, line);
+    if (!line.includes("os=beos")) assert.equal(r.err, "", line);
   }
+});
+
+test("fx_roster_os warns once about an unrecognized os= value and infers from the transport", async () => {
+  const r = await run("/nonexistent", "fx_roster_os box ssh-unix os=macos priority=3");
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.out, "linux\n", "the transport still decides");
+  const lines = r.err.split("\n").filter(Boolean);
+  assert.equal(lines.length, 1, r.err);
+  assert.match(lines[0], /^box: unknown os=macos\b/);
 });
 
 test("an os= field does not shift the floors, priority or slots", async () => {
@@ -940,7 +950,7 @@ test("--os with no host of that OS exits 3 and claims nothing", async t => {
 
 test("an unknown or missing --os value is a usage error", async t => {
   const { dir, pick } = pickerSandbox(t, "lin ssh-unix lin\n", { lin: IDLE });
-  for (const [args, env] of [[["--os", "macos"], {}], [["--os"], {}], [["--os", "linux", "extra"], {}], [[], { FERRYX_BUILD_OS: "solaris" }]]) {
+  for (const [args, env] of [[["--os", "macos"], {}], [["--os"], {}], [["--os", ""], {}], [["--os", "linux", "extra"], {}], [[], { FERRYX_BUILD_OS: "solaris" }]]) {
     const r = await pick(args, env);
     assert.equal(r.code, 2, `${args.join(" ")} ${JSON.stringify(env)}: ${r.err}`);
     assert.equal(r.out, "");
@@ -967,6 +977,10 @@ test("build-remote forwards --os to the picker and nothing otherwise", async t =
   const plain = await sb.invoke({ STUBARGS: argsFile });
   assert.equal(plain.code, 0, plain.err);
   assert.equal(readFileSync(argsFile, "utf8"), "args:\n", "the default call passes no picker arguments");
-  const bad = await sb.invoke({ STUBARGS: argsFile }, ["--os"]);
-  assert.equal(bad.code, 2, "--os without a value before the slug is a usage error");
+  rmSync(argsFile);
+  const bare = await sb.invoke({ STUBARGS: argsFile }, ["--os"], []);
+  assert.equal(bare.code, 2, `a bare --os is a usage error: ${bare.err}`);
+  const empty = await sb.invoke({ STUBARGS: argsFile }, ["--os", ""]);
+  assert.equal(empty.code, 2, `an explicit empty --os is a usage error: ${empty.err}`);
+  assert.equal(existsSync(argsFile), false, "a usage error never runs the picker");
 });
