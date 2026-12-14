@@ -422,12 +422,7 @@ async fn install_test_helper(host: &SshHost, home: &Path) -> OwnedTestHelper {
         crate::ssh::helper_runtime::process::HELPER_VERSION,
     )
     .unwrap();
-    let binary = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../remote-helper/target/debug/ferryx-remote-helper");
-    assert!(
-        binary.is_file(),
-        "Explicit test prerequisite: build remote-helper before SSH daemon tests"
-    );
+    let binary = crate::test_support::remote_helper_binary();
     crate::ssh::helper_setup::install(host, &environment, &location, &binary)
         .await
         .unwrap();
@@ -1059,12 +1054,7 @@ fn staged_asset_path(exe_dir: &Path, target_triple: &str) -> PathBuf {
 /// directory owned by this test - the shared `target/debug/deps` directory is
 /// never written to, because foreign artifacts may live there.
 fn stage_verified_helper_asset(exe_dir: &Path, target_triple: &str) -> PathBuf {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../remote-helper/target/debug/ferryx-remote-helper");
-    assert!(
-        source.is_file(),
-        "Explicit test prerequisite: build remote-helper before SSH daemon tests"
-    );
+    let source = crate::test_support::remote_helper_binary();
     let target = helper_target_for_triple(target_triple);
 
     let binary_path = staged_asset_path(exe_dir, target_triple);

@@ -817,8 +817,7 @@ fn posix_upload_script_never_kills_live_daemon_and_defers_upgrade() {
     // that a parallel test's fork can inherit, and the exec below would then fail
     // with ETXTBSY under thread contention.
     crate::test_support::stage_executable(
-        &Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../remote-helper/target/debug/ferryx-remote-helper"),
+        &crate::test_support::remote_helper_binary(),
         &fake_helper,
     );
     #[cfg(unix)]
