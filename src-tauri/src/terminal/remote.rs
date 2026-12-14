@@ -1512,6 +1512,20 @@ fn process_agent_snapshot(
     }
 }
 
+/// The output a helper read adds past `after`, as one hub chunk, or `None` when it adds none.
+/// A read can return the helper's whole log (a restore replays it from cursor 0): thousands of
+/// one-byte keystroke echoes where the remote PTY handed each echo over as its own read.
+/// Published one by one, that burst overran every machine subscriber's entry queue at once and
+/// closed its socket, so a batch is one publish however it was chunked.
+fn new_output(chunks: Vec<ReadChunk>, after: RemoteCursor) -> Option<Vec<u8>> {
+    let mut chunks = chunks.into_iter().filter(|chunk| chunk.cursor > after);
+    let mut output = chunks.next()?.bytes;
+    for chunk in chunks {
+        output.extend_from_slice(&chunk.bytes);
+    }
+    Some(output)
+}
+
 async fn run(
     e: Arc<Entry>,
     hub: Arc<TerminalOutputHub>,
@@ -1555,10 +1569,8 @@ async fn run(
                         if read.gap {
                             hub.publish_gap(&d.backend_session_id);
                         }
-                        for chunk in read.chunks {
-                            if chunk.cursor > cursor {
-                                hub.publish(&d.backend_session_id, chunk.bytes);
-                            }
+                        if let Some(output) = new_output(read.chunks, cursor) {
+                            hub.publish(&d.backend_session_id, output);
                         }
                         if read.cursor > cursor {
                             s.details.descriptor.remote_cursor = read.cursor;
@@ -1674,16 +1686,12 @@ async fn run(
                             .unwrap_or(read.cursor),
                     });
                 }
-                let mut replies = Vec::new();
-                for chunk in read.chunks {
-                    if chunk.cursor > cursor {
-                        if let Some((_chunk, chunk_replies)) =
-                            hub.publish_with_replies(&d.backend_session_id, chunk.bytes, None)
-                        {
-                            replies.extend(chunk_replies);
-                        }
-                    }
-                }
+                let replies = new_output(read.chunks, cursor)
+                    .and_then(|output| {
+                        hub.publish_with_replies(&d.backend_session_id, output, None)
+                    })
+                    .map(|(_chunk, replies)| replies)
+                    .unwrap_or_default();
                 s.details.descriptor.remote_cursor = read.cursor;
                 let ack_before = s.agent_ack;
                 if let Some(ref snapshot) = read.agent_state {
@@ -1854,16 +1862,10 @@ async fn run_live(
                     .unwrap_or(read.cursor),
             });
         }
-        let mut replies = Vec::new();
-        for chunk in read.chunks {
-            if chunk.cursor > cursor {
-                if let Some((_chunk, chunk_replies)) =
-                    hub.publish_with_replies(&d.backend_session_id, chunk.bytes, None)
-                {
-                    replies.extend(chunk_replies);
-                }
-            }
-        }
+        let replies = new_output(read.chunks, cursor)
+            .and_then(|output| hub.publish_with_replies(&d.backend_session_id, output, None))
+            .map(|(_chunk, replies)| replies)
+            .unwrap_or_default();
         s.details.descriptor.remote_cursor = read.cursor;
         let ack_before = s.agent_ack;
         if let Some(ref snapshot) = read.agent_state {
@@ -2445,6 +2447,76 @@ mod tests {
             })
         );
         assert!(!status.has_changed().unwrap(), "a transition must wake exactly once");
+    }
+
+    /// A restore replays the helper's whole log in one read, often thousands of one-byte echoes.
+    /// That read must reach a machine subscriber as one entry: published chunk by chunk it
+    /// overflowed the subscriber's entry queue before the socket could drain a single frame.
+    #[tokio::test]
+    async fn a_read_of_many_tiny_chunks_reaches_a_machine_subscriber_whole() {
+        let hub = Arc::new(TerminalOutputHub::default());
+        let runtime = RemoteRuntime::with_connector(
+            hub.clone(),
+            Arc::new(NonConnectingDialer { calls: AtomicUsize::new(0) }),
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        let transport = Arc::new(TestTransport {
+            reads: tokio::sync::Mutex::new(rx),
+            describes: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+            resizes: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            bridge_client: None,
+        });
+        let descriptor = sample_descriptor("sess-burst", 0);
+        let target = descriptor.target.clone();
+        runtime.insert(descriptor, Some(transport)).expect("insert");
+        let mut machine = hub
+            .subscribe_machine("sess-burst", None)
+            .expect("hub session")
+            .expect("attach admitted");
+
+        // Twice the machine queue's entry capacity, each chunk one byte.
+        let burst = 2048u64;
+        tx.send(Ok(ReadResult {
+            target,
+            pid: RemotePid(777),
+            cwd: "/proj".into(),
+            cursor: RemoteCursor(burst),
+            after_sequence: 0,
+            gap: false,
+            exited: false,
+            chunks: (1..=burst)
+                .map(|cursor| ReadChunk {
+                    cursor: RemoteCursor(cursor),
+                    sequence: cursor,
+                    data_base64: String::new(),
+                    bytes: vec![b'x'],
+                })
+                .collect(),
+            agent_state: None,
+        }))
+        .unwrap();
+
+        let expected = vec![b'x'; burst as usize];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let output = machine
+                    .receiver
+                    .recv()
+                    .await
+                    .expect("the burst must not overflow the machine queue");
+                if *output.value.bytes == *expected {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the burst reaches the machine subscriber");
+        assert_eq!(
+            runtime.details("sess-burst").unwrap().descriptor.remote_cursor,
+            RemoteCursor(burst)
+        );
     }
 
     #[tokio::test]
