@@ -108,9 +108,11 @@ pub fn validate_transcript_path(path: Option<&str>) -> Result<Option<String>, Ag
 
 /// Reconciles a stale persisted `agent_type` against an authoritative transcript directory so
 /// session recovery cannot wedge with `InvalidLauncher` or invoke the wrong CLI after a pane
-/// switches between Claude and native `mhc` (`.omo/agent/sessions`). An `mhc` launcher names
-/// `maho` (omo never had a launcher; the UI mirror `reconcileResumeAgentType` agrees). Mismatches
-/// without matching transcript provenance are left untouched and continue to fail validation.
+/// switches between Claude and native `mhc` (`.omo/agent/sessions`). An `mhc` launcher with an
+/// omo-store transcript resolves to `maho`, which owns the `mhc` binary; omo still lists the `mhc`
+/// launcher only so a session recorded before the split validates, and both resume through `mhc`
+/// (the UI mirror `reconcileResumeAgentType` agrees). Mismatches without matching transcript
+/// provenance are left untouched and continue to fail validation.
 fn reconcile_resume_agent(
     norm_agent: &str,
     provider_session: &AgentProviderSession,
@@ -145,7 +147,8 @@ pub fn resolve_agent_resume_plan(
     let norm_agent =
         reconcile_resume_agent(&raw_agent, provider_session, validated_transcript.as_deref());
     // A launcher is the wire name of the binary that owns the conversation, so only an agent whose
-    // registry entry lists it may carry one (omo and maho for `mhc`).
+    // registry entry lists it may carry one (maho for `mhc`, and omo for sessions recorded before
+    // the split; the reconcile above already turns an omo-store `mhc` session into maho).
     let launcher_binary = match provider_session.launcher {
         None => None,
         Some(launcher) => {
