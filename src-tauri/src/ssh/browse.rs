@@ -479,10 +479,15 @@ mod tests {
             .unwrap();
         std::fs::set_permissions(fixture.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(output.status.success());
-        assert_eq!(
-            parse_listing(&output.stdout, "BOUNDED", &env).unwrap_err().code,
-            IpcErrorCode::PermissionDenied
-        );
+        let unreadable = parse_listing(&output.stdout, "BOUNDED", &env);
+        if crate::test_support::file_modes_are_enforced() {
+            assert_eq!(unreadable.unwrap_err().code, IpcErrorCode::PermissionDenied);
+        } else {
+            // Root lists a 0o000 directory, so the same bounded listing comes back.
+            let listing = unreadable.expect("a process not held to file modes lists the directory");
+            assert!(listing.truncated);
+            assert!(listing.entries.len() <= 1000);
+        }
     }
 
     #[test]

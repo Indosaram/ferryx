@@ -108,8 +108,9 @@ pub fn validate_transcript_path(path: Option<&str>) -> Result<Option<String>, Ag
 
 /// Reconciles a stale persisted `agent_type` against an authoritative transcript directory so
 /// session recovery cannot wedge with `InvalidLauncher` or invoke the wrong CLI after a pane
-/// switches between Claude and native `mhc` (`.omo/agent/sessions`). Mismatches without matching
-/// transcript provenance are left untouched and continue to fail validation.
+/// switches between Claude and native `mhc` (`.omo/agent/sessions`). An `mhc` launcher names
+/// `maho` (omo never had a launcher; the UI mirror `reconcileResumeAgentType` agrees). Mismatches
+/// without matching transcript provenance are left untouched and continue to fail validation.
 fn reconcile_resume_agent(
     norm_agent: &str,
     provider_session: &AgentProviderSession,
@@ -122,7 +123,7 @@ fn reconcile_resume_agent(
     if provider_session.launcher == Some(crate::daemon::protocol::AgentLauncher::Mhc)
         && normalized_path.contains("/.omo/agent/sessions/")
     {
-        return "omo".to_string();
+        return "maho".to_string();
     }
     if provider_session.launcher.is_none()
         && matches!(norm_agent, "omo" | "maho")

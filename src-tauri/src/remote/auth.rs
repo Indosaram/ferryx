@@ -3590,16 +3590,14 @@ mod persistence_tests {
     #[tokio::test]
     async fn test_p03_begin_transaction_runtime_io_failure_propagates_storage_error() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let ro_dir = temp_dir.path().join("readonly");
-        std::fs::create_dir_all(&ro_dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        }
-        let auth_path = ro_dir.join("remote-auth.json");
-        #[cfg(windows)]
+        let store_dir = temp_dir.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let auth_path = store_dir.join("remote-auth.json");
         let lock_path = auth_path.with_extension("tx.lock");
+        // A directory where the lock file belongs cannot be opened for writing by any user,
+        // root included, so the failure does not depend on who runs the test.
+        #[cfg(unix)]
+        std::fs::create_dir(&lock_path).unwrap();
         #[cfg(windows)]
         let original_perms = {
             std::fs::File::create(&lock_path).unwrap();
@@ -3611,14 +3609,16 @@ mod persistence_tests {
         };
 
         let manager = AuthManager::with_persistence(Some(auth_path));
+        // A freshly loaded, unchanged store answers from memory without a transaction; age the
+        // last persist so validation has to take the transaction this test is about.
+        manager.set_last_persisted_at(
+            Instant::now()
+                .checked_sub(LAST_SEEN_PERSIST_INTERVAL + Duration::from_secs(5))
+                .expect("instant subtraction"),
+        );
 
         let result = manager.validate_token("any-token");
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700));
-        }
         #[cfg(windows)]
         {
             let _ = std::fs::set_permissions(&lock_path, original_perms);
