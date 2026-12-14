@@ -307,11 +307,12 @@ describe("RemoteAttention Affordance", () => {
         sessionId: targetTab.sessionId,
       },
     };
-    // A published target tab carries its worktree label, which the selection forwards.
+    // The selection forwards the label of the worktree it targets: the published one's own, or the
+    // current worktree's when the tab omits its worktree and so stays in the current one.
     const expectedRequest = {
       workspaceId: "ferryx-ui",
       worktreeSlug: targetSlug,
-      ...(target === "published" ? { worktreeLabel: "Target branch" } : {}),
+      worktreeLabel: target === "published" ? "Target branch" : "Current branch",
       tabId: targetTab.id,
     };
     function deferred<T>() {

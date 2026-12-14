@@ -598,6 +598,17 @@ export type WaitingTabTarget = {
   readonly worktreeLabel: string | null;
 };
 
+/** The label to send with a tab's selection. A tab that names its own worktree is labelled by
+ * that worktree (its slug when it publishes no label); only a tab that omits its worktree, and so
+ * resolves to the current one, inherits the current worktree's label. */
+function tabWorktreeLabel(
+  tab: { readonly worktreeSlug?: string | null; readonly worktreeLabel?: string | null },
+  currentLabel: string | null | undefined,
+): string | null {
+  if (tab.worktreeLabel) return tab.worktreeLabel;
+  return tab.worktreeSlug ? tab.worktreeSlug : (currentLabel ?? null);
+}
+
 function collectWaitingTargets(model: RemoteWorkspaceModel): WaitingTabTarget[] {
   const targets: WaitingTabTarget[] = [];
   const seen = new Set<string>();
@@ -620,7 +631,7 @@ function collectWaitingTargets(model: RemoteWorkspaceModel): WaitingTabTarget[] 
             label: tab.label,
             workspaceId: currentWorkspaceId,
             worktreeSlug,
-            worktreeLabel: tab.worktreeLabel ?? currentWorktreeLabel,
+            worktreeLabel: tabWorktreeLabel(tab, currentWorktreeLabel),
           });
         }
       }
@@ -4184,7 +4195,7 @@ export const RemoteHostConnection: React.FC<{
       void selectContext({
         workspaceId: model.context.workspaceId,
         worktreeSlug: prevTab.worktreeSlug ?? model.context.worktreeSlug,
-        worktreeLabel: prevTab.worktreeLabel ?? model.context.worktreeLabel,
+        worktreeLabel: tabWorktreeLabel(prevTab, model.context.worktreeLabel),
         worktreePath: prevTab.worktreePath ?? model.context.worktreePath ?? null,
         tabId: prevTab.id,
         sessionId: prevTab.sessionId,
@@ -4205,7 +4216,7 @@ export const RemoteHostConnection: React.FC<{
       void selectContext({
         workspaceId: model.context.workspaceId,
         worktreeSlug: nextTab.worktreeSlug ?? model.context.worktreeSlug,
-        worktreeLabel: nextTab.worktreeLabel ?? model.context.worktreeLabel,
+        worktreeLabel: tabWorktreeLabel(nextTab, model.context.worktreeLabel),
         worktreePath: nextTab.worktreePath ?? model.context.worktreePath ?? null,
         tabId: nextTab.id,
         sessionId: nextTab.sessionId,
@@ -7232,7 +7243,7 @@ export const RemoteHostConnection: React.FC<{
         ? {
             workspaceId: tab.workspaceId ?? workspaceId,
             worktreeSlug: tab.worktreeSlug ?? model.context.worktreeSlug,
-            worktreeLabel: tab.worktreeLabel ?? model.context.worktreeLabel,
+            worktreeLabel: tabWorktreeLabel(tab, model.context.worktreeLabel),
             tabId: tab.id,
             sessionId: alertSessionId,
           }
