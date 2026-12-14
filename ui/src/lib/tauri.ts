@@ -944,6 +944,18 @@ export async function stopSupervisedSession(sessionRef: string): Promise<void> {
   await invokeCommand<unknown>("cmd_session_stop", { sessionRef });
 }
 
+/**
+ * Marks one session's current attention episode read on the computer that owns it. A paired
+ * computer's session is forwarded there, so the read survives a reload and reaches every client.
+ */
+export async function acknowledgeSession(sessionRef: string, expectedEpisode?: string | null): Promise<void> {
+  if (!isTauri()) return;
+  await invokeCommand<void>("cmd_session_acknowledge", {
+    sessionRef,
+    ...(expectedEpisode != null ? { expectedEpisode } : {}),
+  });
+}
+
 export async function undoSupervisorAction(actionId: number): Promise<void> {
   if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
   await invokeCommand<unknown>("cmd_supervisor_action_undo", { id: actionId });
