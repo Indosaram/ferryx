@@ -33,6 +33,10 @@
 //!   any reason the kernel hangs the terminal up and ssh takes its default `SIGHUP`. Linux has
 //!   `PR_SET_PDEATHSIG` as an alternative, but it has no macOS equivalent and one mechanism is
 //!   better than two, so the pty is used on every unix and nothing needs a platform branch.
+//!   The hangup only ends ssh while `SIGHUP` has its default disposition, and an ignored signal
+//!   stays ignored across `exec`: the background daemon ignores it
+//!   ([`crate::util::detach_launched_child`]), and ssh keeps an inherited `SIG_IGN` instead of
+//!   installing its own handler. The child therefore restores the default before it execs.
 //! - **The socket name belongs to the forward that published it.** A second forward for the same
 //!   machine name re-binds the path to a fresh inode, so teardown compares the `(dev, ino)` it
 //!   recorded at bind before unlinking: removing by name alone would delete the newer forward's
@@ -586,7 +590,8 @@ async fn start_with_program(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     // SAFETY: the closure runs between `fork` and `exec`, where only async-signal-safe calls are
-    // permitted: `setsid`, `open`, `ioctl`, `dup2` and `close` on a path captured before the fork.
+    // permitted: `signal`, `setsid`, `open`, `ioctl`, `dup2` and `close` on a path captured before
+    // the fork.
     // It allocates nothing and touches no shared state.
     let slave_for_child = slave_name.clone();
     unsafe {
@@ -761,7 +766,8 @@ const TIOCSCTTY_REQUEST: libc::c_ulong = 0x2000_7461;
 #[cfg(not(target_os = "macos"))]
 const TIOCSCTTY_REQUEST: libc::c_ulong = libc::TIOCSCTTY as libc::c_ulong;
 
-/// Makes the child a session leader whose controlling terminal is the pty slave.
+/// Makes the child a session leader whose controlling terminal is the pty slave, with the default
+/// `SIGHUP` disposition that turns the terminal's hangup into ssh's exit.
 ///
 /// Runs after `fork`, before `exec`, so it must stay async-signal-safe: no allocation, no locks,
 /// no formatting. `setsid` detaches the child from this process's terminal and makes it a session
@@ -771,6 +777,11 @@ fn become_terminal_owner(slave: &CString) -> Result<(), String> {
     // reported as an error rather than ignored, so a forward that could not be supervised never
     // reports success.
     unsafe {
+        // An owner that ignores `SIGHUP` (the detached daemon does) would hand that to ssh through
+        // `exec`, and ssh leaves an inherited `SIG_IGN` in place, so the hangup would kill nothing.
+        if libc::signal(libc::SIGHUP, libc::SIG_DFL) == libc::SIG_ERR {
+            return Err("cannot restore the default SIGHUP action".to_string());
+        }
         if libc::setsid() < 0 {
             return Err("setsid failed".to_string());
         }
@@ -2404,7 +2415,17 @@ mod tests {
         let spec = fixture.spec("fx-t6-sigkill", &echo.path);
 
         // The owner half is this same test binary, in a mode that only starts a forward and waits.
-        let mut owner = StdCommand::new(std::env::current_exe().expect("test binary"))
+        // It ignores `SIGHUP` exactly as the detached daemon does (`detach_launched_child`), so the
+        // result never depends on whether the test runner itself was started under `nohup`.
+        let mut owner_command = StdCommand::new(std::env::current_exe().expect("test binary"));
+        // SAFETY: `signal` is async-signal-safe and runs between fork and exec.
+        unsafe {
+            owner_command.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let mut owner = owner_command
             .args([
                 "ssh::socket_forward::tests::sigkill_owner_child",
                 "--exact",
