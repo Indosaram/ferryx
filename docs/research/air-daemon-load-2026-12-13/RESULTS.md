@@ -6,8 +6,9 @@
 - Target machine: indos-MacBook-Air, which ran Ferryx 2026.1213.1 with four daemon generations alive.
 - Evidence: `.omo/evidence/air-daemon-load-20261213/` in the integration worktree. It is not committed. File names below
   refer to that directory.
-- Status on 2026-12-14: todos 13, 14, 15, 19 and 20 are still open. This document records what has been measured so
-  far. The Air re-measurement and the Retire step are marked PENDING below; no numbers are filled in for them.
+- Status on 2026-12-14: the Air re-measurement at 2026.1213.91 passed every todo 14 window criterion (section 5), but
+  its session accounting is unproven. Todo 15 retire was withheld, so two daemon generations remain; the idle CPU
+  target passed and the burst measurement was not run (section 6).
 
 ## 1. What shipped
 
