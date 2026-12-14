@@ -2,6 +2,8 @@
 # Pick one idle build host and claim it until released.
 #   host=$(scripts/pick-build-host.sh)            # lease for FERRYX_BUILD_CLAIM_TTL seconds (default 7200)
 #   FERRYX_BUILD_OWNER_PID=<pid> scripts/pick-build-host.sh   # claim held while <pid> is alive
+#   host=$(scripts/pick-build-host.sh --os win32)   # only hosts of that OS (linux|darwin|win32);
+#                                                 # FERRYX_BUILD_OS sets the same filter
 #   scripts/pick-build-host.sh --release <host> --lease <epoch>   # end a lease; the picker
 #                                                 # prints <epoch> on stderr when it claims
 #   FERRYX_BUILD_OWNER_PID=<pid> scripts/pick-build-host.sh --release <host>   # end a pid claim
@@ -34,6 +36,18 @@ if [ "${1:-}" = "--release" ]; then
     *) echo "picker: cannot release '$2': the claim could not be removed" >&2; exit 1 ;;
   esac
 fi
+# The OS filter. Without it every roster line is a candidate, exactly as before; with
+# it a line whose OS (transport, or an `os=` roster field) differs is skipped unprobed,
+# so a high-priority host of another OS can no longer win every pick.
+WANT_OS=${FERRYX_BUILD_OS:-}
+if [ "${1:-}" = "--os" ]; then
+  [ $# -eq 2 ] || { echo "usage: $0 --os <linux|darwin|win32>" >&2; exit 2; }
+  WANT_OS=$2
+fi
+case "$WANT_OS" in
+  ''|linux|darwin|win32) ;;
+  *) echo "picker: unknown OS '$WANT_OS' (want linux, darwin or win32)" >&2; exit 2 ;;
+esac
 OWNER=${FERRYX_BUILD_OWNER_PID:-}
 case "$OWNER" in ''|*[!0-9]*) OWNER="" ;; esac
 [ "${OWNER:-0}" -gt 0 ] 2>/dev/null || OWNER=""
@@ -150,6 +164,13 @@ while read -r h transport target f4 f5 _rest; do
   # for clarity. `_rest` is never re-split by read, so it stays one field.
   fx_roster_fields ${f4:-} ${f5:-} ${_rest:-}
   md=$MD; mr=$MR; prio=$PRIO; nslots=$SLOTS
+  if [ -n "$WANT_OS" ]; then
+    hos=$(fx_roster_os "$transport" ${f4:-} ${f5:-} ${_rest:-})
+    if [ "$hos" != "$WANT_OS" ]; then
+      echo "$h: os=${hos:-unknown}, skipped for --os $WANT_OS" >&2
+      continue
+    fi
+  fi
 
   # A live or unreadable claim holds its slot; the host is a candidate while any
   # slot is free. `shared` records a live claim on a sibling slot: its build is what
@@ -206,6 +227,7 @@ no idle free host. Paid fallbacks, in this order:
      Prepaid credits; the only paid path that can produce macOS app bundles.
 Ask the user before spending on either.
 MSG
+  [ -z "$WANT_OS" ] || echo "(only $WANT_OS hosts were considered)" >&2
   exit 3
 fi
 # Slots are tried lowest first, so slot 1 - the name an older picker reads - is filled

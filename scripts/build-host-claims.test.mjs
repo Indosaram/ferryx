@@ -539,6 +539,7 @@ function remoteSandbox(t, mode) {
     `HERE=$(cd "$(dirname "$0")" && pwd)`,
     ". \"$HERE/lib/build-host-claims.sh\"",
     '[ -n "${FERRYX_BUILD_OWNER_PID:-}" ] || exit 1',
+    '[ -z "${STUBARGS:-}" ] || echo "args:$*" > "$STUBARGS"',
     `fx_claim_acquire "\${STUBCLAIM:-stubhost}" "pid $FERRYX_BUILD_OWNER_PID" || exit 3`,
     `echo stubhost`,
   ].join("\n"));
@@ -558,8 +559,8 @@ function remoteSandbox(t, mode) {
     "esac",
   ].join("\n"));
   chmodSync(join(bin, "ssh"), 0o755);
-  const invoke = (extraEnv = {}) => new Promise(resolve => {
-    const child = spawn("bash", [join(scripts, "build-remote.sh"), "s", "--", "true"], {
+  const invoke = (extraEnv = {}, pre = []) => new Promise(resolve => {
+    const child = spawn("bash", [join(scripts, "build-remote.sh"), ...pre, "s", "--", "true"], {
       env: {
         ...process.env,
         PATH: `${bin}:${process.env.PATH}`,
@@ -575,7 +576,7 @@ function remoteSandbox(t, mode) {
     child.stderr.on("data", d => (err += d));
     child.on("close", code => resolve({ code, err }));
   });
-  return { dir, invoke };
+  return { dir, invoke, root };
 }
 
 test("build-remote releases its own claim on a marker-reported success", async t => {
@@ -739,6 +740,7 @@ function pickerSandbox(t, rosterText, probes) {
         FERRYX_BUILD_LOCKDIR: dir,
         FERRYX_BUILD_HOSTS_FILE: join(root, "roster"),
         FERRYX_BUILD_OWNER_PID: "",
+        FERRYX_BUILD_OS: "",
         LC_ALL: "C",
         ...extraEnv,
       },
@@ -875,4 +877,96 @@ test("build-remote holds, releases and converts the slot it was given", async t 
   assert.equal(held.code, 1);
   assert.match(claimText(nm.dir, "stubhost@2"), /^until \d+$/, "its slot becomes a time lease");
   assert.equal(readFileSync(join(nm.dir, "stubhost"), "utf8"), legacyPayload("pid", process.pid));
+});
+
+
+// --- OS filter (--os / FERRYX_BUILD_OS) ---
+
+test("fx_roster_os maps transports to an OS and honours an os= field", async () => {
+  const cases = [
+    ["ssh-unix", "linux"], ["instabox", "linux"], ["salad", "linux"], ["cloud", "linux"], ["sbx", "linux"],
+    ["ssh-darwin", "darwin"], ["ssh-win32", "win32"],
+    ["relay", ""], ["ferryx-relay", ""], ["bogus", ""],
+    ["relay 3 4 os=win32 priority=1", "win32"], ["relay os=darwin slots=3", "darwin"],
+    ["ssh-unix os=darwin", "darwin"], ["relay os=beos", ""],
+  ];
+  for (const [line, os] of cases) {
+    const r = await run("/nonexistent", `fx_roster_os ${line}`);
+    assert.equal(r.code, 0, r.err);
+    assert.equal(r.out, `${os}\n`, line);
+  }
+});
+
+test("an os= field does not shift the floors, priority or slots", async () => {
+  assert.equal(await roster("3 4 os=win32 priority=7"), "3 4 7 2");
+  assert.equal(await roster("os=linux"), "15 8 0 0");
+});
+
+test("--os win32 picks only the ssh-win32 line even when a relay line has higher priority", async t => {
+  const rosterText = "relay1 relay bb0 priority=100 slots=3\nlin ssh-unix lin priority=50\nwin ssh-win32 win\n";
+  const env = { FERRYX_RUNTIME_DIR: "/nonexistent/fx-runtime" };
+  const flag = pickerSandbox(t, rosterText, { lin: IDLE, win: IDLE });
+  const r = await flag.pick(["--os", "win32"], env);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.out, "win\n", "stdout is the host name alone");
+  assert.match(r.err, /relay1: os=unknown, skipped for --os win32/);
+  assert.match(r.err, /lin: os=linux, skipped for --os win32/);
+  assert.deepEqual(readdirSync(flag.dir).filter(n => !n.startsWith(".")), ["win"], "only the picked host is claimed");
+  const viaEnv = pickerSandbox(t, rosterText, { lin: IDLE, win: IDLE });
+  const e = await viaEnv.pick([], { ...env, FERRYX_BUILD_OS: "win32" });
+  assert.equal(e.code, 0, e.err);
+  assert.equal(e.out, "win\n", "FERRYX_BUILD_OS selects the same filter");
+});
+
+test("--os keeps a relay line whose os= field matches", async t => {
+  const { pick } = pickerSandbox(t, "relay1 relay bb0 priority=100 os=win32\nwin ssh-win32 win\n", { win: IDLE });
+  const r = await pick(["--os", "win32"], { FERRYX_RUNTIME_DIR: "/nonexistent/fx-runtime" });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /relay1: unreachable/, "the matching relay line is probed, not skipped");
+  assert.doesNotMatch(r.err, /relay1: os=/);
+  assert.equal(r.out, "win\n");
+});
+
+test("--os with no host of that OS exits 3 and claims nothing", async t => {
+  const { dir, pick } = pickerSandbox(t, "lin ssh-unix lin\nwin ssh-win32 win\n", { lin: IDLE, win: IDLE });
+  const r = await pick(["--os", "darwin"]);
+  assert.equal(r.code, 3, r.err);
+  assert.equal(r.out, "");
+  assert.match(r.err, /lin: os=linux, skipped for --os darwin/);
+  assert.match(r.err, /win: os=win32, skipped for --os darwin/);
+  assert.match(r.err, /only darwin hosts were considered/);
+  assert.deepEqual(readdirSync(dir).filter(n => !n.startsWith(".")), []);
+});
+
+test("an unknown or missing --os value is a usage error", async t => {
+  const { dir, pick } = pickerSandbox(t, "lin ssh-unix lin\n", { lin: IDLE });
+  for (const [args, env] of [[["--os", "macos"], {}], [["--os"], {}], [["--os", "linux", "extra"], {}], [[], { FERRYX_BUILD_OS: "solaris" }]]) {
+    const r = await pick(args, env);
+    assert.equal(r.code, 2, `${args.join(" ")} ${JSON.stringify(env)}: ${r.err}`);
+    assert.equal(r.out, "");
+  }
+  assert.deepEqual(readdirSync(dir).filter(n => !n.startsWith(".")), [], "a usage error claims nothing");
+});
+
+test("without --os every roster line is still a candidate and nothing is skipped", async t => {
+  const { pick } = pickerSandbox(t, "relay1 relay bb0 priority=200\nlin ssh-unix lin priority=100\nwin ssh-win32 win\n", { lin: IDLE, win: IDLE });
+  const r = await pick([], { FERRYX_RUNTIME_DIR: "/nonexistent/fx-runtime" });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.out, "lin\n", "priority still decides across OSes");
+  assert.match(r.err, /relay1: unreachable/, "a relay line is probed, not filtered");
+  assert.match(r.err, /win: cores=/);
+  assert.doesNotMatch(r.err, /skipped|considered/);
+});
+
+test("build-remote forwards --os to the picker and nothing otherwise", async t => {
+  const sb = remoteSandbox(t, "ok");
+  const argsFile = join(sb.root, "picker-args");
+  const withOs = await sb.invoke({ STUBARGS: argsFile }, ["--os", "win32"]);
+  assert.equal(withOs.code, 0, withOs.err);
+  assert.equal(readFileSync(argsFile, "utf8"), "args:--os win32\n");
+  const plain = await sb.invoke({ STUBARGS: argsFile });
+  assert.equal(plain.code, 0, plain.err);
+  assert.equal(readFileSync(argsFile, "utf8"), "args:\n", "the default call passes no picker arguments");
+  const bad = await sb.invoke({ STUBARGS: argsFile }, ["--os"]);
+  assert.equal(bad.code, 2, "--os without a value before the slug is a usage error");
 });
