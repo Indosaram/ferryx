@@ -1,5 +1,6 @@
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Calendar, Clock, MapPin, User, FileText, Pencil, Trash2, BellOff, Copy, Download, Tag, Car, Ban, Target, Video } from "lucide-react";
+import { Calendar, Clock, MapPin, User, FileText, Pencil, Trash2, BellOff, Copy, Download, Tag, Car, Ban, Target, Video, Lock } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -16,6 +17,8 @@ import * as api from "../../api";
 import type { CalendarEvent } from "../../types";
 import { openExternalUrl } from "../../utils/openExternal";
 import { mailIntlLocale } from "../ui/utils";
+import { parseAllDayDate } from "../../utils/calendarDate";
+import { isEventReadOnly } from "./eventReadOnly";
 
 interface CalendarEventDetailProps {
   event: CalendarEvent;
@@ -34,19 +37,33 @@ const RSVP_LABEL_KEY: Record<(typeof RSVP_OPTIONS)[number], string> = {
   tentative: "calendar.rsvpTentative",
 };
 
+const ATTENDEE_STATUS_LABEL_KEY: Record<string, string> = {
+  accepted: "calendar.rsvpAccepted",
+  declined: "calendar.rsvpDeclined",
+  tentative: "calendar.rsvpTentativeStatus",
+};
+
 function isInternalGoogleOrganizer(value: string): boolean {
   return /@(import|group)\.calendar\.google\.com$/i.test(value);
 }
 
+const LONG_DATE: Intl.DateTimeFormatOptions = { weekday: "long", year: "numeric", month: "long", day: "numeric" };
+
 function formatDateTime(iso: string, allDay: boolean): string {
   if (allDay) {
-    const [y, m, d] = iso.split("-").map(Number);
-    const date = new Date(y, m - 1, d);
-    return date.toLocaleDateString(mailIntlLocale(), { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+    return parseAllDayDate(iso).toLocaleDateString(mailIntlLocale(), LONG_DATE);
   }
   const d = new Date(iso);
-  return d.toLocaleDateString(mailIntlLocale(), { weekday: "long", year: "numeric", month: "long", day: "numeric" }) +
+  return d.toLocaleDateString(mailIntlLocale(), LONG_DATE) +
     " " + d.toLocaleTimeString(mailIntlLocale(), { hour: "2-digit", minute: "2-digit" });
+}
+
+/** The last day an all-day event covers (its stored end is exclusive), or null for a one-day event. */
+function allDayLastDay(dtstart: string, dtend: string): Date | null {
+  const start = parseAllDayDate(dtstart);
+  const end = parseAllDayDate(dtend);
+  const last = new Date(end.getFullYear(), end.getMonth(), end.getDate() - 1);
+  return last > start ? last : null;
 }
 
 export function CalendarEventDetail({
@@ -60,7 +77,16 @@ export function CalendarEventDetail({
   const { t } = useTranslation();
   const confirm = useConfirm();
   const { toast } = useToast();
+  const [readOnly, setReadOnly] = useState(false);
 
+  useEffect(() => {
+    let active = true;
+    setReadOnly(false);
+    api.listAccountCalendars(event.account_id)
+      .then((calendars) => { if (active) setReadOnly(isEventReadOnly(event, calendars)); })
+      .catch((err) => console.error("Failed to load calendars for event detail", err));
+    return () => { active = false; };
+  }, [event]);
   const handleSnooze = async (minutes: number) => {
     try {
       await api.snoozeCalendarEvent(event.id, minutes);
@@ -115,9 +141,16 @@ export function CalendarEventDetail({
     }
   };
 
-  const lowerSummary = (event.summary || "").toLowerCase();
-  const isOoo = event.event_type === "outOfOffice" || lowerSummary.includes("out of office") || lowerSummary.startsWith("ooo");
-  const isFocus = event.event_type === "focusTime" || lowerSummary.includes("focus time") || lowerSummary.startsWith("focus");
+  const isOoo = event.event_type === "outOfOffice";
+  const isFocus = event.event_type === "focusTime";
+  const endLabel = !event.dtend
+    ? null
+    : event.all_day
+      ? (() => {
+          const last = allDayLastDay(event.dtstart, event.dtend);
+          return last ? last.toLocaleDateString(mailIntlLocale(), LONG_DATE) : null;
+        })()
+      : formatDateTime(event.dtend, false);
 
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
@@ -132,17 +165,22 @@ export function CalendarEventDetail({
             )}
             {event.travel_time_minutes ? (
               <Badge variant="outline" className="border-status-working-border/40 text-status-working-on text-xs font-semibold h-5">
-                <Car size={10} aria-hidden="true" /> Travel: {event.travel_time_minutes}m
+                <Car size={10} aria-hidden="true" /> {t("calendar.detail.travel", { minutes: event.travel_time_minutes })}
               </Badge>
             ) : null}
             {isOoo && (
               <Badge variant="outline" className="border-status-warning-border/40 text-status-warning-on text-xs font-semibold h-5">
-                <Ban size={10} aria-hidden="true" /> Out of Office
+                <Ban size={10} aria-hidden="true" /> {t("calendar.grid.legendOoo")}
               </Badge>
             )}
             {isFocus && (
               <Badge variant="outline" className="border-status-working-border/40 text-status-working-on dark:text-status-working-on text-[10px] font-semibold h-5">
-                <Target size={10} aria-hidden="true" /> Focus Time
+                <Target size={10} aria-hidden="true" /> {t("calendar.grid.legendFocus")}
+              </Badge>
+            )}
+            {readOnly && (
+              <Badge variant="outline" className="text-muted-foreground text-xs font-semibold h-5">
+                <Lock size={10} aria-hidden="true" /> {t("calendar.grid.readOnly")}
               </Badge>
             )}
           </DialogTitle>
@@ -174,12 +212,12 @@ export function CalendarEventDetail({
             </div>
           </div>
 
-          {event.dtend && (
+          {endLabel && (
             <div className="flex items-start gap-3">
               <Clock size={16} className="mt-0.5 shrink-0 text-muted-foreground" />
               <div className="space-y-0.5">
                 <p className="text-xs font-medium text-muted-foreground">{t("calendar.endDate")}</p>
-                <p className="text-sm text-foreground">{formatDateTime(event.dtend, event.all_day)}</p>
+                <p className="text-sm text-foreground">{endLabel}</p>
               </div>
             </div>
           )}
@@ -277,6 +315,7 @@ export function CalendarEventDetail({
                     }
 
                     const name = att.displayName || att.email || t("calendar.unknownAttendee") || "Unknown";
+                    const statusLabel = t(ATTENDEE_STATUS_LABEL_KEY[att.responseStatus ?? ""] ?? "calendar.detail.awaitingResponse");
 
                     return (
                       <div key={idx} className="flex items-center justify-between text-xs py-0.5">
@@ -291,7 +330,7 @@ export function CalendarEventDetail({
                             </span>
                           )}
                         </div>
-                        <span className={`text-[11px] shrink-0 w-4 text-center ${rsvpColor}`} title={att.responseStatus}>
+                        <span className={`text-[11px] shrink-0 w-4 text-center ${rsvpColor}`} title={statusLabel} aria-label={statusLabel} role="img">
                           {rsvpIcon}
                         </span>
                       </div>
@@ -322,26 +361,28 @@ export function CalendarEventDetail({
         <DialogFooter className="flex items-center justify-between sm:justify-between w-full">
           <div className="flex items-center gap-1">
             <Button variant="outline" size="sm" onClick={() => void handleSnooze(5)} title={t("calendar.snooze5Min")}>
-              <BellOff size={13} className="mr-1" /> 5m
+              <BellOff size={13} className="mr-1" /> {t("calendar.dialog.minutesShort", { count: 5 })}
             </Button>
             <Button variant="outline" size="sm" onClick={() => void handleSnooze(60)} title={t("calendar.snooze1Hour")}>
-              <BellOff size={13} className="mr-1" /> 1h
+              <BellOff size={13} className="mr-1" /> {t("calendar.dialog.reminderHours", { count: 1 })}
             </Button>
           </div>
-          <div className="flex items-center gap-1">
-            <Button variant="outline" size="sm" onClick={handleDuplicate} title={t("calendar.duplicateEvent")}>
-              <Copy size={13} className="mr-1" />
-              {t("calendar.duplicate")}
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => onEdit(event)}>
-              <Pencil size={14} className="mr-1" />
-              {t("calendar.edit")}
-            </Button>
-            <Button variant="destructive" size="sm" onClick={handleDelete}>
-              <Trash2 size={14} className="mr-1" />
-              {t("calendar.delete")}
-            </Button>
-          </div>
+          {!readOnly && (
+            <div className="flex items-center gap-1">
+              <Button variant="outline" size="sm" onClick={handleDuplicate} title={t("calendar.duplicateEvent")}>
+                <Copy size={13} className="mr-1" />
+                {t("calendar.duplicate")}
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => onEdit(event)}>
+                <Pencil size={14} className="mr-1" />
+                {t("calendar.edit")}
+              </Button>
+              <Button variant="destructive" size="sm" onClick={handleDelete}>
+                <Trash2 size={14} className="mr-1" />
+                {t("calendar.delete")}
+              </Button>
+            </div>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

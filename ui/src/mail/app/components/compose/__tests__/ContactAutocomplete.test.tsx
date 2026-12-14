@@ -255,7 +255,7 @@ describe("ContactAutocomplete", () => {
     fireEvent.blur(input);
 
     await waitFor(() => {
-      expect(screen.getByText(/Invalid:/)).toBeInTheDocument();
+      expect(screen.getByText(/Invalid email addresses:/)).toBeInTheDocument();
     });
   });
 });

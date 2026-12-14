@@ -28,7 +28,8 @@ vi.mock("../../../api", () => ({
   md5Hash: vi.fn().mockResolvedValue("mock-hash"),
   toggleStar: vi.fn().mockResolvedValue(undefined),
   deleteEmail: vi.fn().mockResolvedValue(undefined),
-  getReplyContext: vi.fn(),
+  // The quick reply threads under the original (In-Reply-To / References).
+  getReplyContext: vi.fn().mockResolvedValue({ original_message_id: "<orig@example.com>", original_references: "<root@example.com>" }),
 }));
 
 vi.mock("../../../hooks/usePopoutWindow", () => ({
@@ -102,6 +103,8 @@ describe("ReaderWindow quick reply undo send", () => {
         to: ["alice@example.com"],
         subject: "Re: Important Project Update",
         body_text: "Got it, thanks Alice!",
+        in_reply_to: "<orig@example.com>",
+        references: "<root@example.com> <orig@example.com>",
       }),
     );
     const dueAt = Date.parse(scheduled.scheduled_at);
@@ -174,5 +177,16 @@ describe("ReaderWindow quick reply undo send", () => {
     expect(scheduleSendMock).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: /undo send/i })).not.toBeInTheDocument();
     expect(screen.getByPlaceholderText("Quick reply...")).toHaveValue("");
+  });
+
+  it("offers Retry when the email fails to load and shows it once the retry succeeds", async () => {
+    getEmailMock.mockRejectedValueOnce(new Error("offline"));
+    render(<ReaderWindow emailId="email-1" />, { wrapper: TestProviders });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    expect(await screen.findByText("Important Project Update")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

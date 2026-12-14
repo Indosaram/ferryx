@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getMailItem, MAIL_FOLDER_TREE_EXPANDED_STORAGE_KEY } from "@/lib/storageKeys";
 import {
   AlertCircle,
@@ -31,6 +31,7 @@ import { Avatar } from "../ui/Avatar";
 import { DropTargetFolder } from "../common/DragDrop";
 import { useConfirm } from "../ui/ConfirmDialog";
 import { useToast } from "../ui/Toast";
+import { UNDO_WINDOW_MS, useDeferredCommits } from "../../hooks/useDeferredCommits";
 import { cn, getErrorMessage } from "../../lib/utils";
 import { displayFor, orderAccounts, useAccountDisplay } from "../../account_display";
 
@@ -142,8 +143,30 @@ interface SidebarCustomFoldersSectionNode {
   customFolderTree: SidebarCustomFolderNode[];
 }
 
-const LEADING_SLOT_CLASSNAME = "flex h-6 w-5 shrink-0 items-center justify-center pointer-coarse:h-11 pointer-coarse:w-11";
-const SHELL_TOGGLE_CLASSNAME = "absolute left-full top-24 z-30 flex h-10 w-8 pointer-coarse:h-11 pointer-coarse:w-11 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-border bg-background/95 text-foreground shadow-lg ring-1 ring-background/90 backdrop-blur-sm transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+// `mail-icon-target` widens icon-only controls to 44px in the phone drawer (theme/app.css).
+const LEADING_SLOT_CLASSNAME = "mail-icon-target flex h-6 w-5 shrink-0 items-center justify-center pointer-coarse:h-11 pointer-coarse:w-11";
+// The collapse toggle sits inside the sidebar's own top strip, clear of the list header beside it
+// and below the macOS traffic lights when they overhang the sidebar.
+const SHELL_TOGGLE_CLASSNAME = "mail-icon-target absolute z-30 flex h-9 w-9 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+const SHELL_TOGGLE_STYLE = { top: "calc(var(--mail-traffic-light-top-clearance, 0px) + 0.25rem)" } as const;
+const SIDEBAR_CONTENT_STYLE = { paddingTop: "calc(var(--mail-traffic-light-top-clearance, 0px) + 3rem)" } as const;
+
+/** Puts a fixed menu at the viewport point (x, y), measured so it never runs past the window edge. */
+function placeMenu(menu: HTMLElement | null, x: number, y: number) {
+  if (!menu) return;
+  menu.style.left = `${x}px`;
+  menu.style.top = `${y}px`;
+  const rect = menu.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return;
+  // A contained mail pane is the fixed menu's containing block, so its origin may not be the window's.
+  const originX = rect.left - x;
+  const originY = rect.top - y;
+  const margin = 8;
+  const left = Math.max(margin, Math.min(x, window.innerWidth - rect.width - margin));
+  const top = Math.max(margin, Math.min(y, window.innerHeight - rect.height - margin));
+  menu.style.left = `${left - originX}px`;
+  menu.style.top = `${top - originY}px`;
+}
 
 type SidebarRowNode =
   | SidebarParentNode
@@ -474,6 +497,9 @@ export function Sidebar({
   } | null>(null);
 
   const [reconnectingAccountId, setReconnectingAccountId] = useState<string | null>(null);
+  /** The collapsed rail's Folders menu (custom folders and saved searches), anchored at a viewport point. */
+  const [railMenu, setRailMenu] = useState<{ x: number; y: number } | null>(null);
+  const railMenuRef = useRef<HTMLDivElement>(null);
 
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
@@ -486,7 +512,8 @@ export function Sidebar({
   const newSubfolderInputRef = useRef<HTMLInputElement>(null);
 
   const confirm = useConfirm();
-  const { toast } = useToast();
+  const { toast, toastAction } = useToast();
+  const deferredCommits = useDeferredCommits();
   const { t } = useTranslation();
 
   const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]);
@@ -505,14 +532,32 @@ export function Sidebar({
     return () => window.removeEventListener("maho-saved-searches-changed", handler);
   }, [loadSavedSearches]);
 
-  const handleDeleteSavedSearch = useCallback(async (id: string) => {
-    try {
-      await api.deleteSavedSearch(id);
-      setSavedSearches((prev) => prev.filter((s) => s.id !== id));
-    } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("search.deleteSavedSearchFailed"));
-    }
-  }, [toast, t]);
+  // Deleting a saved search takes it out at once and offers Undo; the server hears of it after the window.
+  const handleDeleteSavedSearch = useCallback((search: SavedSearch) => {
+    const index = savedSearches.findIndex((s) => s.id === search.id);
+    const restore = () => setSavedSearches((prev) => {
+      if (prev.some((s) => s.id === search.id)) return prev;
+      const next = [...prev];
+      next.splice(index < 0 ? next.length : Math.min(index, next.length), 0, search);
+      return next;
+    });
+    const key = `saved-search:${search.id}`;
+    setSavedSearches((prev) => prev.filter((s) => s.id !== search.id));
+    deferredCommits.schedule(key, async () => {
+      try {
+        await api.deleteSavedSearch(search.id);
+      } catch (err) {
+        restore();
+        toast("error", getErrorMessage(err, t("search.deleteSavedSearchFailed")));
+      }
+    });
+    toastAction("success", t("search.searchDeleted"), {
+      label: t("common.undo"),
+      onClick: () => {
+        if (deferredCommits.cancel(key)) restore();
+      },
+    }, UNDO_WINDOW_MS);
+  }, [savedSearches, deferredCommits, toast, toastAction, t]);
 
   const handleSavedSearchClick = useCallback((query: string) => {
     onSearchSelect?.(query);
@@ -563,9 +608,9 @@ export function Sidebar({
   }, [newSubfolderParent]);
 
   useEffect(() => {
-    if (!contextMenu && !accountContextMenu) return;
+    if (!contextMenu && !accountContextMenu && !railMenu) return;
     const trigger = document.activeElement;
-    const menu = contextMenu ? contextMenuRef.current : accountContextMenuRef.current;
+    const menu = contextMenu ? contextMenuRef.current : accountContextMenu ? accountContextMenuRef.current : railMenuRef.current;
     const items = Array.from(menu?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []);
     items[0]?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
@@ -573,6 +618,7 @@ export function Sidebar({
         if (event.key === 'Escape') event.preventDefault();
         setContextMenu(null);
         setAccountContextMenu(null);
+        setRailMenu(null);
         if (trigger instanceof HTMLElement) trigger.focus();
       } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
         event.preventDefault();
@@ -589,6 +635,9 @@ export function Sidebar({
       if (accountContextMenuRef.current && !accountContextMenuRef.current.contains(e.target as Node)) {
         setAccountContextMenu(null);
       }
+      if (railMenuRef.current && !railMenuRef.current.contains(e.target as Node)) {
+        setRailMenu(null);
+      }
     };
     document.addEventListener("mousedown", handler);
     menu?.addEventListener('keydown', onKeyDown);
@@ -596,7 +645,13 @@ export function Sidebar({
       document.removeEventListener("mousedown", handler);
       menu?.removeEventListener('keydown', onKeyDown);
     };
-  }, [contextMenu, accountContextMenu]);
+  }, [contextMenu, accountContextMenu, railMenu]);
+
+  useLayoutEffect(() => {
+    if (contextMenu) placeMenu(contextMenuRef.current, contextMenu.x, contextMenu.y);
+    if (accountContextMenu) placeMenu(accountContextMenuRef.current, accountContextMenu.x, accountContextMenu.y);
+    if (railMenu) placeMenu(railMenuRef.current, railMenu.x, railMenu.y);
+  }, [contextMenu, accountContextMenu, railMenu]);
 
   const authErrorAccountIds = useMemo(
     () => new Set(authErrors.map((error) => error.account_id)),
@@ -730,7 +785,7 @@ export function Sidebar({
         disabled={isReconnecting}
         title={reconnectRequiredLabel}
         aria-label={reconnectRequiredLabel}
-        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full pointer-coarse:h-11 pointer-coarse:w-11 text-destructive transition-colors hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+        className="mail-icon-target flex h-5 w-5 shrink-0 items-center justify-center rounded-full pointer-coarse:h-11 pointer-coarse:w-11 text-destructive transition-colors hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
       >
         {isReconnecting ? <Loader2 size={13} className="animate-spin" /> : <AlertCircle size={13} />}
       </button>
@@ -805,15 +860,19 @@ export function Sidebar({
               : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
           }`}
         >
-          <button
-            type="button"
-            onClick={onToggle}
-            className={`${LEADING_SLOT_CLASSNAME} rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
-            aria-label={isExpanded ? t("sidebar.collapseItem", { name: label }) : t("sidebar.expandItem", { name: label })}
-            aria-expanded={isExpanded}
-          >
-            {hasChildren ? <ChevronRight size={12} className={cn("mail-disclosure", isExpanded && "rotate-90")} /> : null}
-          </button>
+          {hasChildren ? (
+            <button
+              type="button"
+              onClick={onToggle}
+              className={`${LEADING_SLOT_CLASSNAME} rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
+              aria-label={isExpanded ? t("sidebar.collapseItem", { name: label }) : t("sidebar.expandItem", { name: label })}
+              aria-expanded={isExpanded}
+            >
+              <ChevronRight size={12} className={cn("mail-disclosure", isExpanded && "rotate-90")} />
+            </button>
+          ) : (
+            <span aria-hidden="true" className={LEADING_SLOT_CLASSNAME} />
+          )}
 
           <button
             type="button"
@@ -829,7 +888,7 @@ export function Sidebar({
               <Icon size={14} />
             </div>
 
-            <span className={`min-w-0 flex-1 truncate text-[13px] font-medium ${isSelected ? "text-foreground" : "text-foreground"}`}>
+            <span className={`min-w-0 flex-1 truncate text-[13px] font-medium ${isSelected ? "text-foreground" : "text-foreground/75"}`}>
               {label}
             </span>
 
@@ -901,13 +960,16 @@ export function Sidebar({
 
   const handleRenameCommit = useCallback(
     (folderId: string, accountId: string) => {
-      if (renameValue.trim() && onRenameFolder) {
-        onRenameFolder(accountId, folderId, renameValue.trim());
+      const nextName = renameValue.trim();
+      // Leaving the field without changing the name is not a rename.
+      const currentName = folders.find((folder) => folder.id === folderId)?.name;
+      if (nextName && nextName !== currentName && onRenameFolder) {
+        onRenameFolder(accountId, folderId, nextName);
       }
       setRenamingFolderId(null);
       setRenameValue("");
     },
-    [renameValue, onRenameFolder],
+    [renameValue, folders, onRenameFolder],
   );
 
   const handleDeleteFromMenu = useCallback(async () => {
@@ -938,14 +1000,19 @@ export function Sidebar({
               : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
           }`}
         >
-          <button
-            type="button"
-            onClick={() => node.hasChildren && toggleParent(node.id)}
-            className={`${LEADING_SLOT_CLASSNAME} rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
-            aria-label={node.hasChildren ? (node.isExpanded ? t("sidebar.collapseItem", { name: node.name }) : t("sidebar.expandItem", { name: node.name })) : undefined}
-          >
-            {node.hasChildren ? <ChevronRight size={12} className={cn("mail-disclosure", node.isExpanded && "rotate-90")} /> : null}
-          </button>
+          {node.hasChildren ? (
+            <button
+              type="button"
+              onClick={() => toggleParent(node.id)}
+              className={`${LEADING_SLOT_CLASSNAME} rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
+              aria-label={node.isExpanded ? t("sidebar.collapseItem", { name: node.name }) : t("sidebar.expandItem", { name: node.name })}
+              aria-expanded={node.isExpanded}
+            >
+              <ChevronRight size={12} className={cn("mail-disclosure", node.isExpanded && "rotate-90")} />
+            </button>
+          ) : (
+            <span aria-hidden="true" className={LEADING_SLOT_CLASSNAME} />
+          )}
 
           {isRenaming ? (
             <input
@@ -974,7 +1041,7 @@ export function Sidebar({
               >
                 <FolderIcon size={12} />
               </div>
-              <span className={`min-w-0 flex-1 truncate text-[12px] font-medium ${isSelected ? "text-foreground" : "text-foreground"}`}>
+              <span className={`min-w-0 flex-1 truncate text-[12px] font-medium ${isSelected ? "text-foreground" : "text-foreground/75"}`}>
                 {node.name}
               </span>
             </button>
@@ -983,7 +1050,7 @@ export function Sidebar({
           <button
             type="button"
             onClick={(e) => handleFolderContextMenu(e, node.folder)}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 text-muted-foreground opacity-0 transition-opacity hover:bg-surface-hover hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="mail-icon-target flex h-6 w-6 shrink-0 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 text-muted-foreground opacity-0 transition-opacity hover:bg-surface-hover hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             aria-label={t("sidebar.folderActions", { name: node.name })}
           >
             <MoreHorizontal size={12} />
@@ -1090,7 +1157,7 @@ export function Sidebar({
           >
             <Icon size={14} />
           </div>
-          <span className={`min-w-0 flex-1 truncate text-[13px] font-medium ${isSelected ? "text-foreground" : "text-foreground"}`}>
+          <span className={`min-w-0 flex-1 truncate text-[13px] font-medium ${isSelected ? "text-foreground" : "text-foreground/75"}`}>
             {sidebarLabel(node.label)}
           </span>
         </button>
@@ -1381,6 +1448,13 @@ export function Sidebar({
   };
 
   if (collapsed) {
+    // Custom folders and saved searches have no icons of their own; one Folders menu reaches them.
+    const railCustomFolders = folders
+      .filter((folder) => folder.folder_type === "Custom")
+      .sort((a, b) => a.path.localeCompare(b.path));
+    const railCustomSelected = railCustomFolders.some((folder) => folder.id === selectedFolderId);
+    const railMenuItemClassName = "flex w-full items-center gap-2 px-3 py-1.5 pointer-coarse:min-h-11 text-left text-[13px] text-foreground transition-colors hover:bg-card/80 focus-visible:bg-card/80 focus-visible:outline-none";
+
     return (
       <aside className="relative flex h-full flex-col overflow-visible border-r border-border bg-background">
         {loading && (
@@ -1393,18 +1467,42 @@ export function Sidebar({
           <button
             type="button"
             onClick={onToggleCollapsed}
-            className={SHELL_TOGGLE_CLASSNAME}
+            className={cn(SHELL_TOGGLE_CLASSNAME, "left-1/2 -translate-x-1/2")}
+            style={SHELL_TOGGLE_STYLE}
+            data-sidebar-collapse
             aria-label={t("a11y.expandSidebar")}
             title={t("a11y.expandSidebar")}
           >
-            <ChevronRight size={12} />
+            <ChevronRight size={16} />
           </button>
         )}
 
-        <nav className="flex min-h-0 flex-1 flex-col px-3 pb-3 pt-12" aria-label={t("a11y.mailFolders")}>
+        <nav className="flex min-h-0 flex-1 flex-col px-3 pb-3" style={SIDEBAR_CONTENT_STYLE} aria-label={t("a11y.mailFolders")}>
           <div className="space-y-1">
             {contentSections.map((section) =>
               section.rows.map(renderCollapsedRow),
+            )}
+            {(railCustomFolders.length > 0 || savedSearches.length > 0) && (
+              <button
+                type="button"
+                // The menu's outside-press handler must not close it just before this click reopens it.
+                onMouseDown={(event) => event.stopPropagation()}
+                onClick={(event) => {
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  setRailMenu((current) => current ? null : { x: rect.right + 4, y: rect.top });
+                }}
+                className={`flex h-10 w-10 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-2xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  railCustomSelected
+                    ? "mail-nav-current bg-accent text-foreground"
+                    : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+                }`}
+                aria-haspopup="menu"
+                aria-expanded={railMenu !== null}
+                aria-label={sidebarLabel("Folders")}
+                title={sidebarLabel("Folders")}
+              >
+                <FolderIcon size={18} />
+              </button>
             )}
           </div>
 
@@ -1414,6 +1512,65 @@ export function Sidebar({
             </div>
           </div>
         </nav>
+
+        {railMenu && (
+          <div
+            ref={railMenuRef}
+            role="menu"
+            aria-label={sidebarLabel("Folders")}
+            className="fixed z-50 max-h-[70vh] min-w-[200px] max-w-[280px] overflow-y-auto rounded-xl border border-border bg-background py-1 shadow-lg"
+            style={{ left: railMenu.x, top: railMenu.y }}
+          >
+            {railCustomFolders.length > 0 && (
+              <div role="presentation" className="px-3 pb-1 pt-1.5 text-[11px] font-semibold text-muted-foreground">
+                {sidebarLabel("Custom Folders")}
+              </div>
+            )}
+            {railCustomFolders.map((folder) => {
+              const delimiter = folder.path.includes("/") ? "/" : ".";
+              const parts = folder.path.split(delimiter);
+              return (
+                <button
+                  key={folder.id}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setRailMenu(null);
+                    handleFolderSelect(folder.id);
+                  }}
+                  className={railMenuItemClassName}
+                  style={{ paddingLeft: `${0.75 + (parts.length - 1) * 0.75}rem` }}
+                  title={folder.path}
+                  aria-current={folder.id === selectedFolderId ? "page" : undefined}
+                >
+                  <FolderIcon size={14} className="shrink-0 text-muted-foreground" />
+                  <span className="min-w-0 flex-1 truncate">{parts[parts.length - 1] || folder.name}</span>
+                </button>
+              );
+            })}
+            {railCustomFolders.length > 0 && savedSearches.length > 0 && <hr className="my-1 border-border/60" />}
+            {savedSearches.length > 0 && (
+              <div role="presentation" className="px-3 pb-1 pt-1.5 text-[11px] font-semibold text-muted-foreground">
+                {sidebarLabel("Saved Searches")}
+              </div>
+            )}
+            {savedSearches.map((search) => (
+              <button
+                key={search.id}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setRailMenu(null);
+                  handleSavedSearchClick(search.query);
+                }}
+                className={railMenuItemClassName}
+              >
+                <Search size={14} className="shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1 truncate">{search.name}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </aside>
     );
   }
@@ -1430,16 +1587,17 @@ export function Sidebar({
         <button
           type="button"
           onClick={onToggleCollapsed}
-          className={SHELL_TOGGLE_CLASSNAME}
+          className={cn(SHELL_TOGGLE_CLASSNAME, "right-2")}
+          style={SHELL_TOGGLE_STYLE}
           data-sidebar-collapse
           aria-label={t("a11y.collapseSidebar")}
           title={t("a11y.collapseSidebar")}
         >
-          <ChevronLeft size={12} />
+          <ChevronLeft size={16} />
         </button>
       )}
 
-      <div className="flex-1 overflow-y-auto px-3 pb-3 pt-12">
+      <div className="flex-1 overflow-y-auto px-3 pb-3" style={SIDEBAR_CONTENT_STYLE}>
         <nav className="flex min-h-full flex-col" aria-label={t("a11y.mailFolders")}>
           <div className="space-y-5">
             {contentSections.map((section) => (
@@ -1491,8 +1649,8 @@ export function Sidebar({
                       </button>
                       <button
                         type="button"
-                        onClick={() => void handleDeleteSavedSearch(ss.id)}
-                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 text-muted-foreground opacity-0 transition-opacity hover:bg-surface-hover hover:text-destructive group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        onClick={() => handleDeleteSavedSearch(ss)}
+                        className="mail-icon-target flex h-6 w-6 shrink-0 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 text-muted-foreground opacity-0 transition-opacity hover:bg-surface-hover hover:text-destructive group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         aria-label={t("sidebar.deleteSavedSearch", { name: ss.name })}
                       >
                         <Trash2 size={12} />
@@ -1519,13 +1677,7 @@ export function Sidebar({
           ref={contextMenuRef}
           role="menu"
           className="fixed z-50 min-w-[160px] rounded-xl border border-border bg-background py-1 shadow-lg"
-          style={(() => {
-            const menuWidth = 192; // w-48 = 12rem = 192px
-            const menuHeight = 120; // approximate 3-item menu height
-            const clampedX = Math.min(contextMenu.x, window.innerWidth - menuWidth);
-            const clampedY = Math.min(contextMenu.y, window.innerHeight - menuHeight);
-            return { left: clampedX, top: clampedY };
-          })()}
+          style={{ left: contextMenu.x, top: contextMenu.y }}
         >
           <button
             type="button"
@@ -1562,13 +1714,7 @@ export function Sidebar({
           ref={accountContextMenuRef}
           role="menu"
           className="fixed z-50 min-w-[160px] rounded-xl border border-border bg-background py-1 shadow-lg"
-          style={(() => {
-            const menuWidth = 192;
-            const menuHeight = 48;
-            const clampedX = Math.min(accountContextMenu.x, window.innerWidth - menuWidth);
-            const clampedY = Math.min(accountContextMenu.y, window.innerHeight - menuHeight);
-            return { left: clampedX, top: clampedY };
-          })()}
+          style={{ left: accountContextMenu.x, top: accountContextMenu.y }}
         >
           <button
             type="button"

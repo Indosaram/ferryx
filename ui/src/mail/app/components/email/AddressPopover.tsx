@@ -1,16 +1,6 @@
 import { type ReactNode, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  Copy,
-  PencilLine,
-  Search,
-  Mail as MailIcon,
-  Zap,
-  Send,
-  Bell,
-  ThumbsDown,
-  ChevronsUpDown,
-} from "lucide-react";
+import { Copy, PencilLine, Search, Zap, ThumbsDown } from "lucide-react";
 
 import { useClipboard } from "../../hooks/useClipboard";
 import { useToast } from "../ui/Toast";
@@ -23,12 +13,13 @@ import {
   PopoverTrigger,
 } from "../ui/popover";
 import * as api from "../../api";
+import { mailErrorMessage } from "../../mail_errors";
+import { UNDO_WINDOW_MS } from "../../hooks/useDeferredCommits";
 
 export interface AddressPopoverProps {
   address: string;
   name?: string | null;
   accountId?: string;
-  category?: string | null;
   onCompose?: (email: string) => void;
   children: ReactNode;
 }
@@ -69,7 +60,6 @@ export function AddressPopover({
   address,
   name,
   accountId,
-  category,
   onCompose,
   children,
 }: AddressPopoverProps) {
@@ -77,13 +67,11 @@ export function AddressPopover({
   const [vipInfo, setVipInfo] = useState<{ contactId: string; isVip: boolean } | null>(null);
   const [vipLoading, setVipLoading] = useState(false);
   const { copy } = useClipboard();
-  const { toast } = useToast();
+  const { toast, toastAction } = useToast();
   const confirm = useConfirm();
   const { t } = useTranslation();
 
   const close = () => setOpen(false);
-  const stubToast = () =>
-    toast("info", t("email.comingSoon"), t("email.featureNotAvailable"));
 
   useEffect(() => {
     if (!open || !accountId) {
@@ -108,10 +96,7 @@ export function AddressPopover({
   }, [open, address, accountId]);
 
   const handleVipToggle = async () => {
-    if (!vipInfo || vipLoading) {
-      stubToast();
-      return;
-    }
+    if (!vipInfo || vipLoading) return;
     const prev = vipInfo.isVip;
     setVipInfo({ ...vipInfo, isVip: !prev });
     setVipLoading(true);
@@ -119,18 +104,13 @@ export function AddressPopover({
       await api.toggleVip(vipInfo.contactId);
     } catch (err) {
       setVipInfo({ ...vipInfo, isVip: prev });
-      const message = err instanceof Error ? err.message : "Failed to toggle VIP";
-      toast("error", message);
+      toast("error", mailErrorMessage(err, t("email.vipToggleFailed")));
     } finally {
       setVipLoading(false);
     }
   };
 
-  const handleBlockSender = async () => {
-    if (!accountId) {
-      stubToast();
-      return;
-    }
+  const handleBlockSender = async (blockAccountId: string) => {
     close();
     // The rule deletes every future message from this sender, so ask first.
     const ok = await confirm({
@@ -140,13 +120,21 @@ export function AddressPopover({
       danger: true,
     });
     if (!ok) return;
-    try {
-      await api.blockSender(accountId, address, true);
-      toast("success", t("email.senderBlocked"), address);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to block sender";
-      toast("error", message);
-    }
+    // Like archive and delete, the block commits only after the Undo window, so Undo leaves the
+    // inbox and the sender exactly as they were. The timer outlives this popover on purpose.
+    let cancelled = false;
+    window.setTimeout(() => {
+      if (cancelled) return;
+      api.blockSender(blockAccountId, address, true).catch((err: unknown) => {
+        toast("error", mailErrorMessage(err, t("email.list.blockFailed", { sender: address })));
+      });
+    }, UNDO_WINDOW_MS);
+    toastAction("success", t("email.list.blocked", { sender: address }), {
+      label: t("common.undo"),
+      onClick: () => {
+        cancelled = true;
+      },
+    }, UNDO_WINDOW_MS);
   };
 
   return (
@@ -188,31 +176,19 @@ export function AddressPopover({
                 <Copy className="h-4 w-4" />
               </button>
             </div>
-            <button
-              type="button"
-              onClick={stubToast}
-              aria-label={t("email.changeCategory")}
-              className="mt-2 inline-flex items-center gap-1 rounded-full bg-muted px-2.5 py-1 pointer-coarse:min-h-11 text-[13px] font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-            >
-              <span>{category ?? t("email.uncategorized")}</span>
-              <ChevronsUpDown className="h-3 w-3 text-muted-foreground" />
-            </button>
           </div>
         </div>
 
         <div className="ml-[84px] border-t border-border" />
 
         <ul className="py-1">
+          {onCompose && (
           <li>
             <button
               type="button"
               onClick={() => {
                 close();
-                if (onCompose) {
-                  onCompose(address);
-                } else {
-                  stubToast();
-                }
+                onCompose(address);
               }}
               className="flex w-full items-center gap-3.5 px-5 py-3 text-left text-[15px] transition-colors hover:bg-surface-hover focus-visible:bg-surface-hover focus-visible:outline-none"
             >
@@ -220,6 +196,7 @@ export function AddressPopover({
               <span className="flex-1 text-foreground">{t("email.composeEmail")}</span>
             </button>
           </li>
+          )}
           <li>
             <button
               type="button"
@@ -245,25 +222,6 @@ export function AddressPopover({
               </span>
             </button>
           </li>
-          <li>
-            <button
-              type="button"
-              onClick={stubToast}
-              className="flex w-full items-start gap-3.5 px-5 py-3 text-left text-[15px] transition-colors hover:bg-surface-hover focus-visible:bg-surface-hover focus-visible:outline-none"
-            >
-              <MailIcon className="mt-0.5 h-5 w-5 shrink-0 text-muted-foreground" />
-              <span className="min-w-0 flex-1">
-                <span className="block text-foreground">{t("email.groupEmails")}</span>
-                <span className="block text-[13px] text-muted-foreground">
-                  {t("email.groupEmailsSubtitle")}
-                </span>
-              </span>
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[13px] text-muted-foreground">
-                {t("email.off")}
-                <ChevronsUpDown className="h-3 w-3" />
-              </span>
-            </button>
-          </li>
           <li className="flex items-center gap-3.5 px-5 py-3 text-[15px]">
             <Zap className="h-5 w-5 shrink-0 text-muted-foreground" />
             <span className="flex-1 text-foreground">{t("email.markAsPriority")}</span>
@@ -274,34 +232,18 @@ export function AddressPopover({
               aria-label={t("email.markAsPriority")}
             />
           </li>
-          <li className="flex items-center gap-3.5 px-5 py-3 text-[15px]">
-            <Send className="h-5 w-5 shrink-0 text-muted-foreground" />
-            <span className="flex-1 text-foreground">{t("email.showInPrimaryList")}</span>
-            <Switch
-              checked={false}
-              onCheckedChange={() => stubToast()}
-              aria-label={t("email.showInPrimaryList")}
-            />
-          </li>
-          <li className="flex items-center gap-3.5 px-5 py-3 text-[15px]">
-            <Bell className="h-5 w-5 shrink-0 text-muted-foreground" />
-            <span className="flex-1 text-foreground">{t("email.notifications")}</span>
-            <Switch
-              checked={false}
-              onCheckedChange={() => stubToast()}
-              aria-label={t("email.notifications")}
-            />
-          </li>
+          {accountId && (
           <li>
             <button
               type="button"
-              onClick={() => void handleBlockSender()}
+              onClick={() => void handleBlockSender(accountId)}
               className="flex w-full items-center gap-3.5 px-5 py-3 text-left text-[15px] text-destructive hover:bg-destructive/10 focus-visible:bg-destructive/10 focus-visible:outline-none"
             >
               <ThumbsDown className="h-5 w-5 shrink-0" />
               <span className="flex-1">{t("email.blockSender")}</span>
             </button>
           </li>
+          )}
         </ul>
       </PopoverContent>
     </Popover>

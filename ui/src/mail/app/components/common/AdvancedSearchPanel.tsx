@@ -15,9 +15,11 @@ export interface SearchFilters {
 interface AdvancedSearchProps {
   filters: SearchFilters;
   onChange: (filters: SearchFilters) => void;
+  /** Phone layout: 44px trigger regardless of pointer type. */
+  touch?: boolean;
 }
 
-export function AdvancedSearchPanel({ filters, onChange }: AdvancedSearchProps) {
+export function AdvancedSearchPanel({ filters, onChange, touch = false }: AdvancedSearchProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const activeCount = Object.values(filters).filter(Boolean).length;
@@ -35,7 +37,7 @@ export function AdvancedSearchPanel({ filters, onChange }: AdvancedSearchProps) 
       <button
         type="button"
         onClick={() => setOpen(!open)}
-        className={`mail-pressable relative flex h-7 w-7 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 ${
+        className={`mail-pressable relative flex items-center justify-center rounded-md ${touch ? "h-11 w-11" : "h-7 w-7 pointer-coarse:h-11 pointer-coarse:w-11"} ${
           activeCount > 0
             ? "text-primary hover:bg-primary/80/10"
             : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"

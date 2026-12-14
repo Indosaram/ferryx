@@ -9,6 +9,8 @@ import { EmptyState } from "../common/EmptyState";
 import * as api from "../../api";
 import type { AccountSummary, CalendarEvent } from "../../types";
 import { mailIntlLocale } from "../ui/utils";
+import { parseAllDayDate } from "../../utils/calendarDate";
+import { mailErrorMessage } from "../../mail_errors";
 
 interface CalendarEventListProps {
   accountId: string;
@@ -21,9 +23,9 @@ interface CalendarEventListProps {
 
 type DateGroup = "today" | "upcoming" | "past";
 
-function getDateGroup(dtstart: string): DateGroup {
+function getDateGroup(event: CalendarEvent): DateGroup {
   const now = new Date();
-  const start = new Date(dtstart);
+  const start = event.all_day ? parseAllDayDate(event.dtstart) : new Date(event.dtstart);
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const todayEnd = new Date(todayStart.getTime() + 86400000);
 
@@ -32,15 +34,17 @@ function getDateGroup(dtstart: string): DateGroup {
   return "past";
 }
 
-function formatEventTime(event: CalendarEvent): string {
-  if (event.all_day) return "";
-  const start = new Date(event.dtstart);
-  const time = start.toLocaleTimeString(mailIntlLocale(), { hour: "2-digit", minute: "2-digit" });
-  if (event.dtend) {
-    const end = new Date(event.dtend);
-    return `${time} – ${end.toLocaleTimeString(mailIntlLocale(), { hour: "2-digit", minute: "2-digit" })}`;
-  }
-  return time;
+function formatEventTime(event: CalendarEvent, group: DateGroup, allDayLabel: string): string {
+  const locale = mailIntlLocale();
+  const start = event.all_day ? parseAllDayDate(event.dtstart) : new Date(event.dtstart);
+  // Today's rows sit under "Today"; every other row needs its date to be readable.
+  const day = group === "today" ? "" : start.toLocaleDateString(locale, { weekday: "short", month: "short", day: "numeric" });
+  if (event.all_day) return day ? `${day} · ${allDayLabel}` : allDayLabel;
+  const time = start.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+  const range = event.dtend
+    ? `${time} – ${new Date(event.dtend).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" })}`
+    : time;
+  return day ? `${day} · ${range}` : range;
 }
 
 function rsvpVariant(status: string | null): "default" | "secondary" | "destructive" | "success" {
@@ -73,7 +77,8 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
   const { t } = useTranslation();
   const { toast } = useToast();
   const [events, setEvents] = useState<CalendarEvent[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [reauthRequired, setReauthRequired] = useState(false);
 
@@ -90,6 +95,8 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
   const fetchEvents = useCallback(async () => {
     if (!effectiveAccountId) {
       setEvents([]);
+      setLoadError(null);
+      setLoading(false);
       return;
     }
     try {
@@ -97,12 +104,13 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
       const result = await api.listCalendarEvents(effectiveAccountId);
       result.sort((a, b) => new Date(a.dtstart).getTime() - new Date(b.dtstart).getTime());
       setEvents(result);
+      setLoadError(null);
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("common.error"));
+      setLoadError(mailErrorMessage(err, t("common.error")));
     } finally {
       setLoading(false);
     }
-  }, [effectiveAccountId, toast, t]);
+  }, [effectiveAccountId, t]);
 
   useEffect(() => {
     fetchEvents();
@@ -195,6 +203,23 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
     );
   }
 
+  if (loadError && events.length === 0) {
+    return (
+      <div className="flex h-full flex-col">
+        {renderHeader(false)}
+        {reauthBanner}
+        <div className="flex flex-1 items-center justify-center p-8" role="alert">
+          <EmptyState
+            title={t("calendar.loadErrorTitle")}
+            description={loadError}
+            icon={<Calendar size={28} className="text-muted-foreground" />}
+            action={{ label: t("common.retry"), onClick: () => void fetchEvents() }}
+          />
+        </div>
+      </div>
+    );
+  }
+
   if (events.length === 0) {
     return (
       <div className="flex h-full flex-col">
@@ -214,7 +239,7 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
 
   const grouped: Record<DateGroup, CalendarEvent[]> = { today: [], upcoming: [], past: [] };
   for (const event of events) {
-    grouped[getDateGroup(event.dtstart)].push(event);
+    grouped[getDateGroup(event)].push(event);
   }
 
   const groupOrder: DateGroup[] = ["today", "upcoming", "past"];
@@ -248,13 +273,14 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium text-foreground">{event.summary}</p>
                       <p className="text-xs text-muted-foreground">
-                        {event.all_day ? t("calendar.allDay") : formatEventTime(event)}
+                        {formatEventTime(event, group, t("calendar.allDay"))}
                       </p>
                     </div>
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex min-w-0 shrink-0 items-center gap-2">
                       {event.location && (
-                        <div className="flex items-center gap-1 text-xs text-muted-foreground">
-                          <MapPin size={12} />
+                        <div className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+                          <MapPin size={12} className="shrink-0" aria-hidden="true" />
+                          <span className="max-w-[8rem] truncate" title={event.location}>{event.location}</span>
                         </div>
                       )}
                       {event.rsvp_status && (

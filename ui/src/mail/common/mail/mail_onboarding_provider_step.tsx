@@ -60,7 +60,7 @@ export function MailOnboardingProviderStep({state, actions, copy}: MailOnboardin
               </div>
               <div>
                 <div className="text-xs font-semibold text-foreground">{copy(provider.nameKey, provider.nameFallback)}</div>
-                <div className="text-[10px] text-muted-foreground">{copy(provider.descriptionKey, provider.descriptionFallback)}</div>
+                <div className="text-xs text-muted-foreground">{copy(provider.descriptionKey, provider.descriptionFallback)}</div>
               </div>
             </button>
           );
@@ -72,7 +72,7 @@ export function MailOnboardingProviderStep({state, actions, copy}: MailOnboardin
             variant="ghost"
             size="sm"
             onClick={() => actions.onShowAllProvidersChange(true)}
-            className="col-span-2 h-9 rounded-lg border border-dashed border-border px-4 py-2 text-xs text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+            className="col-span-2 h-11 rounded-lg border border-dashed border-border px-4 py-2 text-xs text-muted-foreground hover:bg-muted/50 hover:text-foreground md:h-9"
             aria-expanded={state.showAllProviders}
           >
             <ChevronDown className="mr-1 size-3.5" />
@@ -86,7 +86,7 @@ export function MailOnboardingProviderStep({state, actions, copy}: MailOnboardin
             variant="ghost"
             size="sm"
             onClick={() => actions.onShowAllProvidersChange(false)}
-            className="col-span-2 h-9 rounded-lg px-4 py-2 text-xs text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+            className="col-span-2 h-11 rounded-lg px-4 py-2 text-xs text-muted-foreground hover:bg-muted/50 hover:text-foreground md:h-9"
             aria-expanded={state.showAllProviders}
           >
             <ChevronUp className="mr-1 size-3.5" />

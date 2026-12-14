@@ -13,10 +13,13 @@ interface AddAccountModalProps {
 
 export function AddAccountModal({ isOpen, onClose, onAccountAdded, fullscreen = false }: AddAccountModalProps) {
   const modalRef = useRef<HTMLDivElement>(null);
+  // Set once the user types anything; a stray backdrop click must not throw that input away.
+  const dirtyRef = useRef(false);
   const { t } = useTranslation();
 
   useEffect(() => {
     if (isOpen) {
+      dirtyRef.current = false;
       requestAnimationFrame(() => {
         const firstEl = modalRef.current?.querySelector<HTMLElement>("button, input, select");
         firstEl?.focus();
@@ -41,9 +44,14 @@ export function AddAccountModal({ isOpen, onClose, onAccountAdded, fullscreen = 
       role="dialog"
       aria-modal="true"
       aria-labelledby="add-account-title"
-      onClick={fullscreen ? undefined : onClose}
+      onClick={fullscreen ? undefined : () => { if (!dirtyRef.current) onClose(); }}
       onKeyDown={(e) => {
-        if (e.key === "Escape") { onClose(); return; }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          onClose();
+          return;
+        }
         if (e.key !== "Tab") return;
         const focusable = modalRef.current?.querySelectorAll<HTMLElement>(
           'input:not([disabled]), select:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])'
@@ -63,6 +71,7 @@ export function AddAccountModal({ isOpen, onClose, onAccountAdded, fullscreen = 
       <div
         ref={modalRef}
         onClick={(e) => e.stopPropagation()}
+        onInput={() => { dirtyRef.current = true; }}
         className={cn(
           "flex h-full w-full flex-col bg-background",
           fullscreen ? "rounded-none" : "shadow-2xl animate-scale-in md:h-auto md:max-h-[90cqh] md:max-w-lg md:rounded-xl",
@@ -81,7 +90,7 @@ export function AddAccountModal({ isOpen, onClose, onAccountAdded, fullscreen = 
             onClick={onClose}
             aria-label={t("common.close")}
             title={t("common.close")}
-            className="mail-pressable flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="mail-pressable flex h-11 w-11 items-center justify-center rounded-lg md:h-8 md:w-8 pointer-coarse:h-11 pointer-coarse:w-11 text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <X size={20} />
           </button>

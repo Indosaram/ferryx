@@ -28,6 +28,8 @@ export interface HotkeyScope {
   scopeRef?: RefObject<HTMLElement | null>;
   /** False while the pane is hidden. */
   enabled?: boolean;
+  /** Told the pending chord prefix (`"g"`) while the next key is awaited, and `null` when it ends. */
+  onChordChange?: (prefix: string | null) => void;
 }
 
 const SHIFTED_PRINTABLE_KEYS_BY_CODE: Record<string, string> = {
@@ -103,6 +105,8 @@ export function useHotkeys(hotkeys: HotkeyConfig[], scope: HotkeyScope = {}) {
   const hotkeysRef = useRef(hotkeys);
   hotkeysRef.current = hotkeys;
   const { scopeRef, enabled = true } = scope;
+  const onChordChangeRef = useRef(scope.onChordChange);
+  onChordChangeRef.current = scope.onChordChange;
 
   const isTypingTarget = useCallback((target: EventTarget | null) => {
     const node = target as HTMLElement | null;
@@ -122,11 +126,13 @@ export function useHotkeys(hotkeys: HotkeyConfig[], scope: HotkeyScope = {}) {
     let chordTimer: ReturnType<typeof setTimeout> | null = null;
 
     const clearChord = () => {
+      const hadChord = pendingChord !== null;
       pendingChord = null;
       if (chordTimer !== null) {
         clearTimeout(chordTimer);
         chordTimer = null;
       }
+      if (hadChord) onChordChangeRef.current?.(null);
     };
 
     function handleKeyDown(e: KeyboardEvent) {
@@ -172,6 +178,7 @@ export function useHotkeys(hotkeys: HotkeyConfig[], scope: HotkeyScope = {}) {
         if (isPrefix) {
           pendingChord = { key: lower, expiresAt: now + 900 };
           chordTimer = setTimeout(clearChord, 900);
+          onChordChangeRef.current?.(lower);
           e.preventDefault();
           return;
         }

@@ -283,7 +283,7 @@ export function RichTextEditor({ content, onChange, placeholder, ariaLabel, auto
             <button
               type="button"
               onClick={applyLink}
-              className={`flex ${mobile ? "h-11 w-11" : "h-9 w-9"} items-center justify-center rounded-lg bg-primary text-primary-foreground transition-colors hover:bg-primary/90`}
+              className={`flex ${mobile ? "h-11 w-11" : "h-9 w-9"} items-center justify-center rounded-lg bg-primary text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2`}
               aria-label={t("common.save")}
             >
               <Check size={16} />
@@ -291,7 +291,7 @@ export function RichTextEditor({ content, onChange, placeholder, ariaLabel, auto
             <button
               type="button"
               onClick={() => setShowLinkInput(false)}
-              className={`mail-pressable flex ${mobile ? "h-11 w-11" : "h-9 w-9"} items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground`}
+              className={`mail-pressable flex ${mobile ? "h-11 w-11" : "h-9 w-9"} items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
               aria-label={t("common.cancel", "Cancel")}
             >
               <X size={16} />

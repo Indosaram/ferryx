@@ -103,4 +103,20 @@ describe("CalendarEventList", () => {
     fireEvent.click(screen.getByRole("button", { name: "calendar.createEvent" }));
     expect(onCreateEvent).toHaveBeenCalled();
   });
+
+  it("shows a retryable error instead of the empty state when loading fails", async () => {
+    vi.mocked(api.listCalendarEvents).mockRejectedValueOnce(new Error("offline"));
+
+    render(
+      <CalendarEventList accountId="acc-1" onSelectEvent={vi.fn()} onCreateEvent={vi.fn()} />,
+      { wrapper: TestProviders },
+    );
+
+    await waitFor(() => expect(screen.getByText("calendar.loadErrorTitle")).toBeInTheDocument());
+    expect(screen.queryByText("calendar.emptyTitle")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "common.retry" }));
+    await waitFor(() => expect(screen.getByText("calendar.emptyTitle")).toBeInTheDocument());
+    expect(api.listCalendarEvents).toHaveBeenCalledTimes(2);
+  });
 });

@@ -3,12 +3,13 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {useTranslation} from 'react-i18next';
 import { useConfirm } from '../app/components/ui/ConfirmDialog';
-import {Loader2, Key, Shield, Trash2, Check} from 'lucide-react';
+import {Loader2, Key, Shield, Trash2, Check, Upload} from 'lucide-react';
 import {Button} from '../common/ui/button';
 import {Input} from '../common/ui/input';
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '../common/ui/select';
 import {PaneShell, SectionCard} from './shell';
-import {classifyMailSettingsFailure, createMailSettingsContentState, type MailSettingsState} from './mail_settings_state';
+import {classifyMailSettingsFailure, createMailSettingsContentState, mailSettingsFailureKey, type MailSettingsState} from './mail_settings_state';
+import {uint8ArrayToBase64} from '../app/utils/base64';
 import type {PaneDefinition} from './models';
 import type {MahoSettingsStore} from './store';
 
@@ -29,6 +30,9 @@ interface SmimeIdentityInfo {
   has_private_key: boolean;
   expires_at: number;
 }
+
+const TEXTAREA_CLASS =
+    'min-h-40 w-full rounded-md border border-input bg-transparent px-3 py-2 font-mono text-xs shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50';
 
 interface MailAccountOption {
   id: string;
@@ -85,6 +89,9 @@ export function MailSecurityPane({pane, store}: {pane: PaneDefinition; store: Ma
   const [importingSmime, setImportingSmime] = useState(false);
   const [importP12Data, setImportP12Data] = useState('');
   const [importSmimePassphrase, setImportSmimePassphrase] = useState('');
+  const [smimeFileName, setSmimeFileName] = useState('');
+  const [pgpImportBusy, setPgpImportBusy] = useState(false);
+  const [smimeImportBusy, setSmimeImportBusy] = useState(false);
 
   useEffect(() => {
     // StrictMode mounts, unmounts and mounts again; a ref set false by the first cleanup must come back.
@@ -100,7 +107,7 @@ export function MailSecurityPane({pane, store}: {pane: PaneDefinition; store: Ma
       const {ok, resultJson, error} = await handler.mailListAccounts();
       if (!mountedRef.current) return;
       if (!ok) {
-        setModelState(classifyMailSettingsFailure(error ?? {message: resultJson}, t('mailSettings.security.accountsLoadFailed')));
+        setModelState(classifyMailSettingsFailure(error, t('mailSettings.security.accountsLoadFailed'), t('mailSettings.common.serviceUnavailable')));
         return;
       }
       const options = parseAccountOptions(resultJson);
@@ -184,6 +191,9 @@ export function MailSecurityPane({pane, store}: {pane: PaneDefinition; store: Ma
     setImportingSmime(false);
     setImportP12Data('');
     setImportSmimePassphrase('');
+    setSmimeFileName('');
+    setPgpImportBusy(false);
+    setSmimeImportBusy(false);
   }, [selectedAccountId]);
   const isCurrentAccount = (accountId: string) =>
     mountedRef.current && accountRef.current === accountId;
@@ -199,51 +209,93 @@ export function MailSecurityPane({pane, store}: {pane: PaneDefinition; store: Ma
     const accountId = selectedAccountId;
     setSuccess('');
     setGeneratingPgp(true);
-    const {ok, error: err} = await handler.mailGeneratePgpKey(accountId, genEmail, genPassphrase);
-    if (!isCurrentAccount(accountId)) return;
-    setGeneratingPgp(false);
-    if (ok) {
-      setGenEmail('');
-      setGenPassphrase('');
-      setShowGenerateForm(false);
-      setSuccess(t('mailSettings.security.pgpGenerated'));
-      void loadSecurityData();
-    } else {
-      fail(err || t('mailSettings.security.pgpGenerateFailed'));
+    try {
+      const {ok, error: err} = await handler.mailGeneratePgpKey(accountId, genEmail, genPassphrase);
+      if (!isCurrentAccount(accountId)) return;
+      if (ok) {
+        setGenEmail('');
+        setGenPassphrase('');
+        setShowGenerateForm(false);
+        setSuccess(t('mailSettings.security.pgpGenerated'));
+        void loadSecurityData();
+      } else {
+        fail(t(mailSettingsFailureKey(err, 'mailSettings.security.pgpGenerateFailed')));
+      }
+    } catch {
+      if (isCurrentAccount(accountId)) fail(t('mailSettings.security.pgpGenerateFailed'));
+    } finally {
+      // The account-switch reset already cleared the busy flag of another account's form.
+      if (isCurrentAccount(accountId)) setGeneratingPgp(false);
     }
   };
 
   const importPgp = async () => {
-    if (!importKeyBlock || !selectedAccountId) return;
+    if (!importKeyBlock.trim() || !selectedAccountId || pgpImportBusy) return;
     const accountId = selectedAccountId;
     setSuccess('');
-    const {ok, error: err} = await handler.mailImportPgpKey(accountId, importKeyBlock, importPassphrase || null);
-    if (!isCurrentAccount(accountId)) return;
-    if (ok) {
-      setImportKeyBlock('');
-      setImportPassphrase('');
-      setImportingPgp(false);
-      setSuccess(t('mailSettings.security.pgpImported'));
-      void loadSecurityData();
-    } else {
-      fail(err || t('mailSettings.security.pgpImportFailed'));
+    setPgpImportBusy(true);
+    try {
+      const {ok, error: err} = await handler.mailImportPgpKey(accountId, importKeyBlock, importPassphrase || null);
+      if (!isCurrentAccount(accountId)) return;
+      if (ok) {
+        setImportKeyBlock('');
+        setImportPassphrase('');
+        setImportingPgp(false);
+        setSuccess(t('mailSettings.security.pgpImported'));
+        void loadSecurityData();
+      } else {
+        fail(t(mailSettingsFailureKey(err, 'mailSettings.security.pgpImportFailed')));
+      }
+    } catch {
+      if (isCurrentAccount(accountId)) fail(t('mailSettings.security.pgpImportFailed'));
+    } finally {
+      if (isCurrentAccount(accountId)) setPgpImportBusy(false);
     }
   };
 
   const importSmime = async () => {
-    if (!importP12Data || !selectedAccountId) return;
+    if (!importP12Data || !selectedAccountId || smimeImportBusy) return;
     const accountId = selectedAccountId;
     setSuccess('');
-    const {ok, error: err} = await handler.mailImportSmimeIdentity(accountId, importP12Data, importSmimePassphrase);
-    if (!isCurrentAccount(accountId)) return;
-    if (ok) {
+    setSmimeImportBusy(true);
+    try {
+      const {ok, error: err} = await handler.mailImportSmimeIdentity(accountId, importP12Data, importSmimePassphrase);
+      if (!isCurrentAccount(accountId)) return;
+      if (ok) {
+        setImportP12Data('');
+        setSmimeFileName('');
+        setImportSmimePassphrase('');
+        setImportingSmime(false);
+        setSuccess(t('mailSettings.security.smimeImported'));
+        void loadSecurityData();
+      } else {
+        fail(t(mailSettingsFailureKey(err, 'mailSettings.security.smimeImportFailed')));
+      }
+    } catch {
+      if (isCurrentAccount(accountId)) fail(t('mailSettings.security.smimeImportFailed'));
+    } finally {
+      if (isCurrentAccount(accountId)) setSmimeImportBusy(false);
+    }
+  };
+
+  // Key files are read here: an armored key as text, a .p12/.pfx bundle as the base64 the backend takes.
+  const readPgpFile = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      setImportKeyBlock(await file.text());
+    } catch {
+      fail(t('mailSettings.security.fileReadFailed'));
+    }
+  };
+  const readSmimeFile = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      setImportP12Data(uint8ArrayToBase64(new Uint8Array(await file.arrayBuffer())));
+      setSmimeFileName(file.name);
+    } catch {
       setImportP12Data('');
-      setImportSmimePassphrase('');
-      setImportingSmime(false);
-      setSuccess(t('mailSettings.security.smimeImported'));
-      void loadSecurityData();
-    } else {
-      fail(err || t('mailSettings.security.smimeImportFailed'));
+      setSmimeFileName('');
+      fail(t('mailSettings.security.fileReadFailed'));
     }
   };
 
@@ -358,7 +410,7 @@ export function MailSecurityPane({pane, store}: {pane: PaneDefinition; store: Ma
                 </div>
                 <div className="flex gap-2 justify-end">
                   <Button variant="outline" onClick={() => { setShowGenerateForm(false); setGenEmail(''); setGenPassphrase(''); }}>{t('common.cancel')}</Button>
-                  <Button onClick={generatePgp} disabled={generatingPgp || !genEmail.trim()}>{generatingPgp ? t('mailSettings.security.generating') : t('mailSettings.security.generate')}</Button>
+                  <Button onClick={() => { void generatePgp(); }} disabled={generatingPgp || !genEmail.trim()}>{generatingPgp ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}{generatingPgp ? t('mailSettings.security.generating') : t('mailSettings.security.generate')}</Button>
                 </div>
               </div>
             </SectionCard>
@@ -369,15 +421,30 @@ export function MailSecurityPane({pane, store}: {pane: PaneDefinition; store: Ma
               <div className="space-y-4 p-4">
                 <div className="grid gap-2">
                   <label htmlFor="pgp-import-keyblock" className="text-xs font-medium">{t('mailSettings.security.keyBlock')}</label>
-                  <Input id="pgp-import-keyblock" value={importKeyBlock} onChange={(e) => setImportKeyBlock(e.target.value)} placeholder="-----BEGIN PGP PUBLIC KEY BLOCK-----" />
+                  <textarea
+                    id="pgp-import-keyblock"
+                    className={TEXTAREA_CLASS}
+                    spellCheck={false}
+                    value={importKeyBlock}
+                    onChange={(e) => setImportKeyBlock(e.target.value)}
+                    placeholder="-----BEGIN PGP PUBLIC KEY BLOCK-----"
+                  />
+                  <label className="inline-flex w-fit cursor-pointer items-center gap-2 rounded-md border border-input px-3 py-1.5 text-xs font-medium shadow-sm hover:bg-surface-hover pointer-coarse:min-h-11 focus-within:ring-1 focus-within:ring-ring">
+                    <Upload className="size-3.5" aria-hidden="true" />
+                    {t('mailSettings.security.chooseKeyFile')}
+                    <input type="file" accept=".asc,.gpg,.pgp,.txt,.key" className="sr-only" onChange={(e) => { void readPgpFile(e.target.files?.[0]); e.target.value = ''; }} />
+                  </label>
                 </div>
                 <div className="grid gap-2">
                   <label htmlFor="pgp-import-passphrase" className="text-xs font-medium">{t('mailSettings.security.keyPassphrase')}</label>
                   <Input id="pgp-import-passphrase" type="password" value={importPassphrase} onChange={(e) => setImportPassphrase(e.target.value)} />
                 </div>
                 <div className="flex gap-2 justify-end">
-                  <Button variant="outline" onClick={() => { setImportingPgp(false); setImportKeyBlock(''); setImportPassphrase(''); }}>{t('common.cancel')}</Button>
-                  <Button onClick={importPgp}>{t('mailSettings.security.import')}</Button>
+                  <Button variant="outline" disabled={pgpImportBusy} onClick={() => { setImportingPgp(false); setImportKeyBlock(''); setImportPassphrase(''); }}>{t('common.cancel')}</Button>
+                  <Button disabled={pgpImportBusy || !importKeyBlock.trim()} onClick={() => { void importPgp(); }}>
+                    {pgpImportBusy ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}
+                    {t('mailSettings.security.import')}
+                  </Button>
                 </div>
               </div>
             </SectionCard>
@@ -415,16 +482,26 @@ export function MailSecurityPane({pane, store}: {pane: PaneDefinition; store: Ma
             <SectionCard title={t('mailSettings.security.importSmimeTitle')}>
               <div className="space-y-4 p-4">
                 <div className="grid gap-2">
-                  <label htmlFor="smime-import-p12" className="text-xs font-medium">{t('mailSettings.security.p12Data')}</label>
-                  <Input id="smime-import-p12" value={importP12Data} onChange={(e) => setImportP12Data(e.target.value)} />
+                  <span className="text-xs font-medium">{t('mailSettings.security.p12Data')}</span>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <label className="inline-flex w-fit cursor-pointer items-center gap-2 rounded-md border border-input px-3 py-1.5 text-xs font-medium shadow-sm hover:bg-surface-hover pointer-coarse:min-h-11 focus-within:ring-1 focus-within:ring-ring">
+                      <Upload className="size-3.5" aria-hidden="true" />
+                      {t('mailSettings.security.chooseCertificateFile')}
+                      <input id="smime-import-p12" type="file" accept=".p12,.pfx" className="sr-only" onChange={(e) => { void readSmimeFile(e.target.files?.[0]); e.target.value = ''; }} />
+                    </label>
+                    <span className="min-w-0 truncate text-xs text-muted-foreground">{smimeFileName || t('mailSettings.security.noFileChosen')}</span>
+                  </div>
                 </div>
                 <div className="grid gap-2">
                   <label htmlFor="smime-import-passphrase" className="text-xs font-medium">{t('mailSettings.security.certificatePassphrase')}</label>
                   <Input id="smime-import-passphrase" type="password" value={importSmimePassphrase} onChange={(e) => setImportSmimePassphrase(e.target.value)} />
                 </div>
                 <div className="flex gap-2 justify-end">
-                  <Button variant="outline" onClick={() => { setImportingSmime(false); setImportP12Data(''); setImportSmimePassphrase(''); }}>{t('common.cancel')}</Button>
-                  <Button onClick={importSmime}>{t('mailSettings.security.import')}</Button>
+                  <Button variant="outline" disabled={smimeImportBusy} onClick={() => { setImportingSmime(false); setImportP12Data(''); setSmimeFileName(''); setImportSmimePassphrase(''); }}>{t('common.cancel')}</Button>
+                  <Button disabled={smimeImportBusy || !importP12Data} onClick={() => { void importSmime(); }}>
+                    {smimeImportBusy ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}
+                    {t('mailSettings.security.import')}
+                  </Button>
                 </div>
               </div>
             </SectionCard>

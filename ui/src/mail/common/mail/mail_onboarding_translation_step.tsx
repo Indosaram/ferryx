@@ -36,19 +36,21 @@ export function MailOnboardingTranslationStep({state, copy, onSelectProvider}: M
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-semibold text-foreground">{copy('onboarding.translationByokTitle', 'Cloud AI (Your API Key)')}</span>
-              <Badge variant="secondary" className="border-transparent bg-primary/10 text-primary py-0 px-1.5 text-[9px]">
-                {copy('onboarding.translationByokRecommended', 'Recommended')}
-              </Badge>
+              {state.isAiConfigured && !state.checkingAiConfig ? (
+                <Badge variant="secondary" className="border-transparent bg-primary/10 text-primary py-0 px-1.5 text-xs">
+                  {copy('onboarding.translationByokRecommended', 'Recommended')}
+                </Badge>
+              ) : null}
             </div>
-            <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
               {copy('onboarding.translationByokSubtitle', 'Use your existing OpenAI, Anthropic, or Ollama key for fast, high-quality translation.')}
             </p>
             {state.checkingAiConfig ? (
-              <p className="mt-2 text-[9px] text-muted-foreground flex items-center gap-1">
-                <Loader2 className="size-2.5 animate-spin" /> {copy('onboarding.translationCheckingConfig', 'Checking configuration...')}
+              <p className="mt-2 text-xs text-muted-foreground flex items-center gap-1">
+                <Loader2 className="size-3 animate-spin" /> {copy('onboarding.translationCheckingConfig', 'Checking configuration...')}
               </p>
             ) : !state.isAiConfigured ? (
-              <p className="mt-2 text-[9px] text-muted-foreground">
+              <p className="mt-2 text-xs text-muted-foreground">
                 {copy('onboarding.translationByokNeedsConfig', "You'll need to add an API key in Settings → AI after setup.")}
               </p>
             ) : null}
@@ -66,7 +68,7 @@ export function MailOnboardingTranslationStep({state, copy, onSelectProvider}: M
           </div>
           <div className="min-w-0 flex-1">
             <span className="text-xs font-semibold text-foreground">{copy('onboarding.translationSkipTitle', 'Skip for now')}</span>
-            <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
               {copy('onboarding.translationSkipSubtitle', 'You can enable translation later in Settings.')}
             </p>
           </div>
@@ -76,7 +78,7 @@ export function MailOnboardingTranslationStep({state, copy, onSelectProvider}: M
       {state.error && (
         <Alert variant="destructive">
           <AlertTriangle className="size-3.5" />
-          <AlertDescription className="text-[10px]">{state.error}</AlertDescription>
+          <AlertDescription className="text-xs">{state.error}</AlertDescription>
         </Alert>
       )}
     </div>

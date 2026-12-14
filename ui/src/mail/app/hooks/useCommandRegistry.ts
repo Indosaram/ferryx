@@ -15,6 +15,8 @@ export interface PaletteCommand {
   keywords?: string[];
   handler: () => void;
   enabled?: () => boolean;
+  /** Why the command cannot run right now; shown when a search finds it disabled. */
+  disabledReason?: string;
 }
 
 interface ScoredCommand {

@@ -237,16 +237,17 @@ export function ContactAutocomplete({
           return (
             <div
               key={index}
-              className={`inline-flex h-7 pointer-coarse:h-11 pointer-coarse:pr-0 items-center gap-1 rounded-full pl-2.5 pr-1 text-xs font-medium border animate-scale-in ${chipClass}`}
+              title={chip}
+              className={`inline-flex h-7 max-w-full min-w-0 pointer-coarse:h-11 pointer-coarse:pr-0 items-center gap-1 rounded-full pl-2.5 pr-1 text-xs font-medium border animate-scale-in ${chipClass}`}
             >
-              <span>{chip}</span>
+              <span className="min-w-0 truncate">{chip}</span>
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   removeChip(index);
                 }}
-                className="flex h-5 w-5 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-full transition-colors hover:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex h-5 w-5 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-full transition-colors hover:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 aria-label={t("compose.removeRecipient", { address: chip })}
               >
                 <X size={12} />
@@ -288,7 +289,7 @@ export function ContactAutocomplete({
       </div>
       {chips.some(c => !isValidEmail(c)) && (
         <p className="mt-1 text-xs text-destructive">
-          Invalid: {chips.filter(c => !isValidEmail(c)).join(", ")}
+          {t("compose.invalidRecipients", { addresses: chips.filter(c => !isValidEmail(c)).join(", ") })}
         </p>
       )}
       {showSuggestions && suggestions.length > 0 && (
@@ -318,7 +319,7 @@ export function ContactAutocomplete({
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-medium">{item.data.name}</p>
                     <p className="truncate text-xs text-muted-foreground">
-                      {item.data.member_emails.length} members
+                      {t("compose.groupMembers", { count: item.data.member_emails.length })}
                     </p>
                   </div>
                 </>

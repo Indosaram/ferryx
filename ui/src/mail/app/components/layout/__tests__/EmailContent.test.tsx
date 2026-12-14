@@ -64,6 +64,7 @@ const mockToast = vi.fn();
 vi.mock("../../ui/Toast", () => ({
   useToast: () => ({
     toast: mockToast,
+    toastAction: vi.fn(),
   }),
   ToastProvider: ({ children }: any) => children,
 }));
@@ -397,7 +398,7 @@ describe("EmailContent", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText("Homograph Risk")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /lookalike address/i })).toBeInTheDocument();
     });
   });
 
@@ -860,6 +861,7 @@ describe("EmailContent", () => {
           onForward={vi.fn()}
           onDelete={vi.fn()}
           onToggleStar={vi.fn()}
+          onComposeToRecipient={vi.fn()}
         />,
         { wrapper: TestProviders },
       );

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import type { AccountSummary, ReplyContext, ComposeEmailRequest, ComposeAttachment, SendRequestedOptions } from "../../types";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { cn } from "../../lib/utils";
@@ -39,6 +39,7 @@ interface ComposeModalProps {
 export function ComposeModal({ fullscreen: initialFullscreen, ...props }: ComposeModalProps) {
   const modalRef = useRef<HTMLDivElement>(null);
   const [fullscreen, setFullscreen] = useState(initialFullscreen ?? false);
+  const titleId = useId();
   useFocusTrap(modalRef, props.isOpen);
 
   if (!props.isOpen) return null;
@@ -52,6 +53,7 @@ export function ComposeModal({ fullscreen: initialFullscreen, ...props }: Compos
       )}
       role="dialog"
       aria-modal="true"
+      aria-labelledby={titleId}
     >
       <div
         className={cn(
@@ -64,6 +66,7 @@ export function ComposeModal({ fullscreen: initialFullscreen, ...props }: Compos
         <ComposeForm
           {...props}
           fullscreen={fullscreen}
+          titleId={titleId}
           onToggleFullscreen={() => setFullscreen((f) => !f)}
         />
       </div>

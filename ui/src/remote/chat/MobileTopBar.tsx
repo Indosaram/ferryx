@@ -42,7 +42,8 @@ export interface MobileTopBarProps {
   readonly pickerOpen: boolean;
   readonly onTogglePicker: () => void;
   readonly attention?: MobileTopBarAttention | null;
-  readonly viewMode: "chat" | "terminal";
+  /** The session view shown, or null while neither applies (Mail, Browser), so no toggle reads as pressed. */
+  readonly viewMode: "chat" | "terminal" | null;
   readonly onViewModeChange: (mode: "chat" | "terminal") => void;
   readonly sessionCount?: number | null;
   readonly switcherOpen?: boolean;

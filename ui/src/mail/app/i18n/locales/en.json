@@ -328,7 +328,11 @@
     "translationSkipTitle": "Skip for now",
     "translationSkipSubtitle": "You can enable translation later in Settings.",
     "sidebarConnectedCount_one": "{{count}} account connected.",
-    "sidebarConnectedCount_other": "{{count}} accounts connected."
+    "sidebarConnectedCount_other": "{{count}} accounts connected.",
+    "oauthReopen": "Open sign-in page again",
+    "missingFields": "Still needed: {{fields}}",
+    "missingImapHost": "IMAP server",
+    "missingSmtpHost": "SMTP server"
   },
   "rules": {
     "title": "Mail Rules",
@@ -568,7 +572,10 @@
       "hideAction": "Hide",
       "moveToMore": "Move to More menu",
       "moveToVisible": "Move to Visible",
-      "hideNamed": "Hide {{action}}"
+      "hideNamed": "Hide {{action}}",
+      "hiddenToast": "{{action}} hidden from the toolbar",
+      "hiddenTitle": "Hidden",
+      "showNamed": "Show {{action}}"
     },
     "row": {
       "reply": "Reply",
@@ -601,7 +608,9 @@
       "read": "Read",
       "unread": "Unread",
       "toggleStar": "Toggle star",
-      "snooze": "Snooze"
+      "snooze": "Snooze",
+      "selectLoaded_one": "Select {{count}} loaded",
+      "selectLoaded_other": "Select {{count}} loaded"
     },
     "openInCompose": "Open in Compose",
     "loadImagePreview": "Preview image",
@@ -755,7 +764,25 @@
     "attachmentBlockedTitle": "This file type can't be opened directly",
     "attachmentBlockedMessage": "\"{{filename}}\" could run code on your computer, so Ferryx won't open it. Save it to Downloads instead?",
     "saveInstead": "Save to Downloads",
-    "openAttachmentFailed": "Failed to open attachment"
+    "openAttachmentFailed": "Failed to open attachment",
+    "vipToggleFailed": "Couldn't update priority",
+    "attachmentSaved": "Saved {{filename}} to Downloads",
+    "downloadAttachmentFailed": "Couldn't download the attachment",
+    "attachmentImageAlt": "Attachment image",
+    "insecureLinkBlocked": "This link isn't secure (http), so Ferryx didn't open it. Copy it if you trust the sender.",
+    "copyLink": "Copy link",
+    "labelRemoved": "Removed label {{name}}",
+    "printBlocked": "Couldn't open the print window. Allow pop-ups and try again.",
+    "lookalikeSender": "Lookalike address",
+    "lookalikeSenderDetail": "This sender's domain uses characters that look like ordinary letters. It may be imitating a familiar address, so check it before you reply, click links or open attachments.",
+    "quickReplySendHintKeys": "{{keys}} to send",
+    "aiCategory": {
+      "important": "Important",
+      "general": "General",
+      "promotion": "Promotion",
+      "spam": "Spam"
+    },
+    "emptyFolderTitle": "No mail in {{mailbox}}"
   },
   "pgp": {
     "title": "PGP Encryption",
@@ -958,7 +985,7 @@
     "pgpTooltip": "Encrypt this email with PGP (requires recipient public keys)",
     "smimeSign": "S/MIME Sign",
     "smimeSignTooltip": "Sign this email with your S/MIME certificate",
-    "smimeEncrypt": "S/MIME",
+    "smimeEncrypt": "S/MIME Encrypt",
     "smimeEncryptTooltip": "Encrypt this email with S/MIME",
     "noSignature": "No signature",
     "draftSaved": "Draft saved {{time}}",
@@ -1052,7 +1079,14 @@
     "popoutOpenFailed": "Failed to open compose popout",
     "attachmentReadFailed": "Failed to read \"{{name}}\"",
     "attachmentEncodeFailed": "Failed to encode \"{{name}}\"",
-    "encryptedDraftNotSaved": "Encrypted messages are not saved as drafts on the server, because a draft would be stored unencrypted."
+    "encryptedDraftNotSaved": "Encrypted messages are not saved as drafts on the server, because a draft would be stored unencrypted.",
+    "quoteHeader": "On {{date}}, {{from}} wrote:",
+    "groupMembers_one": "{{count}} member",
+    "groupMembers_other": "{{count}} members",
+    "attachmentReadFailedGeneric": "Couldn't read the attachment.",
+    "savedToDrafts": "Saved to Drafts",
+    "discardSavedWarning": "The copy already saved in Drafts will be deleted too.",
+    "encryptedNoDraft": "Encrypted · not saved as draft"
   },
   "smime": {
     "title": "S/MIME Certificates",
@@ -1225,7 +1259,10 @@
       "searchLabel": "Search commands",
       "resultsLabel": "Command results",
       "empty": "No commands found",
-      "menuLabel": "Command menu"
+      "menuLabel": "Command menu",
+      "needsMessage": "Open a message first",
+      "needsCompose": "Open a draft first",
+      "unavailable": "Not available right now"
     },
     "errors": {
       "loadAccounts": "Failed to load accounts",
@@ -1249,7 +1286,11 @@
     "undoTooLate": "Too late to undo: the email was already sent.",
     "errorDetails": "Details",
     "noTrashDeleteConfirm_one": "This account has no Trash folder, so the email would be deleted permanently. This cannot be undone.",
-    "noTrashDeleteConfirm_other": "This account has no Trash folder, so {{count}} emails would be deleted permanently. This cannot be undone."
+    "noTrashDeleteConfirm_other": "This account has no Trash folder, so {{count}} emails would be deleted permanently. This cannot be undone.",
+    "indexingBodies": "Indexing message bodies for offline search…",
+    "skipSetup": "Skip for now",
+    "movedToFolder": "Moved to {{folder}}",
+    "chordPending": "then press the next key"
   },
   "offline": {
     "banner": "You are offline",
@@ -1302,7 +1343,8 @@
       "attendees": "Attendees",
       "allDay": "All day",
       "addMeet": "Add Google Meet video conferencing",
-      "color": "Color"
+      "color": "Color",
+      "attendeesPlaceholder": "Add people by name or email"
     },
     "description": "Description",
     "location": "Location",
@@ -1435,7 +1477,8 @@
       "remove": "Remove {{zone}}",
       "searchPlaceholder": "Search time zones...",
       "noMatch": "No matching time zones",
-      "add": "Add zone"
+      "add": "Add zone",
+      "limitReached": "You can preview up to 3 zones. Remove one to add another."
     },
     "grid": {
       "duplicatedByDrag": "Event duplicated via drag!",
@@ -1474,7 +1517,12 @@
       "deleteMany_one": "Delete {{count}} event",
       "deleteMany_other": "Delete {{count}} events",
       "changeCalendarMany_one": "Change Calendar for {{count}} event",
-      "changeCalendarMany_other": "Change Calendar for {{count}} events"
+      "changeCalendarMany_other": "Change Calendar for {{count}} events",
+      "oooBadge": "OOO",
+      "quickAddLabel": "Quick add event",
+      "displayTimeZone": "Display time zone",
+      "attendeeGoing": "{{accepted}}/{{total}} going",
+      "deleteShortcut": "Del"
     },
     "dialog": {
       "conflictTitle": "Scheduling Conflict Warning",
@@ -1512,8 +1560,19 @@
       "colorAmber": "Amber",
       "colorGreen": "Green",
       "colorBlue": "Blue",
-      "colorViolet": "Violet"
-    }
+      "colorViolet": "Violet",
+      "endBeforeStart": "End must be after start",
+      "discardTitle": "Discard changes?",
+      "discardMessage": "Your changes haven't been saved and will be lost.",
+      "discardConfirm": "Discard",
+      "reminderAmount": "Reminder time",
+      "reminderUnit": "Reminder unit"
+    },
+    "detail": {
+      "travel": "Travel: {{minutes}} min",
+      "awaitingResponse": "Awaiting response"
+    },
+    "loadErrorTitle": "Couldn't load events"
   },
   "mailSettings": {
     "dialogLabel": "Mail settings",
@@ -1554,7 +1613,10 @@
       "off": "Off",
       "retry": "Retry",
       "serviceUnavailable": "Mail service unavailable",
-      "conflict": "Mail settings changed in another tab. Review the latest values and try again."
+      "conflict": "Mail settings changed in another tab. Review the latest values and try again.",
+      "authRequired": "Sign in to this account again, then try once more.",
+      "rateLimited": "The mail provider is limiting requests. Wait a moment and try again.",
+      "ownerOnly": "Only the Ferryx app on this computer can make this change."
     },
     "syncInterval": {
       "every5": "Every 5 minutes",
@@ -1585,7 +1647,7 @@
       "manageAccounts": "Manage accounts",
       "permissionsTitle": "Permissions",
       "permissionsDescription": "Control what AI is allowed to do with your mail.",
-      "aiReadMissing": "The browser did not provide the ai.mail_read_allowed setting.",
+      "aiReadMissing": "This setting isn't available right now. Try again later.",
       "notificationsTitle": "Notifications & sync",
       "availableOnceEnabled": "Available once Mail is enabled.",
       "pausedTitle": "Notifications and sync are paused",
@@ -1612,7 +1674,9 @@
       "syncInterval": "Sync interval",
       "syncIntervalDescription": "How often Mail polls your accounts for new messages.",
       "systemPermission": "System permission",
-      "allowNotifications": "Allow notifications"
+      "allowNotifications": "Allow notifications",
+      "loadingSettings": "Loading Mail settings…",
+      "enableSaveError": "Could not turn Mail on or off. Your previous setting was restored."
     },
     "accounts": {
       "addGmailBody": "Connect securely with Google",
@@ -1669,11 +1733,12 @@
       "appPasswordPlaceholder": "App-specific password",
       "imapHost": "IMAP host",
       "testingConnection": "Testing connection…",
-      "connectAccount": "Connect account"
+      "connectAccount": "Connect account",
+      "editFor": "Edit {{email}}"
     },
     "rules": {
       "loadFailed": "Failed to load rules",
-      "fillRequired": "Please fill in name, conditions and actions.",
+      "fillRequired": "Enter a name for the rule.",
       "saveFailed": "Failed to save rule",
       "deleteConfirmTitle": "Delete the rule \"{{name}}\"?",
       "cannotUndo": "This can't be undone.",
@@ -1694,9 +1759,53 @@
       "newRule": "New Rule",
       "ruleName": "Rule Name",
       "ruleNamePlaceholder": "Archive Newsletters",
-      "conditions": "Conditions (JSON)",
-      "actions": "Actions (JSON)",
-      "enabled": "Enabled"
+      "conditions": "When a message matches all of these",
+      "actions": "Do this",
+      "enabled": "Enabled",
+      "needCondition": "Add at least one condition with a value.",
+      "needAction": "Add at least one action.",
+      "needFolder": "Enter the folder to move messages to.",
+      "account": "Account",
+      "noAccounts": "Connect a mail account to create rules.",
+      "editRuleNamed": "Edit rule {{name}}",
+      "addCondition": "Add condition",
+      "addAction": "Add action",
+      "removeCondition": "Remove condition {{number}}",
+      "removeAction": "Remove action {{number}}",
+      "fieldLabel": "Condition {{number}} field",
+      "operatorLabel": "Condition {{number}} match",
+      "valueLabel": "Condition {{number}} value",
+      "valuePlaceholder": "Text to match",
+      "actionLabel": "Action {{number}}",
+      "folderLabel": "Action {{number}} folder",
+      "folderPlaceholder": "Folder name, e.g. Archive",
+      "stopProcessing": "Don't apply later rules to a matching message",
+      "hasAttachmentYes": "Has an attachment",
+      "hasAttachmentNo": "Has no attachment",
+      "summary": "If {{conditions}}: {{actions}}",
+      "fields": {
+        "from": "From",
+        "to": "To",
+        "subject": "Subject",
+        "body": "Body",
+        "has_attachment": "Attachment"
+      },
+      "operators": {
+        "contains": "contains",
+        "not_contains": "doesn't contain",
+        "equals": "is",
+        "not_equals": "is not",
+        "starts_with": "starts with",
+        "ends_with": "ends with"
+      },
+      "actionTypes": {
+        "move_to_folder": "Move to folder",
+        "mark_read": "Mark as read",
+        "mark_unread": "Mark as unread",
+        "add_star": "Add star",
+        "remove_star": "Remove star",
+        "delete": "Delete"
+      }
     },
     "signatures": {
       "loadFailed": "Failed to load signatures",
@@ -1758,7 +1867,12 @@
       "syncNow": "Sync Calendars",
       "syncSuccess": "Calendars synced.",
       "syncFailed": "Calendar sync failed",
-      "connectMicrosoftCalendar": "Authorize Outlook Calendar"
+      "connectMicrosoftCalendar": "Authorize Outlook Calendar",
+      "workingHours": "Working hours",
+      "workingHoursDescription": "Hours the calendar marks as your working day.",
+      "workingHoursStart": "Working hours start",
+      "workingHoursEnd": "Working hours end",
+      "workingHoursInvalid": "The end time must be after the start time."
     },
     "security": {
       "accountsLoadFailed": "Failed to load mail accounts",
@@ -1801,7 +1915,7 @@
       "generating": "Generating...",
       "generate": "Generate",
       "importPgpTitle": "Import PGP Key",
-      "keyBlock": "ASCII-Armored Key Block",
+      "keyBlock": "Key text",
       "keyPassphrase": "Key Passphrase (if private key)",
       "import": "Import",
       "smimeTitle": "S/MIME Identities",
@@ -1811,8 +1925,12 @@
       "deleteSmimeFor": "Delete S/MIME certificate for {{email}}",
       "noSmime": "No S/MIME certificates found.",
       "importSmimeTitle": "Import S/MIME Certificate",
-      "p12Data": "PKCS#12 (.p12 / .pfx) Base64 Encoded Data",
-      "certificatePassphrase": "Certificate Passphrase"
+      "p12Data": "Certificate file (.p12 or .pfx)",
+      "certificatePassphrase": "Certificate Passphrase",
+      "chooseKeyFile": "Choose key file",
+      "chooseCertificateFile": "Choose certificate file",
+      "noFileChosen": "No file chosen",
+      "fileReadFailed": "Could not read that file."
     },
     "behavior": {
       "loadFailed": "Failed to load behavior settings",
@@ -1851,7 +1969,9 @@
       "systemPermission": "System Permission",
       "agentSendDelay": "Agent send delay",
       "agentSendDelayDescription": "Mail an agent sends waits this long before it goes out, so you can cancel it.",
-      "agentSendDelaySaveFailed": "Could not save the agent send delay"
+      "agentSendDelaySaveFailed": "Could not save the agent send delay",
+      "syncMovedDescription": "Notifications, the unread badge and the sync interval are set on the Mail page.",
+      "openNotificationSettings": "Open notification settings"
     }
   },
   "dates": {
@@ -1935,7 +2055,10 @@
     "sendAgainWarning": "It may already have reached the recipient. Sending again can deliver it twice. Check with the recipient first if you can.",
     "scheduledCount_one": "{{count}} scheduled email",
     "scheduledCount_other": "{{count}} scheduled emails",
-    "scheduledFor": "\"{{subject}}\" scheduled for {{time}}"
+    "scheduledFor": "\"{{subject}}\" scheduled for {{time}}",
+    "agentSendingTo": "An agent is sending \"{{subject}}\" to {{to}}",
+    "secondsLeft": "{{count}}s",
+    "scheduledCancelled": "Scheduled email cancelled"
   },
   "gatekeeper": {
     "title": "Gatekeeper",

@@ -7,7 +7,7 @@ import {Plus, Trash2, Edit2, Loader2} from 'lucide-react';
 import {Button} from '../common/ui/button';
 import {Input} from '../common/ui/input';
 import {PaneShell, SectionCard} from './shell';
-import {classifyMailSettingsFailure, createMailSettingsContentState, type MailSettingsState} from './mail_settings_state';
+import {classifyMailSettingsFailure, createMailSettingsContentState, mailSettingsFailureKey, type MailSettingsState} from './mail_settings_state';
 import type {PaneDefinition} from './models';
 import type {MahoSettingsStore} from './store';
 import {sanitizeEmailHtml} from '../app/utils/sanitizeHtml';
@@ -40,6 +40,7 @@ export function MailSignaturesPane({pane, store}: {pane: PaneDefinition; store: 
   const [modelState, setModelState] = useState<MailSettingsState<Signature[]>>({status: 'loading'});
   const [editingSig, setEditingSig] = useState<Partial<Signature> | null>(null);
   const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
 
 
   useEffect(() => {
@@ -66,7 +67,7 @@ export function MailSignaturesPane({pane, store}: {pane: PaneDefinition; store: 
         setSignatures(next);
         setModelState(createMailSettingsContentState(next));
       } else {
-        setModelState(classifyMailSettingsFailure(error ?? {message: resultJson}, t('mailSettings.signatures.loadFailed')));
+        setModelState(classifyMailSettingsFailure(error, t('mailSettings.signatures.loadFailed'), t('mailSettings.common.serviceUnavailable')));
       }
     } catch {
       if (!mountedRef.current) return;
@@ -88,6 +89,7 @@ export function MailSignaturesPane({pane, store}: {pane: PaneDefinition; store: 
   }, [router, loadSignatures]);
 
   const saveSignature = async () => {
+    if (saving) return;
     if (!editingSig?.name || !editingSig?.body_html) {
       setError(t('mailSettings.signatures.fillRequired'));
       return;
@@ -101,13 +103,21 @@ export function MailSignaturesPane({pane, store}: {pane: PaneDefinition; store: 
       body_text: signatureBodyText(bodyHtml),
       is_default: editingSig.is_default ?? false,
     };
-    const {ok, error: err} = await handler.mailUpsertSignature(JSON.stringify(request));
-    if (ok) {
-      setEditingSig(null);
-      setError('');
-      void loadSignatures();
-    } else {
-      setError(err || t('mailSettings.signatures.saveFailed'));
+    setSaving(true);
+    try {
+      const {ok, error: err} = await handler.mailUpsertSignature(JSON.stringify(request));
+      if (!mountedRef.current) return;
+      if (ok) {
+        setEditingSig(null);
+        setError('');
+        void loadSignatures();
+      } else {
+        setError(t(mailSettingsFailureKey(err, 'mailSettings.signatures.saveFailed')));
+      }
+    } catch {
+      if (mountedRef.current) setError(t('mailSettings.signatures.saveFailed'));
+    } finally {
+      if (mountedRef.current) setSaving(false);
     }
   };
 
@@ -200,8 +210,11 @@ export function MailSignaturesPane({pane, store}: {pane: PaneDefinition; store: 
                   <label htmlFor="is-default-sig" className="text-xs font-medium select-none pointer-coarse:flex pointer-coarse:min-h-11 pointer-coarse:items-center">{t('mailSettings.signatures.setDefault')}</label>
                 </div>
                 <div className="flex gap-2 justify-end">
-                  <Button variant="outline" onClick={() => { setEditingSig(null); setError(''); }}>{t('common.cancel')}</Button>
-                  <Button onClick={saveSignature}>{t('common.save')}</Button>
+                  <Button variant="outline" disabled={saving} onClick={() => { setEditingSig(null); setError(''); }}>{t('common.cancel')}</Button>
+                  <Button disabled={saving || !editingSig.name?.trim() || !editingSig.body_html} onClick={() => { void saveSignature(); }}>
+                    {saving ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}
+                    {t('common.save')}
+                  </Button>
                 </div>
               </div>
             </SectionCard>

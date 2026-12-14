@@ -303,6 +303,11 @@ export function useMailOnboardingController({
       setSelectedProvider(null);
       setAction(null);
     },
+    onRetryOAuth: () => {
+      if (!selectedProvider || !isOAuthProvider(selectedProvider)) return;
+      lifecycleRef.current?.cancelActiveOAuth();
+      void selectProvider(selectedProvider);
+    },
     onDeleteAccount: handleDeleteAccount,
     onSelectTranslationProvider: selectTranslationProvider,
     onComplete: () => api.onComplete(),

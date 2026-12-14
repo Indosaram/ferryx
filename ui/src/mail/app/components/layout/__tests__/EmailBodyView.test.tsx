@@ -3,6 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EmailBodyView } from "../EmailBodyView";
 import { createMockEmailDetail, TestProviders } from "../../../test/mocks";
 
+const notices = vi.hoisted(() => ({ toast: vi.fn(), toastAction: vi.fn() }));
+vi.mock("../../ui/Toast", () => ({ useToast: () => notices }));
+
 function loadBody(html: string, onEmailAddressClick = vi.fn()) {
   render(
     <EmailBodyView
@@ -64,6 +67,23 @@ describe("EmailBodyView link navigation", () => {
       expect(open).not.toHaveBeenCalled();
     },
   );
+
+  it("tells the user why a plain http link did not open and offers to copy it", () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    notices.toastAction.mockClear();
+    const doc = loadBody('<a href="http://example.test/path"><span id="link-under-test">Visit</span></a>');
+    const target = doc.getElementById("link-under-test");
+    if (!target) throw new Error("Link target is missing");
+    const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+
+    fireEvent(target, event);
+
+    expect(event.defaultPrevented).toBe(true);
+    expect(open).not.toHaveBeenCalled();
+    expect(notices.toastAction).toHaveBeenCalledExactlyOnceWith(
+      "info", expect.any(String), expect.objectContaining({ onClick: expect.any(Function) }), expect.any(Number),
+    );
+  });
 
   it("keeps linkified addresses on the compose callback", () => {
     const onEmailAddressClick = vi.fn();

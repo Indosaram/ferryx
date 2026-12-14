@@ -53,6 +53,17 @@
   transform: translateX(-50%) scaleX(2);
 }
 
+/* Keyboard focus is drawn inside the handle (a bright 3px bar) rather than as an outline that would
+   cross the list text beside it and be clipped by the panes' overflow. */
+.mail-root .mail-resize-handle:focus-visible {
+  outline: none;
+}
+
+.mail-resize-handle:focus-visible::after {
+  opacity: 1;
+  transform: translateX(-50%) scaleX(3);
+}
+
 /* List rows: calm background wash, no layout-affecting transitions. */
 .mail-row {
   transition: background-color var(--mail-dur-fast) var(--mail-ease-out);
@@ -125,6 +136,9 @@
 /* Inside the phone drawer the sidebar's collapse toggle has no job (the drawer closes itself) and
    would sit on the backdrop past the drawer's edge. */
 .mail-navigation-drawer [data-sidebar-collapse] { display: none; }
+/* The drawer is the phone layout: its rows and icon buttons are 44px targets whatever the pointer. */
+.mail-navigation-drawer button { min-height: 2.75rem; }
+.mail-navigation-drawer .mail-icon-target { min-width: 2.75rem; }
 
 [data-mail-width="medium"] .mail-navigation { width: 56px !important; }
 [data-mail-width="medium"] .mail-list-pane { width: min(360px, 42%) !important; }

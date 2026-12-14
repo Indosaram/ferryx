@@ -412,4 +412,34 @@ describe("Sidebar", () => {
     const status = screen.getByRole("status", { name: "Network offline" });
     expect(status).toBeInTheDocument();
   });
+
+  it("gives a folder without subfolders no expand control, and leaving rename unchanged renames nothing", () => {
+    const onRenameFolder = vi.fn();
+    const account = createMockAccount({ id: "acc-1", email: "user@example.com" });
+    const folders = [
+      createMockFolder({ id: "custom-1", name: "Work", path: "Work", folder_type: "Custom", account_id: account.id }),
+    ];
+    renderSidebar({ accounts: [account], folders, onRenameFolder });
+
+    fireEvent.click(screen.getByLabelText("Expand Custom Folders section"));
+    expect(screen.queryByLabelText("Expand Work")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText("Actions for Work"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    fireEvent.blur(screen.getByDisplayValue("Work"));
+    expect(onRenameFolder).not.toHaveBeenCalled();
+  });
+
+  it("reaches custom folders from the collapsed rail's Folders menu", () => {
+    const onSelectFolder = vi.fn();
+    const account = createMockAccount({ id: "acc-1", email: "user@example.com" });
+    const folders = [
+      createMockFolder({ id: "custom-1", name: "Work", path: "Work", folder_type: "Custom", account_id: account.id }),
+    ];
+    renderSidebar({ accounts: [account], folders, collapsed: true, onSelectFolder });
+
+    fireEvent.click(screen.getByRole("button", { name: "Folders" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Work" }));
+    expect(onSelectFolder).toHaveBeenCalledWith("custom-1");
+  });
 });

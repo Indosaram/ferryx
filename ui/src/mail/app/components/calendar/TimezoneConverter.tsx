@@ -196,14 +196,18 @@ export function TimezoneConverter({ dtstart, dtend, sourceTimeZone }: TimezoneCo
             <button
               type="button"
               onClick={() => removeZone(z)}
-              className="text-muted-foreground hover:text-destructive"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-destructive pointer-coarse:h-11 pointer-coarse:w-11"
               aria-label={t("calendar.timezones.remove", { zone: z })}
             >
-              <X size={12} />
+              <X size={14} aria-hidden="true" />
             </button>
           </div>
         ))}
       </div>
+
+      {zones.length >= 3 && (
+        <p className="text-xs text-muted-foreground">{t("calendar.timezones.limitReached")}</p>
+      )}
 
       {zones.length < 3 && (
         <div className="relative">

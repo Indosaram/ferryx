@@ -3,6 +3,7 @@ import {describe, expect, it} from 'vitest';
 import {
   classifyMailSettingsFailure,
   createMailSettingsContentState,
+  mailSettingsFailureKey,
 } from './mail_settings_state';
 
 describe('Mail settings state contract', () => {
@@ -19,8 +20,8 @@ describe('Mail settings state contract', () => {
 
   it('classifies service availability separately from bounded request errors', () => {
     expect(classifyMailSettingsFailure(
-        {code: 'MAIL_UNAVAILABLE', message: 'Mail service unavailable'},
-        'Could not load mail settings')).toEqual({
+        {code: 'MAIL_UNAVAILABLE', message: 'mail helper exited'},
+        'Could not load mail settings', 'Mail service unavailable')).toEqual({
       status: 'unavailable',
       message: 'Mail service unavailable',
     });
@@ -36,12 +37,20 @@ describe('Mail settings state contract', () => {
     });
   });
 
-  it('never classifies by message text', () => {
+  it('never classifies by message text and never shows the backend text', () => {
     expect(classifyMailSettingsFailure(
         {code: 'MAIL_FAILED', message: 'service unavailable upstream'},
         'Could not load mail settings')).toEqual({
       status: 'error',
-      message: 'service unavailable upstream',
+      message: 'Could not load mail settings',
     });
+  });
+
+  it('picks a translated message by the structured code', () => {
+    expect(mailSettingsFailureKey({code: 'MAIL_AUTH_REQUIRED', message: 'token expired'}, 'fallback.key'))
+        .toBe('mailSettings.common.authRequired');
+    expect(mailSettingsFailureKey({code: 'MAIL_FAILED', message: 'imap said no'}, 'fallback.key'))
+        .toBe('fallback.key');
+    expect(mailSettingsFailureKey(null, 'fallback.key')).toBe('fallback.key');
   });
 });

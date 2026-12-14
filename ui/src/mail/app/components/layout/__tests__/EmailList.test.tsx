@@ -363,7 +363,8 @@ describe("EmailList", () => {
 
     expect(screen.getByText("Scope")).toBeInTheDocument();
     expect(screen.getByRole("combobox")).toBeInTheDocument();
-    expect(screen.getByText("Current view")).toBeInTheDocument();
+    // The current scope is named after the open mailbox, not a vague "Current view".
+    expect(screen.getByRole("combobox")).toHaveTextContent("Inbox");
   });
 
   it("shows a search results header with total count and scope during active search", async () => {
@@ -402,7 +403,7 @@ describe("EmailList", () => {
 
     await waitFor(() => {
       expect(screen.getByText("Search results")).toBeInTheDocument();
-      expect(screen.getAllByText(/12 results in Current folder/i).length).toBeGreaterThan(0);
+      expect(screen.getAllByText(/12 results in Inbox/i).length).toBeGreaterThan(0);
       expect(screen.getByText('"alpha"')).toBeInTheDocument();
     }, { timeout: 3000 });
   });
@@ -661,6 +662,7 @@ describe("EmailList", () => {
         onSelectEmail={vi.fn()}
         onToggleStar={vi.fn()}
         loading={false}
+        isInboxView
       />,
       { wrapper: TestProviders },
     );
@@ -668,6 +670,16 @@ describe("EmailList", () => {
     await waitFor(() => {
       expect(screen.getByText("All caught up")).toBeInTheDocument();
     });
+  });
+
+  it("names an empty non-Inbox folder instead of calling it all caught up", async () => {
+    render(
+      <EmailList emails={[]} selectedEmailId={null} onSelectEmail={vi.fn()} onToggleStar={vi.fn()} loading={false} mailboxTitle="Sent" />,
+      { wrapper: TestProviders },
+    );
+
+    await waitFor(() => expect(screen.getByText("No mail in Sent")).toBeInTheDocument());
+    expect(screen.queryByText("All caught up")).not.toBeInTheDocument();
   });
 
   it("shows a retryable sync error instead of all caught up", () => {
@@ -773,5 +785,49 @@ describe("EmailList", () => {
     expect(onDeleteEmails).toHaveBeenCalledTimes(1);
     expect(onDeleteEmails.mock.calls[0][0].map((email: { id: string }) => email.id)).toEqual(["e1", "e2"]);
     expect(typeof onDeleteEmails.mock.calls[0][1]).toBe("function");
+  });
+  it("hands the selection's Archive to the app's undo flow", async () => {
+    const onMoveEmailsWithUndo = vi.fn();
+    const emails = [
+      createMockEmail({ id: "e1", subject: "First", from_name: "Alice" }),
+      createMockEmail({ id: "e2", subject: "Second", from_name: "Bob" }),
+    ];
+    render(
+      <EmailList emails={emails} selectedEmailId={null} onSelectEmail={vi.fn()} onToggleStar={vi.fn()} loading={false} archiveFolderId="archive-1" onMoveEmailsWithUndo={onMoveEmailsWithUndo} />,
+      { wrapper: TestProviders },
+    );
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select email from Alice" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select email from Bob" }));
+    const batchArchive = screen.getAllByTitle("Archive").find((button) => !button.closest("[role=\"row\"]"));
+    if (!batchArchive) throw new Error("selection Archive button missing");
+    await act(async () => { fireEvent.click(batchArchive); });
+
+    expect(api.batchMove).not.toHaveBeenCalled();
+    expect(onMoveEmailsWithUndo).toHaveBeenCalledTimes(1);
+    const [moved, target, message, onRestore] = onMoveEmailsWithUndo.mock.calls[0];
+    expect(moved.map((email: { id: string }) => email.id)).toEqual(["e1", "e2"]);
+    expect(target).toBe("archive-1");
+    expect(typeof message).toBe("string");
+    expect(typeof onRestore).toBe("function");
+  });
+
+  it("stars a mixed selection instead of flipping each star", async () => {
+    const emails = [
+      createMockEmail({ id: "e1", subject: "First", from_name: "Alice", is_starred: true }),
+      createMockEmail({ id: "e2", subject: "Second", from_name: "Bob", is_starred: false }),
+    ];
+    render(
+      <EmailList emails={emails} selectedEmailId={null} onSelectEmail={vi.fn()} onToggleStar={vi.fn()} loading={false} />,
+      { wrapper: TestProviders },
+    );
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select email from Alice" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select email from Bob" }));
+    const batchStar = screen.getAllByTitle("Star").find((button) => !button.closest("[role=\"row\"]"));
+    if (!batchStar) throw new Error("selection Star button missing");
+    await act(async () => { fireEvent.click(batchStar); });
+
+    expect(api.batchToggleStar).toHaveBeenCalledWith({ email_ids: ["e2"] });
   });
 });

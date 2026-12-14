@@ -192,7 +192,7 @@ export function useComposeAttachments({
       attachmentsRef.current = [...attachmentsRef.current, ...newAttachments];
       setAttachments(attachmentsRef.current);
       } catch (error) {
-        toast("error", error instanceof Error ? error.message : "Failed to read attachment");
+        toast("error", error instanceof Error ? error.message : t("compose.attachmentReadFailedGeneric"));
       } finally {
         readingRef.current = false;
         setIsReading(false);
