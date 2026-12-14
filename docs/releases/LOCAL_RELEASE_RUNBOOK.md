@@ -160,10 +160,13 @@ or `$FERRYX_RUNTIME_DIR`) and uses only the paired file and terminal operations,
 not advertise `execV1` work too. Each probe or build script is uploaded into a private `0700`
 directory under the host's `/tmp`, started in a terminal session, and its exit status, stdout and
 stderr are read back; the session, the directory and any `/tmp` project registration it made are
-removed afterwards. A host that refuses `closeSession` after the run (`OPERATION_OUTCOME_UNKNOWN`)
-is sent `exit` in that shell instead, `unregisterProject` is retried for 30 s while it reports
-`PROJECT_BUSY`, and cleanup that still fails is a `Warning:` on stderr: it never discards the
-result of a script that ran, and a failing script still fails. Bundles and artifacts move in
+removed afterwards. The run starts in its own process group (`setsid`, or `perl` `setpgrp` on
+macOS, which has no `setsid`), so a timeout sends SIGTERM to the script and every compiler it
+started. A host that answers `closeSession` with `OPERATION_OUTCOME_UNKNOWN` is sent `exit` in that
+shell instead; any other refusal is not. `unregisterProject` is retried while it reports
+`PROJECT_BUSY` or `STALE_REVISION`, and all of the cleanup, retries included, stops after 30 s.
+Cleanup that still fails, including a run directory the host kept, is a `Warning:` on stderr: it
+never discards the result of a script that ran, and a failing script still fails. Bundles and artifacts move in
 32 KiB write / 256 KiB read chunks over 6 parallel connections (the host admits 8 file mutations
 at once; 32 hit `CAPACITY_EXCEEDED`), each request retried up to 30 times while the host answers
 `CAPACITY_EXCEEDED` or `RATE_LIMITED`, and are checked by size and sha256 against `sha256sum` on
@@ -207,16 +210,28 @@ With `FERRYX_MACOS_BUILD_RELAY=<paired host>` (the `displayLabel` or `machineId`
 paired with this Mac's daemon, e.g. `maho-mac`) the same compile, upload and download go over
 `scripts/lib/release-relay.mjs` instead of ssh/scp, still under `buildRoot` with
 `CARGO_TARGET_DIR=<buildRoot>/cargo-target`; `buildSsh` must still be set because the config
-parser only accepts `buildRoot` with it, and preflight still probes the build host over SSH.
+parser only accepts `buildRoot` with it, and preflight still probes the build host over SSH, so
+the build host must also be reachable over SSH: the relay path does not serve a host reachable
+only through the relay.
 
-Every generated remote build script (Linux, Windows, and the macOS build-host script) first waits
-while `cargo` or `rustc` processes of another session run on that host, so a release never shares
-cores with someone else's build or test. Processes in the script's own process group are not
-counted. It logs what it waits for every 5 minutes and, after
-`FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES` (default 60; `0` turns the wait off), compiles anyway
-with a warning. The release scripts never set or clear `RUSTC_WRAPPER`: the host's sccache wrapper
-stays in effect, and the per-host `cargo-target` is never removed by a release, only the run's
-workspace.
+Every generated remote build script (Linux, Windows, and the macOS build-host script) first takes
+the host's cargo-target lock (`<root>/cargo-target.lock`, or `<buildRoot>/cargo-target.lock` for
+the macOS build host) and holds it until the script exits, so two releases never share one target
+between their first compile and their last copy-out. On Linux and macOS the lock is a directory
+holding the owner's pid, released by the script's exit trap and reclaimed from an owner that is
+gone; on Windows it is an exclusively opened file the OS releases when the script exits.
+`scripts/release-macos-prebuilt.sh` uses the lock its calling script holds, and takes it itself
+when run on its own. A release that finds the lock held waits up to
+`FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES` (default 60; `0` fails at once) and then fails.
+
+Holding the lock, the script then waits while `cargo` or `rustc` processes of another session run
+on that host, so a release does not share cores with someone else's build or test. Processes in
+the script's own process group are not counted. It logs what it waits for every 5 minutes on
+stderr and, after the same `FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES` (`0` turns this wait off),
+compiles anyway with a warning. The release scripts never set or clear `RUSTC_WRAPPER`: the host's
+sccache wrapper stays in effect. A release removes only its run's workspace, never the per-host
+`cargo-target`; `release-macos-prebuilt.sh` prunes `deps/` and `build/` entries older than two
+days from it when less than 25 GiB is free.
 
 Preserve continuity with the updater public key already committed at
 `src-tauri/tauri.conf.json` and with the established macOS Developer ID identity. Moving releases

@@ -779,6 +779,56 @@ fi
 `;
 }
 
+const CARGO_TARGET_LOCK_SH = readFileSync(new URL("./cargo-target-lock.sh", import.meta.url), "utf8");
+
+/**
+ * Bash that takes the host-wide lock on a shared cargo target (scripts/lib/cargo-target-lock.sh)
+ * and releases it when the script exits. `lockPath` is a shell word, already quoted. Another
+ * release holding it is waited for at most `capSeconds`, then the build fails: unlike the
+ * foreign-build wait, two releases never share one target.
+ */
+export function cargoTargetLockPosix({ lockPath, capSeconds }) {
+  return `${CARGO_TARGET_LOCK_SH}trap ferryx_unlock_cargo_target EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+ferryx_lock_cargo_target ${lockPath} ${Math.max(0, Math.ceil(capSeconds))}
+`;
+}
+
+/**
+ * PowerShell counterpart of cargoTargetLockPosix: an open handle on `lockPath` (a PowerShell
+ * expression) with no sharing, which the OS releases when the process exits however it exits, so
+ * a killed build leaves no stale lock. The script's `finally` disposes it.
+ */
+export function cargoTargetLockPowerShell({ lockPath, capSeconds }) {
+  return `# One release at a time owns the cargo target, from its first compile to its last copy-out.
+$cargoTargetLockPath = ${lockPath}
+New-Item -ItemType Directory -Path (Split-Path -Parent $cargoTargetLockPath) -Force | Out-Null
+$cargoTargetLockCap = ${Math.max(0, Math.ceil(capSeconds))}
+$cargoTargetLockStart = Get-Date
+$cargoTargetLockLogged = -1
+$cargoTargetLock = $null
+while (-not $cargoTargetLock) {
+  try {
+    $cargoTargetLock = [System.IO.File]::Open($cargoTargetLockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+  } catch {
+    $lockError = $_.Exception
+    while ($lockError -and -not ($lockError -is [System.IO.IOException])) { $lockError = $lockError.InnerException }
+    if (-not $lockError) { throw }
+    $lockWaited = [int]((Get-Date) - $cargoTargetLockStart).TotalSeconds
+    if ($lockWaited -ge $cargoTargetLockCap) { throw "Another release still holds $cargoTargetLockPath after $lockWaited s (cap $cargoTargetLockCap s); refusing to share its cargo target" }
+    $lockBucket = [math]::Floor($lockWaited / 300)
+    if ($lockBucket -ne $cargoTargetLockLogged) {
+      $cargoTargetLockLogged = $lockBucket
+      [Console]::Error.WriteLine("release-build: waiting for another release's lock $cargoTargetLockPath ($lockWaited s of $cargoTargetLockCap s)")
+    }
+    Start-Sleep -Seconds 15
+  }
+}
+`;
+}
+
 /** PowerShell counterpart of foreignBuildWaitPosix for the Windows build host. */
 export function foreignBuildWaitPowerShell({ capSeconds, pollSeconds = 15, logEverySeconds = 300 }) {
   if (!(capSeconds > 0)) return "";
@@ -789,23 +839,23 @@ $foreignWaitStart = Get-Date
 $foreignWaitSeen = ''
 $foreignWaitLogged = -1
 while ($true) {
-  $foreignBuilds = @(Get-Process -Name cargo, rustc -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID } | ForEach-Object { "$($_.Id) $($_.ProcessName)" }) -join '; '
+  $foreignBuilds = @(Get-Process -Name cargo, rustc -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) $($_.ProcessName)" }) -join '; '
   if (-not $foreignBuilds) { break }
   $foreignWaitSeen = $foreignBuilds
   $foreignWaited = [int]((Get-Date) - $foreignWaitStart).TotalSeconds
   if ($foreignWaited -ge $foreignWaitCap) {
-    Write-Output "release-build: foreign cargo/rustc still running after $foreignWaited s (cap $foreignWaitCap s); compiling anyway: $foreignBuilds"
+    [Console]::Error.WriteLine("release-build: foreign cargo/rustc still running after $foreignWaited s (cap $foreignWaitCap s); compiling anyway: $foreignBuilds")
     break
   }
   $foreignWaitBucket = [math]::Floor($foreignWaited / ${logEverySeconds})
   if ($foreignWaitBucket -ne $foreignWaitLogged) {
     $foreignWaitLogged = $foreignWaitBucket
-    Write-Output "release-build: waiting for foreign cargo/rustc ($foreignWaited s of $foreignWaitCap s): $foreignBuilds"
+    [Console]::Error.WriteLine("release-build: waiting for foreign cargo/rustc ($foreignWaited s of $foreignWaitCap s): $foreignBuilds")
   }
   Start-Sleep -Seconds ${pollSeconds}
 }
 if ($foreignWaitSeen) {
-  Write-Output "release-build: waited $([int]((Get-Date) - $foreignWaitStart).TotalSeconds) s for foreign cargo/rustc: $foreignWaitSeen"
+  [Console]::Error.WriteLine("release-build: waited $([int]((Get-Date) - $foreignWaitStart).TotalSeconds) s for foreign cargo/rustc: $foreignWaitSeen")
 }
 `;
 }
@@ -824,7 +874,12 @@ export function createLinuxBuildScript({ workspaceDir, plan, hostConfig, env = p
   const ffmpegPrelude = linuxFfmpegPrelude(
     hostConfig.root ? quoteSh(`${hostConfig.root}/ffmpeg-cache`) : `"$workspace/ffmpeg-cache"`,
   );
-  const foreignWait = foreignBuildWaitPosix({ capSeconds: foreignBuildWaitMinutes(env) * 60 });
+  const waitSeconds = foreignBuildWaitMinutes(env) * 60;
+  const targetLock = cargoTargetLockPosix({
+    lockPath: hostConfig.root ? quoteSh(`${hostConfig.root}/cargo-target.lock`) : `"$workspace/cargo-target.lock"`,
+    capSeconds: waitSeconds,
+  });
+  const foreignWait = foreignBuildWaitPosix({ capSeconds: waitSeconds });
   const tauriBuild = `bun tauri build --bundles appimage,deb -c "$ffmpeg_overlay"`;
   const ffmpegBundleCheck = `deb_listing="$(dpkg-deb -c "${"${debs[0]}"}")"
 grep 'usr/lib/Ferryx/ffmpeg/libavcodec\\.so\\.' <<<"$deb_listing" >/dev/null
@@ -861,7 +916,7 @@ mkdir -p "$source_dir/src-tauri/vendor"
 cp -R "$ghostty_dir" "$source_dir/src-tauri/vendor/ghostty"
 node "$source_dir/scripts/sync-version.mjs" --tag ${quoteSh(plan.tag)}
 bun install --cwd "$source_dir/ui" --frozen-lockfile
-${foreignWait}${ffmpegPrelude}mkdir "$out_dir"
+${targetLock}${foreignWait}${ffmpegPrelude}mkdir "$out_dir"
 ${targetDirCode}
 export SOURCE_DATE_EPOCH=${quoteSh(String(plan.sourceDateEpoch))}
 export NO_STRIP=true
@@ -998,7 +1053,14 @@ printf '%s\\n' '---BUILD_RESULT---' "{\\"node\\":\\"$(node --version | sed 's/^v
 }
 
 export function createWindowsBuildScript({ workspaceDir, plan, hostConfig, signingSecretFile = null, env = process.env }) {
-  const foreignWait = foreignBuildWaitPowerShell({ capSeconds: foreignBuildWaitMinutes(env) * 60 });
+  const waitSeconds = foreignBuildWaitMinutes(env) * 60;
+  const targetLock = cargoTargetLockPowerShell({
+    lockPath: hostConfig.root
+      ? `Join-Path ${quotePowerShell(hostConfig.root)} 'cargo-target.lock'`
+      : `Join-Path $workspace 'cargo-target.lock'`,
+    capSeconds: waitSeconds,
+  });
+  const foreignWait = foreignBuildWaitPowerShell({ capSeconds: waitSeconds });
   const pathPrefix = hostConfig.path
     ? `$env:PATH = ${quotePowerShell(`${hostConfig.path};`)} + $env:PATH\n`
     : "";
@@ -1127,7 +1189,7 @@ Copy-Item -LiteralPath $ghosttyDir -Destination (Join-Path $sourceDir 'src-tauri
 node (Join-Path $sourceDir 'scripts/sync-version.mjs') --tag ${quotePowerShell(plan.tag)}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 bun install --cwd (Join-Path $sourceDir 'ui') --frozen-lockfile; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 bun (Join-Path $sourceDir 'scripts/fetch-mhc.mjs') --target x86_64-pc-windows-msvc --prune; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-${foreignWait}${ffmpegPrelude}New-Item -ItemType Directory -Path $outDir | Out-Null
+${targetLock}${foreignWait}${ffmpegPrelude}New-Item -ItemType Directory -Path $outDir | Out-Null
 ${targetDirCode}
 $env:SOURCE_DATE_EPOCH = ${quotePowerShell(String(plan.sourceDateEpoch))}
 Push-Location $sourceDir
@@ -1189,6 +1251,7 @@ $versions = [ordered]@{ node = ((node --version) -replace '^v',''); bun = (bun -
 Write-Output '---BUILD_RESULT---'
 Write-Output ($versions | ConvertTo-Json -Compress)
 } finally {
+  if ($cargoTargetLock) { $cargoTargetLock.Dispose() }
   if ($signingSecretFile) { Remove-Item -LiteralPath $signingSecretFile -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
   Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
@@ -1880,7 +1943,14 @@ export function importMacosPrebuilt({ prebuiltDir, plan, isolatedSource, aarch64
  */
 export function createMacosRemoteBuildScript({ remoteDir, plan, hostConfig, env = process.env }) {
   const pathPrefix = hostConfig.path ? `export PATH=${quoteSh(hostConfig.path)}:$PATH\n` : "";
-  const foreignWait = foreignBuildWaitPosix({ capSeconds: foreignBuildWaitMinutes(env) * 60 });
+  const waitSeconds = foreignBuildWaitMinutes(env) * 60;
+  // Taken here, before the foreign-build wait, and handed to release-macos-prebuilt.sh, which
+  // recognizes its parent's lock: the target stays this release's until the archive is packed.
+  const targetLock = cargoTargetLockPosix({
+    lockPath: quoteSh(`${hostConfig.buildRoot}/cargo-target.lock`),
+    capSeconds: waitSeconds,
+  });
+  const foreignWait = foreignBuildWaitPosix({ capSeconds: waitSeconds });
   return `set -euo pipefail
 ${pathPrefix}workspace=${quoteSh(remoteDir)}
 source_dir="$workspace/source"
@@ -1893,7 +1963,7 @@ git -C "$source_dir/src-tauri/vendor/ghostty" checkout --quiet --detach ${quoteS
 actual_ghostty="$(git -C "$source_dir/src-tauri/vendor/ghostty" rev-parse HEAD)"
 expected_ghostty="$(sed -n 's/.*EXPECTED_GHOSTTY_SHA:.*"\\([0-9a-f]\\{40\\}\\)".*/\\1/p' "$source_dir/src-tauri/native_terminal/build_ghostty.rs")"
 test "$actual_ghostty" = "$expected_ghostty"
-${foreignWait}cd "$source_dir"
+${targetLock}${foreignWait}cd "$source_dir"
 CARGO_TARGET_DIR=${quoteSh(`${hostConfig.buildRoot}/cargo-target`)} FERRYX_FFMPEG_CACHE=${quoteSh(`${hostConfig.buildRoot}/ffmpeg-cache`)} \\
   bash scripts/release-macos-prebuilt.sh ${quoteSh(plan.commitSha)} ${quoteSh(plan.tag)} ${quoteSh(String(plan.sourceDateEpoch))} "$workspace/prebuilt"
 COPYFILE_DISABLE=1 tar --no-xattrs -czf "$workspace/prebuilt.tar.gz" -C "$workspace/prebuilt" .

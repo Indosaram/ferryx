@@ -40,7 +40,16 @@ const HOST = { ssh: "bb0c-test", platform: "linux", transport: "relay" };
  */
 async function startFakeDaemon(
   t,
-  { online = true, authStatus = "paired", projects = [], closeSessionRefusal = null, busyUnregisters = 0, capacityRefusals = 0 } = {},
+  {
+    online = true,
+    authStatus = "paired",
+    projects = [],
+    closeSessionRefusal = null,
+    busyUnregisters = 0,
+    unregisterRefusal = "PROJECT_BUSY",
+    capacityRefusals = 0,
+    keepRunDirs = false,
+  } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "ferryx-relay-test-"));
   const state = {
@@ -86,7 +95,7 @@ async function startFakeDaemon(
       case "unregisterProject":
         if (state.busyUnregisters > 0) {
           state.busyUnregisters -= 1;
-          return refuse("PROJECT_BUSY");
+          return refuse(unregisterRefusal);
         }
         assert.equal(operation.request.expectedRevision, String(state.revision));
         state.projects = state.projects.filter((p) => p.remoteWorkspaceId !== operation.workspaceId);
@@ -107,6 +116,8 @@ async function startFakeDaemon(
           state.sessions.delete(operation.op.sessionId);
           return ok({});
         }
+        // A host that keeps the run directory: its removal is accepted and never happens.
+        if (keepRunDirs && operation.op.op === "send" && operation.op.text.includes("rm -rf")) return ok({});
         if (operation.op.op === "send") await run(operation.op.text);
         return ok({});
       case "fileWrite": {
@@ -299,13 +310,52 @@ test("runRelayScript: a refused closeSession and a busy project keep the run's r
 test("runRelayScript: cleanup that keeps failing is a warning, not a lost result", async (t) => {
   const daemon = await startFakeDaemon(t, { busyUnregisters: Number.POSITIVE_INFINITY });
 
+  // A cleanup deadline that has passed by the first answer, whatever the runner's speed: every
+  // step still makes its one attempt, and nothing is retried.
   const { result, lines } = await captureStderr(() =>
-    runRelayScript(HOST, "echo built\n", relayOptions(daemon, { cleanupTimeoutMs: 50 })),
+    runRelayScript(HOST, "echo built\n", relayOptions(daemon, { cleanupTimeoutMs: 0 })),
   );
 
   assert.deepEqual(result, { stdout: "built\n", stderr: "", exitCode: 0 });
   assert.ok(lines.some((line) => /Warning: relay cleanup on 'bb0c-test' failed.*PROJECT_BUSY/.test(line)), lines.join("\n"));
-  assert.ok(daemon.kinds.filter((kind) => kind === "unregisterProject").length > 1, "unregisterProject is retried");
+  assert.equal(daemon.kinds.filter((kind) => kind === "unregisterProject").length, 1, "the deadline ends the retries");
+  assertCleanedUp(daemon);
+});
+
+test("runRelayScript: only a busy project or a moved revision is retried by cleanup", async (t) => {
+  const daemon = await startFakeDaemon(t, { busyUnregisters: Number.POSITIVE_INFINITY, unregisterRefusal: "UNAUTHORIZED" });
+
+  const { result, lines } = await captureStderr(() => runRelayScript(HOST, "echo built\n", relayOptions(daemon)));
+
+  assert.deepEqual(result, { stdout: "built\n", stderr: "", exitCode: 0 });
+  assert.ok(lines.some((line) => /Warning: relay cleanup on 'bb0c-test' failed.*UNAUTHORIZED/.test(line)), lines.join("\n"));
+  assert.equal(daemon.kinds.filter((kind) => kind === "unregisterProject").length, 1, "a final refusal is not retried");
+});
+
+test("runRelayScript: exit is typed only when closeSession's outcome is unknown", async (t) => {
+  const daemon = await startFakeDaemon(t, { closeSessionRefusal: "CONTROL_CONFLICT" });
+
+  const { result, lines } = await captureStderr(() => runRelayScript(HOST, "echo built\n", relayOptions(daemon)));
+
+  assert.deepEqual(result, { stdout: "built\n", stderr: "", exitCode: 0 });
+  assert.equal(lines.some((line) => /sending exit/.test(line)), false, lines.join("\n"));
+  assert.ok(lines.some((line) => /Warning: relay cleanup on 'bb0c-test' failed.*CONTROL_CONFLICT/.test(line)), lines.join("\n"));
+  assert.equal(daemon.sessions.size, 1, "no exit was typed into a shell this device does not control");
+  assert.deepEqual(readdirSync(daemon.runDirBase), []);
+});
+
+test("runRelayScript: a run directory the host keeps is a warning, not a lost result", async (t) => {
+  const daemon = await startFakeDaemon(t, { keepRunDirs: true });
+
+  const { result, lines } = await captureStderr(() =>
+    runRelayScript(HOST, "echo built\n", relayOptions(daemon, { cleanupTimeoutMs: 0 })),
+  );
+
+  assert.deepEqual(result, { stdout: "built\n", stderr: "", exitCode: 0 });
+  assert.ok(lines.some((line) => /Warning: relay cleanup on 'bb0c-test' failed.*kept its run directory/.test(line)), lines.join("\n"));
+  assert.equal(readdirSync(daemon.runDirBase).length, 1);
+  assert.equal(daemon.sessions.size, 0, "the later cleanup steps still ran");
+  assert.deepEqual(daemon.projects, []);
 });
 
 test("uploadRelayFile: rides out CAPACITY_EXCEEDED refusals with 6-way transfers", async (t) => {

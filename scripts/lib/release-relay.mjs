@@ -35,9 +35,11 @@ const DEFAULT_POLL_INTERVAL_MS = 1000;
 const LOST_AFTER_FAILURES = 10;
 const BOOTSTRAP_TIMEOUT_MS = 30000;
 const CLEANUP_POLLS = 30;
-// How long unregisterProject is retried while the host still reports the project busy (the
-// closed session takes a moment to go away).
+// How long a run's cleanup (run directory, session, project registration) may take in all,
+// retries included. Only unregisterProject's PROJECT_BUSY (the closed session takes a moment to
+// go away) and STALE_REVISION (another registration moved the revision) are retried for it.
 const DEFAULT_CLEANUP_TIMEOUT_MS = 30000;
+const UNREGISTER_RETRYABLE_CODES = new Set(["PROJECT_BUSY", "STALE_REVISION"]);
 const SAFE_REMOTE_DIR = /^\/[A-Za-z0-9._/-]*$/;
 // The host refuses a request it has no slot or rate budget for before doing any work, so
 // those refusals are retried; every other refusal is final.
@@ -164,7 +166,8 @@ class RelayChannel {
     this.retryDelayMs = retryDelayMs;
   }
 
-  async op(operation) {
+  /** Sends one operation; `deadline` (epoch ms) ends the retries of a refused request. */
+  async op(operation, { deadline = Infinity } = {}) {
     for (let attempt = 1; ; attempt++) {
       const reply = await this.connection.request({
         type: "pairedHostOperation",
@@ -173,8 +176,9 @@ class RelayChannel {
       if (reply?.type === "pairedHostOperationOk") return reply.response.result.data;
       const error = reply?.error ?? {};
       const code = error.machineError?.code ?? error.code ?? reply?.type ?? "NO_REPLY";
-      if (RETRYABLE_CODES.has(code) && attempt < MAX_ATTEMPTS) {
-        await delay(this.retryDelayMs * attempt);
+      const wait = this.retryDelayMs * attempt;
+      if (RETRYABLE_CODES.has(code) && attempt < MAX_ATTEMPTS && Date.now() + wait < deadline) {
+        await delay(wait);
         continue;
       }
       const detail = error.machineError?.message ?? error.message;
@@ -212,10 +216,14 @@ function closeChannels(channels) {
  * Runs `body` with a terminal session in the host's `/tmp` project, registering that project only
  * when the host has none and unregistering only what it registered. The session is always closed.
  *
+ * `body(send, deferCleanup)` types commands into the shell; `deferCleanup(step)` runs `step` first
+ * among the cleanups, while the shell is still open.
+ *
  * Cleanup never decides the run's outcome: a host can refuse closeSession with
  * OPERATION_OUTCOME_UNKNOWN after a run that finished (maho-mac, v2026.1214.3), so the shell is
- * then told to exit, unregisterProject is retried while the project is still busy, and whatever
- * cleanup still fails is reported on stderr as a warning instead of discarding the result.
+ * then told to exit, unregisterProject is retried while the project is still busy, all of it
+ * within `cleanupTimeoutMs`, and whatever cleanup still fails is reported on stderr as a warning
+ * instead of discarding the result.
  */
 async function withShell(channel, body, { pollIntervalMs, cleanupTimeoutMs }) {
   const { projects = [] } = await channel.op({ kind: "projects" });
@@ -227,19 +235,21 @@ async function withShell(channel, body, { pollIntervalMs, cleanupTimeoutMs }) {
   }
   const cleanups = [];
   if (registered) {
-    cleanups.push(async () => {
-      const deadline = Date.now() + cleanupTimeoutMs;
+    cleanups.push(async (deadline) => {
       for (;;) {
         try {
-          const latest = await channel.op({ kind: "projects" });
-          await channel.op({
-            kind: "unregisterProject",
-            workspaceId: project.remoteWorkspaceId,
-            request: { requestId: randomUUID(), expectedRevision: latest.revision },
-          });
+          const latest = await channel.op({ kind: "projects" }, { deadline });
+          await channel.op(
+            {
+              kind: "unregisterProject",
+              workspaceId: project.remoteWorkspaceId,
+              request: { requestId: randomUUID(), expectedRevision: latest.revision },
+            },
+            { deadline },
+          );
           return;
         } catch (error) {
-          if (Date.now() >= deadline) throw error;
+          if (!UNREGISTER_RETRYABLE_CODES.has(error.code) || Date.now() + pollIntervalMs >= deadline) throw error;
           await delay(pollIntervalMs);
         }
       }
@@ -251,9 +261,10 @@ async function withShell(channel, body, { pollIntervalMs, cleanupTimeoutMs }) {
     if (!cleanupPromise) {
       cleanupPromise = (async () => {
         const errors = [];
+        const deadline = Date.now() + cleanupTimeoutMs;
         for (const cleanup of cleanups) {
           try {
-            await cleanup();
+            await cleanup(deadline);
           } catch (error) {
             errors.push(error.message);
           }
@@ -292,13 +303,21 @@ async function withShell(channel, body, { pollIntervalMs, cleanupTimeoutMs }) {
       },
     });
     const { sessionId, daemonEpoch } = session.target;
-    cleanups.unshift(async () => {
+    cleanups.unshift(async (deadline) => {
       try {
-        await channel.op({ kind: "closeSession", sessionId, request: { requestId: randomUUID(), daemonEpoch } });
+        await channel.op(
+          { kind: "closeSession", sessionId, request: { requestId: randomUUID(), daemonEpoch } },
+          { deadline },
+        );
       } catch (error) {
-        // Typing `exit` ends the shell, which closes the session from the host's side.
+        // Only a host that may not know whether it closed the session is answered by typing
+        // `exit`, which ends the shell from inside; any other refusal is final.
+        if (error.code !== "OPERATION_OUTCOME_UNKNOWN") throw error;
         console.error(`Relay closeSession on '${channel.name}' failed (${error.message}); sending exit to the shell`);
-        await channel.op({ kind: "agentControl", op: { op: "send", sessionId, text: " exit", requestId: randomUUID() } });
+        await channel.op(
+          { kind: "agentControl", op: { op: "send", sessionId, text: " exit", requestId: randomUUID() } },
+          { deadline },
+        );
       }
     });
     // Let the shell finish starting before typing into it, as build-remote.sh does. A host that
@@ -308,12 +327,15 @@ async function withShell(channel, body, { pollIntervalMs, cleanupTimeoutMs }) {
       .catch(() => {});
     // A leading space keeps the line out of an interactive shell's history, and `sh -c` keeps
     // the command independent of the account's login shell.
-    const send = (command) =>
-      channel.op({
-        kind: "agentControl",
-        op: { op: "send", sessionId, text: ` sh -c ${quoteSh(command)}`, requestId: randomUUID() },
-      });
-    outcome = await body(send);
+    const send = (command, options) =>
+      channel.op(
+        {
+          kind: "agentControl",
+          op: { op: "send", sessionId, text: ` sh -c ${quoteSh(command)}`, requestId: randomUUID() },
+        },
+        options,
+      );
+    outcome = await body(send, (step) => cleanups.unshift(step));
   } catch (error) {
     failure = error;
   }
@@ -339,10 +361,13 @@ async function pollFile(channel, path, { want, deadline, pollIntervalMs }) {
   let failures = 0;
   for (;;) {
     try {
-      const page = await channel.op({
-        kind: "fileRead",
-        request: { requestId: randomUUID(), path, offset: 0, length: 64, copy: true },
-      });
+      const page = await channel.op(
+        {
+          kind: "fileRead",
+          request: { requestId: randomUUID(), path, offset: 0, length: 64, copy: true },
+        },
+        { deadline },
+      );
       if (want === "present") return Buffer.from(page.data, "base64");
       failures = 0;
     } catch (error) {
@@ -506,7 +531,7 @@ export async function runRelayScript(host, script, options = {}) {
   const [channel] = channels;
   let run;
   try {
-    run = await withShell(channel, async (send) => {
+    run = await withShell(channel, async (send, deferCleanup) => {
       await send(`umask 077 && mkdir -m 700 ${dir} && : > ${dir}/ready`);
       const ready = await pollFile(channel, `${dir}/ready`, {
         want: "present",
@@ -516,44 +541,47 @@ export async function runRelayScript(host, script, options = {}) {
       if (ready === undefined) {
         throw new Error(`Relay host '${name}' did not create its run directory within ${BOOTSTRAP_TIMEOUT_MS}ms`);
       }
-      try {
-        for (const [file, text] of [["script.sh", script], ["run.sh", wrapperScript(dir)]]) {
-          const bytes = Buffer.from(text, "utf8");
-          await writeRemote([channel], `${dir}/${file}`, bytes.length, randomUUID(), async (offset, length) =>
-            bytes.subarray(offset, offset + length),
-          );
-        }
-        await send(
-          `if command -v setsid >/dev/null 2>&1; then setsid bash ${dir}/run.sh; else nohup bash ${dir}/run.sh; fi </dev/null >/dev/null 2>&1 &`,
-        );
-        const deadline = typeof timeoutMs === "number" && timeoutMs > 0 ? started + timeoutMs : Infinity;
-        const exitBytes = await pollFile(channel, `${dir}/exit`, { want: "present", deadline, pollIntervalMs });
-        const timedOut = exitBytes === undefined;
-        if (timedOut) {
-          await send(`p=$(cat ${dir}/pid) && { kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p"; }`);
-        }
-        const exitCode = timedOut ? null : Number.parseInt(exitBytes.toString("utf8").trim(), 10);
-        if (!timedOut && !Number.isInteger(exitCode)) {
-          throw new Error(`Relay host '${name}' wrote an unreadable exit status`);
-        }
-        const readOutput = async (file) => {
-          try {
-            return await readRemoteText(channel, `${dir}/${file}`);
-          } catch (error) {
-            if (timedOut && error.code === "NOT_FOUND") return "";
-            throw error;
-          }
-        };
-        return { exitCode, timedOut, stdout: await readOutput("stdout"), stderr: await readOutput("stderr") };
-      } finally {
-        await send(`rm -rf ${dir}`);
+      // A cleanup step, so a run directory the host keeps is a warning that leaves the result alone.
+      deferCleanup(async (cleanupDeadline) => {
+        await send(`rm -rf ${dir}`, { deadline: cleanupDeadline });
         const gone = await pollFile(channel, `${dir}/ready`, {
           want: "absent",
-          deadline: Date.now() + CLEANUP_POLLS * Math.max(pollIntervalMs, 100),
+          deadline: Math.min(cleanupDeadline, Date.now() + CLEANUP_POLLS * Math.max(pollIntervalMs, 100)),
           pollIntervalMs,
         });
         if (gone === undefined) throw new Error(`Relay host '${name}' kept its run directory ${dir}`);
+      });
+      for (const [file, text] of [["script.sh", script], ["run.sh", wrapperScript(dir)]]) {
+        const bytes = Buffer.from(text, "utf8");
+        await writeRemote([channel], `${dir}/${file}`, bytes.length, randomUUID(), async (offset, length) =>
+          bytes.subarray(offset, offset + length),
+        );
       }
+      // The run gets its own process group, so a timeout can end the script and every compiler it
+      // started. A background job of the non-interactive `sh -c` stays in sh's group, and macOS has
+      // no setsid(1), so perl (shipped with macOS) makes the group there.
+      await send(
+        `if command -v setsid >/dev/null 2>&1; then setsid bash ${dir}/run.sh; else perl -e 'setpgrp(0, 0); exec @ARGV or exit 127' nohup bash ${dir}/run.sh; fi </dev/null >/dev/null 2>&1 &`,
+      );
+      const deadline = typeof timeoutMs === "number" && timeoutMs > 0 ? started + timeoutMs : Infinity;
+      const exitBytes = await pollFile(channel, `${dir}/exit`, { want: "present", deadline, pollIntervalMs });
+      const timedOut = exitBytes === undefined;
+      if (timedOut) {
+        await send(`p=$(cat ${dir}/pid) && { kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p"; }`);
+      }
+      const exitCode = timedOut ? null : Number.parseInt(exitBytes.toString("utf8").trim(), 10);
+      if (!timedOut && !Number.isInteger(exitCode)) {
+        throw new Error(`Relay host '${name}' wrote an unreadable exit status`);
+      }
+      const readOutput = async (file) => {
+        try {
+          return await readRemoteText(channel, `${dir}/${file}`);
+        } catch (error) {
+          if (timedOut && error.code === "NOT_FOUND") return "";
+          throw error;
+        }
+      };
+      return { exitCode, timedOut, stdout: await readOutput("stdout"), stderr: await readOutput("stderr") };
     }, { pollIntervalMs, cleanupTimeoutMs });
   } catch (error) {
     throw new ProcessExecutionError(`Relay transport to '${name}' failed: ${redact(error.message)}`, { command });

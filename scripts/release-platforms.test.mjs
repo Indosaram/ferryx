@@ -15,6 +15,7 @@ import {
   createBuildReceipt,
   createLinuxBuildScript,
   createWindowsBuildScript,
+  cargoTargetLockPosix,
   foreignBuildWaitPosix,
   buildHost,
   resolveBuildTimeouts,
@@ -35,6 +36,7 @@ import {
   assertMacosArm64,
 } from "./lib/release-platforms.mjs";
 import { parseReceipt } from "./lib/release-contract.mjs";
+import { quoteSh } from "./lib/release-hosts.mjs";
 import { writeRdClientArtifact } from "./fixtures/rd-client-artifact.mjs";
 
 test("macOS architecture gate accepts only a thin arm64 Mach-O", () => {
@@ -787,12 +789,21 @@ test("remote builders: wait for foreign cargo/rustc first, keep the host's rustc
   assert.match(linux, /^foreign_wait_cap=3600$/m);
   assert.ok(linux.indexOf("ferryx_foreign_builds") < linux.indexOf("build-ffmpeg-lgpl.sh"), "the wait precedes every compile");
   assert.ok(linux.indexOf("ferryx_foreign_builds") < linux.indexOf("bun tauri build"));
+  // The host-wide target lock is taken before the wait and every compile, and held to the end.
+  const linuxLock = linux.indexOf("ferryx_lock_cargo_target '/srv/rel/cargo-target.lock' 3600\n");
+  assert.ok(linuxLock > 0 && linuxLock < linux.indexOf("ferryx_foreign_builds"));
+  assert.match(linux, /^trap ferryx_unlock_cargo_target EXIT$/m);
 
   const windows = createWindowsBuildScript({
     workspaceDir: "C:/rel/rel-1", plan, hostConfig: { root: "C:/rel" }, env: { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "5" },
   });
   assert.match(windows, /^\$foreignWaitCap = 300$/m);
   assert.match(windows, /Get-Process -Name cargo, rustc/);
+  assert.match(windows, /^\$cargoTargetLockPath = Join-Path 'C:\/rel' 'cargo-target\.lock'$/m);
+  assert.match(windows, /^\$cargoTargetLockCap = 300$/m);
+  assert.ok(windows.indexOf("$cargoTargetLockPath") < windows.indexOf("Get-Process -Name cargo, rustc"));
+  assert.match(windows, /if \(\$cargoTargetLock\) \{ \$cargoTargetLock\.Dispose\(\) \}/);
+  assert.doesNotMatch(windows, /Write-Output "release-build:/, "wait logs go to stderr, not the result stream");
   assert.ok(windows.indexOf("Get-Process -Name cargo, rustc") < windows.indexOf("build-ffmpeg-lgpl.sh"));
   assert.ok(windows.indexOf("Get-Process -Name cargo, rustc") < windows.indexOf("bun tauri build"));
   assert.doesNotMatch(windows, /RUSTC_WRAPPER/);
@@ -804,6 +815,49 @@ test("remote builders: wait for foreign cargo/rustc first, keep the host's rustc
     () => createLinuxBuildScript({ workspaceDir: "/srv/rel/rel-1", plan, hostConfig: {}, env: { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "soon" } }),
     /FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES must be a non-negative number/,
   );
+});
+
+test("cargoTargetLockPosix: one release holds the target at a time and a dead owner's lock is reclaimed", { skip: process.platform === "win32" }, () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-test-target-lock-"));
+  try {
+    const lock = join(tmp, "cargo-target.lock");
+    // A zero cap: a held lock fails at once, so no case here waits on a clock.
+    const run = () =>
+      spawnSync("bash", ["-c", `set -euo pipefail\n${cargoTargetLockPosix({ lockPath: quoteSh(lock), capSeconds: 0 })}echo "HELD $(cat ${quoteSh(lock)}/pid)"`], {
+        encoding: "utf8",
+      });
+
+    const free = run();
+    assert.equal(free.status, 0, free.stderr);
+    assert.match(free.stdout, /^HELD \d+\n$/);
+    assert.equal(existsSync(lock), false, "the EXIT trap releases the lock");
+
+    // A live owner (this test process) keeps it, and the waiter refuses to share.
+    mkdirSync(lock);
+    writeFileSync(join(lock, "pid"), `${process.pid}\n`);
+    const held = run();
+    assert.notEqual(held.status, 0);
+    assert.equal(held.stdout, "");
+    assert.match(held.stderr, /refusing to share its cargo target/);
+    assert.equal(readFileSync(join(lock, "pid"), "utf8"), `${process.pid}\n`, "another release's lock is left alone");
+
+    // A lock that names no owner yet is one being taken right now: held, not stale.
+    rmSync(join(lock, "pid"));
+    const fresh = run();
+    assert.notEqual(fresh.status, 0);
+    assert.ok(existsSync(lock));
+
+    // An owner that has exited is gone: its lock is reclaimed.
+    const dead = spawnSync("true");
+    writeFileSync(join(lock, "pid"), `${dead.pid}\n`);
+    const reclaimed = run();
+    assert.equal(reclaimed.status, 0, reclaimed.stderr);
+    assert.match(reclaimed.stderr, /reclaimed .* from an owner that is gone/);
+    assert.equal(existsSync(lock), false);
+    assert.equal(existsSync(`${lock}.reclaim`), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("foreignBuildWaitPosix: waits out foreign cargo/rustc, ignores its own process group, and stops at the cap", { skip: process.platform === "win32" }, () => {

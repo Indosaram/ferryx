@@ -26,13 +26,29 @@ out=$4
 : "${CARGO_TARGET_DIR:?set CARGO_TARGET_DIR to a private target directory}"
 mkdir -p "$CARGO_TARGET_DIR" "$out/release" "$out/bundle/macos" "$out/ffmpeg-payload"
 
+# One release at a time owns CARGO_TARGET_DIR, from the prune below to the last copy into $out.
+# The release build script that runs this one holds the lock already (its pid is our parent's);
+# run on its own, this script takes it, waiting up to an hour for another release.
+source "$(dirname "${BASH_SOURCE[0]}")/lib/cargo-target-lock.sh"
+run_tmp=""
+trap 'ferryx_unlock_cargo_target; [[ -z $run_tmp ]] || rm -rf "$run_tmp"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+target_lock="${CARGO_TARGET_DIR%/}.lock"
+if [[ $(cat "$target_lock/pid" 2>/dev/null || true) != "$PPID" ]]; then
+  ferryx_lock_cargo_target "$target_lock" 3600
+fi
+run_tmp=$(mktemp -d "${TMPDIR:-/tmp}/ferryx-prebuilt.XXXXXX")
+
 # Unsigned: the coordinator owns the Developer ID, notary profile and updater key.
 unset APPLE_SIGNING_IDENTITY APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER APPLE_ID APPLE_PASSWORD \
   TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PATH TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 export SOURCE_DATE_EPOCH=$epoch CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=1
 # Size the job count from memory (one job per 3 GiB, at least 2, at most the core count): a
 # fixed 2 left ~9,600 sccache misses compiling two at a time on a 12-core host, while one job
-# per core would let thin-LTO links (16 CGUs) exceed an 18 GB host's memory.
+# per core would let thin-LTO links (16 CGUs) exceed an 18 GB host's memory. The 3 GiB per job
+# is an estimate, not a measured peak RSS; set CARGO_BUILD_JOBS if a link runs out of memory.
 if [[ -z ${CARGO_BUILD_JOBS:-} ]]; then
   mem_gib=$(( $(sysctl -n hw.memsize) / 1073741824 ))
   cores=$(sysctl -n hw.ncpu)
@@ -68,7 +84,7 @@ export FFMPEG_DIR=$(bun -e 'console.log(JSON.parse(process.argv[1]).ffmpegDir)' 
 overlay=$(bun -e 'console.log(JSON.parse(process.argv[1]).overlay)' "$overlay_json")
 # Without the updater key the bundler cannot sign the updater archive; the coordinator builds and
 # signs that archive itself, so the bundler is told not to make one.
-bundle_overlay="$CARGO_TARGET_DIR/release-macos-prebuilt.overlay.json"
+bundle_overlay="$run_tmp/bundle-overlay.json"
 bun -e '
 import { readFileSync, writeFileSync } from "node:fs";
 const c = JSON.parse(readFileSync(process.argv[1], "utf8"));

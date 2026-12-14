@@ -356,7 +356,6 @@ pub(crate) struct MachineClose<'a> {
     pub digest: &'a str,
     pub id: &'a str,
     pub expected_epoch: crate::scoped_contracts::Epoch,
-    pub owner_epoch: crate::scoped_contracts::Epoch,
     pub check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
 }
 tokio::task_local! { pub(crate) static MACHINE_SPAWN: Arc<MachineSpawn>; }
@@ -2680,7 +2679,7 @@ impl DaemonSessionService {
         close: MachineClose<'_>,
     ) -> Result<(), String> {
         use crate::remote::{machine_operation_journal::Begin, machine_protocol::*};
-        let MachineClose { device, request, digest, id, expected_epoch, owner_epoch, check } = close;
+        let MachineClose { device, request, digest, id, expected_epoch, check } = close;
         let _retirement = self.retain_machine_request()?;
         let _spawn = self.spawn_lock.lock().await;
         let controllers = self.machine_controllers.lock().await;
