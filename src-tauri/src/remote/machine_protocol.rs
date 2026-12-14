@@ -6,6 +6,12 @@ use sha2::{Digest, Sha256};
 pub const MACHINE_JSON_MAX_BYTES: usize = 64 * 1024;
 pub const DIRECTORY_JSON_MAX_BYTES: usize = 256 * 1024;
 pub const CONTROL_JSON_MAX_BYTES: usize = 16 * 1024;
+/// Response cap for one standby read of its holder's supervisor (`supervisor/peer/read`). The
+/// panel and snapshot views list every pane of the fleet: a real holder with 74 panes answered
+/// the panel read with 149,202 bytes (about 2 KB per pane), past [MACHINE_JSON_MAX_BYTES].
+/// It is the bound one machine-event frame from the same holder already has
+/// (`MACHINE_EVENTS_MAX_FRAME_BYTES`), which carries the same supervisor panel data.
+pub const SUPERVISOR_READ_JSON_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Raw bytes one paired file-read chunk may carry.
 pub const FILE_READ_CHUNK_MAX_BYTES: u32 = 256 * 1024;
 /// Response cap for one file-read chunk: base64 of [FILE_READ_CHUNK_MAX_BYTES] plus envelope.

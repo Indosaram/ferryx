@@ -2602,6 +2602,29 @@ fn supervisor_peer_operations_ride_end_to_end_only_peer_routes() {
     assert_eq!(decoded, SupervisorReadAction::Snapshot);
 }
 
+/// A standby's read of its holder carries the whole fleet: a real 74-pane holder answered the
+/// panel read with 149,202 bytes, past the 64 KiB machine JSON default. Every read view takes
+/// the supervisor read cap, which leaves room for several times that fleet.
+#[test]
+fn every_supervisor_read_view_accepts_a_real_holder_panel() {
+    use crate::daemon::protocol::SupervisorReadAction;
+    const MEASURED_PANEL_BYTES: usize = 149_202;
+    for request in [
+        SupervisorReadAction::Snapshot,
+        SupervisorReadAction::Panel,
+        SupervisorReadAction::Memory,
+        SupervisorReadAction::Prs,
+        SupervisorReadAction::Fleet,
+        SupervisorReadAction::Role,
+        SupervisorReadAction::Transcript { cursor: None },
+        SupervisorReadAction::Conversation { project_id: "p".into(), after: None },
+    ] {
+        let route = Operation::SupervisorRead { request: request.clone() }.route().unwrap();
+        assert_eq!(route.response_limit, m::SUPERVISOR_READ_JSON_MAX_BYTES, "{request:?}");
+        assert!(route.response_limit >= 8 * MEASURED_PANEL_BYTES, "{request:?}");
+    }
+}
+
 /// A pairing without the host's end-to-end attach key refuses a peer operation with
 /// `REPAIR_REQUIRED` before the capability probe: the holder receives no request at all.
 #[tokio::test]

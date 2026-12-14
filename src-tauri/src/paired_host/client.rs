@@ -683,6 +683,7 @@ impl Operation {
                 path = "supervisor/peer/read";
                 r.capability = Some(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
                 r.e2e_only = true;
+                r.response_limit = m::SUPERVISOR_READ_JSON_MAX_BYTES;
             }
             Self::SupervisorConverse { .. } => {
                 path = "supervisor/peer/converse";
