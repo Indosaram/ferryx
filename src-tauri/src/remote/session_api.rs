@@ -315,7 +315,6 @@ async fn mutation(
                     digest: &digest,
                     id: &session_id,
                     expected_epoch: close.daemon_epoch,
-                    owner_epoch: epoch,
                     check: check.clone(),
                 })
                 .await

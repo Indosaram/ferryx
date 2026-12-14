@@ -44,8 +44,11 @@
 //!   the release are ignored. While paused the machine queries the lease at the
 //!   same cadence: a query naming another holder makes it Standby with that
 //!   holder, and one naming it at a fence above the released one (the
-//!   reservation was consumed) resumes auto-acquire. A free or still-reserved
-//!   lease keeps it paused. `AcquireRequested` always resumes it.
+//!   reservation was consumed) resumes auto-acquire. So does a free lease last
+//!   held by another machine above the released fence: the move target took the
+//!   reservation and gave it back (a failed move). A free or still-reserved
+//!   lease at the released fence keeps it paused. `AcquireRequested` always
+//!   resumes it.
 //! - Any refusal => Standby with the reported holder. `Unavailable` with
 //!   `LEASE_UNSUPPORTED` => Unleased; other `Unavailable` codes change nothing.
 //! - A grant whose deadline has already passed on arrival does not restore
@@ -175,8 +178,12 @@ pub enum LeaseAck {
     },
     /// The relay could not arbitrate (`LEASE_UNSUPPORTED`, read-only store, ...).
     Unavailable { reason_code: String },
-    /// Answer to a release request; no role effect.
-    Released,
+    /// The lease is free: the answer to a release request (no role effect), or a query finding
+    /// it released or lapsed. `holder_machine_id` / `fence` name the row's last holder.
+    Released {
+        holder_machine_id: Option<String>,
+        fence: Option<u64>,
+    },
 }
 
 impl LeaseAck {
@@ -209,7 +216,10 @@ impl LeaseAck {
                     .clone()
                     .unwrap_or_else(|| lease::LEASE_UNSUPPORTED.to_string()),
             },
-            SupervisorLeaseOutcome::Released => LeaseAck::Released,
+            SupervisorLeaseOutcome::Released => LeaseAck::Released {
+                holder_machine_id: ack.holder_machine_id.clone(),
+                fence: ack.fence,
+            },
         }
     }
 }
@@ -744,7 +754,7 @@ impl RoleMachine {
                     self.stand_down(role, StandDownReason::RelayLeaseUnsupported, out);
                 }
             }
-            LeaseAck::Released => {}
+            LeaseAck::Released { .. } => {}
         }
     }
 
@@ -752,7 +762,10 @@ impl RoleMachine {
     ///
     /// - Paused after a release (`!auto_acquire`): a query naming another holder at a fence above
     ///   the released one (the reservation was consumed) names it in the role and snapshot and
-    ///   resumes auto-acquire. A free, still-reserved or own lease changes nothing.
+    ///   resumes auto-acquire. A free lease another machine released above the released fence
+    ///   (a move target that took the reservation and handed it back) resumes auto-acquire with
+    ///   no holder named. A free or still-reserved lease at the released fence, or this
+    ///   machine's own lease, changes nothing.
     /// - Active standby (`auto_acquire`, e.g. a `hub_stopped` machine querying instead of
     ///   auto-acquiring): tracks the reported holder (or clears a stale holder when free) without
     ///   ever promoting to Holder.
@@ -761,15 +774,21 @@ impl RoleMachine {
             return;
         }
         if !self.auto_acquire {
-            let LeaseAck::Refused {
-                holder_machine_id: Some(holder),
-                holder_label,
-                fence: Some(fence),
-                account_machine_count,
-                ..
-            } = ack
-            else {
-                return;
+            // `held`: the named machine runs the supervisor now (`Some(label)`), or it released
+            // the lease again (`None`).
+            let (holder, fence, held, account_machine_count) = match ack {
+                LeaseAck::Refused {
+                    holder_machine_id: Some(holder),
+                    holder_label,
+                    fence: Some(fence),
+                    account_machine_count,
+                    ..
+                } => (holder, fence, Some(holder_label), account_machine_count),
+                LeaseAck::Released {
+                    holder_machine_id: Some(holder),
+                    fence: Some(fence),
+                } => (holder, fence, None, None),
+                _ => return,
             };
             if holder == self.self_machine_id
                 || self.released_fence.is_some_and(|released| fence <= released)
@@ -778,17 +797,21 @@ impl RoleMachine {
             }
             self.auto_acquire = true;
             self.released_fence = None;
+            let named = held.is_some().then(|| holder.clone());
             let snapshot = PersistedLease {
                 last_role: LastRole::Standby,
                 last_fence: fence,
                 account_machine_count: account_machine_count.or(self.snapshot.account_machine_count),
-                holder_machine_id: Some(holder.clone()),
+                holder_machine_id: named.clone(),
                 lease_capable: true,
             };
-            self.role = Role::Standby {
-                holder_machine_id: Some(holder),
-                holder_label,
-                fence: Some(fence),
+            self.role = match held {
+                Some(holder_label) => Role::Standby {
+                    holder_machine_id: named,
+                    holder_label,
+                    fence: Some(fence),
+                },
+                None => Role::standby_unknown(),
             };
             self.set_snapshot(snapshot, out);
             return;
@@ -816,7 +839,7 @@ impl RoleMachine {
                 };
                 self.set_snapshot(snapshot, out);
             }
-            LeaseAck::Released | LeaseAck::Refused { holder_machine_id: None, .. } => {
+            LeaseAck::Released { .. } | LeaseAck::Refused { holder_machine_id: None, .. } => {
                 let snapshot = PersistedLease {
                     last_role: LastRole::Standby,
                     holder_machine_id: None,
@@ -1631,11 +1654,36 @@ mod tests {
         let clock = Clock::new();
         let mut m = holder(&clock);
         m.handle(Event::ReleaseAcknowledged, clock.at(5));
-        for ack in [LeaseAck::Released, held_by("mach-b", 5), held_by("mach-a", 6)] {
+        for ack in [
+            released_by("mach-a", 5),
+            released_by("mach-b", 5),
+            LeaseAck::Released { holder_machine_id: None, fence: None },
+            held_by("mach-b", 5),
+            held_by("mach-a", 6),
+        ] {
             assert!(m.handle(Event::QueryAck { ack: ack.clone() }, clock.at(100)).is_empty(), "{ack:?}");
             assert_eq!(m.role(), &Role::standby_unknown(), "{ack:?}");
         }
         assert_eq!(m.handle(Event::Tick, clock.at(100)), vec![Action::SendQuery]);
+    }
+
+    fn released_by(machine: &str, fence: u64) -> LeaseAck {
+        LeaseAck::Released { holder_machine_id: Some(machine.into()), fence: Some(fence) }
+    }
+
+    /// A failed move: the target took the reservation (fence 6) and released it back. The old
+    /// holder resumes auto-acquire at once, naming no holder, instead of staying paused.
+    #[test]
+    fn after_a_release_a_lease_the_target_handed_back_resumes_auto_acquire() {
+        let clock = Clock::new();
+        let mut m = holder(&clock);
+        m.handle(Event::ReleaseAcknowledged, clock.at(5));
+        let out = m.handle(Event::QueryAck { ack: released_by("mach-b", 6) }, clock.at(100));
+        assert!(!out.iter().any(|a| matches!(a, Action::StopHub { .. } | Action::StartHub)));
+        assert_eq!(m.role(), &Role::standby_unknown());
+        assert_eq!(m.snapshot().holder_machine_id, None);
+        assert_eq!(m.snapshot().last_fence, 6);
+        assert_eq!(m.handle(Event::Tick, clock.at(120)), vec![Action::SendAcquire { force: false }]);
     }
 
     #[test]
@@ -1663,7 +1711,10 @@ mod tests {
         );
         assert_eq!(m.snapshot().holder_machine_id.as_deref(), Some("mach-b"));
 
-        let cleared = m.handle(Event::QueryAck { ack: LeaseAck::Released }, clock.at(10));
+        let cleared = m.handle(
+            Event::QueryAck { ack: LeaseAck::Released { holder_machine_id: None, fence: None } },
+            clock.at(10),
+        );
         assert!(!cleared.iter().any(|a| matches!(a, Action::StartHub)));
         assert_eq!(m.role(), &Role::standby_unknown());
         assert_eq!(m.snapshot().holder_machine_id, None);

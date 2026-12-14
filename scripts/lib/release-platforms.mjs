@@ -26,7 +26,7 @@ import {
   quoteSh,
   quotePowerShell,
 } from "./release-hosts.mjs";
-import { downloadRelayFile, uploadRelayFile } from "./release-relay.mjs";
+import { downloadRelayFile, runRelayScript, uploadRelayFile } from "./release-relay.mjs";
 import { verifyMinisign } from "./minisign-verify.mjs";
 import {
   assertDsymGate,
@@ -725,7 +725,142 @@ ffmpeg_overlay="$source_dir/${FFMPEG_PAYLOAD_REL}/${triple}/tauri.ffmpeg.conf.js
 `;
 }
 
-export function createLinuxBuildScript({ workspaceDir, plan, hostConfig }) {
+export const DEFAULT_FOREIGN_BUILD_WAIT_MINUTES = 60;
+
+/**
+ * Minutes a generated release build script waits for another session's cargo/rustc on its host
+ * before compiling anyway: FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES, default 60, 0 turns the wait
+ * off. v2026.1214.3's macOS compile shared maho-mac with a foreign `cargo test` (load average 130)
+ * and took hours.
+ */
+export function foreignBuildWaitMinutes(env = process.env) {
+  const raw = env?.FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES;
+  if (raw === undefined || raw === "") return DEFAULT_FOREIGN_BUILD_WAIT_MINUTES;
+  const minutes = Number(raw);
+  if (!Number.isFinite(minutes) || minutes < 0) {
+    throw new Error(`FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES must be a non-negative number of minutes, got '${raw}'`);
+  }
+  return minutes;
+}
+
+/**
+ * Bash that blocks while cargo or rustc processes outside this script's own process group run on
+ * the host, for at most `capSeconds`, logging every `logEverySeconds` and naming what it waited
+ * for. Past the cap it compiles anyway: a busy host slows the release, it does not stop it.
+ */
+export function foreignBuildWaitPosix({ capSeconds, pollSeconds = 15, logEverySeconds = 300 }) {
+  if (!(capSeconds > 0)) return "";
+  return `# Do not share cores with another session's build or test: wait while cargo/rustc run on this
+# host outside this script's process group (the release's own processes).
+ferryx_foreign_builds() {
+  own_pgid=$(ps -o pgid= -p $$ | tr -d ' ')
+  ps -A -o pid= -o pgid= -o comm= | awk -v own="$own_pgid" '{ name = $0; sub(/^ *[0-9]+ +[0-9]+ +/, "", name); sub(/.*\\//, "", name); if ((name == "cargo" || name == "rustc") && $2 != own) printf "%s %s; ", $1, name }'
+}
+foreign_wait_cap=${Math.ceil(capSeconds)}
+foreign_wait_start=$(date +%s)
+foreign_wait_seen=""
+foreign_wait_logged=-1
+while foreign_builds="$(ferryx_foreign_builds)"; [ -n "$foreign_builds" ]; do
+  foreign_waited=$(( $(date +%s) - foreign_wait_start ))
+  foreign_wait_seen="$foreign_builds"
+  if [ "$foreign_waited" -ge "$foreign_wait_cap" ]; then
+    echo "release-build: foreign cargo/rustc still running after $foreign_waited s (cap $foreign_wait_cap s); compiling anyway: $foreign_builds" >&2
+    break
+  fi
+  if [ $(( foreign_waited / ${logEverySeconds} )) -ne "$foreign_wait_logged" ]; then
+    foreign_wait_logged=$(( foreign_waited / ${logEverySeconds} ))
+    echo "release-build: waiting for foreign cargo/rustc ($foreign_waited s of $foreign_wait_cap s): $foreign_builds" >&2
+  fi
+  sleep ${pollSeconds}
+done
+if [ -n "$foreign_wait_seen" ]; then
+  echo "release-build: waited $(( $(date +%s) - foreign_wait_start )) s for foreign cargo/rustc: $foreign_wait_seen" >&2
+fi
+`;
+}
+
+const CARGO_TARGET_LOCK_SH = readFileSync(new URL("./cargo-target-lock.sh", import.meta.url), "utf8");
+
+/**
+ * Bash that takes the host-wide lock on a shared cargo target (scripts/lib/cargo-target-lock.sh)
+ * and releases it when the script exits. `lockPath` is a shell word, already quoted. Another
+ * release holding it is waited for at most `capSeconds`, then the build fails: unlike the
+ * foreign-build wait, two releases never share one target.
+ */
+export function cargoTargetLockPosix({ lockPath, capSeconds }) {
+  return `${CARGO_TARGET_LOCK_SH}trap ferryx_unlock_cargo_target EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+ferryx_lock_cargo_target ${lockPath} ${Math.max(0, Math.ceil(capSeconds))}
+`;
+}
+
+/**
+ * PowerShell counterpart of cargoTargetLockPosix: an open handle on `lockPath` (a PowerShell
+ * expression) with no sharing, which the OS releases when the process exits however it exits, so
+ * a killed build leaves no stale lock. The script's `finally` disposes it.
+ */
+export function cargoTargetLockPowerShell({ lockPath, capSeconds }) {
+  return `# One release at a time owns the cargo target, from its first compile to its last copy-out.
+$cargoTargetLockPath = ${lockPath}
+New-Item -ItemType Directory -Path (Split-Path -Parent $cargoTargetLockPath) -Force | Out-Null
+$cargoTargetLockCap = ${Math.max(0, Math.ceil(capSeconds))}
+$cargoTargetLockStart = Get-Date
+$cargoTargetLockLogged = -1
+$cargoTargetLock = $null
+while (-not $cargoTargetLock) {
+  try {
+    $cargoTargetLock = [System.IO.File]::Open($cargoTargetLockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+  } catch {
+    $lockError = $_.Exception
+    while ($lockError -and -not ($lockError -is [System.IO.IOException])) { $lockError = $lockError.InnerException }
+    if (-not $lockError) { throw }
+    $lockWaited = [int]((Get-Date) - $cargoTargetLockStart).TotalSeconds
+    if ($lockWaited -ge $cargoTargetLockCap) { throw "Another release still holds $cargoTargetLockPath after $lockWaited s (cap $cargoTargetLockCap s); refusing to share its cargo target" }
+    $lockBucket = [math]::Floor($lockWaited / 300)
+    if ($lockBucket -ne $cargoTargetLockLogged) {
+      $cargoTargetLockLogged = $lockBucket
+      [Console]::Error.WriteLine("release-build: waiting for another release's lock $cargoTargetLockPath ($lockWaited s of $cargoTargetLockCap s)")
+    }
+    Start-Sleep -Seconds 15
+  }
+}
+`;
+}
+
+/** PowerShell counterpart of foreignBuildWaitPosix for the Windows build host. */
+export function foreignBuildWaitPowerShell({ capSeconds, pollSeconds = 15, logEverySeconds = 300 }) {
+  if (!(capSeconds > 0)) return "";
+  return `# Do not share cores with another session's build or test: wait while cargo/rustc run on this
+# host. The script has started no cargo of its own yet, so every one found is foreign.
+$foreignWaitCap = ${Math.ceil(capSeconds)}
+$foreignWaitStart = Get-Date
+$foreignWaitSeen = ''
+$foreignWaitLogged = -1
+while ($true) {
+  $foreignBuilds = @(Get-Process -Name cargo, rustc -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) $($_.ProcessName)" }) -join '; '
+  if (-not $foreignBuilds) { break }
+  $foreignWaitSeen = $foreignBuilds
+  $foreignWaited = [int]((Get-Date) - $foreignWaitStart).TotalSeconds
+  if ($foreignWaited -ge $foreignWaitCap) {
+    [Console]::Error.WriteLine("release-build: foreign cargo/rustc still running after $foreignWaited s (cap $foreignWaitCap s); compiling anyway: $foreignBuilds")
+    break
+  }
+  $foreignWaitBucket = [math]::Floor($foreignWaited / ${logEverySeconds})
+  if ($foreignWaitBucket -ne $foreignWaitLogged) {
+    $foreignWaitLogged = $foreignWaitBucket
+    [Console]::Error.WriteLine("release-build: waiting for foreign cargo/rustc ($foreignWaited s of $foreignWaitCap s): $foreignBuilds")
+  }
+  Start-Sleep -Seconds ${pollSeconds}
+}
+if ($foreignWaitSeen) {
+  [Console]::Error.WriteLine("release-build: waited $([int]((Get-Date) - $foreignWaitStart).TotalSeconds) s for foreign cargo/rustc: $foreignWaitSeen")
+}
+`;
+}
+
+export function createLinuxBuildScript({ workspaceDir, plan, hostConfig, env = process.env }) {
   const signingKey = process.env.TAURI_SIGNING_PRIVATE_KEY;
   const signingPassword = process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
   const signingEnv = signingKey
@@ -739,6 +874,12 @@ export function createLinuxBuildScript({ workspaceDir, plan, hostConfig }) {
   const ffmpegPrelude = linuxFfmpegPrelude(
     hostConfig.root ? quoteSh(`${hostConfig.root}/ffmpeg-cache`) : `"$workspace/ffmpeg-cache"`,
   );
+  const waitSeconds = foreignBuildWaitMinutes(env) * 60;
+  const targetLock = cargoTargetLockPosix({
+    lockPath: hostConfig.root ? quoteSh(`${hostConfig.root}/cargo-target.lock`) : `"$workspace/cargo-target.lock"`,
+    capSeconds: waitSeconds,
+  });
+  const foreignWait = foreignBuildWaitPosix({ capSeconds: waitSeconds });
   const tauriBuild = `bun tauri build --bundles appimage,deb -c "$ffmpeg_overlay"`;
   const ffmpegBundleCheck = `deb_listing="$(dpkg-deb -c "${"${debs[0]}"}")"
 grep 'usr/lib/Ferryx/ffmpeg/libavcodec\\.so\\.' <<<"$deb_listing" >/dev/null
@@ -775,7 +916,7 @@ mkdir -p "$source_dir/src-tauri/vendor"
 cp -R "$ghostty_dir" "$source_dir/src-tauri/vendor/ghostty"
 node "$source_dir/scripts/sync-version.mjs" --tag ${quoteSh(plan.tag)}
 bun install --cwd "$source_dir/ui" --frozen-lockfile
-${ffmpegPrelude}mkdir "$out_dir"
+${targetLock}${foreignWait}${ffmpegPrelude}mkdir "$out_dir"
 ${targetDirCode}
 export SOURCE_DATE_EPOCH=${quoteSh(String(plan.sourceDateEpoch))}
 export NO_STRIP=true
@@ -911,7 +1052,15 @@ printf '%s\\n' '---BUILD_RESULT---' "{\\"node\\":\\"$(node --version | sed 's/^v
 `;
 }
 
-export function createWindowsBuildScript({ workspaceDir, plan, hostConfig, signingSecretFile = null }) {
+export function createWindowsBuildScript({ workspaceDir, plan, hostConfig, signingSecretFile = null, env = process.env }) {
+  const waitSeconds = foreignBuildWaitMinutes(env) * 60;
+  const targetLock = cargoTargetLockPowerShell({
+    lockPath: hostConfig.root
+      ? `Join-Path ${quotePowerShell(hostConfig.root)} 'cargo-target.lock'`
+      : `Join-Path $workspace 'cargo-target.lock'`,
+    capSeconds: waitSeconds,
+  });
+  const foreignWait = foreignBuildWaitPowerShell({ capSeconds: waitSeconds });
   const pathPrefix = hostConfig.path
     ? `$env:PATH = ${quotePowerShell(`${hostConfig.path};`)} + $env:PATH\n`
     : "";
@@ -1040,7 +1189,7 @@ Copy-Item -LiteralPath $ghosttyDir -Destination (Join-Path $sourceDir 'src-tauri
 node (Join-Path $sourceDir 'scripts/sync-version.mjs') --tag ${quotePowerShell(plan.tag)}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 bun install --cwd (Join-Path $sourceDir 'ui') --frozen-lockfile; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 bun (Join-Path $sourceDir 'scripts/fetch-mhc.mjs') --target x86_64-pc-windows-msvc --prune; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-${ffmpegPrelude}New-Item -ItemType Directory -Path $outDir | Out-Null
+${targetLock}${foreignWait}${ffmpegPrelude}New-Item -ItemType Directory -Path $outDir | Out-Null
 ${targetDirCode}
 $env:SOURCE_DATE_EPOCH = ${quotePowerShell(String(plan.sourceDateEpoch))}
 Push-Location $sourceDir
@@ -1102,6 +1251,7 @@ $versions = [ordered]@{ node = ((node --version) -replace '^v',''); bun = (bun -
 Write-Output '---BUILD_RESULT---'
 Write-Output ($versions | ConvertTo-Json -Compress)
 } finally {
+  if ($cargoTargetLock) { $cargoTargetLock.Dispose() }
   if ($signingSecretFile) { Remove-Item -LiteralPath $signingSecretFile -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
   Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
@@ -1788,9 +1938,19 @@ export function importMacosPrebuilt({ prebuiltDir, plan, isolatedSource, aarch64
  * The script `buildMacosOnRemoteHost` runs on the Darwin build host: it checks out the plan's
  * commit and ghostty pin from the uploaded bundles, compiles with scripts/release-macos-prebuilt.sh
  * (unsigned; it unsets every signing variable) and packs the output as `prebuilt.tar.gz`.
+ * The compile uses the host's persistent `<buildRoot>/cargo-target` and whatever rustc wrapper
+ * (sccache) the host configures, so a release reuses the previous release's outputs.
  */
-export function createMacosRemoteBuildScript({ remoteDir, plan, hostConfig }) {
+export function createMacosRemoteBuildScript({ remoteDir, plan, hostConfig, env = process.env }) {
   const pathPrefix = hostConfig.path ? `export PATH=${quoteSh(hostConfig.path)}:$PATH\n` : "";
+  const waitSeconds = foreignBuildWaitMinutes(env) * 60;
+  // Taken here, before the foreign-build wait, and handed to release-macos-prebuilt.sh, which
+  // recognizes its parent's lock: the target stays this release's until the archive is packed.
+  const targetLock = cargoTargetLockPosix({
+    lockPath: quoteSh(`${hostConfig.buildRoot}/cargo-target.lock`),
+    capSeconds: waitSeconds,
+  });
+  const foreignWait = foreignBuildWaitPosix({ capSeconds: waitSeconds });
   return `set -euo pipefail
 ${pathPrefix}workspace=${quoteSh(remoteDir)}
 source_dir="$workspace/source"
@@ -1803,7 +1963,7 @@ git -C "$source_dir/src-tauri/vendor/ghostty" checkout --quiet --detach ${quoteS
 actual_ghostty="$(git -C "$source_dir/src-tauri/vendor/ghostty" rev-parse HEAD)"
 expected_ghostty="$(sed -n 's/.*EXPECTED_GHOSTTY_SHA:.*"\\([0-9a-f]\\{40\\}\\)".*/\\1/p' "$source_dir/src-tauri/native_terminal/build_ghostty.rs")"
 test "$actual_ghostty" = "$expected_ghostty"
-cd "$source_dir"
+${targetLock}${foreignWait}cd "$source_dir"
 CARGO_TARGET_DIR=${quoteSh(`${hostConfig.buildRoot}/cargo-target`)} FERRYX_FFMPEG_CACHE=${quoteSh(`${hostConfig.buildRoot}/ffmpeg-cache`)} \\
   bash scripts/release-macos-prebuilt.sh ${quoteSh(plan.commitSha)} ${quoteSh(plan.tag)} ${quoteSh(String(plan.sourceDateEpoch))} "$workspace/prebuilt"
 COPYFILE_DISABLE=1 tar --no-xattrs -czf "$workspace/prebuilt.tar.gz" -C "$workspace/prebuilt" .
@@ -1817,7 +1977,11 @@ shasum -a 256 "$workspace/prebuilt.tar.gz" | awk '{print $1}'
  * unsigned outputs, in the layout importMacosPrebuilt takes. Only the plan's source and ghostty
  * bundles go to the build host and only unsigned bytes come back: the Developer ID identity,
  * notary profile and updater key never leave this Mac, which signs, notarizes and packages
- * afterwards. The remote workspace `<buildRoot>/<runId>` is removed when this returns or fails.
+ * afterwards. The remote workspace `<buildRoot>/<runId>` is removed when this returns or fails;
+ * the persistent `<buildRoot>/cargo-target` and FFmpeg cache are never touched.
+ *
+ * `relayHost` (FERRYX_MACOS_BUILD_RELAY) names a build host paired with the local Ferryx daemon:
+ * the same steps then run over release-relay.mjs instead of ssh/scp.
  */
 export async function buildMacosOnRemoteHost({
   hostConfig,
@@ -1830,8 +1994,10 @@ export async function buildMacosOnRemoteHost({
   logFile,
   sshCommand = process.env.FERRYX_SSH_COMMAND || "ssh",
   scpCommand = process.env.FERRYX_SCP_COMMAND || "scp",
+  relayHost = process.env.FERRYX_MACOS_BUILD_RELAY || null,
+  relay = { runRelayScript, uploadRelayFile, downloadRelayFile },
 }) {
-  const destination = hostConfig.buildSsh;
+  const destination = relayHost ?? hostConfig.buildSsh;
   const remoteDir = `${hostConfig.buildRoot}/${plan.runId}`;
   const sshOptions = [
     "-o", "BatchMode=yes",
@@ -1839,15 +2005,30 @@ export async function buildMacosOnRemoteHost({
     "-o", "ServerAliveInterval=15",
     "-o", "ServerAliveCountMax=6",
   ];
-  const remote = (script, options) =>
-    runProcess(sshCommand, [...sshOptions, destination, "bash", "-s"], { input: script, ...options });
+  const relayTarget = { ssh: relayHost };
+  const remote = relayHost
+    ? (script, options) => relay.runRelayScript(relayTarget, script, options)
+    : (script, options) =>
+        runProcess(sshCommand, [...sshOptions, destination, "bash", "-s"], { input: script, ...options });
+  const upload = relayHost
+    ? (path, name) =>
+        relay.uploadRelayFile(relayTarget, path, `${remoteDir}/${name}`, { timeoutMs: transferTimeoutMs })
+    : (path, name) =>
+        runProcess(scpCommand, [...sshOptions, "-q", path, `${destination}:${remoteDir}/${name}`], {
+          timeoutMs: transferTimeoutMs,
+        });
+  const download = relayHost
+    ? (name, to) =>
+        relay.downloadRelayFile(relayTarget, `${remoteDir}/${name}`, to, { timeoutMs: transferTimeoutMs })
+    : (name, to) =>
+        runProcess(scpCommand, [...sshOptions, "-q", `${destination}:${remoteDir}/${name}`, to], {
+          timeoutMs: transferTimeoutMs,
+        });
 
   await remote(`set -eu\nmkdir -p ${quoteSh(hostConfig.buildRoot)}\nmkdir ${quoteSh(remoteDir)}\n`, { timeoutMs: 30000 });
   try {
     for (const [path, name] of [[sourceBundlePath, "source.bundle"], [ghosttyBundlePath, "ghostty.bundle"]]) {
-      await runProcess(scpCommand, [...sshOptions, "-q", path, `${destination}:${remoteDir}/${name}`], {
-        timeoutMs: transferTimeoutMs,
-      });
+      await upload(path, name);
     }
     const result = await remote(createMacosRemoteBuildScript({ remoteDir, plan, hostConfig }), {
       timeoutMs: buildTimeoutMs,
@@ -1857,9 +2038,7 @@ export async function buildMacosOnRemoteHost({
     if (!expected) throw new Error(`macOS build on '${destination}' reported no prebuilt digest; see ${logFile}`);
 
     const archive = join(localDir, "prebuilt.tar.gz");
-    await runProcess(scpCommand, [...sshOptions, "-q", `${destination}:${remoteDir}/prebuilt.tar.gz`, archive], {
-      timeoutMs: transferTimeoutMs,
-    });
+    await download("prebuilt.tar.gz", archive);
     const hash = createHash("sha256");
     for await (const chunk of createReadStream(archive)) hash.update(chunk);
     const actual = hash.digest("hex");
@@ -2081,7 +2260,8 @@ export async function buildHost({
       // notarization and packaging -- exactly as below. The prebuilt receipt must name this plan's
       // commit, tag and version, so outputs of another source tree are refused.
       // `buildSsh` does the same with a Darwin build host reached over SSH: the compile runs there
-      // (buildMacosOnRemoteHost) and only its unsigned outputs come back.
+      // (buildMacosOnRemoteHost) and only its unsigned outputs come back. FERRYX_MACOS_BUILD_RELAY
+      // reaches that build host over the Ferryx relay instead, with the same buildRoot.
       let prebuiltDir = process.env.FERRYX_MACOS_PREBUILT ? resolve(process.env.FERRYX_MACOS_PREBUILT) : null;
       if (!prebuiltDir && hostConfig.buildSsh) {
         prebuiltDir = await buildMacosOnRemoteHost({

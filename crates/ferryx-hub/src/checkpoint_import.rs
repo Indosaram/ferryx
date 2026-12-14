@@ -264,25 +264,7 @@ fn unpack_with_limit(archive: &Path, staging: &Path, limit: u64) -> Result<Unpac
     let manifest = manifest.ok_or_else(|| invalid(format!("missing {ARCHIVE_MANIFEST}")))?;
     let manifest: CheckpointManifest =
         serde_json::from_slice(&manifest).map_err(|error| invalid(error.to_string()))?;
-    if manifest.format_version != CHECKPOINT_FORMAT_VERSION {
-        return Err(invalid(format!(
-            "unsupported format_version {}",
-            manifest.format_version
-        )));
-    }
-    if manifest
-        .supervisor_id
-        .as_ref()
-        .is_some_and(|id| id.len() != 36)
-    {
-        return Err(invalid("supervisor_id is not a uuid"));
-    }
-    if !safe_name(&manifest.memory_agent) {
-        return Err(invalid(format!(
-            "unsafe memory agent {:?}",
-            manifest.memory_agent
-        )));
-    }
+    validate_manifest(&manifest)?;
 
     if !has_db {
         return Err(invalid(format!("missing {ARCHIVE_DATABASE}")));
@@ -318,6 +300,31 @@ fn unpack_with_limit(archive: &Path, staging: &Path, limit: u64) -> Result<Unpac
         env,
         profile,
     })
+}
+
+/// The manifest facts this build must accept before anything is staged: its format version,
+/// a uuid supervisor id and a memory agent name that is a single path component.
+fn validate_manifest(manifest: &CheckpointManifest) -> Result<(), ImportError> {
+    if manifest.format_version != CHECKPOINT_FORMAT_VERSION {
+        return Err(invalid(format!(
+            "unsupported format_version {}",
+            manifest.format_version
+        )));
+    }
+    if manifest
+        .supervisor_id
+        .as_ref()
+        .is_some_and(|id| id.len() != 36)
+    {
+        return Err(invalid("supervisor_id is not a uuid"));
+    }
+    if !safe_name(&manifest.memory_agent) {
+        return Err(invalid(format!(
+            "unsafe memory agent {:?}",
+            manifest.memory_agent
+        )));
+    }
+    Ok(())
 }
 
 /// Refuses unless the target is fresh, archived, or holds the same supervisor.
@@ -707,16 +714,56 @@ struct ImportStatus<'a> {
     memory: &'a MemoryRestore,
 }
 
+/// What an imported checkpoint continues, which decides whether the provider gate applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportKind {
+    /// A move's hand-off: the holder's final checkpoint, published after its hub generation
+    /// stood down and recorded by the release that reserved the lease for this machine. It is
+    /// the supervisor's newest state, so nothing is rewound. The archive never carries a
+    /// provider conversation either (sessions start fresh, see [`unpack_with_limit`]), so there
+    /// is no conversation a rollback could put back in step: the provider gate does not apply.
+    Handoff,
+    /// Any other checkpoint (a forced takeover, an auto-promotion, a lapsed holder's last
+    /// report): it may be older than the state the supervisor last ran on, so it is a restore
+    /// and must pass the provider gate.
+    Restore,
+}
+
+/// The archive's manifest, read on the blocking pool; `None` when it has none or it does not
+/// parse.
+async fn peek(archive: &Path) -> Result<Option<CheckpointManifest>, ImportError> {
+    let archive = archive.to_owned();
+    Ok(tokio::task::spawn_blocking(move || crate::checkpoint::peek_manifest(&archive))
+        .await
+        .map_err(io::Error::other)??)
+}
+
+fn provider_gate(manifest: &CheckpointManifest) -> Result<(), ImportError> {
+    crate::checkpoint::refuse_unless_manifest_rollback(manifest)
+        .map_err(|refusal| ImportError::ProviderRollbackUnsupported { refusal })
+}
+
+/// Everything [`import_kind`] would refuse before it writes, checked without writing: the
+/// manifest this build must accept, the provider gate for a [`ImportKind::Restore`], and the
+/// target's supervisor identity. A move runs this on the holder's current checkpoint before
+/// it asks the holder to release, so a refusal leaves the holder running.
+pub async fn preflight(
+    archive: &Path,
+    target_hub_dir: &Path,
+    kind: ImportKind,
+) -> Result<(), ImportError> {
+    let manifest = peek(archive)
+        .await?
+        .ok_or_else(|| invalid(format!("missing or unreadable {ARCHIVE_MANIFEST}")))?;
+    validate_manifest(&manifest)?;
+    if kind == ImportKind::Restore {
+        provider_gate(&manifest)?;
+    }
+    check_identity(target_hub_dir, manifest.supervisor_id.as_deref()).await
+}
+
 /// Import a checkpoint archive written by [`crate::checkpoint::export`] into `target_hub_dir`,
-/// staging the database.
-///
-/// `paired` lists every machine paired with this one (its local host id and machine id).
-/// Nothing is live until the next hub open calls [`apply_staged_swap`]; any failure here
-/// rolls back the memory repo, the env file, the profile and the staged file.
-///
-/// The provider gate runs first, before the staging directory even has a name: a checkpoint
-/// whose provider cannot rewind its conversation is refused with
-/// [`CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED`] and the target tree is left byte-identical.
+/// staging the database: [`import_kind`] as an [`ImportKind::Restore`].
 pub async fn import(
     archive: &Path,
     target_hub_dir: &Path,
@@ -724,41 +771,40 @@ pub async fn import(
     paired: &[PairedHostMapping],
     options: ImportOptions,
 ) -> Result<ImportOutcome, ImportError> {
+    import_kind(archive, target_hub_dir, own_machine_id, paired, options, ImportKind::Restore).await
+}
+
+/// Import a checkpoint archive written by [`crate::checkpoint::export`] into `target_hub_dir`,
+/// staging the database.
+///
+/// `paired` lists every machine paired with this one (its local host id and machine id).
+/// Nothing is live until the next hub open calls [`apply_staged_swap`]; any failure here
+/// rolls back the memory repo, the env file, the profile and the staged file.
+///
+/// For a [`ImportKind::Restore`] the provider gate runs first, before the staging directory
+/// even has a name: a checkpoint whose provider cannot rewind its conversation is refused with
+/// [`CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED`] and the target tree is left byte-identical.
+pub async fn import_kind(
+    archive: &Path,
+    target_hub_dir: &Path,
+    own_machine_id: &str,
+    paired: &[PairedHostMapping],
+    options: ImportOptions,
+    kind: ImportKind,
+) -> Result<ImportOutcome, ImportError> {
     // Gate first: it only reads the archive's manifest, and it must run before the staging
     // directory is created below, so a refusal writes nothing at all.
-    refuse_unrestorable_provider(archive).await?;
+    if kind == ImportKind::Restore {
+        if let Some(manifest) = peek(archive).await? {
+            provider_gate(&manifest)?;
+        }
+    }
     let staging = target_hub_dir.join(format!(".checkpoint-staging-{}", uuid::Uuid::new_v4()));
     let result =
         import_staged(archive, target_hub_dir, own_machine_id, paired, options, &staging).await;
     let cleanup = staging.clone();
     let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(cleanup)).await;
     result
-}
-
-/// The provider gate of [`import`]: reads only `archive`'s manifest and writes nothing. Returns
-/// that manifest (`None` for an archive without one).
-async fn refuse_unrestorable_provider(archive: &Path) -> Result<Option<CheckpointManifest>, ImportError> {
-    let archive = archive.to_owned();
-    let manifest = tokio::task::spawn_blocking(move || crate::checkpoint::peek_manifest(&archive))
-        .await
-        .map_err(io::Error::other)??;
-    if let Some(manifest) = &manifest {
-        crate::checkpoint::refuse_unless_manifest_rollback(manifest)
-            .map_err(|refusal| ImportError::ProviderRollbackUnsupported { refusal })?;
-    }
-    Ok(manifest)
-}
-
-/// The refusals [`import`] would answer for `archive` that its manifest and the target's current
-/// supervisor already decide, without writing anything: the provider gate and, unless
-/// `target_hub_dir` is `None` (the caller replaces a hub of another identity), the identity check.
-/// A move runs this on a checkpoint of the live holder before the holder releases its lease.
-pub async fn preflight(archive: &Path, target_hub_dir: Option<&Path>) -> Result<(), ImportError> {
-    let manifest = refuse_unrestorable_provider(archive).await?;
-    match target_hub_dir {
-        Some(target) => check_identity(target, manifest.and_then(|manifest| manifest.supervisor_id).as_deref()).await,
-        None => Ok(()),
-    }
 }
 
 async fn import_staged(
@@ -1410,35 +1456,6 @@ mod tests {
         fs::remove_dir_all(&fx.root).unwrap();
     }
 
-    /// `preflight` answers the identity refusal `import` would, from the manifest and the
-    /// target's identity alone, and stages nothing; a caller that replaces the local supervisor
-    /// (no target) skips it, and a fresh target passes.
-    #[tokio::test]
-    async fn preflight_decides_the_identity_refusal_without_staging() {
-        let fx = fixture("preflight", &[("lane-a", G1, "local")], false).await;
-        let hub = fx.root.join("hub");
-        fs::create_dir_all(&hub).unwrap();
-        let pool = crate::storage::connect(&hub.join(LIVE_DB)).await.unwrap();
-        seed_identity(&pool, OTHER_SUP).await;
-        pool.close().await;
-
-        let error = preflight(&fx.archive, Some(&hub)).await.unwrap_err();
-        assert_eq!(error.code(), SUPERVISOR_IDENTITY_MISMATCH);
-        preflight(&fx.archive, None).await.expect("a replacing caller skips the identity check");
-        let fresh = fx.root.join("fresh");
-        preflight(&fx.archive, Some(&fresh)).await.expect("a fresh target holds no other supervisor");
-
-        assert!(!hub.join(INCOMING_DB).exists(), "nothing staged");
-        assert!(!fresh.exists(), "the fresh target was not created");
-        assert!(
-            !fs::read_dir(&hub)
-                .unwrap()
-                .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(".checkpoint-staging-")),
-            "no staging directory"
-        );
-        fs::remove_dir_all(&fx.root).unwrap();
-    }
-
     #[tokio::test]
     async fn a_target_holding_another_supervisor_is_refused_and_an_archived_one_is_fresh() {
         let fx = fixture("identity", &[("lane-a", G1, "local")], false).await;
@@ -2022,6 +2039,73 @@ mod tests {
             .expect("a legacy archive naming no provider still imports");
         assert_eq!(outcome.supervisor_id.as_deref(), Some(SUP));
         assert!(hub.join(INCOMING_DB).exists(), "the legacy archive is staged");
+        fs::remove_dir_all(&fx.root).unwrap();
+    }
+
+    /// A move's hand-off continues the holder's newest state, so the provider gate that refuses
+    /// the same archive as a restore does not apply: it is staged.
+    #[tokio::test]
+    async fn a_handoff_stages_a_checkpoint_whose_provider_declared_no_rollback() {
+        let fx = fixture_naming_provider(
+            "provider-handoff",
+            &[("lane-a", G1, "local")],
+            false,
+            Some(crate::checkpoint::ProviderCoordinates {
+                id: "omo".to_owned(),
+                rollback_conversation: false,
+            }),
+        )
+        .await;
+        let hub = fx.root.join("hub");
+        let target = || options(&fx.root, &hub, 1_800_000_000);
+
+        let refused = import(&fx.archive, &hub, "machine-a", &[], target()).await.unwrap_err();
+        assert_eq!(refused.code(), CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED);
+
+        let outcome = import_kind(&fx.archive, &hub, "machine-a", &[], target(), ImportKind::Handoff)
+            .await
+            .expect("a hand-off imports without conversation rollback");
+        assert_eq!(outcome.supervisor_id.as_deref(), Some(SUP));
+        assert!(hub.join(INCOMING_DB).exists(), "the hand-off is staged");
+        fs::remove_dir_all(&fx.root).unwrap();
+    }
+
+    /// The preflight refuses what the import would refuse (the provider gate for a restore, a
+    /// target holding another supervisor), passes a hand-off, and writes nothing either way.
+    #[tokio::test]
+    async fn the_preflight_refuses_what_the_import_would_and_writes_nothing() {
+        let fx = fixture_naming_provider(
+            "preflight",
+            &[("lane-a", G1, "local")],
+            false,
+            Some(crate::checkpoint::ProviderCoordinates {
+                id: "omo".to_owned(),
+                rollback_conversation: false,
+            }),
+        )
+        .await;
+        let fresh = fx.root.join("hub");
+
+        let error = preflight(&fx.archive, &fresh, ImportKind::Restore).await.unwrap_err();
+        assert_eq!(error.code(), CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED);
+        preflight(&fx.archive, &fresh, ImportKind::Handoff)
+            .await
+            .expect("a hand-off into a fresh hub passes");
+        assert!(!fresh.exists(), "the preflight wrote nothing");
+
+        let other = fx.root.join("hub-other");
+        fs::create_dir_all(&other).unwrap();
+        let pool = crate::storage::connect(&other.join(LIVE_DB)).await.unwrap();
+        seed_identity(&pool, OTHER_SUP).await;
+        pool.close().await;
+        let error = preflight(&fx.archive, &other, ImportKind::Handoff).await.unwrap_err();
+        assert_eq!(error.code(), SUPERVISOR_IDENTITY_MISMATCH);
+        assert!(!other.join(INCOMING_DB).exists(), "nothing staged");
+
+        let empty = fx.root.join("empty.tar.zst");
+        fs::write(&empty, build_archive(&[]).unwrap()).unwrap();
+        let error = preflight(&empty, &fresh, ImportKind::Handoff).await.unwrap_err();
+        assert_eq!(error.code(), "CHECKPOINT_MANIFEST_INVALID");
         fs::remove_dir_all(&fx.root).unwrap();
     }
 }

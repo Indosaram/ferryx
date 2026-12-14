@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::daemon::supervisor_lease_role::LEASE_CHECKPOINT_MISMATCH;
 use crate::remote::protocol::{SupervisorLeaseAck, SupervisorLeaseOutcome};
+pub use ferryx_hub::checkpoint_import::ImportKind;
 
 /// Directory under the remote data dir holding the checkpoints.
 pub const CHECKPOINT_DIR: &str = "supervisor-checkpoint";
@@ -541,19 +542,21 @@ pub trait MoveLease: Send + Sync {
     async fn query(&self) -> Option<SupervisorLeaseAck>;
     /// One acquire; true when this machine holds the lease afterwards.
     async fn acquire(&self, force: bool) -> bool;
+    /// A failed move gives the lease `previous` released to this machine back to it, recording
+    /// `checkpoint` (its final one), so it runs the supervisor again at once. True when the
+    /// relay released it reserved for `previous`.
+    async fn hand_back(&self, previous: &str, checkpoint: Option<&str>) -> bool;
 }
 
 /// Checkpoint import into this machine's hub (todo 7's staged import).
 #[async_trait::async_trait]
 pub trait MoveImport: Send + Sync {
-    /// The refusals a checkpoint of the live holder already decides (the provider gates, and the
-    /// identity check unless the owner replaces the local supervisor), run on `archive` without
-    /// writing anything. A move runs it before the holder releases its lease, so a refused move
-    /// leaves the holder running.
+    /// Checks, without writing, that `archive` (the holder's current checkpoint) would import
+    /// as a move's hand-off: a move asks this before the holder releases anything.
     async fn preflight(&self, archive: &Path) -> Result<(), MoveError>;
     /// Stages `archive` for the next hub open. Refusals keep their code
     /// (`SUPERVISOR_IDENTITY_MISMATCH` when this hub has its own different supervisor).
-    async fn import(&self, archive: &Path) -> Result<(), MoveError>;
+    async fn import(&self, archive: &Path, kind: ImportKind) -> Result<(), MoveError>;
     /// Drops a staged import that will not be used.
     async fn discard(&self);
 }
@@ -564,11 +567,12 @@ async fn import_local(
     store: &CheckpointStore,
     state: &CheckpointState,
     id: &str,
+    kind: ImportKind,
 ) -> Result<bool, MoveError> {
     if state.reflects(id) {
         return Ok(false);
     }
-    importer.import(&store.path_of(id)).await?;
+    importer.import(&store.path_of(id), kind).await?;
     state.set_own(id);
     Ok(true)
 }
@@ -597,10 +601,12 @@ async fn acquire_or_discard(
 
 /// Moves the supervisor to this machine. Returns whether it moved (false: already holder).
 ///
-/// Live holder: the refusals one of its checkpoints already decides run first
-/// ([`MoveImport::preflight`]), so a refused move leaves it holding; then it releases to this
-/// machine with a final checkpoint, which is pulled,
-/// imported, then acquired (the reservation grants `fence + 1` here). Holder unreachable:
+/// Live holder: its current checkpoint is checked first ([`MoveImport::preflight`]), so a
+/// checkpoint this machine would refuse leaves the holder running. Then it releases to this
+/// machine with a final checkpoint, which is pulled, imported as a hand-off, then acquired
+/// (the reservation grants `fence + 1` here). Any failure after the release hands the lease
+/// back to the holder ([`MoveLease::hand_back`]) rather than leaving the supervisor on no
+/// machine until the reservation lapses. Holder unreachable:
 /// only the relay's rule decides (expired + grace + this machine's checkpoint matching the
 /// recorded one); otherwise only an explicit `force` takes over. A free lease recording a
 /// checkpoint this machine does not have (a retried move after a release-to whose target
@@ -623,39 +629,34 @@ pub async fn move_here(
     match ack.outcome {
         SupervisorLeaseOutcome::Granted => Ok(false),
         SupervisorLeaseOutcome::Refused => {
-            // Every refusal a holder checkpoint already decides runs before the holder releases
-            // anything: refused after the release, no machine would run the supervisor until
-            // the reservation for this machine lapsed.
-            match holder_checkpoint(peer, store, state, &holder, ack.checkpoint_id.as_deref(), now).await {
-                Ok(Some(id)) => importer.preflight(&store.path_of(&id)).await?,
-                Ok(None) => {}
-                Err(error) if error.code == HOLDER_UNREACHABLE => {
-                    return Err(MoveError::standby(ack.holder_machine_id, ack.holder_label));
+            // A live lease on an unreachable holder: the relay keeps it; force cannot help.
+            let unreachable = |error: MoveError| {
+                if error.code == HOLDER_UNREACHABLE {
+                    MoveError::standby(ack.holder_machine_id.clone(), ack.holder_label.clone())
+                } else {
+                    error
                 }
-                Err(error) => return Err(error),
-            }
-            let final_checkpoint = match peer.release_to(&holder, &me).await {
-                Ok(id) => id,
-                // A live lease on an unreachable holder: the relay keeps it; force cannot help.
-                Err(error) if error.code == HOLDER_UNREACHABLE => {
-                    return Err(MoveError::standby(ack.holder_machine_id, ack.holder_label));
-                }
-                Err(error) => return Err(error),
             };
-            let mut imported = false;
-            if let Some(id) = final_checkpoint {
-                let (lookup, wanted) = (store.clone(), id.clone());
-                if tokio::task::spawn_blocking(move || lookup.find(&wanted).is_none()).await.unwrap_or(true) {
-                    let (served, bytes) = peer.fetch(&holder).await?;
-                    if served != id {
-                        return Err(MoveError::new(502, "CHECKPOINT_MISMATCH", "the holder served another checkpoint"));
-                    }
-                    let saved = save_blocking(store, &id, bytes, now).await?;
-                    state.set_local(Some(saved));
-                }
-                imported = import_local(importer, store, state, &id).await?;
+            let current = holder_checkpoint(peer, store, state, &holder, ack.checkpoint_id.as_deref(), now)
+                .await
+                .map_err(unreachable)?;
+            if let Some(current) = current {
+                importer.preflight(&store.path_of(&current)).await?;
             }
-            acquire_or_discard(lease, importer, state, imported, false).await
+            let final_checkpoint = peer.release_to(&holder, &me).await.map_err(unreachable)?;
+            match take_released(lease, peer, importer, store, state, &holder, final_checkpoint.as_deref(), now).await {
+                Ok(moved) => Ok(moved),
+                Err(mut error) => {
+                    let handed_back = lease.hand_back(&holder, final_checkpoint.as_deref()).await;
+                    if handed_back {
+                        tracing::warn!(code = %error.code, "supervisor move failed after the release; the lease went back to {holder}");
+                    } else {
+                        tracing::error!(code = %error.code, "supervisor move failed after the release and the lease could not be handed back to {holder}");
+                    }
+                    error.details.insert("handedBack".into(), serde_json::json!(handed_back));
+                    Err(error)
+                }
+            }
         }
         _ => {
             let mut local = state.local();
@@ -681,14 +682,16 @@ pub async fn move_here(
                 // a hub holding its own different supervisor is refused before the lease moves.
                 let mut imported = false;
                 if let Some(local) = local.as_ref().filter(|local| local.pulled) {
-                    imported = import_local(importer, store, state, &local.id).await?;
+                    imported = import_local(importer, store, state, &local.id, ImportKind::Restore).await?;
                 }
                 return acquire_or_discard(lease, importer, state, imported, true).await;
             }
+            // A free lease may be a lapsed holder's last report, older than what it ran on: the
+            // relay's ack does not tell a release from a lapse, so this stays a restore.
             let mut imported = false;
             if let (Some(id), Some(local)) = (&ack.checkpoint_id, &local) {
                 if local.pulled {
-                    imported = import_local(importer, store, state, id).await?;
+                    imported = import_local(importer, store, state, id, ImportKind::Restore).await?;
                 }
             }
             acquire_or_discard(lease, importer, state, imported, false).await
@@ -696,10 +699,9 @@ pub async fn move_here(
     }
 }
 
-/// A checkpoint of the live `holder` stored here, for [`MoveImport::preflight`]: the one the
-/// lease records when this machine already pulled it, else the holder's newest, fetched and
-/// stored as pulled (as a standby's replication does). `None` when the holder has published none
-/// yet: the final checkpoint it releases with is then judged by the import alone.
+/// The live holder's current checkpoint, stored here for the move's preflight: the one its
+/// lease records when this machine has it already, else its newest fetched now. `None` when
+/// the holder has published none yet (its release publishes the first).
 async fn holder_checkpoint(
     peer: &dyn MovePeer,
     store: &CheckpointStore,
@@ -709,19 +711,48 @@ async fn holder_checkpoint(
     now: u64,
 ) -> Result<Option<String>, MoveError> {
     if let Some(recorded) = recorded {
-        let (lookup, id) = (store.clone(), recorded.to_owned());
-        if tokio::task::spawn_blocking(move || lookup.find(&id).is_some()).await.unwrap_or(false) {
+        let (lookup, wanted) = (store.clone(), recorded.to_owned());
+        if tokio::task::spawn_blocking(move || lookup.find(&wanted).is_some()).await.unwrap_or(false) {
             return Ok(Some(recorded.to_owned()));
         }
     }
     let (id, bytes) = match peer.fetch(holder).await {
         Ok(fetched) => fetched,
-        Err(error) if error.code == "NOT_FOUND" => return Ok(None),
+        Err(error) if error.status == 404 => return Ok(None),
         Err(error) => return Err(error),
     };
     let saved = save_blocking(store, &id, bytes, now).await?;
     state.set_local(Some(saved));
     Ok(Some(id))
+}
+
+/// After the holder released to this machine: its final checkpoint is pulled (unless stored
+/// already), imported as a hand-off and the reserved lease acquired.
+#[allow(clippy::too_many_arguments)]
+async fn take_released(
+    lease: &dyn MoveLease,
+    peer: &dyn MovePeer,
+    importer: &dyn MoveImport,
+    store: &CheckpointStore,
+    state: &CheckpointState,
+    holder: &str,
+    final_checkpoint: Option<&str>,
+    now: u64,
+) -> Result<bool, MoveError> {
+    let mut imported = false;
+    if let Some(id) = final_checkpoint {
+        let (lookup, wanted) = (store.clone(), id.to_owned());
+        if tokio::task::spawn_blocking(move || lookup.find(&wanted).is_none()).await.unwrap_or(true) {
+            let (served, bytes) = peer.fetch(holder).await?;
+            if served != id {
+                return Err(MoveError::new(502, "CHECKPOINT_MISMATCH", "the holder served another checkpoint"));
+            }
+            let saved = save_blocking(store, id, bytes, now).await?;
+            state.set_local(Some(saved));
+        }
+        imported = import_local(importer, store, state, id, ImportKind::Handoff).await?;
+    }
+    acquire_or_discard(lease, importer, state, imported, false).await
 }
 
 /// The checkpoint `recorded` on a free lease, pulled from `holder` (the machine the row names)

@@ -475,6 +475,125 @@ async fn a_session_the_keeper_recovered_blocks_a_duplicate_requested_id() {
 }
 
 #[tokio::test]
+async fn a_close_names_its_target_by_the_issued_epoch_and_never_by_the_serving_one() {
+    // A target keeps the epoch it was issued under, while the daemon serving it after a rolling
+    // handover has another. `close_machine` compared the two and refused a live session as
+    // SESSION_EXPIRED, so the shell stayed alive and unregisterProject reported PROJECT_BUSY until
+    // someone typed `exit` into it. The serving epoch is no longer an input: a close with the
+    // issued epoch ends the session, and any other epoch is stale.
+    let (root, owner, request) = fixture().await;
+    let service = owner.session_service.clone();
+    let issued = target();
+    let successor = Epoch(issued.daemon_epoch.0 + 1);
+    let id = service
+        .spawn_machine(request, "device".into(), "digest".into(), issued.clone(), Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(())))
+        .await
+        .unwrap();
+    let pty = service.terminal_service.get_session(&id).unwrap();
+    let close = |request: &'static str, expected_epoch: Epoch| crate::daemon::session_service::MachineClose {
+        device: "device",
+        request,
+        digest: request,
+        id: &id,
+        expected_epoch,
+        check: Arc::new(|| Ok(())),
+    };
+
+    // A successor generation's epoch is stale for the target, and refused before any intent.
+    let stale = service.close_machine(close("close-stale", successor)).await;
+    assert_eq!(stale.unwrap_err(), "STALE_EPOCH");
+    assert!(service.workspace_service.journal.reconcile("device", "close-stale").unwrap().is_none());
+    assert!(matches!(pty.state(), PtySessionState::Running));
+
+    service
+        .close_machine(close("close-issued", issued.daemon_epoch))
+        .await
+        .expect("a close with the issued epoch ends the session");
+    assert!(pty.is_reaped(), "the close ended the process");
+    assert!(!service.terminal_service.list_sessions().contains(&id));
+    let record = service.workspace_service.journal.session(&id).unwrap().unwrap();
+    assert!(!record.session.running && record.exit.is_some(), "the journal records the exit");
+    let Operation::Completed { .. } = service.workspace_service.journal.reconcile("device", "close-issued").unwrap().unwrap().operation else {
+        panic!("the close is journaled as completed, not left pending or unknown");
+    };
+    drop(service);
+    drop(owner);
+    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
+    // A keeper-routed spawn (the macOS default) has no `PtySession`, and `close_machine` answered
+    // OPERATION_OUTCOME_UNKNOWN for it, so every relay run leaked its shell. Driven end to end with
+    // a real keeper: the close must settle as completed, inside the 10 s lifecycle bound, and only
+    // once the keeper has killed and reaped the shell.
+    let (root, owner, request) = fixture().await;
+    let service = owner.session_service.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let uid = unsafe { libc::getuid() };
+    let endpoint = ferryx_ptykeeper::endpoint::Endpoint::new(dir.path(), uid).expect("endpoint");
+    let listener = endpoint.bind().expect("bind the keeper socket");
+    let server = Arc::new(ferryx_ptykeeper::keeper::Keeper::with_default_budget("paired-close-test"));
+    let state = Arc::new(ferryx_ptykeeper::server::ServerState::new(server, uid));
+    std::thread::spawn(move || ferryx_ptykeeper::server::serve(listener, state, endpoint));
+    let store = crate::daemon::keeper_session::OwnershipStore::in_runtime_dir(dir.path());
+    store.set_keeper_enabled(true).expect("route new sessions to the keeper");
+    let keeper = Arc::new(crate::daemon::keeper_session::KeeperRuntime::new(
+        crate::daemon::keeper_session::KeeperSessionHost::new(dir.path()),
+        Arc::new(crate::daemon::keeper_session::KeeperOwnership::new(
+            store,
+            crate::daemon::keeper_session::CheckpointCadence::default(),
+        )),
+    ));
+    service.terminal_service.install_keeper(Arc::clone(&keeper));
+
+    let issued = target();
+    let id = service
+        .spawn_machine(request, "device".into(), "digest".into(), issued.clone(), Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(())))
+        .await
+        .expect("the keeper spawns the shell");
+    assert!(
+        service.terminal_service.keeper_serves(&id),
+        "the spawn must be keeper-routed for this case to mean anything"
+    );
+    assert!(service.terminal_service.get_session(&id).is_none(), "no direct PtySession backs it");
+    let pid = keeper.status(&id).expect("the keeper reports the session").pid;
+
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        service.close_machine(crate::daemon::session_service::MachineClose {
+            device: "device",
+            request: "close-keeper",
+            digest: "close-keeper",
+            id: &id,
+            expected_epoch: issued.daemon_epoch,
+            check: Arc::new(|| Ok(())),
+        }),
+    )
+    .await
+    .expect("close_machine settles")
+    .expect("a paired close of a keeper session succeeds");
+
+    assert!(!service.terminal_service.keeper_serves(&id), "the keeper no longer serves it");
+    assert!(keeper.status(&id).is_none());
+    let probe = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    assert_eq!(
+        (probe, std::io::Error::last_os_error().raw_os_error()),
+        (-1, Some(libc::ESRCH)),
+        "the shell (pid {pid}) is gone"
+    );
+    let record = service.workspace_service.journal.session(&id).unwrap().unwrap();
+    assert!(!record.session.running && record.exit.is_some(), "the journal records the exit");
+    let Operation::Completed { .. } = service.workspace_service.journal.reconcile("device", "close-keeper").unwrap().unwrap().operation else {
+        panic!("the close is journaled as completed, not left pending or unknown");
+    };
+    drop(service);
+    drop(owner);
+    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+}
+
+#[tokio::test]
 async fn queued_revocation_rechecks_before_journal_or_pty() {
     let (root, owner, request) = fixture().await;
     let service = owner.session_service.clone();
@@ -603,7 +722,7 @@ async fn dropped_http_reply_replays_original_process_and_controller_fences_close
         assert_eq!(service.terminal_service.get_session(&session.target.session_id).unwrap().pid(), original_pid);
         service.machine_controllers.lock().await.insert(session.target.session_id.clone(), "another-controller".into());
         let close_id = uuid::Uuid::new_v4().to_string();
-        assert_eq!(service.close_machine(crate::daemon::session_service::MachineClose { device: &device.id, request: &close_id, digest: "close", id: &session.target.session_id, expected_epoch: session.target.daemon_epoch, owner_epoch: session.target.daemon_epoch, check: Arc::new(|| Ok(())) }).await.unwrap_err(), "CONTROL_CONFLICT");
+        assert_eq!(service.close_machine(crate::daemon::session_service::MachineClose { device: &device.id, request: &close_id, digest: "close", id: &session.target.session_id, expected_epoch: session.target.daemon_epoch, check: Arc::new(|| Ok(())) }).await.unwrap_err(), "CONTROL_CONFLICT");
         assert!(service.workspace_service.journal.reconcile(&device.id, &close_id).unwrap().is_none());
         service.machine_controllers.lock().await.clear();
         eprintln!("A09 dropped actual HTTP reply: target={} original_pid={original_pid:?} same-PID-replay=true controller-conflict-before-intent=true", session.target.session_id);

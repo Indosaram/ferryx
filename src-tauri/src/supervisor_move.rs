@@ -11,7 +11,7 @@ use crate::paired_host::inventory::HostView;
 use crate::paired_host::secure_http::HttpResponse;
 use crate::paired_host::service::PairedHostService;
 use crate::remote::state::RemoteGatewayState;
-use crate::supervisor_checkpoint::{self as cp, MoveError};
+use crate::supervisor_checkpoint::{self as cp, ImportKind, MoveError};
 
 /// The daemon's paired-host inventory, installed with the lease client (the phone's move
 /// route has only the gateway state).
@@ -201,17 +201,17 @@ impl HubMoveImport {
 #[async_trait]
 impl cp::MoveImport for HubMoveImport {
     async fn preflight(&self, archive: &std::path::Path) -> Result<(), MoveError> {
-        refuse_unless_live_provider_rollback(archive)
-            .await
-            .map_err(|error| MoveError::new(409, &error.code, error.message))?;
-        // `--replace-local` archives a hub of another identity instead of refusing it.
-        let identity = (!self.replace_local).then_some(self.hub_dir.as_path());
-        ferryx_hub::checkpoint_import::preflight(archive, identity)
-            .await
-            .map_err(|error| MoveError::new(409, error.code(), error.to_string()))
+        match ferryx_hub::checkpoint_import::preflight(archive, &self.hub_dir, ImportKind::Handoff).await {
+            Ok(()) => Ok(()),
+            // The owner's `--replace-local` archives the local supervisor before the import.
+            Err(error) if self.replace_local && error.code() == ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH => {
+                Ok(())
+            }
+            Err(error) => Err(MoveError::new(409, error.code(), error.to_string())),
+        }
     }
 
-    async fn import(&self, archive: &std::path::Path) -> Result<(), MoveError> {
+    async fn import(&self, archive: &std::path::Path, kind: ImportKind) -> Result<(), MoveError> {
         let home = ferryx_hub::hub_env::home_dir()
             .ok_or_else(|| MoveError::new(500, "HOME_UNRESOLVED", "neither HOME nor USERPROFILE names a home directory"))?;
         let options = || ferryx_hub::checkpoint_import::ImportOptions {
@@ -221,7 +221,7 @@ impl cp::MoveImport for HubMoveImport {
             now_ts: crate::hub_runtime::unix_now() as i64,
             write_private: ferryx_hub::checkpoint_import::default_private_writer(),
         };
-        stage_import(archive, &self.hub_dir, &self.machine_id, &self.paired, self.replace_local, options)
+        stage_import(archive, &self.hub_dir, &self.machine_id, &self.paired, self.replace_local, kind, options)
             .await
             .map_err(|error| MoveError::new(409, &error.code, error.message))
     }
@@ -250,6 +250,7 @@ struct ReplaceError {
 /// evidence that a conversation can be rewound. A provider that *is* shipped still has to
 /// declare `rollbackConversation` for the restore to proceed, so today this refuses every
 /// restore: all 16 shipped manifests declare nothing, which is the correct value, not a gap.
+/// A move's hand-off ([`ImportKind::Handoff`]) is not a restore and does not run it.
 ///
 /// An archive naming no provider (every checkpoint written before the field existed) is not
 /// refused here: there is no provider to judge, and `format_version` guards the shape instead.
@@ -276,22 +277,26 @@ async fn refuse_unless_live_provider_rollback(archive: &std::path::Path) -> Resu
 /// refuses `SUPERVISOR_IDENTITY_MISMATCH`), that refusal stands unless `replace_local` (the
 /// owner's explicit `--replace-local`, plan todo 13): then the local database is first
 /// archived as `hub.sqlite.pre-lease-<ts>` (its open goals stay adoptable) and the import
-/// runs once more. A matching identity imports without an archive.
+/// runs once more. A matching identity imports without an archive. Only a
+/// [`ImportKind::Restore`] passes the provider gates.
 async fn stage_import(
     archive: &std::path::Path,
     hub_dir: &std::path::Path,
     machine_id: &str,
     paired: &[ferryx_hub::checkpoint::PairedHostMapping],
     replace_local: bool,
+    kind: ImportKind,
     options: impl Fn() -> ferryx_hub::checkpoint_import::ImportOptions,
 ) -> Result<(), ReplaceError> {
-    use ferryx_hub::checkpoint_import::import;
+    use ferryx_hub::checkpoint_import::import_kind as import;
     let failed = |error: ferryx_hub::checkpoint_import::ImportError| ReplaceError {
         code: error.code().to_owned(),
         message: error.to_string(),
     };
-    refuse_unless_live_provider_rollback(archive).await?;
-    let refused = match import(archive, hub_dir, machine_id, paired, options()).await {
+    if kind == ImportKind::Restore {
+        refuse_unless_live_provider_rollback(archive).await?;
+    }
+    let refused = match import(archive, hub_dir, machine_id, paired, options(), kind).await {
         Ok(_) => return Ok(()),
         Err(error) if replace_local && error.code() == ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH => error,
         Err(error) => return Err(failed(error)),
@@ -307,7 +312,7 @@ async fn stage_import(
         // Already archived (or no database): the import still refuses only for another reason.
         None => tracing::debug!(error = %refused, "the local supervisor was archived before"),
     }
-    import(archive, hub_dir, machine_id, paired, options()).await.map(|_| ()).map_err(failed)
+    import(archive, hub_dir, machine_id, paired, options(), kind).await.map(|_| ()).map_err(failed)
 }
 
 /// The lease client as a move drives it.
@@ -329,6 +334,10 @@ impl cp::MoveLease for HandleMoveLease {
     async fn acquire(&self, force: bool) -> bool {
         self.handle.acquire(force).await;
         self.handle.is_holder_now()
+    }
+
+    async fn hand_back(&self, previous: &str, checkpoint: Option<&str>) -> bool {
+        self.handle.hand_back(previous, checkpoint).await
     }
 }
 
@@ -411,7 +420,7 @@ async fn import_checkpoint(
     importer: &dyn cp::MoveImport,
     id: &str,
 ) -> Result<(), MoveError> {
-    cp::MoveImport::import(importer, &store.path_of(id)).await?;
+    cp::MoveImport::import(importer, &store.path_of(id), ImportKind::Restore).await?;
     state.set_own(id);
     tracing::info!(checkpoint = %id, "promotion imported the synced checkpoint");
     Ok(())
@@ -619,7 +628,7 @@ mod tests {
         let target = root.path().join("target");
         hub_with_owner(&target, "owner:u1").await.close().await;
 
-        stage_import(&exported, &target, "machine-b", &[], true, import_options(root.path(), &target)).await.unwrap();
+        stage_import(&exported, &target, "machine-b", &[], true, ImportKind::Handoff, import_options(root.path(), &target)).await.unwrap();
 
         assert!(target.join(format!("{}{NOW}", ferryx_hub::adoption::ARCHIVE_PREFIX)).is_file(), "archived first");
         assert!(target.join(ferryx_hub::checkpoint_import::INCOMING_DB).exists(), "the checkpoint is staged");
@@ -634,7 +643,7 @@ mod tests {
         let target = root.path().join("target");
         hub_with_owner(&target, "owner:u1").await.close().await;
 
-        let error = stage_import(&exported, &target, "machine-b", &[], false, import_options(root.path(), &target))
+        let error = stage_import(&exported, &target, "machine-b", &[], false, ImportKind::Handoff, import_options(root.path(), &target))
             .await
             .unwrap_err();
 
@@ -1092,23 +1101,62 @@ mod tests {
             ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED
         );
         assert!(!target.exists(), "the refusal wrote nothing");
+    }
 
-        // A move runs both halves up front, before the holder is asked to release: the same
-        // archive is refused there too, and nothing is written.
-        let importer = HubMoveImport {
+    /// Plan todo 12: a real export names `omo`, which declares no conversation rollback. As a
+    /// restore it is still refused; as a move's hand-off (the holder's final checkpoint) it
+    /// passes the preflight and is staged.
+    #[tokio::test]
+    async fn a_real_omo_export_moves_as_a_hand_off_and_is_still_refused_as_a_restore() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let pool = hub_with_owner(&source, "owner:u1").await;
+        let archive = root.path().join("checkpoint.tar.zst");
+        let mut request = ferryx_hub::checkpoint::ExportRequest::new(
+            source.clone(),
+            "machine-a".into(),
+            archive.clone(),
+            ferryx_hub::checkpoint_import::default_private_writer(),
+        );
+        request.provider = crate::supervisor_checkpoint::supervisor_conversation_provider();
+        ferryx_hub::checkpoint::export(&pool, &request).await.unwrap();
+        pool.close().await;
+        let target = root.path().join("target");
+
+        let error = stage_import(&archive, &target, "machine-b", &[], false, ImportKind::Restore, import_options(root.path(), &target))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED);
+        assert!(!target.exists(), "the refused restore wrote nothing");
+
+        let importer = HubMoveImport { hub_dir: target.clone(), machine_id: "machine-b".into(), paired: Vec::new(), replace_local: false };
+        cp::MoveImport::preflight(&importer, &archive).await.expect("the hand-off passes the move preflight");
+        stage_import(&archive, &target, "machine-b", &[], false, ImportKind::Handoff, import_options(root.path(), &target))
+            .await
+            .expect("the hand-off is staged");
+        assert!(target.join(ferryx_hub::checkpoint_import::INCOMING_DB).exists());
+    }
+
+    /// The move preflight refuses a hub holding another supervisor before the holder releases,
+    /// unless the owner's `--replace-local` will archive it; either way it writes nothing.
+    #[tokio::test]
+    async fn the_move_preflight_refuses_another_local_supervisor_unless_replace_local() {
+        let root = tempfile::tempdir().unwrap();
+        let exported = exported_checkpoint(root.path()).await;
+        let target = root.path().join("target");
+        hub_with_owner(&target, "owner:u1").await.close().await;
+        let move_into = |replace_local| HubMoveImport {
             hub_dir: target.clone(),
             machine_id: "machine-b".into(),
             paired: Vec::new(),
-            replace_local: false,
+            replace_local,
         };
-        let up_front = cp::MoveImport::preflight(&importer, &archive)
-            .await
-            .expect_err("a move refuses it before the release");
-        assert_eq!(
-            (up_front.status, up_front.code.as_str()),
-            (409, ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED)
-        );
-        assert!(!target.exists(), "the preflight wrote nothing");
+
+        let error = cp::MoveImport::preflight(&move_into(false), &exported).await.unwrap_err();
+        assert_eq!((error.status, error.code.as_str()), (409, ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH));
+        cp::MoveImport::preflight(&move_into(true), &exported).await.expect("--replace-local archives it first");
+        assert_eq!(archives(&target), 0, "the preflight archived nothing");
+        assert!(!target.join(ferryx_hub::checkpoint_import::INCOMING_DB).exists(), "nothing staged");
     }
 
     /// A `provider: null` archive - what every checkpoint written before this field had a writer
@@ -1146,6 +1194,7 @@ mod tests {
             "machine-b",
             &[],
             false,
+            ImportKind::Restore,
             || ferryx_hub::checkpoint_import::ImportOptions {
                 memory_root: root.path().join("memory-agents"),
                 env_file: target.join("env"),

@@ -87,6 +87,10 @@ struct Lease<'a> {
     me: &'static str,
     state: &'a CheckpointState,
     acquires: parking_lot::Mutex<Vec<bool>>,
+    /// Machines a hand-back named.
+    hand_backs: parking_lot::Mutex<Vec<String>>,
+    /// The relay never answers a hand-back.
+    hand_back_lost: bool,
 }
 
 #[async_trait::async_trait]
@@ -119,15 +123,26 @@ impl MoveLease for Lease<'_> {
             }
         }
     }
+
+    /// What the lease client sends: an unforced acquire of the reservation, then a release
+    /// reserved for `previous`.
+    async fn hand_back(&self, previous: &str, checkpoint: Option<&str>) -> bool {
+        self.hand_backs.lock().push(previous.to_owned());
+        if self.hand_back_lost {
+            return false;
+        }
+        let Ok(fence) = self.relay.acquire(self.me, checkpoint, false) else { return false };
+        self.relay.tx(|tx, now| lease::release_to(tx, USER, self.me, fence, now, checkpoint, previous)).unwrap()
+    }
 }
 
-/// The old holder A: on release-to it stops, publishes its final checkpoint (`archive` plus
-/// what changed since, so its id differs) and releases reserved for the target, as the holder
-/// endpoint does. Before that, a fetch serves the newest checkpoint it published. `reachable:
-/// false` is a holder that is gone.
+/// The old holder A: it serves its newest checkpoint; on release-to it stops, publishes a
+/// final checkpoint and releases reserved for the target, as the holder endpoint does.
+/// `reachable: false` is a holder that is gone.
 struct Holder<'a> {
     relay: &'a Relay,
     fence: u64,
+    /// The newest checkpoint it serves: `goals and lease`, then the final one once released.
     archive: parking_lot::Mutex<Vec<u8>>,
     reachable: bool,
     released_to: parking_lot::Mutex<Option<String>>,
@@ -136,7 +151,7 @@ struct Holder<'a> {
 }
 
 impl Holder<'_> {
-    /// The id of the newest checkpoint this holder published.
+    /// The id of the checkpoint it serves now.
     fn newest(&self) -> String {
         checkpoint_id_of(&self.archive.lock())
     }
@@ -149,7 +164,7 @@ impl MovePeer for Holder<'_> {
         if !self.reachable {
             return Err(MoveError::new(503, HOLDER_UNREACHABLE, "gone"));
         }
-        self.archive.lock().extend_from_slice(b" +final");
+        self.archive.lock().extend_from_slice(b" + final");
         let id = self.newest();
         let released = self
             .relay
@@ -177,31 +192,36 @@ impl MovePeer for Holder<'_> {
 
 #[derive(Default)]
 struct Importer {
+    imported: parking_lot::Mutex<Vec<(PathBuf, ImportKind)>>,
     preflighted: parking_lot::Mutex<Vec<PathBuf>>,
-    imported: parking_lot::Mutex<Vec<PathBuf>>,
     discarded: parking_lot::Mutex<u32>,
-    /// A refusal the preflight already decides.
-    refuse_up_front: Option<&'static str>,
     refuse: Option<&'static str>,
+    refuse_preflight: Option<&'static str>,
+}
+
+impl Importer {
+    fn imported(&self) -> Vec<PathBuf> {
+        self.imported.lock().iter().map(|(path, _)| path.clone()).collect()
+    }
 }
 
 #[async_trait::async_trait]
 impl MoveImport for Importer {
     async fn preflight(&self, archive: &Path) -> Result<(), MoveError> {
-        assert!(archive.exists(), "the preflight reads a stored checkpoint");
+        assert!(archive.exists(), "the preflight reads the stored checkpoint");
         self.preflighted.lock().push(archive.to_owned());
-        match self.refuse_up_front {
-            Some(code) => Err(MoveError::new(409, code, "refused up front")),
+        match self.refuse_preflight {
+            Some(code) => Err(MoveError::new(409, code, "refused")),
             None => Ok(()),
         }
     }
 
-    async fn import(&self, archive: &Path) -> Result<(), MoveError> {
+    async fn import(&self, archive: &Path, kind: ImportKind) -> Result<(), MoveError> {
         if let Some(code) = self.refuse {
             return Err(MoveError::new(409, code, "refused"));
         }
         assert!(archive.exists(), "the import reads the stored checkpoint");
-        self.imported.lock().push(archive.to_owned());
+        self.imported.lock().push((archive.to_owned(), kind));
         Ok(())
     }
 
@@ -222,7 +242,7 @@ fn holder<'a>(relay: &'a Relay, fence: u64, reachable: bool) -> Holder<'a> {
 }
 
 fn lease<'a>(relay: &'a Relay, state: &'a CheckpointState) -> Lease<'a> {
-    Lease { relay, me: B, state, acquires: Default::default() }
+    Lease { relay, me: B, state, acquires: Default::default(), hand_backs: Default::default(), hand_back_lost: false }
 }
 
 fn store() -> (tempfile::TempDir, CheckpointStore) {
@@ -248,16 +268,50 @@ async fn a_move_with_a_live_holder_transfers_the_checkpoint_and_the_lease() {
     assert_eq!(row.fence, fence + 1, "the target holds the next fence");
     let id = holder.newest();
     assert_eq!(row.checkpoint_id.as_deref(), Some(id.as_str()));
-    assert_eq!(*importer.imported.lock(), vec![store.path_of(&id)], "the final checkpoint was imported");
+    assert_eq!(
+        *importer.imported.lock(),
+        vec![(store.path_of(&id), ImportKind::Handoff)],
+        "the final checkpoint was imported as a hand-off"
+    );
+    assert_eq!(importer.preflighted.lock().len(), 1, "the holder's checkpoint was checked first");
     assert_eq!(*lease.acquires.lock(), vec![false], "never forced");
+    assert!(lease.hand_backs.lock().is_empty());
     // The old holder is a standby now: its renew is refused.
     let renew = relay.tx(|tx, now| lease::renew(tx, USER, A, fence, now, None));
     assert_eq!(renew.unwrap_err(), lease::LeaseError::NotHolder);
     assert_eq!(relay.query(A).outcome, SupervisorLeaseOutcome::Refused);
 }
 
+/// Plan todo 12: a checkpoint this machine would refuse (here the provider gate's code) is
+/// refused before the holder is asked to release: A keeps running the supervisor.
 #[tokio::test]
-async fn a_failed_import_leaves_the_reserved_lease_to_the_old_holder() {
+async fn a_checkpoint_the_target_would_refuse_is_refused_before_the_holder_releases() {
+    let relay = Relay::new();
+    let fence = relay.acquire(A, None, false).unwrap();
+    let (_dir, store) = store();
+    let state = CheckpointState::default();
+    let importer = Importer {
+        refuse_preflight: Some(ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED),
+        ..Default::default()
+    };
+    let (holder, lease) = (holder(&relay, fence, true), lease(&relay, &state));
+
+    let error = move_here(&lease, &holder, &importer, &store, &state, false, 1_000).await.unwrap_err();
+
+    assert_eq!(error.code, ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED);
+    assert_eq!(*importer.preflighted.lock(), vec![store.path_of(&holder.newest())]);
+    assert_eq!(*holder.released_to.lock(), None, "the holder was never asked to release");
+    let row = relay.row();
+    assert!(!row.released);
+    assert_eq!((row.holder_machine_id.as_str(), row.fence), (A, fence));
+    assert!(relay.tx(|tx, now| lease::renew(tx, USER, A, fence, now, None)).is_ok(), "A still holds");
+    assert!(importer.imported.lock().is_empty() && lease.acquires.lock().is_empty());
+}
+
+/// Plan todo 12: an import that fails after A released does not leave the lease reserved for
+/// B until the reservation lapses: B hands it back, and A can take it again at once.
+#[tokio::test]
+async fn a_failed_import_after_the_release_hands_the_lease_back_to_the_old_holder() {
     let relay = Relay::new();
     let fence = relay.acquire(A, None, false).unwrap();
     let (_dir, store) = store();
@@ -268,41 +322,18 @@ async fn a_failed_import_leaves_the_reserved_lease_to_the_old_holder() {
     let error = move_here(&lease, &holder, &importer, &store, &state, false, 1_000).await.unwrap_err();
 
     assert_eq!(error.code, ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH);
+    assert_eq!(error.details["handedBack"], true);
     assert!(lease.acquires.lock().is_empty(), "no acquire after a refused import");
-    // The reservation is live: A cannot take its own row back yet.
-    assert!(matches!(relay.acquire(A, None, false), Err(lease::LeaseError::Reserved { .. })));
-    // Once it lapses, the same-holder rule applies: A re-acquires its own row and the
-    // reservation is cleared.
-    relay.at(1_000 + lease::RESERVATION_SECS);
-    assert_eq!(relay.acquire(A, None, false), Ok(fence));
-    assert_eq!(relay.row().reserved_for, None);
-}
-
-/// QA scenario 6: a refusal a checkpoint of the live holder already decides (here its provider
-/// cannot roll back) is answered before the holder is asked to release anything, so the holder
-/// keeps its lease and runs on instead of leaving the account without a supervisor until the
-/// reservation lapses.
-#[tokio::test]
-async fn a_refusal_decided_up_front_leaves_the_live_holder_running() {
-    let relay = Relay::new();
-    let fence = relay.acquire(A, None, false).unwrap();
-    let (_dir, store) = store();
-    let state = CheckpointState::default();
-    let refused = ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED;
-    let importer = Importer { refuse_up_front: Some(refused), ..Default::default() };
-    let (holder, lease) = (holder(&relay, fence, true), lease(&relay, &state));
-    let published = holder.newest();
-
-    let error = move_here(&lease, &holder, &importer, &store, &state, false, 1_000).await.unwrap_err();
-
-    assert_eq!((error.status, error.code.as_str()), (409, refused));
-    assert_eq!(*importer.preflighted.lock(), vec![store.path_of(&published)], "judged on the holder's newest checkpoint");
-    assert!(holder.released_to.lock().is_none(), "the holder was never asked to release");
+    assert_eq!(*lease.hand_backs.lock(), vec![A.to_owned()]);
+    let final_checkpoint = holder.newest();
     let row = relay.row();
-    assert_eq!((row.holder_machine_id.as_str(), row.released, row.reserved_for.as_deref()), (A, false, None));
-    assert!(relay.tx(|tx, now| lease::renew(tx, USER, A, fence, now, None)).is_ok(), "A still holds its lease");
-    assert!(importer.imported.lock().is_empty());
-    assert!(lease.acquires.lock().is_empty());
+    assert!(row.released);
+    assert_eq!(row.reserved_for.as_deref(), Some(A), "reserved for the old holder now");
+    assert_eq!(row.checkpoint_id.as_deref(), Some(final_checkpoint.as_str()), "A's final checkpoint stays recorded");
+    // A takes it back inside what was B's reservation, presenting its final checkpoint.
+    let retaken = relay.acquire(A, Some(final_checkpoint.as_str()), false).unwrap();
+    assert_eq!(retaken, fence + 2);
+    assert_eq!(relay.row().holder_machine_id, A);
 }
 
 #[tokio::test]
@@ -344,7 +375,7 @@ async fn an_expired_holder_with_a_matching_checkpoint_is_taken_over_without_forc
 
     assert_eq!(moved, Ok(true));
     assert_eq!(*lease.acquires.lock(), vec![false]);
-    assert_eq!(*importer.imported.lock(), vec![store.path_of(&synced.id)]);
+    assert_eq!(importer.imported(), vec![store.path_of(&synced.id)]);
     assert_eq!(relay.row().holder_machine_id, B);
     assert_eq!(relay.row().fence, fence + 1);
 }
@@ -371,7 +402,8 @@ async fn a_stale_checkpoint_needs_force_and_names_what_is_lost() {
     let moved = move_here(&lease, &holder, &importer, &store, &state, true, 1_200).await;
     assert_eq!(moved, Ok(true));
     assert_eq!(*lease.acquires.lock(), vec![true]);
-    assert_eq!(*importer.imported.lock(), vec![store.path_of(&checkpoint_id_of(b"older"))]);
+    assert_eq!(importer.imported(), vec![store.path_of(&checkpoint_id_of(b"older"))]);
+    assert_eq!(importer.imported.lock()[0].1, ImportKind::Restore, "a forced takeover restores an older state");
     assert_eq!(relay.row().holder_machine_id, B);
 }
 
@@ -385,11 +417,13 @@ async fn a_retried_move_after_a_failed_fetch_pulls_the_final_checkpoint_from_the
     let fence = relay.acquire(A, None, false).unwrap();
     let (_dir, store) = store();
     let state = CheckpointState::default();
-    let (holder, lease, importer) = (holder(&relay, fence, true), lease(&relay, &state), Importer::default());
+    let importer = Importer::default();
+    let (holder, lease) = (holder(&relay, fence, true), Lease { hand_back_lost: true, ..lease(&relay, &state) });
     *holder.fetch_failures.lock() = 1;
 
     let error = move_here(&lease, &holder, &importer, &store, &state, false, 1_000).await.unwrap_err();
     assert_eq!(error.code, HOLDER_UNREACHABLE);
+    assert_eq!(error.details["handedBack"], false, "the relay never answered the hand-back");
     let id = holder.newest();
     let row = relay.row();
     assert!(row.released);
@@ -402,7 +436,7 @@ async fn a_retried_move_after_a_failed_fetch_pulls_the_final_checkpoint_from_the
 
     assert_eq!(moved, Ok(true));
     assert_eq!(*lease.acquires.lock(), vec![false], "never forced");
-    assert_eq!(*importer.imported.lock(), vec![store.path_of(&id)], "the final checkpoint was imported");
+    assert_eq!(importer.imported(), vec![store.path_of(&id)], "the final checkpoint was imported");
     assert!(store.find(&id).is_some_and(|stored| stored.pulled));
     let row = relay.row();
     assert_eq!((row.holder_machine_id.as_str(), row.fence), (B, fence + 1));
