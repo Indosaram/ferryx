@@ -7617,7 +7617,7 @@ impl DaemonServer {
                                     // authority and resumed; this candidate exits 0.
                                     tracing::warn!(%reason, ?decision, "Unconfirmed commit aborted; exiting 0");
                                     crate::daemon::handover_request::record_candidate_outcome(
-                                        &legacy_path,
+                                        legacy_path,
                                         if commit_refused_busy {
                                             super::handover::HANDOVER_BUSY
                                         } else {
@@ -7691,7 +7691,7 @@ impl DaemonServer {
                             tracing::warn!(%reason, expired_before_commit, "HandoverCandidate aborted before commit; predecessor resumed, exiting 0");
                             if let Some(expires_at) = handover_expires_at {
                                 crate::daemon::handover_request::record_candidate_outcome(
-                                    &legacy_path,
+                                    legacy_path,
                                     crate::daemon::handover_request::OUTCOME_ABORTED,
                                     expires_at,
                                 )
