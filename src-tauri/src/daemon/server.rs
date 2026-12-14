@@ -7097,6 +7097,9 @@ impl DaemonServer {
                 // The predecessor refused CommitHandover with its retryable busy outcome (its
                 // in-flight requests did not drain in time): the GUI that asked retries later.
                 let mut commit_refused_busy = false;
+                // Backend ids in the durable remote-session snapshot, read during the transfer;
+                // the post-commit session accounting credits them as restored, not lost.
+                let mut durable_remote: std::collections::HashSet<String> = std::collections::HashSet::new();
                 // The predecessor's authority descriptors, validated but not yet used. Dropping
                 // them only closes this process's copies: the predecessor keeps serving.
                 let mut received_authority: Option<crate::daemon::handover_socket::TransferredAuthority> = None;
@@ -7270,6 +7273,7 @@ impl DaemonServer {
                     });
                     let restorable =
                         handover_restorable_unexported(&listed, &exported, &durable);
+                    durable_remote = durable;
                     let listed_unique = listed
                         .iter()
                         .collect::<std::collections::HashSet<_>>()
@@ -7503,6 +7507,13 @@ impl DaemonServer {
                             commit_latency_ms,
                             "Handover committed after adopting the transferred sessions"
                         );
+                        crate::daemon::handover_request::record_session_accounting(
+                            legacy_path,
+                            listed.clone(),
+                            adopted_sessions.clone(),
+                            std::mem::take(&mut durable_remote),
+                        )
+                        .await;
                         // QA fault (adoption todo 15): Q03b's failure case kills every adopted
                         // child right after commit. Read only under local-split-qa + QA marker env.
                         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]

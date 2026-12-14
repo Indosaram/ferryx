@@ -439,6 +439,7 @@ impl DaemonServer {
             executable,
             crate::daemon::owner_admission::unix_now_ms(),
         );
+        let snapshot = self.handover_session_snapshot(&request).await;
         let runtime_dir = get_runtime_dir();
         let outcome = {
             let (runtime_dir, request) = (runtime_dir.clone(), request.clone());
@@ -446,6 +447,9 @@ impl DaemonServer {
             let test_starter = self.handover_manager.candidate_starter();
             crate::ipc::run_blocking(move || {
                 let start = || -> Result<CandidateStart, String> {
+                    // The before-list lands first, so a handover that dies anywhere after this
+                    // point still leaves the predecessor's session ids on disk.
+                    request_file::write_session_snapshot(&runtime_dir, &snapshot)?;
                     request_file::write_request(&runtime_dir, &request)?;
                     #[cfg(test)]
                     if let Some(starter) = test_starter {
@@ -483,6 +487,36 @@ impl DaemonServer {
                 failed(control::CODE_UPGRADE_REFUSED)
             }
         }
+    }
+
+    /// The predecessor's backend session ids for `request`'s generation, each tagged with the
+    /// component that holds it. Taken after prepare (no new spawn is admitted) and before the
+    /// successor's job starts.
+    #[cfg(unix)]
+    async fn handover_session_snapshot(
+        &self,
+        request: &crate::daemon::handover_request::HandoverRequest,
+    ) -> crate::daemon::handover_request::HandoverSessionSnapshot {
+        use crate::daemon::handover_request::{HandoverSessionSnapshot, SnapshotSessionKind};
+        let listed = self.session_router.list_sessions().await;
+        let terminals = &self.terminal_service;
+        let components = [
+            (SnapshotSessionKind::Local, terminals.pty_manager().list_sessions()),
+            (
+                SnapshotSessionKind::Keeper,
+                terminals.keeper().map(|keeper| keeper.owned_sessions()).unwrap_or_default(),
+            ),
+            (SnapshotSessionKind::Remote, terminals.remote().list()),
+            (SnapshotSessionKind::Paired, terminals.paired().list()),
+        ];
+        HandoverSessionSnapshot::new(
+            request.generation_key.clone(),
+            request.predecessor_pid,
+            request.predecessor_epoch,
+            crate::daemon::owner_admission::unix_now_ms(),
+            &listed,
+            &components,
+        )
     }
 
     /// Pre-commit rollback for a request no candidate acted on: removes the request, records the
