@@ -726,22 +726,39 @@ pub async fn import(
 ) -> Result<ImportOutcome, ImportError> {
     // Gate first: it only reads the archive's manifest, and it must run before the staging
     // directory is created below, so a refusal writes nothing at all.
-    {
-        let archive = archive.to_owned();
-        let manifest = tokio::task::spawn_blocking(move || crate::checkpoint::peek_manifest(&archive))
-            .await
-            .map_err(io::Error::other)??;
-        if let Some(manifest) = &manifest {
-            crate::checkpoint::refuse_unless_manifest_rollback(manifest)
-                .map_err(|refusal| ImportError::ProviderRollbackUnsupported { refusal })?;
-        }
-    }
+    refuse_unrestorable_provider(archive).await?;
     let staging = target_hub_dir.join(format!(".checkpoint-staging-{}", uuid::Uuid::new_v4()));
     let result =
         import_staged(archive, target_hub_dir, own_machine_id, paired, options, &staging).await;
     let cleanup = staging.clone();
     let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(cleanup)).await;
     result
+}
+
+/// The provider gate of [`import`]: reads only `archive`'s manifest and writes nothing. Returns
+/// that manifest (`None` for an archive without one).
+async fn refuse_unrestorable_provider(archive: &Path) -> Result<Option<CheckpointManifest>, ImportError> {
+    let archive = archive.to_owned();
+    let manifest = tokio::task::spawn_blocking(move || crate::checkpoint::peek_manifest(&archive))
+        .await
+        .map_err(io::Error::other)??;
+    if let Some(manifest) = &manifest {
+        crate::checkpoint::refuse_unless_manifest_rollback(manifest)
+            .map_err(|refusal| ImportError::ProviderRollbackUnsupported { refusal })?;
+    }
+    Ok(manifest)
+}
+
+/// The refusals [`import`] would answer for `archive` that its manifest and the target's current
+/// supervisor already decide, without writing anything: the provider gate and, unless
+/// `target_hub_dir` is `None` (the caller replaces a hub of another identity), the identity check.
+/// A move runs this on a checkpoint of the live holder before the holder releases its lease.
+pub async fn preflight(archive: &Path, target_hub_dir: Option<&Path>) -> Result<(), ImportError> {
+    let manifest = refuse_unrestorable_provider(archive).await?;
+    match target_hub_dir {
+        Some(target) => check_identity(target, manifest.and_then(|manifest| manifest.supervisor_id).as_deref()).await,
+        None => Ok(()),
+    }
 }
 
 async fn import_staged(
@@ -1390,6 +1407,35 @@ mod tests {
         assert_eq!(restored, ("ready".to_owned(), None));
         assert_eq!(host_of(&pool, "lanes", "key", "lane-c").await, "paired-c");
         pool.close().await;
+        fs::remove_dir_all(&fx.root).unwrap();
+    }
+
+    /// `preflight` answers the identity refusal `import` would, from the manifest and the
+    /// target's identity alone, and stages nothing; a caller that replaces the local supervisor
+    /// (no target) skips it, and a fresh target passes.
+    #[tokio::test]
+    async fn preflight_decides_the_identity_refusal_without_staging() {
+        let fx = fixture("preflight", &[("lane-a", G1, "local")], false).await;
+        let hub = fx.root.join("hub");
+        fs::create_dir_all(&hub).unwrap();
+        let pool = crate::storage::connect(&hub.join(LIVE_DB)).await.unwrap();
+        seed_identity(&pool, OTHER_SUP).await;
+        pool.close().await;
+
+        let error = preflight(&fx.archive, Some(&hub)).await.unwrap_err();
+        assert_eq!(error.code(), SUPERVISOR_IDENTITY_MISMATCH);
+        preflight(&fx.archive, None).await.expect("a replacing caller skips the identity check");
+        let fresh = fx.root.join("fresh");
+        preflight(&fx.archive, Some(&fresh)).await.expect("a fresh target holds no other supervisor");
+
+        assert!(!hub.join(INCOMING_DB).exists(), "nothing staged");
+        assert!(!fresh.exists(), "the fresh target was not created");
+        assert!(
+            !fs::read_dir(&hub)
+                .unwrap()
+                .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(".checkpoint-staging-")),
+            "no staging directory"
+        );
         fs::remove_dir_all(&fx.root).unwrap();
     }
 

@@ -546,6 +546,11 @@ pub trait MoveLease: Send + Sync {
 /// Checkpoint import into this machine's hub (todo 7's staged import).
 #[async_trait::async_trait]
 pub trait MoveImport: Send + Sync {
+    /// The refusals a checkpoint of the live holder already decides (the provider gates, and the
+    /// identity check unless the owner replaces the local supervisor), run on `archive` without
+    /// writing anything. A move runs it before the holder releases its lease, so a refused move
+    /// leaves the holder running.
+    async fn preflight(&self, archive: &Path) -> Result<(), MoveError>;
     /// Stages `archive` for the next hub open. Refusals keep their code
     /// (`SUPERVISOR_IDENTITY_MISMATCH` when this hub has its own different supervisor).
     async fn import(&self, archive: &Path) -> Result<(), MoveError>;
@@ -592,7 +597,9 @@ async fn acquire_or_discard(
 
 /// Moves the supervisor to this machine. Returns whether it moved (false: already holder).
 ///
-/// Live holder: it releases to this machine with a final checkpoint, which is pulled,
+/// Live holder: the refusals one of its checkpoints already decides run first
+/// ([`MoveImport::preflight`]), so a refused move leaves it holding; then it releases to this
+/// machine with a final checkpoint, which is pulled,
 /// imported, then acquired (the reservation grants `fence + 1` here). Holder unreachable:
 /// only the relay's rule decides (expired + grace + this machine's checkpoint matching the
 /// recorded one); otherwise only an explicit `force` takes over. A free lease recording a
@@ -616,6 +623,17 @@ pub async fn move_here(
     match ack.outcome {
         SupervisorLeaseOutcome::Granted => Ok(false),
         SupervisorLeaseOutcome::Refused => {
+            // Every refusal a holder checkpoint already decides runs before the holder releases
+            // anything: refused after the release, no machine would run the supervisor until
+            // the reservation for this machine lapsed.
+            match holder_checkpoint(peer, store, state, &holder, ack.checkpoint_id.as_deref(), now).await {
+                Ok(Some(id)) => importer.preflight(&store.path_of(&id)).await?,
+                Ok(None) => {}
+                Err(error) if error.code == HOLDER_UNREACHABLE => {
+                    return Err(MoveError::standby(ack.holder_machine_id, ack.holder_label));
+                }
+                Err(error) => return Err(error),
+            }
             let final_checkpoint = match peer.release_to(&holder, &me).await {
                 Ok(id) => id,
                 // A live lease on an unreachable holder: the relay keeps it; force cannot help.
@@ -676,6 +694,34 @@ pub async fn move_here(
             acquire_or_discard(lease, importer, state, imported, false).await
         }
     }
+}
+
+/// A checkpoint of the live `holder` stored here, for [`MoveImport::preflight`]: the one the
+/// lease records when this machine already pulled it, else the holder's newest, fetched and
+/// stored as pulled (as a standby's replication does). `None` when the holder has published none
+/// yet: the final checkpoint it releases with is then judged by the import alone.
+async fn holder_checkpoint(
+    peer: &dyn MovePeer,
+    store: &CheckpointStore,
+    state: &CheckpointState,
+    holder: &str,
+    recorded: Option<&str>,
+    now: u64,
+) -> Result<Option<String>, MoveError> {
+    if let Some(recorded) = recorded {
+        let (lookup, id) = (store.clone(), recorded.to_owned());
+        if tokio::task::spawn_blocking(move || lookup.find(&id).is_some()).await.unwrap_or(false) {
+            return Ok(Some(recorded.to_owned()));
+        }
+    }
+    let (id, bytes) = match peer.fetch(holder).await {
+        Ok(fetched) => fetched,
+        Err(error) if error.code == "NOT_FOUND" => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let saved = save_blocking(store, &id, bytes, now).await?;
+    state.set_local(Some(saved));
+    Ok(Some(id))
 }
 
 /// The checkpoint `recorded` on a free lease, pulled from `holder` (the machine the row names)

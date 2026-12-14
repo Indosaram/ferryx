@@ -200,6 +200,17 @@ impl HubMoveImport {
 
 #[async_trait]
 impl cp::MoveImport for HubMoveImport {
+    async fn preflight(&self, archive: &std::path::Path) -> Result<(), MoveError> {
+        refuse_unless_live_provider_rollback(archive)
+            .await
+            .map_err(|error| MoveError::new(409, &error.code, error.message))?;
+        // `--replace-local` archives a hub of another identity instead of refusing it.
+        let identity = (!self.replace_local).then_some(self.hub_dir.as_path());
+        ferryx_hub::checkpoint_import::preflight(archive, identity)
+            .await
+            .map_err(|error| MoveError::new(409, error.code(), error.to_string()))
+    }
+
     async fn import(&self, archive: &std::path::Path) -> Result<(), MoveError> {
         let home = ferryx_hub::hub_env::home_dir()
             .ok_or_else(|| MoveError::new(500, "HOME_UNRESOLVED", "neither HOME nor USERPROFILE names a home directory"))?;
@@ -1081,6 +1092,23 @@ mod tests {
             ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED
         );
         assert!(!target.exists(), "the refusal wrote nothing");
+
+        // A move runs both halves up front, before the holder is asked to release: the same
+        // archive is refused there too, and nothing is written.
+        let importer = HubMoveImport {
+            hub_dir: target.clone(),
+            machine_id: "machine-b".into(),
+            paired: Vec::new(),
+            replace_local: false,
+        };
+        let up_front = cp::MoveImport::preflight(&importer, &archive)
+            .await
+            .expect_err("a move refuses it before the release");
+        assert_eq!(
+            (up_front.status, up_front.code.as_str()),
+            (409, ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED)
+        );
+        assert!(!target.exists(), "the preflight wrote nothing");
     }
 
     /// A `provider: null` archive - what every checkpoint written before this field had a writer

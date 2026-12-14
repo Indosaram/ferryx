@@ -121,16 +121,25 @@ impl MoveLease for Lease<'_> {
     }
 }
 
-/// The old holder A: on release-to it stops, publishes `archive` and releases reserved for
-/// the target, as the holder endpoint does. `reachable: false` is a holder that is gone.
+/// The old holder A: on release-to it stops, publishes its final checkpoint (`archive` plus
+/// what changed since, so its id differs) and releases reserved for the target, as the holder
+/// endpoint does. Before that, a fetch serves the newest checkpoint it published. `reachable:
+/// false` is a holder that is gone.
 struct Holder<'a> {
     relay: &'a Relay,
     fence: u64,
-    archive: Vec<u8>,
+    archive: parking_lot::Mutex<Vec<u8>>,
     reachable: bool,
     released_to: parking_lot::Mutex<Option<String>>,
-    /// Fetches still to fail as unreachable before the holder serves again.
+    /// Fetches after the release still to fail as unreachable before the holder serves again.
     fetch_failures: parking_lot::Mutex<u32>,
+}
+
+impl Holder<'_> {
+    /// The id of the newest checkpoint this holder published.
+    fn newest(&self) -> String {
+        checkpoint_id_of(&self.archive.lock())
+    }
 }
 
 #[async_trait::async_trait]
@@ -140,7 +149,8 @@ impl MovePeer for Holder<'_> {
         if !self.reachable {
             return Err(MoveError::new(503, HOLDER_UNREACHABLE, "gone"));
         }
-        let id = checkpoint_id_of(&self.archive);
+        self.archive.lock().extend_from_slice(b" +final");
+        let id = self.newest();
         let released = self
             .relay
             .tx(|tx, now| lease::release_to(tx, USER, A, self.fence, now, Some(id.as_str()), target))
@@ -151,7 +161,7 @@ impl MovePeer for Holder<'_> {
     }
 
     async fn fetch(&self, _holder: &str) -> Result<(String, Vec<u8>), MoveError> {
-        let failing = {
+        let failing = self.released_to.lock().is_some() && {
             let mut failures = self.fetch_failures.lock();
             let failing = *failures > 0;
             *failures = failures.saturating_sub(1);
@@ -160,19 +170,32 @@ impl MovePeer for Holder<'_> {
         if !self.reachable || failing {
             return Err(MoveError::new(503, HOLDER_UNREACHABLE, "gone"));
         }
-        Ok((checkpoint_id_of(&self.archive), self.archive.clone()))
+        let archive = self.archive.lock().clone();
+        Ok((checkpoint_id_of(&archive), archive))
     }
 }
 
 #[derive(Default)]
 struct Importer {
+    preflighted: parking_lot::Mutex<Vec<PathBuf>>,
     imported: parking_lot::Mutex<Vec<PathBuf>>,
     discarded: parking_lot::Mutex<u32>,
+    /// A refusal the preflight already decides.
+    refuse_up_front: Option<&'static str>,
     refuse: Option<&'static str>,
 }
 
 #[async_trait::async_trait]
 impl MoveImport for Importer {
+    async fn preflight(&self, archive: &Path) -> Result<(), MoveError> {
+        assert!(archive.exists(), "the preflight reads a stored checkpoint");
+        self.preflighted.lock().push(archive.to_owned());
+        match self.refuse_up_front {
+            Some(code) => Err(MoveError::new(409, code, "refused up front")),
+            None => Ok(()),
+        }
+    }
+
     async fn import(&self, archive: &Path) -> Result<(), MoveError> {
         if let Some(code) = self.refuse {
             return Err(MoveError::new(409, code, "refused"));
@@ -191,7 +214,7 @@ fn holder<'a>(relay: &'a Relay, fence: u64, reachable: bool) -> Holder<'a> {
     Holder {
         relay,
         fence,
-        archive: b"goals and lease".to_vec(),
+        archive: parking_lot::Mutex::new(b"goals and lease".to_vec()),
         reachable,
         released_to: Default::default(),
         fetch_failures: Default::default(),
@@ -223,7 +246,7 @@ async fn a_move_with_a_live_holder_transfers_the_checkpoint_and_the_lease() {
     let row = relay.row();
     assert_eq!(row.holder_machine_id, B);
     assert_eq!(row.fence, fence + 1, "the target holds the next fence");
-    let id = checkpoint_id_of(&holder.archive);
+    let id = holder.newest();
     assert_eq!(row.checkpoint_id.as_deref(), Some(id.as_str()));
     assert_eq!(*importer.imported.lock(), vec![store.path_of(&id)], "the final checkpoint was imported");
     assert_eq!(*lease.acquires.lock(), vec![false], "never forced");
@@ -253,6 +276,33 @@ async fn a_failed_import_leaves_the_reserved_lease_to_the_old_holder() {
     relay.at(1_000 + lease::RESERVATION_SECS);
     assert_eq!(relay.acquire(A, None, false), Ok(fence));
     assert_eq!(relay.row().reserved_for, None);
+}
+
+/// QA scenario 6: a refusal a checkpoint of the live holder already decides (here its provider
+/// cannot roll back) is answered before the holder is asked to release anything, so the holder
+/// keeps its lease and runs on instead of leaving the account without a supervisor until the
+/// reservation lapses.
+#[tokio::test]
+async fn a_refusal_decided_up_front_leaves_the_live_holder_running() {
+    let relay = Relay::new();
+    let fence = relay.acquire(A, None, false).unwrap();
+    let (_dir, store) = store();
+    let state = CheckpointState::default();
+    let refused = ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED;
+    let importer = Importer { refuse_up_front: Some(refused), ..Default::default() };
+    let (holder, lease) = (holder(&relay, fence, true), lease(&relay, &state));
+    let published = holder.newest();
+
+    let error = move_here(&lease, &holder, &importer, &store, &state, false, 1_000).await.unwrap_err();
+
+    assert_eq!((error.status, error.code.as_str()), (409, refused));
+    assert_eq!(*importer.preflighted.lock(), vec![store.path_of(&published)], "judged on the holder's newest checkpoint");
+    assert!(holder.released_to.lock().is_none(), "the holder was never asked to release");
+    let row = relay.row();
+    assert_eq!((row.holder_machine_id.as_str(), row.released, row.reserved_for.as_deref()), (A, false, None));
+    assert!(relay.tx(|tx, now| lease::renew(tx, USER, A, fence, now, None)).is_ok(), "A still holds its lease");
+    assert!(importer.imported.lock().is_empty());
+    assert!(lease.acquires.lock().is_empty());
 }
 
 #[tokio::test]
@@ -340,7 +390,7 @@ async fn a_retried_move_after_a_failed_fetch_pulls_the_final_checkpoint_from_the
 
     let error = move_here(&lease, &holder, &importer, &store, &state, false, 1_000).await.unwrap_err();
     assert_eq!(error.code, HOLDER_UNREACHABLE);
-    let id = checkpoint_id_of(&holder.archive);
+    let id = holder.newest();
     let row = relay.row();
     assert!(row.released);
     assert_eq!(row.reserved_for.as_deref(), Some(B));
