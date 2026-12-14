@@ -96,6 +96,12 @@ impl SessionKind {
 }
 const PAIRING_CLAIM_LEASE_DURATION: Duration = Duration::from_secs(45);
 const MAX_MESSAGE_SIZE: usize = 64 * 1024;
+/// WebSocket read buffers. tungstenite allocates and zero-fills its read buffer once per
+/// socket (128 KiB by default) and keeps it for the socket's life, so on a relay holding
+/// mostly idle control and pooled data sockets it dominated resident memory. Larger messages
+/// still arrive whole: the buffer grows for a frame that needs it.
+const CONTROL_READ_BUFFER: usize = 16 * 1024;
+const SESSION_READ_BUFFER: usize = 32 * 1024;
 
 /// Interval on which the background reaper sweeps the session registry for
 /// entries that have exceeded [`SESSION_PAIRING_TIMEOUT`] without pairing.
@@ -2747,6 +2753,7 @@ async fn browser_socket(
     Ok(ws
         .max_message_size(max_size)
         .max_frame_size(max_size)
+        .read_buffer_size(SESSION_READ_BUFFER)
         .on_upgrade(move |browser| async move {
             // The bridge ends itself at the deadline with a close frame; the outer bound only
             // backstops that best-effort close.
@@ -4121,6 +4128,9 @@ async fn proxy_http(
     // that runs out afterwards is an upstream timeout rather than a pairing timeout.
     let attached = std::sync::atomic::AtomicBool::new(false);
     raw.extend(body);
+    // Shared by the pooled attempt and its fresh-channel replay; each WebSocket message is a
+    // slice of it rather than a copy.
+    let raw = Bytes::from(raw);
     let head = method == Method::HEAD;
     let max_response = if path
         .strip_prefix("/api/v1/")
@@ -4242,20 +4252,24 @@ enum RoundTripError {
 /// Returns the channel back when it can carry another request.
 async fn http_round_trip(
     mut socket: WebSocket,
-    raw: &[u8],
+    raw: &Bytes,
     head: bool,
     max_response: usize,
     // When set, an empty response after this long is `Unanswered` (the channel is presumed
     // dead before the host saw the request).
     first_response_timeout: Option<Duration>,
 ) -> Result<(Response, Option<WebSocket>), RoundTripError> {
-    for chunk in raw.chunks(MAX_MESSAGE_SIZE) {
+    let mut sent = 0;
+    while sent < raw.len() {
+        let end = (sent + MAX_MESSAGE_SIZE).min(raw.len());
         socket
-            .send(Message::Binary(chunk.to_vec().into()))
+            .send(Message::Binary(raw.slice(sent..end)))
             .await
             .map_err(|_| RoundTripError::Unanswered)?;
+        sent = end;
     }
     let mut response = Vec::new();
+    let mut progress = ResponseProgress::default();
     let lost = |response: &Vec<u8>| {
         if response.is_empty() {
             RoundTripError::Unanswered
@@ -4288,6 +4302,9 @@ async fn http_round_trip(
         if response.len() > max_response {
             return Err(RoundTripError::Failed(StatusCode::BAD_GATEWAY));
         }
+        if !eof && !progress.may_be_complete(&response, head) {
+            continue;
+        }
         if let Some(parsed) =
             parse_http_response_within(&response, head, eof, max_response)
                 .map_err(RoundTripError::Failed)?
@@ -4297,6 +4314,162 @@ async fn http_round_trip(
         }
         if eof {
             return Err(lost(&response));
+        }
+        progress.parse_always = true;
+    }
+}
+
+/// Tracks how far a buffered HTTP/1.1 response has been framed, so a response that arrives
+/// in many WebSocket messages is scanned once instead of re-parsed from its first byte on
+/// every message (quadratic in the response size).
+///
+/// It only decides when a full parse can succeed: `parse_http_response_within` stays the one
+/// parser, and anything this tracker does not understand is handed to it at once.
+#[derive(Default)]
+struct ResponseProgress {
+    /// Start of the header block being looked for, past any informational responses.
+    block: usize,
+    /// Offset the search for that block's end resumes from.
+    scanned: usize,
+    informational: usize,
+    body: Option<BodyProgress>,
+    /// Set once the parser disagreed with the tracker: every message is parsed from then on.
+    parse_always: bool,
+}
+
+#[derive(Clone, Copy)]
+enum BodyProgress {
+    /// The header block ends the response.
+    Done,
+    /// Complete once the buffer reaches this offset.
+    Until(usize),
+    /// Chunked; the next chunk-size line starts at this offset.
+    Chunk(usize),
+    /// Delimited by the channel closing.
+    Eof,
+}
+
+enum Framing {
+    Informational,
+    Empty,
+    Length(usize),
+    Chunked,
+    UntilEof,
+}
+
+fn find_from(raw: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    raw.get(from..)?
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|at| at + from)
+}
+
+/// How the response whose header block is `block` is delimited, or `None` when the parser
+/// should judge it (it rejects what this cannot classify).
+fn response_framing(block: &[u8], head: bool) -> Option<Framing> {
+    let text = std::str::from_utf8(block).ok()?;
+    let mut lines = text.split("\r\n");
+    let mut status_line = lines.next()?.split_whitespace();
+    status_line.next()?;
+    let status: u16 = status_line.next()?.parse().ok()?;
+    if status == 101 {
+        return None;
+    }
+    if (100..200).contains(&status) {
+        return Some(Framing::Informational);
+    }
+    if head || status == 204 || status == 304 {
+        return Some(Framing::Empty);
+    }
+    let mut chunked = false;
+    let mut length = None;
+    for line in lines {
+        let (name, value) = line.split_once(':')?;
+        let (name, value) = (name.trim(), value.trim());
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            if !value.eq_ignore_ascii_case("chunked") {
+                return None;
+            }
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("content-length") && length.is_none() {
+            length = Some(value.parse().ok()?);
+        }
+    }
+    Some(if chunked {
+        Framing::Chunked
+    } else if let Some(length) = length {
+        Framing::Length(length)
+    } else {
+        Framing::UntilEof
+    })
+}
+
+impl ResponseProgress {
+    /// False only while `raw` is provably not yet one complete response; true means a full
+    /// parse is worth running.
+    fn may_be_complete(&mut self, raw: &[u8], head: bool) -> bool {
+        if self.parse_always {
+            return true;
+        }
+        loop {
+            match self.body {
+                None => {
+                    let Some(at) = find_from(raw, self.scanned.max(self.block), b"\r\n\r\n") else {
+                        self.scanned = raw.len().saturating_sub(3).max(self.block);
+                        return false;
+                    };
+                    let end = at + 4;
+                    match response_framing(&raw[self.block..at], head) {
+                        Some(Framing::Informational) => {
+                            self.informational += 1;
+                            if self.informational > MAX_INFORMATIONAL_RESPONSES {
+                                return true;
+                            }
+                            self.block = end;
+                            self.scanned = end;
+                        }
+                        Some(Framing::Empty) => self.body = Some(BodyProgress::Done),
+                        Some(Framing::Length(length)) => match end.checked_add(length) {
+                            Some(until) => self.body = Some(BodyProgress::Until(until)),
+                            None => return true,
+                        },
+                        Some(Framing::Chunked) => self.body = Some(BodyProgress::Chunk(end)),
+                        Some(Framing::UntilEof) => self.body = Some(BodyProgress::Eof),
+                        None => return true,
+                    }
+                }
+                Some(BodyProgress::Done) => return true,
+                Some(BodyProgress::Until(until)) => return raw.len() >= until,
+                Some(BodyProgress::Eof) => return false,
+                Some(BodyProgress::Chunk(mut at)) => loop {
+                    let Some(line) = find_from(raw, at, b"\r\n") else {
+                        self.body = Some(BodyProgress::Chunk(at));
+                        return false;
+                    };
+                    let Some(size) = std::str::from_utf8(&raw[at..line])
+                        .ok()
+                        .and_then(|line| line.split(';').next())
+                        .and_then(|size| usize::from_str_radix(size, 16).ok())
+                    else {
+                        return true;
+                    };
+                    let data = line + 2;
+                    if size == 0 {
+                        // The last chunk is followed by optional trailers and an empty line.
+                        self.body = Some(BodyProgress::Chunk(at));
+                        return raw[data..].starts_with(b"\r\n")
+                            || find_from(raw, data, b"\r\n\r\n").is_some();
+                    }
+                    let Some(next) = data.checked_add(size).and_then(|end| end.checked_add(2)) else {
+                        return true;
+                    };
+                    if raw.len() < next {
+                        self.body = Some(BodyProgress::Chunk(at));
+                        return false;
+                    }
+                    at = next;
+                },
+            }
         }
     }
 }
@@ -5288,6 +5461,7 @@ async fn control_handler(
     Ok(ws
         .max_message_size(MAX_MESSAGE_SIZE)
         .max_frame_size(MAX_MESSAGE_SIZE)
+        .read_buffer_size(CONTROL_READ_BUFFER)
         .on_upgrade(move |socket| {
             authenticate_control_socket(socket, state, token, machine_id, ip)
         }))
@@ -5729,6 +5903,7 @@ fn upgrade_half(
     Ok(ws
         .max_message_size(MAX_MESSAGE_SIZE)
         .max_frame_size(MAX_MESSAGE_SIZE)
+        .read_buffer_size(SESSION_READ_BUFFER)
         .on_upgrade(move |socket| handle_half_socket(socket, guard, outcome, kind, lifetime)))
 }
 
@@ -7251,6 +7426,38 @@ mod tests {
         assert!(!response_is_reusable(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", false));
         assert!(!response_is_reusable(b"HTTP/1.1 200 OK\r\n\r\nbody", false));
         assert!(!response_is_reusable(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra", false));
+    }
+
+    /// Fed one byte at a time, the framing tracker must never hold back a response the parser
+    /// already accepts, or a round trip would wait for bytes that never come.
+    #[test]
+    fn response_progress_never_withholds_a_complete_response() {
+        let cases: &[(&[u8], bool)] = &[
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", false),
+            (b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", true),
+            (b"HTTP/1.1 204 No Content\r\n\r\n", false),
+            (b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", false),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nContent-Length: 3\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nzz", false),
+            (b"HTTP/1.1 101 Switching Protocols\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n", false),
+        ];
+        for &(response, head) in cases {
+            let mut progress = ResponseProgress::default();
+            for end in 1..=response.len() {
+                let prefix = &response[..end];
+                let parsed = parse_http_response_within(prefix, head, false, MAX_HTTP_SIZE);
+                let ready = progress.may_be_complete(prefix, head);
+                if !matches!(parsed, Ok(None)) {
+                    assert!(ready, "withheld {:?} at {end}", String::from_utf8_lossy(response));
+                }
+            }
+        }
+        // A body delimited by the channel closing is never complete before the close.
+        let mut progress = ResponseProgress::default();
+        assert!(!progress.may_be_complete(b"HTTP/1.1 200 OK\r\n\r\nbody", false));
     }
 
     /// A relay that still serves the legacy plaintext proxy, for tests exercising it.

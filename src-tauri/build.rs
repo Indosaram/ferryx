@@ -74,7 +74,12 @@ fn main() {
         .unwrap_or_else(|| manifest_dir.clone());
 
     let profile = std::env::var("PROFILE").unwrap_or_default();
-    let is_release = profile == "release"
+    // The helper gate guards what the desktop bundle ships. The relay/account server build
+    // (`--no-default-features --features server`) bundles no helpers, so it must not be
+    // refused a release profile over them.
+    let server_only = std::env::var_os("CARGO_FEATURE_SERVER").is_some()
+        && std::env::var_os("CARGO_FEATURE_DESKTOP").is_none();
+    let is_release = (profile == "release" && !server_only)
         || std::env::var("FERRYX_ENFORCE_HELPER_GATE").as_deref() == Ok("1");
 
     if is_release {
