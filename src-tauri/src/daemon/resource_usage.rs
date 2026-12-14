@@ -1021,7 +1021,7 @@ mod platform {
     use windows_sys::Win32::System::Threading::{GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     pub(super) fn physical_memory() -> Option<u64> {
-        memory().total_bytes
+        memory().0.total_bytes
     }
 
     pub(super) fn admission(disk_path: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
