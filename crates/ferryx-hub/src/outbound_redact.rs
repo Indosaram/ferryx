@@ -51,9 +51,8 @@ static ENV_SECRETS: LazyLock<Regex> = LazyLock::new(|| {
 static COOKIE_HEADER: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?i)\b((?:set-)?cookie\s*:\s*)[^\n]+"));
 /// Session cookies outside a header (`d=xoxd-…; d-s=…`, `sessionid=…`).
-static SESSION_COOKIES: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"(?i)(^|[\s;,])((?:d|d-s|sid|[a-z_]*session[a-z_]*)=)([^;\s&,]{12,})")
-});
+static SESSION_COOKIES: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"(?i)(^|[\s;,])((?:d|d-s|sid|[a-z_]*session[a-z_]*)=)([^;\s&,]{12,})"));
 /// Secret-bearing URL query parameters.
 static URL_PARAMS: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
@@ -74,9 +73,8 @@ static MOBILE: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?:\+82[- ]?|0)1[016789][- ]?[0-9]{3,4}[- ]?[0-9]{4}"));
 /// A candidate code: 4-8 digits, or the `123-456` form a code is often shown in.
 static CODE_DIGITS: LazyLock<Regex> = LazyLock::new(|| regex(r"[0-9]{3}-[0-9]{3}|[0-9]{4,8}"));
-static CODE_LABELS: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"(?i)code|코드|인증|otp|verification|verify|보안|passcode")
-});
+static CODE_LABELS: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"(?i)code|코드|인증|otp|verification|verify|보안|passcode"));
 
 /// [`redact`] with the owner's literals read from [`PII_LITERALS_ENV`].
 pub fn redact(text: &str) -> String {
@@ -88,21 +86,35 @@ pub fn redact(text: &str) -> String {
 /// comma-separated `literals`.
 pub fn redact_with(text: &str, literals: &str) -> String {
     let mut out = text.to_owned();
-    for literal in literals.split(',').map(str::trim).filter(|literal| !literal.is_empty()) {
+    for literal in literals
+        .split(',')
+        .map(str::trim)
+        .filter(|literal| !literal.is_empty())
+    {
         out = out.replace(literal, REDACTED);
     }
-    out = COOKIE_HEADER.replace_all(&out, format!("${{1}}{REDACTED}")).into_owned();
+    out = COOKIE_HEADER
+        .replace_all(&out, format!("${{1}}{REDACTED}"))
+        .into_owned();
     out = SESSION_COOKIES
         .replace_all(&out, format!("${{1}}${{2}}{REDACTED}"))
         .into_owned();
-    out = BEARER.replace_all(&out, format!("${{1}}{REDACTED}")).into_owned();
+    out = BEARER
+        .replace_all(&out, format!("${{1}}{REDACTED}"))
+        .into_owned();
     out = TOKENS.replace_all(&out, REDACTED).into_owned();
-    out = ENV_SECRETS.replace_all(&out, format!("${{1}}{REDACTED}")).into_owned();
-    out = URL_PARAMS.replace_all(&out, format!("${{1}}{REDACTED}")).into_owned();
+    out = ENV_SECRETS
+        .replace_all(&out, format!("${{1}}{REDACTED}"))
+        .into_owned();
+    out = URL_PARAMS
+        .replace_all(&out, format!("${{1}}{REDACTED}"))
+        .into_owned();
     out = PASSWORDS
         .replace_all(&out, |caps: &Captures| {
             let value = &caps[3];
-            if value.chars().any(|c| c.is_ascii_digit() || c.is_ascii_punctuation())
+            if value
+                .chars()
+                .any(|c| c.is_ascii_digit() || c.is_ascii_punctuation())
                 && value != REDACTED
             {
                 format!("{}{}{REDACTED}", &caps[1], &caps[2])
@@ -117,7 +129,11 @@ pub fn redact_with(text: &str, literals: &str) -> String {
 
 /// Replaces matches of `pattern` that stand alone as a number (not part of a longer number,
 /// a word, a date, a time, a decimal or an amount) and that `keep` accepts.
-fn replace_bounded(text: &str, pattern: &Regex, keep: impl Fn(&str, std::ops::Range<usize>) -> bool) -> String {
+fn replace_bounded(
+    text: &str,
+    pattern: &Regex,
+    keep: impl Fn(&str, std::ops::Range<usize>) -> bool,
+) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for found in pattern.find_iter(text) {
@@ -144,7 +160,9 @@ fn standalone_number(text: &str, range: std::ops::Range<usize>) -> bool {
     };
     let ok_after = match after.next() {
         None => true,
-        Some(c) if c.is_ascii_alphanumeric() || "년월일시분초원개건명회%_".contains(c) => false,
+        Some(c) if c.is_ascii_alphanumeric() || "년월일시분초원개건명회%_".contains(c) => {
+            false
+        }
         Some(c) if joins_number(c) => !after.next().is_some_and(|c| c.is_ascii_digit()),
         Some(_) => true,
     };
@@ -154,7 +172,11 @@ fn standalone_number(text: &str, range: std::ops::Range<usize>) -> bool {
 /// A code label within [`CODE_LABEL_REACH`] characters before or after the digits.
 fn near_code_label(text: &str, range: std::ops::Range<usize>) -> bool {
     let before: String = {
-        let chars: Vec<char> = text[..range.start].chars().rev().take(CODE_LABEL_REACH).collect();
+        let chars: Vec<char> = text[..range.start]
+            .chars()
+            .rev()
+            .take(CODE_LABEL_REACH)
+            .collect();
         chars.into_iter().rev().collect()
     };
     let after: String = text[range.end..].chars().take(CODE_LABEL_REACH).collect();
@@ -196,8 +218,14 @@ mod tests {
     fn verification_codes_next_to_a_label_are_masked() {
         for (raw, want) in [
             ("Slack 확인 코드 169399", "Slack 확인 코드 [redacted]"),
-            ("인증번호 [123456]를 입력하세요", "인증번호 [[redacted]]를 입력하세요"),
-            ("Your verification code is 4821", "Your verification code is [redacted]"),
+            (
+                "인증번호 [123456]를 입력하세요",
+                "인증번호 [[redacted]]를 입력하세요",
+            ),
+            (
+                "Your verification code is 4821",
+                "Your verification code is [redacted]",
+            ),
             ("169399 is your Slack code", "[redacted] is your Slack code"),
             ("Atlassian 코드: 169-399", "Atlassian 코드: [redacted]"),
             ("보안코드:83920111", "보안코드:[redacted]"),
@@ -210,9 +238,15 @@ mod tests {
     #[test]
     fn passwords_keep_their_label() {
         assert_eq!(masked("임시비밀번호 3786349"), "임시비밀번호 [redacted]");
-        assert_eq!(masked("임시비밀번호는 3786349입니다"), "임시비밀번호는 [redacted]입니다");
+        assert_eq!(
+            masked("임시비밀번호는 3786349입니다"),
+            "임시비밀번호는 [redacted]입니다"
+        );
         assert_eq!(masked("password: sgq3Lap!v"), "password: [redacted]");
-        assert_eq!(masked("공용 비밀번호 Kr2fBGE7x"), "공용 비밀번호 [redacted]");
+        assert_eq!(
+            masked("공용 비밀번호 Kr2fBGE7x"),
+            "공용 비밀번호 [redacted]"
+        );
         assert_eq!(masked("Passcode = hunter2"), "Passcode = [redacted]");
     }
 
@@ -222,9 +256,18 @@ mod tests {
             masked("FERRYX_MACHINE_TOKEN=abc123def456 ferryx-cli run"),
             "FERRYX_MACHINE_TOKEN=[redacted] ferryx-cli run"
         );
-        assert_eq!(masked("export OPENAI_API_KEY='sk-xyz'"), "export OPENAI_API_KEY=[redacted]");
-        assert_eq!(masked("STRIPE_SECRET=\"whsec abc\""), "STRIPE_SECRET=[redacted]");
-        assert_eq!(masked("Authorization: Bearer eyJhbGciOi.x"), "Authorization: Bearer [redacted]");
+        assert_eq!(
+            masked("export OPENAI_API_KEY='sk-xyz'"),
+            "export OPENAI_API_KEY=[redacted]"
+        );
+        assert_eq!(
+            masked("STRIPE_SECRET=\"whsec abc\""),
+            "STRIPE_SECRET=[redacted]"
+        );
+        assert_eq!(
+            masked("Authorization: Bearer eyJhbGciOi.x"),
+            "Authorization: Bearer [redacted]"
+        );
         for token in [
             "xoxb-1234567890-abcdefgh",
             "xoxd-AbCdEf123456789",
@@ -235,7 +278,11 @@ mod tests {
             "glpat-abcdefghij12345",
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLXZhbHVl",
         ] {
-            assert_eq!(masked(&format!("값: {token} 끝")), "값: [redacted] 끝", "{token}");
+            assert_eq!(
+                masked(&format!("값: {token} 끝")),
+                "값: [redacted] 끝",
+                "{token}"
+            );
         }
     }
 
@@ -266,7 +313,10 @@ mod tests {
         assert_eq!(masked("tel 01012345678"), "tel [redacted]");
         assert_eq!(masked("+82 10-1234-5678"), "[redacted]");
         assert_eq!(
-            redact_with("배송지 서울시 강남구 테헤란로 1 · 생일 1990-01-02", " 서울시 강남구 테헤란로 1 ,1990-01-02,"),
+            redact_with(
+                "배송지 서울시 강남구 테헤란로 1 · 생일 1990-01-02",
+                " 서울시 강남구 테헤란로 1 ,1990-01-02,"
+            ),
             "배송지 [redacted] · 생일 [redacted]"
         );
     }
@@ -297,7 +347,10 @@ mod tests {
         let raw = "Slack 확인 코드 169399, 임시비밀번호 3786349, FERRYX_MACHINE_TOKEN=abc, \
                    https://x.y/?token=t&code=1, 010-1234-5678, Bearer abcdefghijk, Cookie: a=b";
         let once = masked(raw);
-        assert!(!once.contains("169399") && !once.contains("3786349") && !once.contains("5678"), "{once}");
+        assert!(
+            !once.contains("169399") && !once.contains("3786349") && !once.contains("5678"),
+            "{once}"
+        );
         assert_eq!(masked(&once), once);
     }
 
@@ -327,7 +380,10 @@ mod tests {
 
         /// The `text` and `blocks` of every post and edit the mock Slack received.
         fn posted_texts(calls: &mock::Calls) -> Vec<String> {
-            calls.lock().unwrap().iter()
+            calls
+                .lock()
+                .unwrap()
+                .iter()
                 .filter(|(method, _)| method == "chat.postMessage" || method == "chat.update")
                 .map(|(_, body)| format!("{} {}", body["text"], body["blocks"]))
                 .collect()
@@ -340,7 +396,10 @@ mod tests {
                 assert!(body.contains("[redacted]"), "{body}");
                 assert!(!body.contains("483920"), "{body}");
                 assert!(!body.contains("sgq3Lap"), "{body}");
-                assert!(!regex::Regex::new(r"[0-9]{6}").unwrap().is_match(body), "{body}");
+                assert!(
+                    !regex::Regex::new(r"[0-9]{6}").unwrap().is_match(body),
+                    "{body}"
+                );
             }
         }
 
@@ -348,9 +407,18 @@ mod tests {
         async fn post_json_and_update_send_masked_bodies() {
             let (base, calls) = mock::serve("B1").await;
             crate::chat::slack::with_test_api(base, "xoxb-test".into(), async {
-                crate::chat::slack_web::post_message("C1", "인증번호 483920 입력").await.unwrap();
-                crate::chat::slack_web::update_message("C1", "1700000000.000001", "password: sgq3Lap!v").await.unwrap();
-            }).await;
+                crate::chat::slack_web::post_message("C1", "인증번호 483920 입력")
+                    .await
+                    .unwrap();
+                crate::chat::slack_web::update_message(
+                    "C1",
+                    "1700000000.000001",
+                    "password: sgq3Lap!v",
+                )
+                .await
+                .unwrap();
+            })
+            .await;
             assert_masked(&posted_texts(&calls));
         }
 
@@ -371,12 +439,22 @@ mod tests {
             let pool = crate::storage::memory().await.unwrap();
             let session = SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner");
             let (base, calls) = mock::serve("B1").await;
-            let posted = crate::chat::slack::with_test_api(base, "xoxb-test".into(),
-                crate::chat::reply::queue_and_post(&pool, &session, "메일: 인증번호 483920 (Atlassian)"))
-                .await.unwrap();
+            let posted = crate::chat::slack::with_test_api(
+                base,
+                "xoxb-test".into(),
+                crate::chat::reply::queue_and_post(
+                    &pool,
+                    &session,
+                    "메일: 인증번호 483920 (Atlassian)",
+                ),
+            )
+            .await
+            .unwrap();
             assert!(posted.is_some());
             let stored: String = sqlx::query_scalar("SELECT text FROM chat_outbox")
-                .fetch_one(&pool).await.unwrap();
+                .fetch_one(&pool)
+                .await
+                .unwrap();
             println!("stored outbox text: {stored}");
             assert_eq!(stored, "메일: 인증번호 [redacted] (Atlassian)");
             assert_masked(&posted_texts(&calls));
