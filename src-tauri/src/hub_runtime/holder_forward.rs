@@ -29,15 +29,22 @@ pub(crate) struct HolderRoute<'a> {
 /// a pane (`pane_peer`) does not act through the holder's supervisor routes, which cannot tell
 /// it from the owner: its pause gets this daemon's standby refusal, and its agent control keeps
 /// the paired agent-control path the holder's agent-control switch gates.
-pub(crate) async fn holder_response(
-    state: &Arc<RemoteGatewayState>,
-    request: &DaemonRequest,
+///
+/// The future is boxed here, not at the call site: the daemon's request loop awaits it for
+/// every local request, and in an unoptimized build `Box::pin(f())` there still builds `f`'s
+/// whole future in that loop's poll frame (see `cli::DAEMON_WORKER_STACK_BYTES`) before moving
+/// it to the heap.
+pub(crate) fn holder_response<'a>(
+    state: &'a Arc<RemoteGatewayState>,
+    request: &'a DaemonRequest,
     pane_peer: bool,
-) -> Option<DaemonResponse> {
-    let holder = current_holder()?;
-    let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
-    let route = HolderRoute { link: &holder_link::LINK, holder: &holder, hosts: &hosts, account: &holder_link::AccountService };
-    holder_response_via(&route, state, request, pane_peer).await
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<DaemonResponse>> + Send + 'a>> {
+    Box::pin(async move {
+        let holder = current_holder()?;
+        let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
+        let route = HolderRoute { link: &holder_link::LINK, holder: &holder, hosts: &hosts, account: &holder_link::AccountService };
+        holder_response_via(&route, state, request, pane_peer).await
+    })
 }
 
 /// [`holder_response`] on a standby whose holder link is `route`.

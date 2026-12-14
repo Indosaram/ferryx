@@ -2478,14 +2478,12 @@ impl MachineClient {
         route: &Route,
         directory: bool,
     ) -> Result<(Vec<u8>, Option<String>)> {
-        if route.e2e_only {
-            let attach = lease
-                .attach()
-                .ok_or_else(|| ClientError::local("REPAIR_REQUIRED"))?;
-            return self.http_secure(host, attach, lease, route, directory).await;
-        }
         let base = super::direct_client::request_base(host)?;
-        if base.direct_epoch.is_none() {
+        // An end-to-end-only route never takes the direct origin: `http_relay` sends it through
+        // the encrypted session or refuses it. One `http_relay` call site rather than a second
+        // `http_secure` one keeps this function's poll frame, which every paired operation
+        // stacks on the daemon's request loop, from growing by another secure-request future.
+        if route.e2e_only || base.direct_epoch.is_none() {
             return self
                 .http_relay(host, base.url, lease, route, directory)
                 .await;
@@ -2506,7 +2504,8 @@ impl MachineClient {
     }
 
     /// A relay request: through the host's shared end-to-end encrypted session when this
-    /// generation carries the machine attach key, else the legacy plaintext relay path.
+    /// generation carries the machine attach key, else the legacy plaintext relay path, which an
+    /// end-to-end-only route (`Route::e2e_only`) never takes: it is refused (`REPAIR_REQUIRED`).
     /// A relay that cannot allocate an encrypted session (`E2E_UNSUPPORTED`) is a hard error.
     async fn http_relay(
         &self,
@@ -2521,6 +2520,7 @@ impl MachineClient {
                 self.http_secure(host, attach, lease, route, directory)
                     .await
             }
+            None if route.e2e_only => Err(ClientError::local("REPAIR_REQUIRED")),
             None => {
                 super::secure_http::warn_repair_required(&host.host_id, lease.generation().0);
                 self.http_at(relay, lease, route, directory).await

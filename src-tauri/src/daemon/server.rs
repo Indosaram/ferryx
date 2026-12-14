@@ -9214,18 +9214,20 @@ impl DaemonServer {
                     } else {
                         None
                     };
-                    let pause_peer_refusal = if matches!(req.as_ref(), Ok(DaemonRequest::SupervisorSetPaused { .. })) {
+                    // The pause gate's peer check, which also decides that a pane process's agent
+                    // control of a paired pane keeps the paired path the holder's agent-control
+                    // switch gates, on standby too. One call site: each `.await` here adds its
+                    // future to this function's poll frame (see `DAEMON_WORKER_STACK_BYTES`).
+                    let pause_peer_refusal = if matches!(req.as_ref(), Ok(DaemonRequest::SupervisorSetPaused { .. }))
+                        || (is_local
+                            && matches!(req.as_ref(), Ok(DaemonRequest::AgentControl { host_id: Some(_), .. }))
+                            && crate::hub_runtime::on_standby())
+                    {
                         self.supervisor_peer_refusal(origin).await
                     } else {
                         None
                     };
-                    // A pane process's agent control of a paired pane keeps the paired path the
-                    // holder's agent-control switch gates, on standby too.
-                    let pane_peer = pause_peer_refusal.is_some()
-                        || (is_local
-                            && matches!(req.as_ref(), Ok(DaemonRequest::AgentControl { host_id: Some(_), .. }))
-                            && crate::hub_runtime::on_standby()
-                            && self.supervisor_peer_refusal(origin).await.is_some());
+                    let pane_peer = pause_peer_refusal.is_some();
                     let retirement_guard = if holds_retirement_guard {
                         match self
                             .handover_manager
@@ -9299,7 +9301,8 @@ impl DaemonServer {
                     let mut commit_reply_sent: Option<tokio::sync::oneshot::Sender<()>> = None;
                     let mut caller_gone = false;
                     // On standby the lease holder answers the owner's supervisor calls; a
-                    // refused or busy request never goes out. Boxed for the poll frame size.
+                    // refused or busy request never goes out. `holder_response` boxes its own
+                    // future, so this poll frame holds a pointer rather than the future.
                     let mut holder_answer = match req.as_ref() {
                         Ok(request)
                             if is_local
@@ -9307,12 +9310,7 @@ impl DaemonServer {
                                 && recovery_refusal.is_none()
                                 && peer_refusal.is_none() =>
                         {
-                            Box::pin(crate::hub_runtime::holder_response(
-                                self.remote_state(),
-                                request,
-                                pane_peer,
-                            ))
-                            .await
+                            crate::hub_runtime::holder_response(self.remote_state(), request, pane_peer).await
                         }
                         _ => None,
                     };
