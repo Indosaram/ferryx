@@ -269,18 +269,22 @@ afterEach(() => {
 describe("RemoteAttention Affordance", () => {
   it.each(
     (["previous", "next", "waiting"] as const).flatMap((action) =>
-      (["published", "omitted"] as const).map((target) => ({ action, target })),
+      (["published", "unlabelled", "omitted"] as const).map((target) => ({ action, target })),
     ),
   )("uses the published target worktree for swipe and waiting selection ($action, $target)", async ({ action, target }) => {
     localStorage.setItem("ferryx_remote_token", "test-token");
     const currentSlug = "currentA";
-    const targetSlug = target === "published" ? "targetB" : currentSlug;
+    // "unlabelled": the tab names another worktree but publishes no label, so the selection must be
+    // labelled by that worktree's slug, never by the current worktree's label.
+    const targetSlug = target === "omitted" ? currentSlug : "targetB";
+    const targetLabel = target === "published" ? "Target branch" : target === "unlabelled" ? targetSlug : "Current branch";
     const targetTab = {
       id: "target-tab",
       label: "Target terminal",
       sessionId: "target-session",
       activityState: "waiting",
       ...(target === "published" ? { worktreeSlug: targetSlug, worktreeLabel: "Target branch" } : {}),
+      ...(target === "unlabelled" ? { worktreeSlug: targetSlug } : {}),
     };
     const currentTab = {
       id: "current-tab",
@@ -302,7 +306,7 @@ describe("RemoteAttention Affordance", () => {
       activeContext: {
         ...initialState.activeContext,
         worktreeSlug: targetSlug,
-        worktreeLabel: target === "published" ? "Target branch" : "Current branch",
+        worktreeLabel: targetLabel,
         tabId: targetTab.id,
         sessionId: targetTab.sessionId,
       },
@@ -312,7 +316,7 @@ describe("RemoteAttention Affordance", () => {
     const expectedRequest = {
       workspaceId: "ferryx-ui",
       worktreeSlug: targetSlug,
-      worktreeLabel: target === "published" ? "Target branch" : "Current branch",
+      worktreeLabel: targetLabel,
       tabId: targetTab.id,
     };
     function deferred<T>() {
