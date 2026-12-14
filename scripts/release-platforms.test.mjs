@@ -906,7 +906,7 @@ echo "  700     1   780 Ss   1:05:00.00 /usr/bin/cargo"
     assert.match(waited.stderr, /waiting for foreign cargo\/rustc \(\d+ s of 600 s\): 200 rustc; 700 cargo; \n/);
     assert.match(waited.stderr, /waited \d+ s for foreign cargo\/rustc: 200 rustc; 700 cargo; \n/);
     assert.doesNotMatch(waited.stderr, /\b100 cargo|sccache|\bld\b/, "its own group and non-compilers are not foreign");
-    assert.doesNotMatch(waited.stderr, /\b(400|500|600) /, "stopped, idle and zombie cargo/rustc are not building");
+    assert.doesNotMatch(waited.stderr, /\b(400|500|600) (cargo|rustc)\b/, "stopped, idle and zombie cargo/rustc are not building");
     assert.equal(readFileSync(join(tmp, "polls"), "utf8").trim(), "6", "two samples per poll, three polls");
 
     const idle = run(0, { capSeconds: 600, pollSeconds: 0, sampleSeconds: 0 });

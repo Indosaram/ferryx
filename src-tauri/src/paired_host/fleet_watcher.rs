@@ -1302,7 +1302,7 @@ where
     }
     let now = Instant::now();
     let reader = Reader { socket, _keep: keep, cancelled, heard: now, pinged: now, silent: false };
-    Box::pin(futures_util::stream::unfold(reader, |mut reader| async move {
+    Box::pin(futures_util::stream::unfold(reader, move |mut reader| async move {
         loop {
             let quiet = reader.heard.elapsed();
             if quiet >= SILENCE_LIMIT {
