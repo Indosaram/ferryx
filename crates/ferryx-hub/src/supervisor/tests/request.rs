@@ -847,6 +847,7 @@ fn wire_codes_map_to_the_contract_statuses() {
         ("SUPERVISOR_GOAL_LIVE", 409),
         ("SUPERVISOR_FLEET_UNAVAILABLE", 503),
         ("SUPERVISOR_SESSIONS_UNAVAILABLE", 503),
+        ("INVALID_STATE", 409),
     ] {
         assert_eq!(status_for_code(code), status, "{code}");
     }
