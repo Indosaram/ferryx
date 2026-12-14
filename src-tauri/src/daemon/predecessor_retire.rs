@@ -644,12 +644,8 @@ impl DaemonSessionService {
             if !other.contains_session(id) || !other.confirmed_dead().await {
                 continue;
             }
-            other.remove_session(id);
-            if let Err(error) = other.persist_sessions().await {
+            if let Err(error) = self.session_router.forget_dead_route(&other, id).await {
                 tracing::warn!(session_id = id, %error, "Restored a retired generation's session but could not prune a dead generation's route");
-            }
-            if other.session_ids().is_empty() {
-                self.session_router.remove_legacy_peer(&other);
             }
         }
     }

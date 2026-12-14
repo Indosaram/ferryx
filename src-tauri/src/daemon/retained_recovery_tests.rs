@@ -101,8 +101,12 @@ async fn retained_recovery_keeps_route_when_predecessor_process_is_alive() {
     assert!(daemon.session_router.find_legacy_peer_for_session("retained-ssh").is_some());
 }
 
+/// A session whose generation exited and that has no record to restore from ended with that
+/// generation: its route is dropped (so later requests answer SESSION_NOT_FOUND instead of dialling
+/// a socket that is gone), the dead generation stops being routed once it routes nothing, and
+/// nothing is spawned in its place.
 #[tokio::test]
-async fn retained_recovery_preserves_missing_descriptor_route_without_spawning() {
+async fn retained_recovery_drops_an_unrestorable_route_to_a_dead_predecessor_without_spawning() {
     let (dir, daemon) = fixture();
     daemon.session_router.add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(dead_socket(dir.path()), vec!["missing".into()])));
 
@@ -110,7 +114,8 @@ async fn retained_recovery_preserves_missing_descriptor_route_without_spawning()
 
     assert!(matches!(result, DaemonResponse::Error { .. }));
     assert!(daemon.terminal_service.list_sessions().is_empty());
-    assert!(daemon.session_router.find_legacy_peer_for_session("missing").is_some());
+    assert!(daemon.session_router.find_legacy_peer_for_session("missing").is_none());
+    assert!(daemon.session_router.legacy_peers().is_empty());
 }
 
 #[tokio::test]
