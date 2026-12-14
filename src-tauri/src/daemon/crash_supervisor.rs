@@ -38,7 +38,11 @@
 //!
 //! # What a refused gate does
 //!
-//! The gate is evaluated before supervision starts. A runtime it refuses still gets **exactly one**
+//! The gate is evaluated before supervision starts. At login the keeper and this supervisor are two
+//! unordered launchd jobs, so when the keeper's job is installed the startup gate waits up to
+//! [`KEEPER_STARTUP_WAIT`] for the keeper to come up before it refuses
+//! ([`Supervision::startup_keeper_wait`]); only a keeper that is still absent then is a refusal.
+//! A runtime it refuses still gets **exactly one**
 //! daemon (the login has to be served by something), through [`SupervisedHost::spawn_unattended`]
 //! - a different trait method from the one the restart loop uses - and this process then stops
 //!   without ever entering the loop. The recorded shape is `event=gate supervised_restart=off`,
@@ -101,6 +105,14 @@ pub const KEEPER_SOCKET_NAME: &str = "keeper.sock";
 /// every restart decision, so no part of the probe may block past this; a keeper that cannot answer
 /// inside it is not a guarantee a restart may lean on.
 pub const KEEPER_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long the startup gate waits for an installed keeper to come up. launchd starts the keeper
+/// and this supervisor at login with no ordering between them; a keeper that came up 4 s after the
+/// supervisor (measured 2026-12-14) otherwise turned supervision off for the whole login.
+pub const KEEPER_STARTUP_WAIT: Duration = Duration::from_secs(10);
+
+/// Interval between startup-gate probes while waiting for the keeper.
+pub const KEEPER_STARTUP_POLL: Duration = Duration::from_millis(250);
 
 /// Whether a live PTY keeper is registered for this runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1297,6 +1309,29 @@ pub struct Supervision<'a> {
     pub log: &'a RestartLog,
     pub policy: RestartPolicy,
     pub keeper: &'a dyn KeeperPresence,
+    /// How long the startup gate keeps probing while no keeper is live: [`KEEPER_STARTUP_WAIT`] when
+    /// the keeper's job is installed, zero when nothing will ever start one.
+    pub startup_keeper_wait: Duration,
+}
+
+/// The startup gate: [`supervised_restart_gate`], retried while the keeper is merely not up yet.
+///
+/// Only [`RestartRefusal::NoLiveKeeper`] is retried. A live keeper that does not own new sessions
+/// will not start owning them before the daemon runs, so waiting could not change that answer.
+fn startup_gate(
+    host: &mut dyn SupervisedHost,
+    supervision: &Supervision<'_>,
+) -> Result<KeeperStatus, RestartRefusal> {
+    let mut waited = Duration::ZERO;
+    loop {
+        match supervised_restart_gate(supervision.keeper) {
+            Err(RestartRefusal::NoLiveKeeper { .. }) if waited < supervision.startup_keeper_wait => {
+                host.sleep(KEEPER_STARTUP_POLL);
+                waited += KEEPER_STARTUP_POLL;
+            }
+            decided => return decided,
+        }
+    }
 }
 
 /// One supervised daemon lifetime after another until the loop decides to stop.
@@ -1326,7 +1361,7 @@ pub fn run_supervision(host: &mut dyn SupervisedHost, supervision: &Supervision<
         return reason;
     }
 
-    let keeper_status = match supervised_restart_gate(supervision.keeper) {
+    let keeper_status = match startup_gate(host, supervision) {
         Ok(status) => status,
         Err(refusal) => {
             let reason = refusal.stop_reason();
@@ -1837,14 +1872,106 @@ mod tests {
 
     fn run(dir: &Path, host: &mut ScriptedHost, keeper: &dyn KeeperPresence) -> (StopReason, String) {
         let log = RestartLog::at(dir.join(RESTART_LOG_NAME));
+        run_waiting(dir, host, keeper, Duration::ZERO)
+    }
+
+    fn run_waiting(
+        dir: &Path,
+        host: &mut ScriptedHost,
+        keeper: &dyn KeeperPresence,
+        startup_keeper_wait: Duration,
+    ) -> (StopReason, String) {
+        let log = RestartLog::at(dir.join(RESTART_LOG_NAME));
         let supervision = Supervision {
             log: &log,
             policy: policy(),
             keeper,
+            startup_keeper_wait,
         };
         let result = run_supervision(host, &supervision);
         let text = read_log(log.path());
         (result, text)
+    }
+
+    /// Absent for the first `.1` probes, then live and owning: a keeper launchd started after the
+    /// supervisor at login.
+    struct KeeperUpAfterProbes(AtomicUsize, usize);
+
+    impl KeeperPresence for KeeperUpAfterProbes {
+        fn live_keeper(&self) -> KeeperStatus {
+            if self.0.fetch_add(1, Ordering::SeqCst) < self.1 {
+                KeeperStatus::Absent {
+                    detail: "no keeper socket yet".to_string(),
+                }
+            } else {
+                KeeperStatus::Live { pid: Some(4242) }
+            }
+        }
+
+        fn owns_new_sessions(&self) -> bool {
+            true
+        }
+    }
+
+    /// The 2026-12-14 login race: the keeper came up after the supervisor's first probe. Waiting
+    /// must turn that into a supervised start with no refusal and no banner.
+    #[test]
+    fn a_keeper_that_comes_up_during_the_startup_wait_is_supervised() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = ScriptedHost::new(vec![ExitObservation::code(0)], DeliberateExit::CleanExit);
+        let keeper = KeeperUpAfterProbes(AtomicUsize::new(0), 16);
+        let (result, log) = run_waiting(dir.path(), &mut host, &keeper, KEEPER_STARTUP_WAIT);
+
+        assert_eq!(
+            result,
+            StopReason::IntentionalExit(DeliberateExit::CleanExit),
+            "{log}"
+        );
+        assert!(log.contains("event=gate supervised_restart=on"), "{log}");
+        assert!(!log.contains("supervised_restart=off"), "{log}");
+        assert!(!log.contains("event=banner"), "{log}");
+        assert_eq!(host.unattended.load(Ordering::SeqCst), 0, "{log}");
+        assert_eq!(host.spawns.load(Ordering::SeqCst), 1, "{log}");
+        assert!(host.banners.is_empty(), "{:?}", host.banners);
+    }
+
+    /// The wait is bounded: a keeper that never comes up is refused after
+    /// `startup_keeper_wait / KEEPER_STARTUP_POLL` retries, exactly as without a wait.
+    #[test]
+    fn the_startup_wait_ends_in_the_refusal_when_no_keeper_comes_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = ScriptedHost::new(vec![ExitObservation::signaled(9)], DeliberateExit::None);
+        let keeper = KeeperUpAfterProbes(AtomicUsize::new(0), usize::MAX);
+        let (result, log) = run_waiting(dir.path(), &mut host, &keeper, KEEPER_STARTUP_POLL * 4);
+
+        assert_eq!(result, StopReason::NoLiveKeeper, "{log}");
+        assert_eq!(keeper.0.load(Ordering::SeqCst), 5, "one probe plus four retries");
+        assert!(
+            log.contains("event=refusal code=no_live_keeper decision=serve_once"),
+            "{log}"
+        );
+        assert_eq!(host.unattended.load(Ordering::SeqCst), 1, "{log}");
+        assert_eq!(log.matches("event=restart").count(), 0, "{log}");
+    }
+
+    /// Ownership cannot change before the daemon runs, so a live keeper without it is refused at
+    /// once instead of waiting out the startup window.
+    #[test]
+    fn a_live_keeper_without_ownership_is_not_waited_for() {
+        struct CountingWithoutOwnership(AtomicUsize);
+        impl KeeperPresence for CountingWithoutOwnership {
+            fn live_keeper(&self) -> KeeperStatus {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                KeeperStatus::Live { pid: Some(4242) }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = ScriptedHost::new(vec![ExitObservation::signaled(9)], DeliberateExit::None);
+        let keeper = CountingWithoutOwnership(AtomicUsize::new(0));
+        let (result, log) = run_waiting(dir.path(), &mut host, &keeper, KEEPER_STARTUP_WAIT);
+
+        assert_eq!(result, StopReason::NoKeeperOwnership, "{log}");
+        assert_eq!(keeper.0.load(Ordering::SeqCst), 1, "{log}");
     }
 
     #[test]
