@@ -303,12 +303,9 @@ async fn a_list_sessions_failure_leaves_the_upgrade_retriable() {
             client.upgrade_rpc_client(),
             client.clone(),
             control_dir,
-            Some("2026.1.1".into()),
-            None,
-            None,
+            StaleDaemon { version: Some("2026.1.1".into()), ..StaleDaemon::default() },
             || async { Err::<crate::daemon::runtime_stage::StagedRuntime, String>("not staged".into()) },
-            &[],
-            Duration::ZERO,
+            UpgradeRetryPolicy { busy_retry_delays: &[], result_window: Duration::ZERO },
         ),
     )
     .await
@@ -367,17 +364,14 @@ async fn an_upgrade_refused_for_now_stays_retriable() {
                 client.upgrade_rpc_client(),
                 client.clone(),
                 control_dir,
-                Some("2026.1.1".into()),
-                None,
-                None,
+                StaleDaemon { version: Some("2026.1.1".into()), ..StaleDaemon::default() },
                 || async {
                     Ok(crate::daemon::runtime_stage::StagedRuntime {
                         key: "gen-new".into(),
                         executable: PathBuf::from("/staged/gen-new/ferryx"),
                     })
                 },
-                &[],
-                Duration::ZERO,
+                UpgradeRetryPolicy { busy_retry_delays: &[], result_window: Duration::ZERO },
             ),
         )
         .await
@@ -464,17 +458,17 @@ async fn a_commit_refused_handover_busy_is_requested_again() {
                 client.upgrade_rpc_client(),
                 client.clone(),
                 control_dir,
-                Some("2026.1.1".into()),
-                None,
-                None,
+                StaleDaemon { version: Some("2026.1.1".into()), ..StaleDaemon::default() },
                 || async {
                     Ok(crate::daemon::runtime_stage::StagedRuntime {
                         key: "gen-new".into(),
                         executable: PathBuf::from("/staged/gen-new/ferryx"),
                     })
                 },
-                &[Duration::ZERO; 3],
-                Duration::from_secs(5),
+                UpgradeRetryPolicy {
+                    busy_retry_delays: &[Duration::ZERO; 3],
+                    result_window: Duration::from_secs(5),
+                },
             ),
         )
         .await

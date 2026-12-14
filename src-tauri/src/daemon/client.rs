@@ -1905,6 +1905,31 @@ pub(crate) const HANDOVER_BUSY_RETRY_DELAYS: [Duration; 3] =
 const HANDOVER_RESULT_WINDOW: Duration =
     Duration::from_millis(crate::daemon::handover_request::REQUEST_TTL_MS + 30_000);
 
+/// How an upgrade attempt follows up an accepted RequestUpgrade.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UpgradeRetryPolicy {
+    /// Delays before each new RequestUpgrade after a HANDOVER_BUSY commit refusal.
+    pub busy_retry_delays: &'static [Duration],
+    /// How long an accepted RequestUpgrade is watched for its result.
+    pub result_window: Duration,
+}
+
+impl UpgradeRetryPolicy {
+    pub(crate) const PRODUCTION: Self = Self {
+        busy_retry_delays: &HANDOVER_BUSY_RETRY_DELAYS,
+        result_window: HANDOVER_RESULT_WINDOW,
+    };
+}
+
+/// The running daemon an upgrade attempt replaces, as its handshake reported it, and this GUI's
+/// own binary mtime.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StaleDaemon {
+    pub version: Option<String>,
+    pub mtime_ms: Option<u64>,
+    pub own_mtime: Option<u64>,
+}
+
 /// What became of an accepted RequestUpgrade.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HandoverResult {
@@ -3758,12 +3783,13 @@ impl DaemonClient {
             temp_client,
             target_client,
             control_dir,
-            daemon_version,
-            daemon_mtime_ms,
-            own_mtime,
+            StaleDaemon {
+                version: daemon_version,
+                mtime_ms: daemon_mtime_ms,
+                own_mtime,
+            },
             stage_own_runtime,
-            &HANDOVER_BUSY_RETRY_DELAYS,
-            HANDOVER_RESULT_WINDOW,
+            UpgradeRetryPolicy::PRODUCTION,
         ));
     }
 
@@ -3794,16 +3820,14 @@ impl DaemonClient {
         temp_client: DaemonClient,
         target_client: DaemonClient,
         control_dir: PathBuf,
-        daemon_version: Option<String>,
-        daemon_mtime_ms: Option<u64>,
-        own_mtime: Option<u64>,
+        stale: StaleDaemon,
         stage: F,
-        busy_retry_delays: &'static [Duration],
-        result_window: Duration,
+        policy: UpgradeRetryPolicy,
     ) where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<crate::daemon::runtime_stage::StagedRuntime, String>>,
     {
+        let StaleDaemon { version: daemon_version, mtime_ms: daemon_mtime_ms, own_mtime } = stale;
         let own_version = env!("CARGO_PKG_VERSION");
         // Handing a busy daemon of a lossy version over to this binary would kill the
         // terminals it serves, so that daemon keeps running until it is idle. The flag stays
@@ -3850,7 +3874,7 @@ impl DaemonClient {
             // Never UpgradeBinary (todo 8): a daemon without control-v1 is a pre-plan owner that
             // stays alive until it exits on its own; a control daemon gets RequestUpgrade only
             // when its Hello lists RequestUpgrade and handover-v1.
-            match request_upgrade_via_control(&control_dir, || stage()).await {
+            match request_upgrade_via_control(&control_dir, &stage).await {
                 Ok(ControlUpgradeOutcome::Accepted { generation_key, requested_at_unix_ms }) => {
                     tracing::info!(
                         "Daemon upgrade accepted: successor generation started as handover candidate. Invalidating cached connection."
@@ -3865,10 +3889,10 @@ impl DaemonClient {
                         &control_dir,
                         &generation_key,
                         requested_at_unix_ms,
-                        result_window,
+                        policy.result_window,
                     )
                     .await;
-                    if let Some(delay) = handover_retry_delay(&result, busy_retries, busy_retry_delays) {
+                    if let Some(delay) = handover_retry_delay(&result, busy_retries, policy.busy_retry_delays) {
                         busy_retries += 1;
                         tracing::warn!(
                             ?result,
