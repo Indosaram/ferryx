@@ -435,7 +435,7 @@ PY
     if [ -z "$rev" ] || [ -z "$(git -C "$repo_dir" branch -r --contains "$rev" 2>/dev/null | head -1)" ]; then
       echo "build-remote: ${rev:-${FERRYX_BUILD_REV:-HEAD}} is on no pushed branch; a cloud box clones $repo_url, so push it or set FERRYX_BUILD_REV to a pushed revision" >&2
       status=1
-    elif ! acq=$("$fx_cli" cloud acquire --provider "$target" --owner-pid "$owner" --json 2>"$stage/acquire.err"); then
+    elif ! acq=$("$fx_cli" cloud acquire --provider "$target" --ttl "${FERRYX_BUILD_CLOUD_TTL:-1h}" --owner-pid "$owner" --json 2>"$stage/acquire.err"); then
       echo "build-remote: cloud acquire on $target failed:" >&2
       grep -v -e '^reconcile:' -e '^This API operation' "$stage/acquire.err" | tail -5 >&2
       status=1
