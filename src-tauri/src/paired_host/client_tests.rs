@@ -788,7 +788,7 @@ fn supervisor_refusal_codes_survive_the_projection() {
         serde_json::to_value(&standby.details).unwrap(),
         json!({"holderMachineId": "mach-c", "holderLabel": "Laptop C"})
     );
-    for code in ["REMOTE_HOST_UNMAPPED", "REVISION_CONFLICT", "SUPERVISOR_OWNED", "INVENTORY_INCOMPLETE"] {
+    for code in ["REMOTE_HOST_UNMAPPED", "REVISION_CONFLICT", "SUPERVISOR_OWNED", "INVENTORY_INCOMPLETE", "SUPERVISOR_PROJECT_UNKNOWN"] {
         let projected = project_remote_error(error(code, json!({"secret": "fixture-secret"})));
         assert_eq!(projected.code, code);
         assert!(projected.details.is_empty(), "{code}");

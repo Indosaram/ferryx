@@ -838,6 +838,15 @@ fn wire_codes_map_to_the_contract_statuses() {
         ("SUPERVISOR_HOLDER_REPAIR_REQUIRED", 409),
         ("REMOTE_HOST_UNMAPPED", 409),
         ("INVENTORY_INCOMPLETE", 503),
+        ("SUPERVISOR_INSTRUCTION_REQUIRED", 400),
+        ("SUPERVISOR_CHECK_INVALID", 400),
+        ("SUPERVISOR_SESSION_UNKNOWN", 409),
+        ("SUPERVISOR_SESSION_NOT_OWNED", 409),
+        ("SUPERVISOR_PROJECT_UNKNOWN", 409),
+        ("SUPERVISOR_IDENTITY_MISSING", 409),
+        ("SUPERVISOR_GOAL_LIVE", 409),
+        ("SUPERVISOR_FLEET_UNAVAILABLE", 503),
+        ("SUPERVISOR_SESSIONS_UNAVAILABLE", 503),
     ] {
         assert_eq!(status_for_code(code), status, "{code}");
     }

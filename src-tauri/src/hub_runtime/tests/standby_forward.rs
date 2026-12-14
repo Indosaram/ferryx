@@ -373,6 +373,27 @@ async fn hand_over_of_a_local_pane_the_holder_cannot_name_is_refused_unsent() {
     assert_eq!(standby.sent(), vec![json!({ "read": { "view": "snapshot" } })], "only the snapshot read went out");
 }
 
+/// The holder refuses an Air-local pane whose working directory no project of its supervisor
+/// checks out (409 `SUPERVISOR_PROJECT_UNKNOWN`, as the peer route answers it): the standby
+/// reports that typed code and status, never a generic remote error.
+#[tokio::test]
+async fn a_holder_hand_over_refusal_keeps_its_code_on_the_standby() {
+    let standby = Standby::seeded().await;
+    let refused = crate::paired_host::client::map_operation_http_error(
+        reqwest::StatusCode::CONFLICT,
+        Some(&reqwest::header::HeaderValue::from_static("application/json")),
+        None,
+        br#"{"error":{"code":"SUPERVISOR_PROJECT_UNKNOWN","message":"no project of this supervisor checks out the working directory","retryable":false,"requestId":"3941b9de-b16d-4d9a-ae0a-118f90fd91f4","details":{}}}"#,
+    );
+    standby.hosts.replies.lock().push_back(Err(refused));
+    let hand = DaemonRequest::SupervisorHandOver { host_id: "local".into(), session_id: "s1".into(), instruction: "go".into() };
+    let answer = standby.respond(&hand).await;
+    let Some(DaemonResponse::Error { code, details, .. }) = answer else { panic!("{answer:?}") };
+    assert_eq!(code.as_deref(), Some("SUPERVISOR_PROJECT_UNKNOWN"));
+    assert_eq!(details.expect("details")["status"], 409);
+    assert_eq!(standby.sent().len(), 1, "sent once, never retried");
+}
+
 /// Converse mentions go out in the holder's names and the holder's answer comes back in this
 /// machine's.
 #[tokio::test]

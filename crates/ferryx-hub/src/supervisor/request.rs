@@ -112,6 +112,8 @@ impl RequestFailure {
 pub fn status_for_code(code: &str) -> u16 {
     match code {
         "INVALID_REQUEST" | "WAIT_CYCLE" | "CROSS_OWNER" | admission::LEGACY_DONE_CHECK_INVALID => 400,
+        // A handover the owner must restate: no instruction, or an inline check that does not parse.
+        "SUPERVISOR_INSTRUCTION_REQUIRED" | super::app_work::SUPERVISOR_CHECK_INVALID => 400,
         "UNAUTHORIZED" | "FORBIDDEN" => 403,
         "NOT_FOUND" => 404,
         super::hold::HOLD_UNCONFIRMED => 503,
@@ -142,9 +144,19 @@ pub fn status_for_code(code: &str) -> u16 {
         | crate::holder::SUPERVISOR_HOLDER_OUTDATED
         | crate::holder::SUPERVISOR_HOLDER_REPAIR_REQUIRED
         | "REMOTE_HOST_UNMAPPED"
+        // Admission refusals the supervisor's current state decides: the pane is not in its
+        // fleet, not one it owns, under no project of it, the thread's goal is still live, or
+        // the owner has no supervisor identity yet.
+        | "SUPERVISOR_SESSION_UNKNOWN"
+        | "SUPERVISOR_SESSION_NOT_OWNED"
+        | "SUPERVISOR_PROJECT_UNKNOWN"
+        | "SUPERVISOR_IDENTITY_MISSING"
+        | admission::SUPERVISOR_GOAL_LIVE
         | TURN_LIMIT => 409,
         "STORAGE" | "INTERNAL" => 500,
         "SUPERVISOR_UNAVAILABLE" | "JUDGE_UNAVAILABLE" | "INVENTORY_INCOMPLETE" => 503,
+        // The fleet or the session tools could not be read right now.
+        "SUPERVISOR_FLEET_UNAVAILABLE" | "SUPERVISOR_SESSIONS_UNAVAILABLE" => 503,
         code if code.starts_with("MHC_") || code.starts_with("MEMORY_") => 503,
         _ => 500,
     }
