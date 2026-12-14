@@ -43,6 +43,8 @@ pub const LEASE_FILE: &str = "supervisor-lease.json";
 pub const RESET_CAPABILITY_MARKER: &str = "supervisor-lease.reset-capability";
 /// Bound on one lease request's round trip over the control channel.
 pub const LEASE_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Times a hand-back sends its release when the relay does not answer.
+const HAND_BACK_RELEASE_ATTEMPTS: usize = 3;
 /// How long the first relay session may take before boot counts as relay-unreachable.
 pub const BOOT_UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
 /// Longest sleep between ticks while the relay refuses the lease (Unleased): the
@@ -489,6 +491,9 @@ enum LeaseCommand {
     /// Release reserving the fence for `target` (a move); replies whether the relay released.
     /// The role changes only on a `Released` ack.
     ReleaseTo { target: String, reply: oneshot::Sender<bool> },
+    /// A failed move gives the lease reserved for this machine back to `to`; replies whether
+    /// the relay released it reserved for `to`.
+    HandBack { to: String, checkpoint: Option<String>, reply: oneshot::Sender<bool> },
     /// The relay's view of the lease (a move's first step); `None` without an answer.
     Query { reply: oneshot::Sender<Option<SupervisorLeaseAck>> },
     /// A daemon refused the held fence: release without a caller waiting.
@@ -538,6 +543,20 @@ impl SupervisorLeaseHandle {
     pub async fn release_to(&self, target: &str) -> bool {
         let (reply, wait) = oneshot::channel();
         let command = LeaseCommand::ReleaseTo { target: target.to_owned(), reply };
+        if self.commands.send(command).await.is_err() {
+            return false;
+        }
+        wait.await.unwrap_or(false)
+    }
+
+    /// A failed move's hand-back: the lease the previous holder released reserved for this
+    /// machine goes back to `to`, reserved for it and recording `checkpoint` (its final one),
+    /// so it can take it again at once. This machine never runs the hub for it. True when the
+    /// relay released the lease reserved for `to`.
+    pub async fn hand_back(&self, to: &str, checkpoint: Option<&str>) -> bool {
+        let (reply, wait) = oneshot::channel();
+        let command =
+            LeaseCommand::HandBack { to: to.to_owned(), checkpoint: checkpoint.map(str::to_owned), reply };
         if self.commands.send(command).await.is_err() {
             return false;
         }
@@ -740,6 +759,10 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                             let _ = reply.send(self.release_to(target).await);
                             continue;
                         }
+                        LeaseCommand::HandBack { to, checkpoint, reply } => {
+                            let _ = reply.send(self.hand_back(to, checkpoint).await);
+                            continue;
+                        }
                         LeaseCommand::Query { reply } => {
                             let query = SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
                                 request_id: request_id(),
@@ -832,9 +855,12 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
             if matches!(action, Action::SendAcquire { force: false })
                 && !explicit
                 && matches!(self.state.role(), Role::Standby { holder_machine_id: Some(_), .. })
-                && !self.auto_acquire_allowed().await
             {
-                continue;
+                let (allowed, follow) = self.auto_acquire_allowed().await;
+                queue.extend(follow);
+                if !allowed {
+                    continue;
+                }
             }
             // `renew` selects the ack event: RenewAck for a renew, AcquireAck for an acquire;
             // `reported` is the checkpoint id a renew carries.
@@ -994,25 +1020,96 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         }
     }
 
+    /// A failed move's hand-back. The relay reserves a move's released lease for this machine
+    /// only, so the previous holder cannot take it back until the reservation lapses. This
+    /// takes the reservation (an unforced acquire presenting `checkpoint`) and releases it at
+    /// once reserved for `to`, recording `checkpoint`. Neither ack goes into the role machine,
+    /// so this machine stays standby and its hub never starts on the checkpoint it failed to
+    /// import; it then pauses auto-acquire as after any release, until a query shows `to` (or
+    /// another machine) holding the lease again. When this machine's own cadence already took
+    /// the lease, the hub is stood down
+    /// through a normal move release instead. Returns whether the relay released to `to`.
+    async fn hand_back(&self, to: String, checkpoint: Option<String>) -> bool {
+        if self.state.handed_over() {
+            return false;
+        }
+        if self.state.is_holder_now() {
+            return self.release_to(to).await;
+        }
+        let acquire = SupervisorLeaseRequest::SupervisorLeaseAcquire(SupervisorLeaseAcquire {
+            request_id: request_id(),
+            checkpoint_id: checkpoint.clone(),
+            force: false,
+        });
+        let fence = match self.transport.call(acquire).await {
+            Ok(ack) if ack.outcome == SupervisorLeaseOutcome::Granted => ack.fence.filter(|fence| *fence > 0),
+            Ok(ack) => {
+                tracing::warn!(outcome = ?ack.outcome, reason = ?ack.reason_code, "supervisor lease hand-back: the reservation was not granted");
+                None
+            }
+            Err(error) => {
+                tracing::warn!("supervisor lease hand-back: the reservation was not granted: {error}");
+                None
+            }
+        };
+        let Some(fence) = fence else { return false };
+        // The grant has no holder here to renew it: a release the relay never answers leaves the
+        // lease to lapse after its TTL, which the previous holder then takes on its own.
+        let mut released = false;
+        for _ in 0..HAND_BACK_RELEASE_ATTEMPTS {
+            let release = SupervisorLeaseRequest::SupervisorLeaseRelease(SupervisorLeaseRelease {
+                request_id: request_id(),
+                fence,
+                checkpoint_id: checkpoint.clone(),
+                reserved_for: Some(to.clone()),
+            });
+            match self.transport.call(release).await {
+                Ok(ack) if ack.outcome == SupervisorLeaseOutcome::Released => {
+                    released = true;
+                    break;
+                }
+                Ok(ack) => {
+                    tracing::warn!(outcome = ?ack.outcome, reason = ?ack.reason_code, "supervisor lease hand-back release refused");
+                    break;
+                }
+                Err(error) => tracing::warn!("supervisor lease hand-back release not acknowledged: {error}"),
+            }
+        }
+        // This machine was granted the lease and gave it up: like after any release, its
+        // auto-acquire pauses, so its own cadence never takes the row back through the relay's
+        // own-row rule and runs a hub that lacks the checkpoint it failed to import.
+        self.feed_with(Event::ReleaseAcknowledged, true).await;
+        released
+    }
+
     /// Auto-promotion's condition, asked at the machine's acquire cadence (every renew period
     /// while standby): the relay's view of the lease goes into the checkpoint state, which
     /// allows the acquire only when the lease is free and records no checkpoint or this
     /// machine's newest one, or names this machine as its holder (the relay's own-row rule),
     /// and the owner has not stopped the hub here. No answer: no acquire.
-    async fn auto_acquire_allowed(&self) -> bool {
+    ///
+    /// An answer naming a live holder also goes into the role machine, so this standby (and its
+    /// `hub status`) names the machine that holds the lease now, not the one it last learned of
+    /// before a move. The returned actions (a persisted snapshot) run after it.
+    async fn auto_acquire_allowed(&self) -> (bool, Vec<Action>) {
         if self.state.handed_over() {
-            return false;
+            return (false, Vec::new());
         }
         let query = SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery { request_id: request_id() });
         match self.transport.call(query).await {
             Ok(ack) => {
                 self.state.note_lease_peers(&ack);
                 self.checkpoints.note_query(&ack, &self.state.inner.machine_id);
-                self.checkpoints.may_auto_acquire()
+                let follow = if ack.outcome == SupervisorLeaseOutcome::Refused && ack.holder_machine_id.is_some() {
+                    self.state.handle(Event::QueryAck { ack: LeaseAck::from_wire(&ack) })
+                } else {
+                    Vec::new()
+                };
+                (self.checkpoints.may_auto_acquire(), follow)
             }
             Err(error) => {
                 tracing::debug!("supervisor lease query failed: {error}");
-                false
+                (false, Vec::new())
             }
         }
     }
@@ -2419,7 +2516,7 @@ mod tests {
             let conn = crate::account::store::store_sqlite::open_sqlite_connection(dir.path()).unwrap();
             conn.execute("INSERT INTO users (user_id, email, created_at) VALUES (?1, 'o@example.com', 0)", [STORE_USER])
                 .unwrap();
-            for machine in ["mach-a", "mach-b"] {
+            for machine in ["mach-a", "mach-b", "mach-c"] {
                 conn.execute(
                     "INSERT INTO machines (machine_record_id, user_id, machine_id, display_name, public_key, \
                      attach_public_key, relay_origin, platform, enrollment_epoch, enrolled_at) \
@@ -2556,8 +2653,14 @@ mod tests {
                 }
                 SupervisorLeaseRequest::SupervisorLeaseRelease(release) => {
                     let checkpoint = release.checkpoint_id.as_deref();
-                    lease::lease_transaction(dir, |tx| lease::release(tx, STORE_USER, me, release.fence, now, checkpoint))
-                        .unwrap();
+                    let released = lease::lease_transaction(dir, |tx| match release.reserved_for.as_deref() {
+                        Some(target) => lease::release_to(tx, STORE_USER, me, release.fence, now, checkpoint, target),
+                        None => lease::release(tx, STORE_USER, me, release.fence, now, checkpoint),
+                    })
+                    .unwrap();
+                    if !released {
+                        return describe(SupervisorLeaseOutcome::Refused, Some("LEASE_NOT_HOLDER"), row.as_ref());
+                    }
                     let row = lease::current_in(dir, STORE_USER).unwrap();
                     describe(SupervisorLeaseOutcome::Released, None, row.as_ref())
                 }
@@ -2748,6 +2851,63 @@ mod tests {
         assert!(taken > fence);
         assert_eq!(relay.row().holder_machine_id, "mach-b");
         b_task.abort();
+    }
+
+    /// Plan todo 12: A released the lease to B for a move, and B's import failed. B hands the
+    /// reservation back without ever holding it, and A takes the lease again on its next query
+    /// instead of staying paused (no machine running the supervisor) until someone moves it.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_move_hands_the_lease_back_and_the_old_holder_takes_it_again() {
+        let relay = StoreRelay::new();
+        let last = checkpoint('f', false);
+        let (a, a_task, _a_link, _) = store_client(&relay, "mach-a", last.clone()).await;
+        let fence = held_fence(&wait_role(&a, |r| held_fence(r).is_some()).await).unwrap();
+        let (b, b_task, b_link, _) = store_client(&relay, "mach-b", checkpoint('x', true)).await;
+        wait_role(&b, |r| names_holder(r, "mach-a")).await;
+
+        assert!(a.release_to("mach-b").await, "A released to B");
+        assert_eq!(relay.row().reserved_for.as_deref(), Some("mach-b"));
+        let b_acquires = b_link.acquires().len();
+        assert!(b.hand_back("mach-a", Some(last.id.as_str())).await, "B gave the reservation back");
+        let handed_back_at = relay.now();
+        let row = relay.row();
+        assert!(row.released);
+        assert_eq!((row.holder_machine_id.as_str(), row.fence), ("mach-b", fence + 1));
+        assert_eq!(row.reserved_for.as_deref(), Some("mach-a"));
+        assert_eq!(row.checkpoint_id.as_deref(), Some(last.id.as_str()), "A's final checkpoint stays recorded");
+        assert!(held_fence(&b.state().role()).is_none(), "B never held the lease");
+
+        let retaken = held_fence(&wait_role(&a, |r| held_fence(r).is_some()).await).unwrap();
+        assert_eq!(retaken, fence + 2);
+        assert!(
+            relay.now() < handed_back_at + lease::RESERVATION_SECS,
+            "A took it on its next query, not after the reservation lapsed"
+        );
+        assert_eq!(relay.row().holder_machine_id, "mach-a");
+        wait_role(&b, |r| names_holder(r, "mach-a")).await;
+        assert!(held_fence(&b.state().role()).is_none());
+        assert_eq!(b_link.acquires().len(), b_acquires + 1, "only the hand-back's acquire; B never took the row back itself");
+        a_task.abort();
+        b_task.abort();
+    }
+
+    /// A standby that knew A as the holder names B once the supervisor moved there: its
+    /// auto-acquire query names B, and that answer reaches its role (`hub status`).
+    #[tokio::test(start_paused = true)]
+    async fn a_standby_names_the_new_holder_after_a_move() {
+        let relay = StoreRelay::new();
+        let (a, a_task, _a_link, _) = store_client(&relay, "mach-a", checkpoint('f', false)).await;
+        wait_role(&a, |r| held_fence(r).is_some()).await;
+        let (c, c_task, c_link, _) = store_client(&relay, "mach-c", checkpoint('x', true)).await;
+        wait_role(&c, |r| names_holder(r, "mach-a")).await;
+
+        assert!(a.release_to("mach-b").await);
+        relay.seed("mach-b", None);
+
+        wait_role(&c, |r| names_holder(r, "mach-b")).await;
+        assert_eq!(c_link.acquires().len(), 1, "C only ever asked, it never acquired again");
+        a_task.abort();
+        c_task.abort();
     }
 
     async fn a_stale_fence_stand_down_case() {
