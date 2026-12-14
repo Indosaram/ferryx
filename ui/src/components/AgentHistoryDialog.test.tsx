@@ -476,9 +476,9 @@ describe("AgentHistoryDialog", () => {
   });
 
   it("shows row-shaped skeletons while a search is pending, then reveals the results", async () => {
-    let resolveSearch!: (value: AgentHistoryPage<AgentHistoryEntry>) => void;
+    let resolveSearch!: (value: AgentHistorySearchPage) => void;
     const { services } = createMockServices({
-      search: vi.fn(() => new Promise<AgentHistoryPage<AgentHistoryEntry>>((resolve) => { resolveSearch = resolve; })),
+      search: vi.fn(() => new Promise<AgentHistorySearchPage>((resolve) => { resolveSearch = resolve; })),
     });
     const view = await renderSettled(
       <AgentHistoryDialog
@@ -500,7 +500,7 @@ describe("AgentHistoryDialog", () => {
     expect(view.queryByText(mockEntries[0].providerSession.id)).toBeNull();
 
     await act(async () => {
-      resolveSearch({ items: mockEntries, nextCursor: null, partial: false, warnings: [] });
+      resolveSearch(page(mockEntries));
     });
     expect(view.queryByTestId("agent-history-search-skeleton")).toBeNull();
     for (const entry of mockEntries) expect(view.getByText(entry.providerSession.id)).toBeTruthy();

@@ -2,7 +2,7 @@
 // through their public seams (injected invoke/listen/submit/clock, fake timers); nothing here
 // touches a physical device, so biometric and native-bridge results are mocked, never silicon.
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 const runtime = vi.hoisted(() => ({
   mobile: false,
@@ -632,7 +632,7 @@ describe("multi-target dispatch, fleet toggles and broadcast", () => {
   });
 
   it("locks Send once a batch has results and only offers Retry for the failed target", async () => {
-    const submit = vi.fn<DictationSubmit>(async ({ payload }) =>
+    const submit: Mock<DictationSubmit> = vi.fn<DictationSubmit>(async ({ payload }) =>
       payload.sessionId === "s2" && submit.mock.calls.length <= 2
         ? { ok: false, code: "SESSION_NOT_FOUND", message: "refused" }
         : { ok: true });

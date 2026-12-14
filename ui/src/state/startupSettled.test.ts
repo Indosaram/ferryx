@@ -128,7 +128,9 @@ describe("startupSettled", () => {
       frames.push(callback);
       return frames.length;
     });
-    onTestFinished(() => vi.unstubAllGlobals());
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
     resetStartupSettledForTests();
 
     markStartupSettled("first-meaningful-paint");

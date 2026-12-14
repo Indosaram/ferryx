@@ -10,8 +10,10 @@ class Socket {
   binaryType = "";
   send = vi.fn();
   close = vi.fn();
-  onopen?: () => void;
-  onmessage?: (event: MessageEvent) => void;
+  onopen: ((event?: unknown) => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onerror: ((event?: unknown) => void) | null = null;
+  onclose: ((event?: unknown) => void) | null = null;
   constructor(url?: string) {
     this.url = url;
     Socket.latest = this;
@@ -701,7 +703,9 @@ describe("mobile terminal input lifecycle", () => {
 
     it("stops a held arrow at pointercancel with no key after it", () => {
       vi.useFakeTimers();
-      onTestFinished(() => vi.useRealTimers());
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
       render(<RemoteTerminal sessionId="a" token="token-a" />);
       establishReady();
       const up = screen.getByRole("button", { name: "Up" });

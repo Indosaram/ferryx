@@ -22,12 +22,16 @@ class TestPointerEvent extends MouseEvent {
 
 function stubPointerEvents() {
   vi.stubGlobal("PointerEvent", TestPointerEvent);
-  onTestFinished(() => vi.unstubAllGlobals());
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
 }
 
 function useFakeTimers() {
   vi.useFakeTimers();
-  onTestFinished(() => vi.useRealTimers());
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
 }
 
 const button = (name: string) => screen.getByRole("button", { name });

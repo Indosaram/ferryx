@@ -120,7 +120,9 @@ class TestPointerEvent extends MouseEvent {
 
 function stubPointerEvents() {
   vi.stubGlobal("PointerEvent", TestPointerEvent);
-  onTestFinished(() => vi.unstubAllGlobals());
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
 }
 
 function drag(row: HTMLElement, dx: number, dy: number) {
