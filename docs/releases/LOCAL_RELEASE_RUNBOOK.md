@@ -230,8 +230,10 @@ Holding the lock, the script then waits while `cargo` or `rustc` processes of an
 compile on that host, so a release does not share cores with someone else's build or test.
 Processes in the script's own process group are not counted, and a `cargo`/`rustc` counts only
 while it or a process under it (build script, C compiler, linker) is runnable and its CPU time
-advanced by at least 5% of a 5-second sample (`ps` state and `time` on Linux and macOS, Win32_Process
-CPU time on Windows): a stopped or zombie process, an idle `cargo run`, or a suspended pane's build
+advanced by at least 5% of a 5-second sample, i.e. 0.25 s. CPU time is read at a resolution that
+keeps that floor: on Linux from `/proc/<pid>/stat` (state and utime+stime in clock ticks, since
+`ps time` there counts whole seconds), on macOS from `ps` state and `time` (hundredths of a
+second), on Windows from Win32_Process CPU time (100 ns units). A stopped or zombie process, an idle `cargo run`, or a suspended pane's build
 does not hold the release. It logs what it waits for every 5 minutes on
 stderr and, after the same `FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES` (`0` turns this wait off),
 compiles anyway with a warning. The release scripts never set or clear `RUSTC_WRAPPER`: the host's

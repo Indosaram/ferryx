@@ -965,7 +965,7 @@ async fn a_half_open_event_socket_goes_silent_after_three_missed_pings_then_ends
     use futures_util::SinkExt;
     let (client, mut server) = socket_pair().await;
     let (_cancel, cancelled) = watch::channel(false);
-    let mut frames = live_text_frames(client, (), cancelled);
+    let mut frames = live_text_frames(client, (), cancelled, false);
     server.send(tungstenite::Message::Text("hello".into())).await.expect("send");
     assert_eq!(frames.next().await.as_deref(), Some("hello"));
     let heard = Instant::now();
@@ -980,11 +980,52 @@ async fn a_half_open_event_socket_goes_silent_after_three_missed_pings_then_ends
     drop(server);
 }
 
+/// Through a relay, WebSocket pings are answered by the relay itself. With the host's text
+/// heartbeat, those pongs do not count: a silent host's rows go stale within three heartbeats,
+/// and the host's own heartbeat reply ends the silence.
+#[tokio::test(start_paused = true)]
+async fn a_relay_that_pongs_for_a_silent_host_still_goes_silent_with_the_heartbeat() {
+    use crate::remote::machine_protocol::{MACHINE_EVENTS_HEARTBEAT_PING, MACHINE_EVENTS_HEARTBEAT_PONG};
+    use futures_util::SinkExt;
+    let (client, mut relay) = socket_pair().await;
+    let (_cancel, cancelled) = watch::channel(false);
+    let mut frames = live_text_frames(client, (), cancelled, true);
+    let (answer, answering) = watch::channel(false);
+    let (pings, mut pinged) = watch::channel(0_usize);
+    let leg = tokio::spawn(async move {
+        while let Some(Ok(message)) = relay.next().await {
+            if message.to_text().is_ok_and(|text| text == MACHINE_EVENTS_HEARTBEAT_PING) {
+                pings.send_modify(|count| *count += 1);
+                // The relay keeps its own leg alive; the host answers only once it is back.
+                let reply = if *answering.borrow() {
+                    tungstenite::Message::Text(MACHINE_EVENTS_HEARTBEAT_PONG.into())
+                } else {
+                    tungstenite::Message::Pong(Vec::new().into())
+                };
+                if relay.send(reply).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let opened = Instant::now();
+    let silent = tokio::time::timeout(WAIT, frames.next()).await.expect("the silence is reported");
+    assert_eq!(silent.as_deref(), Some(SILENT_FRAME));
+    assert_near(opened.elapsed(), LIVENESS_LIMIT);
+    assert!(*pinged.borrow_and_update() >= 2, "text heartbeats went out");
+
+    answer.send_replace(true);
+    let heard = tokio::time::timeout(WAIT, frames.next()).await.expect("heard again");
+    assert_eq!(heard.as_deref(), Some(HEARD_FRAME));
+    assert!(opened.elapsed() < SILENCE_LIMIT, "{:?}", opened.elapsed());
+    leg.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_quiet_event_socket_reports_its_silence_and_the_next_pong_ends_it() {
     let (client, mut server) = socket_pair().await;
     let (_cancel, cancelled) = watch::channel(false);
-    let mut frames = live_text_frames(client, (), cancelled);
+    let mut frames = live_text_frames(client, (), cancelled, false);
     let opened = Instant::now();
     let silent = tokio::time::timeout(WAIT, frames.next()).await.expect("the silence is reported");
     assert_eq!(silent.as_deref(), Some(SILENT_FRAME));
@@ -1005,7 +1046,7 @@ async fn a_quiet_event_socket_reports_its_silence_and_the_next_pong_ends_it() {
 async fn an_answering_event_socket_stays_open_past_the_silence_limit() {
     let (client, mut server) = socket_pair().await;
     let (_cancel, cancelled) = watch::channel(false);
-    let mut frames = live_text_frames(client, (), cancelled);
+    let mut frames = live_text_frames(client, (), cancelled, false);
     let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&pings);
     let peer = tokio::spawn(async move {

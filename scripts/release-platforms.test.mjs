@@ -892,7 +892,9 @@ echo "  700     1   780 Ss   1:05:00.00 /usr/bin/cargo"
     chmodSync(join(tmp, "ps"), 0o755);
     const run = (foreignPolls, options) => {
       rmSync(join(tmp, "polls"), { force: true });
-      return spawnSync("bash", ["-c", `set -euo pipefail\n${foreignBuildWaitPosix(options)}echo COMPILE`], {
+      // No proc root: this exercises the `ps` sample on every host, Linux included.
+      const script = foreignBuildWaitPosix({ procRoot: join(tmp, "no-proc"), ...options });
+      return spawnSync("bash", ["-c", `set -euo pipefail\n${script}echo COMPILE`], {
         env: { ...process.env, PATH: `${tmp}:${process.env.PATH}`, POLLS: join(tmp, "polls"), FOREIGN_POLLS: String(foreignPolls) },
         encoding: "utf8",
       });
@@ -923,6 +925,97 @@ echo "  700     1   780 Ss   1:05:00.00 /usr/bin/cargo"
     assert.match(script, /-v window=5 -v pct=5 /);
 
     assert.equal(foreignBuildWaitPosix({ capSeconds: 0 }), "");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Runs the generated wait with the default 5 s window and 5% floor (0.25 s of CPU) on a fake host.
+ * A fake `sleep` returns at once and advances the host one stage, so the window is the script's
+ * own and nothing waits on a clock. `writeHost <stage>` writes the host's processes for a stage.
+ */
+function runForeignWaitOnFakeHost(tmp, writeHost, options) {
+  writeFileSync(
+    join(tmp, "sleep"),
+    `#!/usr/bin/env bash
+stage=$(( $(cat "$STAGE" 2>/dev/null || echo 0) + 1 ))
+echo "$stage" > "$STAGE"
+"$WRITE_HOST" "$stage"
+`,
+  );
+  writeFileSync(join(tmp, "getconf"), "#!/usr/bin/env bash\necho 100\n");
+  writeFileSync(join(tmp, "write-host"), writeHost);
+  for (const tool of ["sleep", "getconf", "write-host"]) chmodSync(join(tmp, tool), 0o755);
+  writeFileSync(join(tmp, "stage"), "0\n");
+  const env = { ...process.env, PATH: `${tmp}:${process.env.PATH}`, STAGE: join(tmp, "stage"), WRITE_HOST: join(tmp, "write-host") };
+  execFileSync(join(tmp, "write-host"), ["0"], { env });
+  const script = foreignBuildWaitPosix({ capSeconds: 600, pollSeconds: 0, ...options });
+  assert.match(script, /^  sleep 5$/m, "the default window");
+  const result = spawnSync("bash", ["-c", `set -euo pipefail\n${script}echo COMPILE`], { env, encoding: "utf8" });
+  return { ...result, stages: readFileSync(join(tmp, "stage"), "utf8").trim() };
+}
+
+test("foreignBuildWaitPosix: the 5% floor over the 5 s window holds with macOS ps times in hundredths of a second", { skip: process.platform === "win32" }, () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-test-foreign-floor-ps-"));
+  try {
+    // From stage 1 on, a foreign cargo has gained 0.20 s (4%, under the floor) and a foreign rustc
+    // 0.30 s (6%, over it), both during the first poll's window only.
+    writeFileSync(
+      join(tmp, "ps"),
+      `#!/usr/bin/env bash
+if [ "$1" = "-o" ] && [ "$2" = "pgid=" ]; then echo " 4242"; exit 0; fi
+stage=$(cat "$STAGE")
+if [ "$stage" -ge 1 ]; then low=20; high=30; else low=0; high=0; fi
+printf '  200     1   999 R      0:00.%02d cargo\\n' "$low"
+printf '  300     1   999 R      0:00.%02d /opt/rust/bin/rustc\\n' "$high"
+`,
+    );
+    chmodSync(join(tmp, "ps"), 0o755);
+    const result = runForeignWaitOnFakeHost(tmp, "#!/usr/bin/env bash\n", { procRoot: join(tmp, "no-proc") });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "COMPILE\n");
+    assert.match(result.stderr, /waiting for foreign cargo\/rustc \(\d+ s of 600 s\): 300 rustc; \n/);
+    assert.doesNotMatch(result.stderr, /\b200 cargo/, "4% of the window is under the floor");
+    assert.equal(result.stages, "3", "one busy poll (sample and poll sleeps), then one idle poll");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("foreignBuildWaitPosix: reads Linux CPU time from /proc in clock ticks, so the 5% floor is not rounded to whole seconds", { skip: process.platform === "win32" }, () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-test-foreign-floor-proc-"));
+  try {
+    const proc = join(tmp, "proc");
+    // `ps` only answers this script's process group; every sample comes from the fake /proc.
+    writeFileSync(join(tmp, "ps"), `#!/usr/bin/env bash\nif [ "$2" = "pgid=" ]; then echo " 4242"; exit 0; fi\nexit 1\n`);
+    chmodSync(join(tmp, "ps"), 0o755);
+    // /proc/<pid>/stat: pid (comm) state ppid pgrp session tty tpgid flags minflt cminflt majflt
+    // cmajflt utime stime. During the first poll's window (stage 0 -> 1): rustc 300 gains 30 ticks
+    // (0.30 s, 6%), cargo 200 gains 20 (0.20 s, 4%), a linker under cargo 400 gains 100, a stopped
+    // cargo gains 100, an own-group cargo gains 100, and a process whose comm holds spaces and
+    // parentheses gains 100.
+    const writeHost = `#!/usr/bin/env bash
+set -eu
+root=${quoteSh(proc)}
+mkdir -p "$root/self"
+echo "1 (init) S 0 1 1 0 -1 0 0 0 0 0 0 0" > "$root/self/stat"
+t() { if [ "$1" -ge 1 ]; then echo "$2"; else echo 0; fi; }
+proc() { mkdir -p "$root/$1"; echo "$1 ($2) $3 $4 $5 1 0 -1 0 0 0 0 0 $6 $7 0 0 20 0 1" > "$root/$1/stat"; }
+proc 200 cargo R 1 999 "$(t "$1" 15)" "$(t "$1" 5)"
+proc 300 rustc R 1 999 "$(t "$1" 20)" "$(t "$1" 10)"
+proc 400 cargo S 1 998 0 0
+proc 410 ld R 400 998 "$(t "$1" 100)" 0
+proc 500 cargo T 1 997 "$(t "$1" 100)" 0
+proc 600 cargo R 1 4242 "$(t "$1" 100)" 0
+proc 700 "tokio (rt) worker" R 1 996 "$(t "$1" 100)" 0
+`;
+    const result = runForeignWaitOnFakeHost(tmp, writeHost, { procRoot: proc });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "COMPILE\n");
+    assert.match(result.stderr, /waiting for foreign cargo\/rustc \(\d+ s of 600 s\): 300 rustc; 400 cargo; \n/);
+    assert.doesNotMatch(result.stderr, /\b(200|500|600) cargo|tokio/, "under the floor, stopped, own group, not a compiler");
+    assert.equal(result.stages, "3", "one busy poll, then one idle poll");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

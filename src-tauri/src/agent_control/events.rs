@@ -580,9 +580,10 @@ pub struct AgentEventBus {
     observation_sink: Mutex<Option<ObservationSink>>,
     removal_sink: Mutex<Option<RemovalSink>>,
     tx: broadcast::Sender<AgentObservation>,
-    /// The id of every session [`Self::remove_session`] removed, so machine sockets can tell
-    /// their peers the session is gone.
-    removed_tx: broadcast::Sender<String>,
+    /// The id of every session [`Self::remove_session`] removed, with [`Self::head`] at its
+    /// removal, so machine sockets can tell their peers the session is gone and drop its older
+    /// readings.
+    removed_tx: broadcast::Sender<(String, u64)>,
     /// Advisory `referenceHistoryChanged` frames. A relay forwards these bytes opaquely.
     history_tx: broadcast::Sender<String>,
     machine_events: Mutex<Option<Arc<crate::remote::machine_events::MachineEvents>>>,
@@ -907,7 +908,7 @@ impl AgentEventBus {
 
     /// The ids of sessions removed from now on. A lagged receiver no longer knows which sessions
     /// are gone and must have its subscribers read the whole list again.
-    pub fn subscribe_removals(&self) -> broadcast::Receiver<String> {
+    pub fn subscribe_removals(&self) -> broadcast::Receiver<(String, u64)> {
         self.removed_tx.subscribe()
     }
 
@@ -987,7 +988,7 @@ impl AgentEventBus {
             sink(session_id);
         }
         // Announced even for a session with no reading: a peer may hold its row from a list.
-        let _ = self.removed_tx.send(session_id.to_owned());
+        let _ = self.removed_tx.send((session_id.to_owned(), self.head()));
         latest || seed || read || input
     }
 

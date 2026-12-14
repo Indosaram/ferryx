@@ -346,20 +346,21 @@ pub fn reservation(row: &SupervisorLeaseRecord) -> Option<(&str, u64)> {
 }
 
 /// What a lease ack reports about a released `row` at relay time `now` in `epoch`: the move
-/// target it is reserved for, if any, and the seconds left of that reservation (0 once lapsed
-/// or from an older epoch). `None` for a row that is not released.
+/// target it is reserved for, if any, and the seconds left of that reservation (0 once lapsed).
+/// A row from an older epoch reports no target: a restored or replicated row may lag what its
+/// holder ran, so it must never read as a move's final checkpoint. `None` for a row that is not
+/// released.
 pub fn release_report(row: &SupervisorLeaseRecord, epoch: u64, now: u64) -> Option<SupervisorLeaseReleased> {
     if !row.released {
         return None;
     }
-    let Some((target, until)) = reservation(row) else {
+    let Some((target, until)) = reservation(row).filter(|_| fence_epoch(row.fence) == epoch) else {
         return Some(SupervisorLeaseReleased::default());
     };
-    let left = if fence_epoch(row.fence) == epoch { until.saturating_sub(now) } else { 0 };
     Some(SupervisorLeaseReleased {
         reserved_for: Some(target.to_string()),
         reserved_for_label: None,
-        reservation_expires_in_secs: Some(left),
+        reservation_expires_in_secs: Some(until.saturating_sub(now)),
     })
 }
 

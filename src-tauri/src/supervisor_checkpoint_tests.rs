@@ -480,6 +480,34 @@ async fn a_retried_move_after_a_failed_hand_back_imports_the_final_checkpoint_as
     assert_eq!((row.holder_machine_id.as_str(), row.fence), (B, fence + 1));
 }
 
+/// Review M4: a move release recorded before a relay epoch bump (a restored or promoted replica)
+/// may lag what its holder ran, so it is not reported as a move and its checkpoint stays a
+/// restore: the provider gate still refuses an `omo` checkpoint instead of a silent rollback.
+#[tokio::test]
+async fn a_move_release_from_an_older_relay_epoch_is_imported_as_a_restore() {
+    let relay = Relay::new();
+    let fence = relay.acquire(A, None, false).unwrap();
+    let (_dir, store) = store();
+    let state = CheckpointState::default();
+    let importer = Importer { refuse_restore: true, ..Default::default() };
+    let (holder, lease) = (holder(&relay, fence, true), lease(&relay, &state));
+    let id = holder.newest();
+    assert!(relay.tx(|tx, now| lease::release_to(tx, USER, A, fence, now, Some(id.as_str()), B)).unwrap());
+    relay.tx(|tx, _| lease::bump_relay_epoch(tx)).unwrap();
+    assert_eq!(
+        relay.query(B).released,
+        Some(crate::remote::protocol::SupervisorLeaseReleased::default()),
+        "no move target is reported from an older epoch"
+    );
+
+    let error = move_here(&lease, &holder, &importer, &store, &state, false, 1_010).await.unwrap_err();
+
+    assert_eq!(error.code, ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED);
+    assert!(importer.imported.lock().is_empty(), "nothing staged");
+    assert!(lease.acquires.lock().is_empty());
+    assert_eq!(relay.row().holder_machine_id, A);
+}
+
 /// While a move's reservation runs, no other machine counts as promotable: the relay would refuse
 /// it (`LEASE_RESERVED`), even the releasing holder whose row it is. The target may take it.
 #[test]

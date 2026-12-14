@@ -1259,9 +1259,9 @@ fn attach_error(code: String, relay_origin: &str) -> AttachError {
 /// The text frames of a machine event socket. The lease rides along, so a forget or re-pair of
 /// the host ends the stream.
 fn text_frames(events: super::client::PairedMachineEvents) -> FrameStream {
-    let super::client::PairedMachineEvents { socket, lease, .. } = events;
+    let super::client::PairedMachineEvents { socket, lease, heartbeat, .. } = events;
     let cancelled = lease.cancellation();
-    live_text_frames(socket, lease, cancelled)
+    live_text_frames(socket, lease, cancelled, heartbeat)
 }
 
 /// Reads text frames off `socket`, pinging it every [`PING_INTERVAL`] while nothing is heard.
@@ -1269,10 +1269,16 @@ fn text_frames(events: super::client::PairedMachineEvents) -> FrameStream {
 /// host's rows stale while the socket waits, and [`HEARD_FRAME`] when a pong ends the silence (a
 /// text frame ends it too). A socket nothing has been heard from for [`SILENCE_LIMIT`] (a
 /// half-open route) ends the stream, so the watcher reconnects.
+///
+/// With `heartbeat` (the host advertises
+/// [`MACHINE_EVENTS_HEARTBEAT_CAPABILITY`](crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY))
+/// the pings are text frames the host answers itself, and only text frames count as heard: a
+/// relay answers WebSocket pings on its own, so its pongs prove nothing about the host.
 fn live_text_frames<S, K>(
     socket: S,
     keep: K,
     cancelled: watch::Receiver<bool>,
+    heartbeat: bool,
 ) -> FrameStream
 where
     S: Stream<Item = Result<tungstenite::Message, tungstenite::Error>>
@@ -1282,6 +1288,7 @@ where
         + 'static,
     K: Send + 'static,
 {
+    use crate::remote::machine_protocol::{MACHINE_EVENTS_HEARTBEAT_PING, MACHINE_EVENTS_HEARTBEAT_PONG};
     use futures_util::SinkExt;
     use tungstenite::Message;
     struct Reader<S, K> {
@@ -1315,7 +1322,11 @@ where
             };
             let Some(message) = woke else {
                 if Instant::now() >= ping_at {
-                    let ping = reader.socket.send(Message::Ping(Vec::new().into()));
+                    let ping = reader.socket.send(if heartbeat {
+                        Message::Text(MACHINE_EVENTS_HEARTBEAT_PING.into())
+                    } else {
+                        Message::Ping(Vec::new().into())
+                    });
                     if !matches!(tokio::time::timeout(PING_INTERVAL, ping).await, Ok(Ok(()))) {
                         return None;
                     }
@@ -1323,18 +1334,24 @@ where
                 }
                 continue;
             };
+            let text = match message {
+                Some(Ok(Message::Text(text))) => Some(text),
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return None,
+                // A relay pongs by itself: with the heartbeat, only the host's text is heard.
+                Some(Ok(_)) if heartbeat => continue,
+                Some(Ok(_)) => None,
+            };
             reader.heard = Instant::now();
-            match message {
-                Some(Ok(Message::Text(text))) => {
+            match text {
+                Some(text) if !(heartbeat && text.as_str() == MACHINE_EVENTS_HEARTBEAT_PONG) => {
                     reader.silent = false;
                     return Some((text.to_string(), reader));
                 }
-                Some(Ok(Message::Close(_)) | Err(_)) | None => return None,
-                Some(Ok(_)) if reader.silent => {
+                _ if reader.silent => {
                     reader.silent = false;
                     return Some((HEARD_FRAME.to_owned(), reader));
                 }
-                Some(Ok(_)) => {}
+                _ => {}
             }
         }
     }))

@@ -750,8 +750,12 @@ export function foreignBuildWaitMinutes(env = process.env) {
  *
  * A cargo/rustc counts only while it, or a process under it (build script, cc, linker), is
  * runnable (not stopped or a zombie) and its CPU time advanced by at least `minCpuPercent` of the
- * `sampleSeconds` between two `ps` samples. An idle `cargo run`, a suspended pane's build or an
+ * `sampleSeconds` between two samples. An idle `cargo run`, a suspended pane's build or an
  * orphaned cargo waiting on nothing does not hold the release.
+ *
+ * CPU time comes from `<procRoot>/<pid>/stat` (utime+stime in clock ticks) where that exists, as on
+ * Linux, whose `ps time` has whole-second resolution and would raise a 5% floor over 5 s to 20%;
+ * elsewhere from `ps time`, which macOS reports in hundredths of a second.
  */
 export function foreignBuildWaitPosix({
   capSeconds,
@@ -759,12 +763,29 @@ export function foreignBuildWaitPosix({
   logEverySeconds = 300,
   sampleSeconds = 5,
   minCpuPercent = 5,
+  procRoot = "/proc",
 }) {
   if (!(capSeconds > 0)) return "";
   return `# Do not share cores with another session's build or test: wait while cargo/rustc compile on
 # this host outside this script's process group (the release's own processes). One counts only
 # while it or a process under it is runnable and used CPU between two samples.
+# One line per process: pid ppid pgid state cpu-seconds comm.
 ferryx_ps_sample() {
+  if [ -r ${quoteSh(procRoot)}/self/stat ]; then
+    ferryx_clk_tck=$(getconf CLK_TCK 2>/dev/null || echo 100)
+    for ferryx_stat in ${quoteSh(procRoot)}/[0-9]*/stat; do
+      if { read -r ferryx_stat_line < "$ferryx_stat"; } 2>/dev/null; then printf '%s\\n' "$ferryx_stat_line"; fi
+    done | awk -v hz="$ferryx_clk_tck" '{
+      # comm sits in parentheses and may hold spaces or parentheses itself.
+      close_at = 0
+      for (i = length($0); i > 0; i--) if (substr($0, i, 1) == ")") { close_at = i; break }
+      open_at = index($0, "(")
+      if (!open_at || close_at <= open_at) next
+      if (split(substr($0, close_at + 2), f, " ") < 13) next
+      printf "%s %s %s %s %.2f %s\\n", $1, f[2], f[3], f[1], (f[12] + f[13]) / hz, substr($0, open_at + 1, close_at - open_at - 1)
+    }'
+    return 0
+  fi
   LC_ALL=C ps -A -o pid= -o ppid= -o pgid= -o state= -o time= -o comm=
 }
 ferryx_foreign_builds() {

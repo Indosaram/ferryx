@@ -50,6 +50,11 @@ const HAND_BACK_RELEASE_ATTEMPTS: usize = 3;
 const HAND_BACK_RETRY_FOR: Duration = Duration::from_secs(
     crate::account::supervisor_lease::TTL_SECS + crate::account::supervisor_lease::GRACE_SECS,
 );
+/// Bound on each relay call of a hand-back retry, which runs on the driver loop before a tick:
+/// a relay that does not answer must not hold back queued commands for long. A retry whose
+/// answer is lost is harmless: both the acquire (the row's own holder) and the release (same
+/// holder and fence) are answered the same way when sent again.
+const HAND_BACK_RETRY_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the first relay session may take before boot counts as relay-unreachable.
 pub const BOOT_UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
 /// Longest sleep between ticks while the relay refuses the lease (Unleased): the
@@ -743,6 +748,13 @@ enum HandBackStep {
     Unanswered { fence: Option<u64> },
 }
 
+impl HandBackStep {
+    /// The relay confirmed it granted this machine the hand-back's lease.
+    fn granted(&self) -> bool {
+        matches!(self, Self::Released | Self::ReleaseRefused | Self::Unanswered { fence: Some(_) })
+    }
+}
+
 impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
     async fn run(
         self,
@@ -886,6 +898,13 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                 && matches!(self.state.role(), Role::Standby { .. })
                 && self.checkpoints.hub_stopped()
             {
+                queue.push_front(Action::SendQuery);
+                continue;
+            }
+            // While a hand-back is unconfirmed the relay may have granted this machine the lease
+            // without telling it: the hand-back's retry is the only acquire it sends, so the
+            // relay's own-row rule never hands that lease to this machine's cadence.
+            if matches!(action, Action::SendAcquire { .. }) && !explicit && self.hand_back.lock().is_some() {
                 queue.push_front(Action::SendQuery);
                 continue;
             }
@@ -1062,7 +1081,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
     /// takes the reservation (an unforced acquire presenting `checkpoint`) and releases it at
     /// once reserved for `to`, recording `checkpoint`. Neither ack goes into the role machine,
     /// so this machine stays standby and its hub never starts on the checkpoint it failed to
-    /// import; once it may have been granted the lease it pauses auto-acquire as after any
+    /// import; once the relay confirmed it granted the lease it pauses auto-acquire as after any
     /// release, until a query shows `to` (or another machine) holding the lease again. When
     /// this machine's own cadence already took the lease, the hub is stood down through a
     /// normal move release instead.
@@ -1079,36 +1098,49 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
             return self.release_to(to).await;
         }
         *self.hand_back.lock() = None;
-        let step = self.hand_back_step(&to, checkpoint.as_deref(), None, HAND_BACK_RELEASE_ATTEMPTS).await;
-        match step {
-            HandBackStep::NotGranted => return false,
-            HandBackStep::Unanswered { fence } => {
-                tracing::warn!("supervisor lease hand-back not confirmed by the relay; retrying it at the lease cadence");
-                *self.hand_back.lock() = Some(PendingHandBack {
-                    to,
-                    checkpoint,
-                    fence,
-                    until: tokio::time::Instant::now() + HAND_BACK_RETRY_FOR,
-                });
-            }
-            HandBackStep::Released | HandBackStep::ReleaseRefused => {}
+        let step = self
+            .hand_back_step(&to, checkpoint.as_deref(), None, HAND_BACK_RELEASE_ATTEMPTS, LEASE_CALL_TIMEOUT)
+            .await;
+        if let HandBackStep::Unanswered { fence } = step {
+            tracing::warn!("supervisor lease hand-back not confirmed by the relay; retrying it at the lease cadence");
+            *self.hand_back.lock() = Some(PendingHandBack {
+                to,
+                checkpoint,
+                fence,
+                until: tokio::time::Instant::now() + HAND_BACK_RETRY_FOR,
+            });
         }
-        // This machine was (or may have been) granted the lease and gave it up: like after any
-        // release, its auto-acquire pauses, so its own cadence never takes the row back through
-        // the relay's own-row rule and runs a hub that lacks the checkpoint it failed to import.
-        self.feed_with(Event::ReleaseAcknowledged { moved: false }, true).await;
+        if step.granted() {
+            self.pause_after_hand_back().await;
+        }
         matches!(step, HandBackStep::Released)
     }
 
+    /// The relay granted this machine the hand-back's lease and it gave it up: like after any
+    /// release, its auto-acquire pauses, so its own cadence never takes the row back through the
+    /// relay's own-row rule and runs a hub that lacks the checkpoint it failed to import. Only a
+    /// confirmed grant pauses: a machine never granted anything must stay ready to take over,
+    /// even when the previous holder later retakes its row at the fence it paused on.
+    async fn pause_after_hand_back(&self) {
+        self.feed_with(Event::ReleaseAcknowledged { moved: false }, true).await;
+    }
+
     /// One hand-back attempt: the acquire of the reservation (skipped when `granted` names the
-    /// confirmed grant), then up to `release_attempts` releases of that fence reserved for `to`.
+    /// confirmed grant), then up to `release_attempts` releases of that fence reserved for `to`;
+    /// each relay call gives up after `limit`.
     async fn hand_back_step(
         &self,
         to: &str,
         checkpoint: Option<&str>,
         granted: Option<u64>,
         release_attempts: usize,
+        limit: Duration,
     ) -> HandBackStep {
+        let call = |request: SupervisorLeaseRequest| async move {
+            tokio::time::timeout(limit, self.transport.call(request))
+                .await
+                .unwrap_or(Err(LeaseCallError::Timeout))
+        };
         let fence = match granted {
             Some(fence) => fence,
             None => {
@@ -1117,7 +1149,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                     checkpoint_id: checkpoint.map(str::to_owned),
                     force: false,
                 });
-                match self.transport.call(acquire).await {
+                match call(acquire).await {
                     Ok(ack) if ack.outcome == SupervisorLeaseOutcome::Granted => {
                         match ack.fence.filter(|fence| *fence > 0) {
                             Some(fence) => fence,
@@ -1146,7 +1178,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                 checkpoint_id: checkpoint.map(str::to_owned),
                 reserved_for: Some(to.to_owned()),
             });
-            match self.transport.call(release).await {
+            match call(release).await {
                 Ok(ack) if ack.outcome == SupervisorLeaseOutcome::Released => return HandBackStep::Released,
                 Ok(ack) => {
                     tracing::warn!(outcome = ?ack.outcome, reason = ?ack.reason_code, "supervisor lease hand-back release refused");
@@ -1158,10 +1190,12 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         HandBackStep::Unanswered { fence: Some(fence) }
     }
 
-    /// Retries an unconfirmed hand-back once (one release attempt). It ends when the relay
-    /// answers, when this machine runs the hub or was handed over, or once the hand-back's grant
-    /// lapsed at the relay (`until`): the previous holder then retakes the lease through the
-    /// checkpoint gate on its own (its final checkpoint is the one the row records).
+    /// Retries an unconfirmed hand-back once (one release attempt, each call bounded by
+    /// [`HAND_BACK_RETRY_CALL_TIMEOUT`]). It ends when the relay answers, when this machine runs
+    /// the hub or was handed over, or once the hand-back's grant lapsed at the relay (`until`):
+    /// the previous holder then retakes the lease through the checkpoint gate on its own (its
+    /// final checkpoint is the one the row records). A retry that first confirms the grant
+    /// pauses auto-acquire then; one that ends without a grant leaves it running.
     async fn retry_hand_back(&self) {
         let Some(pending) = self.hand_back.lock().clone() else { return };
         if self.state.handed_over() || self.state.role().runs_hub() {
@@ -1173,7 +1207,12 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
             *self.hand_back.lock() = None;
             return;
         }
-        let step = self.hand_back_step(&pending.to, pending.checkpoint.as_deref(), pending.fence, 1).await;
+        let step = self
+            .hand_back_step(&pending.to, pending.checkpoint.as_deref(), pending.fence, 1, HAND_BACK_RETRY_CALL_TIMEOUT)
+            .await;
+        if pending.fence.is_none() && step.granted() {
+            self.pause_after_hand_back().await;
+        }
         let next = match step {
             HandBackStep::Unanswered { fence } => Some(PendingHandBack { fence: fence.or(pending.fence), ..pending }),
             HandBackStep::Released => {
@@ -2695,6 +2734,7 @@ mod tests {
                 capability,
                 sent: Mutex::new(Vec::new()),
                 lose_releases: Mutex::new(false),
+                lose_acquires: Mutex::new(false),
             })
         }
 
@@ -2818,6 +2858,8 @@ mod tests {
         sent: Mutex<Vec<SupervisorLeaseRequest>>,
         /// Releases never reach the relay and get no answer (a lost round trip).
         lose_releases: Mutex<bool>,
+        /// Acquires never reach the relay and get no answer.
+        lose_acquires: Mutex<bool>,
     }
 
     impl StoreLink {
@@ -2844,7 +2886,11 @@ mod tests {
         }
 
         async fn call(&self, request: SupervisorLeaseRequest) -> Result<SupervisorLeaseAck, LeaseCallError> {
-            let lost = matches!(request, SupervisorLeaseRequest::SupervisorLeaseRelease(_)) && *self.lose_releases.lock();
+            let lost = match request {
+                SupervisorLeaseRequest::SupervisorLeaseRelease(_) => *self.lose_releases.lock(),
+                SupervisorLeaseRequest::SupervisorLeaseAcquire(_) => *self.lose_acquires.lock(),
+                _ => false,
+            };
             if lost {
                 self.sent.lock().push(request);
                 return Err(LeaseCallError::Timeout);
@@ -3131,6 +3177,35 @@ mod tests {
         assert!(relay.now() < granted_at + lease::TTL_SECS, "retaken long before the hand-back grant lapsed");
         assert!(held_fence(&b.state().role()).is_none(), "B never ran the supervisor");
         a_task.abort();
+        b_task.abort();
+    }
+
+    /// Review M3: B's hand-back acquire never reached the relay, so B was granted nothing and
+    /// must not pause. A retakes its own row at the same fence once the reservation lapsed; when
+    /// A later dies, B still takes over (a paused B waited for a fence above A's forever).
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_hand_back_acquire_leaves_the_target_ready_to_fail_over() {
+        let relay = StoreRelay::new();
+        let last = checkpoint('f', false);
+        let (a, a_task, _a_link, _) = store_client(&relay, "mach-a", last.clone()).await;
+        let fence = held_fence(&wait_role(&a, |r| held_fence(r).is_some()).await).unwrap();
+        let (b, b_task, b_link, _) = store_client(&relay, "mach-b", checkpoint('f', true)).await;
+        wait_role(&b, |r| names_holder(r, "mach-a")).await;
+        assert!(a.release_to("mach-b").await);
+
+        *b_link.lose_acquires.lock() = true;
+        assert!(!b.hand_back("mach-a", Some(last.id.as_str())).await, "the acquire was never answered");
+        let retaken = held_fence(&wait_role(&a, |r| held_fence(r).is_some()).await).unwrap();
+        assert_eq!(retaken, fence, "A retook its own row at the same fence");
+        *b_link.lose_acquires.lock() = false;
+        wait_role(&b, |r| names_holder(r, "mach-a")).await;
+
+        a_task.abort();
+        let expires_at = relay.row().expires_at;
+        let taken = held_fence(&wait_role(&b, |r| held_fence(r).is_some()).await).unwrap();
+        assert!(taken > fence);
+        assert!(relay.now() >= expires_at + lease::GRACE_SECS, "only once A's lease lapsed");
+        assert_eq!(relay.row().holder_machine_id, "mach-b");
         b_task.abort();
     }
 
