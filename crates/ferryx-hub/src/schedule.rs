@@ -2098,7 +2098,7 @@ pub async fn finish_run(
     if retired {
         tracing::info!(%job_id, "cron job kept skipping outside its window; retired");
         let line = crate::locale::text(
-            &format!("[크론 {job_id}] 실행 기간이 끝난 뒤 {RETIRE_AFTER_SKIPS}회 연속 건너뛰어 은퇴 처리하고 껏습니다."),
+            &format!("[크론 {job_id}] 실행 기간이 끝난 뒤 {RETIRE_AFTER_SKIPS}회 연속 건너뛰어 은퇴 처리하고 껐습니다."),
             &format!("[cron {job_id}] skipped outside its window {RETIRE_AFTER_SKIPS} runs in a row, so it was retired and disabled."),
         );
         if let Err(error) = crate::http::record_log(pool, "info", &line).await {
@@ -4961,7 +4961,10 @@ mod tests {
         assert!(paused_reason(&job_payload_of(&pool, "job").await).is_none());
         assert_eq!(paused_incidents(&pool, "job", "open").await, 0);
 
-        eprintln!("QA happy before run-3: (enabled, next_run_at) = {:?}", job_row(&pool, "job").await);
+        eprintln!(
+            "QA happy before run-3: (enabled, next_run_at) = {:?}",
+            job_row(&pool, "job").await
+        );
         fail_run(&pool, "job", "run-3", &same_failure(3)).await;
         eprintln!(
             "QA happy after run-3: (enabled, next_run_at) = {:?} paused_reason = {:?}",
