@@ -91,7 +91,12 @@ trap 'on_signal' INT TERM HUP
 roster=${FERRYX_BUILD_HOSTS_FILE:-$HOME/.config/ferryx/build-hosts}
 read -r transport target extra < <(awk -v h="$host" '$1==h && $2 !~ /^#/ {$1=""; print; exit}' "$roster")
 for tok in ${extra:-}; do
-  case "$tok" in cli=?*) [ -n "${FERRYX_CLI:-}" ] || fx_cli=${tok#cli=} ;; esac
+  case "$tok" in
+    cli=?*) [ -n "${FERRYX_CLI:-}" ] || fx_cli=${tok#cli=} ;;
+    # The image a cloud box boots from; the e2b adapter reads `E2B_TEMPLATE` at acquire
+    # time. A line without it keeps the account default (`base`, 2 vCPU / 512 MB).
+    template=?*) [ "$target" != e2b ] || export E2B_TEMPLATE=${tok#template=} ;;
+  esac
 done
 [ -n "${transport:-}" ] || { echo "build-remote: host $host is not in the roster" >&2; exit 1; }
 [ -n "${target:-}" ] || { echo "build-remote: host $host has no target in the roster" >&2; exit 1; }
@@ -469,7 +474,7 @@ JOB
         # answering (E2B ends every box after one hour) fails the run after 5 misses.
         off=0; misses=0; status=""
         while [ -z "$status" ]; do
-          if "$fx_cli" cloud exec "$cloud_box" -- "cat \"\$HOME/fxjob/rc\" 2>/dev/null; echo; tail -c +$((off + 1)) \"\$HOME/fxjob/log\" 2>/dev/null | head -c 1048576 | base64 | tr -d '\\n'" >"$stage/poll" 2>>"$stage/exec.err"; then
+          if "$fx_cli" cloud exec "$cloud_box" -- "printf %s \"\$(cat \"\$HOME/fxjob/rc\" 2>/dev/null)\"; echo; tail -c +$((off + 1)) \"\$HOME/fxjob/log\" 2>/dev/null | head -c 1048576 | base64 | tr -d '\\n'" >"$stage/poll" 2>>"$stage/exec.err"; then
             misses=0
             rc_line=$(sed -n 1p "$stage/poll")
             sed -n 2p "$stage/poll" | base64 -d >"$stage/chunk" 2>/dev/null || : >"$stage/chunk"

@@ -1412,14 +1412,17 @@ async fn acquire_box(
     };
     let mut last_error: Option<(i32, String)> = None;
     for (attempt, provider_name) in candidates.iter().enumerate() {
-        let machine_name = format!("fx-pool-{}-{attempt}", unix_seconds());
+        // The pid keeps two acquires in the same second from naming the same box, and the lease
+        // is taken before the box exists: a concurrent acquire's `claim_first_free` would
+        // otherwise lease this box the moment its catalog row turns ready, before we claim it.
+        let machine_name = format!("fx-pool-{}-{pid}-{attempt}", unix_seconds());
+        let lease = match pool.claim_machine(&machine_name, pid, task_id) {
+            Ok(lease) => lease,
+            Err(error) => return fail(EXIT_FAILURE, &error),
+        };
         eprintln!("[cloud] provisioning pooled box `{machine_name}` on {provider_name}...");
         match provision_machine(&context, provider_name, &machine_name, ttl).await {
             Ok((row, _egress)) => {
-                let lease = match pool.claim_machine(&row.name, pid, task_id) {
-                    Ok(lease) => lease,
-                    Err(error) => return fail(EXIT_FAILURE, &error),
-                };
                 let Some(provider) = registry.get(&row.provider) else {
                     let _ = pool.release(&row.name, Some(&lease.lease_id), true);
                     return fail(EXIT_FAILURE, &format!("unknown provider: {}", row.provider));
@@ -1444,6 +1447,7 @@ async fn acquire_box(
                 }
             }
             Err((code, detail)) => {
+                let _ = pool.release(&machine_name, Some(&lease.lease_id), true);
                 eprintln!("[cloud] {provider_name} failed: {detail}");
                 last_error = Some((code, detail));
             }

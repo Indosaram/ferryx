@@ -7,6 +7,11 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 SUDO=
 [ "$(id -u)" = 0 ] || SUDO=sudo
+# E2B writes /etc/resolv.conf without a final newline, which zig's resolver rejects
+# (ResolvConfParseFailed) when ghostty's build fetches its packages.
+if [ -s /etc/resolv.conf ] && [ -n "$(tail -c 1 /etc/resolv.conf)" ]; then
+  echo | $SUDO tee -a /etc/resolv.conf >/dev/null
+fi
 $SUDO apt-get update -qq
 $SUDO apt-get install -y -qq build-essential cmake pkg-config libssl-dev curl git unzip xz-utils \
   libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
