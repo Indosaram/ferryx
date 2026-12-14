@@ -378,7 +378,7 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
             let mut capabilities = vec!["directoryBrowseV1", "machineWorkspaceV1", "managedWorktreesV1", "pairedPasteUploadV1", "pairedPasteUploadV2", "pairedFileReadV1", "pairedFileWriteV1", "vaultSyncV1", "pairedFileListV1", "pairedFileMkdirV1", "layoutSyncV1"];
             capabilities.push(crate::remote::repo_discovery::REPO_DISCOVERY_CAPABILITY);
             capabilities.push(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
-            if machine_terminal_ready { capabilities.push("terminalCreateV1"); capabilities.push("terminalStreamV1"); capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1); capabilities.push(crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY); }
+            if machine_terminal_ready { capabilities.push("terminalCreateV1"); capabilities.push("terminalStreamV1"); capabilities.push(crate::remote::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY); capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1); capabilities.push(crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY); }
             // DAG streaming is advertised whenever the catalog that resolves remote
             // roots is readable, independent of terminal readiness.
             if server.remote_state.machine_services.as_ref().is_some_and(|services| services.workspaces.catalog().is_ok()) {
@@ -387,6 +387,8 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
             // The forwarded RPC socket needs only the machine Control scope this branch already
             // requires, so every machine-control host advertises it.
             capabilities.push(crate::remote::cloud_socket::SOCKET_FORWARD_CAPABILITY);
+            capabilities.push(crate::remote::exec_api::EXEC_CAPABILITY);
+            capabilities.push(crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
@@ -395,13 +397,25 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
             capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
             capabilities.push(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
+            capabilities.push(crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
             // One browser command per request, on the same backend the remote UI drives.
             capabilities.push(crate::remote::server::BROWSER_REMOTE_CAPABILITY);
             if crate::hub_runtime::supervisor_available() {
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_LANE_LIFECYCLE_CAPABILITY);
+                capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
             }
+            if server.remote_state.vault_remote_lease_ready() {
+                capabilities.push(crate::vault::VAULT_REMOTE_LEASE_CAPABILITY);
+            }
+            #[cfg(feature = "remote-desktop")]
+            if server.remote_state.remote_desktop.is_capable().await {
+                capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
+            }
+            capabilities.extend(crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES);
+            // The owner CLI pairs the host owner (Machine+Control, no account machine id), so mail is offered.
+            capabilities.push(crate::daemon::mail_service::MAIL_CAPABILITY);
             serde_json::json!(capabilities)
         } else if machine_terminal_ready {
             serde_json::json!([
