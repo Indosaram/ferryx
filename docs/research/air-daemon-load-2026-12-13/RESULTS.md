@@ -54,13 +54,13 @@ Sources: `task-13-linux.log`, `linux-4514-steps/`, `a03d-attempt-2.log`, ledger.
 | `4514b1bf9`, vultr-build (root) | `cargo check`, `cli_build`, `cli_check_nodefault`, `ui build` | ok | - |
 | | combined filters (`combined-gate-filters.txt`) | all N > 0. Two failures: `predecessor_retire_tests` 17/1 (with `ssh_survival_tests` 62/1, the same test) and `reference_chat` 730/1 | retire test INTRODUCED, fixed by `f274e0e6b` (19/0 and 64/0 at `df0b86c3d` and `ee7d56b41`). `reference_chat` is HOST (root): 725/1 at base as root, 731/0 non-root at `b3442c190` and `ee7d56b41` |
 | | `cargo test --lib` | 9095 passed / 13 failed | 2 x a03 INTRODUCED, fixed (see `584ac94f6` below). Retire test INTRODUCED, fixed. `p03` auth, `a06` filesystem, `ssh_bridge_live_loopback`, `direct_ssh_real_transport`, `remote_ssh_first_spawn_automatically`: PRE-EXISTING (fail at base on omarchy). `remote_ssh_first_spawn_child`: FLAKY at base. `r12_unreadable_root`, session quarantine, `ssh::browse` unreadable, worktree unwritable exclude: HOST (root), base unverified. `reference_chat` staged delete: HOST (root) |
-| | clippy | base 37 errors, head 40 | 4 INTRODUCED (`predecessor_retire` result_large_err x3, `secure_http` type_complexity), fixed in `ee7d56b41` |
+| | clippy | head 40 errors; the base error count was not recorded (the base clippy step logged only `rc=101`) | 4 INTRODUCED (`predecessor_retire` result_large_err x3, `secure_http` type_complexity), fixed in `ee7d56b41` |
 | | `cargo fmt --check` | fails | PRE-EXISTING tree-wide: fails at base; 871 files differ under rustfmt 1.98 |
 | | UI full | 14217 passed / 28 failed (6 files) | 21 in RemoteAttention, RemoteUI, RemoteApp.mobileTopBar, RemoteSsh and agentReconnect.integration: PRE-EXISTING. 7 in `SettingsDialog.cli.test.tsx`: INTRODUCED, fixed in `ee7d56b41` (7/7) |
 | `ee7d56b41`, omarchy (non-root, rustc 1.98.1) | `predecessor_retire_tests`, `ssh_survival_tests`, `retained_recovery_tests`, `secure_http`, `reference_chat` | 19/0, 64/0, 8/0, 16/0, 731/0 | - |
 | | clippy | 35 errors, 6 in diff files | all 6 PRE-EXISTING at base. INTRODUCED = 0 |
-| | a03 owner-CLI fixture | 0 passed / 4 failed | INTRODUCED, fixed by later a03 commits |
-| `584ac94f6`, omarchy (non-root) | a03 owner-CLI fixture | 3 passed / 0 failed | - |
+| | a03 owner-CLI fixture | 0 passed / 2 failed (top-level run; the step sum of 4 double-counted nested child-runner lines) | INTRODUCED, fixed by later a03 commits |
+| `584ac94f6`, omarchy (non-root) | a03 owner-CLI fixture | 2 passed / 0 failed (top-level run; the step sum of 3 counted a nested child-runner line) | - |
 | | clippy | 35 errors, 6 in diff files | all PRE-EXISTING. INTRODUCED = 0 |
 
 The ledger (2026-12-14T03:12Z) records that the other filters, taken from the `21105b854` receipts, all pass.
@@ -87,7 +87,7 @@ Sources: `task-13-windows.log`, ledger. Host: maho-win, rustc 1.100.0.
 | Head | Step | Result | Classification |
 |---|---|---|---|
 | `4514b1bf9` | `cargo check`, `cli_build` | rc 0 | - |
-| | `cargo test --lib` | 7952 passed / 21 failed | all 21 fail at base `7dabf37ce`: PRE-EXISTING |
+| | `cargo test --lib` | 21 failed; passed count not recorded as a binary summary. The raw `STEP_END` line sums 7952 (a step sum, which over-counts nested child-runner lines on macOS), and the log's VERDICTS line says 7951 | all 21 fail at base `7dabf37ce`: PRE-EXISTING |
 | | `cli_check_nodefault` | failed: disk full (os error 112) | HOST. Rerun at `df0b86c3d`: rc 0 |
 | `df0b86c3d` | clippy | head 74 vs base 73 | the one head-only error, `secure_http.rs` type_complexity, was INTRODUCED and fixed in `ee7d56b41` |
 | `ee7d56b41` | clippy | 72 errors, 5 in diff files | all 5 PRE-EXISTING at base. INTRODUCED = 0 |
@@ -128,7 +128,7 @@ Sources: `task-14-before.txt`, `task-14-after.txt`, `task-14-air-raw2/`, `task-1
 | `terminal_remote_status` emits | <= 50 in >= 18/20 | 2908..4914 (0/20) | 4234..5656 (0/20) | FAIL: no dev daemon |
 | `cmd_terminal_remote_retry` | <= 2 in >= 18/20 | 18..24 | 0 in 19/20 (9 in the first window, then 0 after the pause at 12 attempts) | PASS (19/20) |
 | `cmd_agent_acknowledge_outcome` | <= 2 in >= 18/20 | 0..2 | 0..2 (20/20) | PASS |
-| `cmd_switch_debug_log*` invokes | <= 30 in >= 18/20 | 0..1 (release GUI, switch debug off) | 45..67 (0/20) | FAIL: led to row 20 |
+| `cmd_switch_debug_log*` invokes | <= 30 in >= 18/20 | 0..1 (release GUI, switch debug off) | 45..61 (0/20; 67 was window 2, outside the last 20) | FAIL: led to row 20 |
 | `daemon.perf` lines (`shortcut + throttled >= whole`) | present | n/a | 0 lines | FAIL: no dev daemon |
 | `app.perf.recovery` lines | present | 0 | 4 | PASS |
 | `MACHINE_OFFLINE` in `daemon.log*` | report | 8307 | 8307 | delta 0 |
@@ -219,13 +219,14 @@ Sources: `task-14-after.txt`, `task-14-after-1213.90.txt` (the first run, sectio
 |---|---|---|---|---|
 | `terminal_remote_status` emits | <= 50 in >= 18/20 | 4234..5656 (0/20) | 0 in 20/20 | PASS |
 | `cmd_terminal_remote_retry` and `cmd_agent_acknowledge_outcome` | <= 2 in >= 18/20 | 19/20 | 20/20 | PASS |
-| `cmd_switch_debug_log*` invokes | <= 30 in >= 18/20 | 45..67 (0/20) | 0..4 (20/20) | PASS |
+| `cmd_switch_debug_log*` invokes | <= 30 in >= 18/20 | 45..61 (0/20) | 0..0 over the last 20 windows (0..4 across all 28) | PASS |
 | `daemon.perf` lines | present | 0 | 29 | PASS (`screen_whole=0`, so `shortcut + throttled >= whole` holds trivially) |
 | `app.perf.recovery` lines | present | 4 | 2 | PASS |
 | `MACHINE_OFFLINE` | delta | 0 | 0 new lines in the tail during the window | PASS |
-| Summed daemon CPU (`top`, 60 s samples) | report (the < 20% target is todo 15) | 88.6..196.9 | 20190 at 14.1..19.0 plus 1094 at 1.7..2.8, about 16..21 | see todo 15 |
+| Summed daemon CPU (`top`, 60 s samples) | report (the < 20% target is todo 15) | 88.6..196.9 | 20190 at 14.1..19.0 plus 1094 at 1.7..2.8; summed per complete sample 16.1..21.8 (n=9; 1 of 9 at or above 20%) | see todo 15 |
 
 Notes:
+- From window 4 onward there were 0 `cmd_switch_debug_log*` calls while switch-debug traffic lines kept being written, so the call count alone does not evidence the row 20 batching cadence.
 - The per-sample CPU table in `task-14-after.txt` sums only the runtime-dir daemon (1094, 1.7..2.8). The 20190 values
   come from `task-14-air-raw3/top.txt`, because 20190 runs from `/Applications`, not from a runtime dir.
 - `sample-20190.txt` (5 s): physical footprint 291.9M.
