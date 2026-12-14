@@ -25,7 +25,9 @@ $SUDO apt-get install -y -qq build-essential cmake pkg-config libssl-dev curl gi
 if ! command -v cargo >/dev/null 2>&1; then
   curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --component clippy --component rustfmt
 fi
-. "$HOME/.cargo/env"
+# Present only when rustup installed into $HOME; images with a system Rust (instabox: /opt/rust
+# behind /usr/local/bin/cargo) have none and already put cargo on PATH.
+[ ! -f "$HOME/.cargo/env" ] || . "$HOME/.cargo/env"
 if ! command -v bun >/dev/null 2>&1; then
   curl -fsSL https://bun.sh/install | bash
 fi
