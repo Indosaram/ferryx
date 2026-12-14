@@ -137,6 +137,24 @@ async fn retained_recovery_keeps_the_route_when_the_record_table_is_corrupt() {
     assert_eq!(daemon.session_router.legacy_peers().len(), 1);
 }
 
+/// A session directory that exists but holds no record table yet is an empty table: nothing can
+/// restore the session, so the route to the dead generation is dropped.
+#[tokio::test]
+async fn retained_recovery_drops_the_route_when_the_record_table_was_never_written() {
+    let (dir, daemon) = fixture();
+    let table = daemon.remote_sessions_path.clone();
+    std::fs::create_dir_all(table.parent().unwrap()).unwrap();
+    assert!(!table.exists());
+    daemon.session_router.add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(dead_socket(dir.path()), vec!["retained-ssh".into()])));
+
+    let result = request(&daemon, DaemonRequest::RetryRemoteSession { session_id: "retained-ssh".into() }).await;
+
+    assert!(matches!(result, DaemonResponse::Error { .. }));
+    assert!(daemon.terminal_service.list_sessions().is_empty());
+    assert!(daemon.session_router.find_legacy_peer_for_session("retained-ssh").is_none());
+    assert!(daemon.session_router.legacy_peers().is_empty());
+}
+
 /// The same id routed by two dead generations: dropping the first route hands the id to the next
 /// one instead of failing, and the last drop reports the session as gone.
 #[tokio::test]

@@ -48,12 +48,21 @@ impl DaemonSessionService {
             Ok(RetainedSource::Paired(descriptor))
         } else {
             let path = self.remote_sessions_path.clone();
-            // Only a table that was read and parsed can prove a session has no record. A missing
-            // file or session directory, or a corrupt file the loader quarantined, reads as no
-            // session at all and proves nothing about this one, so the route is kept.
+            // Only a table that was read and parsed, or one that was never written into a session
+            // directory that exists, can prove a session has no record. A missing session
+            // directory, or a corrupt file the loader quarantined, reads as no session at all and
+            // proves nothing about this one, so the route is kept.
             let records: Option<Vec<DurableRemoteSession>> = crate::ipc::run_blocking(move || {
-                let Some(mut session) = crate::session::load_session_reporting_corruption(&path)?.0 else {
-                    return Ok(None);
+                let (session, quarantined) =
+                    crate::session::load_session_reporting_corruption(&path)?;
+                let Some(mut session) = session else {
+                    let never_written = quarantined.is_none()
+                        && path.parent().is_some_and(std::path::Path::is_dir)
+                        && matches!(
+                            std::fs::symlink_metadata(&path),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                        );
+                    return Ok(never_written.then(Vec::new));
                 };
                 let value = session
                     .extra

@@ -365,24 +365,20 @@ fn open_handover_log() -> io::Result<(std::fs::File, std::path::PathBuf)> {
 
 /// Opens [`HANDOVER_LOG_FILE`] at `path` as a successor's stdout: append-only, created 0600, and,
 /// like [`open_private`], refusing a symlink or non-file. It stays blocking because the child
-/// inherits it.
+/// inherits it. Unix only: only the Unix handover spawns a successor.
+#[cfg(unix)]
 pub(crate) fn open_successor_stdout(path: &std::path::Path) -> io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(path)?;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("handover log must be a regular file"));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     Ok(file)
 }
 
