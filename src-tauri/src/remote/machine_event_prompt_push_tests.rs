@@ -287,6 +287,27 @@ async fn a_non_owner_machine_socket_gets_the_panel_transition_without_a_prompt_b
     fixture.stop().await;
 }
 
+/// A session closed on the host (a local `close` runs the daemon's removal sink, which removes it
+/// from the agent bus) reaches a peer's machine socket as `panel.sessionRemoved` at once, not at
+/// the next resync. A close publishes no `sessionExited` once the pane's metadata is released.
+#[tokio::test]
+async fn a_session_removed_on_the_host_reaches_a_non_owner_machine_socket_at_once() {
+    let (fixture, token) = fixture(DeviceAccessScope::Machine).await;
+    let state = fixture.owner.remote_state().clone();
+    let mut socket = fixture.events_socket(&token).await;
+    wait_for_boundary(&mut socket).await;
+
+    state.agent_events.publish(draft("machine-session", "p1"));
+    let transition = next_frame_of(&mut socket, "panel.session").await;
+    assert!(state.agent_events.remove_session("machine-session"));
+    let removed = next_frame_of(&mut socket, "panel.sessionRemoved").await;
+    assert_eq!(removed["sessionRef"], transition["sessionRef"]);
+    assert_eq!(removed.as_object().map(|frame| frame.len()), Some(2), "ids only: {removed}");
+
+    drop(socket);
+    fixture.stop().await;
+}
+
 /// Waits for the machine socket's first inventory boundary, when it is in its event loop.
 async fn wait_for_boundary<S>(socket: &mut S)
 where

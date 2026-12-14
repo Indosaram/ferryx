@@ -889,6 +889,7 @@ fn lease_ack(request_id: String, outcome: SupervisorLeaseOutcome) -> SupervisorL
         account_machine_count: None,
         reason_code: None,
         lease_capable_machines: None,
+        released: None,
     }
 }
 
@@ -967,8 +968,9 @@ fn account_machine_count(conn: &rusqlite::Connection, user_id: &str) -> Result<u
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
-/// Fills the holder fields of `ack` from `row`; `expires_at` overrides the row's expiry (the
-/// startup quarantine's expiry).
+/// Fills the holder fields of `ack` from `row`, and for a released row how it was released (a
+/// move's reservation target, by id and label, and the time left of it); `expires_at` overrides
+/// the row's expiry (the startup quarantine's expiry).
 fn describe_lease(
     conn: &rusqlite::Connection,
     user_id: &str,
@@ -983,7 +985,20 @@ fn describe_lease(
     let holder_label = lease_machine(conn, &row.holder_machine_id)?
         .filter(|machine| machine.user_id == user_id)
         .map(|machine| machine.display_name);
+    let mut released = if row.released {
+        lease::release_report(row, lease::relay_epoch(conn)?, now)
+    } else {
+        None
+    };
+    if let Some(released) = released.as_mut() {
+        if let Some(target) = released.reserved_for.as_deref() {
+            released.reserved_for_label = lease_machine(conn, target)?
+                .filter(|machine| machine.user_id == user_id)
+                .map(|machine| machine.display_name);
+        }
+    }
     Ok(SupervisorLeaseAck {
+        released,
         fence: Some(row.fence),
         holder_machine_id: Some(row.holder_machine_id.clone()),
         holder_label,
@@ -15258,6 +15273,52 @@ mod tests {
         assert_eq!(taken.fence, Some(fence + 1));
         assert_eq!(taken.holder_machine_id.as_deref(), Some("second-machine"));
         assert_eq!(taken.previous_expires_in_secs, Some(0));
+    }
+
+    /// Every ack describing a released row says how it was released: a move's target and the
+    /// time left of its reservation (0 once lapsed, the target still named), a plain release no
+    /// target; a held row reports nothing.
+    #[test]
+    fn acks_report_a_move_release_and_its_reservation_until_it_lapses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, _account) = lease_relay(tmp.path());
+        let held = state.answer_supervisor_lease("owned-machine", &acquire_req(Some("ck1"), false), LEASE_T0);
+        assert_eq!(held.released, None);
+        let fence = held.fence.expect("fence");
+
+        let moved = state.answer_supervisor_lease(
+            "owned-machine",
+            &release_req(fence, Some("ck-final"), Some("second-machine")),
+            LEASE_T0 + 1,
+        );
+        let report = moved.released.expect("a move release is reported");
+        assert_eq!(report.reserved_for.as_deref(), Some("second-machine"));
+        assert!(report.reserved_for_label.is_some(), "the target's label");
+        assert_eq!(report.reservation_expires_in_secs, Some(lease::RESERVATION_SECS));
+
+        let query = state.answer_supervisor_lease("owned-machine", &query_req(), LEASE_T0 + 31);
+        assert_eq!(query.outcome, SupervisorLeaseOutcome::Released);
+        let report = query.released.expect("reported on a query");
+        assert_eq!(report.reservation_expires_in_secs, Some(lease::RESERVATION_SECS - 30));
+
+        let lapsed = state.answer_supervisor_lease("owned-machine", &query_req(), LEASE_T0 + 1 + lease::RESERVATION_SECS);
+        let report = lapsed.released.expect("still reported once lapsed");
+        assert_eq!(report.reserved_for.as_deref(), Some("second-machine"));
+        assert_eq!(report.reservation_expires_in_secs, Some(0));
+
+        let again = state.answer_supervisor_lease(
+            "owned-machine",
+            &acquire_req(Some("ck-final"), false),
+            LEASE_T0 + 2 + lease::RESERVATION_SECS,
+        );
+        assert_eq!(again.outcome, SupervisorLeaseOutcome::Granted);
+        assert_eq!(again.released, None);
+        let plain = state.answer_supervisor_lease(
+            "owned-machine",
+            &release_req(again.fence.expect("fence"), None, None),
+            LEASE_T0 + 3 + lease::RESERVATION_SECS,
+        );
+        assert_eq!(plain.released, Some(crate::remote::protocol::SupervisorLeaseReleased::default()));
     }
 
     #[test]

@@ -416,6 +416,63 @@ async fn a_closed_pane_is_removed_within_two_seconds() {
     assert_eq!(ids(&watcher), vec!["s2"]);
 }
 
+/// A local close on the host reaches the peer as an `unknown` reading and then as
+/// `panel.sessionRemoved`; the row goes at once, without waiting for a resync.
+#[tokio::test(start_paused = true)]
+async fn a_session_the_host_removed_goes_at_once_and_foreign_refs_are_ignored() {
+    let fake = Fake::new(vec![entry("s1", "working", None), entry("s2", "idle", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1", "s2"]).await;
+
+    fake.send(slim("local", "s1", "unknown", None));
+    assert_eq!(upserted(&mut changes).await.state, "unknown");
+    fake.send(json!({"type": "panel.sessionRemoved", "sessionRef": "elsewhere:s2"}));
+    let closed = Instant::now();
+    fake.send(json!({"type": "panel.sessionRemoved", "sessionRef": "local:s1"}));
+    assert_eq!(next(&mut changes).await, FleetChange::Removed(reference("s1")));
+    assert!(closed.elapsed() < Duration::from_secs(2));
+    assert_eq!(ids(&watcher), vec!["s2"], "a ref naming another host removes nothing");
+    fake.send(json!({"type": "panel.sessionRemoved", "sessionRef": format!("{OWN}:s2")}));
+    assert_eq!(next(&mut changes).await, FleetChange::Removed(reference("s2")));
+    assert!(watcher.snapshot().is_empty());
+    assert_eq!(fake.lists(), 1, "removed without a resync");
+}
+
+/// A socket that heard nothing for three heartbeats marks the rows stale at once, with no grace on
+/// top, keeps them, and the next pong or frame makes them fresh on the same socket.
+#[tokio::test(start_paused = true)]
+async fn a_silent_socket_marks_the_rows_stale_at_once_and_the_next_frame_makes_them_fresh() {
+    let fake = Fake::new(vec![entry("s1", "working", None), entry("s2", "idle", None)]);
+    let watcher = start(&fake);
+    let mut changes = connect(&fake, &watcher, &["s1", "s2"]).await;
+
+    let silent = Instant::now();
+    fake.send_text(SILENT_FRAME.to_owned());
+    assert!(upserted(&mut changes).await.stale);
+    assert!(upserted(&mut changes).await.stale);
+    assert!(silent.elapsed() < CUT_GRACE, "{:?}", silent.elapsed());
+    assert_eq!(watcher.snapshot().len(), 2, "stale rows are kept");
+    assert!(watcher.hosts().iter().all(|host| host.stale));
+
+    fake.send_text(HEARD_FRAME.to_owned());
+    assert!(!upserted(&mut changes).await.stale);
+    assert!(!upserted(&mut changes).await.stale);
+    assert!(watcher.snapshot().iter().all(|row| !row.stale));
+    assert!(watcher.hosts().iter().all(|host| !host.stale));
+
+    // A text frame ends a silence as well.
+    fake.send_text(SILENT_FRAME.to_owned());
+    assert!(upserted(&mut changes).await.stale);
+    assert!(upserted(&mut changes).await.stale);
+    fake.send(slim("local", "s1", "idle", None));
+    let rows = [upserted(&mut changes).await, upserted(&mut changes).await, upserted(&mut changes).await];
+    assert!(rows.iter().all(|row| !row.stale), "{rows:?}");
+    assert_eq!(rows[2].session_ref, reference("s1"));
+    assert_eq!(rows[2].state, "idle");
+    assert_eq!(fake.lists(), 1, "a socket that only went quiet needs no new list");
+    assert_eq!(fake.attaches.borrow().len(), 1, "the socket stays open");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_session_missing_from_the_next_complete_boundary_is_removed() {
     let fake = Fake::new(vec![entry("s1", "working", None), entry("s2", "idle", None)]);
@@ -904,7 +961,7 @@ async fn socket_pair() -> (
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_half_open_event_socket_ends_after_the_silence_limit() {
+async fn a_half_open_event_socket_goes_silent_after_three_missed_pings_then_ends() {
     use futures_util::SinkExt;
     let (client, mut server) = socket_pair().await;
     let (_cancel, cancelled) = watch::channel(false);
@@ -913,10 +970,35 @@ async fn a_half_open_event_socket_ends_after_the_silence_limit() {
     assert_eq!(frames.next().await.as_deref(), Some("hello"));
     let heard = Instant::now();
     // The peer never reads again, so no pong comes back.
+    let silent = tokio::time::timeout(WAIT, frames.next()).await.expect("the silence is reported");
+    assert_eq!(silent.as_deref(), Some(SILENT_FRAME));
+    assert_near(heard.elapsed(), LIVENESS_LIMIT);
+    assert_eq!(LIVENESS_LIMIT, PING_INTERVAL * 3);
     let ended = tokio::time::timeout(WAIT, frames.next()).await.expect("the stream ends");
     assert_eq!(ended, None);
     assert_near(heard.elapsed(), SILENCE_LIMIT);
     drop(server);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quiet_event_socket_reports_its_silence_and_the_next_pong_ends_it() {
+    let (client, mut server) = socket_pair().await;
+    let (_cancel, cancelled) = watch::channel(false);
+    let mut frames = live_text_frames(client, (), cancelled);
+    let opened = Instant::now();
+    let silent = tokio::time::timeout(WAIT, frames.next()).await.expect("the silence is reported");
+    assert_eq!(silent.as_deref(), Some(SILENT_FRAME));
+    assert_near(opened.elapsed(), LIVENESS_LIMIT);
+    // The host reads again: its pongs to the pings it missed end the silence.
+    let peer = tokio::spawn(async move { while let Some(Ok(_)) = server.next().await {} });
+    let heard = tokio::time::timeout(WAIT, frames.next()).await.expect("heard again");
+    assert_eq!(heard.as_deref(), Some(HEARD_FRAME));
+    assert!(opened.elapsed() < SILENCE_LIMIT, "{:?}", opened.elapsed());
+    assert!(
+        tokio::time::timeout(SILENCE_LIMIT * 2, frames.next()).await.is_err(),
+        "an answering socket stays open and says nothing more"
+    );
+    peer.abort();
 }
 
 #[tokio::test(start_paused = true)]

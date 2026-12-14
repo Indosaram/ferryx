@@ -770,6 +770,9 @@ pub enum KeeperSessionError {
         accepted: usize,
         offered: usize,
     },
+    /// The caller's authority no longer held once a keeper connection was free, so no verb was
+    /// sent. The caller's refusal is preserved verbatim.
+    Unauthorized(String),
 }
 
 impl std::fmt::Display for KeeperSessionError {
@@ -784,6 +787,7 @@ impl std::fmt::Display for KeeperSessionError {
                 f,
                 "session {session_id}: the keeper accepted {accepted} of {offered} input bytes"
             ),
+            Self::Unauthorized(refusal) => write!(f, "{refusal}"),
         }
     }
 }
@@ -1041,13 +1045,24 @@ impl KeeperSessionHost {
     }
 
     /// Ends the session's child and forgets it, then drops the durable record.
+    ///
+    /// `authorize` runs once a pooled connection is held, immediately before `KILL`: the wait for
+    /// that connection can last [`crate::daemon::keeper_client::KEEPER_POOL_WAIT`], and a caller
+    /// whose authority was revoked during it must not end the child.
     pub fn close(
         &self,
         store: &OwnershipStore,
         session_id: &str,
         epoch: u64,
+        authorize: &dyn Fn() -> Result<(), String>,
     ) -> Result<(), KeeperSessionError> {
-        self.with_client(|client| client.kill(session_id, epoch))?;
+        let refusal = self.with_client(|client| match authorize() {
+            Ok(()) => client.kill(session_id, epoch).map(|()| None),
+            Err(refusal) => Ok(Some(refusal)),
+        })?;
+        if let Some(refusal) = refusal {
+            return Err(KeeperSessionError::Unauthorized(refusal));
+        }
         store.forget(session_id).map_err(|error| {
             KeeperSessionError::Incompatible(format!("ownership not cleared: {error}"))
         })?;
@@ -2899,10 +2914,20 @@ impl KeeperRuntime {
     }
 
     pub fn close(&self, session_id: &str) -> Result<(), KeeperSessionError> {
+        self.close_authorized(session_id, &|| Ok(()))
+    }
+
+    /// [`Self::close`] for a caller whose authority can be revoked while it waits for a keeper
+    /// connection: `authorize` is checked again once the connection is held, right before `KILL`.
+    pub fn close_authorized(
+        &self,
+        session_id: &str,
+        authorize: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), KeeperSessionError> {
         let epoch = self.current_epoch(session_id).unwrap_or_default();
         let result = self
             .host
-            .close(self.ownership.store(), session_id, epoch);
+            .close(self.ownership.store(), session_id, epoch, authorize);
         // The runtime entries are what make this daemon the session's owner: dropping them ends the
         // pump, ends output and makes `owns` false, so a retried close falls through to the direct
         // PTY path where the session does not exist. That is only correct when the child is really

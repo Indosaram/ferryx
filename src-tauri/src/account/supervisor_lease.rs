@@ -18,6 +18,7 @@ use crate::account::store::store_sqlite::codec::{
     supervisor_lease_from_row, table_exists, SUPERVISOR_LEASE_SELECT,
 };
 use crate::account::store::SupervisorLeaseRecord;
+use crate::remote::protocol::SupervisorLeaseReleased;
 
 pub use crate::account::store::store_sqlite::{lease_read, lease_transaction};
 
@@ -281,13 +282,8 @@ pub fn acquire(
     let existing = current(conn, user_id)?;
 
     if let Some(row) = &existing {
-        if let Some(target) = row.reserved_for.as_deref().filter(|target| *target != machine_id) {
-            let until = row.expires_at.saturating_add(RESERVATION_SECS);
-            if row.released
-                && row.reserved_fence == Some(row.fence)
-                && fence_epoch(row.fence) == epoch
-                && now < until
-            {
+        if let Some((target, until)) = reservation(row).filter(|(target, _)| *target != machine_id) {
+            if fence_epoch(row.fence) == epoch && now < until {
                 return Err(LeaseError::Reserved {
                     reserved_for: target.to_string(),
                     until,
@@ -312,10 +308,8 @@ pub fn acquire(
                 expires_at: row.expires_at,
             });
         }
-        let reserved_here = row.released
-            && row.reserved_for.as_deref() == Some(machine_id)
-            && row.reserved_fence == Some(row.fence)
-            && row.reserved_fence.map(fence_epoch) == Some(epoch);
+        let reserved_here = reservation(row).is_some_and(|(target, _)| target == machine_id)
+            && fence_epoch(row.fence) == epoch;
         let checkpoint_ok = own_older_epoch
             || row.checkpoint_id.is_none()
             || candidate_checkpoint == row.checkpoint_id.as_deref()
@@ -340,6 +334,33 @@ pub fn acquire(
     );
     write_lease(conn, &lease)?;
     Ok(lease)
+}
+
+/// A move's reservation of `row` (a [`release_to`] at the row's own fence): the target and the
+/// relay time it lapses at. It binds only in the epoch of the row's fence. `None` for any other
+/// row.
+pub fn reservation(row: &SupervisorLeaseRecord) -> Option<(&str, u64)> {
+    let target = row.reserved_for.as_deref()?;
+    (row.released && row.reserved_fence == Some(row.fence))
+        .then(|| (target, row.expires_at.saturating_add(RESERVATION_SECS)))
+}
+
+/// What a lease ack reports about a released `row` at relay time `now` in `epoch`: the move
+/// target it is reserved for, if any, and the seconds left of that reservation (0 once lapsed
+/// or from an older epoch). `None` for a row that is not released.
+pub fn release_report(row: &SupervisorLeaseRecord, epoch: u64, now: u64) -> Option<SupervisorLeaseReleased> {
+    if !row.released {
+        return None;
+    }
+    let Some((target, until)) = reservation(row) else {
+        return Some(SupervisorLeaseReleased::default());
+    };
+    let left = if fence_epoch(row.fence) == epoch { until.saturating_sub(now) } else { 0 };
+    Some(SupervisorLeaseReleased {
+        reserved_for: Some(target.to_string()),
+        reserved_for_label: None,
+        reservation_expires_in_secs: Some(left),
+    })
 }
 
 /// Extends the lease by `TTL_SECS` from `now`. Granted iff holder and fence match, the row is

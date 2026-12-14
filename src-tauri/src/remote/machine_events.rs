@@ -79,6 +79,19 @@ pub(crate) fn panel_session_frame(
     frame.to_string()
 }
 
+/// The event type that tells a subscriber a session left this host (closed here, or its pane
+/// went away): its row goes, at once rather than at the next resync.
+pub(crate) const PANEL_SESSION_REMOVED_EVENT: &str = "panel.sessionRemoved";
+
+/// The `panel.sessionRemoved` frame for one removed session. Ids only, as the slim frame.
+pub(crate) fn panel_session_removed_frame(host_id: &str, session_id: &str) -> String {
+    json!({
+        "type": PANEL_SESSION_REMOVED_EVENT,
+        "sessionRef": ferryx_hub::supervisor::panel_contract::SessionRef::new(host_id, session_id),
+    })
+    .to_string()
+}
+
 /// The event type that tells a subscriber it may have missed panel frames and must re-read
 /// `GET /api/v1/supervisor/panel`. It never carries a prompt body.
 pub(crate) const PANEL_RESYNC_EVENT: &str = "panel.resync";
@@ -351,6 +364,8 @@ pub(crate) async fn serve(
     let (owner_changed, mut owner_changes) = tokio::sync::mpsc::channel(64);
     let mut agent_rx = state.agent_events.subscribe();
     let mut agent_open = true;
+    let mut removed_rx = state.agent_events.subscribe_removals();
+    let mut removed_open = true;
     // Subscribed before the inventory boundary, so a frame published after that boundary is queued.
     let mut history_rx = state.agent_events.subscribe_history();
     let mut history_open = true;
@@ -610,6 +625,19 @@ pub(crate) async fn serve(
                         if !push_text(&mut socket, panel_resync_frame("lagged", Some(skipped), None)).await { return; }
                     },
                     Err(broadcast::error::RecvError::Closed) => agent_open = false,
+                },
+                removed = removed_rx.recv(), if removed_open => match removed {
+                    Ok(session_id) => {
+                        // A session id that comes back is a new session: its first reading is a
+                        // transition again.
+                        panel.remove(&session_id);
+                        if !push_text(&mut socket, panel_session_removed_frame(&host_id, &session_id)).await { return; }
+                    },
+                    // Removals were lost: the subscriber reads the whole list again.
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        if !push_text(&mut socket, panel_resync_frame("lagged", Some(skipped), None)).await { return; }
+                    },
+                    Err(broadcast::error::RecvError::Closed) => removed_open = false,
                 },
                 Some(work) = out_rx.recv() => {
                     let owner = is_owner();

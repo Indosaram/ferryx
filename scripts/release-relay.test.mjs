@@ -271,6 +271,22 @@ test("runRelayScript: reuses an existing /tmp project without unregistering it",
   assertCleanedUp(daemon);
 });
 
+test("runRelayScript: reuses a macOS host's /private/tmp project as its /tmp project", async (t) => {
+  // A macOS daemon reports the real path of /tmp; matching only "/tmp" re-registered and then
+  // unregistered the host's own project on every run.
+  for (const repoRoot of ["/private/tmp", "/private/tmp/"]) {
+    const project = { repoRoot, remoteWorkspaceId: "ws-existing" };
+    const daemon = await startFakeDaemon(t, { projects: [project] });
+
+    await runRelayScript(HOST, "true\n", relayOptions(daemon));
+
+    assert.deepEqual(daemon.projects, [project], repoRoot);
+    assert.equal(daemon.kinds.includes("registerProject"), false, repoRoot);
+    assert.equal(daemon.kinds.includes("unregisterProject"), false, repoRoot);
+    assertCleanedUp(daemon);
+  }
+});
+
 test("runRelayScript: a timeout stops the remote run and reports ProcessTimeoutError", async (t) => {
   const daemon = await startFakeDaemon(t);
 

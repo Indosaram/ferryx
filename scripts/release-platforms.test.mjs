@@ -17,6 +17,7 @@ import {
   createWindowsBuildScript,
   cargoTargetLockPosix,
   foreignBuildWaitPosix,
+  foreignBuildWaitPowerShell,
   buildHost,
   resolveBuildTimeouts,
   DEFAULT_BUILD_TIMEOUT_MS,
@@ -798,19 +799,20 @@ test("remote builders: wait for foreign cargo/rustc first, keep the host's rustc
     workspaceDir: "C:/rel/rel-1", plan, hostConfig: { root: "C:/rel" }, env: { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "5" },
   });
   assert.match(windows, /^\$foreignWaitCap = 300$/m);
-  assert.match(windows, /Get-Process -Name cargo, rustc/);
+  assert.match(windows, /^  \$foreignBuilds = Get-FerryxForeignBuilds$/m);
+  assert.match(windows, /Get-CimInstance -ClassName Win32_Process/);
   assert.match(windows, /^\$cargoTargetLockPath = Join-Path 'C:\/rel' 'cargo-target\.lock'$/m);
   assert.match(windows, /^\$cargoTargetLockCap = 300$/m);
-  assert.ok(windows.indexOf("$cargoTargetLockPath") < windows.indexOf("Get-Process -Name cargo, rustc"));
+  assert.ok(windows.indexOf("$cargoTargetLockPath") < windows.indexOf("Get-FerryxForeignBuilds"));
   assert.match(windows, /if \(\$cargoTargetLock\) \{ \$cargoTargetLock\.Dispose\(\) \}/);
   assert.doesNotMatch(windows, /Write-Output "release-build:/, "wait logs go to stderr, not the result stream");
-  assert.ok(windows.indexOf("Get-Process -Name cargo, rustc") < windows.indexOf("build-ffmpeg-lgpl.sh"));
-  assert.ok(windows.indexOf("Get-Process -Name cargo, rustc") < windows.indexOf("bun tauri build"));
+  assert.ok(windows.indexOf("Get-FerryxForeignBuilds") < windows.indexOf("build-ffmpeg-lgpl.sh"));
+  assert.ok(windows.indexOf("Get-FerryxForeignBuilds") < windows.indexOf("bun tauri build"));
   assert.doesNotMatch(windows, /RUSTC_WRAPPER/);
 
   const off = { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "0" };
   assert.doesNotMatch(createLinuxBuildScript({ workspaceDir: "/srv/rel/rel-1", plan, hostConfig: { root: "/srv/rel" }, env: off }), /ferryx_foreign_builds/);
-  assert.doesNotMatch(createWindowsBuildScript({ workspaceDir: "C:/rel/rel-1", plan, hostConfig: { root: "C:/rel" }, env: off }), /Get-Process -Name cargo/);
+  assert.doesNotMatch(createWindowsBuildScript({ workspaceDir: "C:/rel/rel-1", plan, hostConfig: { root: "C:/rel" }, env: off }), /Get-FerryxForeignBuilds/);
   assert.throws(
     () => createLinuxBuildScript({ workspaceDir: "/srv/rel/rel-1", plan, hostConfig: {}, env: { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "soon" } }),
     /FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES must be a non-negative number/,
@@ -860,22 +862,31 @@ test("cargoTargetLockPosix: one release holds the target at a time and a dead ow
   }
 });
 
-test("foreignBuildWaitPosix: waits out foreign cargo/rustc, ignores its own process group, and stops at the cap", { skip: process.platform === "win32" }, () => {
+test("foreignBuildWaitPosix: waits only for foreign cargo/rustc that it or a child keeps on CPU, skips its own group and stopped, zombie or idle ones, and stops at the cap", { skip: process.platform === "win32" }, () => {
   const tmp = mkdtempSync(join(tmpdir(), "ferryx-test-foreign-wait-"));
   try {
-    // `ps -o pgid= -p <pid>` answers this script's group; `ps -A ...` lists one own cargo (group 4242)
-    // and, for the first FOREIGN_POLLS listings, a foreign rustc and an sccache server.
+    // `ps -o pgid= -p <pid>` answers this script's group. Each poll takes two `ps -A` samples
+    // (pid ppid pgid state time comm); a process whose time grows between them used CPU. Always
+    // listed: a busy own cargo (group 4242), a stopped cargo and a zombie rustc whose times grow,
+    // an idle cargo, and an idle cargo 700. For the first FOREIGN_POLLS polls also: a busy
+    // foreign rustc, a busy sccache server (not a compiler) and a busy linker under cargo 700.
+    // Times use both formats: macOS [[h:]m]m:ss.cc and Linux [dd-]hh:mm:ss.
     writeFileSync(
       join(tmp, "ps"),
       `#!/usr/bin/env bash
 if [ "$1" = "-o" ] && [ "$2" = "pgid=" ]; then echo " 4242"; exit 0; fi
 n=$(cat "$POLLS" 2>/dev/null || echo 0)
 echo $((n + 1)) > "$POLLS"
-echo "  100  4242 /home/b/.cargo/bin/cargo"
-if [ "$n" -lt "$FOREIGN_POLLS" ]; then
-  echo "  200   999 /opt/rust/bin/rustc"
-  echo "  300   999 sccache"
+echo "  100     1  4242 R+     0:$n.00 /home/b/.cargo/bin/cargo"
+if [ $((n / 2)) -lt "$FOREIGN_POLLS" ]; then
+  echo "  200   210   999 R    00:00:$n /opt/rust/bin/rustc"
+  echo "  300     1   999 R      0:$n.00 sccache"
+  echo "  710   700   780 R  1-00:00:$n ld"
 fi
+echo "  400     1   777 T      0:$n.00 cargo"
+echo "  500     1   778 S     12:00.00 cargo"
+echo "  600     1   779 Z      0:$n.50 rustc"
+echo "  700     1   780 Ss   1:05:00.00 /usr/bin/cargo"
 `,
     );
     chmodSync(join(tmp, "ps"), 0o755);
@@ -887,27 +898,99 @@ fi
       });
     };
 
-    const waited = run(2, { capSeconds: 600, pollSeconds: 0 });
+    const waited = run(2, { capSeconds: 600, pollSeconds: 0, sampleSeconds: 0 });
     assert.equal(waited.status, 0, waited.stderr);
     assert.equal(waited.stdout, "COMPILE\n");
-    assert.match(waited.stderr, /waiting for foreign cargo\/rustc \(\d+ s of 600 s\): 200 rustc; /);
-    assert.match(waited.stderr, /waited \d+ s for foreign cargo\/rustc: 200 rustc; /);
-    assert.doesNotMatch(waited.stderr, /\b100 cargo|sccache/, "its own group and non-compilers are not foreign");
-    assert.equal(readFileSync(join(tmp, "polls"), "utf8").trim(), "3");
+    assert.match(waited.stderr, /waiting for foreign cargo\/rustc \(\d+ s of 600 s\): 200 rustc; 700 cargo; \n/);
+    assert.match(waited.stderr, /waited \d+ s for foreign cargo\/rustc: 200 rustc; 700 cargo; \n/);
+    assert.doesNotMatch(waited.stderr, /\b100 cargo|sccache|\bld\b/, "its own group and non-compilers are not foreign");
+    assert.doesNotMatch(waited.stderr, /\b(400|500|600) /, "stopped, idle and zombie cargo/rustc are not building");
+    assert.equal(readFileSync(join(tmp, "polls"), "utf8").trim(), "6", "two samples per poll, three polls");
 
-    const idle = run(0, { capSeconds: 600, pollSeconds: 0 });
+    const idle = run(0, { capSeconds: 600, pollSeconds: 0, sampleSeconds: 0 });
     assert.equal(idle.status, 0, idle.stderr);
-    assert.equal(idle.stderr, "", "an idle host compiles at once, silently");
+    assert.equal(idle.stderr, "", "a host with only stopped, zombie and idle cargo/rustc compiles at once, silently");
+    assert.equal(readFileSync(join(tmp, "polls"), "utf8").trim(), "2");
 
-    const capped = run(1_000_000, { capSeconds: 1, pollSeconds: 1 });
+    const capped = run(1_000_000, { capSeconds: 1, pollSeconds: 1, sampleSeconds: 0 });
     assert.equal(capped.status, 0, capped.stderr);
     assert.equal(capped.stdout, "COMPILE\n");
-    assert.match(capped.stderr, /still running after \d+ s \(cap 1 s\); compiling anyway: 200 rustc; /);
+    assert.match(capped.stderr, /still running after \d+ s \(cap 1 s\); compiling anyway: 200 rustc; 700 cargo; /);
+
+    // The sampling window and CPU floor reach the generated script.
+    const script = foreignBuildWaitPosix({ capSeconds: 60 });
+    assert.match(script, /^  sleep 5$/m);
+    assert.match(script, /-v window=5 -v pct=5 /);
 
     assert.equal(foreignBuildWaitPosix({ capSeconds: 0 }), "");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+const POWERSHELL = ["pwsh", "powershell"].find(
+  (shell) => spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], { stdio: "ignore" }).status === 0,
+);
+
+test("foreignBuildWaitPowerShell: waits only for cargo/rustc that it or a child keeps on CPU, and stops at the cap", { skip: POWERSHELL ? false : "PowerShell is not installed" }, () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-test-foreign-wait-ps-"));
+  try {
+    // A function named Get-CimInstance shadows the cmdlet. Each poll takes two samples; CPU time is
+    // in 100 ns units. Always listed: idle cargo 500 and idle cargo 700. For the first
+    // FOREIGN_POLLS polls also: a busy rustc, a busy sccache (not a compiler) and a busy link.exe
+    // under cargo 700.
+    const mock = `$global:ferryxSamples = 0
+function Get-CimInstance {
+  [CmdletBinding()]
+  param([string]$ClassName)
+  $n = $global:ferryxSamples
+  $global:ferryxSamples++
+  $rows = @(@(500, 4, 'cargo.exe', 1000), @(700, 4, 'cargo.exe', 2000))
+  if ([math]::Floor($n / 2) -lt [int]$env:FOREIGN_POLLS) {
+    $rows += ,@(200, 210, 'rustc.exe', (1000 + $n * 1000000))
+    $rows += ,@(300, 4, 'sccache.exe', ($n * 1000000))
+    $rows += ,@(710, 700, 'link.exe', ($n * 1000000))
+  }
+  foreach ($row in $rows) {
+    [pscustomobject]@{ ProcessId = $row[0]; ParentProcessId = $row[1]; Name = $row[2]; KernelModeTime = 0; UserModeTime = $row[3] }
+  }
+}
+`;
+    const run = (foreignPolls, options) => {
+      const script = join(tmp, "wait.ps1");
+      writeFileSync(script, `$ErrorActionPreference = 'Stop'\n${mock}${foreignBuildWaitPowerShell(options)}Write-Output COMPILE\nWrite-Output $global:ferryxSamples\n`);
+      const result = spawnSync(POWERSHELL, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script], {
+        env: { ...process.env, FOREIGN_POLLS: String(foreignPolls) },
+        encoding: "utf8",
+      });
+      return { ...result, stdout: result.stdout.replace(/\r/g, ""), stderr: result.stderr.replace(/\r/g, "") };
+    };
+
+    const waited = run(2, { capSeconds: 600, pollSeconds: 0, sampleSeconds: 0 });
+    assert.equal(waited.status, 0, waited.stderr);
+    assert.equal(waited.stdout, "COMPILE\n6\n", "two samples per poll, three polls");
+    assert.match(waited.stderr, /waiting for foreign cargo\/rustc \(\d+ s of 600 s\): 200 rustc; 700 cargo\n/);
+    assert.match(waited.stderr, /waited \d+ s for foreign cargo\/rustc: 200 rustc; 700 cargo\n/);
+    assert.doesNotMatch(waited.stderr, /\b500 |sccache|link/, "idle cargo and non-compilers are not building");
+
+    const idle = run(0, { capSeconds: 600, pollSeconds: 0, sampleSeconds: 0 });
+    assert.equal(idle.status, 0, idle.stderr);
+    assert.equal(idle.stdout, "COMPILE\n2\n");
+    assert.equal(idle.stderr, "", "a host with only idle cargo compiles at once, silently");
+
+    const capped = run(1_000_000, { capSeconds: 1, pollSeconds: 1, sampleSeconds: 0 });
+    assert.equal(capped.status, 0, capped.stderr);
+    assert.match(capped.stderr, /still running after \d+ s \(cap 1 s\); compiling anyway: 200 rustc; 700 cargo\n/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("foreignBuildWaitPowerShell: samples CPU over 5 s with a 5% floor and is empty without a cap", () => {
+  const script = foreignBuildWaitPowerShell({ capSeconds: 60 });
+  assert.match(script, /^  Start-Sleep -Seconds 5$/m);
+  assert.match(script, /-lt 2500000\)/, "5% of 5 s in 100 ns units");
+  assert.equal(foreignBuildWaitPowerShell({ capSeconds: 0 }), "");
 });
 
 test("createLinuxBuildScript: refuses a ferryx-cli-linux-amd64 that links desktop libraries", () => {
@@ -2372,12 +2455,13 @@ test("packageMacosCliBundle: signs bundled FFmpeg dylibs and ferryx-cli before a
 });
 
 test("resolveBuildTimeouts: defaults build timeout to 3 hours, honours host buildTimeoutMinutes and env override, and keeps transfer/staging short", () => {
+  const noWait = { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "0" };
   assert.equal(DEFAULT_BUILD_TIMEOUT_MS, 3 * 60 * 60 * 1000);
   assert.equal(DEFAULT_TRANSFER_TIMEOUT_MS, 5 * 60 * 1000);
   assert.equal(DEFAULT_STAGING_TIMEOUT_MS, 60 * 1000);
 
   assert.deepEqual(
-    resolveBuildTimeouts({ hostConfig: { platform: "win32" }, env: {} }),
+    resolveBuildTimeouts({ hostConfig: { platform: "win32" }, env: noWait }),
     {
       buildTimeoutMs: 10800000,
       transferTimeoutMs: 300000,
@@ -2386,7 +2470,7 @@ test("resolveBuildTimeouts: defaults build timeout to 3 hours, honours host buil
   );
 
   assert.deepEqual(
-    resolveBuildTimeouts({ hostConfig: { platform: "win32", buildTimeoutMinutes: 240 }, env: {} }),
+    resolveBuildTimeouts({ hostConfig: { platform: "win32", buildTimeoutMinutes: 240 }, env: noWait }),
     {
       buildTimeoutMs: 14400000,
       transferTimeoutMs: 300000,
@@ -2397,7 +2481,7 @@ test("resolveBuildTimeouts: defaults build timeout to 3 hours, honours host buil
   assert.deepEqual(
     resolveBuildTimeouts({
       hostConfig: { platform: "win32", buildTimeoutMinutes: 240 },
-      env: { FERRYX_BUILD_TIMEOUT_MS: "5400000" },
+      env: { ...noWait, FERRYX_BUILD_TIMEOUT_MS: "5400000" },
     }),
     {
       buildTimeoutMs: 5400000,
@@ -2410,13 +2494,39 @@ test("resolveBuildTimeouts: defaults build timeout to 3 hours, honours host buil
     resolveBuildTimeouts({
       hostConfig: { platform: "win32", buildTimeoutMinutes: 240 },
       timeoutMs: 15000,
-      env: { FERRYX_BUILD_TIMEOUT_MS: "5400000" },
+      env: { ...noWait, FERRYX_BUILD_TIMEOUT_MS: "5400000" },
     }),
     {
       buildTimeoutMs: 15000,
       transferTimeoutMs: 15000,
       stagingTimeoutMs: 15000,
     }
+  );
+});
+
+test("resolveBuildTimeouts: extends only the build timeout by both pre-compile waits so waiting never eats compile time", () => {
+  // The generated script may wait up to the cap for another release's cargo-target lock and then
+  // up to the cap again for foreign cargo/rustc before its first compile.
+  assert.deepEqual(resolveBuildTimeouts({ hostConfig: { platform: "darwin" }, env: {} }), {
+    buildTimeoutMs: DEFAULT_BUILD_TIMEOUT_MS + 2 * 60 * 60 * 1000,
+    transferTimeoutMs: DEFAULT_TRANSFER_TIMEOUT_MS,
+    stagingTimeoutMs: DEFAULT_STAGING_TIMEOUT_MS,
+  });
+  assert.deepEqual(
+    resolveBuildTimeouts({
+      hostConfig: { platform: "linux", buildTimeoutMinutes: 240 },
+      env: { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "90", FERRYX_BUILD_TIMEOUT_MS: "5400000" },
+    }),
+    { buildTimeoutMs: 5400000 + 2 * 90 * 60 * 1000, transferTimeoutMs: 300000, stagingTimeoutMs: 60000 },
+  );
+  assert.deepEqual(
+    resolveBuildTimeouts({ hostConfig: {}, timeoutMs: 15000, env: { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "1" } }),
+    { buildTimeoutMs: 15000 + 2 * 60 * 1000, transferTimeoutMs: 15000, stagingTimeoutMs: 15000 },
+    "transfers and staging keep the compile budget's bound",
+  );
+  assert.throws(
+    () => resolveBuildTimeouts({ hostConfig: {}, env: { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "soon" } }),
+    /FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES must be a non-negative number/,
   );
 });
 

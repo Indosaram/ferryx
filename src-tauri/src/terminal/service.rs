@@ -1389,7 +1389,9 @@ impl TerminalService {
         }
         #[cfg(unix)]
         if let Some(keeper) = self.keeper().filter(|_| self.keeper_owns(session_id)) {
-            return self.close_keeper_session(keeper, session_id).await;
+            return self
+                .close_keeper_session(keeper, session_id, Arc::new(|| Ok(())))
+                .await;
         }
         let result = self.pty_manager.close_session(session_id).await;
         if result.is_ok() {
@@ -1516,7 +1518,7 @@ impl TerminalService {
         #[cfg(unix)]
         if let Some(keeper) = self.keeper().filter(|_| self.keeper_owns(session_id)) {
             authorize().map_err(PtyError::Other)?;
-            return self.close_keeper_session(keeper, session_id).await;
+            return self.close_keeper_session(keeper, session_id, authorize).await;
         }
         self.pty_manager
             .close_authorized(session_id, std::time::Duration::from_secs(5), authorize)
@@ -1528,16 +1530,21 @@ impl TerminalService {
 
     /// Ends a keeper-owned session's child. The keeper keeps its runtime entry (and `keeper_owns`
     /// stays true) unless the child is proven gone, so a failure here leaves the session addressable.
+    ///
+    /// `authorize` is checked again after the keeper connection pool admits the close, right
+    /// before `KILL`, like the direct path's `close_authorized` re-checks before its SIGKILL: the
+    /// pool wait can last 30 s, and a revocation inside it must still stop the kill.
     #[cfg(unix)]
     async fn close_keeper_session(
         &self,
         keeper: Arc<crate::daemon::keeper_session::KeeperRuntime>,
         session_id: &str,
+        authorize: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     ) -> Result<(), PtyError> {
         let id = session_id.to_string();
         crate::ipc::run_blocking(move || {
             keeper
-                .close(&id)
+                .close_authorized(&id, &*authorize)
                 .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
         })
         .await
@@ -2284,6 +2291,125 @@ mod keeper_install_tests {
             "the keeper only drops its entry once the child is gone"
         );
         assert!(keeper.status("machine-close-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_keeper_close_revoked_while_it_waits_for_a_connection_does_not_kill() {
+        // The keeper path authorized once and then waited for a pooled keeper connection, which can
+        // take the pool's full 30 s; a revocation inside that wait still let the KILL through. The
+        // direct path re-checks right before SIGKILL, and so must the keeper path.
+        const ID: &str = "machine-close-revoked";
+        let dir = tempfile::tempdir().expect("isolated runtime directory");
+        let uid = unsafe { libc::getuid() };
+        let endpoint = ferryx_ptykeeper::endpoint::Endpoint::new(dir.path(), uid).expect("endpoint");
+        let listener = endpoint.bind().expect("bind the keeper socket");
+        let server = Arc::new(ferryx_ptykeeper::keeper::Keeper::with_default_budget("machine-close-revoked-test"));
+        let state = Arc::new(ferryx_ptykeeper::server::ServerState::new(server, uid));
+        std::thread::spawn(move || ferryx_ptykeeper::server::serve(listener, state, endpoint));
+
+        let host = KeeperSessionHost::new(dir.path());
+        let pool = Arc::clone(host.pool());
+        let keeper = Arc::new(KeeperRuntime::new(
+            host,
+            Arc::new(KeeperOwnership::new(
+                OwnershipStore::at(dir.path().join("pty-ownership.json")),
+                CheckpointCadence::default(),
+            )),
+        ));
+        let spawner = Arc::clone(&keeper);
+        let (_record, _output) = tokio::task::spawn_blocking(move || {
+            spawner.spawn(&crate::daemon::keeper_session::KeeperSpawnSpec {
+                session_id: ID.into(),
+                argv: vec!["/bin/sh".into(), "-c".into(), "exec cat".into()],
+                env: Vec::new(),
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                request_id: "machine-close-revoked-spawn".into(),
+            })
+        })
+        .await
+        .expect("spawn worker")
+        .expect("the keeper spawns the session");
+        let service = TerminalService::default();
+        service.install_keeper(Arc::clone(&keeper));
+        assert!(service.keeper_serves(ID));
+        let pid = keeper.status(ID).expect("the keeper reports the session").pid;
+
+        // Hold every pooled connection, so the close passes its up-front check and then waits.
+        let capacity = pool.capacity();
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let mut releases = Vec::new();
+        let mut holders = Vec::new();
+        for _ in 0..capacity {
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            releases.push(release_tx);
+            let pool = Arc::clone(&pool);
+            let held_tx = held_tx.clone();
+            holders.push(std::thread::spawn(move || {
+                pool.with_permit(|| {
+                    held_tx.send(()).expect("report the held permit");
+                    // Ends when the test drops the sender.
+                    let _ = release_rx.recv();
+                })
+                .expect("a pool permit");
+            }));
+        }
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..capacity {
+                held_rx
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .expect("every pooled connection is held");
+            }
+        })
+        .await
+        .expect("permit watcher");
+
+        let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (checked_tx, mut checked_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let authorize: Arc<dyn Fn() -> Result<(), String> + Send + Sync> = {
+            let revoked = Arc::clone(&revoked);
+            Arc::new(move || {
+                if revoked.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("UNAUTHORIZED".to_string());
+                }
+                let _ = checked_tx.send(());
+                Ok(())
+            })
+        };
+        // Revoke only once the close has passed its up-front check, then free the pool.
+        let revoke = async {
+            checked_rx.recv().await.expect("the close passed its up-front check");
+            revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(releases);
+        };
+        let (closed, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(service.close_machine_session(ID, authorize), revoke)
+        })
+        .await
+        .expect("the close settles once a connection is free");
+
+        assert!(closed.is_err(), "a close revoked while it waited must not report success");
+        assert!(service.keeper_serves(ID), "the refused close leaves the session served");
+        assert!(keeper.status(ID).is_some());
+        assert_eq!(
+            unsafe { libc::kill(pid as libc::pid_t, 0) },
+            0,
+            "the child (pid {pid}) is still alive"
+        );
+        tokio::task::spawn_blocking(move || {
+            for holder in holders {
+                holder.join().expect("permit holder");
+            }
+        })
+        .await
+        .expect("permit holders joined");
+
+        service
+            .close_machine_session(ID, Arc::new(|| Ok(())))
+            .await
+            .expect("an authorized close still ends it");
+        assert!(keeper.status(ID).is_none());
     }
 }
 
