@@ -912,7 +912,10 @@ pub async fn clear_resumed_retirements(pool: &SqlitePool, now: DateTime<Utc>) ->
     .await?
     .rows_affected();
     if cleared > 0 {
-        tracing::info!(cleared, "retired cron jobs were re-enabled; retirement cleared");
+        tracing::info!(
+            cleared,
+            "retired cron jobs were re-enabled; retirement cleared"
+        );
     }
     Ok(cleared)
 }
@@ -2041,7 +2044,9 @@ pub async fn finish_run(
     let mut incident = pause;
     let mut pending_kept = false;
     if let Some(pending) = pause_pending.as_deref().filter(|_| !ok) {
-        let pending_signature = payload.get(PAUSE_PENDING_SIGNATURE_KEY).and_then(Value::as_str);
+        let pending_signature = payload
+            .get(PAUSE_PENDING_SIGNATURE_KEY)
+            .and_then(Value::as_str);
         let same_cause = pending_signature == Some(signature.as_str());
         if same_cause && pause == Some(PAUSE_REPEATED_FAILURE) {
             pending_kept = true;
@@ -5247,7 +5252,9 @@ mod tests {
         eprintln!("QA pending alert: {alerts:?}");
         assert_eq!(alerts.len(), 1, "{alerts:?}");
         assert!(
-            alerts[0].snippet.contains("다음에 또 같은 원인으로 실패하면 멈춥니다"),
+            alerts[0]
+                .snippet
+                .contains("다음에 또 같은 원인으로 실패하면 멈춥니다"),
             "{alerts:?}"
         );
         assert!(
@@ -5301,7 +5308,11 @@ mod tests {
         assert!(payload.get(PAUSE_PENDING_AT_KEY).is_none());
         assert!(payload.get(PAUSE_PENDING_SIGNATURE_KEY).is_none());
         assert_eq!(job_row(&pool, "pub").await.0, 1);
-        assert_eq!(open_pause_items(&pool, "pub").await, 0, "the pending notice is settled");
+        assert_eq!(
+            open_pause_items(&pool, "pub").await,
+            0,
+            "the pending notice is settled"
+        );
         assert_eq!(paused_incidents(&pool, "pub", "open").await, 0);
         // The new cause is escalated like a first failure: one owner item naming it.
         let alerts = job_alerts(&pool, "pub").await;
@@ -5356,7 +5367,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        claim_due(&pool, Utc::now() - TimeDelta::seconds(1), 1).await.unwrap();
+        claim_due(&pool, Utc::now() - TimeDelta::seconds(1), 1)
+            .await
+            .unwrap();
         let payload = job_payload_of(&pool, "gtm").await;
         assert!(payload.get(RETIRED_AT_KEY).is_none());
         assert!(payload[RETIRE_RESUMED_AT_KEY].is_string());
