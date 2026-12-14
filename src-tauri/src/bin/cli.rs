@@ -77,6 +77,12 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
+    // `vault` also dispatches by name and must run before the host prefix: `vault` is not a
+    // group, so `vault mcp` / `vault exec` would otherwise read as `<host=vault> mcp|exec` and
+    // print a TARGET_UNSUPPORTED refusal (or route to a paired host) instead of the vault verb.
+    if args.get(1).map(String::as_str) == Some("vault") {
+        return ferryx_lib::vault::cli::run_vault_cli(&args);
+    }
     // `ferryx-cli <host> <group> ...`: the paired host may lead, and a group that cannot
     // reach one is refused here instead of running against this machine under a host name.
     let args = match ferryx_lib::cli::host_ref::apply_host_prefix(&args) {
@@ -301,9 +307,6 @@ fn main() -> std::process::ExitCode {
                 std::process::exit(error.exit_code);
             }
         }
-    }
-    if args.get(1).map(String::as_str) == Some("vault") {
-        return ferryx_lib::vault::cli::run_vault_cli(&args);
     }
     if group == Some("file") {
         std::process::exit(ferryx_lib::cli::file_cp::run_file_cli(&args));
