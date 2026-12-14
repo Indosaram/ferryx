@@ -3526,6 +3526,15 @@ async fn a_failed_staged_file_delete_is_not_204_and_keeps_the_entry() {
         .request("DELETE", &own, Some(&fixture.control), None)
         .await;
     std::fs::set_permissions(&base, original).expect("unlock base");
+    if !crate::test_support::file_modes_are_enforced() {
+        // A process that is not held to file modes (root) removes the directory despite the lock,
+        // so the first delete really cleaned and the entry is gone.
+        assert_eq!(first, 204, "a delete that removed the file: {first_body}");
+        assert_eq!(second, 404, "a cleaned entry is no longer addressable: {second_body}");
+        assert!(!attachment_dir.exists(), "the delete removed the bytes");
+        fixture.server.stop().await;
+        return;
+    }
     assert_ne!(first, 204, "a delete that could not remove the file: {first_body}");
     assert_ne!(
         second, 404,

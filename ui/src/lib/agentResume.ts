@@ -259,7 +259,10 @@ export function extractAgentProviderSession(
 /// Reconciles a stale persisted `agent` against an authoritative transcript directory (mirrors
 /// `reconcile_resume_agent` in `src-tauri/src/terminal/shell.rs`) so panes whose agent switched
 /// between Claude and native `mhc` still resume cleanly without weakening launcher checks when
-/// transcript provenance is absent or points elsewhere.
+/// transcript provenance is absent or points elsewhere. An `mhc` launcher on an `.omo` store
+/// transcript names `maho`: `mhc` is maho's launcher and omo never had one (the same witness
+/// `migrateOmoLaunchedByMhc` and `isIdentityCorrection` settle on), so resolving to `omo` would
+/// undo the restore-time correction on every reconnect.
 export function reconcileResumeAgentType(
   agent: string,
   providerSession?: AgentProviderSession | null,
@@ -269,7 +272,7 @@ export function reconcileResumeAgentType(
   if (!rawTranscript) return normAgent;
   const normalizedPath = rawTranscript.replaceAll("\\", "/");
   if (providerSession.launcher === "mhc" && normalizedPath.includes("/.omo/agent/sessions/")) {
-    return "omo";
+    return "maho";
   }
   if (!providerSession.launcher && (normAgent === "omo" || normAgent === "maho") && normalizedPath.includes("/.claude/projects/")) {
     return "claude";

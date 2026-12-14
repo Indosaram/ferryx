@@ -3590,16 +3590,39 @@ mod persistence_tests {
     #[tokio::test]
     async fn test_p03_begin_transaction_runtime_io_failure_propagates_storage_error() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let auth_path = temp_dir.path().join("remote-auth.json");
-        // A directory squatting on the transaction lock path makes opening the lock fail on every
-        // platform and for every user. Permission bits are not a reliable injection: root, an
-        // inherited ACL or a volume that ignores ownership still lets a 0o500 directory take a
-        // new file, and then the lock opens and the call fails later as Unauthorized.
-        std::fs::create_dir(auth_path.with_extension("tx.lock")).unwrap();
+        let store_dir = temp_dir.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let auth_path = store_dir.join("remote-auth.json");
+        let lock_path = auth_path.with_extension("tx.lock");
+        // A directory where the lock file belongs cannot be opened for writing by any user,
+        // root included, so the failure does not depend on who runs the test.
+        #[cfg(unix)]
+        std::fs::create_dir(&lock_path).unwrap();
+        #[cfg(windows)]
+        let original_perms = {
+            std::fs::File::create(&lock_path).unwrap();
+            let mut perms = std::fs::metadata(&lock_path).unwrap().permissions();
+            let original = perms.clone();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&lock_path, perms).unwrap();
+            original
+        };
 
         let manager = AuthManager::with_persistence(Some(auth_path));
+        // A freshly loaded, unchanged store answers from memory without a transaction; age the
+        // last persist so validation has to take the transaction this test is about.
+        manager.set_last_persisted_at(
+            Instant::now()
+                .checked_sub(LAST_SEEN_PERSIST_INTERVAL + Duration::from_secs(5))
+                .expect("instant subtraction"),
+        );
 
         let result = manager.validate_token("any-token");
+
+        #[cfg(windows)]
+        {
+            let _ = std::fs::set_permissions(&lock_path, original_perms);
+        }
 
         assert!(
             result.is_err(),
