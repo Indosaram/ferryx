@@ -354,7 +354,6 @@ export function SupervisorPanelHost({
   const triagePort = useMemo(() => triagePortFor({ onChanged: reload }), [triagePortFor, reload]);
   const triage = useSessionTriage(triagePort, snapshot?.sessions);
   const { apply: applyTriage } = triage;
-  const shownSnapshot = useMemo(() => (snapshot ? applyTriage(snapshot) : null), [snapshot, applyTriage]);
   const [voicePort] = useState(() => desktopVoicePort());
   const voiceConversation = useVoiceConversation({
     port: voicePort,
@@ -420,7 +419,10 @@ export function SupervisorPanelHost({
   const holderShown = showsHolderSupervisor(hub.hub);
   const holder = holderName(hub.hub);
   const holderFailure = holderShown ? (readFailure ?? hub.hub.holderView?.error ?? null) : null;
-  const shownSnapshot = holderShown && !fromRead ? getLastPanelSnapshot(holderMachineId) : snapshot;
+  // The base view (the holder's last one read while this panel has none of its own, else this
+  // panel's read), with the owner's pending triage marks painted on.
+  const baseSnapshot = holderShown && !fromRead ? getLastPanelSnapshot(holderMachineId) : snapshot;
+  const shownSnapshot = useMemo(() => (baseSnapshot ? applyTriage(baseSnapshot) : null), [baseSnapshot, applyTriage]);
   const shownReadError = holderFailure ? null : readError;
   const standbyCard = isStandbyRole(hub.hub.role) && !holderShown;
   const adopt = (goalIds: readonly string[]) => adoptResult(adoptArchived(goalIds));
