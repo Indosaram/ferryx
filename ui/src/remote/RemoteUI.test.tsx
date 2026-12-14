@@ -701,7 +701,7 @@ describe("Remote UI Components", () => {
     expect(request).toHaveBeenCalledWith(expect.stringContaining("/api/v1/workspace/select"), expect.objectContaining({
       method: "POST",
       headers: expect.objectContaining({ Authorization: "Bearer test-token" }),
-      body: JSON.stringify({ workspaceId: "api-service", worktreeSlug: "feature/remote-safe", createTerminal: true }),
+      body: JSON.stringify({ workspaceId: "api-service", worktreeSlug: "feature/remote-safe", worktreeLabel: "feature/remote-safe", createTerminal: true }),
     }));
     expect(button).toBeDisabled();
     expect(screen.queryByTestId("remote-terminal")).toBeNull();
@@ -892,7 +892,7 @@ describe("Remote UI Components", () => {
         headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
         body: JSON.stringify({
           workspaceId: "api-service",
-          worktreeSlug: "feature/remote-safe",
+          worktreeSlug: "feature/remote-safe", worktreeLabel: "feature/remote-safe",
         }),
       }),
     });
@@ -1417,7 +1417,7 @@ describe("Remote UI Components", () => {
         headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
         body: JSON.stringify({
           workspaceId: "ferryx-ui",
-          worktreeSlug: "main",
+          worktreeSlug: "main", worktreeLabel: "main",
           tabId: "tab-2",
         }),
       }),
@@ -1460,7 +1460,7 @@ describe("Remote UI Components", () => {
         method: "POST",
         body: JSON.stringify({
           workspaceId: "ferryx-ui",
-          worktreeSlug: "main",
+          worktreeSlug: "main", worktreeLabel: "main",
           tabId: "tab-3",
         }),
       }),
@@ -1501,7 +1501,7 @@ describe("Remote UI Components", () => {
         method: "POST",
         body: JSON.stringify({
           workspaceId: "ferryx-ui",
-          worktreeSlug: "main",
+          worktreeSlug: "main", worktreeLabel: "main",
           tabId: "tab-2",
         }),
       }),
@@ -1579,7 +1579,7 @@ describe("Remote UI Components", () => {
           method: "POST",
           body: JSON.stringify({
             workspaceId: "ferryx-ui",
-            worktreeSlug: "main",
+            worktreeSlug: "main", worktreeLabel: "main",
             tabId: "tab-2",
           }),
         }),
@@ -1655,7 +1655,7 @@ describe("Remote UI Components", () => {
         expect.objectContaining({
           body: JSON.stringify({
             workspaceId: "ferryx-ui",
-            worktreeSlug: "main",
+            worktreeSlug: "main", worktreeLabel: "main",
             tabId: "tab-2",
           }),
         }),
@@ -1695,7 +1695,7 @@ describe("Remote UI Components", () => {
         expect.objectContaining({
           body: JSON.stringify({
             workspaceId: "ferryx-ui",
-            worktreeSlug: "main",
+            worktreeSlug: "main", worktreeLabel: "main",
             tabId: "tab-1",
           }),
         }),
@@ -1966,7 +1966,7 @@ describe("Remote UI Components", () => {
           // The pane's own worktree travels with the request; the mirrored context is not assumed.
           body: JSON.stringify({
             workspaceId: "ferryx-ui",
-            worktreeSlug: "feature/remote-safe",
+            worktreeSlug: "feature/remote-safe", worktreeLabel: "feature/remote-safe",
             tabId: "tab-2::leaf-b",
           }),
         }),

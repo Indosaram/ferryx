@@ -307,7 +307,13 @@ describe("RemoteAttention Affordance", () => {
         sessionId: targetTab.sessionId,
       },
     };
-    const expectedRequest = { workspaceId: "ferryx-ui", worktreeSlug: targetSlug, tabId: targetTab.id };
+    // A published target tab carries its worktree label, which the selection forwards.
+    const expectedRequest = {
+      workspaceId: "ferryx-ui",
+      worktreeSlug: targetSlug,
+      ...(target === "published" ? { worktreeLabel: "Target branch" } : {}),
+      tabId: targetTab.id,
+    };
     function deferred<T>() {
       let resolve!: (value: T | PromiseLike<T>) => void;
       let reject!: (reason: unknown) => void;
@@ -522,7 +528,7 @@ describe("RemoteAttention Affordance", () => {
           headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
           body: JSON.stringify({
             workspaceId: "ferryx-ui",
-            worktreeSlug: "main",
+            worktreeSlug: "main", worktreeLabel: "main",
             tabId: "tab-2",
           }),
         }),
@@ -651,7 +657,7 @@ describe("RemoteAttention Affordance", () => {
           method: "POST",
           body: JSON.stringify({
             workspaceId: "ferryx-ui",
-            worktreeSlug: "main",
+            worktreeSlug: "main", worktreeLabel: "main",
             tabId: "tab-2",
           }),
         }),
@@ -711,7 +717,7 @@ describe("RemoteAttention Affordance", () => {
           method: "POST",
           body: JSON.stringify({
             workspaceId: "ferryx-ui",
-            worktreeSlug: "feature-branch",
+            worktreeSlug: "feature-branch", worktreeLabel: "feature-branch",
           }),
         }),
       );
@@ -757,7 +763,7 @@ describe("RemoteAttention Affordance", () => {
           method: "POST",
           body: JSON.stringify({
             workspaceId: "ferryx-ui",
-            worktreeSlug: "main",
+            worktreeSlug: "main", worktreeLabel: "main",
             tabId: "tab-2",
           }),
         }),
@@ -805,7 +811,7 @@ describe("RemoteAttention Affordance", () => {
           method: "POST",
           body: JSON.stringify({
             workspaceId: "ferryx-ui",
-            worktreeSlug: "main",
+            worktreeSlug: "main", worktreeLabel: "main",
             tabId: "tab-1",
           }),
         }),

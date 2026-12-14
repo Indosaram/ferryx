@@ -62,7 +62,7 @@ it("sends the backend session identity when selecting an SSH session", async () 
   const call = fetcher.mock.calls.find(
     (args) => String(args[0]).includes("/api/v1/workspace/select"),
   );
-  expect(JSON.parse(String(call?.[1]?.body))).toEqual({ workspaceId: "ssh:build", sessionId: "ssh-two" });
+  expect(JSON.parse(String(call?.[1]?.body))).toEqual({ workspaceId: "ssh:build", worktreeLabel: "repo", sessionId: "ssh-two" });
   // Chat is the default surface: the mirrored terminal is asked for explicitly.
   // Timer-free readiness: flush the mocked state read, then read the switch synchronously.
   await act(async () => {});

@@ -143,7 +143,7 @@ describe("RemoteApp - MobileTopBar and Sheets (Todo 7)", () => {
           method: "POST",
           body: JSON.stringify({
             workspaceId: "ferryx",
-            worktreeSlug: "main",
+            worktreeSlug: "main", worktreeLabel: "main",
             tabId: "tab-2",
           }),
         }),
@@ -174,7 +174,7 @@ describe("RemoteApp - MobileTopBar and Sheets (Todo 7)", () => {
           method: "POST",
           body: JSON.stringify({
             workspaceId: "ferryx",
-            worktreeSlug: "main",
+            worktreeSlug: "main", worktreeLabel: "main",
             createTerminal: true,
           }),
         }),
