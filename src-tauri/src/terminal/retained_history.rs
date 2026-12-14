@@ -224,6 +224,8 @@ impl RetainedHistory {
     pub fn seal(&mut self) {
         if let Some(record) = self.text.back_mut() {
             record.open = false;
+            // A closed record never grows again; see `retain_unit`.
+            record.bytes.shrink_to_fit();
         }
     }
 
@@ -360,6 +362,13 @@ impl RetainedHistory {
                         record.lines += lines;
                         return;
                     }
+                }
+                // Only the back record can still coalesce, so the one this unit follows is final.
+                // Its buffer was grown byte by byte by the splitter and by coalescing, which can
+                // leave up to its own length again as spare capacity; the budget charges `len`,
+                // so release the spare now or a full session holds up to twice its ceiling.
+                if let Some(previous) = self.text.back_mut() {
+                    previous.bytes.shrink_to_fit();
                 }
                 self.text.push_back(Record {
                     order: unit.order,
@@ -628,6 +637,29 @@ pub fn incomplete_utf8_head(bytes: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_text_records_keep_no_spare_capacity() {
+        let mut retained = RetainedHistory::new(RetentionBudget::from_text_capacity(1024 * 1024));
+        // Runs and control sequences are appended a slice and a byte at a time, so each unit's
+        // buffer grows past its length; one published chunk becomes one record.
+        let chunk = b"ab\x1b[0m".repeat(500);
+        for sequence in 1..=4 {
+            retained.push(sequence, &chunk);
+        }
+        assert_eq!(retained.text.len(), 4, "one record per published chunk");
+        let (closed, open) = (retained.text.range(..3), retained.text.back().unwrap());
+        for record in closed {
+            assert_eq!(record.bytes.len(), chunk.len());
+            assert_eq!(record.bytes.capacity(), record.bytes.len());
+        }
+        assert!(open.open);
+
+        retained.seal();
+        let sealed = retained.text.back().unwrap();
+        assert_eq!(sealed.bytes.capacity(), sealed.bytes.len());
+        assert_eq!(retained.replay(), chunk.repeat(4));
+    }
 
     fn kitty(payload: usize) -> Vec<u8> {
         let mut out = b"\x1b_Ga=T,f=24;".to_vec();

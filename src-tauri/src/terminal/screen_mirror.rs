@@ -25,8 +25,9 @@ use crate::terminal::program_status_ingest::{
 };
 
 /// Rows of history the mirror keeps above the screen. Bounds both memory and the size of the
-/// reconstruction that a full attach and a handover carry.
-const MIRROR_SCROLLBACK_LINES: usize = 2_000;
+/// reconstruction that a full attach and a handover carry. The reference-chat screen cache bounds
+/// its reconstructions with the same row count (`RemoteTerminalMirror::for_screen_reads`).
+pub(crate) const MIRROR_SCROLLBACK_LINES: usize = 2_000;
 /// The mirror never reports pixels; any non-zero cell size satisfies the parser.
 const CELL_WIDTH_PX: u32 = 8;
 const CELL_HEIGHT_PX: u32 = 16;

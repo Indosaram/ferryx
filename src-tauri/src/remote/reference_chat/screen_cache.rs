@@ -9,8 +9,13 @@
 //!   building a terminal;
 //! * a read that finds new output feeds only the new segments into the session's retained
 //!   reconstruction mirror;
+//! * a read whose history is still incomplete after a gapped read returns the cached gapped
+//!   snapshot, because a full replay of incomplete history renders that same empty screen;
 //! * anything else (first read, other geometry, replay gap) is a fresh full replay, exactly as
 //!   an uncached read.
+//!
+//! Reconstructions are bounded like the hub's screen mirror
+//! ([`RemoteTerminalMirror::for_screen_reads`]): a read only renders the bottom screen.
 //!
 //! A backend that does not resume by sequence (a legacy-owned session) answers a resume with its
 //! whole history. That answer is replayed only when it ends past the cached read; when it ends
@@ -174,6 +179,17 @@ impl ReferenceScreenCache {
                     .snapshot_with_sequence(session_id, Some(end))
                     .await
                     .map_err(ReferenceScreenReadError::Attach)?;
+                // The cached read was gapped and the history is still incomplete: a full replay
+                // would attach every retained byte only to render the same gapped, empty screen
+                // (`replay` feeds nothing without whole history). Keep the memo and move its
+                // cursor; the full replay returns once a whole-screen reset completes history.
+                if cached.snapshot.gap && history.history_incomplete {
+                    increment(Counter::ScreenUnchanged);
+                    cached.end_sequence = history.history_end_sequence.or(Some(end));
+                    let snapshot = cached.snapshot.clone();
+                    *guard = Some(cached);
+                    return Ok(snapshot);
+                }
                 match classify_resume(history, end) {
                     Resume::Unchanged => {
                         increment(Counter::ScreenUnchanged);
@@ -230,7 +246,7 @@ impl ReferenceScreenCache {
         geometry: (u16, u16),
         history: AttachmentSnapshot,
     ) -> Result<Reconstruction, ReferenceScreenReadError> {
-        let mirror = RemoteTerminalMirror::new(geometry.0, geometry.1)
+        let mirror = RemoteTerminalMirror::for_screen_reads(geometry.0, geometry.1)
             .map_err(|error| ReferenceScreenReadError::Replay(error.to_string()))?;
         #[cfg(test)]
         self.mirrors_built
@@ -543,6 +559,58 @@ mod tests {
 
         cache.read(&backend, SESSION).await.expect("read after expiry");
         assert_eq!(cache.mirrors_built(), 2, "an expired reconstruction was reused");
+    }
+
+    #[tokio::test]
+    async fn a_cached_reconstruction_bounds_its_scrollback_like_the_hub_mirror() {
+        let backend = HubBackend::new(SESSION, 40, 8);
+        backend.publish(b"hello\r\n");
+        let cache = ReferenceScreenCache::new();
+        cache.read(&backend, SESSION).await.expect("read");
+
+        let slot = Arc::clone(
+            &cache.slots.lock().by_session.get(SESSION).expect("slot").reconstruction,
+        );
+        let reconstruction = slot.lock().await;
+        let mirror = (*reconstruction)
+            .as_ref()
+            .and_then(|cached| cached.mirror.as_ref())
+            .expect("a whole read keeps its mirror");
+        assert_eq!(
+            mirror.scrollback_limit_bytes().expect("limit"),
+            Some(TerminalOutputHub::SCREEN_MIRROR_MAX_SCROLLBACK_BYTES)
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_history_reads_reuse_the_gapped_screen_until_a_reset() {
+        let backend = HubBackend::new(SESSION, 40, 8);
+        backend.publish(b"before gap\r\n");
+        backend.hub.publish_gap(SESSION).expect("gap");
+        backend.publish(b"after gap\r\n");
+        let cache = ReferenceScreenCache::new();
+        let gapped = cache.read(&backend, SESSION).await.expect("gapped read");
+        assert!(gapped.gap);
+        assert_eq!(gapped, uncached(&backend).await);
+
+        for line in 0..20 {
+            backend.publish(format!("still incomplete {line}\r\n").as_bytes());
+            let snapshot = cache.read(&backend, SESSION).await.expect("read");
+            assert_eq!(snapshot, uncached(&backend).await);
+        }
+        assert_eq!(
+            cache.mirrors_built(),
+            1,
+            "incomplete history was attached and replayed from scratch again"
+        );
+
+        // A whole-screen reset completes the history: the next read renders the real screen.
+        backend.publish(b"\x1b[H\x1b[2Jfresh screen");
+        let complete = cache.read(&backend, SESSION).await.expect("complete read");
+        assert!(!complete.gap);
+        assert!(complete.text.contains("fresh screen"), "{:?}", complete.text);
+        assert_eq!(complete, uncached(&backend).await);
+        assert_eq!(cache.mirrors_built(), 2);
     }
 
     /// A backend that does not resume by sequence, like a legacy-owned session: every attach
