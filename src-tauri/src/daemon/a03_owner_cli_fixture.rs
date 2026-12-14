@@ -658,8 +658,10 @@ async fn a03_vault_capability_tracks_broker_readiness() -> anyhow::Result<()> {
         );
         handshake(&socket, &disabled_caps).await?;
 
-        // Ready: vaultBrokerV1 must be explicitly expected and advertised.
-        #[cfg(target_os = "linux")]
+        // Ready: vaultBrokerV1 must be explicitly expected and advertised. The broker runs on
+        // keyferryx's file identity in the private vault home on every OS: this test is about the
+        // capability tracking readiness, and the login keychain is locked in a non-GUI (SSH or
+        // launchd background) session, where the broker reports KeychainUnavailable instead.
         unsafe {
             std::env::set_var("KEYFERRYX_ALLOW_FILE_IDENTITY", "1");
         }
