@@ -15,6 +15,7 @@ import {
   createBuildReceipt,
   createLinuxBuildScript,
   createWindowsBuildScript,
+  foreignBuildWaitPosix,
   buildHost,
   resolveBuildTimeouts,
   DEFAULT_BUILD_TIMEOUT_MS,
@@ -770,6 +771,91 @@ test("buildHost: executes builder fixture, stages artifacts, and writes valid re
   }
 });
 
+test("remote builders: wait for foreign cargo/rustc first, keep the host's rustc wrapper and the persistent cargo target", () => {
+  const plan = {
+    commitSha: "5d5499806a1b207849778f488b4e3e7b821a751b",
+    tag: "v2026.09.08.1", msixVersion: "2026.908.1.0", sourceDateEpoch: 1788868800,
+    channels: { nsisMigration: false },
+  };
+  const linux = createLinuxBuildScript({
+    workspaceDir: "/srv/rel/rel-1", plan, hostConfig: { root: "/srv/rel", transport: "relay" }, env: {},
+  });
+  assert.match(linux, /^export CARGO_TARGET_DIR='\/srv\/rel\/cargo-target'$/m);
+  assert.doesNotMatch(linux, /\$workspace\/cargo-target/);
+  assert.doesNotMatch(linux, /rm -rf "\$CARGO_TARGET_DIR"\s*$/m, "the persistent target is never removed");
+  assert.doesNotMatch(linux, /RUSTC_WRAPPER/, "the host's sccache wrapper stays in effect");
+  assert.match(linux, /^foreign_wait_cap=3600$/m);
+  assert.ok(linux.indexOf("ferryx_foreign_builds") < linux.indexOf("build-ffmpeg-lgpl.sh"), "the wait precedes every compile");
+  assert.ok(linux.indexOf("ferryx_foreign_builds") < linux.indexOf("bun tauri build"));
+
+  const windows = createWindowsBuildScript({
+    workspaceDir: "C:/rel/rel-1", plan, hostConfig: { root: "C:/rel" }, env: { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "5" },
+  });
+  assert.match(windows, /^\$foreignWaitCap = 300$/m);
+  assert.match(windows, /Get-Process -Name cargo, rustc/);
+  assert.ok(windows.indexOf("Get-Process -Name cargo, rustc") < windows.indexOf("build-ffmpeg-lgpl.sh"));
+  assert.ok(windows.indexOf("Get-Process -Name cargo, rustc") < windows.indexOf("bun tauri build"));
+  assert.doesNotMatch(windows, /RUSTC_WRAPPER/);
+
+  const off = { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "0" };
+  assert.doesNotMatch(createLinuxBuildScript({ workspaceDir: "/srv/rel/rel-1", plan, hostConfig: { root: "/srv/rel" }, env: off }), /ferryx_foreign_builds/);
+  assert.doesNotMatch(createWindowsBuildScript({ workspaceDir: "C:/rel/rel-1", plan, hostConfig: { root: "C:/rel" }, env: off }), /Get-Process -Name cargo/);
+  assert.throws(
+    () => createLinuxBuildScript({ workspaceDir: "/srv/rel/rel-1", plan, hostConfig: {}, env: { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "soon" } }),
+    /FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES must be a non-negative number/,
+  );
+});
+
+test("foreignBuildWaitPosix: waits out foreign cargo/rustc, ignores its own process group, and stops at the cap", { skip: process.platform === "win32" }, () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-test-foreign-wait-"));
+  try {
+    // `ps -o pgid= -p <pid>` answers this script's group; `ps -A ...` lists one own cargo (group 4242)
+    // and, for the first FOREIGN_POLLS listings, a foreign rustc and an sccache server.
+    writeFileSync(
+      join(tmp, "ps"),
+      `#!/usr/bin/env bash
+if [ "$1" = "-o" ] && [ "$2" = "pgid=" ]; then echo " 4242"; exit 0; fi
+n=$(cat "$POLLS" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$POLLS"
+echo "  100  4242 /home/b/.cargo/bin/cargo"
+if [ "$n" -lt "$FOREIGN_POLLS" ]; then
+  echo "  200   999 /opt/rust/bin/rustc"
+  echo "  300   999 sccache"
+fi
+`,
+    );
+    chmodSync(join(tmp, "ps"), 0o755);
+    const run = (foreignPolls, options) => {
+      rmSync(join(tmp, "polls"), { force: true });
+      return spawnSync("bash", ["-c", `set -euo pipefail\n${foreignBuildWaitPosix(options)}echo COMPILE`], {
+        env: { ...process.env, PATH: `${tmp}:${process.env.PATH}`, POLLS: join(tmp, "polls"), FOREIGN_POLLS: String(foreignPolls) },
+        encoding: "utf8",
+      });
+    };
+
+    const waited = run(2, { capSeconds: 600, pollSeconds: 0 });
+    assert.equal(waited.status, 0, waited.stderr);
+    assert.equal(waited.stdout, "COMPILE\n");
+    assert.match(waited.stderr, /waiting for foreign cargo\/rustc \(\d+ s of 600 s\): 200 rustc; /);
+    assert.match(waited.stderr, /waited \d+ s for foreign cargo\/rustc: 200 rustc; /);
+    assert.doesNotMatch(waited.stderr, /\b100 cargo|sccache/, "its own group and non-compilers are not foreign");
+    assert.equal(readFileSync(join(tmp, "polls"), "utf8").trim(), "3");
+
+    const idle = run(0, { capSeconds: 600, pollSeconds: 0 });
+    assert.equal(idle.status, 0, idle.stderr);
+    assert.equal(idle.stderr, "", "an idle host compiles at once, silently");
+
+    const capped = run(1_000_000, { capSeconds: 1, pollSeconds: 1 });
+    assert.equal(capped.status, 0, capped.stderr);
+    assert.equal(capped.stdout, "COMPILE\n");
+    assert.match(capped.stderr, /still running after \d+ s \(cap 1 s\); compiling anyway: 200 rustc; /);
+
+    assert.equal(foreignBuildWaitPosix({ capSeconds: 0 }), "");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("createLinuxBuildScript: refuses a ferryx-cli-linux-amd64 that links desktop libraries", () => {
   const linux = createLinuxBuildScript({
     workspaceDir: "/tmp/release",
@@ -1029,6 +1115,8 @@ fi
       workspaceDir,
       plan,
       hostConfig: { path: binDir },
+      // The test host's own cargo/rustc must not make this run wait.
+      env: { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "0" },
     });
 
     const runRes = execFileSync("bash", ["-s"], {

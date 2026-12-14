@@ -26,18 +26,24 @@ export const FILE_WRITE_CHUNK_BYTES = 32 * 1024;
 export const FILE_READ_CHUNK_BYTES = 256 * 1024;
 // One daemon connection serves its requests one at a time, so transfers run this many
 // connections side by side. Throughput rises with it up to about 32 on bb0cbcf0d1d3
-// (20 MiB upload: 8 -> 0.8 MiB/s, 16 -> 1.3, 32 -> 1.7); 96 hit CAPACITY_EXCEEDED.
-export const DEFAULT_TRANSFER_PARALLELISM = 32;
+// (20 MiB upload: 8 -> 0.8 MiB/s, 16 -> 1.3, 32 -> 1.7), but the host admits only 8 file
+// mutations at once: v2026.1214.2 saw 32-way uploads refused with CAPACITY_EXCEEDED even
+// after retries, while 6-way uploads with 30 attempts went through.
+export const DEFAULT_TRANSFER_PARALLELISM = 6;
 const DAEMON_PROTOCOL_VERSION = 6;
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const LOST_AFTER_FAILURES = 10;
 const BOOTSTRAP_TIMEOUT_MS = 30000;
 const CLEANUP_POLLS = 30;
+// How long unregisterProject is retried while the host still reports the project busy (the
+// closed session takes a moment to go away).
+const DEFAULT_CLEANUP_TIMEOUT_MS = 30000;
 const SAFE_REMOTE_DIR = /^\/[A-Za-z0-9._/-]*$/;
 // The host refuses a request it has no slot or rate budget for before doing any work, so
 // those refusals are retried; every other refusal is final.
 const RETRYABLE_CODES = new Set(["CAPACITY_EXCEEDED", "RATE_LIMITED"]);
-const MAX_ATTEMPTS = 6;
+export const MAX_ATTEMPTS = 30;
+const DEFAULT_RETRY_DELAY_MS = 250;
 // A transfer's deadline grows with its size: `timeoutMs`, or the time this rate needs,
 // whichever is longer (measured on bb0cbcf0d1d3: ~1-1.7 MiB/s up, ~3 MiB/s down).
 export const MIN_TRANSFER_BYTES_PER_SECOND = 512 * 1024;
@@ -151,10 +157,11 @@ async function resolvePairedHost(connection, name) {
 }
 
 class RelayChannel {
-  constructor(connection, host, name) {
+  constructor(connection, host, name, retryDelayMs) {
     this.connection = connection;
     this.host = host;
     this.name = name;
+    this.retryDelayMs = retryDelayMs;
   }
 
   async op(operation) {
@@ -167,7 +174,7 @@ class RelayChannel {
       const error = reply?.error ?? {};
       const code = error.machineError?.code ?? error.code ?? reply?.type ?? "NO_REPLY";
       if (RETRYABLE_CODES.has(code) && attempt < MAX_ATTEMPTS) {
-        await delay(250 * attempt);
+        await delay(this.retryDelayMs * attempt);
         continue;
       }
       const detail = error.machineError?.message ?? error.message;
@@ -180,7 +187,7 @@ class RelayChannel {
 }
 
 /** Opens `count` daemon connections to the paired host `name`; fails closed if it is not usable. */
-async function openChannels(name, count, socketPath) {
+async function openChannels(name, count, socketPath, retryDelayMs = DEFAULT_RETRY_DELAY_MS) {
   const first = await connect(socketPath);
   const connections = [first];
   try {
@@ -190,7 +197,7 @@ async function openChannels(name, count, socketPath) {
     )) {
       connections.push(connection);
     }
-    return connections.map((connection) => new RelayChannel(connection, host, name));
+    return connections.map((connection) => new RelayChannel(connection, host, name, retryDelayMs));
   } catch (error) {
     for (const connection of connections) connection.close();
     throw error;
@@ -204,8 +211,13 @@ function closeChannels(channels) {
 /**
  * Runs `body` with a terminal session in the host's `/tmp` project, registering that project only
  * when the host has none and unregistering only what it registered. The session is always closed.
+ *
+ * Cleanup never decides the run's outcome: a host can refuse closeSession with
+ * OPERATION_OUTCOME_UNKNOWN after a run that finished (maho-mac, v2026.1214.3), so the shell is
+ * then told to exit, unregisterProject is retried while the project is still busy, and whatever
+ * cleanup still fails is reported on stderr as a warning instead of discarding the result.
  */
-async function withShell(channel, body) {
+async function withShell(channel, body, { pollIntervalMs, cleanupTimeoutMs }) {
   const { projects = [] } = await channel.op({ kind: "projects" });
   let project = projects.find((entry) => entry.repoRoot === "/tmp");
   let registered = false;
@@ -216,12 +228,21 @@ async function withShell(channel, body) {
   const cleanups = [];
   if (registered) {
     cleanups.push(async () => {
-      const latest = await channel.op({ kind: "projects" });
-      await channel.op({
-        kind: "unregisterProject",
-        workspaceId: project.remoteWorkspaceId,
-        request: { requestId: randomUUID(), expectedRevision: latest.revision },
-      });
+      const deadline = Date.now() + cleanupTimeoutMs;
+      for (;;) {
+        try {
+          const latest = await channel.op({ kind: "projects" });
+          await channel.op({
+            kind: "unregisterProject",
+            workspaceId: project.remoteWorkspaceId,
+            request: { requestId: randomUUID(), expectedRevision: latest.revision },
+          });
+          return;
+        } catch (error) {
+          if (Date.now() >= deadline) throw error;
+          await delay(pollIntervalMs);
+        }
+      }
     });
   }
 
@@ -271,9 +292,15 @@ async function withShell(channel, body) {
       },
     });
     const { sessionId, daemonEpoch } = session.target;
-    cleanups.unshift(() =>
-      channel.op({ kind: "closeSession", sessionId, request: { requestId: randomUUID(), daemonEpoch } }),
-    );
+    cleanups.unshift(async () => {
+      try {
+        await channel.op({ kind: "closeSession", sessionId, request: { requestId: randomUUID(), daemonEpoch } });
+      } catch (error) {
+        // Typing `exit` ends the shell, which closes the session from the host's side.
+        console.error(`Relay closeSession on '${channel.name}' failed (${error.message}); sending exit to the shell`);
+        await channel.op({ kind: "agentControl", op: { op: "send", sessionId, text: " exit", requestId: randomUUID() } });
+      }
+    });
     // Let the shell finish starting before typing into it, as build-remote.sh does. A host that
     // cannot wait still queues the input, and the run directory handshake below catches a loss.
     await channel
@@ -298,7 +325,7 @@ async function withShell(channel, body) {
     throw failure;
   }
   if (cleanupErrors.length > 0) {
-    throw new Error(`Relay cleanup on '${channel.name}' failed: ${cleanupErrors.join("; ")}`);
+    console.error(`Warning: relay cleanup on '${channel.name}' failed; the run's result is kept: ${cleanupErrors.join("; ")}`);
   }
   return outcome;
 }
@@ -458,6 +485,8 @@ export async function runRelayScript(host, script, options = {}) {
     socketPath = defaultDaemonSocket(),
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     runDirBase = "/tmp",
+    cleanupTimeoutMs = DEFAULT_CLEANUP_TIMEOUT_MS,
+    retryDelayMs,
   } = options;
   const name = host.ssh;
   const command = `relay ${name} bash`;
@@ -470,7 +499,7 @@ export async function runRelayScript(host, script, options = {}) {
 
   let channels;
   try {
-    channels = await openChannels(name, 1, socketPath);
+    channels = await openChannels(name, 1, socketPath, retryDelayMs);
   } catch (error) {
     throw new ProcessExecutionError(`Relay transport to '${name}' failed: ${redact(error.message)}`, { command });
   }
@@ -525,7 +554,7 @@ export async function runRelayScript(host, script, options = {}) {
         });
         if (gone === undefined) throw new Error(`Relay host '${name}' kept its run directory ${dir}`);
       }
-    });
+    }, { pollIntervalMs, cleanupTimeoutMs });
   } catch (error) {
     throw new ProcessExecutionError(`Relay transport to '${name}' failed: ${redact(error.message)}`, { command });
   } finally {
@@ -610,11 +639,16 @@ async function withTransferDeadline(what, timeoutMs, bytes, channels, work) {
  * size and sha256 against the local file. The destination directory must already exist.
  */
 export async function uploadRelayFile(host, localPath, remotePath, options = {}) {
-  const { timeoutMs = 5 * 60 * 1000, parallel = DEFAULT_TRANSFER_PARALLELISM, socketPath = defaultDaemonSocket() } = options;
+  const {
+    timeoutMs = 5 * 60 * 1000,
+    parallel = DEFAULT_TRANSFER_PARALLELISM,
+    socketPath = defaultDaemonSocket(),
+    retryDelayMs,
+  } = options;
   const name = host.ssh;
   const { size } = await stat(localPath);
   const digestOptions = { ...options, timeoutMs: 120000, logFile: undefined };
-  const channels = await openChannels(name, parallel, socketPath);
+  const channels = await openChannels(name, parallel, socketPath, retryDelayMs);
   const file = await open(localPath, "r");
   const uploadId = randomUUID();
   try {
@@ -655,11 +689,16 @@ export async function uploadRelayFile(host, localPath, remotePath, options = {})
  * after its size and sha256 match what the host computed for the same file.
  */
 export async function downloadRelayFile(host, remotePath, localPath, options = {}) {
-  const { timeoutMs = 5 * 60 * 1000, parallel = DEFAULT_TRANSFER_PARALLELISM, socketPath = defaultDaemonSocket() } = options;
+  const {
+    timeoutMs = 5 * 60 * 1000,
+    parallel = DEFAULT_TRANSFER_PARALLELISM,
+    socketPath = defaultDaemonSocket(),
+    retryDelayMs,
+  } = options;
   const name = host.ssh;
   const expected = await remoteDigest(host, remotePath, { ...options, timeoutMs: 120000, logFile: undefined });
   const partial = join(dirname(localPath), `.${basename(localPath)}.${randomUUID()}.partial`);
-  const channels = await openChannels(name, parallel, socketPath);
+  const channels = await openChannels(name, parallel, socketPath, retryDelayMs);
   const file = await open(partial, "wx", 0o600);
   let closed = false;
   let published = false;

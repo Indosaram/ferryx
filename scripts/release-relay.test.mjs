@@ -22,9 +22,11 @@ import test from "node:test";
 
 import { ProcessExecutionError, ProcessTimeoutError, runHostScript } from "./lib/release-hosts.mjs";
 import {
+  DEFAULT_TRANSFER_PARALLELISM,
   downloadRelayFile,
   FILE_READ_CHUNK_BYTES,
   FILE_WRITE_CHUNK_BYTES,
+  MAX_ATTEMPTS,
   runRelayScript,
   uploadRelayFile,
 } from "./lib/release-relay.mjs";
@@ -36,7 +38,10 @@ const HOST = { ssh: "bb0c-test", platform: "linux", transport: "relay" };
  * machine's filesystem and `agentControl send` runs the typed line with `sh -c`, so the
  * client's run directory, wrapper and exit file go through real processes.
  */
-async function startFakeDaemon(t, { online = true, authStatus = "paired", projects = [] } = {}) {
+async function startFakeDaemon(
+  t,
+  { online = true, authStatus = "paired", projects = [], closeSessionRefusal = null, busyUnregisters = 0, capacityRefusals = 0 } = {},
+) {
   const dir = mkdtempSync(join(tmpdir(), "ferryx-relay-test-"));
   const state = {
     dir,
@@ -49,6 +54,8 @@ async function startFakeDaemon(t, { online = true, authStatus = "paired", projec
     kinds: [],
     corruptWrite: false,
     corruptRead: false,
+    busyUnregisters,
+    capacityRefusals,
   };
   mkdirSync(state.runDirBase);
   mkdirSync(state.remoteDir);
@@ -77,6 +84,10 @@ async function startFakeDaemon(t, { online = true, authStatus = "paired", projec
         return ok(project);
       }
       case "unregisterProject":
+        if (state.busyUnregisters > 0) {
+          state.busyUnregisters -= 1;
+          return refuse("PROJECT_BUSY");
+        }
         assert.equal(operation.request.expectedRevision, String(state.revision));
         state.projects = state.projects.filter((p) => p.remoteWorkspaceId !== operation.workspaceId);
         state.revision += 1;
@@ -87,13 +98,23 @@ async function startFakeDaemon(t, { online = true, authStatus = "paired", projec
         return ok({ target: { sessionId, daemonEpoch: "epoch-1" } });
       }
       case "closeSession":
+        if (closeSessionRefusal) return refuse(closeSessionRefusal);
         state.sessions.delete(operation.sessionId);
         return ok({});
       case "agentControl":
+        // A shell told to exit ends its session.
+        if (operation.op.op === "send" && operation.op.text.trim() === "exit") {
+          state.sessions.delete(operation.op.sessionId);
+          return ok({});
+        }
         if (operation.op.op === "send") await run(operation.op.text);
         return ok({});
       case "fileWrite": {
         const { path, uploadId, offset, totalBytes, data } = operation.request;
+        if (offset === 0 && state.capacityRefusals > 0) {
+          state.capacityRefusals -= 1;
+          return refuse("CAPACITY_EXCEEDED");
+        }
         const bytes = Buffer.from(data, "base64");
         if (bytes.length > FILE_WRITE_CHUNK_BYTES) return refuse("TOO_LARGE");
         if (!existsSync(dirname(path))) return refuse("NOT_FOUND");
@@ -188,6 +209,18 @@ function assertCleanedUp(daemon) {
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
+/** Runs `work` with console.error captured; returns its result and the captured lines. */
+async function captureStderr(work) {
+  const lines = [];
+  const saved = console.error;
+  console.error = (...args) => lines.push(args.join(" "));
+  try {
+    return { result: await work(), lines };
+  } finally {
+    console.error = saved;
+  }
+}
+
 test("runRelayScript: returns output and propagates the remote exit code", async (t) => {
   const daemon = await startFakeDaemon(t);
   const logFile = join(daemon.dir, "logs", "run.log");
@@ -238,6 +271,58 @@ test("runRelayScript: a timeout stops the remote run and reports ProcessTimeoutE
       return true;
     },
   );
+  assertCleanedUp(daemon);
+});
+
+test("runRelayScript: a refused closeSession and a busy project keep the run's result", async (t) => {
+  const daemon = await startFakeDaemon(t, { closeSessionRefusal: "OPERATION_OUTCOME_UNKNOWN", busyUnregisters: 2 });
+
+  const { result, lines } = await captureStderr(() => runRelayScript(HOST, "echo built\n", relayOptions(daemon)));
+
+  assert.deepEqual(result, { stdout: "built\n", stderr: "", exitCode: 0 });
+  assert.ok(lines.some((line) => /closeSession .*OPERATION_OUTCOME_UNKNOWN.*sending exit/.test(line)), lines.join("\n"));
+  assert.equal(lines.some((line) => /Warning: relay cleanup/.test(line)), false, "cleanup recovered, so no warning");
+  // The shell was told to exit and the project registration was removed once it was no longer busy.
+  assert.deepEqual(daemon.projects, []);
+  assert.equal(daemon.kinds.filter((kind) => kind === "unregisterProject").length, 3);
+  assertCleanedUp(daemon);
+
+  // A failing script still fails under the same cleanup trouble.
+  await captureStderr(() =>
+    assert.rejects(
+      runRelayScript(HOST, "exit 5\n", relayOptions(daemon)),
+      (error) => error instanceof ProcessExecutionError && error.exitCode === 5,
+    ),
+  );
+});
+
+test("runRelayScript: cleanup that keeps failing is a warning, not a lost result", async (t) => {
+  const daemon = await startFakeDaemon(t, { busyUnregisters: Number.POSITIVE_INFINITY });
+
+  const { result, lines } = await captureStderr(() =>
+    runRelayScript(HOST, "echo built\n", relayOptions(daemon, { cleanupTimeoutMs: 50 })),
+  );
+
+  assert.deepEqual(result, { stdout: "built\n", stderr: "", exitCode: 0 });
+  assert.ok(lines.some((line) => /Warning: relay cleanup on 'bb0c-test' failed.*PROJECT_BUSY/.test(line)), lines.join("\n"));
+  assert.ok(daemon.kinds.filter((kind) => kind === "unregisterProject").length > 1, "unregisterProject is retried");
+});
+
+test("uploadRelayFile: rides out CAPACITY_EXCEEDED refusals with 6-way transfers", async (t) => {
+  assert.equal(DEFAULT_TRANSFER_PARALLELISM, 6);
+  assert.equal(MAX_ATTEMPTS, 30);
+  // Eight refusals of the first chunk: more than the six attempts that failed v2026.1214.2.
+  const daemon = await startFakeDaemon(t, { capacityRefusals: 8 });
+  const content = randomBytes(FILE_WRITE_CHUNK_BYTES * 3 + 9);
+  const local = join(daemon.dir, "bundle.bin");
+  writeFileSync(local, content);
+  const remote = join(daemon.remoteDir, "bundle.bin");
+
+  const uploaded = await uploadRelayFile(HOST, local, remote, relayOptions(daemon, { retryDelayMs: 1 }));
+
+  assert.deepEqual(uploaded, { bytes: content.length, sha256: sha256(content) });
+  assert.ok(readFileSync(remote).equals(content));
+  assert.equal(daemon.capacityRefusals, 0);
   assertCleanedUp(daemon);
 });
 

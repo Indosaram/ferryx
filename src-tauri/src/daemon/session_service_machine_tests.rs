@@ -475,6 +475,54 @@ async fn a_session_the_keeper_recovered_blocks_a_duplicate_requested_id() {
 }
 
 #[tokio::test]
+async fn a_peer_closes_its_live_session_after_a_rolling_handover() {
+    // A handover keeps the session id and moves the PTY to the successor, whose epoch differs from
+    // the one the target was issued under. `close_machine` read that difference as expiry and
+    // refused with SESSION_EXPIRED, so the shell stayed alive and unregisterProject reported
+    // PROJECT_BUSY until someone typed `exit` into it.
+    let (root, owner, request) = fixture().await;
+    let service = owner.session_service.clone();
+    let issued = target();
+    let successor = Epoch(issued.daemon_epoch.0 + 1);
+    let id = service
+        .spawn_machine(request, "device".into(), "digest".into(), issued.clone(), Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(())))
+        .await
+        .unwrap();
+    let pty = service.terminal_service.get_session(&id).unwrap();
+    let close = |request: &'static str, expected_epoch: Epoch| crate::daemon::session_service::MachineClose {
+        device: "device",
+        request,
+        digest: request,
+        id: &id,
+        expected_epoch,
+        owner_epoch: successor,
+        check: Arc::new(|| Ok(())),
+    };
+
+    // The target is named only by the epoch it was issued under; the serving generation's epoch
+    // is still stale for it, and refused before any intent.
+    let stale = service.close_machine(close("close-stale", successor)).await;
+    assert_eq!(stale.unwrap_err(), "STALE_EPOCH");
+    assert!(service.workspace_service.journal.reconcile("device", "close-stale").unwrap().is_none());
+    assert!(matches!(pty.state(), PtySessionState::Running));
+
+    service
+        .close_machine(close("close-issued", issued.daemon_epoch))
+        .await
+        .expect("the owner closes a session adopted across a handover");
+    assert!(pty.is_reaped(), "the close ended the process");
+    assert!(!service.terminal_service.list_sessions().contains(&id));
+    let record = service.workspace_service.journal.session(&id).unwrap().unwrap();
+    assert!(!record.session.running && record.exit.is_some(), "the journal records the exit");
+    let Operation::Completed { .. } = service.workspace_service.journal.reconcile("device", "close-issued").unwrap().unwrap().operation else {
+        panic!("the close is journaled as completed, not left pending or unknown");
+    };
+    drop(service);
+    drop(owner);
+    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+}
+
+#[tokio::test]
 async fn queued_revocation_rechecks_before_journal_or_pty() {
     let (root, owner, request) = fixture().await;
     let service = owner.session_service.clone();

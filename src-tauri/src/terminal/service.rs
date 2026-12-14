@@ -1389,18 +1389,7 @@ impl TerminalService {
         }
         #[cfg(unix)]
         if let Some(keeper) = self.keeper().filter(|_| self.keeper_owns(session_id)) {
-            let id = session_id.to_string();
-            crate::ipc::run_blocking(move || {
-                keeper
-                    .close(&id)
-                    .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
-            })
-            .await
-            .map_err(|error| PtyError::Other(error.to_string()))?;
-            self.revoke_keeper_vault_capability(session_id);
-            self.output_hub.remove_session(session_id);
-            self.lifecycle.lock().remove(session_id);
-            return Ok(());
+            return self.close_keeper_session(keeper, session_id).await;
         }
         let result = self.pty_manager.close_session(session_id).await;
         if result.is_ok() {
@@ -1522,9 +1511,38 @@ impl TerminalService {
         authorize: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     ) -> Result<(), PtyError> {
         self.pastes.forget_session(session_id);
+        // A keeper-routed spawn never inserts a `PtySession`, so the direct close below finds nothing
+        // and reports success while the keeper's child keeps running. Route it to the keeper first.
+        #[cfg(unix)]
+        if let Some(keeper) = self.keeper().filter(|_| self.keeper_owns(session_id)) {
+            authorize().map_err(PtyError::Other)?;
+            return self.close_keeper_session(keeper, session_id).await;
+        }
         self.pty_manager
             .close_authorized(session_id, std::time::Duration::from_secs(5), authorize)
             .await?;
+        self.output_hub.remove_session(session_id);
+        self.lifecycle.lock().remove(session_id);
+        Ok(())
+    }
+
+    /// Ends a keeper-owned session's child. The keeper keeps its runtime entry (and `keeper_owns`
+    /// stays true) unless the child is proven gone, so a failure here leaves the session addressable.
+    #[cfg(unix)]
+    async fn close_keeper_session(
+        &self,
+        keeper: Arc<crate::daemon::keeper_session::KeeperRuntime>,
+        session_id: &str,
+    ) -> Result<(), PtyError> {
+        let id = session_id.to_string();
+        crate::ipc::run_blocking(move || {
+            keeper
+                .close(&id)
+                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+        })
+        .await
+        .map_err(|error| PtyError::Other(error.to_string()))?;
+        self.revoke_keeper_vault_capability(session_id);
         self.output_hub.remove_session(session_id);
         self.lifecycle.lock().remove(session_id);
         Ok(())
@@ -2214,6 +2232,58 @@ mod keeper_install_tests {
             attachment.snapshot.history_incomplete,
             "a recovery with a skipped prefix or a gap must not report a complete history"
         );
+    }
+
+    #[tokio::test]
+    async fn a_machine_close_of_a_keeper_session_ends_it_through_the_keeper() {
+        // A paired `closeSession` goes through `close_machine_session`, which only asked the direct
+        // PTY map. A keeper-routed spawn (the macOS default) has no `PtySession`, so the close found
+        // nothing, reported success and left the keeper's child running; the caller then answered
+        // OPERATION_OUTCOME_UNKNOWN and every relay run leaked a shell.
+        let dir = tempfile::tempdir().expect("isolated runtime directory");
+        let uid = unsafe { libc::getuid() };
+        let endpoint = ferryx_ptykeeper::endpoint::Endpoint::new(dir.path(), uid).expect("endpoint");
+        let listener = endpoint.bind().expect("bind the keeper socket");
+        let server = Arc::new(ferryx_ptykeeper::keeper::Keeper::with_default_budget("machine-close-test"));
+        let state = Arc::new(ferryx_ptykeeper::server::ServerState::new(server, uid));
+        std::thread::spawn(move || ferryx_ptykeeper::server::serve(listener, state, endpoint));
+
+        let keeper = keeper_runtime(dir.path());
+        let spawner = Arc::clone(&keeper);
+        let (_record, _output) = tokio::task::spawn_blocking(move || {
+            spawner.spawn(&crate::daemon::keeper_session::KeeperSpawnSpec {
+                session_id: "machine-close-1".into(),
+                argv: vec!["/bin/sh".into(), "-c".into(), "exec cat".into()],
+                env: Vec::new(),
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                request_id: "machine-close-1-spawn".into(),
+            })
+        })
+        .await
+        .expect("spawn worker")
+        .expect("the keeper spawns the session");
+        let service = TerminalService::default();
+        service.install_keeper(Arc::clone(&keeper));
+        assert!(service.keeper_serves("machine-close-1"));
+        assert!(service.get_session("machine-close-1").is_none(), "no direct PtySession backs it");
+
+        let refused = service
+            .close_machine_session("machine-close-1", Arc::new(|| Err("UNAUTHORIZED".to_string())))
+            .await;
+        assert!(refused.is_err(), "a revoked caller cannot close it");
+        assert!(service.keeper_serves("machine-close-1"), "a refused close leaves it running");
+
+        service
+            .close_machine_session("machine-close-1", Arc::new(|| Ok(())))
+            .await
+            .expect("the keeper ends the session");
+        assert!(
+            !service.keeper_serves("machine-close-1"),
+            "the keeper only drops its entry once the child is gone"
+        );
+        assert!(keeper.status("machine-close-1").is_none());
     }
 }
 

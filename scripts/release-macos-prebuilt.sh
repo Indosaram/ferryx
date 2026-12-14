@@ -30,9 +30,19 @@ mkdir -p "$CARGO_TARGET_DIR" "$out/release" "$out/bundle/macos" "$out/ffmpeg-pay
 unset APPLE_SIGNING_IDENTITY APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER APPLE_ID APPLE_PASSWORD \
   TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PATH TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 export SOURCE_DATE_EPOCH=$epoch CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=1
-# Keep link concurrency bounded on an 18 GB Darwin build host while letting dependency
-# compilation and sccache hits overlap (profile.release uses thin-LTO with 16 CGUs).
-export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+# Size the job count from memory (one job per 3 GiB, at least 2, at most the core count): a
+# fixed 2 left ~9,600 sccache misses compiling two at a time on a 12-core host, while one job
+# per core would let thin-LTO links (16 CGUs) exceed an 18 GB host's memory.
+if [[ -z ${CARGO_BUILD_JOBS:-} ]]; then
+  mem_gib=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+  cores=$(sysctl -n hw.ncpu)
+  jobs=$(( mem_gib / 3 ))
+  (( jobs > cores )) && jobs=$cores
+  (( jobs < 2 )) && jobs=2
+  CARGO_BUILD_JOBS=$jobs
+fi
+export CARGO_BUILD_JOBS
+echo "release-macos-prebuilt: CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" >&2
 triple=aarch64-apple-darwin
 rel="$CARGO_TARGET_DIR/$triple/release"
 

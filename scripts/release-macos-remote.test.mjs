@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -92,6 +94,8 @@ function setup(t) {
       logFile: join(dir, "remote-build.log"),
       sshCommand: join(dir, "ssh"),
       scpCommand: join(dir, "scp"),
+      // A FERRYX_MACOS_BUILD_RELAY in the test environment must not route these through a real relay.
+      relayHost: null,
     },
   };
 }
@@ -129,6 +133,76 @@ test("buildMacosOnRemoteHost: a corrupt archive download fails and still cleans 
   await assert.rejects(buildMacosOnRemoteHost(args), /macOS prebuilt archive from 'builder@maho-mac' is corrupt/);
   assert.equal(existsSync(join(args.localDir, "prebuilt")), false);
   assert.deepEqual(readdirSync(buildRoot), []);
+});
+
+test("buildMacosOnRemoteHost: over the relay, compiles into the persistent cargo target and removes only the run workspace", async (t) => {
+  const { log, buildRoot, args } = setup(t);
+  // A previous release's outputs in the shared target must survive this release.
+  mkdirSync(join(buildRoot, "cargo-target"), { recursive: true });
+  writeFileSync(join(buildRoot, "cargo-target", "previous-release.rlib"), "kept");
+  const calls = [];
+  // Stand-ins for release-relay.mjs: scripts run locally, files are copied; the build script is
+  // answered with a fake unsigned prebuilt archive, as FAKE_SSH does.
+  const relay = {
+    async runRelayScript(host, script) {
+      calls.push({ op: "run", host: host.ssh, script });
+      if (!script.includes("release-macos-prebuilt.sh")) {
+        return { stdout: execFileSync("bash", ["-s"], { input: script, encoding: "utf8" }), stderr: "", exitCode: 0 };
+      }
+      const ws = script.match(/^workspace='(.*)'$/m)[1];
+      assert.ok(existsSync(join(ws, "source.bundle")) && existsSync(join(ws, "ghostty.bundle")));
+      mkdirSync(join(ws, "prebuilt", "release"), { recursive: true });
+      writeFileSync(join(ws, "prebuilt", "release", "ferryx"), "unsigned\n");
+      execFileSync("tar", ["-czf", join(ws, "prebuilt.tar.gz"), "-C", join(ws, "prebuilt"), "."]);
+      const sha = createHash("sha256").update(readFileSync(join(ws, "prebuilt.tar.gz"))).digest("hex");
+      return { stdout: `---PREBUILT_SHA256---\n${sha}\n`, stderr: "", exitCode: 0 };
+    },
+    async uploadRelayFile(host, localPath, remotePath) {
+      calls.push({ op: "upload", host: host.ssh, localPath, remotePath });
+      cpSync(localPath, remotePath);
+    },
+    async downloadRelayFile(host, remotePath, localPath) {
+      calls.push({ op: "download", host: host.ssh, remotePath, localPath });
+      cpSync(remotePath, localPath);
+    },
+  };
+
+  const prebuiltDir = await buildMacosOnRemoteHost({ ...args, relayHost: "maho-mac", relay });
+
+  assert.equal(readFileSync(join(prebuiltDir, "release", "ferryx"), "utf8"), "unsigned\n");
+  assert.deepEqual(readdirSync(buildRoot), ["cargo-target"], "only the run workspace is removed");
+  assert.equal(readFileSync(join(buildRoot, "cargo-target", "previous-release.rlib"), "utf8"), "kept");
+  assert.deepEqual(readdirSync(log), [], "nothing goes through ssh or scp");
+  assert.ok(calls.every((call) => call.host === "maho-mac"));
+  assert.deepEqual(
+    calls.filter((call) => call.op === "upload").map((call) => call.localPath),
+    [args.sourceBundlePath, args.ghosttyBundlePath],
+  );
+  const build = calls.find((call) => call.op === "run" && call.script.includes("release-macos-prebuilt.sh"));
+  assert.ok(build.script.includes(`CARGO_TARGET_DIR='${buildRoot}/cargo-target'`), "the persistent per-host target");
+  assert.doesNotMatch(build.script, /RUSTC_WRAPPER/, "the host's sccache wrapper stays in effect");
+  for (const forbidden of [/codesign/, /notarytool/, /updater-secret-key-value/, /TAURI_SIGNING/]) {
+    assert.doesNotMatch(build.script, forbidden);
+  }
+});
+
+test("createMacosRemoteBuildScript: waits for foreign cargo/rustc before compiling, for a configurable time", () => {
+  const args = {
+    remoteDir: "/Users/builder/ferryx-releases/run-20261209-1",
+    plan: PLAN,
+    hostConfig: { buildRoot: "/Users/builder/ferryx-releases" },
+  };
+  const script = createMacosRemoteBuildScript({ ...args, env: {} });
+  assert.match(script, /^foreign_wait_cap=3600$/m);
+  assert.ok(script.indexOf("ferryx_foreign_builds") < script.indexOf("bash scripts/release-macos-prebuilt.sh"));
+  assert.match(
+    createMacosRemoteBuildScript({ ...args, env: { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "90" } }),
+    /^foreign_wait_cap=5400$/m,
+  );
+  assert.doesNotMatch(
+    createMacosRemoteBuildScript({ ...args, env: { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "0" } }),
+    /ferryx_foreign_builds/,
+  );
 });
 
 test("createMacosRemoteBuildScript: checks out the plan identity and builds unsigned with the build host's PATH", () => {

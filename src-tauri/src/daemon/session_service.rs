@@ -2690,6 +2690,8 @@ impl DaemonSessionService {
             .journal
             .session(id)?
             .ok_or("SESSION_NOT_FOUND")?;
+        // The target keeps the epoch it was issued under across rolling handovers; that is the only
+        // epoch that names it.
         if record.session.target.daemon_epoch != expected_epoch {
             return Err("STALE_EPOCH".into());
         }
@@ -2701,7 +2703,11 @@ impl DaemonSessionService {
         if controller != device {
             return Err("CONTROL_CONFLICT".into());
         }
-        if record.exit.is_none() && expected_epoch != owner_epoch {
+        // Expiry is a process fact, not an epoch comparison: a session adopted across a handover
+        // is still this daemon's to end. A keeper-routed spawn has no `PtySession`, so `get_session`
+        // alone reports every keeper pane (the default on macOS) as gone.
+        let pty = self.terminal_service.get_session(id);
+        if record.exit.is_none() && pty.is_none() && !self.terminal_service.keeper_serves(id) {
             return Err("SESSION_EXPIRED".into());
         }
         let services = self.workspace_service.clone();
@@ -2728,17 +2734,18 @@ impl DaemonSessionService {
         if let Begin::Existing(_) = begin {
             return Ok(());
         }
-        let pty = self.terminal_service.get_session(id);
         if record.exit.is_none() {
-            if pty.is_none() {
-                return Err("OPERATION_OUTCOME_UNKNOWN".into());
-            }
             check()?;
             self.terminal_service
                 .close_machine_session(id, check.clone())
                 .await
                 .map_err(|_| "OPERATION_OUTCOME_UNKNOWN")?;
-            if !pty.as_ref().is_some_and(|p| p.is_reaped()) {
+            let ended = match &pty {
+                Some(pty) => pty.is_reaped(),
+                // The keeper drops its runtime entry only once the child is proven gone.
+                None => !self.terminal_service.keeper_serves(id),
+            };
+            if !ended {
                 return Err("OPERATION_OUTCOME_UNKNOWN".into());
             }
             record.session.running = false;

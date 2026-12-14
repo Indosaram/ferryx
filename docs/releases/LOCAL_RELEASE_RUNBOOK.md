@@ -160,9 +160,15 @@ or `$FERRYX_RUNTIME_DIR`) and uses only the paired file and terminal operations,
 not advertise `execV1` work too. Each probe or build script is uploaded into a private `0700`
 directory under the host's `/tmp`, started in a terminal session, and its exit status, stdout and
 stderr are read back; the session, the directory and any `/tmp` project registration it made are
-removed afterwards. Bundles and artifacts move in 32 KiB write / 256 KiB read chunks over parallel
-connections and are checked by size and sha256 against `sha256sum` on the host. Expect roughly
-1-2 MiB/s up and 3 MiB/s down. A host that is offline or not paired fails preflight by name.
+removed afterwards. A host that refuses `closeSession` after the run (`OPERATION_OUTCOME_UNKNOWN`)
+is sent `exit` in that shell instead, `unregisterProject` is retried for 30 s while it reports
+`PROJECT_BUSY`, and cleanup that still fails is a `Warning:` on stderr: it never discards the
+result of a script that ran, and a failing script still fails. Bundles and artifacts move in
+32 KiB write / 256 KiB read chunks over 6 parallel connections (the host admits 8 file mutations
+at once; 32 hit `CAPACITY_EXCEEDED`), each request retried up to 30 times while the host answers
+`CAPACITY_EXCEEDED` or `RATE_LIMITED`, and are checked by size and sha256 against `sha256sum` on
+the host. Expect roughly 1-2 MiB/s up and 3 MiB/s down. A host that is offline or not paired fails
+preflight by name.
 
 ### macOS compile on a remote Darwin build host
 
@@ -196,6 +202,21 @@ the shared cargo target and FFmpeg cache stay for the next release. Preflight ch
 over SSH (arm64 Darwin, free space under `buildRoot` against `minFreeBytes`, bun, zig, rustc and
 cargo on `path`) and on this Mac only bun and the signing setup. `FERRYX_MACOS_PREBUILT`, when
 set, still wins. Without `buildSsh` the macbook stage compiles locally as before.
+
+With `FERRYX_MACOS_BUILD_RELAY=<paired host>` (the `displayLabel` or `machineId` of a build host
+paired with this Mac's daemon, e.g. `maho-mac`) the same compile, upload and download go over
+`scripts/lib/release-relay.mjs` instead of ssh/scp, still under `buildRoot` with
+`CARGO_TARGET_DIR=<buildRoot>/cargo-target`; `buildSsh` must still be set because the config
+parser only accepts `buildRoot` with it, and preflight still probes the build host over SSH.
+
+Every generated remote build script (Linux, Windows, and the macOS build-host script) first waits
+while `cargo` or `rustc` processes of another session run on that host, so a release never shares
+cores with someone else's build or test. Processes in the script's own process group are not
+counted. It logs what it waits for every 5 minutes and, after
+`FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES` (default 60; `0` turns the wait off), compiles anyway
+with a warning. The release scripts never set or clear `RUSTC_WRAPPER`: the host's sccache wrapper
+stays in effect, and the per-host `cargo-target` is never removed by a release, only the run's
+workspace.
 
 Preserve continuity with the updater public key already committed at
 `src-tauri/tauri.conf.json` and with the established macOS Developer ID identity. Moving releases
