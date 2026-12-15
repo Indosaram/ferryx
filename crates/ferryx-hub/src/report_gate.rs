@@ -1672,6 +1672,32 @@ mod tests {
         });
     }
 
+    /// Regression guard for the 11-15 flood (478 English narration posts): an unsolicited report
+    /// that opens like those lines is kept internal by the gate for a Korean and an English
+    /// owner alike, even at full length and when it ends with a question.
+    #[test]
+    fn the_11_15_narration_samples_are_held_internal_by_the_gate() {
+        use crate::locale::{with, OwnerLocale};
+        let samples = [
+            "I’ll run the command exactly as you wrote it and report back. Could you confirm the output once it finishes?",
+            "I'll run the requested build on the remote host now and share the log when it finishes.",
+            "I’ll start the requested lane in the worktree and watch it until the tests pass.",
+            "The terminal screen shows the prompt is waiting; I will keep watching the pane for you.",
+        ];
+        let check = || {
+            for body in samples {
+                assert!(is_leak(body), "{body}");
+                assert_eq!(
+                    decide(&action("t", body), None, None, false),
+                    Decision::Internal,
+                    "{body}"
+                );
+            }
+        };
+        check();
+        with(OwnerLocale::english_utc(), check);
+    }
+
     #[test]
     fn narration_markers_follow_the_owner_language() {
         use crate::locale::{with, OwnerLocale};

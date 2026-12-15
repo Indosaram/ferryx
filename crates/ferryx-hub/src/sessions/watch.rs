@@ -762,6 +762,58 @@ mod tests {
         assert!(NotifyMode::parse("verbose").is_none());
     }
 
+    /// Regression guard for the 2026-10-23..24 flood (197 `local · <title> turn complete` posts):
+    /// if the default mode is ever flipped to `All`, or `completion` joins the posted kinds, the
+    /// plain turn end reaches the owner again and this fails.
+    #[test]
+    fn flipping_the_default_notify_mode_would_post_turn_complete_floods() {
+        let mode = NotifyPolicy::default().mode;
+        assert_eq!(mode, NotifyMode::Actionable);
+        let mut ended = question(true);
+        ended.machine = "local".into();
+        ended.name = "hub slack reliability".into();
+        ended.question = None;
+        ended.streaming = false;
+        ended.last_assistant =
+            "Ask: rerun the digest - wanted: a short list.\nFor you: 3 items left.\nNow: none.\nNext: none.".into();
+        let notices = session_notices(&ended, Some(true));
+        let kinds: Vec<&str> = notices
+            .iter()
+            .map(|notice| notice.kind.as_str())
+            .collect();
+        assert_eq!(kinds, vec!["completion"]);
+        assert!(!owner_post(mode, "completion"));
+        assert!(!owner_actionable("completion"));
+        // Only a task the owner started from chat comes back to him, as its own result kind.
+        assert!(owner_post(mode, "origin_result"));
+        assert!(!owner_actionable("origin_result"));
+        // A failed turn still reaches the owner channels.
+        ended.failed = true;
+        let failed = session_notices(&ended, Some(true));
+        assert_eq!(failed.len(), 1);
+        assert!(owner_post(mode, &failed[0].kind));
+    }
+
+    /// The 10-27 handoff template never rides along in a quoted excerpt: only the `For you`
+    /// report is kept and the `Ask:` / `Now:` / `Next:` labels are gone.
+    #[test]
+    fn the_handoff_template_is_stripped_from_notice_excerpts() {
+        let mut blocked = question(false);
+        blocked.question = None;
+        blocked.blocking_question = true;
+        blocked.last_assistant =
+            "**Ask:** digest - wanted: short list. **For you:** 승인 필요. **Now:** wait. **Next:** none.".into();
+        let notices = session_notices(&blocked, None);
+        let notice = notices
+            .iter()
+            .find(|notice| notice.kind == "blocked")
+            .unwrap();
+        assert!(notice.text.ends_with("\n↳ 승인 필요."), "{}", notice.text);
+        for label in ["Ask:", "Now:", "Next:", "For you:"] {
+            assert!(!notice.text.contains(label), "{label}: {}", notice.text);
+        }
+    }
+
     #[test]
     fn notice_machine_reads_the_second_segment() {
         assert_eq!(notice_machine("q:my:x:abc"), Some("my"));
