@@ -223,11 +223,14 @@ m2_secs=${10} machine=${11} advertise=${12} label=${13} relay_sha=${14} relay_bi
 cd "$RUN"
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
 C=$HOME/code/ferryx T=$HOME/code/ferryx-wt LPORT=18443 W='' pids=()
+# Task-private cargo dirs: other lanes may build on this host at the same time.
+TARGET=$T/.target-rpw2-1-$ BUILD_DIR=$T/.build-rpw2-1-$
 cleanup() {
   local rc=$?
   for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
   wait 2>/dev/null || true
   if [ -n "$W" ]; then git -C "$C" worktree remove --force "$W" || true; git -C "$C" worktree prune || true; fi
+  rm -rf "$TARGET" "$BUILD_DIR"
   rm -f token relay_perf
   exit "$rc"
 }
@@ -240,11 +243,12 @@ git -C "$C" fetch -q origin "$rev"
 git -C "$C" worktree add -q --detach "$W" FETCH_HEAD
 harness_commit=$(git -C "$W" rev-parse HEAD)
 if ! (cd "$W" && git submodule update --init -q src-tauri/vendor/ghostty && cd src-tauri \
-      && CARGO_TARGET_DIR=$T/.target cargo build --release --example relay_perf --no-default-features --features server) >build.log 2>&1; then
+      && CARGO_TARGET_DIR=$TARGET CARGO_BUILD_BUILD_DIR=$BUILD_DIR cargo build --release --example relay_perf --no-default-features --features server) >build.log 2>&1; then
   tail -40 build.log; log "harness build failed"; exit 1
 fi
-cp "$T/.target/release/examples/relay_perf" ./relay_perf
+cp "$TARGET/release/examples/relay_perf" ./relay_perf
 git -C "$C" worktree remove --force "$W"; git -C "$C" worktree prune; W=''
+rm -rf "$TARGET" "$BUILD_DIR"
 log "harness $harness_commit built"
 
 if command -v nc >/dev/null 2>&1; then
