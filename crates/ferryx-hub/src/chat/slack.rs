@@ -864,6 +864,8 @@ async fn post_message_posted(
     if bot_token().is_none() {
         return Ok(None);
     }
+    // The voice reply and table images are rendered from this text too, not only the post.
+    let text = &crate::outbound_redact::redact(text);
     let (text, tables) = if blocks.is_none() {
         crate::table_image::transform_markdown_tables(text)
     } else {
@@ -1243,8 +1245,9 @@ async fn slack_call(method: &str, body: Value) -> Result<Option<Value>> {
 #[cfg(feature = "hub-slack")]
 async fn slack_call_checked(
     method: &str,
-    body: Value,
+    mut body: Value,
 ) -> std::result::Result<Option<Value>, CallFailure> {
+    crate::outbound_redact::redact_slack_body(method, &mut body);
     // Every bot post (replies, cron, lane deliveries, outbox chunks, cards, uploads) leaves
     // only the holder; a standby reports nothing sent, so the row stays queued.
     if !crate::holder::is_holder_now() {
@@ -1358,6 +1361,7 @@ pub async fn post_chunk(
 pub async fn finish_outbox_post(session: &super::session::SessionKey, text: &str, tables: bool) {
     #[cfg(feature = "hub-slack")]
     {
+        let text = &crate::outbound_redact::redact(text);
         let (text, rendered) = if tables {
             crate::table_image::transform_markdown_tables(text)
         } else {
@@ -1395,7 +1399,8 @@ pub async fn deliver_omo(channel: &str, thread: Option<&str>, text: &str) -> Res
         thread.map(str::to_owned),
         "cron",
     );
-    let (text, tables) = crate::table_image::transform_markdown_tables(text);
+    let (text, tables) =
+        crate::table_image::transform_markdown_tables(&crate::outbound_redact::redact(text));
     let mut posted = false;
     for chunk in super::mrkdwn::render(&text) {
         let mut body = json!({ "channel": channel, "text": chunk });

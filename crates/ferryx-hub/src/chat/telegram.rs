@@ -916,7 +916,7 @@ impl Telegram {
         )
         .bind(&key)
         .bind(PLATFORM)
-        .bind(text)
+        .bind(crate::outbound_redact::redact(text))
         .bind(crate::storage::now_rfc3339())
         .execute(&self.pool)
         .await?
@@ -1507,6 +1507,16 @@ impl Api {
         body: &Value,
         timeout: std::time::Duration,
     ) -> std::result::Result<Value, ApiError> {
+        let redacted;
+        let body = match body.get("text").and_then(Value::as_str) {
+            Some(text) if matches!(method, "sendMessage" | "editMessageText") => {
+                let mut copy = body.clone();
+                copy["text"] = Value::String(crate::outbound_redact::redact(text));
+                redacted = copy;
+                &redacted
+            }
+            _ => body,
+        };
         let url = format!("{}/bot{}/{method}", self.base, self.token);
         super::slack::refuse_live_endpoint(&self.base)
             .map_err(|error| ApiError::Unsent(error.to_string()))?;
