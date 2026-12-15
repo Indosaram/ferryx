@@ -2328,7 +2328,6 @@ async fn an_uncommitted_cron_fix_completes_without_a_remote() {
     an_uncommitted_cron_fix_completes_its_goal(false).await;
 }
 
-
 /// Todo 18: every collector error code outsourcing-autopilot prints maps to its owner action by
 /// table, without a judge call.
 #[test]
