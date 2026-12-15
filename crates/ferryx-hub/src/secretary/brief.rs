@@ -140,15 +140,15 @@ pub async fn gather(
     }
     // Open goals; for the away digest only those that moved while the owner was away, plus
     // every goal that waits on him.
-    let goals: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT COALESCE(l.title, g.goal_id), g.run_state, g.state_detail, g.updated_at
+    let goals: Vec<(String, String, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT COALESCE(l.title, g.goal_id), g.run_state, g.state_detail, g.updated_at, g.goal_id
            FROM supervisor_goals g LEFT JOIN lanes l ON l.key = g.lane_key
           WHERE g.run_state NOT IN ('completed','cancelled')
           ORDER BY g.updated_at DESC LIMIT 30",
     )
     .fetch_all(pool)
     .await?;
-    for (title, state, detail, updated_at) in goals {
+    for (title, state, detail, updated_at, goal_id) in goals {
         if let BriefKind::Away { since } = kind {
             let moved = super::tools::unstamp(&updated_at).is_some_and(|at| at > since);
             if !moved && state != "awaiting_owner" {
@@ -156,9 +156,12 @@ pub async fn gather(
             }
         }
         // A launch hold is waiting on setup or failed, with its reason; never running.
-        let hold = (state == "degraded")
-            .then(|| detail.as_deref().and_then(crate::supervisor::launch_hold))
-            .flatten();
+        let hold = match detail.as_deref().filter(|_| state == "degraded") {
+            Some(held) => crate::supervisor::current_launch_hold(pool, &goal_id, held)
+                .await
+                .map_err(|error| crate::error::HubError::message(error.to_string()))?,
+            None => None,
+        };
         let line = if let Some(hold) = hold {
             format!("{title}: {}", truncate(&hold.owner_line(), 140))
         } else {

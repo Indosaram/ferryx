@@ -18,9 +18,9 @@ use crate::supervisor::dispatcher::{
 use crate::supervisor::goal_report::{report_key, retry_key, setup_wait_key};
 use crate::supervisor::obligations::{holding_line, GoalProgress, OwnerLanguage};
 use crate::supervisor::{
-    auto_retry_count, bind_project_host, config_failures_due, create_project, ensure_identity,
-    goal_of, launch_hold, requeue_after_launch_failure, transition_goal, ChannelProvider,
-    LaunchHold, RunState, SupervisorError, AUTO_RETRY_LIMIT,
+    auto_retry_count, bind_project_host, config_failures_due, create_project, current_launch_hold,
+    ensure_identity, goal_of, launch_hold, requeue_after_launch_failure, transition_goal,
+    ChannelProvider, LaunchHold, RunState, SupervisorError, AUTO_RETRY_LIMIT,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -187,11 +187,11 @@ async fn degraded_report(
 }
 
 /// What the owner's holding line says about a held goal.
-fn holding_of(detail: &str) -> String {
+async fn holding_of(pool: &SqlitePool, goal_id: &str, detail: &str) -> String {
     let goal = GoalProgress {
         title: "Write result.txt".into(),
         run_state: RunState::Degraded.as_str().into(),
-        detail: Some(detail.into()),
+        hold: current_launch_hold(pool, goal_id, detail).await.unwrap(),
     };
     holding_line(OwnerLanguage::Korean, "running", Some(&goal))
 }
@@ -222,7 +222,7 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
         ),
         "{hold:?}"
     );
-    let line = holding_of(&detail);
+    let line = holding_of(&pool, &goal_id, &detail).await;
     assert!(line.contains("⏸ 설정 대기: "), "{line}");
     assert!(
         !line.contains("진행"),
@@ -256,6 +256,12 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
         backdate_last_retry(&pool, &goal_id).await;
     }
     assert!(dispatcher.retry_config_failures().await.is_empty());
+    // With no retry left, the holding line says failed too, as the report does.
+    let (_, detail) = degraded_report(&pool, &goal_id, false).await;
+    let line = holding_of(&pool, &goal_id, &detail).await;
+    let failed = crate::lanes::threads::ThreadStatus::Failed.prefix();
+    assert!(line.contains(failed), "{line}");
+    assert!(!line.contains(crate::lanes::threads::ThreadStatus::Waiting.prefix()), "{line}");
 }
 
 #[tokio::test]
@@ -294,7 +300,7 @@ async fn a_terminal_launch_failure_is_shown_failed_and_is_not_retried() {
         ))
     );
     assert_eq!(
-        holding_of(&detail),
+        holding_of(&pool, &goal_id, &detail).await,
         "'Write result.txt' 작업: ⛔ 실행 실패: the agent pane crashed while starting"
     );
     assert!(dispatcher.retry_config_failures().await.is_empty());

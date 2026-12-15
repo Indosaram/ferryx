@@ -78,6 +78,23 @@ pub fn launch_hold(detail: &str) -> Option<LaunchHold> {
     reason(dispatcher::LAUNCH_FAILED).map(LaunchHold::Failed)
 }
 
+/// [`launch_hold`] as it stands for `goal_id` now: a configuration hold whose automatic retries
+/// are used up has failed, as its goal report says.
+pub async fn current_launch_hold(
+    pool: &SqlitePool,
+    goal_id: &str,
+    detail: &str,
+) -> Result<Option<LaunchHold>, SupervisorError> {
+    Ok(match launch_hold(detail) {
+        Some(LaunchHold::Setup(reason))
+            if auto_retry_count(pool, goal_id).await? >= AUTO_RETRY_LIMIT =>
+        {
+            Some(LaunchHold::Failed(reason))
+        }
+        hold => hold,
+    })
+}
+
 impl LaunchHold {
     pub fn status(&self) -> crate::lanes::threads::ThreadStatus {
         use crate::lanes::threads::ThreadStatus;

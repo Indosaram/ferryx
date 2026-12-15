@@ -123,8 +123,8 @@ impl OwnerLanguage {
 pub struct GoalProgress {
     pub title: String,
     pub run_state: String,
-    /// The goal's `state_detail`: a degraded goal's launch hold reads from it.
-    pub detail: Option<String>,
+    /// A degraded goal's launch hold as it stands now ([`crate::supervisor::current_launch_hold`]).
+    pub hold: Option<crate::supervisor::LaunchHold>,
 }
 
 impl GoalProgress {
@@ -133,9 +133,7 @@ impl GoalProgress {
         if self.run_state != "degraded" {
             return None;
         }
-        self.detail
-            .as_deref()
-            .and_then(crate::supervisor::launch_hold)
+        self.hold.clone()
     }
 
     /// Work is still running: not settled, held, paused or cancelled.
@@ -370,8 +368,8 @@ pub async fn uncertain_deliveries(pool: &SqlitePool) -> crate::error::Result<Vec
 /// conversation and the id (`app:<request id>`).
 pub async fn related_goal(pool: &SqlitePool, ob: &Obligation) -> crate::error::Result<Option<GoalProgress>> {
     let prefixed = format!("{}:{}", ob.conversation_id, ob.source_message_id);
-    let row: Option<(Option<String>, String, Option<String>)> = sqlx::query_as(
-        "SELECT l.title, g.run_state, g.state_detail FROM supervisor_requests r
+    let row: Option<(Option<String>, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT l.title, g.run_state, g.state_detail, g.goal_id FROM supervisor_requests r
            JOIN supervisor_goals g ON g.goal_id = r.goal_id
            LEFT JOIN lanes l ON l.key = g.lane_key
           WHERE r.source_message_id IN (?, ?)
@@ -381,10 +379,19 @@ pub async fn related_goal(pool: &SqlitePool, ob: &Obligation) -> crate::error::R
     .bind(prefixed)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|(title, run_state, detail)| GoalProgress {
+    let Some((title, run_state, detail, goal_id)) = row else {
+        return Ok(None);
+    };
+    let hold = match detail.filter(|_| run_state == "degraded") {
+        Some(detail) => crate::supervisor::current_launch_hold(pool, &goal_id, &detail)
+            .await
+            .map_err(|error| crate::error::HubError::message(error.to_string()))?,
+        None => None,
+    };
+    Ok(Some(GoalProgress {
         title: title.unwrap_or_default(),
         run_state,
-        detail,
+        hold,
     }))
 }
 

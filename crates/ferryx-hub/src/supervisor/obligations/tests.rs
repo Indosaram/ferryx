@@ -335,7 +335,7 @@ fn holding_lines_are_sentences_in_the_owners_language() {
             let goal = GoalProgress {
                 title: "Fix the release build".into(),
                 run_state: state.into(),
-                detail: None,
+                hold: None,
             };
             for line in [holding_line(language, "running", Some(&goal)), progress_line(language, &goal)] {
                 assert!(line.contains("Fix the release build"), "{line}");
@@ -347,7 +347,7 @@ fn holding_lines_are_sentences_in_the_owners_language() {
     let running = GoalProgress {
         title: "릴리스 빌드 고치기".into(),
         run_state: "running".into(),
-        detail: None,
+        hold: None,
     };
     assert_eq!(
         holding_line(OwnerLanguage::Korean, "running", Some(&running)),
@@ -359,7 +359,7 @@ fn holding_lines_are_sentences_in_the_owners_language() {
             &GoalProgress {
                 title: "Fix CI".into(),
                 run_state: "verifying".into(),
-                detail: None,
+                hold: None,
             }
         ),
         "Progress on 'Fix CI': its result is being verified."
@@ -371,7 +371,7 @@ fn a_launch_hold_reads_as_waiting_on_setup_or_failed_never_as_running() {
     let held = |detail: &str| GoalProgress {
         title: "릴리스 빌드 고치기".into(),
         run_state: "degraded".into(),
-        detail: Some(detail.into()),
+        hold: crate::supervisor::launch_hold(detail),
     };
     let setup = held("LAUNCH_FAILED_CONFIG: the host has 2 GB of free disk");
     assert!(!setup.active(), "a held launch is not running");
