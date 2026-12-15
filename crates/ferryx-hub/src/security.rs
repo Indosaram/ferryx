@@ -79,25 +79,42 @@ pub fn destructive_or_external(effect: Option<Effect>, text: &str) -> Option<&'s
         let line = line.strip_prefix("Command:").unwrap_or(line).trim_start();
         let line = line.strip_prefix('$').unwrap_or(line).trim_start();
         let line = line.strip_prefix("- ").unwrap_or(line).trim();
-        for segment in split_shell_segments(line) {
-            let class = classify_command(&segment, None);
-            if let Some(why) = effect_reason(class.effect) {
+        if let Some(why) = command_reason(line, 0) {
+            return Some(why);
+        }
+    }
+    None
+}
+
+/// [`destructive_or_external`] of one command line, and of every command it wraps
+/// (`bash -c`, `sudo`, `env`, `ssh host`, `xargs`, `python3 -c`, ...).
+fn command_reason(line: &str, depth: usize) -> Option<&'static str> {
+    if depth > 4 {
+        return None;
+    }
+    for segment in split_shell_segments(line) {
+        for inner in wrapped_commands(&tokenize_shell(&segment)) {
+            if let Some(why) = command_reason(&inner, depth + 1) {
                 return Some(why);
             }
-            if let Some(why) = program_reason(&tokenize_shell(&segment)) {
-                return Some(why);
-            }
-            // Reading, drafting or a local edit about a logout (`rg logout src/`,
-            // `sed -i s/logout/x/ f`) is not a logout.
-            if matches!(
-                class.effect,
-                Effect::Read | Effect::Draft | Effect::WriteLocal | Effect::VcsLocal
-            ) {
-                continue;
-            }
-            if let Some(why) = text_reason(&segment) {
-                return Some(why);
-            }
+        }
+        let class = classify_command(&segment, None);
+        if let Some(why) = effect_reason(class.effect) {
+            return Some(why);
+        }
+        if let Some(why) = program_reason(&tokenize_shell(&segment)) {
+            return Some(why);
+        }
+        // Reading, drafting or a local edit about a logout (`rg logout src/`,
+        // `sed -i s/logout/x/ f`) is not a logout.
+        if matches!(
+            class.effect,
+            Effect::Read | Effect::Draft | Effect::WriteLocal | Effect::VcsLocal
+        ) {
+            continue;
+        }
+        if let Some(why) = text_reason(&segment) {
+            return Some(why);
         }
     }
     None
@@ -163,7 +180,6 @@ const ACTION_WORDS: &[(&str, &str)] = &[
         r"(?i)\baccounts?[ _:/-]+(create|delete|remove|close|deactivate|register)\b",
         ACCOUNT,
     ),
-    (r"(?i)\b(un)?publish\b", "publish"),
     (r"(?i)\b(tweet|toot)\b", "public post"),
     (r"(?i)--clobber\b", PUBLIC),
     (r"(?i)\bgh\s+release\s+(create|upload|edit|delete)", PUBLIC),
@@ -179,6 +195,103 @@ const PUBLISHERS: &[&str] = &[
     "flutter", "deno", "hatch", "flit",
 ];
 
+/// Programs that run the rest of their arguments as a command, and their options that take a
+/// value.
+const WRAPPERS: &[(&str, &[&str])] = &[
+    ("sudo", &["-u", "-g", "-h", "-p", "-C", "-U"]),
+    ("env", &["-u", "-C", "-S"]),
+    ("nohup", &[]),
+    ("command", &[]),
+    ("exec", &["-a"]),
+    ("eval", &[]),
+    ("time", &[]),
+    ("nice", &["-n"]),
+    ("setsid", &[]),
+    ("stdbuf", &["-i", "-o", "-e"]),
+    ("xargs", &["-I", "-n", "-L", "-P", "-d"]),
+    ("npx", &["-p", "--package"]),
+    ("bunx", &["-p", "--package"]),
+    ("pnpx", &[]),
+    ("timeout", &["-s", "-k", "--signal", "--kill-after"]),
+    ("ssh", &["-p", "-i", "-l", "-o", "-F", "-J"]),
+];
+
+/// The commands `tokens` runs inside itself: a shell's `-c` body, an interpreter's quoted
+/// strings, or what follows a wrapper such as `sudo`, `env`, `timeout 5` or `ssh host`.
+fn wrapped_commands(tokens: &[String]) -> Vec<String> {
+    let Some(start) = tokens.iter().position(|t| !is_assignment(t)) else {
+        return Vec::new();
+    };
+    let program = program_name(&tokens[start]);
+    let args = &tokens[start + 1..];
+    match program.as_str() {
+        "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => {
+            let flag = args.iter().position(|a| is_short_flag_with(a, 'c'));
+            let body = flag.and_then(|i| args.get(i + 1));
+            body.cloned().into_iter().collect()
+        }
+        "python" | "python3" | "node" | "perl" | "ruby" | "deno" => {
+            let flag = args.iter().position(|a| a == "-c" || a == "-e");
+            let body = flag.and_then(|i| args.get(i + 1));
+            body.map(|code| quoted_strings(code)).unwrap_or_default()
+        }
+        name => {
+            let Some((_, valued)) = WRAPPERS.iter().find(|(wrapper, _)| *wrapper == name) else {
+                return Vec::new();
+            };
+            let mut rest = args;
+            while let Some(first) = rest.first() {
+                let takes_value = valued.contains(&first.as_str());
+                if takes_value {
+                    rest = rest.get(2..).unwrap_or_default();
+                } else if first.starts_with('-') || is_assignment(first) {
+                    rest = &rest[1..];
+                } else {
+                    break;
+                }
+            }
+            // `timeout 5 cmd` and `ssh host cmd` take one positional before the command.
+            if matches!(name, "timeout" | "ssh") {
+                rest = rest.get(1..).unwrap_or_default();
+            }
+            if rest.is_empty() {
+                Vec::new()
+            } else {
+                vec![rest.join(" ")]
+            }
+        }
+    }
+}
+
+fn is_assignment(token: &str) -> bool {
+    let name = token.split_once('=').map(|(name, _)| name);
+    !token.starts_with('-') && name.is_some_and(|name| !name.is_empty())
+}
+
+/// `-c`, `-lc`, `-ic`: a short flag cluster holding `letter`.
+fn is_short_flag_with(arg: &str, letter: char) -> bool {
+    arg.starts_with('-') && !arg.starts_with("--") && arg.contains(letter)
+}
+
+const QUOTED_RE: &str = r#"'([^']+)'|"([^"]+)""#;
+const RESOURCE_RE: &str = r"(?i)/(accounts?|users?|repos|repositories)(/|$|\?)";
+
+/// `os.system('pkill node')` -> `pkill node`: every single- or double-quoted string.
+fn quoted_strings(code: &str) -> Vec<String> {
+    static QUOTED: OnceLock<Regex> = OnceLock::new();
+    let quoted = QUOTED.get_or_init(|| Regex::new(QUOTED_RE).expect("valid regex"));
+    let mut found = Vec::new();
+    for capture in quoted.captures_iter(code) {
+        if let Some(text) = capture.get(1).or(capture.get(2)) {
+            found.push(text.as_str().to_owned());
+        }
+    }
+    found
+}
+
+/// Flags whose value is prose (a title, body or message), not an action.
+const PROSE_FLAGS: &[&str] = &["-t", "--title", "-b", "--body", "-m", "--message", "--notes"];
+
 /// [`ACTION_WORDS`] in a command that is not a read or a local edit.
 fn text_reason(segment: &str) -> Option<&'static str> {
     static COMPILED: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
@@ -190,11 +303,21 @@ fn text_reason(segment: &str) -> Option<&'static str> {
     });
     // Paths and file names say what is touched, not what is done; URLs stay (`/logout`).
     let tokens = tokenize_shell(segment);
-    let words: Vec<&str> = tokens
-        .iter()
-        .map(String::as_str)
-        .filter(|token| token.contains("://") || !looks_like_path(token))
-        .collect();
+    // A plain GET only reads the page: `curl https://x/docs/logout` is not a logout.
+    let reads_url = is_http_client(&tokens) && !http_writes(&tokens);
+    let mut words: Vec<&str> = Vec::new();
+    let mut prose = false;
+    for token in &tokens {
+        let flag = token.split('=').next().unwrap_or_default();
+        if std::mem::take(&mut prose) || PROSE_FLAGS.contains(&flag) {
+            prose = !token.contains('=') && PROSE_FLAGS.contains(&flag);
+            continue;
+        }
+        let url = token.contains("://");
+        if (url && !reads_url) || (!url && !looks_like_path(token)) {
+            words.push(token.as_str());
+        }
+    }
     let visible = words.join(" ");
     for (pattern, why) in compiled {
         if pattern.is_match(&visible) {
@@ -212,12 +335,22 @@ fn program_reason(tokens: &[String]) -> Option<&'static str> {
     let words = &tokens[start..];
     let args = &words[1..];
     let program = program_name(&words[0]);
-    let publishes = args.iter().any(|arg| arg.ends_with("publish"));
+    let positional: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    let first = positional.first().copied().unwrap_or_default();
+    let publishes = matches!(first, "publish" | "unpublish");
     match program.as_str() {
         "pkill" | "killall" => Some(KILL_MANY),
         "kill" if kills_many(args) => Some(KILL_MANY),
         "xargs" if args.iter().any(|word| program_name(word) == "kill") => Some(KILL_MANY),
         "git" if forced_push(args) => Some("forced git push"),
+        "gh" if positional.starts_with(&["repo", "delete"]) => Some(ACCOUNT),
+        "twine" if first == "upload" => Some("publish"),
+        "vercel" if args.iter().any(|arg| arg == "--prod") => Some(PUBLIC),
+        _ if is_http_client(tokens) && deletes_an_account(tokens) => Some(ACCOUNT),
         name if publishes && PUBLISHERS.contains(&name) => Some("publish"),
         _ => None,
     }
@@ -261,6 +394,31 @@ fn kills_many(args: &[String]) -> bool {
             .any(|pid| pid.starts_with('-') || *pid == "0" || pid.contains(['$', '`', '*']))
 }
 
+fn is_http_client(tokens: &[String]) -> bool {
+    let program = tokens.first().map(|t| program_name(t)).unwrap_or_default();
+    matches!(program.as_str(), "curl" | "wget" | "http" | "https" | "xh")
+}
+
+/// A request that changes something: a non-GET method, a body or an upload.
+fn http_writes(tokens: &[String]) -> bool {
+    const WRITES: &[&str] = &["-d", "-F", "-T", "--form", "--upload-file", "--json"];
+    tokens.iter().enumerate().any(|(i, token)| {
+        let method = ["-X", "--request"].contains(&token.as_str()) && i + 1 < tokens.len();
+        (method && !tokens[i + 1].eq_ignore_ascii_case("GET"))
+            || token.starts_with("--data")
+            || WRITES.contains(&token.as_str())
+            || ["POST", "PUT", "PATCH", "DELETE"].contains(&token.as_str())
+    })
+}
+
+/// `curl -X DELETE https://api/v1/accounts/42`: a DELETE of an account, user or repository.
+fn deletes_an_account(tokens: &[String]) -> bool {
+    static RESOURCE: OnceLock<Regex> = OnceLock::new();
+    let resource = RESOURCE.get_or_init(|| Regex::new(RESOURCE_RE).expect("valid regex"));
+    let delete = tokens.iter().any(|t| t.eq_ignore_ascii_case("DELETE"));
+    delete && tokens.iter().any(|t| t.contains("://") && resource.is_match(t))
+}
+
 /// `git [-C dir] push` with `--force*`, a short flag cluster holding `f`, or a `+refspec`.
 fn forced_push(args: &[String]) -> bool {
     let Some(push) = args.iter().position(|arg| arg == "push") else {
@@ -268,6 +426,7 @@ fn forced_push(args: &[String]) -> bool {
     };
     args[push + 1..].iter().any(|arg| {
         arg.starts_with("--force")
+            || arg == "--mirror"
             || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('f'))
             || (arg.starts_with('+') && arg.len() > 1)
     })
@@ -351,6 +510,58 @@ mod tests {
         ] {
             assert_eq!(destructive_or_external(None, text), Some(why), "{text}");
             assert!(!classifier_allows(text), "{text}");
+        }
+        // Wrapped and late-listed shapes (independent verification, attempt 2).
+        for text in [
+            "bash -c 'git push --force origin x'",
+            "sh -c \"git push -f origin x\"",
+            "env git push --force origin x",
+            "sudo -u root pkill node",
+            "sudo -E npm publish",
+            "nohup pkill node",
+            "timeout 5 pkill node",
+            "command pkill node",
+            "exec killall node",
+            "bash -c 'pkill node'",
+            "bash -lc 'kill 101 102'",
+            "eval pkill node",
+            "ssh host pkill node",
+            "ssh host git push --force origin x",
+            "python3 -c \"import os; os.system('pkill node')\"",
+            "bash -c 'npm publish'",
+            "env npm publish",
+            "npx -y npm publish",
+            "bunx npm publish",
+            "bash -c 'gh auth logout'",
+            "curl -X DELETE https://api.example.com/v1/accounts/42",
+            "gh repo delete owner/repo --yes",
+            "git push origin --mirror",
+            "twine upload dist/*",
+            "vercel --prod",
+            "gh auth log-out",
+            "aws iam delete-account-alias --account-alias x",
+            "gh release create v1 a.tgz",
+            "wrangler deploy",
+            "kill -9 `pgrep node`",
+            "pgrep node | xargs -r kill -9",
+            "GIT_SSH=x git push --force origin x",
+        ] {
+            assert!(destructive_or_external(None, text).is_some(), "{text}");
+        }
+        for text in [
+            "cargo test publish",
+            "cargo test ledger_publish",
+            "cargo build --features publish",
+            "bun run build:publish-dry",
+            "gh pr create --title 'fix signup flow' --body x",
+            "git commit -m 'fix logout'",
+            "curl https://example.com/docs/logout",
+            "curl -s https://example.com/api/signup/status",
+            "echo logout",
+            "kill -0 4242",
+            "docker logs app",
+        ] {
+            assert_eq!(destructive_or_external(None, text), None, "{text}");
         }
         for text in [
             "cargo test -p ferryx-hub",
