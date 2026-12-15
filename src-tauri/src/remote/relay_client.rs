@@ -1889,6 +1889,7 @@ mod tests {
                 account_machine_count: Some(2),
                 reason_code: Some("LEASE_HELD".into()),
                 lease_capable_machines: None,
+                released: None,
             };
             // A stale ack for another request id is ignored; the matching one answers.
             for request_id in ["stale-id", request.request_id()] {

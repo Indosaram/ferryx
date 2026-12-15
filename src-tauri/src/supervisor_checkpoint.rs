@@ -29,6 +29,8 @@ pub const PUBLISH_EVERY: std::time::Duration = std::time::Duration::from_secs(30
 pub const CHECKPOINT_ID_HEADER: &str = "x-ferryx-checkpoint-id";
 /// A move would lose changes: only an explicit `force` may take over.
 pub const SUPERVISOR_FORCE_REQUIRED: &str = "SUPERVISOR_FORCE_REQUIRED";
+/// The relay's refusal while a move's reservation keeps a free lease for another machine.
+const LEASE_RESERVED: &str = "LEASE_RESERVED";
 const INDEX_FILE: &str = "index.json";
 /// The agent that runs the supervisor's conversation, as `agent_detect::registry` names it: the
 /// retained engine is the `mhc` binary, and `mhc` is `maho`'s command name
@@ -391,19 +393,29 @@ impl CheckpointState {
         self.inner.lock().refusal = refusal;
     }
 
-    /// A standby's lease query: held stays a refusal; a free lease is promotable when it
-    /// records no checkpoint or this machine's newest one, or when its row names this machine
-    /// (`machine_id`) as holder. The relay grants a row's own holder whatever checkpoint the
-    /// row records (`account::supervisor_lease::acquire`), and that holder's own state is at
+    /// A standby's lease query: held stays a refusal, and so does a free lease a running move
+    /// reservation keeps for another machine (`LEASE_RESERVED`, naming the move target); a free
+    /// lease is promotable when it records no checkpoint or this machine's newest one, or when
+    /// its row names this machine (`machine_id`) as holder. The relay grants a row's own holder
+    /// whatever checkpoint the row records (`account::supervisor_lease::acquire`), and that holder's own state is at
     /// least as new as anything it reported: a lagging recorded checkpoint (a replica restored
     /// before its newest renew, or renews a standby relay never recorded) must not strand it.
     pub fn note_query(&self, ack: &SupervisorLeaseAck, machine_id: &str) {
+        use crate::daemon::supervisor_lease_role::Reservation;
         let mut inner = self.inner.lock();
         let local = inner.local.as_ref().map(|local| local.id.clone());
-        let refusal = match ack.outcome {
-            SupervisorLeaseOutcome::Refused => refusal_of(ack),
-            SupervisorLeaseOutcome::Released if ack.holder_machine_id.as_deref() == Some(machine_id) => None,
-            SupervisorLeaseOutcome::Released => match ack.checkpoint_id.as_deref() {
+        let refusal = match (ack.outcome, Reservation::from_wire(ack)) {
+            (SupervisorLeaseOutcome::Refused, _) => refusal_of(ack),
+            (SupervisorLeaseOutcome::Released, Reservation::Live { target, target_label }) if target != machine_id => {
+                Some(LeaseRefusal {
+                    code: LEASE_RESERVED.to_owned(),
+                    expected_checkpoint: ack.checkpoint_id.clone(),
+                    holder_machine_id: Some(target),
+                    holder_label: target_label,
+                })
+            }
+            (SupervisorLeaseOutcome::Released, _) if ack.holder_machine_id.as_deref() == Some(machine_id) => None,
+            (SupervisorLeaseOutcome::Released, _) => match ack.checkpoint_id.as_deref() {
                 Some(expected) if Some(expected) != local.as_deref() => Some(LeaseRefusal {
                     code: LEASE_CHECKPOINT_MISMATCH.to_owned(),
                     expected_checkpoint: Some(expected.to_owned()),
@@ -602,7 +614,10 @@ async fn acquire_or_discard(
 /// Moves the supervisor to this machine. Returns whether it moved (false: already holder).
 ///
 /// Live holder: its current checkpoint is checked first ([`MoveImport::preflight`]), so a
-/// checkpoint this machine would refuse leaves the holder running. Then it releases to this
+/// checkpoint this machine would refuse leaves the holder running. To check it, that checkpoint
+/// is fetched when this machine does not have it yet and saved in the checkpoint store as this
+/// machine's newest pulled checkpoint, as a standby pull does ([`holder_checkpoint`]); the check
+/// itself writes nothing, and a refused move keeps that saved checkpoint. Then it releases to this
 /// machine with a final checkpoint, which is pulled, imported as a hand-off, then acquired
 /// (the reservation grants `fence + 1` here). Any failure after the release hands the lease
 /// back to the holder ([`MoveLease::hand_back`]) rather than leaving the supervisor on no
@@ -611,7 +626,10 @@ async fn acquire_or_discard(
 /// recorded one); otherwise only an explicit `force` takes over. A free lease recording a
 /// checkpoint this machine does not have (a retried move after a release-to whose target
 /// failed, or a lapsed holder's last report) is first pulled from the machine the row names
-/// ([`pull_recorded`]); only when that fails is `force` required.
+/// ([`pull_recorded`]); only when that fails is `force` required. A free lease a move released
+/// (the relay reports its reservation target, kept after the reservation lapsed) records that
+/// holder's final checkpoint, taken after it stood its generation down, so it is imported as a
+/// hand-off: a move retried after a failed hand-back is not refused as a restore.
 pub async fn move_here(
     lease: &dyn MoveLease,
     peer: &dyn MovePeer,
@@ -686,12 +704,14 @@ pub async fn move_here(
                 }
                 return acquire_or_discard(lease, importer, state, imported, true).await;
             }
-            // A free lease may be a lapsed holder's last report, older than what it ran on: the
-            // relay's ack does not tell a release from a lapse, so this stays a restore.
+            // A move's release recorded the holder's newest state: a hand-off. Any other free
+            // lease may be a lapsed holder's last report, older than what it ran on: a restore.
+            let moved = ack.released.as_ref().is_some_and(|released| released.reserved_for.is_some());
+            let kind = if moved { ImportKind::Handoff } else { ImportKind::Restore };
             let mut imported = false;
             if let (Some(id), Some(local)) = (&ack.checkpoint_id, &local) {
                 if local.pulled {
-                    imported = import_local(importer, store, state, id, ImportKind::Restore).await?;
+                    imported = import_local(importer, store, state, id, kind).await?;
                 }
             }
             acquire_or_discard(lease, importer, state, imported, false).await

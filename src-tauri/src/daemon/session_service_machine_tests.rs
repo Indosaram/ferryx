@@ -521,20 +521,18 @@ async fn a_close_names_its_target_by_the_issued_epoch_and_never_by_the_serving_o
     tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
 }
 
+/// Serves a real keeper from a private runtime directory and installs it on `service` with new
+/// sessions routed to it, so a machine spawn is keeper-held exactly as on a macOS host.
 #[cfg(unix)]
-#[tokio::test]
-async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
-    // A keeper-routed spawn (the macOS default) has no `PtySession`, and `close_machine` answered
-    // OPERATION_OUTCOME_UNKNOWN for it, so every relay run leaked its shell. Driven end to end with
-    // a real keeper: the close must settle as completed, inside the 10 s lifecycle bound, and only
-    // once the keeper has killed and reaped the shell.
-    let (root, owner, request) = fixture().await;
-    let service = owner.session_service.clone();
+fn install_real_keeper(
+    service: &DaemonSessionService,
+    name: &str,
+) -> (tempfile::TempDir, Arc<crate::daemon::keeper_session::KeeperRuntime>) {
     let dir = tempfile::tempdir().unwrap();
     let uid = unsafe { libc::getuid() };
     let endpoint = ferryx_ptykeeper::endpoint::Endpoint::new(dir.path(), uid).expect("endpoint");
     let listener = endpoint.bind().expect("bind the keeper socket");
-    let server = Arc::new(ferryx_ptykeeper::keeper::Keeper::with_default_budget("paired-close-test"));
+    let server = Arc::new(ferryx_ptykeeper::keeper::Keeper::with_default_budget(name));
     let state = Arc::new(ferryx_ptykeeper::server::ServerState::new(server, uid));
     std::thread::spawn(move || ferryx_ptykeeper::server::serve(listener, state, endpoint));
     let store = crate::daemon::keeper_session::OwnershipStore::in_runtime_dir(dir.path());
@@ -547,6 +545,19 @@ async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
         )),
     ));
     service.terminal_service.install_keeper(Arc::clone(&keeper));
+    (dir, keeper)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
+    // A keeper-routed spawn (the macOS default) has no `PtySession`, and `close_machine` answered
+    // OPERATION_OUTCOME_UNKNOWN for it, so every relay run leaked its shell. Driven end to end with
+    // a real keeper: the close must settle as completed, inside the 10 s lifecycle bound, and only
+    // once the keeper has killed and reaped the shell.
+    let (root, owner, request) = fixture().await;
+    let service = owner.session_service.clone();
+    let (_keeper_dir, keeper) = install_real_keeper(&service, "paired-close-test");
 
     let issued = target();
     let id = service
@@ -589,6 +600,121 @@ async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
         panic!("the close is journaled as completed, not left pending or unknown");
     };
     drop(service);
+    drop(owner);
+    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_keeper_held_session_details_as_running_and_admits_attach() {
+    // `machine_detail` asked only the direct PTY map, so every keeper pane (the macOS default)
+    // detailed as Expired while `close_machine` treated it as live: a peer could end a session it
+    // could not read. Detail, attach admission and close now share one liveness predicate.
+    let (root, owner, request) = fixture().await;
+    let service = owner.session_service.clone();
+    let (_keeper_dir, keeper) = install_real_keeper(&service, "keeper-detail-test");
+    let issued = target();
+    let id = service
+        .spawn_machine(request, "device".into(), "digest".into(), issued.clone(), Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(())))
+        .await
+        .expect("the keeper spawns the shell");
+    assert!(
+        service.terminal_service.keeper_serves(&id),
+        "the spawn must be keeper-routed for this case to mean anything"
+    );
+    assert!(service.terminal_service.get_session(&id).is_none(), "no direct PtySession backs it");
+
+    match service.machine_detail(&id, issued.daemon_epoch).unwrap() {
+        SessionDetail::Running { session } => {
+            assert_eq!(session.target, issued);
+            assert!(session.running);
+            assert_eq!((session.cols, session.rows), (80, 24), "geometry from the keeper's record");
+        }
+        other => panic!("a keeper-held session must detail as running, got {other:?}"),
+    }
+    let admitted = service
+        .validate_machine_target(&issued)
+        .await
+        .expect("attach admits the session detail reports as running");
+    assert_eq!(admitted.target, issued);
+
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        service.close_machine(crate::daemon::session_service::MachineClose {
+            device: "device",
+            request: "close-keeper-detail",
+            digest: "close-keeper-detail",
+            id: &id,
+            expected_epoch: issued.daemon_epoch,
+            check: Arc::new(|| Ok(())),
+        }),
+    )
+    .await
+    .expect("close_machine settles")
+    .expect("the session detail reported as running is closable");
+    assert!(keeper.status(&id).is_none());
+    assert!(
+        matches!(service.machine_detail(&id, issued.daemon_epoch).unwrap(), SessionDetail::Exited { .. }),
+        "a closed keeper session details as exited"
+    );
+    drop(service);
+    drop(owner);
+    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_adopted_across_a_rolling_handover_details_as_running() {
+    // A rolling handover moves the PTY to a successor serving under a later epoch, while the
+    // target keeps the epoch it was issued under. `machine_detail` compared the two and answered
+    // Expired for a session the successor runs and `close_machine` lets it end.
+    let (root, owner, request) = fixture().await;
+    let issued = target();
+    let id = owner
+        .session_service
+        .spawn_machine(request, "device".into(), "digest".into(), issued.clone(), Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(())))
+        .await
+        .unwrap();
+    let (config, auth) = (root.path().join("config"), root.path().join("auth"));
+    let successor = tokio::task::spawn_blocking(move || {
+        DaemonServer::new_with_paths(Some(config), Some(auth))
+    })
+    .await
+    .unwrap();
+    let serving = Epoch(issued.daemon_epoch.0 + 1);
+    assert!(
+        matches!(
+            successor.session_service.machine_detail(&id, serving).unwrap(),
+            SessionDetail::Expired { .. }
+        ),
+        "before the PTY moves, the successor runs nothing for it"
+    );
+
+    let export = owner
+        .session_service
+        .terminal_service
+        .pty_manager()
+        .export_session_off_runtime(&id)
+        .await
+        .expect("export the live PTY");
+    let (master, snapshot) = export.into_parts();
+    let adopter = successor.session_service.terminal_service.pty_manager();
+    adopter
+        .expect_transferred_owner(snapshot.clone())
+        .expect("predecessor identity");
+    // Held to the end: a dropped receiver ends the adopted reader and with it the session.
+    let _output = adopter
+        .adopt_transferred_session(master, snapshot)
+        .expect("the successor adopts the PTY");
+
+    match successor.session_service.machine_detail(&id, serving).unwrap() {
+        SessionDetail::Running { session } => {
+            assert_eq!(session.target, issued, "the target keeps the epoch it was issued under");
+            assert_eq!((session.cols, session.rows), (80, 24));
+        }
+        other => panic!("an adopted live session must detail as running, got {other:?}"),
+    }
+    drop(successor);
     drop(owner);
     tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
 }

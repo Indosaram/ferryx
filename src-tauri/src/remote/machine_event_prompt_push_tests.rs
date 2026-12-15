@@ -287,6 +287,103 @@ async fn a_non_owner_machine_socket_gets_the_panel_transition_without_a_prompt_b
     fixture.stop().await;
 }
 
+/// A session closed on the host (a local `close` runs the daemon's removal sink, which removes it
+/// from the agent bus) reaches a peer's machine socket as `panel.sessionRemoved` at once, not at
+/// the next resync. A close publishes no `sessionExited` once the pane's metadata is released.
+#[tokio::test]
+async fn a_session_removed_on_the_host_reaches_a_non_owner_machine_socket_at_once() {
+    let (fixture, token) = fixture(DeviceAccessScope::Machine).await;
+    let state = fixture.owner.remote_state().clone();
+    let mut socket = fixture.events_socket(&token).await;
+    wait_for_boundary(&mut socket).await;
+
+    state.agent_events.publish(draft("machine-session", "p1"));
+    let transition = next_frame_of(&mut socket, "panel.session").await;
+    assert!(state.agent_events.remove_session("machine-session"));
+    let removed = next_frame_of(&mut socket, "panel.sessionRemoved").await;
+    assert_eq!(removed["sessionRef"], transition["sessionRef"]);
+    assert_eq!(removed.as_object().map(|frame| frame.len()), Some(2), "ids only: {removed}");
+
+    drop(socket);
+    fixture.stop().await;
+}
+
+/// A removal never overtakes a reading published before it: after `panel.sessionRemoved`, no
+/// `panel.session` of that session comes, even though readings go through the panel worker and
+/// removals do not. A reading published after the removal is the barrier.
+#[tokio::test]
+async fn a_removal_is_never_followed_by_an_older_panel_session_of_that_session() {
+    let (fixture, token) = fixture(DeviceAccessScope::Machine).await;
+    let state = fixture.owner.remote_state().clone();
+    let mut socket = fixture.events_socket(&token).await;
+    wait_for_boundary(&mut socket).await;
+
+    for round in 0..20 {
+        let gone = format!("gone-{round}");
+        let barrier = format!("barrier-{round}");
+        state.agent_events.publish(draft(&gone, "p1"));
+        assert!(state.agent_events.remove_session(&gone));
+        state.agent_events.publish(draft(&barrier, "p1"));
+        let (mut removed, mut reached) = (false, false);
+        while !(removed && reached) {
+            let frame = next_frame_of_any(&mut socket, &["panel.session", "panel.sessionRemoved"]).await;
+            let reference = frame["sessionRef"].as_str().unwrap_or_default().to_owned();
+            if reference.ends_with(&format!(":{gone}")) {
+                if frame["type"] == "panel.sessionRemoved" {
+                    removed = true;
+                } else {
+                    assert!(!removed, "round {round}: a panel.session after its removal: {frame}");
+                }
+            } else if reference.ends_with(&format!(":{barrier}")) {
+                reached = true;
+            }
+        }
+    }
+
+    drop(socket);
+    fixture.stop().await;
+}
+
+/// The host answers a peer's text heartbeat itself on the machine socket.
+#[tokio::test]
+async fn the_host_answers_a_text_heartbeat_on_the_machine_socket() {
+    use futures_util::SinkExt;
+    let (fixture, token) = fixture(DeviceAccessScope::Machine).await;
+    let mut socket = fixture.events_socket(&token).await;
+    wait_for_boundary(&mut socket).await;
+    let ping = crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_PING;
+    socket.send(tokio_tungstenite::tungstenite::Message::Text(ping.into())).await.unwrap();
+    let pong = next_frame_of(&mut socket, "heartbeat.pong").await;
+    assert_eq!(pong.to_string(), crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_PONG);
+
+    drop(socket);
+    fixture.stop().await;
+}
+
+/// The next frame whose type is one of `kinds`, skipping others.
+async fn next_frame_of_any<S>(socket: &mut S, kinds: &[&str]) -> Value
+where
+    S: futures_util::Stream<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let message = socket.next().await.unwrap().unwrap();
+            let Ok(text) = message.to_text() else { continue };
+            let Ok(event) = serde_json::from_str::<Value>(text) else { continue };
+            if kinds.iter().any(|kind| event["type"] == *kind) {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("a frame of the wanted types")
+}
+
 /// Waits for the machine socket's first inventory boundary, when it is in its event loop.
 async fn wait_for_boundary<S>(socket: &mut S)
 where

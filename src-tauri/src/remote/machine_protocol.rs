@@ -665,6 +665,15 @@ pub const EXTERNAL_WORKTREE_SPAWN_CAPABILITY: &str = "externalWorktreeSpawnV1";
 /// `panel.session` frame for every agent transition. A peer without it is polled instead.
 pub const PANEL_SESSION_EVENTS_CAPABILITY: &str = "panelSessionEventsV1";
 
+/// Capability name a host advertises when its machine event socket answers every
+/// [`MACHINE_EVENTS_HEARTBEAT_PING`] text frame with [`MACHINE_EVENTS_HEARTBEAT_PONG`]. A relay
+/// answers WebSocket pings itself, so only this reply proves the host is alive.
+pub const MACHINE_EVENTS_HEARTBEAT_CAPABILITY: &str = "machineEventsHeartbeatV1";
+/// The heartbeat a peer sends on the machine event socket.
+pub const MACHINE_EVENTS_HEARTBEAT_PING: &str = r#"{"type":"heartbeat.ping"}"#;
+/// The host's reply to [`MACHINE_EVENTS_HEARTBEAT_PING`].
+pub const MACHINE_EVENTS_HEARTBEAT_PONG: &str = r#"{"type":"heartbeat.pong"}"#;
+
 /// Longest worktree key a layout document may be bucketed under.
 const MAX_SHARED_WORKTREE_KEY_BYTES: usize = 4 + 128;
 /// Longest workspace-relative path a `file` leaf may carry.
