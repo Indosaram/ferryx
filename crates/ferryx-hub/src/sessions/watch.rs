@@ -774,9 +774,13 @@ mod tests {
         ended.name = "hub slack reliability".into();
         ended.question = None;
         ended.streaming = false;
-        ended.last_assistant = "Ask: rerun the digest - wanted: a short list.\nFor you: 3 items left.\nNow: none.\nNext: none.".into();
+        ended.last_assistant =
+            "Ask: rerun the digest - wanted: a short list.\nFor you: 3 items left.\nNow: none.\nNext: none.".into();
         let notices = session_notices(&ended, Some(true));
-        let kinds: Vec<&str> = notices.iter().map(|notice| notice.kind.as_str()).collect();
+        let kinds: Vec<&str> = notices
+            .iter()
+            .map(|notice| notice.kind.as_str())
+            .collect();
         assert_eq!(kinds, vec!["completion"]);
         assert!(!owner_post(mode, "completion"));
         assert!(!owner_actionable("completion"));
@@ -797,9 +801,13 @@ mod tests {
         let mut blocked = question(false);
         blocked.question = None;
         blocked.blocking_question = true;
-        blocked.last_assistant = "**Ask:** digest - wanted: short list. **For you:** 승인 필요. **Now:** wait. **Next:** none.".into();
+        blocked.last_assistant =
+            "**Ask:** digest - wanted: short list. **For you:** 승인 필요. **Now:** wait. **Next:** none.".into();
         let notices = session_notices(&blocked, None);
-        let notice = notices.iter().find(|notice| notice.kind == "blocked").unwrap();
+        let notice = notices
+            .iter()
+            .find(|notice| notice.kind == "blocked")
+            .unwrap();
         assert!(notice.text.ends_with("\n↳ 승인 필요."), "{}", notice.text);
         for label in ["Ask:", "Now:", "Next:", "For you:"] {
             assert!(!notice.text.contains(label), "{label}: {}", notice.text);

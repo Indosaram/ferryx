@@ -1687,7 +1687,11 @@ mod tests {
         let check = || {
             for body in samples {
                 assert!(is_leak(body), "{body}");
-                assert_eq!(decide(&action("t", body), None, None, false), Decision::Internal, "{body}");
+                assert_eq!(
+                    decide(&action("t", body), None, None, false),
+                    Decision::Internal,
+                    "{body}"
+                );
             }
         };
         check();

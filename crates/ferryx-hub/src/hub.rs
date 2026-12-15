@@ -971,7 +971,10 @@ mod tests {
     #[tokio::test]
     async fn a_watched_completion_reaches_the_owner_dm_only_as_its_origin_result() {
         let pool = crate::storage::memory().await.unwrap();
-        let config = HubConfig { owner_slack_id: Some("UOWNER".into()), ..HubConfig::default() };
+        let config = HubConfig {
+            owner_slack_id: Some("UOWNER".into()),
+            ..HubConfig::default()
+        };
         let hub = hub_with(pool.clone(), std::time::Duration::ZERO, config);
         assert_eq!(hub.home_session().channel_id, "UOWNER");
         finish_turn(&hub, false).await;
@@ -979,20 +982,29 @@ mod tests {
 
         let origin = hub.owner_session();
         sqlx::query("INSERT INTO hub_meta(key, value) VALUES('chat_origin:pane', ?)")
-            .bind(origin.storage_key()).execute(&pool).await.unwrap();
+            .bind(origin.storage_key())
+            .execute(&pool)
+            .await
+            .unwrap();
         let mut start = turn(true, false);
         start.message_count = 5;
         let mut end = turn(false, false);
         end.message_count = 5;
-        end.last_assistant = "Ask: 사진 저장 - wanted: 저장.\nFor you: 사진 3장 보냈어요.\nNow: 없음.\nNext: 없음.".into();
+        end.last_assistant =
+            "Ask: 사진 저장 - wanted: 저장.\nFor you: 사진 3장 보냈어요.\nNow: 없음.\nNext: 없음.".into();
         hub.ingest(&start).await.unwrap();
         hub.ingest(&end).await.unwrap();
         let queued: Vec<(String, String)> =
             sqlx::query_as("SELECT session_key, text FROM chat_outbox ORDER BY id")
-                .fetch_all(&pool).await.unwrap();
+                .fetch_all(&pool)
+                .await
+                .unwrap();
         assert_eq!(queued.len(), 1, "{queued:?}");
         let session = SessionKey::from_storage_key(&queued[0].0).unwrap();
-        assert_eq!((session.channel_id.as_str(), session.thread_id.as_deref()), ("UOWNER", None));
+        assert_eq!(
+            (session.channel_id.as_str(), session.thread_id.as_deref()),
+            ("UOWNER", None)
+        );
         assert_eq!(queued[0].1, "사진 3장 보냈어요.");
     }
 
