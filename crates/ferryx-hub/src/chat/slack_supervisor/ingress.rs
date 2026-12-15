@@ -184,6 +184,14 @@ pub async fn try_handle(
         prepared,
         briefings.as_ref().map(|briefings| briefings.text.as_str()),
     );
+    // Only the owner's own words close record items he names; quoted text closes nothing.
+    let message = crate::supervisor::project_record::owner_turn_message(
+        pool,
+        &owner_text,
+        &message,
+        chrono::Utc::now(),
+    )
+    .await;
     // Only the owner's own words, without task-only lines, with their provenance, appended to
     // the owner-message log: no engine turn per message (the periodic digest learns them). A
     // source already queued or ingested (a backfill replay) is not queued again.

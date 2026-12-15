@@ -672,9 +672,17 @@ async fn run(
         Some(change) => apply_rule_change(ctx, &owner, change).await?,
         // An engine reply is unattested: no evidence, shown as Unverified.
         None => {
+            // The owner typed this in the app: it closes the record items it names.
+            let message = super::project_record::owner_turn_message(
+                pool,
+                &owner.text,
+                &turn_message(&owner.text, mentions),
+                chrono::DateTime::from_timestamp_millis((ctx.now)()).unwrap_or_else(chrono::Utc::now),
+            )
+            .await;
             let answer = ctx
                 .engine
-                .converse(&app_scope(), &turn_message(&owner.text, mentions))
+                .converse(&app_scope(), &message)
                 .await
                 .map_err(|fault| RequestFailure::new(fault.code(), fault.to_string()))?;
             (answer, Vec::new())

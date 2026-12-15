@@ -7,8 +7,10 @@
 //! entry ([`supersede`]). Every value is validated here, before anything is written, so a caller
 //! holding unchecked text (a parsed model directive) cannot store an invalid entry.
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use serde::Deserialize;
 use sqlx::{SqliteConnection, SqlitePool};
 
+use super::panel_contract::FleetSession;
 use super::SupervisorError;
 use crate::storage::WriteTx;
 
@@ -341,6 +343,443 @@ pub fn normalize_text(text: &str) -> String {
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The opening of a record directive block in a supervisor reply.
+pub const RECORD_FENCE: &str = "```ferryx-record";
+/// Most evidence refs one added entry of a directive block may carry.
+pub const MAX_DIRECTIVE_EVIDENCE: usize = 5;
+/// The first line of every [`project_picture`].
+pub const PICTURE_HEADER: &str = "Project picture";
+/// Longest [`project_picture`].
+pub const MAX_PICTURE_CHARS: usize = 4_000;
+/// How far back a [`project_picture`] lists closed entries.
+pub const PICTURE_CLOSED_DAYS: i64 = 14;
+/// Most projects one owner message gets a picture of.
+pub const MAX_PICTURES: usize = 3;
+
+/// Owner words that dismiss an item (closed as declined). English words match whole words,
+/// Korean stems match anywhere (particles attach to them).
+const DISMISS_EN: [&str; 3] = ["ignore", "dismiss", "not needed"];
+const DISMISS_KO: [&str; 3] = ["무시", "필요없", "됐어"];
+/// Owner words that say an item is finished (closed as done).
+const DONE_EN: [&str; 2] = ["done", "resolved"];
+const DONE_KO: [&str; 2] = ["해결", "끝났"];
+
+/// Record changes a wake reply asked for, parsed and shape-checked; [`apply`] validates them
+/// against the store.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Directives {
+    pub add: Vec<Addition>,
+    pub close: Vec<Closing>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Addition {
+    /// The stored kind name, checked by [`apply`].
+    pub kind: String,
+    pub text: String,
+    /// `observed` or `inferred`: a reply never speaks for the owner.
+    pub source: Source,
+    pub evidence: Vec<String>,
+    pub follow_up_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Closing {
+    pub id: i64,
+    /// `done` or `superseded`: only the owner declines.
+    pub reason: CloseReason,
+}
+
+/// What [`apply`] wrote.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub added: Vec<i64>,
+    pub closed: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDirectives {
+    #[serde(default)]
+    add: Vec<RawAddition>,
+    #[serde(default)]
+    close: Vec<RawClosing>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawAddition {
+    kind: String,
+    text: String,
+    source: RawSource,
+    #[serde(default)]
+    evidence: Vec<String>,
+    #[serde(default)]
+    follow_up_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawSource {
+    Observed,
+    Inferred,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClosing {
+    id: String,
+    reason: RawReason,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawReason {
+    Done,
+    Superseded,
+}
+
+/// One record block of a reply: its byte range and, when it is closed, its body.
+struct Block<'a> {
+    start: usize,
+    end: usize,
+    body: Option<&'a str>,
+}
+
+/// Every record block of `text`, in order. A block opens at [`RECORD_FENCE`] and closes at the
+/// next line starting with three backticks; one that never closes runs to the end of `text`.
+fn record_blocks(text: &str) -> Vec<Block<'_>> {
+    let mut blocks = Vec::new();
+    let mut from = 0;
+    while let Some(found) = text[from..].find(RECORD_FENCE) {
+        let start = from + found;
+        let Some(line_end) = text[start..].find('\n').map(|at| start + at + 1) else {
+            blocks.push(Block {
+                start,
+                end: text.len(),
+                body: None,
+            });
+            break;
+        };
+        let closing = text[line_end..]
+            .match_indices("```")
+            .map(|(at, _)| line_end + at)
+            .find(|&at| at == line_end || text.as_bytes()[at - 1] == b'\n');
+        let Some(close) = closing else {
+            blocks.push(Block {
+                start,
+                end: text.len(),
+                body: None,
+            });
+            break;
+        };
+        let end = text[close..]
+            .find('\n')
+            .map_or(text.len(), |at| close + at + 1);
+        blocks.push(Block {
+            start,
+            end,
+            body: Some(&text[line_end..close]),
+        });
+        from = end;
+    }
+    blocks
+}
+
+/// `text` without any record block, closed or not; text without one is returned unchanged.
+pub fn strip_record_blocks(text: &str) -> String {
+    let blocks = record_blocks(text);
+    if blocks.is_empty() {
+        return text.to_owned();
+    }
+    let mut kept = String::with_capacity(text.len());
+    let mut from = 0;
+    for block in &blocks {
+        kept.push_str(&text[from..block.start]);
+        from = block.end;
+    }
+    kept.push_str(&text[from..]);
+    kept.trim_end().to_owned()
+}
+
+/// A wake reply without its record blocks, and the directives of its one closed block. A reply
+/// with more than one block, an unclosed block or a malformed one applies nothing; each case is
+/// logged.
+pub fn take_directives(reply: &str) -> (String, Option<Directives>) {
+    let blocks = record_blocks(reply);
+    let text = strip_record_blocks(reply);
+    let directives = match blocks.as_slice() {
+        [] => None,
+        [Block {
+            body: Some(body), ..
+        }] => match parse_directives(body) {
+            Ok(directives) => Some(directives),
+            Err(error) => {
+                tracing::warn!(%error, "a malformed record block was dropped");
+                None
+            }
+        },
+        [_] => {
+            tracing::warn!("an unclosed record block was dropped");
+            None
+        }
+        more => {
+            tracing::warn!(blocks = more.len(), "a reply with several record blocks applied none");
+            None
+        }
+    };
+    (text, directives)
+}
+
+fn parse_directives(body: &str) -> Result<Directives, String> {
+    let raw: RawDirectives = serde_json::from_str(body.trim()).map_err(|error| error.to_string())?;
+    let mut add = Vec::with_capacity(raw.add.len());
+    for entry in raw.add {
+        if entry.evidence.len() > MAX_DIRECTIVE_EVIDENCE {
+            return Err(format!(
+                "an added entry carries at most {MAX_DIRECTIVE_EVIDENCE} evidence refs"
+            ));
+        }
+        let follow_up_at = entry
+            .follow_up_at
+            .map(|at| {
+                DateTime::parse_from_rfc3339(&at)
+                    .map(|at| at.with_timezone(&Utc))
+                    .map_err(|error| format!("followUpAt {at:?}: {error}"))
+            })
+            .transpose()?;
+        add.push(Addition {
+            kind: entry.kind,
+            text: entry.text,
+            source: match entry.source {
+                RawSource::Observed => Source::Observed,
+                RawSource::Inferred => Source::Inferred,
+            },
+            evidence: entry.evidence,
+            follow_up_at,
+        });
+    }
+    let mut close = Vec::with_capacity(raw.close.len());
+    for entry in raw.close {
+        let id = parse_record_id(&entry.id).ok_or_else(|| format!("bad record id {:?}", entry.id))?;
+        close.push(Closing {
+            id,
+            reason: match entry.reason {
+                RawReason::Done => CloseReason::Done,
+                RawReason::Superseded => CloseReason::Superseded,
+            },
+        });
+    }
+    Ok(Directives { add, close })
+}
+
+/// The number of a short id `R<n>`.
+fn parse_record_id(id: &str) -> Option<i64> {
+    let digits = id.strip_prefix('R')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|id| *id > 0)
+}
+
+/// Writes `directives` for `project_id` at `now`, all or nothing: every closed id must be an
+/// open entry of that project and every added entry must validate, or nothing is written.
+pub async fn apply(
+    pool: &SqlitePool,
+    project_id: &str,
+    directives: &Directives,
+    now: DateTime<Utc>,
+) -> Result<Applied, SupervisorError> {
+    let mut valid = Vec::with_capacity(directives.add.len());
+    for addition in &directives.add {
+        let entry = NewEntry {
+            project_id,
+            kind: &addition.kind,
+            text: &addition.text,
+            source: addition.source.as_str(),
+            evidence: &addition.evidence,
+            follow_up_at: addition.follow_up_at,
+        };
+        valid.push(validate(&entry, Origin::Hub)?);
+    }
+    let mut applied = Applied::default();
+    let mut tx = pool.begin_write().await?;
+    for closing in &directives.close {
+        require_open(&mut tx, project_id, closing.id).await?;
+        mark_closed(&mut tx, closing.id, closing.reason, None, now).await?;
+        applied.closed.push(closing.id);
+    }
+    for entry in &valid {
+        applied.added.push(insert(&mut tx, project_id, entry, now).await?);
+    }
+    tx.commit().await?;
+    Ok(applied)
+}
+
+/// Closes the open entries the owner's own words `owner_text` dismiss or call finished: the text
+/// names an entry by its short id (`R12`, a whole word) together with a dismiss word (closed as
+/// declined) or a done word (closed as done). Returns one line per closed entry,
+/// `Owner closed R12 (declined).` Call it only with text the hub verified the owner wrote; an
+/// id that is not an open entry is skipped, so a replayed message closes nothing twice.
+pub async fn owner_close(
+    pool: &SqlitePool,
+    owner_text: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<String>, SupervisorError> {
+    let lower = owner_text.to_lowercase();
+    let reason = if DISMISS_EN.iter().any(|word| has_word(&lower, word))
+        || DISMISS_KO.iter().any(|stem| lower.contains(stem))
+    {
+        CloseReason::Declined
+    } else if DONE_EN.iter().any(|word| has_word(&lower, word))
+        || DONE_KO.iter().any(|stem| lower.contains(stem))
+    {
+        CloseReason::Done
+    } else {
+        return Ok(Vec::new());
+    };
+    let mut lines = Vec::new();
+    for id in named_record_ids(owner_text) {
+        let project: Option<String> = sqlx::query_scalar(
+            "SELECT project_id FROM supervisor_project_record
+              WHERE id = ? AND closed_at IS NULL",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+        let Some(project) = project else { continue };
+        close(pool, &project, id, reason, now).await?;
+        lines.push(format!("Owner closed R{id} ({}).", reason.as_str()));
+    }
+    Ok(lines)
+}
+
+/// `message` with the lines of what [`owner_close`] closed for the owner's own words in front.
+/// A failed close is logged and the message is sent as it is.
+pub async fn owner_turn_message(
+    pool: &SqlitePool,
+    owner_text: &str,
+    message: &str,
+    now: DateTime<Utc>,
+) -> String {
+    match owner_close(pool, owner_text, now).await {
+        Ok(lines) if !lines.is_empty() => format!("{}\n\n{message}", lines.join("\n")),
+        Ok(_) => message.to_owned(),
+        Err(error) => {
+            tracing::warn!(%error, "the owner's record close was not applied");
+            message.to_owned()
+        }
+    }
+}
+
+/// The short ids `R<n>` named in `text` as whole words, case-insensitive, in order, once each.
+fn named_record_ids(text: &str) -> Vec<i64> {
+    let mut ids = Vec::new();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    for (index, &(at, c)) in chars.iter().enumerate() {
+        if !c.eq_ignore_ascii_case(&'r') || !boundary(index.checked_sub(1).map(|i| chars[i].1)) {
+            continue;
+        }
+        let digits: String = text[at + 1..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        let after = text[at + 1 + digits.len()..].chars().next();
+        if digits.is_empty() || !boundary(after) {
+            continue;
+        }
+        if let Some(id) = digits.parse::<i64>().ok().filter(|id| *id > 0) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+/// Whether `word` occurs in `lower` as a whole word (the secretary's names_proposal rule).
+fn has_word(lower: &str, word: &str) -> bool {
+    lower.match_indices(word).any(|(at, _)| {
+        boundary(lower[..at].chars().next_back()) && boundary(lower[at + word.len()..].chars().next())
+    })
+}
+
+fn boundary(c: Option<char>) -> bool {
+    c.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-')
+}
+
+/// The registered projects `message` names, by project name or repository basename as a whole
+/// word, case-insensitive, at most [`MAX_PICTURES`], in name order.
+pub async fn named_projects(
+    pool: &SqlitePool,
+    message: &str,
+) -> Result<Vec<String>, SupervisorError> {
+    let projects: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT project_id, name, repo_identity FROM supervisor_projects ORDER BY name, project_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let lower = message.to_lowercase();
+    Ok(projects
+        .into_iter()
+        .filter(|(_, name, repo)| {
+            let base = repo
+                .trim_end_matches('/')
+                .rsplit(['/', ':'])
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(".git");
+            [name.as_str(), base]
+                .into_iter()
+                .map(|word| word.trim().to_lowercase())
+                .any(|word| !word.is_empty() && has_word(&lower, &word))
+        })
+        .map(|(project_id, ..)| project_id)
+        .take(MAX_PICTURES)
+        .collect())
+}
+
+/// The owner-facing picture of `project_id`: its live digest read now from `sessions`, its open
+/// record ([`render_block`]) and the entries closed in the last [`PICTURE_CLOSED_DAYS`], at most
+/// [`MAX_PICTURE_CHARS`]. `None` for a project that is not registered.
+pub async fn project_picture(
+    pool: &SqlitePool,
+    sessions: &[FleetSession],
+    project_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<String>, SupervisorError> {
+    let digests = super::project_digest::build(pool, sessions, None, now).await?;
+    let Some(digest) = digests.into_iter().find(|d| d.project_id == project_id) else {
+        return Ok(None);
+    };
+    let mut picture = format!(
+        "{PICTURE_HEADER}: {} (read {})\nLive:\n{}\n\n{}",
+        digest.name,
+        now.format("%Y-%m-%d %H:%M UTC"),
+        digest.text.trim_end(),
+        render_block(pool, project_id).await?
+    );
+    let closed = recently_closed(pool, project_id, PICTURE_CLOSED_DAYS, now).await?;
+    if !closed.is_empty() {
+        picture.push_str(&format!("\nClosed in the last {PICTURE_CLOSED_DAYS} days:"));
+        for entry in closed {
+            picture.push_str(&format!(
+                "\nR{} [{}|{}|{}] {}",
+                entry.id,
+                entry.kind.as_str(),
+                entry.close_reason.map_or("closed", CloseReason::as_str),
+                entry.closed_at.unwrap_or(now).format("%Y-%m-%d"),
+                one_line(&entry.text)
+            ));
+        }
+    }
+    if picture.chars().count() > MAX_PICTURE_CHARS {
+        picture = picture.chars().take(MAX_PICTURE_CHARS - 1).collect();
+        picture.push('…');
+    }
+    Ok(Some(picture))
 }
 
 fn parts<'a>((left, right): (&'a str, &'a str)) -> Option<(&'a str, &'a str)> {
@@ -880,5 +1319,175 @@ mod tests {
             assert!(evidence_key(raw).is_none(), "{raw}");
         }
         assert_eq!(normalize_text(" PR #12: fails! "), "pr 12 fails");
+    }
+fn wake_reply(block: &str) -> String {
+        format!("[risk] CI on PR 12 is red\n\n```ferryx-record\n{block}\n```\n")
+    }
+
+    async fn open_ids(f: &Fixture, project: &str) -> Vec<i64> {
+        open_entries(&f.pool, project)
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_wake_reply_records_and_hides_its_block() {
+        let f = fixture().await;
+        let reply = wake_reply(
+            r#"{"add":[{"kind":"risk","text":"CI on PR 12 is red","source":"observed","evidence":["pr:ex/x#12"],"followUpAt":"2026-12-04T09:00:00Z"}]}"#,
+        );
+        let (text, directives) = take_directives(&reply);
+        assert_eq!(text, "[risk] CI on PR 12 is red");
+        let applied = apply(&f.pool, &f.x, &directives.unwrap(), day(3))
+            .await
+            .unwrap();
+        assert_eq!(applied.added.len(), 1);
+        let open = open_entries(&f.pool, &f.x).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!((open[0].kind, open[0].source), (Kind::Risk, Source::Observed));
+        assert_eq!(open[0].follow_up_at, Some(day(4)));
+        assert_eq!(open[0].evidence_key.as_deref(), Some("pr:ex/x#12"));
+
+        let close = format!(r#"{{"close":[{{"id":"R{}","reason":"done"}}]}}"#, open[0].id);
+        let (_, directives) = take_directives(&wake_reply(&close));
+        let applied = apply(&f.pool, &f.x, &directives.unwrap(), day(4))
+            .await
+            .unwrap();
+        assert_eq!(applied.closed, [open[0].id]);
+        assert!(open_ids(&f, &f.x).await.is_empty());
+        assert_eq!(strip_record_blocks("plain reply"), "plain reply");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_block_changes_nothing() {
+        let f = fixture().await;
+        let valid = r#"{"add":[{"kind":"note","text":"n","source":"observed"}]}"#;
+        let unknown = r#"{"add":[{"kind":"note","text":"n","source":"observed","owner":true}]}"#;
+        let owner = r#"{"add":[{"kind":"note","text":"n","source":"owner"}]}"#;
+        let declined = r#"{"close":[{"id":"R1","reason":"declined"}]}"#;
+        let evidence = r#"{"add":[{"kind":"note","text":"n","source":"observed","evidence":["a","b","c","d","e","f"]}]}"#;
+        let twice = format!("{}{}", wake_reply(valid), wake_reply(valid));
+        let unclosed = format!("ok\n```ferryx-record\n{valid}\n");
+        let replies = [
+            wake_reply(unknown),
+            wake_reply(owner),
+            wake_reply(declined),
+            wake_reply(evidence),
+            wake_reply("not json"),
+            twice,
+            unclosed,
+        ];
+        for reply in &replies {
+            let (text, directives) = take_directives(reply);
+            assert!(directives.is_none(), "{reply}");
+            assert!(!text.contains("ferryx-record"), "{text}");
+            assert!(!text.contains("```"), "{text}");
+        }
+        assert_eq!(strip_record_blocks(&replies[6]), "ok");
+
+        // A block that parses but fails the store applies none of its parts.
+        let id = f.add(entry(&f.x, "risk", "Disk filling", &[]), day(1)).await;
+        let mixed = format!(
+            r#"{{"close":[{{"id":"R{id}","reason":"done"}}],"add":[{{"kind":"chore","text":"x","source":"observed"}}]}}"#
+        );
+        let (_, directives) = take_directives(&wake_reply(&mixed));
+        let error = apply(&f.pool, &f.x, &directives.unwrap(), day(2))
+            .await
+            .unwrap_err();
+        assert_eq!(unknown_kind(error), "record kind");
+        assert_eq!(open_ids(&f, &f.x).await, [id]);
+        assert_eq!(rows(&f.pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn closing_an_id_of_another_project_is_refused() {
+        let f = fixture().await;
+        let theirs = f.add(entry(&f.y, "blocker", "Keys", &[]), day(1)).await;
+        let block = format!(
+            r#"{{"close":[{{"id":"R{theirs}","reason":"done"}}],"add":[{{"kind":"note","text":"n","source":"inferred"}}]}}"#
+        );
+        let (_, directives) = take_directives(&wake_reply(&block));
+        let error = apply(&f.pool, &f.x, &directives.unwrap(), day(2))
+            .await
+            .unwrap_err();
+        assert_eq!(not_found(error), "record entry");
+        assert_eq!(open_ids(&f, &f.y).await, [theirs]);
+        assert_eq!(rows(&f.pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn the_owner_closes_an_item_by_naming_it() {
+        let f = fixture().await;
+        let a = f.add(entry(&f.x, "risk", "Disk filling", &[]), day(1)).await;
+        let b = f.add(entry(&f.y, "blocker", "Keys", &[]), day(1)).await;
+        let c = f.add(entry(&f.x, "note", "Later", &[]), day(1)).await;
+
+        let nothing = [
+            format!("R{a} 어떻게 됐나"),
+            format!("what about R{a}?"),
+            format!("PR{a} done"),
+            format!("R{a}0 무시해"),
+            "무시해".to_string(),
+        ];
+        for text in &nothing {
+            assert!(owner_close(&f.pool, text, day(2)).await.unwrap().is_empty(), "{text}");
+        }
+        assert_eq!(open_ids(&f, &f.x).await.len(), 2);
+
+        let lines = owner_close(&f.pool, &format!("R{a} 무시해"), day(2)).await.unwrap();
+        assert_eq!(lines, [format!("Owner closed R{a} (declined).")]);
+        let lines = owner_close(&f.pool, &format!("r{b} and R{c} are done"), day(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            lines,
+            [format!("Owner closed R{b} (done)."), format!("Owner closed R{c} (done).")]
+        );
+        let closed = recently_closed(&f.pool, &f.x, 7, day(2)).await.unwrap();
+        let reasons: Vec<_> = closed.iter().map(|e| (e.id, e.close_reason)).collect();
+        assert!(reasons.contains(&(a, Some(CloseReason::Declined))), "{reasons:?}");
+        assert!(reasons.contains(&(c, Some(CloseReason::Done))), "{reasons:?}");
+        // A replay of the same message closes nothing again.
+        let again = owner_close(&f.pool, &format!("R{a} 무시해"), day(3)).await.unwrap();
+        assert!(again.is_empty());
+        let message = owner_turn_message(&f.pool, &format!("R{a} 무시해"), "hi", day(3)).await;
+        assert_eq!(message, "hi");
+    }
+
+    #[tokio::test]
+    async fn an_owner_message_naming_a_project_gets_its_picture() {
+        let f = fixture().await;
+        let open = f.add(entry(&f.x, "risk", "Disk filling", &[]), day(1)).await;
+        let done = f.add(entry(&f.x, "goal", "Ship it", &[]), day(1)).await;
+        close(&f.pool, &f.x, done, CloseReason::Done, day(2)).await.unwrap();
+        let long = "z".repeat(MAX_TEXT_CHARS);
+        for n in 0..3 {
+            f.add(entry(&f.x, "note", &format!("{n}{long}"), &[]), day(1)).await;
+        }
+
+        assert_eq!(named_projects(&f.pool, "where is X at?").await.unwrap(), [f.x.clone()]);
+        assert_eq!(named_projects(&f.pool, "x and Y").await.unwrap().len(), 2);
+        for text in ["x-ray", "xy", "nothing here"] {
+            assert!(named_projects(&f.pool, text).await.unwrap().is_empty(), "{text}");
+        }
+
+        let picture = project_picture(&f.pool, &[], &f.x, day(2)).await.unwrap().unwrap();
+        assert!(picture.starts_with(&format!("{PICTURE_HEADER}: x")), "{picture}");
+        assert!(picture.contains(BLOCK_HEADER), "{picture}");
+        assert!(picture.contains(&format!("R{open} [risk|observed|2026-12-01]")), "{picture}");
+        assert_eq!(picture.chars().count(), MAX_PICTURE_CHARS);
+        let short = {
+            let f = fixture().await;
+            let id = f.add(entry(&f.x, "goal", "Ship it", &[]), day(1)).await;
+            close(&f.pool, &f.x, id, CloseReason::Declined, day(2)).await.unwrap();
+            let picture = project_picture(&f.pool, &[], &f.x, day(3)).await.unwrap().unwrap();
+            assert!(picture.contains(&format!("R{id} [goal|declined|2026-12-02] Ship it")), "{picture}");
+            picture
+        };
+        assert!(short.chars().count() < MAX_PICTURE_CHARS);
+        assert!(project_picture(&f.pool, &[], "nope", day(2)).await.unwrap().is_none());
     }
 }

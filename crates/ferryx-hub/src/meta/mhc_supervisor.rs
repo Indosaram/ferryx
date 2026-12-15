@@ -348,6 +348,8 @@ struct Inner {
     activity: watch::Sender<u64>,
     /// What the hub knows must keep the lead awake; `None` is nothing outstanding.
     lead_activity: RwLock<Option<Arc<dyn LeadActivity>>>,
+    /// The fleet an owner message's Project picture reads its live sessions from.
+    fleet: RwLock<Option<Arc<dyn FleetSource>>>,
 }
 
 /// One conversation's scope and the lock serialising its turns.
@@ -652,6 +654,7 @@ impl MhcSupervisor {
                 in_flight: AtomicUsize::new(0),
                 activity: watch::channel(0u64).0,
                 lead_activity: RwLock::new(None),
+                fleet: RwLock::new(None),
             }),
         }
     }
@@ -827,6 +830,12 @@ impl MhcSupervisor {
             .unwrap_or_else(PoisonError::into_inner) = Some(activity);
     }
 
+    /// Installs the fleet an owner message's Project picture reads its live sessions from.
+    /// Without one the picture lists no sessions.
+    pub fn set_fleet(&self, fleet: Arc<dyn FleetSource>) {
+        *self.inner.fleet.write().unwrap_or_else(PoisonError::into_inner) = Some(fleet);
+    }
+
     /// Why the lead must stay awake now, or `None` when nothing is outstanding. Reads only.
     pub async fn lead_outstanding(&self) -> Result<Option<&'static str>, HubError> {
         self.inner.outstanding().await
@@ -926,8 +935,23 @@ impl MhcSupervisor {
 
     /// [`Self::converse`] for a caller that tracks its own turns: every work request this turn
     /// emits reaches the work handler with `turn`, and a request emitted by an earlier turn of
-    /// the conversation (one aborted while its tool call was queued) is refused.
+    /// the conversation (one aborted while its tool call was queued) is refused. The reply never
+    /// carries a record block
+    /// ([`crate::supervisor::project_record::strip_record_blocks`]), whatever the scope.
     pub async fn converse_in_turn(
+        &self,
+        scope: &ConversationScope,
+        turn: Option<u64>,
+        message: &str,
+    ) -> TurnResult {
+        self.converse_raw(scope, turn, message)
+            .await
+            .map(|reply| crate::supervisor::project_record::strip_record_blocks(&reply))
+    }
+
+    /// [`Self::converse_in_turn`] with the reply as the engine wrote it, record blocks included.
+    /// Only the project assistant's wake path reads it, to apply the blocks' directives.
+    pub async fn converse_raw(
         &self,
         scope: &ConversationScope,
         turn: Option<u64>,
@@ -984,9 +1008,12 @@ impl MhcSupervisor {
     }
 
     /// `message` with the hub-side owner memory relevant to it in front
-    /// ([`crate::supervisor::owner_memory::conversation_message`]). The hub's own events (the
-    /// system scope) are not owner messages and carry none; without the hub's pool the message
-    /// is sent as it is.
+    /// ([`crate::supervisor::owner_memory::conversation_message`]), then a Project picture
+    /// ([`crate::supervisor::project_record::project_picture`]) of each registered project it
+    /// names. Text the hub wrote (the hub-event and assistant scopes, not
+    /// [`crate::supervisor::assistant::is_owner_scope`]) carries neither; without the hub's
+    /// pool the message is sent as it is. Owner closes are never parsed here: an owner scope
+    /// also carries forwarded and continuation text.
     async fn with_owner_memory(&self, scope: &ConversationScope, message: &str) -> String {
         let pool = self
             .inner
@@ -995,12 +1022,54 @@ impl MhcSupervisor {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|(pool, _)| pool.clone());
-        match pool {
-            Some(pool) if *scope != crate::supervisor::system_work::system_scope() => {
-                crate::supervisor::owner_memory::conversation_message(&pool, message).await
-            }
-            _ => message.to_owned(),
+        let Some(pool) = pool.filter(|_| crate::supervisor::assistant::is_owner_scope(scope))
+        else {
+            return message.to_owned();
+        };
+        let remembered = crate::supervisor::owner_memory::conversation_message(&pool, message).await;
+        let pictures = self.project_pictures(&pool, message).await;
+        if pictures.is_empty() {
+            return remembered;
         }
+        let memory = remembered.strip_suffix(message).unwrap_or_default();
+        format!("{memory}{}\n\n{message}", pictures.join("\n\n"))
+    }
+
+    /// The Project picture of every registered project `message` names; a failed read is
+    /// logged and leaves its picture out.
+    async fn project_pictures(&self, pool: &sqlx::SqlitePool, message: &str) -> Vec<String> {
+        use crate::supervisor::project_record::{named_projects, project_picture};
+        let projects = match named_projects(pool, message).await {
+            Ok(projects) if !projects.is_empty() => projects,
+            Ok(_) => return Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, "the projects an owner message names were not read");
+                return Vec::new();
+            }
+        };
+        let fleet = self
+            .inner
+            .fleet
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let sessions = match fleet {
+            Some(fleet) => fleet.list().await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "the fleet was not read for a Project picture");
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
+        let now = chrono::Utc::now();
+        let mut pictures = Vec::with_capacity(projects.len());
+        for project in projects {
+            match project_picture(pool, &sessions, &project, now).await {
+                Ok(Some(picture)) => pictures.push(picture),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "a Project picture was not built"),
+            }
+        }
+        pictures
     }
 
     /// Sends authenticated owner-authored text to the serialized owner-ingest session, once per
