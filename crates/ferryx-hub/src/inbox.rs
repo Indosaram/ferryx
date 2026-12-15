@@ -57,7 +57,15 @@ pub fn classify(
 
 /// Words that make an owner item urgent today: a deadline, or money about to leave.
 const URGENT_WORDS: &[&str] = &[
-    "오늘", "마감", "기한", "결제", "송금", "돈 나가", "due today", "overdue", "payment",
+    "오늘",
+    "마감",
+    "기한",
+    "결제",
+    "송금",
+    "돈 나가",
+    "due today",
+    "overdue",
+    "payment",
 ];
 
 /// Whether an owner item goes to the owner now instead of waiting for the digest: it arrived
@@ -1661,7 +1669,9 @@ mod urgent {
     use super::*;
 
     fn at(stamp: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(stamp).unwrap().with_timezone(&Utc)
+        DateTime::parse_from_rfc3339(stamp)
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
     async fn item(
@@ -1712,10 +1722,34 @@ mod urgent {
             let now = at("2026-12-11T01:00:00Z");
             let tonight = Some(at("2026-12-11T14:59:00Z"));
             let tomorrow = Some(at("2026-12-11T15:00:00Z"));
-            assert!(is_urgent(Class::Owner, "서류 보내주세요", now, tonight, now));
-            assert!(!is_urgent(Class::Owner, "서류 보내주세요", now, tomorrow, now));
-            assert!(is_urgent(Class::Owner, "오늘 해줘여, 이거 돈 나가", now, None, now));
-            assert!(is_urgent(Class::Owner, "Your invoice is OVERDUE", now, None, now));
+            assert!(is_urgent(
+                Class::Owner,
+                "서류 보내주세요",
+                now,
+                tonight,
+                now
+            ));
+            assert!(!is_urgent(
+                Class::Owner,
+                "서류 보내주세요",
+                now,
+                tomorrow,
+                now
+            ));
+            assert!(is_urgent(
+                Class::Owner,
+                "오늘 해줘여, 이거 돈 나가",
+                now,
+                None,
+                now
+            ));
+            assert!(is_urgent(
+                Class::Owner,
+                "Your invoice is OVERDUE",
+                now,
+                None,
+                now
+            ));
             assert!(is_urgent(Class::Owner, "Payment failed", now, None, now));
             assert!(!is_urgent(
                 Class::Owner,
@@ -1725,10 +1759,19 @@ mod urgent {
                 now
             ));
             for class in [Class::Bot, Class::Fyi, Class::Ignore] {
-                assert!(!is_urgent(class, "오늘 결제 마감", now, tonight, now), "{class:?}");
+                assert!(
+                    !is_urgent(class, "오늘 결제 마감", now, tonight, now),
+                    "{class:?}"
+                );
             }
             let old = now - TimeDelta::hours(STALE_AFTER_HOURS + 1);
-            assert!(!is_urgent(Class::Owner, "오늘 결제 마감", old, tonight, now));
+            assert!(!is_urgent(
+                Class::Owner,
+                "오늘 결제 마감",
+                old,
+                tonight,
+                now
+            ));
         });
     }
 
@@ -1737,8 +1780,24 @@ mod urgent {
         let pool = crate::storage::memory().await.unwrap();
         let now = Utc::now();
         let next_week = (now + TimeDelta::days(7)).format("%Y-%m-%d").to_string();
-        item(&pool, "pay", "mail", None, "오늘 안에 결제 부탁드립니다", now).await;
-        item(&pool, "group", "kakao", Some("MultiChat"), "오늘 해줘여, 이거 돈 나가", now).await;
+        item(
+            &pool,
+            "pay",
+            "mail",
+            None,
+            "오늘 안에 결제 부탁드립니다",
+            now,
+        )
+        .await;
+        item(
+            &pool,
+            "group",
+            "kakao",
+            Some("MultiChat"),
+            "오늘 해줘여, 이거 돈 나가",
+            now,
+        )
+        .await;
         let later = format!("회의 자료 검토 부탁드립니다 {next_week}");
         item(&pool, "later", "mail", None, &later, now).await;
         let judge = crate::judge::Judge::forced("owner_must_act");
@@ -1761,7 +1820,10 @@ mod urgent {
         // the digest once it is urgent.
         assert_eq!(swept, 3);
         for id in ["pay", "group", "later"] {
-            println!("item {id}: gate decision {:?}", gate_decision(&pool, id).await);
+            println!(
+                "item {id}: gate decision {:?}",
+                gate_decision(&pool, id).await
+            );
         }
         assert_eq!(gate_decision(&pool, "pay").await.as_deref(), Some("sent"));
         assert_eq!(gate_decision(&pool, "group").await.as_deref(), Some("sent"));
