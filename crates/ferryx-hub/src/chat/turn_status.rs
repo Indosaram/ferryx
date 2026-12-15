@@ -292,7 +292,9 @@ impl StatusMessage {
                 if let Some(thread) = &self.thread {
                     message["thread_ts"] = serde_json::json!(thread);
                 }
-                match super::slack_web::post_json("chat.postMessage", &message).await {
+                // Intentional status line: it counts toward the owner-channel cap, never held.
+                let posted = super::slack_web::post_json("chat.postMessage", &message);
+                match crate::outbound_rate::keep(posted).await {
                     Ok(value) => {
                         self.ts = value
                             .get("ts")

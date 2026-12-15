@@ -352,8 +352,8 @@ pub async fn record_call(
     .bind(chrono::Utc::now().to_rfc3339())
     .execute(pool)
     .await?;
-    // A role entering or leaving model failure is logged once; the owner alert delivery tick
-    // tells the owner (`role_health::alert_owner`).
+    // A role entering or leaving model failure is logged once; entering it wakes the owner alert
+    // loop, which tells the owner (`role_health::alert_owner`).
     crate::supervisor::role_health::observe(pool, roles, &call.role).await;
     Ok(())
 }

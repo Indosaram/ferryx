@@ -29,7 +29,9 @@ use tokio::time::{sleep_until, Instant};
 
 const HOLDING_AFTER_SECS: i64 = 60;
 const REMINDER_LIMIT: i64 = 3;
-const REMINDER_WINDOW_SECS: i64 = 30 * 60;
+/// The holding window: a request still unanswered after it is past its SLA
+/// (`role_health::owner_turns` alerts the owner about it).
+pub(crate) const REMINDER_WINDOW_SECS: i64 = 30 * 60;
 /// Dori: while work runs, its thread gets a progress line every 15 minutes.
 const PROGRESS_EVERY_SECS: i64 = 15 * 60;
 /// A progress phase is re-armed after a restart only for requests this recent.
@@ -123,9 +125,19 @@ impl OwnerLanguage {
 pub struct GoalProgress {
     pub title: String,
     pub run_state: String,
+    /// A degraded goal's launch hold as it stands now ([`crate::supervisor::current_launch_hold`]).
+    pub hold: Option<crate::supervisor::LaunchHold>,
 }
 
 impl GoalProgress {
+    /// The launch hold of a degraded goal: waiting on setup or failed, never running.
+    fn launch_hold(&self) -> Option<crate::supervisor::LaunchHold> {
+        if self.run_state != "degraded" {
+            return None;
+        }
+        self.hold.clone()
+    }
+
     /// Work is still running: not settled, held, paused or cancelled.
     pub fn active(&self) -> bool {
         matches!(
@@ -150,7 +162,7 @@ fn step_phrase(language: OwnerLanguage, run_state: &str) -> &'static str {
         (OwnerLanguage::Korean, "awaiting_owner") => "확인을 기다리고 있어요",
         (OwnerLanguage::Korean, "verifying") => "결과를 검증하고 있어요",
         (OwnerLanguage::Korean, "paused") => "잠시 멈춰 있어요",
-        (OwnerLanguage::Korean, "degraded") => "문제가 생겨 다시 시도하고 있어요",
+        (OwnerLanguage::Korean, "degraded") => "문제가 생겨 멈춰 있어요",
         (OwnerLanguage::Korean, "delivery_uncertain") => "전달됐는지 확인하고 있어요",
         (OwnerLanguage::Korean, _) => "진행하고 있어요",
         (OwnerLanguage::English, "ready" | "dispatching") => "it is being handed to a worker",
@@ -160,7 +172,7 @@ fn step_phrase(language: OwnerLanguage, run_state: &str) -> &'static str {
         (OwnerLanguage::English, "awaiting_owner") => "it is waiting for your confirmation",
         (OwnerLanguage::English, "verifying") => "its result is being verified",
         (OwnerLanguage::English, "paused") => "it is on hold for now",
-        (OwnerLanguage::English, "degraded") => "it hit a problem and is being retried",
+        (OwnerLanguage::English, "degraded") => "it hit a problem and stopped",
         (OwnerLanguage::English, "delivery_uncertain") => "its delivery is being confirmed",
         (OwnerLanguage::English, _) => "it is in progress",
     }
@@ -186,6 +198,13 @@ pub fn holding_line(
 ) -> String {
     if let Some(goal) = goal.filter(|goal| !goal.title.trim().is_empty()) {
         let title = short(&goal.title, TITLE_CHARS);
+        if let Some(hold) = goal.launch_hold() {
+            let line = hold.owner_line_in(language == OwnerLanguage::Korean);
+            return match language {
+                OwnerLanguage::Korean => format!("'{title}' 작업: {line}"),
+                OwnerLanguage::English => format!("'{title}': {line}"),
+            };
+        }
         let step = step_phrase(language, &goal.run_state);
         return match language {
             OwnerLanguage::Korean => {
@@ -395,8 +414,8 @@ pub async fn related_goal(
     ob: &Obligation,
 ) -> crate::error::Result<Option<GoalProgress>> {
     let prefixed = format!("{}:{}", ob.conversation_id, ob.source_message_id);
-    let row: Option<(Option<String>, String)> = sqlx::query_as(
-        "SELECT l.title, g.run_state FROM supervisor_requests r
+    let row: Option<(Option<String>, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT l.title, g.run_state, g.state_detail, g.goal_id FROM supervisor_requests r
            JOIN supervisor_goals g ON g.goal_id = r.goal_id
            LEFT JOIN lanes l ON l.key = g.lane_key
           WHERE r.source_message_id IN (?, ?)
@@ -406,9 +425,19 @@ pub async fn related_goal(
     .bind(prefixed)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|(title, run_state)| GoalProgress {
+    let Some((title, run_state, detail, goal_id)) = row else {
+        return Ok(None);
+    };
+    let hold = match detail.filter(|_| run_state == "degraded") {
+        Some(detail) => crate::supervisor::current_launch_hold(pool, &goal_id, &detail)
+            .await
+            .map_err(|error| crate::error::HubError::message(error.to_string()))?,
+        None => None,
+    };
+    Ok(Some(GoalProgress {
         title: title.unwrap_or_default(),
         run_state,
+        hold,
     }))
 }
 

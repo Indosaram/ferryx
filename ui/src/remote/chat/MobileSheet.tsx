@@ -42,6 +42,8 @@ export type MobileSheetProps = {
   children?: ReactNode;
   footer?: ReactNode;
   testId?: string;
+  /** Fill the screen below the status bar instead of sizing to the content. */
+  fullHeight?: boolean;
 };
 
 /**
@@ -92,6 +94,7 @@ export function MobileSheet({
   children,
   footer,
   testId,
+  fullHeight = false,
 }: MobileSheetProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const layerRef = useRef<HTMLDivElement | null>(null);
@@ -283,8 +286,11 @@ export function MobileSheet({
         onKeyDown={handlePanelKeyDown}
         onAnimationEnd={handleAnimationEnd}
         {...dragHandlers}
+        style={fullHeight ? { height: "calc(100dvh - env(safe-area-inset-top, 0px) - 0.5rem)" } : undefined}
         className={cn(
-          "remote-sheet-panel relative z-10 flex max-h-[80dvh] min-w-0 flex-col overflow-hidden rounded-t-2xl border-t border-chat-border bg-chat-surface focus:outline-none",
+          "remote-sheet-panel relative z-10 flex min-w-0",
+          !fullHeight && "max-h-[80dvh]",
+          "flex-col overflow-hidden rounded-t-2xl border-t border-chat-border bg-chat-surface focus:outline-none",
           isClosing ? "animate-sheet-out" : "animate-sheet-in",
         )}
       >

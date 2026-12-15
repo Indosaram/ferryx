@@ -15,6 +15,12 @@ pub const DEFAULT_LOAD_OK: f64 = 80.0;
 pub const DEFAULT_MEM_FREE_MIN_PCT: u32 = 20;
 pub const DEFAULT_DISK_FREE_MIN_GB: u64 = 50;
 pub const DEFAULT_LANES_MAX: u64 = 6;
+/// Build lanes (see [`mentions_build`]) that may work on this machine at once. 14 concurrent
+/// cargo builds drove the hub host to a load of 194 (2026-12 audit).
+pub const DEFAULT_BUILD_LANES_MAX: u64 = 2;
+pub const MAX_BUILD_LANES_KEY: &str = "FERRYX_HUB_MAX_BUILD_LANES";
+/// Code of a build lane kept queued because the machine already runs its limit of build lanes.
+pub const BUILD_LANES_FULL: &str = "BUILD_LANES_FULL";
 const BYTES_PER_GIB: u64 = 1_073_741_824;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +29,8 @@ pub struct GuardThresholds {
     pub mem_free_min_pct: u32,
     pub disk_free_min_gb: u64,
     pub lanes_max: u64,
+    /// Working build lanes this machine runs at most; 0 turns the limit off.
+    pub build_lanes_max: u64,
 }
 
 impl Default for GuardThresholds {
@@ -54,8 +62,112 @@ impl GuardThresholds {
                 "OMON_GUARD_LANES_MAX",
                 DEFAULT_LANES_MAX,
             ),
+            build_lanes_max: crate::hub_env::var(MAX_BUILD_LANES_KEY)
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(DEFAULT_BUILD_LANES_MAX),
         }
     }
+}
+
+/// Whether a lane's task text runs a build: it names `cargo` or `rustc`, or `bun build` /
+/// `bun run build`.
+pub fn mentions_build(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(at, word)| match *word {
+        "cargo" | "rustc" => true,
+        "bun" => match words.get(at + 1) {
+            Some(&"build") => true,
+            Some(&"run") => words.get(at + 2) == Some(&"build"),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+/// Whether the lane's title or brief file names a build. An unreadable brief names none.
+pub async fn lane_mentions_build(title: &str, brief_path: &str) -> bool {
+    if mentions_build(title) {
+        return true;
+    }
+    let path = brief_path.trim();
+    !path.is_empty()
+        && tokio::fs::read_to_string(path)
+            .await
+            .is_ok_and(|brief| mentions_build(&brief))
+}
+
+/// Held from counting this machine's build lanes until the launch is recorded (a legacy lane in
+/// `working`, a supervisor goal claimed), so two concurrent launches cannot both see a free slot.
+pub async fn build_launch_slot() -> tokio::sync::MutexGuard<'static, ()> {
+    static SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    SLOT.lock().await
+}
+
+/// Build lanes working on this machine: legacy lanes in `working` with no remote host, and, when
+/// `local_host_id` is known, supervisor goals bound to it in a running state whose lane or latest
+/// instruction names a build. A lane on a paired host is never counted.
+pub async fn working_build_lanes(
+    pool: &sqlx::SqlitePool,
+    local_host_id: Option<&str>,
+) -> crate::error::Result<u64> {
+    let mut lanes: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT title, brief_path, '' FROM lanes
+          WHERE status = 'working' AND (host_id IS NULL OR host_id = '')
+            AND NOT EXISTS (SELECT 1 FROM supervisor_goals g WHERE g.lane_key = lanes.key)",
+    )
+    .fetch_all(pool)
+    .await?;
+    if let Some(host) = local_host_id {
+        lanes.extend(
+            sqlx::query_as::<_, (String, String, String)>(
+                "SELECT l.title, l.brief_path,
+                        COALESCE((SELECT d.instruction FROM supervisor_dispatches d
+                                   WHERE d.goal_id = g.goal_id ORDER BY d.id DESC LIMIT 1), '')
+                   FROM supervisor_goals g
+                   JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id
+                   JOIN lanes l ON l.key = g.lane_key
+                  WHERE b.host_id = ?
+                    AND g.run_state IN ('dispatching','running','waiting_children','waiting_event','verifying')",
+            )
+            .bind(host)
+            .fetch_all(pool)
+            .await?,
+        );
+    }
+    let mut count = 0;
+    for (title, brief_path, instruction) in lanes {
+        if mentions_build(&instruction) || lane_mentions_build(&title, &brief_path).await {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Records (or with `None` clears) why a lane is still queued, for status and chat views.
+pub async fn set_queued_reason(
+    pool: &sqlx::SqlitePool,
+    key: &str,
+    reason: Option<&str>,
+) -> crate::error::Result<()> {
+    sqlx::query("UPDATE lanes SET queued_reason = ? WHERE key = ? AND queued_reason IS NOT ?")
+        .bind(reason)
+        .bind(key)
+        .bind(reason)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// The hold detail of a build lane kept queued at the limit.
+pub fn build_lanes_full(key: &str, working: u64, cap: u64) -> String {
+    format!(
+        "{BUILD_LANES_FULL}: lane {key} stays queued: {working} build lanes already work on this machine, the limit is {cap} ({MAX_BUILD_LANES_KEY})"
+    )
 }
 
 fn env_f64(primary: &str, legacy: &str, default: f64) -> f64 {
@@ -179,6 +291,30 @@ mod tests {
             mem_free_min_pct: 20,
             disk_free_min_gb: 5,
             lanes_max: 2,
+            build_lanes_max: 2,
+        }
+    }
+
+    #[test]
+    fn build_commands_are_recognised_and_other_text_is_not() {
+        for text in [
+            "cargo build --release",
+            "Run `cargo test -p ferryx-hub`",
+            "rustc main.rs",
+            "bun build ./src/index.ts",
+            "then BUN RUN BUILD",
+            "빌드: cargo clippy",
+        ] {
+            assert!(mentions_build(text), "{text}");
+        }
+        for text in [
+            "write the docs",
+            "bun test",
+            "cargoship lane",
+            "rebuild the index",
+            "",
+        ] {
+            assert!(!mentions_build(text), "{text}");
         }
     }
 

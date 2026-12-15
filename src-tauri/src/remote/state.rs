@@ -876,6 +876,10 @@ pub struct RemoteGatewayState {
     /// loop or its cancellation watch twice.
     pub(crate) host_lease_wired: std::sync::atomic::AtomicBool,
     pub browser_backend: parking_lot::RwLock<Arc<dyn RemoteBrowserBackend>>,
+    /// The daemon's own off-screen browser, set once by the daemon; `None` in the desktop app's
+    /// gateway and in tests that do not ask for it.
+    headless_browser:
+        RwLock<Option<Arc<crate::remote::headless_browser_backend::HeadlessBrowserBackend>>>,
     pub admission_controller: Arc<AdmissionController>,
     /// The daemon-owned remote desktop host behind `/api/v1/remote-desktop/*`.
     #[cfg(feature = "remote-desktop")]
@@ -918,6 +922,8 @@ pub struct RemoteGatewayState {
         RwLock<Option<Arc<dyn ferryx_hub::supervisor::panel_contract::RuleStore>>>,
     /// The app-transcript requests running now, one flight per request id.
     pub(crate) supervisor_flights: ferryx_hub::supervisor::transcript::Flights,
+    /// Keeps the host out of system sleep while a remote client is active.
+    pub activity_lease: crate::remote::activity_lease::ActivityLease,
     /// The agent-stamp writer thread. It writes into the machine journal's directory, so the
     /// gateway ends and joins it when dropped rather than leaving it running past its owner.
     agent_stamp_writer: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -1230,6 +1236,7 @@ impl RemoteGatewayState {
             #[cfg(test)]
             supervisor_test_rules: RwLock::new(None),
             supervisor_flights: Default::default(),
+            activity_lease: crate::remote::activity_lease::ActivityLease::new(),
             agent_stamp_writer: parking_lot::Mutex::new(None),
             #[cfg(test)]
             supervisor_test_hub_dir: RwLock::new(None),
@@ -1278,6 +1285,7 @@ impl RemoteGatewayState {
             host_lease_required: std::sync::atomic::AtomicBool::new(false),
             host_lease_wired: std::sync::atomic::AtomicBool::new(false),
             vault: RwLock::new(None),
+            headless_browser: RwLock::new(None),
             browser_backend: parking_lot::RwLock::new(Arc::new(
                 crate::remote::browser_backend::LocalIpcBrowserBackend::new(
                     // Platform-correct endpoint, derived from the same helper the
@@ -1381,6 +1389,37 @@ impl RemoteGatewayState {
     pub fn with_browser_backend(self, backend: Arc<dyn RemoteBrowserBackend>) -> Self {
         *self.browser_backend.write() = backend;
         self
+    }
+
+    /// Serves `headless` tabs beside the desktop app's browser (see
+    /// `headless_browser_backend::DaemonBrowserBackend`). Only the daemon's gateway has one.
+    pub fn with_headless_browser(
+        self,
+        headless: Arc<crate::remote::headless_browser_backend::HeadlessBrowserBackend>,
+    ) -> Self {
+        self.set_headless_browser(headless);
+        self
+    }
+
+    /// [`Self::with_headless_browser`] on a gateway already shared.
+    pub fn set_headless_browser(
+        &self,
+        headless: Arc<crate::remote::headless_browser_backend::HeadlessBrowserBackend>,
+    ) {
+        let desktop = self.browser_backend();
+        self.set_browser_backend(Arc::new(
+            crate::remote::headless_browser_backend::DaemonBrowserBackend::new(
+                desktop,
+                Arc::clone(&headless),
+            ),
+        ));
+        *self.headless_browser.write() = Some(headless);
+    }
+
+    pub fn headless_browser(
+        &self,
+    ) -> Option<Arc<crate::remote::headless_browser_backend::HeadlessBrowserBackend>> {
+        self.headless_browser.read().clone()
     }
 
     pub(crate) async fn workspace_snapshot(
@@ -2376,6 +2415,23 @@ impl RemoteGatewayState {
 
     pub fn emit_event(&self, event_json: String) {
         let _ = self.event_tx.send(event_json);
+    }
+
+    /// An event for every remote client: the desktop sink and the legacy mirror's `event_tx`
+    /// (`{event, payload}`), and the machine event domain (`{type, payload}`) that Machine-scope
+    /// sockets read, which never see `event_tx` (an account phone over the relay is one).
+    pub fn emit_remote_event(&self, event: &str, payload: serde_json::Value) {
+        self.emit_machine_event(event, payload.clone());
+        self.emit_desktop_event(event, payload);
+    }
+
+    /// An event on the machine event domain only. Its replay ring and fleet watchers are shared
+    /// by every machine event, so a frequent event (download progress) goes here only now and then.
+    pub fn emit_machine_event(&self, event: &str, payload: serde_json::Value) {
+        if let Some(services) = &self.machine_services {
+            let machine_events = &services.workspaces.machine_events;
+            machine_events.publish(event, None, None, payload);
+        }
     }
 
     fn emit_active_selection_changed(&self, payload: serde_json::Value) {

@@ -28,6 +28,7 @@ pub mod discord_surface;
 #[cfg(feature = "hub-discord")]
 pub mod discord_voice;
 pub mod effect;
+pub mod engine_children;
 pub mod error;
 pub mod fleet;
 pub mod goals;
@@ -56,6 +57,8 @@ pub mod meta;
 pub mod mirror;
 pub mod model_policy;
 pub mod outages;
+pub mod outbound_rate;
+pub mod outbound_redact;
 pub mod owner_alert;
 pub mod owner_directives;
 pub mod paired_lane;

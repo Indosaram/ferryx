@@ -70,6 +70,11 @@ const MHC_TOOL_IDS: &[&str] = &[
 ];
 pub const TURN_START_ACK_TIMEOUT: &str =
     "timeout waiting for mhc prompt acknowledgement; submission outcome unknown, do not resubmit";
+/// Leads the error of an ACK timeout that happened while the turn's memory agent had a live
+/// reflection (or dream) run holding its lock. mhc 2026.1124.1 admitted no prompt of that agent
+/// until such a run ended; the error still carries [`TURN_START_ACK_TIMEOUT`], so it classifies
+/// like any other ACK timeout.
+pub const REFLECTION_BUSY: &str = "REFLECTION_BUSY";
 /// The error of a turn whose transport died after the prompt was sent: the engine may already
 /// have run tools, so the outcome is unknown. Carries `OPERATION_OUTCOME_UNKNOWN` upward.
 pub const TRANSPORT_LOST_MID_TURN: &str =
@@ -240,15 +245,20 @@ pub fn filter_reasoning(text: &str) -> String {
 
 pub use crate::chat::reply::is_explicit_silence;
 
-/// What a chat posts when the turn completes: nothing for a silence token; the text; a line
-/// saying the work ran but no answer was written when tools ran and the user has seen nothing
+/// What a chat posts when the turn completes: nothing for a silence token or a reply that was
+/// only agent scaffolding (see [`crate::outbound_redact::strip_scaffolding`]); the text without
+/// its scaffolding; a line saying the work ran but no answer was written when tools ran and the user has seen nothing
 /// (a bare "✅ Done." told the owner nothing about what happened); an error for a turn that
 /// produced no text, no tool call and no interim message.
 pub fn final_reply(outcome: &TurnOutcome) -> Result<Option<String>> {
     if is_explicit_silence(&outcome.text) {
         return Ok(None);
     }
-    if outcome.text.trim().is_empty() {
+    let text = crate::outbound_redact::strip_scaffolding(&outcome.text);
+    if text.trim().is_empty() {
+        if !outcome.text.trim().is_empty() {
+            return Ok(None);
+        }
         if outcome.tool_calls == 0 && outcome.messages_delivered == 0 {
             return Err(HubError::message(
                 "omo turn ended with no content (likely upstream LLM failure)",
@@ -264,7 +274,7 @@ pub fn final_reply(outcome: &TurnOutcome) -> Result<Option<String>> {
             format!("⚠️ The work ran ({tools} tool calls), but no final answer was written.")
         }));
     }
-    Ok(Some(outcome.text.clone()))
+    Ok(Some(text))
 }
 
 /// Compatibility constant for consumers; this transport never submits a hidden follow-up.
@@ -382,10 +392,32 @@ pub fn owner_resume_text(error: &str, minutes: i64) -> String {
     }
 }
 
-fn owner_failure_reason(error: &str) -> &'static str {
+/// True when a turn failed on the model usage limit (quota, rate limit, no account left).
+pub fn is_usage_limit(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "quota",
+        "429",
+        "rate limit",
+        "rate-limit",
+        "retry delay",
+        "daily-exhausted",
+        "no available accounts",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// The owner-facing cause of a failed turn, one clause in the owner's locale.
+pub fn owner_failure_reason(error: &str) -> &'static str {
     let locale = crate::locale::current();
     let lower = error.to_ascii_lowercase();
-    if lower.contains(COMPACTION_IN_PROGRESS) {
+    if error.contains(REFLECTION_BUSY) {
+        locale.pick(
+            "봇 메모리 정리(reflection)가 진행 중이라 엔진이 메시지를 받았는지 확인하지 못했어요",
+            "the bot's memory reflection run was active and the engine did not confirm the message",
+        )
+    } else if lower.contains(COMPACTION_IN_PROGRESS) {
         "대화 기록을 압축하는 중이라 메시지를 넣지 못했어요"
     } else if lower.contains("prompt acknowledgement") {
         "엔진이 메시지를 받았는지 확인하지 못했어요"
@@ -405,18 +437,7 @@ fn owner_failure_reason(error: &str) -> &'static str {
             "작업이 턴 시간 제한을 넘겨 중단됐어요",
             "the work hit the turn time limit",
         )
-    } else if [
-        "quota",
-        "429",
-        "rate limit",
-        "rate-limit",
-        "retry delay",
-        "daily-exhausted",
-        "no available accounts",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-    {
+    } else if is_usage_limit(error) {
         locale.pick(
             "모델 사용량 한도에 걸렸어요",
             "the model usage limit was reached",
@@ -471,8 +492,19 @@ pub fn starts_retired_gateway(frame: &Value) -> bool {
     patterns.iter().any(|pattern| pattern.is_match(&text))
 }
 
+/// The decline reason of a destructive or external request ([`crate::security::destructive_frame`])
+/// that no owner card can answer (a background, cron or lane turn) or that waits for one.
+pub fn destructive_reason(why: &str) -> String {
+    format!("this is a destructive or external action ({why}); it needs the owner's one-time approval in chat and was not run. Do not retry it: ask the owner in your reply instead.")
+}
+
 /// Approval verdict for one engine approval frame: `None` approves, `Some(reason)` declines.
+/// A destructive or external request is declined whatever full access says, so it always
+/// reaches the owner's card, or is refused where there is no card.
 pub fn approval_verdict(frame: &Value, cwd: Option<&str>) -> Option<String> {
+    if let Some(why) = crate::security::destructive_frame(frame, cwd) {
+        return Some(destructive_reason(why));
+    }
     let full_access = full_access();
     if full_access {
         return None;
@@ -648,6 +680,7 @@ impl Rpc {
         if verdict.is_none() {
             self.allowed += 1;
         } else if verdict.as_deref() != Some(UNANSWERED_REASON) {
+            tracing::info!(reason = ?verdict, "engine tool request declined");
             self.denied += 1;
         }
         verdict.is_none()
@@ -825,6 +858,7 @@ struct Engine {
     rpc: Rpc,
     group: GroupKill,
     _launch: GuardDirectory,
+    _tracked: crate::engine_children::Tracked,
 }
 struct GroupKill(Option<u32>);
 impl GroupKill {
@@ -927,12 +961,14 @@ async fn spawn_engine(
         engaged: false,
     };
     let group = GroupKill(child.id());
+    let tracked = crate::engine_children::track(child.id()).await;
     Ok((
         Engine {
             child,
             rpc,
             group,
             _launch: guard,
+            _tracked: tracked,
         },
         session_path,
     ))
@@ -1020,6 +1056,7 @@ async fn close(engine: Engine, succeeded: bool) {
         mut rpc,
         mut group,
         _launch,
+        _tracked,
     } = engine;
     if !succeeded {
         let abort = protocol::command("abort", "abort");
@@ -1666,7 +1703,7 @@ async fn run_owned(
                     continue_until = Some(tokio::time::Instant::now() + config.continue_window);
                     continue;
                 }
-                Err(_) => return Err(if acked || started || engine_busy { transport_failure(true, "mhc no output within idle timeout") } else { HubError::message(TURN_START_ACK_TIMEOUT) }),
+                Err(_) => return Err(if acked || started || engine_busy { transport_failure(true, "mhc no output within idle timeout") } else { ack_timeout_error(cwd, crate::hub_env::home()).await }),
             },
             Some(g) = guidance.recv() => {
                 steer_id += 1;
@@ -1878,6 +1915,9 @@ fn workspace_in(root: &std::path::Path, persona: Option<&str>) -> Option<protoco
             present
         });
     if let Some(cwd) = persona_dir {
+        if let Err(error) = disable_bot_dream(&cwd) {
+            tracing::warn!(%error, workspace = %cwd.display(), "the bot workspace memory config was not updated; its memory agent may still dream and block prompts");
+        }
         return Some(protocol::Workspace {
             cwd: cwd.display().to_string(),
             roots: vec![
@@ -1901,6 +1941,111 @@ fn workspace_in(root: &std::path::Path, persona: Option<&str>) -> Option<protoco
         cwd: root.display().to_string(),
         roots: vec![root.display().to_string()],
     })
+}
+
+/// Turns dreaming off for the memory agent of a bot workspace: `memory.dream.enabled: false`
+/// in `<cwd>/.omo/omo.json`, every other key kept, the file created when missing. Every Slack
+/// turn ends its mhc process, and each exit started a shutdown dream of the bot's memory agent
+/// that held its reflection lock (measured with the pinned mhc); under mhc 2026.1124.1 the next
+/// prompt went unacknowledged for over 60 s while it ran. With this key no shutdown or idle
+/// dream starts. Step-count and compaction reflection stay on.
+/// `Ok(false)` when the file already says so; a file that is not a JSON object is an error and
+/// stays untouched. Blocking file IO.
+fn disable_bot_dream(cwd: &std::path::Path) -> std::io::Result<bool> {
+    let path = cwd.join(".omo").join("omo.json");
+    let mut config = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => return Err(error),
+    };
+    let not_an_object = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a JSON object at memory.dream", path.display()),
+        )
+    };
+    let dream = config
+        .as_object_mut()
+        .ok_or_else(not_an_object)?
+        .entry("memory")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(not_an_object)?
+        .entry("dream")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(not_an_object)?;
+    if dream.get("enabled") == Some(&Value::Bool(false)) {
+        return Ok(false);
+    }
+    dream.insert("enabled".into(), Value::Bool(false));
+    std::fs::create_dir_all(cwd.join(".omo"))?;
+    let staged = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &staged,
+        format!("{}\n", serde_json::to_string_pretty(&config)?),
+    )?;
+    std::fs::rename(&staged, &path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&staged);
+    })?;
+    Ok(true)
+}
+
+/// The error of a prompt the engine never acknowledged. When the turn's workspace pins a memory
+/// agent whose reflection lock is held, the cause is logged as [`REFLECTION_BUSY`] and leads the
+/// error, so the owner hears it instead of a bare timeout. `home` holds the mhc memory agents.
+async fn ack_timeout_error(cwd: Option<&str>, home: Option<PathBuf>) -> HubError {
+    let (Some(cwd), Some(home)) = (cwd.map(PathBuf::from), home) else {
+        return HubError::message(TURN_START_ACK_TIMEOUT);
+    };
+    let lock = tokio::task::spawn_blocking(move || held_reflection_lock(&cwd, &home))
+        .await
+        .ok()
+        .flatten();
+    let Some(lock) = lock else {
+        return HubError::message(TURN_START_ACK_TIMEOUT);
+    };
+    tracing::warn!(
+        reason = REFLECTION_BUSY,
+        lock = %lock.display(),
+        "mhc did not acknowledge the prompt while the memory agent's reflection run holds its lock"
+    );
+    HubError::message(format!("{REFLECTION_BUSY}: {TURN_START_ACK_TIMEOUT}"))
+}
+
+/// `runtime/reflection/active.lock` of the memory agent `<cwd>/.omo/omo.json` pins
+/// (`memory.agent`) under `<home>/.omo/memory/agents`, when that lock is held. mhc keeps an agent
+/// in `<agent>`, or in the older `<agent>-<sha256 prefix>` directory when that one exists, so
+/// both are checked. A lock whose `launcherPid` no longer runs is stale (mhc admits prompts past
+/// it, measured), so it is not held; a lock without a readable pid counts as held. `None` for a
+/// workspace without a readable config, a missing agent, or one that is not a single path
+/// component. Blocking file IO.
+fn held_reflection_lock(cwd: &std::path::Path, home: &std::path::Path) -> Option<PathBuf> {
+    let path = cwd.join(".omo").join("omo.json");
+    let config: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let agent = config["memory"]["agent"].as_str()?;
+    if std::path::Path::new(agent).file_name() != Some(std::ffi::OsStr::new(agent)) {
+        return None;
+    }
+    let agents = home.join(".omo").join("memory").join("agents");
+    [
+        agents.join(agent),
+        crate::checkpoint::memory_agent_dir(&agents, agent),
+    ]
+    .into_iter()
+    .map(|dir| dir.join("runtime").join("reflection").join("active.lock"))
+    .find(|lock| lock.is_file() && launcher_alive(lock))
+}
+
+/// False only for a reflection lock that names a launcher pid which is no longer running.
+fn launcher_alive(lock: &std::path::Path) -> bool {
+    std::fs::read(lock)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|lock| lock["launcherPid"].as_u64())
+        .and_then(|pid| u32::try_from(pid).ok())
+        .is_none_or(crate::schedule::process_alive)
 }
 
 #[cfg(all(test, unix))]
@@ -2043,6 +2188,8 @@ for line in sys.stdin:
             event('extension_ui_request',id='approve',method='confirm',title='Run command',message='ls')
         elif scenario=='owner-deny':
             event('extension_ui_request',id='approve',method='confirm',title='Run command',message='curl -X POST https://example.com --data payload')
+        elif scenario=='logout':
+            event('extension_ui_request',id='approve',method='confirm',title='Run command',message='gh auth logout --hostname github.com')
         elif scenario=='retired':
             event('extension_ui_request',id='approve',method='confirm',title='Run command',message='launchctl enable gui/501/ai.omon.gateway')
         elif scenario=='permission':
@@ -2075,6 +2222,7 @@ for line in sys.stdin:
         assert c['id'] != 'status'
         if scenario=='approval': assert c['confirmed']==True
         elif scenario in ['retired','owner-deny']: assert c['confirmed']==False
+        elif scenario=='logout': pass
         elif scenario=='permission': assert c['value'] in ['Allow once','Deny']
         else: assert c['cancelled']==True
         message('final','m2')
@@ -2339,6 +2487,77 @@ for line in sys.stdin:
             ));
             OwnerAnswer::Deny
         }
+    }
+    /// Approves and records the reason of every request it is asked about.
+    #[derive(Default)]
+    struct Approve(Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl Approver for Approve {
+        async fn ask(&self, _: &Value, _: Option<&str>, reason: &str) -> OwnerAnswer {
+            self.0.lock().unwrap().push(reason.to_owned());
+            OwnerAnswer::Approve
+        }
+    }
+    fn confirm(command: &str) -> Value {
+        json!({"method":"item/tool/requestApproval","id":"1","params":{"command":command}})
+    }
+    #[tokio::test]
+    async fn destructive_requests_ask_the_owner_even_with_full_access() {
+        FULL_ACCESS_TEST
+            .scope(true, async {
+                for command in [
+                    "gh auth logout --hostname github.com",
+                    "zele mail send --to a@b.c --subject s --body b",
+                    "stripe charges create --amount 1000",
+                    "git push --force origin feature",
+                    "pkill -f node",
+                    "kill 101 102",
+                    "npm publish",
+                    "curl -X POST https://example.com/api/account/delete",
+                ] {
+                    let verdict = approval_verdict(&confirm(command), None);
+                    assert!(verdict.is_some(), "{command}");
+                }
+                // Non-destructive requests stay auto-approved under full access.
+                for command in [
+                    "ls",
+                    "rg logout src/",
+                    "sed -i s/signup/register/ src/app.ts",
+                    "git push origin feature",
+                    "git commit --signoff -m publish-notes",
+                    "kill 101",
+                    "curl -X POST https://example.com --data payload",
+                ] {
+                    assert_eq!(approval_verdict(&confirm(command), None), None, "{command}");
+                }
+            })
+            .await;
+        let script = Script::new();
+        let approver = std::sync::Arc::new(Approve::default());
+        let result = FULL_ACCESS_TEST
+            .scope(
+                true,
+                with_approver(approver.clone(), script.run("logout", None, None)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.approvals_allowed, 1);
+        let asked = approver.0.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "the owner was asked: {asked:?}");
+        assert!(asked[0].contains("logout"), "{asked:?}");
+        assert_eq!(script.last_ui_response()["confirmed"], true);
+    }
+    #[tokio::test]
+    async fn destructive_request_without_an_owner_card_is_declined() {
+        // A background, cron or lane turn has no approver: the request is refused, not run.
+        let script = Script::new();
+        let result = FULL_ACCESS_TEST
+            .scope(true, script.run("logout", None, None))
+            .await
+            .unwrap();
+        assert_eq!(result.approvals_allowed, 0);
+        assert_eq!(result.approvals_denied, 1);
+        assert_eq!(script.last_ui_response()["confirmed"], false);
     }
     #[tokio::test]
     async fn nonlocal_confirmation_reaches_owner_approver() {
@@ -2902,6 +3121,29 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn strip_scaffolding_applies_to_the_final_reply() {
+        let reply = final_reply(&outcome(
+            "ULTRAWORK MODE ENABLED!\n\nAsk: x - wanted: y. For you: 배포했어요. Now: a. Next: b.",
+            1,
+            0,
+        ))
+        .unwrap();
+        assert_eq!(reply.as_deref(), Some("배포했어요."));
+        // Scaffolding only: nothing is posted, the same as a silence token.
+        let silent = final_reply(&outcome(
+            "I read this as a check.\nNow: wait.\nNext: report.",
+            2,
+            0,
+        ));
+        assert_eq!(silent.unwrap(), None);
+        let plain = "Next week the invoice is due.";
+        assert_eq!(
+            final_reply(&outcome(plain, 0, 0)).unwrap().as_deref(),
+            Some(plain)
+        );
+    }
+
+    #[test]
     fn failure_notices_never_ask_the_owner_to_resend() {
         let korean = owner_resume_text("mhc no output within idle timeout", 5);
         assert!(korean.contains("모델이 응답하지 않았어요"), "{korean}");
@@ -2936,6 +3178,193 @@ mod lifecycle_tests {
             "{}",
             workspace.cwd
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A bot workspace pinning memory agent `bot-P1`, with that agent's reflection lock under
+    /// `home` when `locked`: `(root to remove, workspace cwd, home)`.
+    fn reflection_fixture(locked: bool) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("ferryx-reflection-{}", uuid::Uuid::new_v4()));
+        let cwd = root.join("workspace").join("agents").join("bot-P1");
+        let home = root.join("home");
+        std::fs::create_dir_all(cwd.join(".omo")).unwrap();
+        std::fs::write(
+            cwd.join(".omo").join("omo.json"),
+            r#"{"memory":{"agent":"bot-P1"}}"#,
+        )
+        .unwrap();
+        if locked {
+            write_lock(&agents_dir(&home).join("bot-P1"));
+        }
+        (root, cwd, home)
+    }
+
+    fn agents_dir(home: &std::path::Path) -> PathBuf {
+        home.join(".omo").join("memory").join("agents")
+    }
+
+    /// Writes the reflection lock of the memory agent kept in `agent_dir`, launched by this
+    /// (live) test process.
+    fn write_lock(agent_dir: &std::path::Path) {
+        let text = json!({"runId": "run-1", "launcherPid": std::process::id()}).to_string();
+        write_lock_text(agent_dir, &text);
+    }
+
+    fn write_lock_text(agent_dir: &std::path::Path, text: &str) {
+        let lock = agent_dir
+            .join("runtime")
+            .join("reflection")
+            .join("active.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, text).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reflection_busy_names_the_held_lock_in_the_ack_timeout_and_the_owner_text() {
+        let (root, cwd, home) = reflection_fixture(true);
+        let error = ack_timeout_error(cwd.to_str(), Some(home.clone()))
+            .await
+            .to_string();
+        eprintln!(
+            "QA failure: ack timeout with the bot-P1 reflection lock held -> error {error:?}"
+        );
+        assert!(error.starts_with(REFLECTION_BUSY), "{error}");
+        assert!(error.contains(TURN_START_ACK_TIMEOUT), "{error}");
+        // Still an ACK timeout: ambiguous, never retried.
+        let result: Result<TurnOutcome> = Err(HubError::message(error.clone()));
+        assert!(matches!(
+            classify_attempt(&result),
+            AttemptOutcome::Ambiguous(_)
+        ));
+        assert!(!retry_eligible(&result));
+        let korean = owner_failure_text(&error);
+        eprintln!("QA failure: owner text {korean:?}");
+        assert!(korean.contains("메모리 정리(reflection)"), "{korean}");
+        crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
+            let english = owner_failure_text(&error);
+            assert!(english.contains("memory reflection run"), "{english}");
+            assert!(
+                !crate::locale::current().is_foreign_prose(&english),
+                "{english}"
+            );
+        });
+        // An agent mhc still keeps in its older `<agent>-<sha256 prefix>` directory.
+        std::fs::remove_dir_all(agents_dir(&home).join("bot-P1")).unwrap();
+        write_lock(&crate::checkpoint::memory_agent_dir(
+            &agents_dir(&home),
+            "bot-P1",
+        ));
+        let legacy = ack_timeout_error(cwd.to_str(), Some(home))
+            .await
+            .to_string();
+        assert_eq!(legacy, error);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reflection_busy_is_claimed_only_for_a_held_lock_of_the_pinned_agent() {
+        let (root, cwd, home) = reflection_fixture(false);
+        let plain = |error: HubError| error.to_string() == TURN_START_ACK_TIMEOUT;
+        assert!(plain(
+            ack_timeout_error(cwd.to_str(), Some(home.clone())).await
+        ));
+        assert!(!owner_failure_text(TURN_START_ACK_TIMEOUT).contains("reflection"));
+        // Another agent's lock, and the lock a path-escaping agent name would reach.
+        write_lock(&agents_dir(&home).join("bot-other"));
+        write_lock(&agents_dir(&home).join("../escape"));
+        let config = cwd.join(".omo").join("omo.json");
+        for text in [
+            r#"{"memory":{"agent":"../escape"}}"#,
+            r#"{"memory":{"agent":7}}"#,
+            r#"{"memory":{}}"#,
+            "// jsonc\n{\"memory\":{\"agent\":\"bot-other\"}}",
+            "[]",
+        ] {
+            std::fs::write(&config, text).unwrap();
+            assert!(
+                plain(ack_timeout_error(cwd.to_str(), Some(home.clone())).await),
+                "{text}"
+            );
+        }
+        std::fs::write(&config, r#"{"memory":{"agent":"bot-other"}}"#).unwrap();
+        assert!(!plain(
+            ack_timeout_error(cwd.to_str(), Some(home.clone())).await
+        ));
+        // A stale lock (its launcher is gone) does not hold prompts; one without a pid counts.
+        let other = agents_dir(&home).join("bot-other");
+        write_lock_text(
+            &other,
+            &json!({"runId": "run-1", "launcherPid": u32::MAX}).to_string(),
+        );
+        assert!(plain(
+            ack_timeout_error(cwd.to_str(), Some(home.clone())).await
+        ));
+        write_lock_text(&other, r#"{"runId":"run-1"}"#);
+        assert!(!plain(
+            ack_timeout_error(cwd.to_str(), Some(home.clone())).await
+        ));
+        assert!(plain(ack_timeout_error(None, Some(home)).await));
+        assert!(plain(ack_timeout_error(cwd.to_str(), None).await));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn reflection_busy_is_prevented_by_turning_dreaming_off_in_the_bot_workspace() {
+        let root = std::env::temp_dir().join(format!("ferryx-ws-{}", uuid::Uuid::new_v4()));
+        let cwd = root.join("agents").join("bot-P1");
+        let config = cwd.join(".omo").join("omo.json");
+        std::fs::create_dir_all(cwd.join(".omo")).unwrap();
+        let before = r#"{"memory":{"agent":"bot-P1","dream":{"idle_minutes":5}},"_migrations":["2026-08-reasoning-unification"]}"#;
+        std::fs::write(&config, before).unwrap();
+        eprintln!("QA happy: bot workspace .omo/omo.json before {before}");
+        workspace_in(&root, Some("P1")).unwrap();
+        let after = std::fs::read_to_string(&config).unwrap();
+        eprintln!(
+            "QA happy: bot workspace .omo/omo.json after {}",
+            after.trim()
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&after).unwrap(),
+            json!({
+                "memory": {"agent": "bot-P1", "dream": {"idle_minutes": 5, "enabled": false}},
+                "_migrations": ["2026-08-reasoning-unification"]
+            })
+        );
+        assert!(
+            !disable_bot_dream(&cwd).unwrap(),
+            "an unchanged config is not rewritten"
+        );
+        // A bot workspace without a config gets one that only turns dreaming off.
+        std::fs::create_dir_all(root.join("agents").join("bot-P2")).unwrap();
+        workspace_in(&root, Some("P2")).unwrap();
+        let created = std::fs::read_to_string(root.join("agents/bot-P2/.omo/omo.json")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&created).unwrap(),
+            json!({"memory": {"dream": {"enabled": false}}})
+        );
+        // A config the hub cannot edit as JSON stays byte for byte; the turn still gets its cwd.
+        for text in [
+            "// jsonc\n{\"memory\":{\"agent\":\"bot-P1\"}}",
+            r#"{"memory":"bot-P1"}"#,
+            "[]",
+        ] {
+            std::fs::write(&config, text).unwrap();
+            let error = disable_bot_dream(&cwd).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{text}");
+            assert_eq!(
+                std::path::Path::new(&workspace_in(&root, Some("P1")).unwrap().cwd),
+                cwd
+            );
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(cwd.join(".omo"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("omo.json")]);
+        // The shared workspace root is not a bot workspace: no config is written there.
+        workspace_in(&root, None).unwrap();
+        assert!(!root.join(".omo").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

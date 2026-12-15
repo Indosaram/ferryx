@@ -202,6 +202,14 @@ struct RecommendPayload {
     reason: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectivePayload {
+    text: String,
+    #[serde(default)]
+    effect: Option<Value>,
+}
+
 /// Executes the session work tools over agent control. Constructed with its dependencies like
 /// the other work-tool services; the answer gate defaults to [`RefuseUnlearned`].
 pub struct SessionTools {

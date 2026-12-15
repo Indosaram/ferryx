@@ -34,6 +34,10 @@ pub struct PendingAlert {
     pub room_type: Option<String>,
     /// The room's last read message id as PirateTalk last reported it (`kakao_room_reads`).
     pub last_read_log_id: Option<String>,
+    /// Triage marked the item due today or about money ([`crate::inbox::is_urgent`]): it is an
+    /// action whatever its source rules say, and a KakaoTalk one is not held back.
+    #[sqlx(default)]
+    pub urgent: bool,
 }
 
 pub(crate) fn source_label(source: &str) -> &str {
@@ -195,14 +199,15 @@ pub(crate) fn one_line(text: &str, max_chars: usize) -> String {
     cut
 }
 
-/// The open owner items not alerted yet. A KakaoTalk item is held until
-/// [`KAKAO_HOLD_MINUTES`] after it arrived, so its read check runs at send time.
+/// The open owner items not alerted yet, urgent ones first. A KakaoTalk item is held until
+/// [`KAKAO_HOLD_MINUTES`] after it arrived, so its read check runs at send time; an urgent one
+/// is not held.
 pub async fn pending_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<PendingAlert>> {
     let since = (now - Duration::hours(MAX_ALERT_AGE_HOURS)).to_rfc3339();
     let held_since = (now - Duration::minutes(KAKAO_HOLD_MINUTES)).to_rfc3339();
     let rows = sqlx::query_as::<_, PendingAlert>(
         "SELECT i.id AS item_id, i.source, i.source_ref, i.author, i.title, i.snippet, i.link, i.room_type,
-                r.last_read_log_id
+                r.last_read_log_id, d.urgent
            FROM inbox_decisions d
            JOIN inbox_items i ON i.id = d.item_id
            LEFT JOIN kakao_room_reads r ON i.source = 'kakao' AND r.room_id = i.thread_ref
@@ -210,7 +215,7 @@ pub async fn pending_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec
             AND d.status = 'open'
             AND i.source IN ('mail','kakao','imessage','slack','discord','telegram','github','cron')
             AND julianday(d.decided_at) >= julianday(?)
-            AND (i.source != 'kakao' OR julianday(i.received_at) <= julianday(?))
+            AND (i.source != 'kakao' OR d.urgent = 1 OR julianday(i.received_at) <= julianday(?))
             -- Earlier builds surfaced these through the action loop; do not repeat them.
             AND NOT EXISTS (SELECT 1 FROM action_loop_outcomes a WHERE a.item_key = 'inbox:' || i.id)
             AND NOT EXISTS (
@@ -218,7 +223,7 @@ pub async fn pending_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec
                  WHERE o.id = ? || i.id
                    AND o.state IN ('pending', 'attempting', 'delivered', 'suppressed')
             )
-          ORDER BY d.decided_at ASC
+          ORDER BY d.urgent DESC, d.decided_at ASC
           LIMIT ?",
     )
     .bind(since)
@@ -236,7 +241,7 @@ async fn reissuable_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<
     let since = (now - Duration::hours(MAX_ALERT_AGE_HOURS)).to_rfc3339();
     let rows = sqlx::query_as::<_, PendingAlert>(
         "SELECT i.id AS item_id, i.source, i.source_ref, i.author, i.title, i.snippet, i.link, i.room_type,
-                r.last_read_log_id
+                r.last_read_log_id, d.urgent
            FROM inbox_decisions d
            JOIN inbox_items i ON i.id = d.item_id
            JOIN delivery_obligations o ON o.id = ? || i.id AND o.state = 'pending'
@@ -258,6 +263,9 @@ async fn reissuable_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<
 }
 
 /// How much one owner item needs the owner. No model is asked; the rules are:
+/// - an urgent item (due today, or about a deadline or payment) is `Action` from any source,
+///   KakaoTalk group chats included, unless it is a KakaoTalk message the owner already read in
+///   the app;
 /// - mail is `Action` only when it is an account/security/billing notice
 ///   ([`crate::inbox_prefilter::is_account_critical`]) or its brief names an ask; other mail goes
 ///   to the daily digest as `Fyi`, still with its brief;
@@ -272,6 +280,9 @@ pub(crate) fn alert_salience(
     rules: &crate::inbox_prefilter::PrefilterRules,
 ) -> crate::report_gate::Salience {
     use crate::report_gate::Salience;
+    if alert.urgent && !(alert.source == "kakao" && read_in_app(alert)) {
+        return Salience::Action;
+    }
     match alert.source.as_str() {
         "mail" => {}
         "kakao" => {
@@ -543,11 +554,11 @@ async fn coalesce(
     report: &crate::report_gate::Report,
     obligation: &str,
 ) -> Result<bool> {
-    let text = format!(
+    let text = crate::outbound_redact::redact(&format!(
         "{}\n{}",
         anchor.text,
         continuation_line(alert, anchor.first_sender.as_deref())
-    );
+    ));
     if crate::chat::slack::outbox_chunks(&text).len() != 1 {
         return Ok(false);
     }
@@ -672,6 +683,68 @@ async fn edit_posted(
     _text: &str,
 ) -> bool {
     false
+}
+
+/// The alert [`amend_alert`] changes: outbox id, session, text, channel, ts, and whether it
+/// was posted.
+type AmendRow = (i64, String, String, Option<String>, Option<String>, bool);
+
+/// Ends the first alert of `topic_key` queued no earlier than `since` with `line`, in place of
+/// an earlier line that starts with `marker`: a posted alert is edited in Slack, a queued one
+/// changes before it is sent. Posts nothing. False when there is no such alert or it could not
+/// be changed.
+pub async fn amend_alert(
+    pool: &SqlitePool,
+    topic_key: &str,
+    since: &str,
+    marker: &str,
+    line: &str,
+) -> Result<bool> {
+    let row: Option<AmendRow> = sqlx::query_as(
+        "SELECT o.id, o.session_key, o.text, o.posted_channel, o.posted_ts, o.delivered_at IS NOT NULL
+           FROM chat_outbox o
+          WHERE o.cancelled_at IS NULL AND julianday(o.created_at) >= julianday(?)
+            AND EXISTS (SELECT 1 FROM report_delivery_parts p
+                         WHERE p.outbox_id = o.id AND json_extract(p.report_json, '$.topic_key') = ?)
+          ORDER BY o.id LIMIT 1",
+    )
+    .bind(since)
+    .bind(topic_key)
+    .fetch_optional(pool)
+    .await?;
+    let Some((outbox_id, session, text, channel, ts, delivered)) = row else {
+        return Ok(false);
+    };
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|kept| !kept.starts_with(marker))
+        .collect();
+    lines.push(line);
+    let text = lines.join("\n");
+    let updated = if delivered {
+        if !edit_posted(&session, channel.as_deref(), ts.as_deref(), &text).await {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE chat_outbox SET text = ? WHERE id = ?")
+            .bind(&text)
+            .bind(outbox_id)
+            .execute(pool)
+            .await?
+            .rows_affected()
+    } else {
+        // Not posted yet: the row changes only while no sender holds it.
+        sqlx::query(
+            "UPDATE chat_outbox SET text = ?
+              WHERE id = ? AND delivered_at IS NULL AND cancelled_at IS NULL AND send_chunks_done = 0
+                AND send_claim IS NULL AND send_inflight IS NULL AND send_uncertain_at IS NULL",
+        )
+        .bind(&text)
+        .bind(outbox_id)
+        .execute(pool)
+        .await?
+        .rows_affected()
+    };
+    Ok(updated == 1)
 }
 
 /// omo's `OwnerAlerter::send_owner_alert`: one line to the owner's DM through the report
@@ -863,7 +936,7 @@ pub async fn repair_orphaned_obligations(
         )
         .bind(owner_session)
         .bind(platform)
-        .bind(text)
+        .bind(crate::outbound_redact::redact(&text))
         .bind(&stamp)
         .execute(&mut *tx)
         .await?;
@@ -1003,20 +1076,40 @@ pub async fn repair_misrouted(
 
 /// Keeps the outbox moving for the life of the hub: re-addresses misrouted owner alerts once,
 /// then every minute retries stored replies a transport has not taken yet (a Slack outage, a
-/// token that arrived late) and marks owner alerts delivered once their line went out.
+/// token that arrived late) and marks owner alerts delivered once their line went out. A
+/// supervisor role entering failure ([`crate::supervisor::role_health::alert_wake`]) is told
+/// to the owner at once, between two ticks.
 pub async fn serve_delivery(pool: SqlitePool, owner_session: String) {
     match repair_misrouted(&pool, &owner_session, Utc::now()).await {
         Ok(0) => {}
         Ok(count) => tracing::info!(count, "owner alerts re-addressed to the owner session"),
         Err(error) => tracing::warn!(%error, "owner alert repair failed"),
     }
+    let wake = crate::supervisor::role_health::alert_wake();
     loop {
         delivery_tick(&pool, &owner_session).await;
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let next_tick = tokio::time::sleep(std::time::Duration::from_secs(60));
+        tokio::pin!(next_tick);
+        loop {
+            tokio::select! {
+                () = &mut next_tick => break,
+                () = wake.notified() => alert_roles(&pool, &owner_session).await,
+            }
+        }
+    }
+}
+
+/// A supervisor role or owner request entering or leaving failure is told to the owner once
+/// each way.
+async fn alert_roles(pool: &SqlitePool, owner_session: &str) {
+    if let Err(error) = crate::supervisor::role_health::alert_owner(pool, owner_session).await {
+        tracing::warn!(%error, "supervisor role health alerts were not sent");
     }
 }
 
 pub(crate) async fn delivery_tick(pool: &SqlitePool, owner_session: &str) {
+    // First, so no failing step below can hold back a role alert.
+    alert_roles(pool, owner_session).await;
     if let Err(error) = repair_orphaned_obligations(pool, owner_session, Utc::now()).await {
         tracing::warn!(%error, "orphaned owner alert repair failed");
         return;
@@ -1056,10 +1149,6 @@ pub(crate) async fn delivery_tick(pool: &SqlitePool, owner_session: &str) {
     // A goal report whose Slack post has no recorded receipt is settled by reading its thread.
     if let Err(error) = crate::supervisor::goal_report::reconcile_uncertain(pool).await {
         tracing::warn!(%error, "uncertain goal reports were not reconciled");
-    }
-    // A supervisor role entering or leaving model failure is told to the owner once each way.
-    if let Err(error) = crate::supervisor::role_health::alert_owner(pool, owner_session).await {
-        tracing::warn!(%error, "supervisor role health alerts were not sent");
     }
     // After the flush and reconcile: only notices still pending once delivery settled are
     // re-issued, so a line that was just sent is never replaced behind the owner's back.
@@ -2774,5 +2863,59 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(waiting, 1);
+    }
+
+    /// An urgent KakaoTalk alert the owner read in the app before delivery is re-issued to the
+    /// digest like any other read message; an unread urgent group message still alerts.
+    #[tokio::test]
+    async fn an_urgent_kakao_alert_read_in_the_app_is_not_realerted() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        chat_item(&pool, "400", "room-u", "urgent-fixture", now).await;
+        sqlx::query("UPDATE inbox_decisions SET urgent = 1 WHERE item_id = '400'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(sweep(&pool, "owner-dm", now).await.unwrap(), 1);
+        assert_eq!(live_outbox(&pool).await.len(), 1);
+        sqlx::query(
+            "INSERT INTO kakao_room_reads(room_id, last_read_log_id, unread_count, updated_at)
+             VALUES('room-u', '400', 0, 'now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let alerts = reissuable_alerts(&pool, now).await.unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].urgent);
+        let report = alert_report(&alerts[0], None, &no_rules());
+        assert_eq!(report.salience, crate::report_gate::Salience::Fyi);
+        let obligation = format!("{OBLIGATION_PREFIX}400");
+        let text = alert_text(&alerts[0], None);
+        reissue(&pool, "owner-dm", &obligation, &report, &text)
+            .await
+            .unwrap();
+        assert!(
+            live_outbox(&pool).await.is_empty(),
+            "the read urgent line is not sent"
+        );
+
+        let group = PendingAlert {
+            item_id: "kakao:g".into(),
+            source: "kakao".into(),
+            source_ref: "500".into(),
+            snippet: "urgent-fixture".into(),
+            room_type: Some("MultiChat".into()),
+            urgent: true,
+            ..Default::default()
+        };
+        let salience = alert_salience(&group, None, &no_rules());
+        assert_eq!(salience, crate::report_gate::Salience::Action);
+        let read = PendingAlert {
+            last_read_log_id: Some("500".into()),
+            ..group
+        };
+        let salience = alert_salience(&read, None, &no_rules());
+        assert_eq!(salience, crate::report_gate::Salience::Fyi);
     }
 }

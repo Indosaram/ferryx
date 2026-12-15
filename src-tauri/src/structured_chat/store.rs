@@ -1383,6 +1383,15 @@ impl StructuredChatStore {
             .cloned()
             .ok_or(StructuredChatError::NotFound)
     }
+
+    /// Whether a turn is starting or running in the session; false for an unknown session.
+    pub async fn turn_in_flight(&self, session_id: &str) -> bool {
+        let Ok(handle) = self.handle(session_id).await else {
+            return false;
+        };
+        let inner = handle.inner.lock().await;
+        inner.active_turn.is_some() || inner.turn_starting
+    }
 }
 
 /// Spawns the provider a session names, with the settings it was created under.

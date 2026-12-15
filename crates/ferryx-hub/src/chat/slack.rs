@@ -47,6 +47,42 @@ fn is_loopback_api(value: &str) -> bool {
     !host.contains('@') && matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
+/// Every Slack, Discord and Telegram transport, and the thread-context reply fetch that hub-voice
+/// also builds, checks its URL here before it sends. Under `cfg(test)` a live platform host (or a
+/// subdomain of one) is refused with `live endpoint in test`, so no test can post with a token the
+/// machine happens to hold; release builds never refuse. Only the host is named in the error: a
+/// Telegram URL carries the token in its path.
+#[cfg(any(
+    feature = "hub-slack",
+    feature = "hub-discord",
+    feature = "hub-voice",
+    feature = "hub-telegram",
+))]
+pub(crate) fn refuse_live_endpoint(url: &str) -> Result<()> {
+    const LIVE_CHAT_HOSTS: [&str; 3] = ["slack.com", "discord.com", "api.telegram.org"];
+    if !cfg!(test) {
+        return Ok(());
+    }
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = host.rsplit_once(':').map_or(host, |(name, port)| {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            name
+        } else {
+            host
+        }
+    });
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if LIVE_CHAT_HOSTS
+        .iter()
+        .any(|live| host == *live || host.ends_with(&format!(".{live}")))
+    {
+        return Err(HubError::message(format!("live endpoint in test: {host}")));
+    }
+    Ok(())
+}
+
 pub fn app_token() -> Option<String> {
     secret_from_env("SLACK_APP_TOKEN")
 }
@@ -310,6 +346,14 @@ pub(crate) async fn apply_frame_routed(
         }
         #[cfg(feature = "hub-slack")]
         if let (Some(turns), Some(payload)) = (turns, frame_value.get("payload")) {
+            // The owner's retry of a turn the hub would not replay is answered from its stored row.
+            if let Some(pool) = pool {
+                if super::turn_approval::handle_retry_click(pool, payload, &turns.allowed_users)
+                    .await
+                {
+                    return Ok(SlackFrame::Ignore);
+                }
+            }
             if super::turn_approval::handle_click(payload, &turns.allowed_users).await {
                 return Ok(SlackFrame::Ignore);
             }
@@ -835,6 +879,8 @@ async fn post_message_posted(
     if bot_token().is_none() {
         return Ok(None);
     }
+    // The voice reply and table images are rendered from this text too, not only the post.
+    let text = &crate::outbound_redact::redact(text);
     let (text, tables) = if blocks.is_none() {
         crate::table_image::transform_markdown_tables(text)
     } else {
@@ -850,6 +896,12 @@ async fn post_message_posted(
     let Some(response) = slack_call("chat.postMessage", body).await? else {
         return Ok(None);
     };
+    if crate::outbound_rate::was_held(&response) {
+        return Ok(Some(super::reply::PostedMessage {
+            channel: session.channel_id.clone(),
+            ts: None,
+        }));
+    }
     let _ = attach_voice_reply(
         &session.channel_id,
         session.thread_id.as_deref(),
@@ -942,6 +994,7 @@ pub async fn upload_external(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        refuse_live_endpoint(upload_url)?;
         let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60));
         if is_loopback_api(upload_url) {
             builder = builder.no_proxy();
@@ -1159,6 +1212,7 @@ async fn slack_form(method: &str, fields: &[(&str, &str)]) -> Result<Value> {
         return Ok(json!({"ok": false}));
     };
     let base = api_base();
+    refuse_live_endpoint(&base)?;
     let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15));
     if is_loopback_api(&base) {
         builder = builder.no_proxy();
@@ -1271,8 +1325,9 @@ async fn slack_call(method: &str, body: Value) -> Result<Option<Value>> {
 #[cfg(feature = "hub-slack")]
 async fn slack_call_checked(
     method: &str,
-    body: Value,
+    mut body: Value,
 ) -> std::result::Result<Option<Value>, CallFailure> {
+    crate::outbound_redact::redact_slack_body(method, &mut body);
     // Every bot post (replies, cron, lane deliveries, outbox chunks, cards, uploads) leaves
     // only the holder; a standby reports nothing sent, so the row stays queued.
     if !crate::holder::is_holder_now() {
@@ -1281,7 +1336,11 @@ async fn slack_call_checked(
     let Some(token) = bot_token() else {
         return Ok(None);
     };
+    if crate::outbound_rate::hold_slack_post(method, &body).await {
+        return Ok(Some(crate::outbound_rate::held_response(&body)));
+    }
     let base = api_base();
+    refuse_live_endpoint(&base).map_err(CallFailure::Definite)?;
     let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15));
     if is_loopback_api(&base) {
         builder = builder.no_proxy();
@@ -1396,6 +1455,7 @@ pub async fn post_chunk(
 pub async fn finish_outbox_post(session: &super::session::SessionKey, text: &str, tables: bool) {
     #[cfg(feature = "hub-slack")]
     {
+        let text = &crate::outbound_redact::redact(text);
         let (text, rendered) = if tables {
             crate::table_image::transform_markdown_tables(text)
         } else {
@@ -1421,8 +1481,20 @@ pub async fn deliver_omo(channel: &str, thread: Option<&str>, text: &str) -> Res
 
 /// omo-gateway's Slack send (`egress::send`): tables become images first, then each
 /// `mrkdwn::render` chunk is posted as is, and the table images follow in the thread.
+/// Every caller answers an owner message, so the outbound rate cap never holds it; `true`
+/// only when a chunk really reached Slack.
 #[cfg(feature = "hub-slack")]
 pub async fn deliver_omo(channel: &str, thread: Option<&str>, text: &str) -> Result<bool> {
+    crate::outbound_rate::keep(deliver_omo_chunks(channel, thread, text)).await
+}
+
+/// [`deliver_omo`] without its exemption from the rate cap: `false` when every chunk was held.
+#[cfg(feature = "hub-slack")]
+pub(crate) async fn deliver_omo_chunks(
+    channel: &str,
+    thread: Option<&str>,
+    text: &str,
+) -> Result<bool> {
     if bot_token().is_none() {
         return Ok(false);
     }
@@ -1433,20 +1505,23 @@ pub async fn deliver_omo(channel: &str, thread: Option<&str>, text: &str) -> Res
         thread.map(str::to_owned),
         "cron",
     );
-    let (text, tables) = crate::table_image::transform_markdown_tables(text);
-    let mut posted = false;
+    let (text, tables) =
+        crate::table_image::transform_markdown_tables(&crate::outbound_redact::redact(text));
+    let mut sent = false;
     for chunk in super::mrkdwn::render(&text) {
         let mut body = json!({ "channel": channel, "text": chunk });
         if let Some(thread) = thread {
             body["thread_ts"] = json!(thread);
         }
-        posted |= slack_method("chat.postMessage", body).await?;
+        if let Some(response) = slack_call("chat.postMessage", body).await? {
+            sent |= !crate::outbound_rate::was_held(&response);
+        }
     }
-    if posted {
+    if sent {
         let _ = attach_voice_reply(channel, thread, thread, &text).await;
         upload_tables(&session, &tables).await?;
     }
-    Ok(posted)
+    Ok(sent)
 }
 
 /// Posts one cron or lane delivery into a Slack channel or thread.
@@ -1899,6 +1974,7 @@ async fn connect_once(
         Err(_) => return Err(HubError::message("slack connections.open timed out")),
         Ok(result) => result?,
     };
+    refuse_live_endpoint(&url)?;
     let socket =
         match tokio::time::timeout(pace.connect_timeout, tokio_tungstenite::connect_async(&url))
             .await
@@ -1916,6 +1992,7 @@ async fn connect_once(
 
 #[cfg(feature = "hub-slack")]
 async fn open_socket_url(credentials: &SocketCredentials, timeout: Duration) -> Result<String> {
+    refuse_live_endpoint(&credentials.api_base)?;
     let mut builder = reqwest::Client::builder()
         .connect_timeout(timeout)
         .timeout(timeout);
@@ -3585,5 +3662,42 @@ mod tests {
             labels.get(&format!("req-{last}")).as_deref(),
             Some(format!("opt-{last}").as_str())
         );
+    }
+
+    #[cfg(any(
+        feature = "hub-slack",
+        feature = "hub-discord",
+        feature = "hub-voice",
+        feature = "hub-telegram",
+    ))]
+    #[test]
+    fn live_endpoint_in_test_names_only_live_chat_hosts() {
+        for live in [
+            "https://slack.com/api",
+            "https://SLACK.com./api/chat.postMessage",
+            "wss://wss-primary.slack.com/link/?ticket=abc",
+            "https://files.slack.com/upload/v1/abc",
+            "http://user@slack.com:443/api",
+            "https://discord.com/api/v10/channels/1/messages",
+            "https://api.telegram.org/bot123:secret-part/getMe",
+        ] {
+            let error = refuse_live_endpoint(live).unwrap_err().to_string();
+            assert!(
+                error.starts_with("live endpoint in test: "),
+                "{live}: {error}"
+            );
+            assert!(
+                !error.contains("secret-part"),
+                "the token in a URL path is never named"
+            );
+        }
+        for stand_in in [
+            "http://127.0.0.1:4100/api",
+            "http://localhost:9/api",
+            "https://notslack.com/api",
+            "https://slack.com.example.test/api",
+        ] {
+            assert!(refuse_live_endpoint(stand_in).is_ok(), "{stand_in}");
+        }
     }
 }

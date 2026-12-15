@@ -12,6 +12,9 @@ use crate::error::Result;
 
 pub const DEFAULT_NOTIFY_AFTER: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_QUIET_HOURS: (u32, u32) = (0, 8);
+/// Headline prefix of a bare turn end: a turn ending is not verified work, so it never carries
+/// the done check mark.
+pub const TURN_ENDED_PREFIX: &str = "⏹ ";
 
 /// Which owner-facing notices are posted to Slack or Discord.
 ///
@@ -384,13 +387,15 @@ impl Watcher {
 fn session_notices(obs: &Observation, was_streaming: Option<bool>) -> Vec<Notice> {
     let mut notices = Vec::new();
     let shown = format!("{}:{}", obs.machine, short_id(&obs.session_id));
+    // The pane's last answer is quoted to the owner; agent scaffolding never rides along.
+    let last_assistant = crate::outbound_redact::strip_scaffolding(&obs.last_assistant);
     if obs.blocking_question && obs.question.is_none() {
         notices.push(Notice {
             dedupe_key: format!("b:{}:{}", obs.target, obs.message_count),
             target: obs.target.clone(),
             kind: "blocked".into(),
             text: {
-                let context = compact(&obs.last_assistant.replace(['\n', '\r'], " "), 220);
+                let context = compact(&last_assistant.replace(['\n', '\r'], " "), 220);
                 let context = context.trim();
                 if context.is_empty() {
                     format!(
@@ -429,13 +434,13 @@ fn session_notices(obs: &Observation, was_streaming: Option<bool>) -> Vec<Notice
                 "c",
                 "completion",
                 format!(
-                    "✅ {} · {} turn complete (`{shown}`)",
+                    "{TURN_ENDED_PREFIX}{} · {} turn ended (`{shown}`)",
                     obs.machine, obs.name
                 ),
             )
         };
         let mut text = headline;
-        let excerpt = compact(&obs.last_assistant.replace(['\n', '\r'], " "), 300);
+        let excerpt = compact(&last_assistant.replace(['\n', '\r'], " "), 300);
         let excerpt = excerpt.trim();
         if !excerpt.is_empty() {
             text.push_str("\n↳ ");
@@ -562,6 +567,31 @@ mod tests {
         assert!(notice
             .text
             .starts_with("⛔ host-a · agent: waiting on input"));
+    }
+
+    #[test]
+    fn strip_scaffolding_keeps_banners_out_of_completion_excerpts() {
+        let mut done = question(false);
+        done.question = None;
+        done.last_assistant =
+            "ULTRAWORK MODE ENABLED!\n\nAsk: x - wanted: y.\nFor you: tests pass.\nNow: none.\nNext: none.".into();
+        let notices = session_notices(&done, Some(true));
+        let completion = notices
+            .iter()
+            .find(|notice| notice.kind == "completion")
+            .unwrap();
+        assert!(
+            completion.text.ends_with("\n↳ tests pass."),
+            "{}",
+            completion.text
+        );
+        done.last_assistant = "I read this as a check.\n[SILENT]".into();
+        let notices = session_notices(&done, Some(true));
+        let completion = notices
+            .iter()
+            .find(|notice| notice.kind == "completion")
+            .unwrap();
+        assert!(!completion.text.contains('↳'), "{}", completion.text);
     }
 
     #[tokio::test]
@@ -757,6 +787,55 @@ mod tests {
             Some(NotifyMode::Actionable)
         );
         assert!(NotifyMode::parse("verbose").is_none());
+    }
+
+    /// Regression guard for the 2026-10-23..24 flood (197 `local · <title> turn complete` posts):
+    /// if the default mode is ever flipped to `All`, or `completion` joins the posted kinds, the
+    /// plain turn end reaches the owner again and this fails.
+    #[test]
+    fn flipping_the_default_notify_mode_would_post_turn_complete_floods() {
+        let mode = NotifyPolicy::default().mode;
+        assert_eq!(mode, NotifyMode::Actionable);
+        let mut ended = question(true);
+        ended.machine = "local".into();
+        ended.name = "hub slack reliability".into();
+        ended.question = None;
+        ended.streaming = false;
+        ended.last_assistant =
+            "Ask: rerun the digest - wanted: a short list.\nFor you: 3 items left.\nNow: none.\nNext: none.".into();
+        let notices = session_notices(&ended, Some(true));
+        let kinds: Vec<&str> = notices.iter().map(|notice| notice.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["completion"]);
+        assert!(!owner_post(mode, "completion"));
+        assert!(!owner_actionable("completion"));
+        // Only a task the owner started from chat comes back to him, as its own result kind.
+        assert!(owner_post(mode, "origin_result"));
+        assert!(!owner_actionable("origin_result"));
+        // A failed turn still reaches the owner channels.
+        ended.failed = true;
+        let failed = session_notices(&ended, Some(true));
+        assert_eq!(failed.len(), 1);
+        assert!(owner_post(mode, &failed[0].kind));
+    }
+
+    /// The 10-27 handoff template never rides along in a quoted excerpt: only the `For you`
+    /// report is kept and the `Ask:` / `Now:` / `Next:` labels are gone.
+    #[test]
+    fn the_handoff_template_is_stripped_from_notice_excerpts() {
+        let mut blocked = question(false);
+        blocked.question = None;
+        blocked.blocking_question = true;
+        blocked.last_assistant =
+            "**Ask:** digest - wanted: short list. **For you:** 승인 필요. **Now:** wait. **Next:** none.".into();
+        let notices = session_notices(&blocked, None);
+        let notice = notices
+            .iter()
+            .find(|notice| notice.kind == "blocked")
+            .unwrap();
+        assert!(notice.text.ends_with("\n↳ 승인 필요."), "{}", notice.text);
+        for label in ["Ask:", "Now:", "Next:", "For you:"] {
+            assert!(!notice.text.contains(label), "{label}: {}", notice.text);
+        }
     }
 
     #[test]

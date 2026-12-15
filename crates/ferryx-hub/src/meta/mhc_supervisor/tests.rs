@@ -3288,6 +3288,44 @@ fn a_recommend_option_call_is_parsed_and_validated() {
     }
 }
 
+/// Hub-slack-reliability todo 23: `apply_directive` is a typed work action carrying the owner's
+/// words and an optional typed effect; an unknown effect or a stray field is refused.
+#[test]
+fn an_apply_directive_call_is_parsed_and_its_effect_validated() {
+    use crate::owner_directives::DirectiveEffect;
+    assert_eq!(
+        session_call("apply_directive", json!({"text": "메일 알림 꺼"})),
+        WorkToolCall::Directive {
+            text: "메일 알림 꺼".into(),
+            effect: None
+        }
+    );
+    let patched = session_call(
+        "apply_directive",
+        json!({"text": "digest는 3개만", "effect": {"kind": "job_config", "jobId": "digest",
+            "patch": {"limit": 3}}}),
+    );
+    let WorkToolCall::Directive {
+        effect: Some(DirectiveEffect::JobConfig { job_id, patch }),
+        ..
+    } = patched
+    else {
+        panic!("{patched:?}");
+    };
+    assert_eq!(job_id, "digest");
+    assert_eq!(patch.get("limit"), Some(&json!(3)));
+    for payload in [
+        json!({"text": " "}),
+        json!({"effect": {"kind": "mute_source", "sources": ["mail"]}}),
+        json!({"text": "x", "effect": {"kind": "login_method", "site": "kmong", "method": "pw"}}),
+        json!({"text": "x", "memory": true}),
+    ] {
+        let rejection =
+            parse_work_call(&json!({"action": "apply_directive", "payload": payload})).unwrap_err();
+        assert_eq!(rejection.code, "SUPERVISOR_WORK_INVALID", "{payload}");
+    }
+}
+
 /// Plan todo 15 review: the contract the sessions read matches what the launched engine can do.
 /// The pinned engine advertises the capability and gets the follow-up rule at its handshake,
 /// before the first session opens; an older engine without it (no tool that sends `correct`)

@@ -1,5 +1,6 @@
 pub mod account_grants;
 pub mod account_protocol;
+pub mod activity_lease;
 pub mod apns;
 pub mod approval_receipts;
 pub mod attach_client;
@@ -24,6 +25,7 @@ pub mod discovery;
 pub mod endpoint_hints;
 pub mod exec_api;
 pub(crate) mod filesystem;
+pub mod headless_browser_backend;
 pub mod input_ack;
 pub mod local_hostname;
 pub mod machine_agent_state;

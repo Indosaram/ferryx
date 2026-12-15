@@ -366,7 +366,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::supervisor::app_work::{project_of_hints, resolve_project};
+    use crate::supervisor::app_work::{project_of_hints, resolve_project, TurnContext};
     use crate::supervisor::ensure_identity;
 
     const OWNER: &str = "desktop:owner";
@@ -446,9 +446,7 @@ mod tests {
             &supervisor_id,
             "yakugaku에서 X 해줘",
             "",
-            &[],
-            None,
-            false,
+            &TurnContext::default(),
         )
         .await
         .unwrap()
@@ -468,9 +466,7 @@ mod tests {
             &supervisor_id,
             "yakugaku 테스트 돌려줘",
             "",
-            &[],
-            None,
-            false,
+            &TurnContext::default(),
         )
         .await
         .unwrap()
@@ -701,9 +697,15 @@ mod tests {
         repo(&base.join("a").join("app"), None);
         repo(&base.join("b").join("app"), None);
         let (pool, supervisor_id) = supervisor(vec![base.clone()]).await;
-        let resolved = resolve_project(&pool, &supervisor_id, "fix app", "", &[], None, false)
-            .await
-            .unwrap();
+        let resolved = resolve_project(
+            &pool,
+            &supervisor_id,
+            "fix app",
+            "",
+            &TurnContext::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(resolved, None);
         assert!(projects(&pool).await.is_empty(), "nothing is registered");
         let _ = std::fs::remove_dir_all(&base);
@@ -731,9 +733,7 @@ mod tests {
             &supervisor_id,
             "ferryx에서 고쳐줘",
             "",
-            &[],
-            None,
-            false,
+            &TurnContext::default(),
         )
         .await
         .unwrap()
@@ -773,9 +773,7 @@ mod tests {
             &supervisor_id,
             "ferryx에서 고쳐줘",
             "",
-            &[],
-            None,
-            false,
+            &TurnContext::default(),
         )
         .await
         .unwrap();

@@ -15,11 +15,12 @@ use crate::supervisor::admission::{
 use crate::supervisor::dispatcher::{
     DispatchResult, Dispatcher, LAUNCH_FAILED_CONFIG, LEGACY_WORKSPACE_LAUNCH_FAILURE,
 };
-use crate::supervisor::goal_report::retry_key;
+use crate::supervisor::goal_report::{report_key, retry_key, setup_wait_key};
+use crate::supervisor::obligations::{holding_line, GoalProgress, OwnerLanguage};
 use crate::supervisor::{
-    auto_retry_count, bind_project_host, config_failures_due, create_project, ensure_identity,
-    goal_of, requeue_after_launch_failure, transition_goal, ChannelProvider, RunState,
-    SupervisorError, AUTO_RETRY_LIMIT,
+    auto_retry_count, bind_project_host, config_failures_due, create_project, current_launch_hold,
+    ensure_identity, goal_of, launch_hold, requeue_after_launch_failure, transition_goal,
+    ChannelProvider, LaunchHold, RunState, SupervisorError, AUTO_RETRY_LIMIT,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -173,6 +174,187 @@ async fn ready_dispatches(pool: &SqlitePool, goal_id: &str) -> i64 {
 
 async fn run_state(pool: &SqlitePool, goal_id: &str) -> RunState {
     goal_of(pool, goal_id).await.unwrap().unwrap().run_state
+}
+
+/// The owner's report of `goal_id`'s current degraded settle (an unbound Slack request reports
+/// in the app transcript): the one waiting on setup when `setup`, else the failure; `None`
+/// when it was not written. Also the goal's held detail.
+async fn degraded_report(
+    pool: &SqlitePool,
+    goal_id: &str,
+    setup: bool,
+) -> (Option<String>, String) {
+    let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
+    assert_eq!(goal.run_state, RunState::Degraded);
+    let key = if setup {
+        setup_wait_key(goal_id, goal.revision)
+    } else {
+        report_key(goal_id, goal.revision, RunState::Degraded)
+    };
+    let report =
+        sqlx::query_scalar("SELECT text FROM supervisor_app_transcript WHERE request_id = ?")
+            .bind(key)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+    (report, goal.state_detail.unwrap_or_default())
+}
+
+/// What the owner's holding line says about a held goal.
+async fn holding_of(pool: &SqlitePool, goal_id: &str, detail: &str) -> String {
+    let goal = GoalProgress {
+        title: "Write result.txt".into(),
+        run_state: RunState::Degraded.as_str().into(),
+        hold: current_launch_hold(pool, goal_id, detail).await.unwrap(),
+    };
+    holding_line(OwnerLanguage::Korean, "running", Some(&goal))
+}
+
+#[tokio::test]
+async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
+    let pool = owner_pool().await;
+    let goal_id = admit(&pool, "m-1").await;
+    let dispatcher = dispatcher(
+        &pool,
+        Arc::new(RecordingControl::observing()),
+        refusing_launcher(),
+    );
+    fail_for_config(&dispatcher).await;
+    let (report, detail) = degraded_report(&pool, &goal_id, true).await;
+    let report = report.expect("the setup wait is reported");
+    assert!(
+        report.starts_with("⏸ 설정 대기: Write result.txt\n"),
+        "{report}"
+    );
+    assert!(report.contains("자동으로 다시 시도"), "{report}");
+    assert!(!report.starts_with("failed"), "{report}");
+    let hold = launch_hold(&detail).expect("a launch hold");
+    assert!(
+        matches!(
+            &hold,
+            LaunchHold::Setup(reason) if reason.ends_with("no coding agent is installed")
+        ),
+        "{hold:?}"
+    );
+    let line = holding_of(&pool, &goal_id, &detail).await;
+    assert!(line.contains("⏸ 설정 대기: "), "{line}");
+    assert!(
+        !line.contains("진행"),
+        "a held launch is never shown running: {line}"
+    );
+
+    // The retry semantics are unchanged: the sweep retries it until the limit, and only the hold
+    // left with no retry is reported as failed.
+    for attempt in 1..=AUTO_RETRY_LIMIT {
+        assert_eq!(
+            dispatcher.retry_config_failures().await.len(),
+            1,
+            "attempt {attempt}"
+        );
+        assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
+        fail_for_config(&dispatcher).await;
+        let (failure, _) = degraded_report(&pool, &goal_id, false).await;
+        if attempt < AUTO_RETRY_LIMIT {
+            assert_eq!(
+                failure, None,
+                "attempt {attempt}: retries are left, nothing failed yet"
+            );
+        } else {
+            let failure = failure.expect("the last failed retry is reported");
+            assert!(
+                failure.starts_with("failed: Write result.txt\n"),
+                "{failure}"
+            );
+            assert!(failure.contains("Tell me to retry"), "{failure}");
+        }
+        backdate_last_retry(&pool, &goal_id).await;
+    }
+    assert!(dispatcher.retry_config_failures().await.is_empty());
+    // With no retry left, the holding line says failed too, as the report does.
+    let (_, detail) = degraded_report(&pool, &goal_id, false).await;
+    let line = holding_of(&pool, &goal_id, &detail).await;
+    let failed = crate::lanes::threads::ThreadStatus::Failed.prefix();
+    assert!(line.contains(failed), "{line}");
+    assert!(
+        !line.contains(crate::lanes::threads::ThreadStatus::Waiting.prefix()),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_launch_failure_is_shown_failed_and_is_not_retried() {
+    let pool = owner_pool().await;
+    let goal_id = admit(&pool, "m-1").await;
+    let dispatcher = dispatcher(
+        &pool,
+        Arc::new(RecordingControl::observing()),
+        Arc::new(FixedLauncher::without_agent(
+            PANE,
+            "the agent pane crashed while starting",
+        )),
+    );
+    let results = dispatcher.drain().await;
+    assert!(
+        matches!(
+            &results[..],
+            [DispatchResult::Held { state: RunState::Degraded, detail, .. }]
+                if detail == "LAUNCH_FAILED: the agent pane crashed while starting"
+        ),
+        "{results:?}"
+    );
+    let (report, detail) = degraded_report(&pool, &goal_id, false).await;
+    let report = report.expect("the failure is reported");
+    assert!(report.starts_with("failed: Write result.txt\n"), "{report}");
+    assert_eq!(
+        degraded_report(&pool, &goal_id, true).await.0,
+        None,
+        "never as waiting on setup"
+    );
+    assert_eq!(
+        launch_hold(&detail),
+        Some(LaunchHold::Failed(
+            "the agent pane crashed while starting".into()
+        ))
+    );
+    assert_eq!(
+        holding_of(&pool, &goal_id, &detail).await,
+        "'Write result.txt' 작업: ⛔ 실행 실패: the agent pane crashed while starting"
+    );
+    assert!(dispatcher.retry_config_failures().await.is_empty());
+    assert_eq!(run_state(&pool, &goal_id).await, RunState::Degraded);
+}
+
+#[test]
+fn only_launch_failures_are_launch_holds() {
+    assert_eq!(
+        launch_hold("LAUNCH_FAILED_CONFIG: on host h: disk is low\nmore"),
+        Some(LaunchHold::Setup("on host h: disk is low".into()))
+    );
+    assert_eq!(
+        launch_hold(LEGACY_WORKSPACE_LAUNCH_FAILURE),
+        Some(LaunchHold::Setup(
+            "FERRYX_HUB_WORKSPACE is required before the hub can launch a pane".into()
+        ))
+    );
+    assert_eq!(
+        launch_hold("LAUNCH_FAILED: lane sv-x is missing"),
+        Some(LaunchHold::Failed("lane sv-x is missing".into()))
+    );
+    for other in [
+        "VERIFIER_FAILED: verify.sh exited 1",
+        "LAUNCH_FAILED_CONFIGURED: not the code",
+        "",
+    ] {
+        assert_eq!(launch_hold(other), None, "{other}");
+    }
+    assert_eq!(
+        LaunchHold::Setup("disk is low".into()).owner_line(),
+        "⏸ 설정 대기: disk is low"
+    );
+    assert_eq!(
+        LaunchHold::Failed("lane sv-x is missing".into()).owner_line_in(false),
+        "⛔ launch failed: lane sv-x is missing"
+    );
 }
 
 #[tokio::test]

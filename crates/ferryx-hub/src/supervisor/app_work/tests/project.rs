@@ -473,6 +473,243 @@ async fn only_a_project_question_arms_the_next_answer() {
     assert_eq!(asked_project(&pool).await, None);
 }
 
+/// One owner message of the app conversation, for the todo 21 tests.
+fn t21_turn(request_id: &str, text: &str) -> AppTurnGuard {
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    AppTurnGuard::begin(runtime.turns(), request_id, text)
+}
+
+fn t21_tools(pool: &SqlitePool) -> AppWorkTools {
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    AppWorkTools::new(pool.clone(), runtime)
+}
+
+/// The model's submit in the turn of `request_id` answering `text`.
+async fn t21_submit(tools: &AppWorkTools, request_id: &str, text: &str) -> Value {
+    let turn = t21_turn(request_id, text);
+    tools
+        .handle(app(Some(turn.token()), submit()))
+        .await
+        .unwrap()
+}
+
+/// Todo 21: a reply to the project question with a typo of exactly one project's name
+/// (`feryx`) answers it; the hub read the typo, so the reply names the project. An everyday
+/// reply (`done`, one edit from no name here but close to short ones) is never a typo.
+#[tokio::test]
+async fn a_typo_of_one_project_name_answers_the_question() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let tools = t21_tools(&pool);
+    let outcome = t21_submit(&tools, "req-t21-1", "고쳐줘").await;
+    assert_eq!(outcome["missing"], "project");
+
+    let admitted = t21_submit(&tools, "req-t21-2", "feryx").await;
+    assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+    let (project_id, _) = goal_target(&pool).await;
+    assert_eq!(project_id, project_id_of(&projects, "ferryx"));
+    let acknowledgment = admitted["acknowledgment"].as_str().unwrap();
+    assert!(
+        acknowledgment.starts_with("프로젝트: ferryx로 진행\n"),
+        "{acknowledgment}"
+    );
+    use crate::supervisor::questions::names_closely;
+    for reply in ["done", "fine", "yes", "ok"] {
+        assert!(!names_closely(reply, "pane"), "{reply}");
+        assert!(!names_closely(reply, "dome"), "{reply}");
+    }
+    // A four-letter name takes one typo only.
+    assert!(!names_closely("pnae", "pane"));
+    assert!(names_closely("panes", "pane"));
+}
+
+/// Todo 21: a bare option number answers the open project question with that option, and the
+/// question is answered.
+#[tokio::test]
+async fn an_option_number_answers_the_question_with_that_option() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let tools = t21_tools(&pool);
+    let outcome = t21_submit(&tools, "req-t21-3", "고쳐줘").await;
+    assert_eq!(outcome["missing"], "project");
+    let detail = outcome["detail"].as_str().unwrap();
+    assert!(detail.contains("2. other"), "{detail}");
+
+    let admitted = t21_submit(&tools, "req-t21-4", "2").await;
+    assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+    let (project_id, _) = goal_target(&pool).await;
+    assert_eq!(project_id, project_id_of(&projects, "other"));
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM supervisor_questions WHERE missing = 'project' AND status = 'open'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 0, "the number answered the question");
+}
+
+/// Todo 21: a reply naming two projects is refused and asked again with numbered options.
+#[tokio::test]
+async fn an_ambiguous_reply_is_asked_again_with_numbered_options() {
+    let pool = many_project_pool().await;
+    let tools = t21_tools(&pool);
+    t21_submit(&tools, "req-t21-5", "고쳐줘").await;
+
+    let outcome = t21_submit(&tools, "req-t21-6", "ferryx pane").await;
+    assert_eq!(outcome["outcome"], "needs_choice", "{outcome}");
+    assert_eq!(outcome["missing"], "project");
+    let detail = outcome["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("1. ferryx") && detail.contains("2. pane"),
+        "{detail}"
+    );
+    assert_eq!(goals(&pool).await, 0);
+}
+
+/// Todo 21: while a question is pending, a reply that contains exactly one project name of four
+/// or more characters inside a longer word resolves it, and the reply names the chosen project.
+#[tokio::test]
+async fn a_pending_answer_containing_one_name_is_inferred_and_announced() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let tools = t21_tools(&pool);
+    t21_submit(&tools, "req-t21-7", "고쳐줘").await;
+
+    let admitted = t21_submit(&tools, "req-t21-8", "ferryxhub").await;
+    assert_eq!(admitted["outcome"], "admitted", "{admitted}");
+    let (project_id, _) = goal_target(&pool).await;
+    assert_eq!(project_id, project_id_of(&projects, "ferryx"));
+    let acknowledgment = admitted["acknowledgment"].as_str().unwrap();
+    assert!(
+        acknowledgment.starts_with("프로젝트: ferryx로 진행\n"),
+        "{acknowledgment}"
+    );
+}
+
+/// Todo 21: a thread whose lane belongs to a goal names that goal's project, without asking;
+/// another thread names none.
+#[tokio::test]
+async fn a_thread_bound_to_a_lane_names_its_project() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let tools = t21_tools(&pool);
+    t21_submit(&tools, "req-t21-9", "fix the pane README").await;
+    let lane_key: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let thread = crate::lanes::threads::thread_ref("D1", "1700.000001");
+    crate::lanes::threads::remember_thread_ref(&pool, &lane_key, &thread)
+        .await
+        .unwrap();
+    let supervisor_id = crate::supervisor::identity_of(&pool, OWNER)
+        .await
+        .unwrap()
+        .unwrap()
+        .supervisor_id;
+
+    let bound = TurnContext {
+        thread: Some(("D1", "1700.000001")),
+        ..TurnContext::default()
+    };
+    let resolved = resolve_project(&pool, &supervisor_id, "고쳐줘", "", &bound)
+        .await
+        .unwrap()
+        .expect("the thread names the project");
+    assert_eq!(resolved.project_id, project_id_of(&projects, "pane"));
+    assert!(resolved.inferred);
+
+    let other = TurnContext {
+        thread: Some(("D1", "1800.000001")),
+        ..TurnContext::default()
+    };
+    let unbound = resolve_project(&pool, &supervisor_id, "고쳐줘", "", &other)
+        .await
+        .unwrap();
+    assert_eq!(unbound, None);
+}
+
+/// Todo 21: with one registered project, a request naming none goes to it and the reply says
+/// so; a destructive or external request asks the owner to confirm it first, and his number
+/// admits it.
+#[tokio::test]
+async fn the_only_project_is_announced_and_confirmed_before_a_destructive_request() {
+    let pool = owner_pool().await;
+    let tools = t21_tools(&pool);
+    let admitted = t21_submit(&tools, "req-t21-10", WORK).await;
+    let acknowledgment = admitted["acknowledgment"].as_str().unwrap();
+    assert!(
+        acknowledgment.starts_with("프로젝트: ferryx로 진행\n"),
+        "{acknowledgment}"
+    );
+    assert_eq!(goals(&pool).await, 1);
+
+    let outcome = t21_submit(&tools, "req-t21-11", "npm publish 해줘").await;
+    assert_eq!(outcome["outcome"], "needs_choice", "{outcome}");
+    assert_eq!(outcome["missing"], "project");
+    let detail = outcome["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("publish") && detail.contains("1. ferryx"),
+        "{detail}"
+    );
+    assert_eq!(goals(&pool).await, 1, "nothing ran before confirming");
+
+    let confirmed = t21_submit(&tools, "req-t21-12", "1").await;
+    let state = confirmed["outcome"].as_str().unwrap_or_default();
+    assert!(["admitted", "awaiting_owner"].contains(&state), "{state}");
+    assert_eq!(goals(&pool).await, 2);
+}
+
+/// Todo 21 (verify attempt 2): with several projects, a destructive request on a project
+/// inferred from part of the answer lists that project as option 1, recommended, and `네`
+/// confirms it.
+#[tokio::test]
+async fn a_destructive_request_confirms_the_inferred_project_as_option_one() {
+    let pool = many_project_pool().await;
+    let projects = projects(&pool).await;
+    let tools = t21_tools(&pool);
+    t21_submit(&tools, "req-t21-20", "고쳐줘").await;
+
+    let outcome = t21_submit(&tools, "req-t21-21", "npm publish panehub").await;
+    assert_eq!(outcome["outcome"], "needs_choice", "{outcome}");
+    let detail = outcome["detail"].as_str().unwrap();
+    assert!(detail.contains("1. pane"), "{detail}");
+    assert!(detail.contains("(recommended)"), "{detail}");
+    assert_eq!(goals(&pool).await, 0);
+
+    let confirmed = t21_submit(&tools, "req-t21-22", "네").await;
+    assert_eq!(confirmed["outcome"], "admitted", "{confirmed}");
+    let (project_id, _) = goal_target(&pool).await;
+    assert_eq!(project_id, project_id_of(&projects, "pane"));
+}
+
+/// Todo 21 (verify attempt 2): a mentioned session decides the project, so a number in the
+/// same message does not answer (and close) the pending question.
+#[tokio::test]
+async fn a_mention_leaves_the_pending_question_open() {
+    let pool = many_project_pool().await;
+    let mention = SessionRef::new("host-a", "pty-1");
+    let tools = tools_with_fleet(
+        &pool,
+        fleet_with(mention.clone(), "host-a", "/home/owner/code/other"),
+    );
+    t21_submit(&tools, "req-t21-23", "고쳐줘").await;
+
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let turn = AppTurnGuard::begin_with_mentions(runtime.turns(), "req-t21-m", "2", vec![mention]);
+    tools
+        .handle(app(Some(turn.token()), submit()))
+        .await
+        .unwrap();
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM supervisor_questions WHERE missing = 'project' AND status = 'open'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 1, "the mention outranked the number");
+}
+
 #[tokio::test]
 async fn router_keeps_app_calls_with_the_app_handler() {
     use crate::meta::mhc_supervisor::{WorkScopeKind, WorkToolRouter};
@@ -545,7 +782,7 @@ async fn binding_beats_conflicting_model_hint() {
     .unwrap();
     work.project_id = Some(project_id_of(&projects, "ferryx").to_owned());
 
-    let resolved = resolve_for_turn(
+    let (resolved, inferred) = resolve_for_turn(
         &pool,
         crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
         &APP_TURNS,
@@ -560,6 +797,7 @@ async fn binding_beats_conflicting_model_hint() {
 
     assert_eq!(resolved.project_id.as_deref(), Some(pane_id.as_str()));
     assert_eq!(resolved.host_id.as_deref(), Some("host-a"));
+    assert!(!inferred, "the owner's binding chose the project");
 }
 
 /// Symlink-escaping session cwd is ignored and does not attribute to the project.

@@ -433,8 +433,8 @@ async fn admit(
                 |_, _| async { Ok(None) },
             )
             .await?;
-            let class: String =
-                sqlx::query_scalar("SELECT class FROM inbox_decisions WHERE item_id=?")
+            let (class, urgent): (String, bool) =
+                sqlx::query_as("SELECT class, urgent FROM inbox_decisions WHERE item_id=?")
                     .bind(&item_id)
                     .fetch_one(&inbox)
                     .await?;
@@ -457,6 +457,7 @@ async fn admit(
                         link,
                         room_type,
                         last_read_log_id: None,
+                        urgent,
                     },
                     None,
                     &ferryx_hub::inbox_prefilter::PrefilterRules::from_home(),

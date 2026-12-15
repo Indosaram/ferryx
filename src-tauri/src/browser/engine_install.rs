@@ -272,7 +272,8 @@ pub fn mark_inactive(status: EngineStatus, inactive: Option<Inactive>) -> Engine
     }
 }
 
-fn dir_version(dir: &Path) -> String {
+/// The engine version in `dir`'s name (`156.2.0-ferryx.2_0123456789ab` -> `156.2.0-ferryx.2`).
+pub fn dir_version(dir: &Path) -> String {
     let name = dir
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -280,19 +281,23 @@ fn dir_version(dir: &Path) -> String {
     version_of(&name).to_string()
 }
 
-/// Installed engine versions that predate off-screen tabs on this OS: they ignore
-/// `--ferryx-osr`. Linux engines paint off screen since ferryx.2 (native Wayland), macOS and
-/// Windows engines since ferryx.3 (headless).
-#[cfg(target_os = "linux")]
-const PRE_OFFSCREEN_ENGINE_VERSIONS: &[&str] = &["156.2.0-ferryx.1"];
-#[cfg(not(target_os = "linux"))]
-const PRE_OFFSCREEN_ENGINE_VERSIONS: &[&str] = &["156.2.0-ferryx.1", "156.2.0-ferryx.2"];
+/// The first engine version that paints tabs off screen, on every OS. The published
+/// `156.2.0-ferryx.2` archives predate `engine/osr.rs` on all three platforms: their Linux
+/// `ferryx_engine` holds no `ferryx-osr` switch nor `osr-buffer`/`osr-frame` lines, so it
+/// ignores `--ferryx-osr`, opens an X11 window (and exits without an X server), and never
+/// paints a frame Ferryx could read.
+pub const FIRST_OFFSCREEN_VERSION: &str = "156.2.0-ferryx.3";
+
+/// Whether engine `version` paints its tabs off screen. A dev engine (no version in its
+/// directory name) is taken to be current.
+pub fn version_supports_offscreen(version: &str) -> bool {
+    !["156.2.0-ferryx.1", "156.2.0-ferryx.2"].contains(&version)
+}
 
 /// Whether the engine in `engine_dir` can paint its tabs off screen (a native Wayland session,
 /// or a headless engine on any OS).
-/// A dev engine (`FERRYX_CEF_ENGINE_DIR`, no version in its name) is taken to be current.
 pub fn supports_offscreen(engine_dir: &Path) -> bool {
-    !PRE_OFFSCREEN_ENGINE_VERSIONS.contains(&dir_version(engine_dir).as_str())
+    version_supports_offscreen(&dir_version(engine_dir))
 }
 
 /// `156.2.0-ferryx.1_0123456789ab` -> `156.2.0-ferryx.1`; a pre-pointer dir is just the version.
@@ -926,6 +931,69 @@ pub async fn download(
     })
 }
 
+/// Downloads and installs the published engine for this platform, keeping the engine it
+/// replaces for rollback: one install at a time, an interrupted install's leftovers cleaned
+/// first, the verified archive unpacked and made active, and its download removed.
+/// `on_progress` hears (received, total) archive bytes whenever the download moved by at least
+/// 1%, and when it is complete. Returns the new engine's directory.
+pub async fn install_published(
+    data_dir: &Path,
+    executable: &'static str,
+    on_progress: &mut (dyn FnMut(u64, u64) + Send),
+) -> Result<PathBuf, InstallError> {
+    let guard = InstallGuard::acquire()?;
+    let client =
+        http_client(CONNECT_TIMEOUT, READ_TIMEOUT).map_err(|error| InstallError::Network {
+            detail: error.to_string(),
+        })?;
+    let cleanup_dir = data_dir.to_path_buf();
+    blocking(move || {
+        clean_leftovers(&cleanup_dir);
+        Ok(())
+    })
+    .await?;
+    let mut last_percent: Option<u64> = None;
+    let mut throttled = |received: u64, total: u64| {
+        let percent = received
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(100);
+        if last_percent.is_some_and(|last| percent <= last) && received < total {
+            return;
+        }
+        last_percent = Some(percent);
+        on_progress(received, total);
+    };
+    let downloaded = download(&client, data_dir, &mut throttled).await?;
+    let data_dir = data_dir.to_path_buf();
+    blocking(move || {
+        let _guard = guard;
+        let installed = install_archive(
+            &downloaded.path,
+            &data_dir,
+            &downloaded.version,
+            &downloaded.sha256,
+            executable,
+        );
+        if let Err(error) = std::fs::remove_file(&downloaded.path) {
+            tracing::warn!(path = %downloaded.path.display(), "could not remove the engine download: {error}");
+        }
+        installed
+    })
+    .await
+}
+
+/// Runs disk work of an install off the async workers.
+async fn blocking<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, InstallError> + Send + 'static,
+) -> Result<T, InstallError> {
+    crate::ipc::run_blocking(move || Ok(operation()))
+        .await
+        .map_err(|error| InstallError::Io {
+            detail: error.message,
+        })?
+}
+
 /// Why a tab that should have used Chromium opened in the system webview instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1153,19 +1221,24 @@ mod tests {
         assert!(!supports_offscreen(Path::new(
             "/data/browser-engine/156.2.0-ferryx.1"
         )));
-        // ferryx.2 paints off screen on Linux only; ferryx.3 everywhere.
-        assert_eq!(
-            supports_offscreen(Path::new(
-                "/data/browser-engine/156.2.0-ferryx.2_0123456789ab"
-            )),
-            cfg!(target_os = "linux")
-        );
+        // The published ferryx.2 predates off-screen tabs on every OS; ferryx.3 paints them.
+        assert!(!supports_offscreen(Path::new(
+            "/data/browser-engine/156.2.0-ferryx.2_0123456789ab"
+        )));
         assert!(supports_offscreen(Path::new(
             "/data/browser-engine/156.2.0-ferryx.3_0123456789ab"
         )));
         assert!(supports_offscreen(Path::new(
             "/home/dev/ferryx/target/engine"
         )));
+    }
+
+    #[test]
+    fn every_os_needs_ferryx_3_for_off_screen_tabs() {
+        assert!(!version_supports_offscreen("156.2.0-ferryx.1"));
+        assert!(!version_supports_offscreen("156.2.0-ferryx.2"));
+        assert!(version_supports_offscreen("156.2.0-ferryx.3"));
+        assert!(version_supports_offscreen(FIRST_OFFSCREEN_VERSION));
     }
 
     #[test]

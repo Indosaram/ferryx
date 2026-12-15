@@ -48,6 +48,12 @@ impl SystemAwakeGuard {
         }
         Self(())
     }
+
+    /// Whether an OS assertion currently backs the live guards. False after a failed first
+    /// acquisition, which is retried only once every guard has dropped. Blocks like `acquire`.
+    pub fn is_effective(&self) -> bool {
+        holders().native.is_some()
+    }
 }
 
 impl Drop for SystemAwakeGuard {
@@ -518,7 +524,7 @@ mod unsupported {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
@@ -699,7 +705,7 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    fn os_listing() -> String {
+    pub(crate) fn os_listing() -> String {
         #[cfg(target_os = "macos")]
         let (program, args) = ("pmset", &["-g", "assertions"][..]);
         #[cfg(target_os = "linux")]

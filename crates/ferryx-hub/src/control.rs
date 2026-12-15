@@ -133,6 +133,8 @@ pub async fn mark_stopped(pool: &sqlx::SqlitePool) -> Result<()> {
     )
     .execute(pool)
     .await?;
+    // The next start's self-check compares its job count with this one.
+    crate::readiness::record_job_count(pool).await?;
     Ok(())
 }
 
@@ -476,6 +478,13 @@ impl LiveLease {
         self.role == LeaseRole::Standby
     }
 
+    /// The holder a standby knows by name: its label, else its machine id.
+    pub fn known_holder(&self) -> Option<String> {
+        self.holder_label
+            .clone()
+            .or_else(|| self.holder_machine_id.clone())
+    }
+
     /// The plain-text hint `hub status` prints on standby, naming the holder.
     fn status_hint(&self) -> Option<String> {
         if !self.standby() {
@@ -626,6 +635,14 @@ pub async fn status_report_with(
             problems.push(format!("inbox watcher {source} {status}"));
         }
     }
+    // A standby's job table is not the one that runs: the holder's is. Zero would read as "no
+    // jobs", so the block says standby and names the holder instead of counting.
+    let cron = if standby {
+        let holder = live.lease.as_ref().and_then(LiveLease::known_holder);
+        json!({"jobs": null, "enabled": null, "standby": true, "holder": holder})
+    } else {
+        json!({"jobs": jobs, "enabled": enabled})
+    };
     let notify = crate::sessions::watch::effective_notify_mode(pool)
         .await
         .map(|mode| mode.as_str())
@@ -721,7 +738,7 @@ pub async fn status_report_with(
             "last_error": telegram.last_error,
             "uncertain_outbox": telegram_uncertain,
         },
-        "cron": {"jobs": jobs, "enabled": enabled},
+        "cron": cron,
         "notify_mode": notify,
         "supervisor_intake": setup.as_ref().map(|setup| &setup.intake),
         "supervisor_setup": setup.as_ref().map(|setup| json!({
@@ -1735,6 +1752,59 @@ mod tests {
         assert!(clean["supervisor_lease"]
             .get("machinesWithoutLease")
             .is_none());
+    }
+
+    /// A standby's own job table is empty: its status says standby and names the holder
+    /// instead of reporting zero jobs.
+    #[tokio::test]
+    async fn a_standby_status_reply_names_the_holder_instead_of_zero_jobs() {
+        let pool = crate::storage::memory().await.unwrap();
+        let live = LiveHub {
+            lease: Some(standby_lease()),
+            ..LiveHub::default()
+        };
+
+        let report = status_report(&pool, &live).await;
+
+        assert_eq!(
+            report["cron"],
+            json!({"jobs": null, "enabled": null, "standby": true, "holder": "Laptop B"})
+        );
+        let holder = status_report(
+            &pool,
+            &LiveHub {
+                lease: None,
+                ..LiveHub::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            holder["cron"],
+            json!({"jobs": 0, "enabled": 0}),
+            "a holder still counts"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_records_the_job_count_the_next_start_compares_with() {
+        let pool = crate::storage::memory().await.unwrap();
+        mark_stopped(&pool).await.unwrap();
+        let empty: Option<String> =
+            sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'last_job_count'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        // An empty table is recorded too: a start after it is not missing jobs.
+        assert_eq!(empty.as_deref(), Some("0"));
+        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled) VALUES('a','every 1m','{}',1),('b','every 1m','{}',0)")
+            .execute(&pool).await.unwrap();
+        mark_stopped(&pool).await.unwrap();
+        let count: String =
+            sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'last_job_count'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, "2");
     }
 
     #[tokio::test]

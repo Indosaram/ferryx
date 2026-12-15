@@ -168,6 +168,7 @@ async fn fetch_replies(
     channel: &str,
     ts: &str,
 ) -> crate::error::Result<Vec<serde_json::Value>> {
+    crate::chat::slack::refuse_live_endpoint(base)?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()

@@ -806,6 +806,19 @@ mod tests {
         assert_eq!(lane.prs.len(), 7);
         assert_eq!(lane.prs[0].lane, PrLaneKind::WaitsOnOwner);
         assert!(lane.prs[0].review_requested);
+        // A recovery holds for two clean refreshes before the outage closes.
+        assert_eq!(
+            outage_rows(&pool).await,
+            vec![("gh_unauthenticated".to_owned(), "active".to_owned())]
+        );
+        let lane = refresh(
+            &pool,
+            &signed_in,
+            &HashSet::new(),
+            at("2026-11-11T00:06:00Z"),
+        )
+        .await;
+        assert_eq!(lane.outage, None);
         assert_eq!(
             outage_rows(&pool).await,
             vec![("gh_unauthenticated".to_owned(), "recovered".to_owned())]

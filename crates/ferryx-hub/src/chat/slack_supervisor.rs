@@ -81,6 +81,10 @@ pub trait SupervisorConversation: Send + Sync {
     /// The supervisor runtime of the hub generation this conversation's work tools act in: a
     /// turn registers in its turns, and a thread hold revokes claimed sends there.
     fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime>;
+    /// The engine instance this conversation runs in; it changes when the engine restarts.
+    fn engine_generation(&self) -> u64 {
+        0
+    }
 }
 
 #[async_trait]
@@ -105,6 +109,10 @@ impl SupervisorConversation for MhcSupervisor {
 
     fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
         MhcSupervisor::runtime(self)
+    }
+
+    fn engine_generation(&self) -> u64 {
+        self.health().generation
     }
 }
 

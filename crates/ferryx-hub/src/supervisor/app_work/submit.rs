@@ -99,7 +99,8 @@ pub(crate) fn proposal_text(work: &SubmitWork) -> String {
 }
 
 /// The submit with the project and host the owner's turn resolves to, unless the proposal or the
-/// owner's choices already named them. A turn whose owner has no supervisor identity resolves
+/// owner's choices already named them, and whether the hub inferred the project
+/// ([`ProjectResolution::inferred`]). A turn whose owner has no supervisor identity resolves
 /// nothing and leaves the scope to admission.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_for_turn(
@@ -111,7 +112,7 @@ pub(super) async fn resolve_for_turn(
     work: &SubmitWork,
     turn: Option<u64>,
     sessions: Option<&SessionTools>,
-) -> Result<SubmitWork, AdmissionError> {
+) -> Result<(SubmitWork, bool), AdmissionError> {
     let mut work = work.clone();
     let chosen_project = actor
         .choices
@@ -125,17 +126,17 @@ pub(super) async fn resolve_for_turn(
         work.project_id = Some(project_id.clone());
         if actor.choices.host_id.is_some() {
             work.host_id = actor.choices.host_id.clone();
-            return Ok(work);
+            return Ok((work, false));
         } else if let Ok(Some(host_id)) = single_host(pool, project_id).await {
             work.host_id = Some(host_id);
-            return Ok(work);
+            return Ok((work, false));
         }
     }
     if work.host_id.is_some() && chosen_project.is_some() {
-        return Ok(work);
+        return Ok((work, false));
     }
     let Some(identity) = identity_of(pool, owner).await? else {
-        return Ok(work);
+        return Ok((work, false));
     };
     // A project the request or the owner already named keeps its own host: a name match could
     // otherwise attribute it to a different project.
@@ -143,26 +144,51 @@ pub(super) async fn resolve_for_turn(
         Some(project_id) => ProjectResolution {
             host_id: single_host(pool, &project_id).await?,
             project_id,
+            inferred: false,
         },
         None => {
             let mentions = turns.mentions(turn);
-            let asked = channel.owner_authored && project_question(pool, owner).await?.is_some();
+            let asked = if channel.owner_authored {
+                project_question(pool, owner).await?
+            } else {
+                None
+            };
+            // The open question that turn asked, whose option numbers this answer may use.
+            let question_id = match &asked {
+                Some(conversation) => {
+                    open_project_question(
+                        pool,
+                        owner,
+                        channel.adapter.as_str(),
+                        channel.question_channel_id(),
+                        Some(conversation.as_str()),
+                    )
+                    .await?
+                }
+                None => None,
+            };
+            let context = TurnContext {
+                mentions: &mentions,
+                sessions,
+                answering: asked.is_some(),
+                question_id: question_id.as_deref(),
+                thread: None,
+            };
             let Some(resolved) = resolve_project(
                 pool,
                 &identity.supervisor_id,
                 &actor.source_body,
                 &proposal_text(&work),
-                &mentions,
-                sessions,
-                asked,
+                &context,
             )
             .await?
             else {
-                return Ok(work);
+                return Ok((work, false));
             };
             resolved
         }
     };
+    let inferred = resolved.inferred && work.project_id.is_none();
     work.project_id.get_or_insert(resolved.project_id);
     if let Some(host_id) = resolved.host_id {
         work.host_id.get_or_insert(host_id);
@@ -170,5 +196,5 @@ pub(super) async fn resolve_for_turn(
     if let (Some(project_id), Some(cwd)) = (work.project_id.as_deref(), work.cwd.take()) {
         work.cwd = validate_cwd_hint(pool, project_id, &cwd).await;
     }
-    Ok(work)
+    Ok((work, inferred))
 }

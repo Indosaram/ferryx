@@ -164,7 +164,7 @@ async fn adopt(pool: &SqlitePool, request: &Request, found: OwnMessage) -> Resul
             posted_channel, posted_ts, blocks_json) VALUES(?, 'slack', ?, ?, ?, ?, ?, ?)",
     )
     .bind(&session)
-    .bind(&message.text)
+    .bind(crate::outbound_redact::redact(&message.text))
     .bind(&now)
     .bind(&now)
     .bind(&message.channel)
