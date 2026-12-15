@@ -329,7 +329,7 @@ import {
   phoneFleetInvoke,
   usePhoneFleetAccounts,
 } from "./phoneMachineTools";
-import type { GitLandingAction } from "../components/GitLandingConfirmModal";
+import type { GitLandingAction } from "../lib/gitWriteTypes";
 import { raceNativeDirectRoute, type TunnelTransport, type TunnelWebSocket } from "./attachTunnel";
 import { getOrCreateAttachKey } from "./accountAttach";
 import {

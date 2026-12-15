@@ -565,6 +565,30 @@ describe("WorktreeList actions", () => {
     expect(onResetAgentState).toHaveBeenCalledWith(worktree);
   });
 
+  it("offers no git write or changes item in the row context menu", () => {
+    nativeMenu.openNativePopupMenu.mockResolvedValue(() => undefined);
+    render(
+      <WorktreeList
+        worktrees={[worktree]}
+        activePath=""
+        agents={[]}
+        statuses={{}}
+        onSelect={vi.fn()}
+        onDelete={vi.fn()}
+        onResetAgentState={vi.fn()}
+      />,
+    );
+
+    fireEvent.contextMenu(screen.getByText("feature").closest(".group\\/worktree-row")!, { clientX: 100, clientY: 100 });
+
+    const labels = lastMenuCall().items.map((item) => item.label ?? "");
+    expect(labels.length).toBeGreaterThan(0);
+    for (const label of labels) {
+      expect(label).not.toMatch(/commit|push|land|pull request|merge|changes/i);
+    }
+    expect(screen.queryByRole("button", { name: /show changes|commit|push/i })).toBeNull();
+  });
+
   it("displays managed slug for remote worktree with orca identity and renders + button", () => {
     const onCreateWorktree = vi.fn();
     const onDelete = vi.fn();

@@ -4,7 +4,7 @@
 // except the worktree path the computer itself listed, which only the approval request carries.
 import { useCallback, useEffect, useState } from "react";
 
-import type { GitHeadState, GitLandingAction } from "../components/GitLandingConfirmModal";
+import type { GitHeadState, GitLandingAction } from "../lib/gitWriteTypes";
 import type { AgentAccountProfile, HostAccountToggle } from "../lib/agentAccounts";
 import type { UndoHandle } from "../lib/supervisorPanel/contract";
 import { AGENT_CONTROL_API, parseMutationFailedEvent, type AgentControlRequest } from "../lib/supervisorPanel/model";
