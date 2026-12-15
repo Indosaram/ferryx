@@ -320,22 +320,24 @@ async fn negotiate(
 
     let identity = load_gateway_identity(Arc::clone(&state)).await?;
     let attach = load_attach_context(&state).await?;
-    let prepared = prepare_peer(&manager, offer).await.map_err(|error| match error {
-        PrepareError::NoInterface => {
-            machine_error(StatusCode::SERVICE_UNAVAILABLE, "DIRECT_UNAVAILABLE")
-        }
-        PrepareError::UdpBlocked => {
-            let mut details = serde_json::Map::new();
-            details.insert("reason".into(), UDP_BLOCKED_REASON.into());
-            machine_error_with_details(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "DIRECT_UNAVAILABLE",
-                UDP_BLOCKED_REASON,
-                details,
-            )
-        }
-        PrepareError::Offer => bad_request(),
-    })?;
+    let prepared = prepare_peer(&manager, offer)
+        .await
+        .map_err(|error| match error {
+            PrepareError::NoInterface => {
+                machine_error(StatusCode::SERVICE_UNAVAILABLE, "DIRECT_UNAVAILABLE")
+            }
+            PrepareError::UdpBlocked => {
+                let mut details = serde_json::Map::new();
+                details.insert("reason".into(), UDP_BLOCKED_REASON.into());
+                machine_error_with_details(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "DIRECT_UNAVAILABLE",
+                    UDP_BLOCKED_REASON,
+                    details,
+                )
+            }
+            PrepareError::Offer => bad_request(),
+        })?;
     let revoked = !matches!(
         cancellation.try_recv(),
         Err(broadcast::error::TryRecvError::Empty)
@@ -553,8 +555,16 @@ async fn gather_reflexive(
     servers: &[SocketAddr],
     deadline: tokio::time::Instant,
 ) -> Vec<(SocketAddr, SocketAddr)> {
-    let v4: Vec<SocketAddr> = servers.iter().copied().filter(SocketAddr::is_ipv4).collect();
-    let v6: Vec<SocketAddr> = servers.iter().copied().filter(SocketAddr::is_ipv6).collect();
+    let v4: Vec<SocketAddr> = servers
+        .iter()
+        .copied()
+        .filter(SocketAddr::is_ipv4)
+        .collect();
+    let v6: Vec<SocketAddr> = servers
+        .iter()
+        .copied()
+        .filter(SocketAddr::is_ipv6)
+        .collect();
     let (v4, v6) = (&v4, &v6);
     let probes = sockets.iter().map(|ice| async move {
         let mapped = if ice.local.is_ipv4() {
@@ -862,7 +872,11 @@ impl Driver {
                     .find(|ice| ice.local.is_ipv4() == transmit.destination.is_ipv4())
             });
         if let Some(ice) = socket {
-            if let Err(error) = ice.socket.send_to(&transmit.contents, transmit.destination).await {
+            if let Err(error) = ice
+                .socket
+                .send_to(&transmit.contents, transmit.destination)
+                .await
+            {
                 tracing::trace!(to = %transmit.destination, "webrtc direct: send failed: {error}");
             }
         }
@@ -888,9 +902,9 @@ impl Driver {
 
     fn on_channel_open(&mut self, id: ChannelId) {
         let reliable_ordered = self.rtc.channel(id).is_some_and(|channel| {
-            channel.config().is_some_and(|config| {
-                config.ordered && config.reliability == Reliability::Reliable
-            })
+            channel
+                .config()
+                .is_some_and(|config| config.ordered && config.reliability == Reliability::Reliable)
         });
         let opened = match self.opened.take() {
             Some(opened) if reliable_ordered && self.channel.is_none() => opened,

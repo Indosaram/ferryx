@@ -342,7 +342,11 @@ mod tests {
 
         let transport = responder_task.await.expect("join").expect("opaque session");
         assert!(transport.is_attached());
-        let SessionTransport::Attached { secure: mut secure_server, .. } = transport else {
+        let SessionTransport::Attached {
+            secure: mut secure_server,
+            ..
+        } = transport
+        else {
             panic!("expected an attached transport");
         };
         let received = secure_server.recv_frame().await.expect("recv");
@@ -390,7 +394,11 @@ mod tests {
         let (mut secure_client, _) = initiator.connect(client).await.expect("handshake");
 
         let transport = responder_task.await.expect("join").expect("session");
-        let SessionTransport::Attached { secure: secure_server, .. } = transport else {
+        let SessionTransport::Attached {
+            secure: secure_server,
+            ..
+        } = transport
+        else {
             panic!("expected an attached transport");
         };
         let (mut gateway_peer, gateway_local) = tokio::io::duplex(64 * 1024);
@@ -442,8 +450,10 @@ mod tests {
         let initiator = AttachInitiator::new(&device_private, &machine.public_key, "machine-1", "s1", "2")
             .expect("initiator");
         let (mut secure_client, _) = initiator.connect(client).await.expect("handshake");
-        let SessionTransport::Attached { secure: secure_server, .. } =
-            responder_task.await.expect("join").expect("session")
+        let SessionTransport::Attached {
+            secure: secure_server,
+            ..
+        } = responder_task.await.expect("join").expect("session")
         else {
             panic!("expected an attached transport");
         };
@@ -503,8 +513,10 @@ mod tests {
         let responder = tokio::spawn({
             let machine = machine.clone();
             async move {
-                establish_session(server, true, Some(&machine), "machine-1", "s1", "2", |_| true)
-                    .await
+                establish_session(server, true, Some(&machine), "machine-1", "s1", "2", |_| {
+                    true
+                })
+                .await
             }
         });
         let initiator = AttachInitiator::new(
@@ -521,7 +533,10 @@ mod tests {
         else {
             panic!("expected an attached transport");
         };
-        assert_eq!(device_key, device_public, "the initiator's static key names the device");
+        assert_eq!(
+            device_key, device_public,
+            "the initiator's static key names the device"
+        );
     }
 
     #[tokio::test]
@@ -540,7 +555,11 @@ mod tests {
         assert_eq!(registry.device_key(peer, other_gateway), None);
 
         drop(stream);
-        assert_eq!(registry.device_key(peer, gateway), None, "closing deregisters");
+        assert_eq!(
+            registry.device_key(peer, gateway),
+            None,
+            "closing deregisters"
+        );
 
         // A registration that outlives its registry is dropped harmlessly.
         let late = registry.register(peer, gateway, [8; 32]);
@@ -582,9 +601,11 @@ mod tests {
             let registry = Arc::clone(&registry);
             async move {
                 let SessionTransport::Attached { secure, device_key } =
-                    establish_session(server, true, Some(&machine), "machine-1", "s1", "2", |_| true)
-                        .await
-                        .expect("session")
+                    establish_session(server, true, Some(&machine), "machine-1", "s1", "2", |_| {
+                        true
+                    })
+                    .await
+                    .expect("session")
                 else {
                     panic!("expected an attached transport");
                 };
@@ -604,9 +625,13 @@ mod tests {
         )
         .expect("initiator");
         let (client_secure, _) = initiator.connect(client).await.expect("handshake");
-        let mux = RelayMuxClient::handshake(client_secure, Duration::from_secs(30), Duration::from_secs(90))
-            .await
-            .expect("mux handshake");
+        let mux = RelayMuxClient::handshake(
+            client_secure,
+            Duration::from_secs(30),
+            Duration::from_secs(90),
+        )
+        .await
+        .expect("mux handshake");
         let mut registered = registry.subscribe_len();
 
         // One channel at a time, so each gateway peer reported belongs to the channel just opened.

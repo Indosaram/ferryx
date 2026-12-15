@@ -1438,10 +1438,7 @@ impl RelayClient {
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
         match transport {
-            crate::remote::session_transport::SessionTransport::Attached {
-                secure,
-                device_key,
-            } => {
+            crate::remote::session_transport::SessionTransport::Attached { secure, device_key } => {
                 let gateway_addr = self.gateway_addr.clone();
                 // Each gateway connection is registered with the attached device's key for as
                 // long as it is open, so the gateway can tell it from a plain loopback caller.

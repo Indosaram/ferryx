@@ -49,7 +49,9 @@ async fn host_parts(config: WebRtcHostConfig) -> (Host, TcpListener) {
         Some(dir.path().join("remote-auth.json")),
     );
     state.webrtc_direct = Arc::new(WebRtcDirectManager::new(config));
-    let machine_id = load_or_generate_machine_identity(dir.path()).unwrap().machine_id;
+    let machine_id = load_or_generate_machine_identity(dir.path())
+        .unwrap()
+        .machine_id;
     let attach =
         crate::remote::attach_identity::load_or_generate_attach_identity(dir.path()).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -96,7 +98,10 @@ struct Device {
 
 fn keypair() -> ([u8; 32], [u8; 32]) {
     let secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
-    (secret.to_bytes(), *x25519_dalek::PublicKey::from(&secret).as_bytes())
+    (
+        secret.to_bytes(),
+        *x25519_dalek::PublicKey::from(&secret).as_bytes(),
+    )
 }
 
 /// A paired device whose attach key the host authorizes.
@@ -112,7 +117,10 @@ fn device(state: &RemoteGatewayState, name: &str) -> Device {
             Some(STANDARD.encode(public)),
         )
         .unwrap();
-    let (token, _) = state.auth_manager.exchange_pairing_code(&code, name).unwrap();
+    let (token, _) = state
+        .auth_manager
+        .exchange_pairing_code(&code, name)
+        .unwrap();
     Device {
         private,
         public,
@@ -132,7 +140,10 @@ fn stranger(paired: &Device) -> Device {
 
 fn bearer(token: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
     headers
 }
 
@@ -171,7 +182,10 @@ async fn offer_as(host: &Host, token: &str, key: [u8; 32], sdp: &str) -> (u16, s
 async fn post_plain(host: &Host, token: &str, body: &[u8]) -> (u16, serde_json::Value) {
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let send = client
-        .post(format!("http://{}/api/v1/direct/webrtc/offer", host.gateway))
+        .post(format!(
+            "http://{}/api/v1/direct/webrtc/offer",
+            host.gateway
+        ))
         .bearer_auth(token)
         .body(body.to_vec())
         .send();
@@ -254,7 +268,11 @@ async fn attached_request(host: &Host, device: &Device, request: Vec<u8>) -> Vec
 }
 
 /// Signals the way a web client does: the offer rides its attach session into the gateway.
-async fn signal_through_attach(host: &Host, device: &Device, sdp: &str) -> (u16, serde_json::Value) {
+async fn signal_through_attach(
+    host: &Host,
+    device: &Device,
+    sdp: &str,
+) -> (u16, serde_json::Value) {
     let body = offer_body(sdp);
     let mut request = format!(
         "POST /api/v1/direct/webrtc/offer HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
@@ -391,7 +409,10 @@ async fn webrtc_loopback_noise_attach_reaches_gateway() {
     let (status, reply) = signal_through_attach(&host, &device, &client.sdp).await;
     assert_eq!(status, 200, "{reply}");
     let (session_id, answer) = answer_parts(&reply);
-    assert!(session_id.starts_with(WEBRTC_SESSION_PREFIX), "{session_id}");
+    assert!(
+        session_id.starts_with(WEBRTC_SESSION_PREFIX),
+        "{session_id}"
+    );
 
     let (stream, _client) = open_channel(client, &answer).await;
     let mut secure = attach_over(stream, &host, &device, &session_id)
@@ -401,7 +422,10 @@ async fn webrtc_loopback_noise_attach_reaches_gateway() {
         "GET /api/v1/health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
         host.gateway
     );
-    secure.send_frame(request.as_bytes()).await.expect("request");
+    secure
+        .send_frame(request.as_bytes())
+        .await
+        .expect("request");
     let (status, body) = parse_http(&read_to_end(&mut secure).await);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["status"], "ok");
@@ -440,7 +464,11 @@ async fn webrtc_offer_from_plain_loopback_is_403() {
     // A request that names no peer at all (no connect info) is refused the same way.
     let (status, _) = post_offer(&host, None, &device.token, &body, true).await;
     assert_eq!(status, 403);
-    assert_eq!(host.state.webrtc_direct.udp_binds(), 0, "a refused offer binds no UDP");
+    assert_eq!(
+        host.state.webrtc_direct.udp_binds(),
+        0,
+        "a refused offer binds no UDP"
+    );
 }
 
 #[tokio::test]
@@ -469,12 +497,18 @@ async fn webrtc_datachannel_key_must_match_offer_session() {
     let (status, reply) = offer_as(&host, &offering.token, offering.public, &client.sdp).await;
     assert_eq!(status, 200, "{reply}");
     let (session_id, answer) = answer_parts(&reply);
-    assert_eq!(host.state.webrtc_direct.session_key(&session_id), Some(offering.public));
+    assert_eq!(
+        host.state.webrtc_direct.session_key(&session_id),
+        Some(offering.public)
+    );
 
     // `other` is paired and authorized, but it is not the attach session that asked for this one.
     let (stream, _client) = open_channel(client, &answer).await;
     let attached = attach_over(stream, &host, &other, &session_id).await;
-    assert!(attached.is_err(), "another device's key is refused on this session");
+    assert!(
+        attached.is_err(),
+        "another device's key is refused on this session"
+    );
     sessions_end(&host).await;
     assert_no_gateway_connection(&gateway);
 }
@@ -507,15 +541,30 @@ async fn webrtc_session_limit_refuses_extra_offer() {
     };
     let (host, _gateway) = host_watching(config).await;
     let device = device(&host.state, "phone");
-    let (first, reply) = offer_as(&host, &device.token, device.public, &client_offer().await.sdp).await;
+    let (first, reply) = offer_as(
+        &host,
+        &device.token,
+        device.public,
+        &client_offer().await.sdp,
+    )
+    .await;
     assert_eq!(first, 200, "{reply}");
     let binds = host.state.webrtc_direct.udp_binds();
 
-    let (second, refused) =
-        offer_as(&host, &device.token, device.public, &client_offer().await.sdp).await;
+    let (second, refused) = offer_as(
+        &host,
+        &device.token,
+        device.public,
+        &client_offer().await.sdp,
+    )
+    .await;
     assert_eq!(second, 429, "{refused}");
     assert_eq!(refused["error"]["code"], "CAPACITY_EXCEEDED");
-    assert_eq!(host.state.webrtc_direct.udp_binds(), binds, "the refused offer binds no UDP");
+    assert_eq!(
+        host.state.webrtc_direct.udp_binds(),
+        binds,
+        "the refused offer binds no UDP"
+    );
 }
 
 #[tokio::test]
@@ -562,14 +611,22 @@ async fn webrtc_suspension_closes_direct_sessions() {
         .await
         .expect("attached");
 
-    let watch = lease_watch(&host, Arc::new(DirectHostManager::new(DirectHostConfig::default())));
+    let watch = lease_watch(
+        &host,
+        Arc::new(DirectHostManager::new(DirectHostConfig::default())),
+    );
     host.state.host_lease.revoke();
     sessions_end(&host).await;
     let closed = tokio::time::timeout(LIMIT, secure.recv_frame()).await;
     assert!(closed.expect("the client sees the close in time").is_err());
 
-    let (status, refused) =
-        offer_as(&host, &device.token, device.public, &client_offer().await.sdp).await;
+    let (status, refused) = offer_as(
+        &host,
+        &device.token,
+        device.public,
+        &client_offer().await.sdp,
+    )
+    .await;
     assert_eq!(status, 402, "{refused}");
     assert_eq!(refused["error"]["code"], "REMOTE_SUSPENDED");
     watch.abort();
@@ -581,13 +638,25 @@ async fn webrtc_lease_revocation_closes_sessions() {
     let (host, _gateway) = host_watching(loopback_config()).await;
     install_lease(&host, 4);
     let device = device(&host.state, "phone");
-    let (status, reply) =
-        offer_as(&host, &device.token, device.public, &client_offer().await.sdp).await;
+    let (status, reply) = offer_as(
+        &host,
+        &device.token,
+        device.public,
+        &client_offer().await.sdp,
+    )
+    .await;
     assert_eq!(status, 200, "{reply}");
 
-    let watch = lease_watch(&host, Arc::new(DirectHostManager::new(DirectHostConfig::default())));
+    let watch = lease_watch(
+        &host,
+        Arc::new(DirectHostManager::new(DirectHostConfig::default())),
+    );
     sessions_end(&host).await;
-    assert!(host.state.host_lease.get_valid_lease(unix_now_secs()).is_none());
+    assert!(host
+        .state
+        .host_lease
+        .get_valid_lease(unix_now_secs())
+        .is_none());
     watch.abort();
 }
 
@@ -604,8 +673,13 @@ async fn lease_revoke_closes_quic_and_webrtc_together() {
         let _ = bridge_stopped_tx.send(());
     });
     let device = device(&host.state, "phone");
-    let (status, reply) =
-        offer_as(&host, &device.token, device.public, &client_offer().await.sdp).await;
+    let (status, reply) = offer_as(
+        &host,
+        &device.token,
+        device.public,
+        &client_offer().await.sdp,
+    )
+    .await;
     assert_eq!(status, 200, "{reply}");
 
     let watch = lease_watch(&host, Arc::clone(&quic));
@@ -624,8 +698,13 @@ async fn webrtc_offer_refused_without_valid_lease() {
     let (host, _gateway) = host_watching(loopback_config()).await;
     host.state.set_host_lease_required(true);
     let device = device(&host.state, "phone");
-    let (status, refused) =
-        offer_as(&host, &device.token, device.public, &client_offer().await.sdp).await;
+    let (status, refused) = offer_as(
+        &host,
+        &device.token,
+        device.public,
+        &client_offer().await.sdp,
+    )
+    .await;
     assert_eq!(status, 402, "{refused}");
     assert_eq!(refused["error"]["code"], "REMOTE_SUSPENDED");
     assert_eq!(host.state.webrtc_direct.udp_binds(), 0);
@@ -655,12 +734,20 @@ async fn webrtc_offer_refused_when_lease_revoked_during_gathering() {
     assert!(gateway_state.set(Arc::clone(&host.state)).is_ok());
     let device = device(&host.state, "phone");
 
-    let (status, refused) =
-        offer_as(&host, &device.token, device.public, &client_offer().await.sdp).await;
+    let (status, refused) = offer_as(
+        &host,
+        &device.token,
+        device.public,
+        &client_offer().await.sdp,
+    )
+    .await;
     assert_eq!(status, 402, "{refused}");
     assert_eq!(refused["error"]["code"], "REMOTE_SUSPENDED");
     assert!(refused.get("sessionId").is_none());
-    assert!(host.state.webrtc_direct.udp_binds() > 0, "the revoke landed during gathering");
+    assert!(
+        host.state.webrtc_direct.udp_binds() > 0,
+        "the revoke landed during gathering"
+    );
     assert_eq!(*host.state.webrtc_direct.subscribe_live().borrow(), 0);
     stun_task.abort();
 }
@@ -670,7 +757,10 @@ async fn webrtc_offer_refused_when_disabled() {
     let (host, _gateway) = host_watching(loopback_config()).await;
     let device = device(&host.state, "phone");
     let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 40_000));
-    let _attached = host.state.attach_peers.register(peer, host.gateway, device.public);
+    let _attached = host
+        .state
+        .attach_peers
+        .register(peer, host.gateway, device.public);
     let body = offer_body(&client_offer().await.sdp);
     let (status, refused) = post_offer(&host, Some(peer), &device.token, &body, false).await;
     assert_eq!(status, 404, "{refused}");
@@ -683,7 +773,11 @@ async fn webrtc_offer_refused_when_disabled() {
 async fn recording_stun(
     mapped: SocketAddrV4,
     on_request: impl Fn() + Send + 'static,
-) -> (SocketAddr, oneshot::Receiver<SocketAddr>, tokio::task::JoinHandle<()>) {
+) -> (
+    SocketAddr,
+    oneshot::Receiver<SocketAddr>,
+    tokio::task::JoinHandle<()>,
+) {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = socket.local_addr().unwrap();
     let (seen_tx, seen) = oneshot::channel();
@@ -698,7 +792,9 @@ async fn recording_stun(
                 let _ = seen_tx.send(from);
             }
             on_request();
-            let _ = socket.send_to(&binding_response(&request[..20], mapped), from).await;
+            let _ = socket
+                .send_to(&binding_response(&request[..20], mapped), from)
+                .await;
         }
     });
     (addr, seen, task)
@@ -727,8 +823,13 @@ async fn webrtc_srflx_uses_ice_socket() {
     };
     let (host, _gateway) = host_watching(config).await;
     let device = device(&host.state, "phone");
-    let (status, reply) =
-        offer_as(&host, &device.token, device.public, &client_offer().await.sdp).await;
+    let (status, reply) = offer_as(
+        &host,
+        &device.token,
+        device.public,
+        &client_offer().await.sdp,
+    )
+    .await;
     assert_eq!(status, 200, "{reply}");
     let (_, answer) = answer_parts(&reply);
 
