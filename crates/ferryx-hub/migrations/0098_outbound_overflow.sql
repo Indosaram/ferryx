@@ -15,3 +15,15 @@ CREATE TABLE outbound_overflow (
 CREATE INDEX outbound_overflow_pending
     ON outbound_overflow (platform, channel, thread)
     WHERE flushed_at IS NULL;
+
+-- When each counted bot post left, per conversation, so the cap survives a hub restart. Rows
+-- older than the 10-minute window are deleted as new posts are counted.
+CREATE TABLE outbound_sent (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    thread TEXT,
+    sent_at TEXT NOT NULL
+);
+
+CREATE INDEX outbound_sent_conversation ON outbound_sent (platform, channel, thread, sent_at);

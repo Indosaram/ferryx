@@ -12,7 +12,6 @@
 //! [`keep`] (holding and progress lines, direct answers to the owner, posts whose `ts` the caller
 //! needs; they still count toward the cap) and posts into a conversation where the owner wrote
 //! within [`OWNER_REPLY_GRACE`].
-use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
@@ -122,15 +121,13 @@ impl Clock {
     }
 }
 
-/// The cap's state: when each conversation's counted posts went out, and the store held posts
-/// wait in.
+/// The cap's state lives in the hub store: when each conversation's counted posts went out
+/// (`outbound_sent`, so a restart does not grant a fresh [`CAP`]) and the posts it held.
 pub struct RateCap {
     pool: SqlitePool,
     clock: Clock,
-    sent: Mutex<SentTimes>,
 }
 
-type SentTimes = HashMap<Conversation, VecDeque<DateTime<Utc>>>;
 type HeldRow = (i64, String, String, Option<String>, String);
 
 impl RateCap {
@@ -138,32 +135,38 @@ impl RateCap {
         Self {
             pool,
             clock: Clock::System,
-            sent: Mutex::default(),
         }
     }
 
-    fn sent(&self) -> std::sync::MutexGuard<'_, SentTimes> {
-        self.sent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    async fn has_room(&self, conversation: &Conversation, now: DateTime<Utc>) -> Result<bool> {
+        let sent: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM outbound_sent
+              WHERE platform = ? AND channel = ? AND thread IS ? AND sent_at > ?",
+        )
+        .bind(&conversation.platform)
+        .bind(&conversation.channel)
+        .bind(&conversation.thread)
+        .bind((now - WINDOW).to_rfc3339())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(usize::try_from(sent).unwrap_or(usize::MAX) < CAP)
     }
 
-    fn has_room(&self, conversation: &Conversation, now: DateTime<Utc>) -> bool {
-        let mut sent = self.sent();
-        let Some(times) = sent.get_mut(conversation) else {
-            return true;
-        };
-        while times.front().is_some_and(|at| now - *at >= WINDOW) {
-            times.pop_front();
-        }
-        times.len() < CAP
-    }
-
-    fn count(&self, conversation: &Conversation, now: DateTime<Utc>) {
-        self.sent()
-            .entry(conversation.clone())
-            .or_default()
-            .push_back(now);
+    async fn count(&self, conversation: &Conversation, now: DateTime<Utc>) -> Result<()> {
+        sqlx::query("DELETE FROM outbound_sent WHERE sent_at <= ?")
+            .bind((now - WINDOW).to_rfc3339())
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO outbound_sent (platform, channel, thread, sent_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&conversation.platform)
+        .bind(&conversation.channel)
+        .bind(&conversation.thread)
+        .bind(now.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn has_held(&self, conversation: &Conversation) -> Result<bool> {
@@ -184,11 +187,11 @@ impl RateCap {
     pub async fn admit(&self, conversation: &Conversation, text: &str, keep: bool) -> Result<bool> {
         let now = self.clock.now();
         if keep || replies_to_owner(conversation, now) {
-            self.count(conversation, now);
+            self.count(conversation, now).await?;
             return Ok(false);
         }
-        if !self.has_held(conversation).await? && self.has_room(conversation, now) {
-            self.count(conversation, now);
+        if !self.has_held(conversation).await? && self.has_room(conversation, now).await? {
+            self.count(conversation, now).await?;
             return Ok(false);
         }
         sqlx::query(
@@ -237,7 +240,7 @@ impl RateCap {
         }
         let mut posted = 0;
         for (conversation, last, texts) in held {
-            if !self.has_room(&conversation, self.clock.now()) {
+            if !self.has_room(&conversation, self.clock.now()).await? {
                 continue;
             }
             match post(conversation.clone(), collapse_text(&texts)).await {
@@ -451,7 +454,6 @@ mod tests {
         let cap = RateCap {
             pool: crate::storage::memory().await.unwrap(),
             clock: Clock::Manual(clock.clone()),
-            sent: Mutex::default(),
         };
         let other = Conversation {
             platform: "slack".into(),
@@ -516,7 +518,6 @@ mod tests {
             let cap = Arc::new(RateCap {
                 pool: pool.clone(),
                 clock: Clock::Manual(clock.clone()),
-                sent: Mutex::default(),
             });
             let (base, calls) = mock::serve("B1").await;
             let flushed = crate::chat::slack::with_test_api(
@@ -598,6 +599,67 @@ mod tests {
                 (28, 0, 0),
                 "held rows are stored redacted and flushed"
             );
+        }
+
+        #[tokio::test]
+        async fn an_owner_answer_after_the_grace_posts_under_a_flood() {
+            use crate::chat::slack::deliver_omo_chunks;
+            const OWNER_CHANNEL: &str = "C-RATE-CAP-8-OWNER";
+            let pool = crate::storage::memory().await.unwrap();
+            let clock = Arc::new(Mutex::new(at(0)));
+            let cap = Arc::new(RateCap {
+                pool: pool.clone(),
+                clock: Clock::Manual(clock.clone()),
+            });
+            let (base, calls) = mock::serve("B1").await;
+            let (answer, held) = crate::chat::slack::with_test_api(
+                base,
+                "xoxb-test".into(),
+                TEST_CAP.scope(cap.clone(), async {
+                    note_owner_message("slack", OWNER_CHANNEL, None, "1800000000.000100");
+                    for i in 0..12 {
+                        *clock.lock().unwrap() = at(i);
+                        crate::chat::slack::call_method(
+                            "chat.postMessage",
+                            serde_json::json!({"channel": OWNER_CHANNEL, "text": format!("cron {i}")}),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    *clock.lock().unwrap() = at(61);
+                    let held = deliver_omo_chunks(OWNER_CHANNEL, None, "cron 12").await.unwrap();
+                    let answer = crate::chat::slack_turn::post_checked(
+                        OWNER_CHANNEL,
+                        None,
+                        "continuation answer 61 s later",
+                    )
+                    .await
+                    .unwrap();
+                    (answer, held)
+                }),
+            )
+            .await;
+            assert!(!held, "a held chunk is not reported as delivered");
+            assert_eq!(answer, crate::chat::slack_turn::PostOutcome::Delivered);
+            let posts = posts(&calls);
+            assert!(posts.iter().any(|body| text_of(body) == "continuation answer 61 s later"));
+            assert!(!posts.iter().any(|body| text_of(body) == "cron 12"));
+            assert_eq!(posts.len(), 13);
+            let counted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbound_sent")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(counted, 13, "the sent counts live in the store and survive a restart");
+            let restarted = RateCap {
+                pool,
+                clock: Clock::Manual(clock.clone()),
+            };
+            let conversation = Conversation {
+                platform: "slack".into(),
+                channel: OWNER_CHANNEL.into(),
+                thread: None,
+            };
+            assert!(!restarted.has_room(&conversation, at(61)).await.unwrap());
         }
     }
 }

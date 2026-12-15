@@ -1396,8 +1396,20 @@ pub async fn deliver_omo(channel: &str, thread: Option<&str>, text: &str) -> Res
 
 /// omo-gateway's Slack send (`egress::send`): tables become images first, then each
 /// `mrkdwn::render` chunk is posted as is, and the table images follow in the thread.
+/// Every caller answers an owner message, so the outbound rate cap never holds it; `true`
+/// only when a chunk really reached Slack.
 #[cfg(feature = "hub-slack")]
 pub async fn deliver_omo(channel: &str, thread: Option<&str>, text: &str) -> Result<bool> {
+    crate::outbound_rate::keep(deliver_omo_chunks(channel, thread, text)).await
+}
+
+/// [`deliver_omo`] without its exemption from the rate cap: `false` when every chunk was held.
+#[cfg(feature = "hub-slack")]
+pub(crate) async fn deliver_omo_chunks(
+    channel: &str,
+    thread: Option<&str>,
+    text: &str,
+) -> Result<bool> {
     if bot_token().is_none() {
         return Ok(false);
     }
@@ -1410,14 +1422,13 @@ pub async fn deliver_omo(channel: &str, thread: Option<&str>, text: &str) -> Res
     );
     let (text, tables) =
         crate::table_image::transform_markdown_tables(&crate::outbound_redact::redact(text));
-    let (mut posted, mut sent) = (false, false);
+    let mut sent = false;
     for chunk in super::mrkdwn::render(&text) {
         let mut body = json!({ "channel": channel, "text": chunk });
         if let Some(thread) = thread {
             body["thread_ts"] = json!(thread);
         }
         if let Some(response) = slack_call("chat.postMessage", body).await? {
-            posted = true;
             sent |= !crate::outbound_rate::was_held(&response);
         }
     }
@@ -1425,7 +1436,7 @@ pub async fn deliver_omo(channel: &str, thread: Option<&str>, text: &str) -> Res
         let _ = attach_voice_reply(channel, thread, thread, &text).await;
         upload_tables(&session, &tables).await?;
     }
-    Ok(posted)
+    Ok(sent)
 }
 
 /// Posts one cron or lane delivery into a Slack channel or thread.
