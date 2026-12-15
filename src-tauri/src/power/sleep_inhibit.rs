@@ -5,7 +5,15 @@
 //! display sleep: macOS `PreventUserIdleSystemSleep`, a Windows `PowerRequestSystemRequired`
 //! power request, and a logind `sleep` block inhibitor on Linux (falling back to the session's
 //! `org.freedesktop.ScreenSaver` idle inhibitor when logind refuses). A failed acquisition is
-//! logged once and the guard still counts, so callers never branch on platform support.
+//! logged once and the guard still counts, so callers never branch on platform support; why it
+//! failed is kept as an [`InhibitRefusal`] for status reports.
+//!
+//! On Linux, logind asks polkit (`org.freedesktop.login1.inhibit-block-sleep`) before it hands a
+//! block inhibitor to a process outside an active seat session, such as a headless
+//! `ferryx --daemon` under `systemd --user`. The .deb/.rpm packages and the build-host
+//! provisioner install `packaging/linux/50-ferryx-sleep-inhibit.rules`, which grants that action
+//! to members of the `ferryx` group; without it the request is refused with
+//! [`InhibitRefusal::AuthorizationRequired`].
 //!
 //! Acquiring, dropping and [`on_battery_below`] can block on an OS round trip (D-Bus, sysfs);
 //! call them from a blocking context such as `crate::ipc::run_blocking`.
@@ -29,6 +37,42 @@ const APP_NAME: &str = "Ferryx";
 
 static HOLDERS: Mutex<Holders<platform::Native>> = Mutex::new(Holders::new());
 static WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Why the OS did not take Ferryx's sleep assertion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InhibitRefusal {
+    /// The OS needs an authorization Ferryx does not hold: on Linux, logind's polkit check for
+    /// a process outside an active session (install Ferryx's polkit rule and join the
+    /// `ferryx` group).
+    AuthorizationRequired,
+    /// This platform has no sleep inhibitor Ferryx can use.
+    Unsupported,
+    /// The inhibitor service failed or is not reachable.
+    Unavailable,
+}
+
+impl InhibitRefusal {
+    /// Classifies a failed acquisition. Platform code reports a missing authorization as
+    /// `PermissionDenied` and a platform without an inhibitor as `Unsupported`.
+    fn of(error: &io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::PermissionDenied => Self::AuthorizationRequired,
+            io::ErrorKind::Unsupported => Self::Unsupported,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+/// D-Bus errors logind answers `Inhibit` with when polkit did not authorize the caller.
+#[cfg(any(target_os = "linux", test))]
+fn is_authorization_error(name: &str) -> bool {
+    matches!(
+        name,
+        "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"
+            | "org.freedesktop.DBus.Error.AccessDenied"
+    )
+}
 
 /// Holds the host awake until dropped.
 #[must_use = "the host may sleep again as soon as the guard is dropped"]
@@ -54,6 +98,12 @@ impl SystemAwakeGuard {
     pub fn is_effective(&self) -> bool {
         holders().native.is_some()
     }
+
+    /// Why no OS assertion backs the live guards, or `None` when one does. Blocks like
+    /// `acquire`.
+    pub fn refusal(&self) -> Option<InhibitRefusal> {
+        holders().refused
+    }
 }
 
 impl Drop for SystemAwakeGuard {
@@ -73,6 +123,7 @@ fn holders() -> MutexGuard<'static, Holders<platform::Native>> {
 struct Holders<N> {
     count: usize,
     native: Option<N>,
+    refused: Option<InhibitRefusal>,
 }
 
 impl<N> Holders<N> {
@@ -80,13 +131,20 @@ impl<N> Holders<N> {
         Self {
             count: 0,
             native: None,
+            refused: None,
         }
     }
 
     fn enter(&mut self, acquire: impl FnOnce() -> io::Result<N>) -> io::Result<()> {
         self.count += 1;
         if self.count == 1 {
-            self.native = Some(acquire()?);
+            match acquire() {
+                Ok(native) => self.native = Some(native),
+                Err(error) => {
+                    self.refused = Some(InhibitRefusal::of(&error));
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -94,6 +152,7 @@ impl<N> Holders<N> {
     fn leave(&mut self) -> Option<N> {
         self.count -= 1;
         if self.count == 0 {
+            self.refused = None;
             self.native.take()
         } else {
             None
@@ -448,9 +507,22 @@ mod linux {
                     tracing::debug!(%logind_error, "logind refused the sleep inhibitor; using ScreenSaver");
                     Ok(Self::ScreenSaver { connection, cookie })
                 }
-                Err(screen_saver_error) => Err(io::Error::other(format!(
-                    "logind: {logind_error}; ScreenSaver: {screen_saver_error}"
-                ))),
+                Err(screen_saver_error) => {
+                    // A headless daemon has no session bus to fall back on, so logind's polkit
+                    // answer decides what the refusal is.
+                    let kind = match &logind_error {
+                        zbus::Error::MethodError(name, _, _)
+                            if super::is_authorization_error(name.as_str()) =>
+                        {
+                            io::ErrorKind::PermissionDenied
+                        }
+                        _ => io::ErrorKind::Other,
+                    };
+                    Err(io::Error::new(
+                        kind,
+                        format!("logind: {logind_error}; ScreenSaver: {screen_saver_error}"),
+                    ))
+                }
             }
         }
 
@@ -557,6 +629,50 @@ pub(crate) mod tests {
         drop(holders.leave());
         assert_eq!(released.load(Ordering::SeqCst), 1);
         assert_eq!(holders.count, 0);
+    }
+
+    #[test]
+    fn a_refused_acquire_is_kept_until_the_last_holder_leaves() {
+        let mut holders = Holders::<()>::new();
+        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "polkit");
+        assert!(holders.enter(|| Err(denied)).is_err());
+        assert_eq!(
+            holders.refused,
+            Some(InhibitRefusal::AuthorizationRequired)
+        );
+        holders.enter(|| panic!("not retried while held")).unwrap();
+        assert!(holders.leave().is_none());
+        assert_eq!(
+            holders.refused,
+            Some(InhibitRefusal::AuthorizationRequired)
+        );
+        assert!(holders.leave().is_none());
+        assert_eq!(holders.refused, None);
+        holders.enter(|| Ok(())).unwrap();
+        assert_eq!(holders.refused, None);
+    }
+
+    #[test]
+    fn refusals_are_classified_by_error_kind_and_logind_error_name() {
+        let refusal = |kind| InhibitRefusal::of(&io::Error::new(kind, "x"));
+        assert_eq!(
+            refusal(io::ErrorKind::PermissionDenied),
+            InhibitRefusal::AuthorizationRequired
+        );
+        assert_eq!(
+            refusal(io::ErrorKind::Unsupported),
+            InhibitRefusal::Unsupported
+        );
+        assert_eq!(refusal(io::ErrorKind::Other), InhibitRefusal::Unavailable);
+        assert!(is_authorization_error(
+            "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"
+        ));
+        assert!(is_authorization_error("org.freedesktop.DBus.Error.AccessDenied"));
+        assert!(!is_authorization_error("org.freedesktop.DBus.Error.ServiceUnknown"));
+        assert_eq!(
+            serde_json::to_value(InhibitRefusal::AuthorizationRequired).unwrap(),
+            "authorizationRequired"
+        );
     }
 
     #[test]

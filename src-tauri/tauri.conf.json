@@ -102,13 +102,17 @@
         "section": "devel",
         "priority": "optional",
         "files": {
-          "/usr/share/polkit-1/actions/com.ferryx.app.vault-reveal.policy": "packaging/linux/com.ferryx.app.vault-reveal.policy"
-        }
+          "/usr/share/polkit-1/actions/com.ferryx.app.vault-reveal.policy": "packaging/linux/com.ferryx.app.vault-reveal.policy",
+          "/usr/share/polkit-1/rules.d/50-ferryx-sleep-inhibit.rules": "packaging/linux/50-ferryx-sleep-inhibit.rules"
+        },
+        "postInstallScript": "packaging/linux/postinst.sh"
       },
       "rpm": {
         "files": {
-          "/usr/share/polkit-1/actions/com.ferryx.app.vault-reveal.policy": "packaging/linux/com.ferryx.app.vault-reveal.policy"
-        }
+          "/usr/share/polkit-1/actions/com.ferryx.app.vault-reveal.policy": "packaging/linux/com.ferryx.app.vault-reveal.policy",
+          "/usr/share/polkit-1/rules.d/50-ferryx-sleep-inhibit.rules": "packaging/linux/50-ferryx-sleep-inhibit.rules"
+        },
+        "postInstallScript": "packaging/linux/postinst.sh"
       },
       "appimage": {
         "bundleMediaFramework": false

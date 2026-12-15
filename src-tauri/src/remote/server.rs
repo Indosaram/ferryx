@@ -6601,7 +6601,10 @@ async fn get_capabilities(
             "maxEdge": browser_caps.max_edge,
             "maxFps": browser_caps.max_fps,
         },
-        "limits": { "directoryEntries": 1000, "terminalSessions": 64 }
+        "limits": { "directoryEntries": 1000, "terminalSessions": 64 },
+        // Whether this host is being kept out of sleep for its remote clients, and why the OS
+        // refused when it is not (a headless Linux daemon without Ferryx's polkit rule).
+        "awake": state.activity_lease.status(),
     });
     if let Some(fields) = document.as_object_mut() {
         fields.extend(reference_chat_capability_identity(

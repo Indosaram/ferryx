@@ -1,0 +1,15 @@
+// Lets a headless Ferryx daemon keep the machine out of system sleep while a phone is attached.
+//
+// logind asks polkit for org.freedesktop.login1.inhibit-block-sleep before it hands a "block"
+// sleep inhibitor to a process outside an active seat session, such as `ferryx --daemon` run
+// under `systemd --user` on a server, and the default policy refuses it there. This rule
+// grants that one action, and nothing else, to members of the `ferryx` group, which the
+// package's post-install script creates and adds the installing user to.
+// Installed to /usr/share/polkit-1/rules.d/ by the .deb and .rpm packages and by
+// scripts/provision-linux-build-host.sh.
+polkit.addRule(function (action, subject) {
+  if (action.id == "org.freedesktop.login1.inhibit-block-sleep" &&
+      subject.isInGroup("ferryx")) {
+    return polkit.Result.YES;
+  }
+});
