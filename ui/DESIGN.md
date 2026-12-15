@@ -56,7 +56,6 @@ Single family: **Geist** variable (`font-sans`), self-hosted, weights 100 to 900
 Sidebar scale, smallest to largest:
 | Size | Use |
 |---|---|
-| `text-[9px]` | Reserved; sidebar rows carry no second line (§4 rule 6) |
 | `text-[10px]` | Sidebar state slot labels, footer status line |
 | `text-[11px]` | Tree guide labels, empty states |
 | `text-[12px]` | Worktree name, project name, search field |
@@ -119,6 +118,10 @@ Reusable, already shipped. Compose these; don't hand-roll equivalents.
 ### Settings Layout Primitives (`ui/src/components/settings/primitives.tsx`)
 - `SettingsHeading`: Section header with icon, title, and description.
 - `SettingRow`: Standard configuration row with label, secondary description, and right-aligned control slot.
+- Compact controls, the only sanctioned way to size settings controls: `FieldSelectTrigger` (`h-8 w-[180px] text-[11px]`), `MicroButton` (`h-7 px-2 text-[11px]`), `FieldLabel` (`text-[12px] font-medium`), `AlertText` (`role="alert"`, `text-[11px] text-destructive`), `SubsectionHeading` (`h4`, `text-[12px] font-semibold`). Do not hand-roll these sizes in a section.
+
+### Appearance scope
+Appearance offers t3code ThemeFile v1 compatibility only: the scheme (Theme mode: Charcoal default, Dark, Light, System), the theme library, the t3code theme store and search, ThemeFile import and the theme editor. Ferryx's own accent colour, interface density, pasted theme JSON and free-form custom CSS were removed (owner decision 2026-12-03); a ThemeFile's own `css` field still applies. Old stored `accentColor`, `density` and `customCss` keys are ignored on load.
 - Note: Legacy paths `ui/src/components/ui/SettingsPrimitives.tsx` and `ui/src/components/BrowserSettingsPanel.tsx` have been deleted.
 
 ### Keycap styling recipe
@@ -284,7 +287,7 @@ compact scale; phone changes are gated on the remote root or the existing touch/
 - **Text.** Body text is at least 14px (`text-sm` / `text-phone-body`); nothing is smaller than
   12px (`text-xs` / `text-phone-meta`). `text-[10px]`, `text-[11px]` and `text-[10.5px]` are
   banned on phone surfaces. Use rem sizes (Tailwind's scale or `text-phone-*`), never `text-[Npx]`,
-  so the density setting and 200% text scaling reach every label.
+  so 200% text scaling reaches every label.
 - **Inputs.** Inputs and textareas render at 16px (`text-base` / `text-phone-input`) so iOS does
   not zoom on focus; their outline uses `border-input` / `border-chat-composer-border` (3:1).
 - **Contrast.** Body text >= 4.5:1, non-text UI (outlines, icons that carry meaning, focus) >= 3:1,
@@ -304,6 +307,9 @@ compact scale; phone changes are gated on the remote root or the existing touch/
   or an overlay (sheet, drawer, dialog) *pushes* one; the platform back gesture closes the topmost
   overlay first, then returns from a pushed screen, then leaves the app. Back never walks through
   tab taps.
+
+### Phone type tokens and radii
+Phone branches use the rem `text-phone-*` scale (`phone-meta` 12px, `phone-label` 13px, `phone-body` 14px, `phone-input` 16px for every input/select/textarea, `phone-title` 17px, `phone-display` 28px) or Tailwind `text-xs/sm/base/xl`, never `text-[Npx]`. Radii come from the ramp (`rounded-md` 6px, `rounded-lg` 8px, `rounded-xl` 12px); the only literal is the documented `rounded-[20px]` phone card. Hover fills use tokens (`hover:bg-accent`, `hover:bg-worktree-sidebar-accent/60`, `hover:bg-chat-row-hover`), never `bg-white/x`.
 
 ## 7. Accessibility Constraints
 
@@ -605,7 +611,7 @@ Cut-outs use `stroke-background`. Unknown state renders idle with the detail "St
 ### Decision card
 - Surface `rounded-xl border border-border bg-card p-3` (desktop) / `rounded-[20px] bg-chat-surface-raised p-4` (phone), `gap-2.5` between parts. No accent border or coloured edge bar.
 - Header row (one button, opens the existing terminal/session): needs glyph, session name `font-medium`, `· computer`, trailing chevron.
-- Question `font-semibold` (`text-[15px]` desktop, `text-[21px]` phone). Command: one `font-mono` line when present; pressing it shows the whole command (wrapped), with a copy button.
+- Question `font-semibold` (`text-[15px]` desktop, `text-xl` phone). Command: one `font-mono` line when present; pressing it shows the whole command (wrapped), with a copy button.
 - Recommendation line: `Recommended: n.` + reason in `text-muted-foreground`.
 - Buttons keep the prompt's own order and carry its number (`1`, `2`, ... decoration, not part of the accessible name), so they match the terminal. The recommended option is the only primary (`bg-primary text-primary-foreground`); the rest are neutral filled (`bg-secondary`). `min-h-8` desktop, `min-h-12 flex-1` phone.
 - Keyboard (desktop): the card is focusable; only while it has focus, `Enter` picks the recommended option and `1`-`9` the numbered one. There is no page-level answer shortcut.
@@ -629,11 +635,9 @@ the same scrim (dark `#333333` measures 1.41:1).
 | `--ease-out-quart` / `--ease-out-expo` / `--spring` | `ease-out-quart` / `ease-out-expo` / `ease-spring` | Decelerating surfaces; `--spring` is for a control that springs back on release |
 | `--surface-hairline` `#00000012` / `--surface-highlight` `#ffffffbf` | - | The 1px edge and top highlight that make a raised layer read on light and dark fills |
 
-Accent focus rings must clear 3:1 against both `--card` and `--background` **and**
-differ from their own `--primary`; `button.tsx` draws `ring-1` with no offset, so a
-ring equal to the fill shows no focus indicator. In light mode every accent therefore
-carries a ring one shade darker than its primary, and its own `--primary-foreground`
-(emerald keeps dark text; the other four use `#fafafa`).
+Focus rings must clear 3:1 against both `--card` and `--background` **and**
+differ from `--primary`; `button.tsx` draws `ring-1` with no offset, so a
+ring equal to the fill shows no focus indicator.
 
 `--status-X` stays a literal hex used as flat text/fill. `--status-X-solid` repeats that
 hex, and `--status-X-container` / `-border` / `-on-container` are the tinted container
@@ -647,6 +651,9 @@ single-pixel marker or a line of text: the active search match in `FilePreviewTe
 `+`/`-` lines of a diff body, a hover ground under an existing container button, a count
 pill nested inside one, and the voice orb's own tone (`VoiceCallSurface`). Everything else
 has been migrated; add no new `bg-status-X/NN`.
+
+### Session row facts
+The sidebar panel, the desktop Supervisor workspace and the phone render the same per-session triage chips (`SnoozedPill`, `DeliveryPill`, `HeldDraftIndicator`) from `lib/supervisorPanel/triageChips.ts`, and the workspace waiting rows are `SessionRow`s (`testId="waiting-row"`, trailing Open terminal). The composer is a growing `textbox` (capped at 8 lines), selecting a session moves focus to the `Selected session` region, and Cmd/Ctrl+Backslash acts only while the workspace is visible.
 
 ## 15. System Resources Dialog
 
