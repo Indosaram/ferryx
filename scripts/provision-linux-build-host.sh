@@ -191,10 +191,14 @@ git -C "$CANONICAL" worktree prune
 #     before it grants a sleep block inhibitor, and the default policy refuses, so a phone
 #     attached to this host could not keep it awake. Install the same polkit rule the .deb/.rpm
 #     ship and put this user in the group it names (effective from the next login).
+#     polkit < 0.106 reads the .pkla local-authority grant instead of the JavaScript rule.
 SLEEP_RULE="$CANONICAL/src-tauri/packaging/linux/50-ferryx-sleep-inhibit.rules"
-if [ -f "$SLEEP_RULE" ] && [ -d /usr/share/polkit-1 ]; then
+SLEEP_PKLA="$CANONICAL/src-tauri/packaging/linux/50-ferryx-sleep-inhibit.pkla"
+if [ -f "$SLEEP_RULE" ] && [ -f "$SLEEP_PKLA" ] && [ -d /usr/share/polkit-1 ]; then
   log "installing the Ferryx sleep-inhibit polkit rule"
   $SUDO install -D -m 0644 "$SLEEP_RULE" /usr/share/polkit-1/rules.d/50-ferryx-sleep-inhibit.rules
+  $SUDO install -D -m 0644 "$SLEEP_PKLA" \
+    /var/lib/polkit-1/localauthority/10-vendor.d/50-ferryx-sleep-inhibit.pkla
   $SUDO groupadd -f -r ferryx
   if [ "$(id -u)" -ne 0 ]; then
     $SUDO usermod -a -G ferryx "$(id -un)"
