@@ -5126,7 +5126,11 @@ mod transport {
                         }
                         Err(error) => {
                             // Dropping the connection lets the session's reconnect retry.
-                            tracing::debug!(code = %error.code, "remote desktop stream reopen failed");
+                            tracing::warn!(
+                                host_id = %source.host_id,
+                                code = %error.code,
+                                "remote desktop stream reopen failed"
+                            );
                             continue;
                         }
                     }
@@ -5210,7 +5214,13 @@ mod transport {
                 PumpEvent::Ws(message) => match message {
                     Some(Ok(Message::Binary(data))) => match wire::decode_bridge_frame(&data) {
                         Some((wire::BRIDGE_TCP, payload)) => {
-                            if tcp_write.write_all(payload).await.is_err() {
+                            if let Err(error) = tcp_write.write_all(payload).await {
+                                tracing::warn!(
+                                    host_id,
+                                    mode,
+                                    %error,
+                                    "remote desktop bridge: loopback TCP write failed"
+                                );
                                 return false;
                             }
                         }
@@ -5219,23 +5229,76 @@ mod transport {
                                 let _ = udp.send_to(payload, peer).await;
                             }
                         }
-                        None => return false,
-                    },
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return false,
-                    Some(Ok(_)) => {}
-                },
-                PumpEvent::Tcp(read) => match read {
-                    Ok(0) | Err(_) => {
-                        let _ = ws_tx.send(Message::Close(None)).await;
-                        return false;
-                    }
-                    Ok(n) => {
-                        let frame = wire::encode_bridge_frame(wire::BRIDGE_TCP, &tcp_buf[..n]);
-                        if ws_tx.send(Message::Binary(frame.into())).await.is_err() {
+                        None => {
+                            tracing::warn!(
+                                host_id,
+                                mode,
+                                len = data.len(),
+                                channel = data.first().copied(),
+                                "remote desktop bridge: undecodable host stream frame"
+                            );
                             return false;
                         }
+                    },
+                    Some(Ok(Message::Close(frame))) => {
+                        tracing::warn!(
+                            host_id,
+                            mode,
+                            ?frame,
+                            "remote desktop bridge: host stream closed"
+                        );
+                        return false;
                     }
+                    Some(Err(error)) => {
+                        tracing::warn!(
+                            host_id,
+                            mode,
+                            %error,
+                            "remote desktop bridge: host stream failed"
+                        );
+                        return false;
+                    }
+                    None => {
+                        tracing::warn!(
+                            host_id,
+                            mode,
+                            "remote desktop bridge: host stream ended without a close"
+                        );
+                        return false;
+                    }
+                    Some(Ok(_)) => {}
                 },
+                PumpEvent::Tcp(Ok(0)) => {
+                    tracing::info!(
+                        host_id,
+                        mode,
+                        "remote desktop bridge: viewer closed loopback TCP"
+                    );
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    return false;
+                }
+                PumpEvent::Tcp(Err(error)) => {
+                    tracing::warn!(
+                        host_id,
+                        mode,
+                        %error,
+                        "remote desktop bridge: loopback TCP read failed"
+                    );
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    return false;
+                }
+                PumpEvent::Tcp(Ok(n)) => {
+                    let frame = wire::encode_bridge_frame(wire::BRIDGE_TCP, &tcp_buf[..n]);
+                    if let Err(error) = ws_tx.send(Message::Binary(frame.into())).await {
+                        tracing::warn!(
+                            host_id,
+                            mode,
+                            %error,
+                            "remote desktop bridge: host stream TCP send failed"
+                        );
+                        return false;
+                    }
+                }
                 PumpEvent::Udp(received) => {
                     if let Ok((n, from)) = received {
                         *udp_peer = Some(from);
@@ -5243,7 +5306,13 @@ mod transport {
                         // Per packet: only a datagram that was not sent takes the WS path.
                         if !arm.send(payload) {
                             let frame = wire::encode_bridge_frame(wire::BRIDGE_UDP, payload);
-                            if ws_tx.send(Message::Binary(frame.into())).await.is_err() {
+                            if let Err(error) = ws_tx.send(Message::Binary(frame.into())).await {
+                                tracing::warn!(
+                                    host_id,
+                                    mode,
+                                    %error,
+                                    "remote desktop bridge: host stream UDP send failed"
+                                );
                                 return false;
                             }
                         }

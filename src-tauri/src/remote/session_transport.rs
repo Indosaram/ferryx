@@ -105,7 +105,8 @@ where
             &mut stream_rx,
             crate::remote::attach_crypto::MAX_ATTACH_FRAME + 16,
         )
-        .await?
+        .await
+        .inspect_err(|error| tracing::debug!(%error, "e2e splice: peer read failed"))?
         {
             let needed = frame.len().max(1);
             if plaintext.len() < needed {
@@ -119,7 +120,10 @@ where
             gateway_tx
                 .write_all(&plaintext[..read])
                 .await
-                .map_err(|_| AttachError::StreamClosed)?;
+                .map_err(|error| {
+                    tracing::debug!(%error, "e2e splice: gateway write failed");
+                    AttachError::StreamClosed
+                })?;
             if plaintext.capacity() > SCRATCH_RETAIN_BYTES {
                 plaintext.clear();
                 plaintext.shrink_to(SCRATCH_RETAIN_BYTES);
@@ -133,10 +137,10 @@ where
         let mut buffer = vec![0u8; 16 * 1024];
         let mut cipher = vec![0u8; 16 * 1024 + 16];
         loop {
-            let n = gateway_rx
-                .read(&mut buffer)
-                .await
-                .map_err(|_| AttachError::StreamClosed)?;
+            let n = gateway_rx.read(&mut buffer).await.map_err(|error| {
+                tracing::debug!(%error, "e2e splice: gateway read failed");
+                AttachError::StreamClosed
+            })?;
             if n == 0 {
                 break;
             }
@@ -150,7 +154,9 @@ where
                 t.write_message(plaintext, &mut cipher[..needed])
                     .map_err(|e| AttachError::DecryptFailed(e.to_string()))?
             };
-            crate::remote::attach_crypto::write_frame(&mut stream_tx, &cipher[..written]).await?;
+            crate::remote::attach_crypto::write_frame(&mut stream_tx, &cipher[..written])
+                .await
+                .inspect_err(|error| tracing::debug!(%error, "e2e splice: peer write failed"))?;
             if cipher.capacity() > SCRATCH_RETAIN_BYTES {
                 cipher.clear();
                 cipher.shrink_to(SCRATCH_RETAIN_BYTES);
