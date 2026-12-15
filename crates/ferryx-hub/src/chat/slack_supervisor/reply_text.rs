@@ -162,7 +162,11 @@ pub(super) fn goal_id_pattern() -> &'static Regex {
 }
 
 /// The persisted goals owned by `principal` that `reply` names.
-pub(super) async fn owned_goals_cited(pool: &SqlitePool, principal: &str, reply: &str) -> Vec<SupervisorGoal> {
+pub(super) async fn owned_goals_cited(
+    pool: &SqlitePool,
+    principal: &str,
+    reply: &str,
+) -> Vec<SupervisorGoal> {
     let mut goals = Vec::new();
     for id in goal_id_pattern().find_iter(reply) {
         if let Ok(Some(goal)) = goal_of(pool, id.as_str()).await {
@@ -184,7 +188,10 @@ pub(super) async fn stalled_goal(
     channel: &str,
     thread: Option<&str>,
 ) -> Option<StalledGoal> {
-    let goal = match cited.iter().find(|goal| goal.run_state == RunState::Degraded) {
+    let goal = match cited
+        .iter()
+        .find(|goal| goal.run_state == RunState::Degraded)
+    {
         Some(goal) => goal.clone(),
         None => {
             let thread = thread?;
@@ -213,7 +220,10 @@ pub(super) async fn stalled_goal(
             goal_of(pool, &bound?).await.ok().flatten()?
         }
     };
-    let detail = goal.state_detail.clone().unwrap_or_else(|| RunState::Degraded.as_str().to_owned());
+    let detail = goal
+        .state_detail
+        .clone()
+        .unwrap_or_else(|| RunState::Degraded.as_str().to_owned());
     let retry = if !crate::supervisor::is_config_launch_failure(&detail) {
         RetryStatus::OwnerOnly
     } else {

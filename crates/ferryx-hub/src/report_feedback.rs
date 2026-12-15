@@ -175,7 +175,11 @@ pub async fn alert_from_inbox_item(pool: &SqlitePool, item_id: &str) -> Result<O
     Ok(row.map(|(source, author, title, snippet)| AlertRef {
         source,
         sender: author,
-        subject: Some(title.filter(|title| !title.trim().is_empty()).unwrap_or(snippet)),
+        subject: Some(
+            title
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or(snippet),
+        ),
         topic_key: None,
         alert_ref: item_id.to_owned(),
     }))
@@ -216,9 +220,20 @@ async fn outbox_platform(pool: &SqlitePool, outbox_id: i64) -> Result<String> {
 
 /// Remembers the alerts an outbox row carries before it is posted, so the post (now or by the
 /// outbox retry) can name them with [`posted_from_outbox`].
-pub async fn queue_for_outbox(pool: &SqlitePool, outbox_id: i64, alerts: &[AlertRef]) -> Result<u64> {
+pub async fn queue_for_outbox(
+    pool: &SqlitePool,
+    outbox_id: i64,
+    alerts: &[AlertRef],
+) -> Result<u64> {
     let platform = outbox_platform(pool, outbox_id).await?;
-    remember_delivered(pool, &platform, OUTBOX_CHANNEL, &outbox_id.to_string(), alerts).await
+    remember_delivered(
+        pool,
+        &platform,
+        OUTBOX_CHANNEL,
+        &outbox_id.to_string(),
+        alerts,
+    )
+    .await
 }
 
 /// The outbox row `outbox_id` was posted as `posted`: its queued alerts are now remembered by
@@ -250,12 +265,14 @@ pub async fn posted_from_outbox(
         return Ok(0);
     }
     let stored = remember_delivered(pool, &platform, &posted.channel, ts, &queued).await?;
-    sqlx::query("DELETE FROM delivered_alerts WHERE platform = ? AND channel = ? AND message_id = ?")
-        .bind(&platform)
-        .bind(OUTBOX_CHANNEL)
-        .bind(outbox_id.to_string())
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "DELETE FROM delivered_alerts WHERE platform = ? AND channel = ? AND message_id = ?",
+    )
+    .bind(&platform)
+    .bind(OUTBOX_CHANNEL)
+    .bind(outbox_id.to_string())
+    .execute(pool)
+    .await?;
     Ok(stored)
 }
 
@@ -286,14 +303,13 @@ pub async fn bind_notice(
         Some((machine, session_id)) => (Some(machine.to_owned()), Some(session_id.to_owned())),
         None => (None, None),
     };
-    let session_id = session_id
-        .or_else(|| {
-            notice
-                .approval
-                .as_ref()
-                .map(|card| card.session_id.clone())
-                .filter(|id| !id.trim().is_empty())
-        });
+    let session_id = session_id.or_else(|| {
+        notice
+            .approval
+            .as_ref()
+            .map(|card| card.session_id.clone())
+            .filter(|id| !id.trim().is_empty())
+    });
     let options = notice
         .approval
         .as_ref()
@@ -328,7 +344,12 @@ pub async fn bind_notice(
     .bind(&notice.kind)
     .bind(&notice.dedupe_key)
     .bind(notice.approval.as_ref().map(|card| card.prompt_id.clone()))
-    .bind(notice.approval.as_ref().map(|card| card.screen_revision.clone()))
+    .bind(
+        notice
+            .approval
+            .as_ref()
+            .map(|card| card.screen_revision.clone()),
+    )
     .bind(options)
     .bind(&notice.text)
     .bind(&report.body)
@@ -387,7 +408,13 @@ pub async fn binding_for_thread(
     Ok((bindings.len() == 1).then(|| bindings.remove(0)))
 }
 
-type AlertRow = (String, Option<String>, Option<String>, Option<String>, String);
+type AlertRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+);
 
 fn alert_from_row((source, sender, subject, topic_key, alert_ref): AlertRow) -> AlertRef {
     AlertRef {
@@ -427,7 +454,11 @@ pub async fn alert_for_thread(
     message_id: &str,
 ) -> Result<Option<AlertRef>> {
     let mut alerts = alerts_for_thread(pool, platform, channel, message_id).await?;
-    Ok(if alerts.len() == 1 { alerts.pop() } else { None })
+    Ok(if alerts.len() == 1 {
+        alerts.pop()
+    } else {
+        None
+    })
 }
 
 /// Alerts delivered since `since`, newest first, one per (source, sender, subject).
@@ -458,7 +489,11 @@ pub const LESSON_PROJECT: &str = "owner-reporting";
 /// The lesson subject of a delivered alert: `report:<topic_key>`; an inbox item's topic is
 /// `inbox:<item id>`, as the report gate keys it.
 pub fn lesson_subject(alert: &AlertRef) -> String {
-    match alert.topic_key.as_deref().filter(|key| !key.trim().is_empty()) {
+    match alert
+        .topic_key
+        .as_deref()
+        .filter(|key| !key.trim().is_empty())
+    {
         Some(topic) => format!("report:{topic}"),
         None => format!("report:inbox:{}", alert.alert_ref),
     }
@@ -475,7 +510,8 @@ async fn learn_from_mute(
     rule: &report_rules::Rule,
 ) {
     use crate::supervisor::lessons;
-    if let Err(error) = lessons::settle(pool, &lesson_subject(alert), lessons::Outcome::Hurt).await {
+    if let Err(error) = lessons::settle(pool, &lesson_subject(alert), lessons::Outcome::Hurt).await
+    {
         tracing::warn!(%error, "report lessons were not settled hurt");
     }
     let evidence = format!("rule:{}", rule.id);
@@ -486,9 +522,15 @@ async fn learn_from_mute(
         lessons::LessonDomain::Report,
         LESSON_PROJECT,
         &if crate::locale::current().is_korean() {
-            format!("대표가 {}을 원하지 않았습니다.", report_rules::describe_ko(rule))
+            format!(
+                "대표가 {}을 원하지 않았습니다.",
+                report_rules::describe_ko(rule)
+            )
         } else {
-            format!("The owner did not want {}.", report_rules::describe_ko(rule))
+            format!(
+                "The owner did not want {}.",
+                report_rules::describe_ko(rule)
+            )
         },
         &evidence,
         resolves,
@@ -551,7 +593,9 @@ fn ask_which(feedback: Feedback, candidates: &[AlertRef]) -> String {
     }
     let (question, words) = match feedback {
         Feedback::SendKind => ("어떤 알림을 다시 보내 드릴까요?", "이건 다시 보내"),
-        Feedback::MuteKind | Feedback::NotFeedback => ("어떤 알림을 그만 보낼까요?", "이거 그만 보내"),
+        Feedback::MuteKind | Feedback::NotFeedback => {
+            ("어떤 알림을 그만 보낼까요?", "이거 그만 보내")
+        }
     };
     if candidates.is_empty() {
         return format!(
@@ -577,7 +621,9 @@ fn ask_which(feedback: Feedback, candidates: &[AlertRef]) -> String {
 fn ask_which_english(feedback: Feedback, candidates: &[AlertRef]) -> String {
     let (question, words) = match feedback {
         Feedback::SendKind => ("Which alerts should I send again?", "send these again"),
-        Feedback::MuteKind | Feedback::NotFeedback => ("Which alerts should I stop sending?", "stop sending these"),
+        Feedback::MuteKind | Feedback::NotFeedback => {
+            ("Which alerts should I stop sending?", "stop sending these")
+        }
     };
     if candidates.is_empty() {
         return format!(
@@ -629,7 +675,9 @@ pub async fn handle_owner_message(
         }
     }
     let judged = if task_only {
-        crate::supervisor::memory::split_task_only(text).1.join("\n")
+        crate::supervisor::memory::split_task_only(text)
+            .1
+            .join("\n")
     } else {
         text.to_owned()
     };
@@ -650,10 +698,7 @@ pub async fn handle_owner_message(
         Some(alert) => apply_rule(pool, judge, &alert, effect, text).await,
         None => {
             let candidates: Vec<AlertRef> = if alerts.len() > 1 {
-                alerts
-                    .into_iter()
-                    .take(ASK_MAX_ALERTS as usize)
-                    .collect()
+                alerts.into_iter().take(ASK_MAX_ALERTS as usize).collect()
             } else {
                 recent_alerts(
                     pool,
@@ -685,14 +730,21 @@ pub async fn handle_reaction(
     let Some(alert) = alert_for_thread(pool, platform, channel, message_ts).await? else {
         return Ok(None);
     };
-    apply_rule(pool, judge, &alert, Effect::Mute, &format!(":{MUTE_REACTION}:")).await
+    apply_rule(
+        pool,
+        judge,
+        &alert,
+        Effect::Mute,
+        &format!(":{MUTE_REACTION}:"),
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inbox::{classify_pending, Class};
     use crate::storage::WriteTx;
-    use crate::inbox::{Class, classify_pending};
 
     const DM: &str = "D0OWNER";
     const GITLAB: &str = "GitLab <gitlab@mg.gitlab.com>";
@@ -762,13 +814,17 @@ mod tests {
     async fn owner_reply_to_alert_stores_a_mute_rule_and_confirms_in_korean() {
         let pool = crate::storage::memory().await.unwrap();
         delivered_gitlab(&pool).await;
-        let alert = alert_for_thread(&pool, "slack", DM, "100.1").await.unwrap().unwrap();
-        assert_eq!(alert.alert_ref, "r2");
-        let judge = Judge::forced("mute_kind");
-        let reply = handle_owner_message(&pool, &judge, "slack", DM, Some("100.1"), "이거 그만 보내")
+        let alert = alert_for_thread(&pool, "slack", DM, "100.1")
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(alert.alert_ref, "r2");
+        let judge = Judge::forced("mute_kind");
+        let reply =
+            handle_owner_message(&pool, &judge, "slack", DM, Some("100.1"), "이거 그만 보내")
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(
             reply,
             "앞으로 gitlab@mg.gitlab.com의 'gitlab.com sign-in from new location' 메일 알림은 보내지 않습니다. 다시 받으시려면 '이건 다시 보내'라고 해 주세요."
@@ -788,32 +844,87 @@ mod tests {
     async fn topic_feedback_survives_changed_wording_without_muting_other_topics() {
         use crate::report_gate::{queue, Decision, Report, Salience};
         let pool = crate::storage::memory().await.unwrap();
-        let first = Report::new("first", "producer", "task:alpha", Salience::Result,
-            "요청한 초안이 준비됐습니다.").with_state("draft");
+        let first = Report::new(
+            "first",
+            "producer",
+            "task:alpha",
+            Salience::Result,
+            "요청한 초안이 준비됐습니다.",
+        )
+        .with_state("draft");
         let (_, id) = queue(&pool, "owner", &first, false).await.unwrap();
-        posted_from_outbox(&pool, id.unwrap(), &crate::chat::reply::PostedMessage {
-            channel: DM.into(), ts: Some("100.1".into()),
-        }).await.unwrap();
-        handle_owner_message(&pool, &Judge::forced("mute_kind"), "slack", DM, Some("100.1"), "이거 그만 보내")
-            .await.unwrap().unwrap();
+        posted_from_outbox(
+            &pool,
+            id.unwrap(),
+            &crate::chat::reply::PostedMessage {
+                channel: DM.into(),
+                ts: Some("100.1".into()),
+            },
+        )
+        .await
+        .unwrap();
+        handle_owner_message(
+            &pool,
+            &Judge::forced("mute_kind"),
+            "slack",
+            DM,
+            Some("100.1"),
+            "이거 그만 보내",
+        )
+        .await
+        .unwrap()
+        .unwrap();
 
-        let changed = Report::new("changed", "producer", "task:alpha", Salience::Result,
-            "검토를 마친 문서가 승인됐습니다.").with_state("reviewed");
-        assert_eq!(queue(&pool, "owner", &changed, false).await.unwrap().0, Decision::Muted);
-        let other = Report::new("other", "producer", "task:beta", Salience::Result,
-            &changed.body).with_state("reviewed");
-        assert_eq!(queue(&pool, "owner", &other, false).await.unwrap().0, Decision::Sent);
+        let changed = Report::new(
+            "changed",
+            "producer",
+            "task:alpha",
+            Salience::Result,
+            "검토를 마친 문서가 승인됐습니다.",
+        )
+        .with_state("reviewed");
+        assert_eq!(
+            queue(&pool, "owner", &changed, false).await.unwrap().0,
+            Decision::Muted
+        );
+        let other = Report::new(
+            "other",
+            "producer",
+            "task:beta",
+            Salience::Result,
+            &changed.body,
+        )
+        .with_state("reviewed");
+        assert_eq!(
+            queue(&pool, "owner", &other, false).await.unwrap().0,
+            Decision::Sent
+        );
 
-        handle_owner_message(&pool, &Judge::forced("send_kind"), "slack", DM, Some("100.1"), "이건 다시 보내")
-            .await.unwrap().unwrap();
-        assert_eq!(queue(&pool, "owner", &changed, false).await.unwrap().0, Decision::Sent);
+        handle_owner_message(
+            &pool,
+            &Judge::forced("send_kind"),
+            "slack",
+            DM,
+            Some("100.1"),
+            "이건 다시 보내",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            queue(&pool, "owner", &changed, false).await.unwrap().0,
+            Decision::Sent
+        );
     }
 
     #[tokio::test]
     async fn send_kind_reply_restores() {
         let pool = crate::storage::memory().await.unwrap();
         delivered_gitlab(&pool).await;
-        let mute = handle_owner_message(&pool, &Judge::forced("mute_kind"), "slack",
+        let mute = handle_owner_message(
+            &pool,
+            &Judge::forced("mute_kind"),
+            "slack",
             DM,
             Some("100.1"),
             "그만 보내",
@@ -821,7 +932,10 @@ mod tests {
         .await
         .unwrap();
         assert!(mute.is_some());
-        let reply = handle_owner_message(&pool, &Judge::forced("send_kind"), "slack",
+        let reply = handle_owner_message(
+            &pool,
+            &Judge::forced("send_kind"),
+            "slack",
             DM,
             Some("100.1"),
             "이건 다시 보내",
@@ -936,9 +1050,16 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         delivered_gitlab(&pool).await;
         let judge = Judge::forced("not_feedback");
-        let reply = handle_owner_message(&pool, &judge, "slack", DM, Some("100.1"), "이거 누가 로그인한 거야?")
-            .await
-            .unwrap();
+        let reply = handle_owner_message(
+            &pool,
+            &judge,
+            "slack",
+            DM,
+            Some("100.1"),
+            "이거 누가 로그인한 거야?",
+        )
+        .await
+        .unwrap();
         assert!(reply.is_none());
         // A judge that cannot answer is not feedback either.
         let broken = Judge::forced("not_an_option");
@@ -958,9 +1079,16 @@ mod tests {
             .await
             .unwrap();
         let judge = Judge::forced("mute_kind");
-        let reply = handle_owner_message(&pool, &judge, "slack", DM, Some("100.1"), "이번만: 그만 보내")
-            .await
-            .unwrap();
+        let reply = handle_owner_message(
+            &pool,
+            &judge,
+            "slack",
+            DM,
+            Some("100.1"),
+            "이번만: 그만 보내",
+        )
+        .await
+        .unwrap();
         assert_eq!(reply.as_deref(), Some(ONCE_REPLY));
         assert_eq!(rule_count(&pool).await, 0);
         assert_eq!(decision(&pool, "r2").await.2, "dismissed");
@@ -970,21 +1098,37 @@ mod tests {
     async fn feedback_without_alert_asks_once_and_stores_nothing() {
         let pool = crate::storage::memory().await.unwrap();
         let judge = Judge::forced("mute_kind");
-        let empty = handle_owner_message(&pool, &judge, "slack", DM, None, "쓸데없는 메일 알림 하지마")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(empty.starts_with("어떤 알림을 그만 보낼까요? 최근 24시간 동안 보낸 알림이 없습니다."));
+        let empty = handle_owner_message(
+            &pool,
+            &judge,
+            "slack",
+            DM,
+            None,
+            "쓸데없는 메일 알림 하지마",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            empty.starts_with("어떤 알림을 그만 보낼까요? 최근 24시간 동안 보낸 알림이 없습니다.")
+        );
         delivered_gitlab(&pool).await;
         mail(&pool, "g1", GOOGLE, "Security alert", Utc::now()).await;
         remember_delivered_items(&pool, "slack", DM, "101.1", &["g1"])
             .await
             .unwrap();
         // A reply in a thread that is not an alert is the same as no thread.
-        let reply = handle_owner_message(&pool, &judge, "slack", DM, Some("999.9"), "쓸데없는 메일 알림 하지마")
-            .await
-            .unwrap()
-            .unwrap();
+        let reply = handle_owner_message(
+            &pool,
+            &judge,
+            "slack",
+            DM,
+            Some("999.9"),
+            "쓸데없는 메일 알림 하지마",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
             reply,
             "어떤 알림을 그만 보낼까요? 최근에 보낸 알림입니다.\n\
@@ -1020,18 +1164,39 @@ mod tests {
     async fn a_no_bell_reaction_mutes_the_alert_kind() {
         let pool = crate::storage::memory().await.unwrap();
         delivered_gitlab(&pool).await;
-        assert!(handle_reaction(&pool, &Judge::forced("no_lesson"), "slack", DM, "100.1", "eyes")
-            .await
-            .unwrap()
-            .is_none());
-        assert!(handle_reaction(&pool, &Judge::forced("no_lesson"), "slack", DM, "555.5", MUTE_REACTION)
-            .await
-            .unwrap()
-            .is_none());
-        let reply = handle_reaction(&pool, &Judge::forced("no_lesson"), "slack", DM, "100.1", "no_bell::skin-tone-2")
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(handle_reaction(
+            &pool,
+            &Judge::forced("no_lesson"),
+            "slack",
+            DM,
+            "100.1",
+            "eyes"
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert!(handle_reaction(
+            &pool,
+            &Judge::forced("no_lesson"),
+            "slack",
+            DM,
+            "555.5",
+            MUTE_REACTION
+        )
+        .await
+        .unwrap()
+        .is_none());
+        let reply = handle_reaction(
+            &pool,
+            &Judge::forced("no_lesson"),
+            "slack",
+            DM,
+            "100.1",
+            "no_bell::skin-tone-2",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(reply.contains("보내지 않습니다"), "{reply}");
         let rules = report_rules::active_rules(&pool).await.unwrap();
         assert_eq!(rules.len(), 1);
@@ -1063,10 +1228,17 @@ mod tests {
             .await
             .unwrap();
         // A :no_bell: mute needs no feedback judge, so the judge here is the reflection's.
-        let reply = handle_reaction(&pool, &Judge::forced("lesson"), "slack", DM, "100.1", MUTE_REACTION)
-            .await
-            .unwrap()
-            .unwrap();
+        let reply = handle_reaction(
+            &pool,
+            &Judge::forced("lesson"),
+            "slack",
+            DM,
+            "100.1",
+            MUTE_REACTION,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(reply.contains("보내지 않습니다"), "{reply}");
         let hurt = lessons::get(&pool, &lesson.id).await.unwrap().unwrap().hurt;
         assert_eq!(hurt, 1);
@@ -1098,38 +1270,100 @@ mod tests {
         for source in ["mail", "kakao", "imessage"] {
             let pool = crate::storage::memory().await.unwrap();
             let alert = PendingAlert {
-                item_id: "first".into(), source: source.into(),
+                item_id: "first".into(),
+                source: source.into(),
                 author: Some("Service <Notify@Example.com>".into()),
                 title: Some("Your code 483920 for sign-in".into()),
-                snippet: "Your code 483920 for sign-in".into(), link: None,
-                room_type: Some("DirectChat".into()), ..Default::default()
+                snippet: "Your code 483920 for sign-in".into(),
+                link: None,
+                room_type: Some("DirectChat".into()),
+                ..Default::default()
             };
             let prefilter = crate::inbox_prefilter::PrefilterRules::default();
             // Mail reads the brief; a brief with an action keeps the mail alert a live alert.
-            let brief = crate::mail_brief::Brief { summary: "a sign-in code".into(), action: Some("use the code".into()) };
+            let brief = crate::mail_brief::Brief {
+                summary: "a sign-in code".into(),
+                action: Some("use the code".into()),
+            };
             let report = alert_report(&alert, Some(&brief), &prefilter);
             let (decision, id) = queue(&pool, "owner", &report, false).await.unwrap();
             assert_eq!(decision, Decision::Sent);
-            posted_from_outbox(&pool, id.unwrap(), &crate::chat::reply::PostedMessage {
-                channel: DM.into(), ts: Some("100.1".into()),
-            }).await.unwrap();
-            handle_owner_message(&pool, &Judge::forced("mute_kind"), "slack", DM, Some("100.1"), "이거 그만 보내")
-                .await.unwrap().unwrap();
+            posted_from_outbox(
+                &pool,
+                id.unwrap(),
+                &crate::chat::reply::PostedMessage {
+                    channel: DM.into(),
+                    ts: Some("100.1".into()),
+                },
+            )
+            .await
+            .unwrap();
+            handle_owner_message(
+                &pool,
+                &Judge::forced("mute_kind"),
+                "slack",
+                DM,
+                Some("100.1"),
+                "이거 그만 보내",
+            )
+            .await
+            .unwrap()
+            .unwrap();
             let rules = report_rules::active_rules(&pool).await.unwrap();
             assert_eq!(rules.len(), 1);
             assert_eq!(rules[0].scope.topic_key, None);
-            let next = PendingAlert { item_id: "second".into(),
-                title: Some("Your code 791362 for sign-in".into()), ..alert.clone() };
+            let next = PendingAlert {
+                item_id: "second".into(),
+                title: Some("Your code 791362 for sign-in".into()),
+                ..alert.clone()
+            };
             let next_report = alert_report(&next, Some(&brief), &prefilter);
-            assert!(report_rules::matching_rule(&pool, source, next.author.as_deref(),
-                next.title.as_deref(), Some(&next_report.topic_key)).await.unwrap().is_some());
-            assert_eq!(queue(&pool, "owner", &next_report, false).await.unwrap().0, Decision::Muted);
-            let other = PendingAlert { item_id: "other".into(),
-                title: Some("Payment approval required".into()), ..alert.clone() };
-            assert_eq!(queue(&pool, "owner", &alert_report(&other, Some(&brief), &prefilter), false).await.unwrap().0, Decision::Sent);
-            handle_owner_message(&pool, &Judge::forced("send_kind"), "slack", DM, Some("100.1"), "이건 다시 보내")
-                .await.unwrap().unwrap();
-            assert_eq!(queue(&pool, "owner", &next_report, false).await.unwrap().0, Decision::Sent);
+            assert!(report_rules::matching_rule(
+                &pool,
+                source,
+                next.author.as_deref(),
+                next.title.as_deref(),
+                Some(&next_report.topic_key)
+            )
+            .await
+            .unwrap()
+            .is_some());
+            assert_eq!(
+                queue(&pool, "owner", &next_report, false).await.unwrap().0,
+                Decision::Muted
+            );
+            let other = PendingAlert {
+                item_id: "other".into(),
+                title: Some("Payment approval required".into()),
+                ..alert.clone()
+            };
+            assert_eq!(
+                queue(
+                    &pool,
+                    "owner",
+                    &alert_report(&other, Some(&brief), &prefilter),
+                    false
+                )
+                .await
+                .unwrap()
+                .0,
+                Decision::Sent
+            );
+            handle_owner_message(
+                &pool,
+                &Judge::forced("send_kind"),
+                "slack",
+                DM,
+                Some("100.1"),
+                "이건 다시 보내",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                queue(&pool, "owner", &next_report, false).await.unwrap().0,
+                Decision::Sent
+            );
         }
     }
 
@@ -1158,23 +1392,50 @@ mod tests {
         assert_eq!(decision, Decision::Sent);
         let id = id.unwrap();
         let mut tx = pool.begin_write().await.unwrap();
-        bind_notice(&mut tx, "slack", &report, id, &notice).await.unwrap();
+        bind_notice(&mut tx, "slack", &report, id, &notice)
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
 
         // Before the post is known there is no thread to look up yet.
-        assert!(binding_for_thread(&pool, "slack", DM, "100.1").await.unwrap().is_none());
+        assert!(binding_for_thread(&pool, "slack", DM, "100.1")
+            .await
+            .unwrap()
+            .is_none());
 
-        posted_from_outbox(&pool, id, &crate::chat::reply::PostedMessage {
-            channel: DM.into(), ts: Some("100.1".into()),
-        }).await.unwrap();
-        let binding = binding_for_thread(&pool, "slack", DM, "100.1").await.unwrap().unwrap();
+        posted_from_outbox(
+            &pool,
+            id,
+            &crate::chat::reply::PostedMessage {
+                channel: DM.into(),
+                ts: Some("100.1".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let binding = binding_for_thread(&pool, "slack", DM, "100.1")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(binding.machine.as_deref(), Some("local"));
         assert_eq!(binding.session_id.as_deref(), Some("pane"));
         assert_eq!(binding.prompt_id.as_deref(), Some("prompt-1"));
         assert_eq!(binding.screen_revision.as_deref(), Some("r9"));
-        assert_eq!(binding.options, vec!["Proceed".to_owned(), "Stop".to_owned()]);
-        assert_eq!(binding.question.as_deref(), Some("❓ local · pane: Proceed?"));
-        assert!(bindings_for_thread(&pool, "slack", DM, "100.1").await.unwrap().len() == 1);
+        assert_eq!(
+            binding.options,
+            vec!["Proceed".to_owned(), "Stop".to_owned()]
+        );
+        assert_eq!(
+            binding.question.as_deref(),
+            Some("❓ local · pane: Proceed?")
+        );
+        assert!(
+            bindings_for_thread(&pool, "slack", DM, "100.1")
+                .await
+                .unwrap()
+                .len()
+                == 1
+        );
     }
 
     #[tokio::test]
@@ -1190,7 +1451,9 @@ mod tests {
         }
         let mut tx = pool.begin_write().await.unwrap();
         for (report, id, notice) in &queued {
-            bind_notice(&mut tx, "slack", report, *id, notice).await.unwrap();
+            bind_notice(&mut tx, "slack", report, *id, notice)
+                .await
+                .unwrap();
         }
         tx.commit().await.unwrap();
         sqlx::query(
@@ -1201,8 +1464,17 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        assert_eq!(bindings_for_thread(&pool, "slack", DM, "100.1").await.unwrap().len(), 2);
-        assert!(binding_for_thread(&pool, "slack", DM, "100.1").await.unwrap().is_none());
+        assert_eq!(
+            bindings_for_thread(&pool, "slack", DM, "100.1")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(binding_for_thread(&pool, "slack", DM, "100.1")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -1211,7 +1483,10 @@ mod tests {
         // The GitLab sign-in alert was delivered to the owner as Slack message 100.1.
         delivered_gitlab(&pool).await;
         // The owner replies in its thread.
-        let reply = handle_owner_message(&pool, &Judge::forced("mute_kind"), "slack",
+        let reply = handle_owner_message(
+            &pool,
+            &Judge::forced("mute_kind"),
+            "slack",
             DM,
             Some("100.1"),
             "이거 그만 보내",

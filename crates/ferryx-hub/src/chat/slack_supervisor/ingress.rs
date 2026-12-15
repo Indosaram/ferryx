@@ -1,7 +1,11 @@
 use super::*;
 
 pub(super) fn thread_hold_command(text: &str) -> Option<bool> {
-    let normalized = text.trim().trim_end_matches(['.', '!']).trim().to_lowercase();
+    let normalized = text
+        .trim()
+        .trim_end_matches(['.', '!'])
+        .trim()
+        .to_lowercase();
     match normalized.as_str() {
         "/hold" | "/pause" | "hold" | "pause" | "멈춰" | "기다려" => Some(true),
         "/continue" | "continue" | "계속해" => Some(false),
@@ -12,7 +16,11 @@ pub(super) fn thread_hold_command(text: &str) -> Option<bool> {
 /// The owner's own words in `root`, the thread root a reply was enriched with, when the owner
 /// wrote it and it is not the message itself. A root by the bot or anyone else is not the
 /// owner's request.
-pub(super) fn owner_thread_root(root: &Value, admitted: &Admitted, principal: &str) -> Option<String> {
+pub(super) fn owner_thread_root(
+    root: &Value,
+    admitted: &Admitted,
+    principal: &str,
+) -> Option<String> {
     let owner = principal.rsplit(':').next()?;
     let root_ts = root.get("ts").and_then(Value::as_str)?;
     let user = root.get("user").and_then(Value::as_str)?;
@@ -51,12 +59,28 @@ pub async fn try_handle(
         {
             let reply = if command {
                 match crate::supervisor::hold::slack_thread_command(
-                    pool, &conversation.runtime(), &admitted.channel, thread_ts, &routed.principal,
-                ).await {
+                    pool,
+                    &conversation.runtime(),
+                    &admitted.channel,
+                    thread_ts,
+                    &routed.principal,
+                )
+                .await
+                {
                     Ok(held) => {
-                        let names = held.iter().map(|entry| entry.split_once(':').map_or(entry.as_str(), |(lane, _)| lane)).collect::<Vec<_>>();
-                        if names.is_empty() { "No working lanes in this thread needed a hold.".to_owned() }
-                        else { format!("Held lanes: {}.", names.join(", ")) }
+                        let names = held
+                            .iter()
+                            .map(|entry| {
+                                entry
+                                    .split_once(':')
+                                    .map_or(entry.as_str(), |(lane, _)| lane)
+                            })
+                            .collect::<Vec<_>>();
+                        if names.is_empty() {
+                            "No working lanes in this thread needed a hold.".to_owned()
+                        } else {
+                            format!("Held lanes: {}.", names.join(", "))
+                        }
                     }
                     Err(error) => {
                         if error.message.starts_with("not held") {
@@ -67,16 +91,33 @@ pub async fn try_handle(
                     }
                 }
             } else {
-                match crate::supervisor::hold::resume_slack_thread(pool, &admitted.channel, thread_ts).await {
+                match crate::supervisor::hold::resume_slack_thread(
+                    pool,
+                    &admitted.channel,
+                    thread_ts,
+                )
+                .await
+                {
                     Ok(held) => {
-                        let names = held.iter().map(|entry| entry.split_once(':').map_or(entry.as_str(), |(lane, _)| lane)).collect::<Vec<_>>();
-                        if names.is_empty() { "No held lanes in this thread to continue.".to_owned() }
-                        else { format!("Continued lanes: {}.", names.join(", ")) }
+                        let names = held
+                            .iter()
+                            .map(|entry| {
+                                entry
+                                    .split_once(':')
+                                    .map_or(entry.as_str(), |(lane, _)| lane)
+                            })
+                            .collect::<Vec<_>>();
+                        if names.is_empty() {
+                            "No held lanes in this thread to continue.".to_owned()
+                        } else {
+                            format!("Continued lanes: {}.", names.join(", "))
+                        }
                     }
                     Err(error) => format!("continue failed: {error}"),
                 }
             };
-            super::slack_turn::post(&admitted.channel, admitted.reply_thread.as_deref(), &reply).await;
+            super::slack_turn::post(&admitted.channel, admitted.reply_thread.as_deref(), &reply)
+                .await;
             return Some(reply);
         }
     }
@@ -104,7 +145,8 @@ pub async fn try_handle(
         source_adapter: ChannelProvider::Slack,
         source_message_id: routed.source_message_id.clone(),
         source_body: owner_text.clone(),
-        original_body: thread_root.and_then(|root| owner_thread_root(root, admitted, &routed.principal)),
+        original_body: thread_root
+            .and_then(|root| owner_thread_root(root, admitted, &routed.principal)),
         channel_binding_id: routed.channel_binding_id.clone(),
         choices: OwnerChoices {
             project_id: routed.project_id.clone(),
@@ -113,8 +155,20 @@ pub async fn try_handle(
     };
     let reply_reference = super::slack_turn::reply_thread_ts(&admitted.event)
         .map(str::to_owned)
-        .or_else(|| admitted.event.pointer("/message/ts").and_then(Value::as_str).map(str::to_owned))
-        .or_else(|| admitted.event.get("quoted_message_ts").and_then(Value::as_str).map(str::to_owned));
+        .or_else(|| {
+            admitted
+                .event
+                .pointer("/message/ts")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            admitted
+                .event
+                .get("quoted_message_ts")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
     let guard = TurnGuard::register(&routed.scope, actor, reply_reference);
     let turn = guard.generation;
     // Cron deliveries mirrored into this session ride on the turn, consumed only on success.
@@ -245,9 +299,16 @@ pub async fn try_handle(
             // The supervisor chose silence and the turn left nothing the owner must read: no
             // post. The owner was answered by it, so the obligation closes as a suppressed
             // silence does.
-            crate::supervisor::obligations::note_answered(pool, "slack", &routed.source_message_id).await;
+            crate::supervisor::obligations::note_answered(pool, "slack", &routed.source_message_id)
+                .await;
             super::slack_turn::react(&admitted.channel, &admitted.message_ts, "eyes", false).await;
-            super::slack_turn::react(&admitted.channel, &admitted.message_ts, "white_check_mark", true).await;
+            super::slack_turn::react(
+                &admitted.channel,
+                &admitted.message_ts,
+                "white_check_mark",
+                true,
+            )
+            .await;
         }
         // An empty turn that was not a chosen silence answered nothing: the request stays open
         // (and keeps its read receipt) and the lead continues once.
@@ -286,8 +347,12 @@ pub async fn try_handle(
             {
                 tracing::warn!(%error, "supervisor question message reference was not stored");
             }
-            if let Err(error) =
-                crate::supervisor::obligations::mark_answered(pool, "slack", &routed.source_message_id).await
+            if let Err(error) = crate::supervisor::obligations::mark_answered(
+                pool,
+                "slack",
+                &routed.source_message_id,
+            )
+            .await
             {
                 tracing::error!(%error, "delivered owner answer was not marked answered");
             }
@@ -319,7 +384,12 @@ pub async fn try_handle(
 
 /// Opens the owner message's obligation, with the owner's words for its language and the
 /// continuation notice, and arms its holding-line timer in the message's thread.
-pub(super) async fn open_owner_obligation(pool: &SqlitePool, admitted: &Admitted, source_message_id: &str, owner_text: &str) {
+pub(super) async fn open_owner_obligation(
+    pool: &SqlitePool,
+    admitted: &Admitted,
+    source_message_id: &str,
+    owner_text: &str,
+) {
     crate::supervisor::obligations::open_and_arm(
         pool,
         &crate::supervisor::obligations::OwnerRequest {
@@ -337,7 +407,11 @@ pub(super) async fn open_owner_obligation(pool: &SqlitePool, admitted: &Admitted
 
 /// The owner's message is the supervisor's but its thread could not be bound: the owner is
 /// told so in the same thread (never answered by the legacy persona instead).
-pub(super) async fn refuse_unbound(pool: &SqlitePool, admitted: &Admitted, source_message_id: &str) -> String {
+pub(super) async fn refuse_unbound(
+    pool: &SqlitePool,
+    admitted: &Admitted,
+    source_message_id: &str,
+) -> String {
     let owner_text = owner_authored_text(&admitted.event, &admitted.bot_user);
     super::slack_turn::react(&admitted.channel, &admitted.message_ts, "eyes", true).await;
     open_owner_obligation(pool, admitted, source_message_id, &owner_text).await;
@@ -400,7 +474,13 @@ pub(super) async fn continue_open_requests(
     if text.trim().is_empty() || super::reply::is_explicit_silence(&text) {
         return;
     }
-    match super::slack_turn::post_checked(&admitted.channel, admitted.reply_thread.as_deref(), &text).await {
+    match super::slack_turn::post_checked(
+        &admitted.channel,
+        admitted.reply_thread.as_deref(),
+        &text,
+    )
+    .await
+    {
         Ok(outcome) if outcome.answered_owner() => {
             crate::supervisor::obligations::answer_continuation(pool, &continuation).await;
         }
@@ -418,7 +498,10 @@ pub(crate) async fn begin_lane_message(
     pane: &str,
 ) -> Option<LaneMessage> {
     let event = frame.pointer("/payload/event")?;
-    let ts = event.get("ts").and_then(Value::as_str).filter(|ts| !ts.is_empty())?;
+    let ts = event
+        .get("ts")
+        .and_then(Value::as_str)
+        .filter(|ts| !ts.is_empty())?;
     let team = frame
         .pointer("/payload/team_id")
         .or_else(|| event.get("team"))
@@ -452,7 +535,11 @@ pub(crate) async fn begin_lane_message(
 
 /// Answers the owner's lane-routed message in its thread: where it went, or why it did not get
 /// there (`error`), which settles its obligation.
-pub(crate) async fn finish_lane_message(pool: &SqlitePool, lane: &LaneMessage, error: Option<&str>) {
+pub(crate) async fn finish_lane_message(
+    pool: &SqlitePool,
+    lane: &LaneMessage,
+    error: Option<&str>,
+) {
     let text = super::discord_supervisor::lane_ack(lane.language, &lane.pane, error);
     let delivery = settle_owner_delivery(
         pool,
@@ -466,7 +553,11 @@ pub(crate) async fn finish_lane_message(pool: &SqlitePool, lane: &LaneMessage, e
     .await;
     if matches!(delivery, OwnerDelivery::Answered(_)) {
         super::slack_turn::react(&lane.channel, &lane.ts, "eyes", false).await;
-        let done = if error.is_some() { "x" } else { "white_check_mark" };
+        let done = if error.is_some() {
+            "x"
+        } else {
+            "white_check_mark"
+        };
         super::slack_turn::react(&lane.channel, &lane.ts, done, true).await;
     }
 }
@@ -496,7 +587,9 @@ pub async fn try_dashboard(
             thread_id: None,
             text,
         },
-        std::sync::Arc::new(crate::supervisor::obligations::OwnerChatNotifier(pool.clone())),
+        std::sync::Arc::new(crate::supervisor::obligations::OwnerChatNotifier(
+            pool.clone(),
+        )),
     )
     .await;
     let lock = super::slack_turn::session_lock(&storage_key);
@@ -507,13 +600,27 @@ pub async fn try_dashboard(
     let reply = match conversation {
         None => ENGINE_UNAVAILABLE_NOTICE.to_owned(),
         Some(conversation) => {
-            crate::supervisor::obligations::note_status(pool, ChannelProvider::Desktop.as_str(), &request_id, "running").await;
-            let guard = crate::supervisor::app_work::AppTurnGuard::begin(conversation.runtime().turns(), &request_id, text);
+            crate::supervisor::obligations::note_status(
+                pool,
+                ChannelProvider::Desktop.as_str(),
+                &request_id,
+                "running",
+            )
+            .await;
+            let guard = crate::supervisor::app_work::AppTurnGuard::begin(
+                conversation.runtime().turns(),
+                &request_id,
+                text,
+            );
             let cause = crate::usage::CallCause::new("owner_message:dashboard")
                 .events([format!("dashboard:{storage_key}")]);
             let answer = crate::usage::with_cause(
                 cause,
-                conversation.converse(&crate::supervisor::app_work::app_scope(), guard.token(), text),
+                conversation.converse(
+                    &crate::supervisor::app_work::app_scope(),
+                    guard.token(),
+                    text,
+                ),
             )
             .await;
             let outcomes = guard.outcomes();
@@ -534,7 +641,8 @@ pub async fn try_dashboard(
         }
     };
     if !reply.trim().is_empty() {
-        if let Err(error) = super::transcript::record(pool, &storage_key, "assistant", &reply).await {
+        if let Err(error) = super::transcript::record(pool, &storage_key, "assistant", &reply).await
+        {
             tracing::warn!(%error, "dashboard supervisor reply was not stored");
         }
         if slack {
@@ -542,7 +650,12 @@ pub async fn try_dashboard(
         }
     }
     // The reply is in the transcript the dashboard streams: the owner was answered.
-    crate::supervisor::obligations::note_answered(pool, ChannelProvider::Desktop.as_str(), &request_id).await;
+    crate::supervisor::obligations::note_answered(
+        pool,
+        ChannelProvider::Desktop.as_str(),
+        &request_id,
+    )
+    .await;
     crate::dashboard_api::notify_messages_changed();
     reply
 }
@@ -561,10 +674,17 @@ pub async fn refuse_without_engine(pool: &SqlitePool, admitted: &Admitted) -> bo
     }
     let storage_key = admitted.key.storage_key();
     persist_session(pool, &admitted.key).await;
-    if let Err(error) = super::transcript::record(pool, &storage_key, "assistant", ENGINE_UNAVAILABLE_NOTICE).await {
+    if let Err(error) =
+        super::transcript::record(pool, &storage_key, "assistant", ENGINE_UNAVAILABLE_NOTICE).await
+    {
         tracing::warn!(%error, "supervisor unavailable reply was not stored");
     }
-    super::slack_turn::post(&admitted.channel, admitted.reply_thread.as_deref(), ENGINE_UNAVAILABLE_NOTICE).await;
+    super::slack_turn::post(
+        &admitted.channel,
+        admitted.reply_thread.as_deref(),
+        ENGINE_UNAVAILABLE_NOTICE,
+    )
+    .await;
     true
 }
 

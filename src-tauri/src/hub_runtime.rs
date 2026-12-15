@@ -5,10 +5,10 @@
 //! which uses the shared reference-chat input queue and refuses a pane a person just typed in.
 use std::sync::Arc;
 
-pub(crate) mod holder_link;
-mod holder_forward;
-pub(crate) mod holder_refs;
 mod holder_events;
+mod holder_forward;
+pub(crate) mod holder_link;
+pub(crate) mod holder_refs;
 
 pub(crate) use holder_events::relay_holder_events;
 
@@ -24,15 +24,16 @@ use crate::agent_control::{AgentControlOp, AgentControlState};
 use crate::daemon::client::DaemonClient;
 use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
 use crate::daemon::server::DaemonServer;
-use crate::remote::state::RemoteGatewayState;
 use crate::remote::reference_chat::types::{ReferencePart, ReferencePromptAnswer, ReferenceTurn};
+use crate::remote::state::RemoteGatewayState;
 
-mod setup;
-mod seed;
 mod omo_memory;
+mod seed;
+mod setup;
 pub use setup::{
-    agent_memory_block, supervisor_adopt_all, supervisor_setup, supervisor_setup_local, supervisor_setup_run, supervisor_setup_status, SetupError, SetupProject,
-    SetupRunRequest, SLACK_TEAM_UNRESOLVED,
+    agent_memory_block, supervisor_adopt_all, supervisor_setup, supervisor_setup_local,
+    supervisor_setup_run, supervisor_setup_status, SetupError, SetupProject, SetupRunRequest,
+    SLACK_TEAM_UNRESOLVED,
 };
 
 mod bridge;
@@ -175,7 +176,10 @@ fn supervisor_launch() -> Option<HubLaunch> {
 
 /// Publishes the hub and launch inputs the view, the phone and control.sock act on.
 fn publish_hub(launch: &HubLaunch, running: &Arc<tokio::sync::Mutex<Option<Generation>>>) {
-    slot_set(&SUPERVISOR_VIEW, Some((Arc::clone(&launch.hub), Arc::clone(running))));
+    slot_set(
+        &SUPERVISOR_VIEW,
+        Some((Arc::clone(&launch.hub), Arc::clone(running))),
+    );
     slot_set(&SUPERVISOR_LAUNCH, Some(launch.clone()));
     HUB_PUBLISHED.send_replace(true);
 }

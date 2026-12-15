@@ -97,7 +97,11 @@ pub async fn post_message(channel: &str, text: &str) -> Result<String> {
 
 /// Posts a threaded supervisor reply and returns Slack's message timestamp when available. It
 /// answers the owner, so the outbound rate cap never holds it.
-pub async fn post_returning_ts(channel: &str, thread: Option<&str>, text: &str) -> Result<Option<String>> {
+pub async fn post_returning_ts(
+    channel: &str,
+    thread: Option<&str>,
+    text: &str,
+) -> Result<Option<String>> {
     let mut body = serde_json::json!({"channel": channel, "text": text});
     if let Some(thread) = thread {
         body["thread_ts"] = Value::String(thread.to_owned());

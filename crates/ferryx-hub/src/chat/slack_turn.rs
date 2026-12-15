@@ -82,10 +82,7 @@ fn split_list(raw: Option<String>) -> Vec<String> {
 impl SlackTurnConfig {
     /// Reads hub config (which can load the hub env file) and creates the Slack workspace
     /// root: blocking file IO, so async callers run it on the blocking pool.
-    pub fn from_env(
-        binary: &str,
-        owner: Option<&str>,
-    ) -> Self {
+    pub fn from_env(binary: &str, owner: Option<&str>) -> Self {
         let var = |name: &str| crate::hub_env::var(name).ok();
         let mut allowed_users = split_list(var("SLACK_ALLOWED_USERS"));
         if let Some(owner) = owner.map(str::trim).filter(|owner| !owner.is_empty()) {
@@ -294,9 +291,14 @@ pub async fn admit_for_hub(
     let team = str_field(payload, "team_id")
         .or_else(|| str_field(event, "team"))
         .filter(|team| !team.is_empty());
-    if super::slack_supervisor::owner_principal(pool, team, user).await.is_some() {
+    if super::slack_supervisor::owner_principal(pool, team, user)
+        .await
+        .is_some()
+    {
         let mut owner_config = config.clone();
-        owner_config.free_channels.push(str_field(event, "channel")?.to_owned());
+        owner_config
+            .free_channels
+            .push(str_field(event, "channel")?.to_owned());
         admit(&owner_config, payload, &bot, known)
     } else {
         admit(config, payload, &bot, known)
@@ -571,7 +573,13 @@ pub(crate) async fn post_checked(
     }
     super::slack::deliver_omo(channel, thread, &text)
         .await
-        .map(|posted| if posted { PostOutcome::Delivered } else { PostOutcome::NoToken })
+        .map(|posted| {
+            if posted {
+                PostOutcome::Delivered
+            } else {
+                PostOutcome::NoToken
+            }
+        })
 }
 
 pub(crate) async fn react(channel: &str, ts: &str, name: &str, add: bool) {
@@ -826,8 +834,11 @@ async fn notify_ack_failure_for(
         "INSERT INTO turn_failure_notices(session_key, turn_seq, kind, state, created_at)
          VALUES(?, ?, 'ack_timeout', 'claimed', ?) ON CONFLICT DO NOTHING",
     )
-    .bind(&session_key).bind(turn_seq).bind(&now)
-    .execute(pool).await;
+    .bind(&session_key)
+    .bind(turn_seq)
+    .bind(&now)
+    .execute(pool)
+    .await;
     match claimed {
         Ok(done) if done.rows_affected() == 0 => return Some(AckNotice::Duplicate),
         Ok(_) => {}
@@ -852,15 +863,25 @@ async fn notify_ack_failure_for(
                 "INSERT INTO turn_failure_notices(session_key, turn_seq, kind, state, created_at)
                  VALUES(?, ?, 'ack_timeout', 'uncertain', ?) ON CONFLICT DO NOTHING",
             )
-            .bind(&session_key).bind(turn_seq).bind(&now)
-            .execute(pool).await
+            .bind(&session_key)
+            .bind(turn_seq)
+            .bind(&now)
+            .execute(pool)
+            .await
             {
                 tracing::error!(%error, session = %session_key, "ack failure notice uncertainty not recorded either");
             }
             return Some(AckNotice::Uncertain);
         }
     }
-    let reply_key = SessionKey::new("slack", None::<String>, channel, turn.reply_thread.clone(), "owner").storage_key();
+    let reply_key = SessionKey::new(
+        "slack",
+        None::<String>,
+        channel,
+        turn.reply_thread.clone(),
+        "owner",
+    )
+    .storage_key();
     let notice = undeliverable_notice(&failure);
     // Several owner turns failing together would each claim a notice: the same text already
     // queued to this conversation within the window is recorded as a duplicate, not posted again.
@@ -896,8 +917,10 @@ async fn notify_ack_failure_for(
                 "UPDATE turn_failure_notices SET state='uncertain'
                  WHERE session_key=? AND turn_seq=? AND kind='ack_timeout'",
             )
-            .bind(&session_key).bind(turn_seq)
-            .execute(pool).await
+            .bind(&session_key)
+            .bind(turn_seq)
+            .execute(pool)
+            .await
             {
                 // The row stays 'claimed' with no outbox id: still visibly unconfirmed.
                 tracing::error!(%error, session = %session_key, "ack failure notice uncertainty not recorded");
@@ -907,7 +930,13 @@ async fn notify_ack_failure_for(
     }
 }
 
-async fn emit_result(pool: &SqlitePool, turn: &SessionTurn, text: &str, commitments: Commitments, final_answer: bool) -> bool {
+async fn emit_result(
+    pool: &SqlitePool,
+    turn: &SessionTurn,
+    text: &str,
+    commitments: Commitments,
+    final_answer: bool,
+) -> bool {
     match &turn.reply_channel {
         Some(channel) => {
             let text = outgoing_text(text);
@@ -930,11 +959,18 @@ async fn emit_result(pool: &SqlitePool, turn: &SessionTurn, text: &str, commitme
                 "owner",
             );
             if let Err(error) = crate::report_gate::consolidate_turn_report(
-                pool, &session.storage_key(), &mut report,
-            ).await {
+                pool,
+                &session.storage_key(),
+                &mut report,
+            )
+            .await
+            {
                 tracing::warn!(%error, "turn report comparison unavailable; preserving new report");
             }
-            let deferred = report.turn.as_ref().is_some_and(|context| context.opens_commitment)
+            let deferred = report
+                .turn
+                .as_ref()
+                .is_some_and(|context| context.opens_commitment)
                 && report.salience == crate::report_gate::Salience::Internal;
             match crate::owner_alert::notify_report(pool, &session.storage_key(), &report).await {
                 Ok(posted) => deferred && !posted,
@@ -955,25 +991,37 @@ async fn emit_result(pool: &SqlitePool, turn: &SessionTurn, text: &str, commitme
     }
 }
 
-pub async fn delivery_report(pool: &SqlitePool, turn: &SessionTurn, text: &str, final_answer: bool) -> crate::Result<crate::report_gate::Report> {
+pub async fn delivery_report(
+    pool: &SqlitePool,
+    turn: &SessionTurn,
+    text: &str,
+    final_answer: bool,
+) -> crate::Result<crate::report_gate::Report> {
     let mut report = turn_report(turn, text);
     // Routing identity: only the final message answers the owner's message. Its importance is
     // judged later from the content, with the phase and the request as inputs.
     report.reply_to_owner &= final_answer;
     report.turn = Some(crate::report_gate::TurnContext {
-        final_answer, request: turn.text.clone(), salience_judged: false, delivered_in_turn: false,
+        final_answer,
+        request: turn.text.clone(),
+        salience_judged: false,
+        delivered_in_turn: false,
         opens_commitment: false,
     });
     if report.source == "inbox" {
         if let Some(item) = report.topic_key.strip_prefix("inbox:") {
-            let source: Option<(String, Option<String>)> = sqlx::query_as(
-                "SELECT source,author FROM inbox_items WHERE id=?")
-                .bind(item).fetch_optional(pool).await?;
+            let source: Option<(String, Option<String>)> =
+                sqlx::query_as("SELECT source,author FROM inbox_items WHERE id=?")
+                    .bind(item)
+                    .fetch_optional(pool)
+                    .await?;
             if let Some((source, author)) = source {
                 report.source = source;
                 report.sender = author;
             } else {
-                return Err(crate::HubError::message("urgent inbox report has no source item"));
+                return Err(crate::HubError::message(
+                    "urgent inbox report has no source item",
+                ));
             }
         }
     }
@@ -986,8 +1034,11 @@ pub fn turn_report(turn: &SessionTurn, text: &str) -> crate::report_gate::Report
     let mut report = Report::new(
         id,
         "slack_turn",
-        format!("turn:{}:{}", turn.key.storage_key(),
-            turn.status_ts.as_deref().unwrap_or(&turn.text)),
+        format!(
+            "turn:{}:{}",
+            turn.key.storage_key(),
+            turn.status_ts.as_deref().unwrap_or(&turn.text)
+        ),
         Salience::Result,
         text,
     );
@@ -1011,7 +1062,10 @@ pub fn turn_report(turn: &SessionTurn, text: &str) -> crate::report_gate::Report
         // the lane supplies it, decides an unchanged repeat without a judgment.
         report.source = "kibitzer".into();
         report.topic_key = format!("kibitzer:open-items:{}", turn.key.storage_key());
-        if let Some((state, _)) = event.strip_prefix("[report_state=").and_then(|rest| rest.split_once(']')) {
+        if let Some((state, _)) = event
+            .strip_prefix("[report_state=")
+            .and_then(|rest| rest.split_once(']'))
+        {
             report = report.with_state(state);
         }
     } else if turn.text.contains("action_loop:") {
@@ -1099,7 +1153,11 @@ impl TurnStatus {
     }
 
     /// [`Self::finish`] with `answered` saying whether the turn posts its own message.
-    pub(crate) async fn finish_answered(self, outcome: std::result::Result<(), String>, answered: bool) {
+    pub(crate) async fn finish_answered(
+        self,
+        outcome: std::result::Result<(), String>,
+        answered: bool,
+    ) {
         self.ticker.abort();
         let _ = self.ticker.await;
         if let Some(message) = self.driver.lock().await.take() {
@@ -1128,13 +1186,9 @@ fn follow_ups(pool: &SqlitePool, turn: &SessionTurn) -> tokio::sync::mpsc::Unbou
             // owner sees it, and a background run opens no commitment of its own.
             emit_result(&pool, &turn, &text, Commitments::default(), true).await;
             if turn.reply_channel.is_some() {
-                if let Err(error) = super::transcript::record(
-                    &pool,
-                    &turn.key.storage_key(),
-                    "assistant",
-                    &text,
-                )
-                .await
+                if let Err(error) =
+                    super::transcript::record(&pool, &turn.key.storage_key(), "assistant", &text)
+                        .await
                 {
                     tracing::warn!(%error, "background reply was not stored");
                 }
@@ -1296,8 +1350,14 @@ pub async fn run_session_turn(
                 (text, Vec::new())
             };
             if !text.trim().is_empty() {
-                relay_interim(&relay_pool, &relay_turn, relay_status.as_ref(), &relay_held, &text)
-                    .await;
+                relay_interim(
+                    &relay_pool,
+                    &relay_turn,
+                    relay_status.as_ref(),
+                    &relay_held,
+                    &text,
+                )
+                .await;
             }
             if let Some(target) = &relay_target {
                 super::report_claims::record_and_schedule(&relay_pool, target, claims, claim_delay)
@@ -1346,7 +1406,9 @@ pub async fn run_session_turn(
         // Any other failed attempt (or one the fallback chain did not recover) is retried once
         // by the hub itself, resuming the attempt on a distinct fallback/background model (or the
         // turn's own model), so the owner never has to resend.
-        let Some(error) = omo_client::attempt_failure(&result).filter(|_| omo_client::retry_eligible(&result)) else {
+        let Some(error) =
+            omo_client::attempt_failure(&result).filter(|_| omo_client::retry_eligible(&result))
+        else {
             return result;
         };
         let retry = omo_client::retry_request(
@@ -1376,7 +1438,10 @@ pub async fn run_session_turn(
     };
     drop(registration);
     let _ = relay.await;
-    let held = held.lock().unwrap_or_else(|poison| poison.into_inner()).take();
+    let held = held
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .take();
     let stopped = matches!(&result, Err(error) if error.to_string().contains(omo_client::STOPPED));
     let failure = omo_client::attempt_failure(&result);
     if let Some(status_message) = status_message {
@@ -1399,15 +1464,17 @@ pub async fn run_session_turn(
             if error.contains(omo_client::TURN_START_ACK_TIMEOUT))
         {
             state.metadata.remove("omo_thread_id");
-            state.metadata.insert("legacy_recap_pending".into(), json!(true));
+            state
+                .metadata
+                .insert("legacy_recap_pending".into(), json!(true));
             if let Err(error) = save_state(pool, &turn.key, &state).await {
                 tracing::error!(session = %storage_key, %error, "ambiguous session pointer was not cleared");
             }
         }
         tracing::warn!(session = %storage_key, error = %failure, "session turn failed after its retry");
         // One identity for this owner turn, shared by the resume event and the notice claim.
-        let owner_turn = owner_turn_id(&turn)
-            .unwrap_or_else(|| format!("dashboard:{}", uuid::Uuid::new_v4()));
+        let owner_turn =
+            owner_turn_id(&turn).unwrap_or_else(|| format!("dashboard:{}", uuid::Uuid::new_v4()));
         settle_failure(pool, &turn, &failure, &owner_turn, &result).await;
         status(&turn, "x", true).await;
         return None;
@@ -1469,7 +1536,16 @@ pub async fn run_session_turn(
         }
     }
     // A withheld promise is not a finished request: its result is still owed.
-    status(&turn, if pending { "hourglass_flowing_sand" } else { "white_check_mark" }, true).await;
+    status(
+        &turn,
+        if pending {
+            "hourglass_flowing_sand"
+        } else {
+            "white_check_mark"
+        },
+        true,
+    )
+    .await;
     tracing::info!(
         session = %storage_key,
         resumed = outcome.resumed,
@@ -1530,8 +1606,14 @@ fn is_foreign_interim(text: &str) -> bool {
 
 /// The session the report gate files a Slack turn's reports under.
 fn gate_session(channel: &str, turn: &SessionTurn) -> String {
-    SessionKey::new("slack", None::<String>, channel, turn.reply_thread.clone(), "owner")
-        .storage_key()
+    SessionKey::new(
+        "slack",
+        None::<String>,
+        channel,
+        turn.reply_thread.clone(),
+        "owner",
+    )
+    .storage_key()
 }
 
 /// One interim message of a running turn. Foreign-language narration is dropped; an owner
@@ -1943,7 +2025,11 @@ async fn thread_replies_context(
     key: &SessionKey,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<String> {
-    if key.thread_id.as_deref().is_some_and(|thread| !thread.is_empty()) {
+    if key
+        .thread_id
+        .as_deref()
+        .is_some_and(|thread| !thread.is_empty())
+    {
         return None;
     }
     let storage_key = key.storage_key();
@@ -1969,7 +2055,10 @@ async fn thread_replies_context(
         .into_iter()
         .filter_map(|(session, role, content)| {
             let session = SessionKey::from_storage_key(&session).ok()?;
-            let thread = session.thread_id.as_deref().filter(|thread| !thread.is_empty())?;
+            let thread = session
+                .thread_id
+                .as_deref()
+                .filter(|thread| !thread.is_empty())?;
             if session.platform != key.platform || session.channel_id != key.channel_id {
                 return None;
             }
@@ -2023,7 +2112,12 @@ fn split_commitment_thread_ref(thread_ref: &str) -> (&str, Option<&str>) {
 /// The commitment ledger on a bot reply in an owner conversation ([`crate::commitments::track`]):
 /// the reply closes every open promise of this conversation it delivers, and a reply that
 /// promises later work opens one.
-async fn track_commitments(config: &SlackTurnConfig, pool: &SqlitePool, turn: &SessionTurn, text: &str) -> Commitments {
+async fn track_commitments(
+    config: &SlackTurnConfig,
+    pool: &SqlitePool,
+    turn: &SessionTurn,
+    text: &str,
+) -> Commitments {
     let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env());
     let Some(owner) = config.allowed_users.first() else {
         return Commitments::default();
@@ -2061,7 +2155,9 @@ pub async fn track_reply_commitments(
         Some(ts) => format!("{channel}:{ts}:reply"),
         None => format!("{channel}:{}", uuid::Uuid::new_v4()),
     };
-    let tracked = crate::commitments::track(pool, judge, channel, &thread_ref, &message_ref, text, at).await?;
+    let tracked =
+        crate::commitments::track(pool, judge, channel, &thread_ref, &message_ref, text, at)
+            .await?;
     Ok(Commitments::from(&tracked))
 }
 
@@ -2079,12 +2175,19 @@ async fn sweep_commitments(pool: &SqlitePool) {
     match crate::commitments::sweep(pool, chrono::Utc::now()).await {
         Ok(follow_ups) => {
             for follow_up in follow_ups {
-                let Some(outbox_id) = follow_up.outbox_id else { continue; };
+                let Some(outbox_id) = follow_up.outbox_id else {
+                    continue;
+                };
                 let (channel, thread) = split_commitment_thread_ref(&follow_up.thread_ref);
                 let session = SessionKey::new("slack", None::<String>, channel, thread, "owner");
                 if let Err(error) = crate::owner_alert::post_queued(
-                    pool, outbox_id, &session.storage_key(), &follow_up.body_ko,
-                ).await {
+                    pool,
+                    outbox_id,
+                    &session.storage_key(),
+                    &follow_up.body_ko,
+                )
+                .await
+                {
                     tracing::warn!(%error, "commitment follow-up remains in the delivery outbox");
                 }
             }
@@ -2107,7 +2210,13 @@ async fn prepare_supervised_prompt(
     pool: &SqlitePool,
     admitted: &Admitted,
 ) -> (String, Option<Value>) {
-    prepare_prompt_with(pool, admitted, &super::slack_ingress::attachment_dir(), true).await
+    prepare_prompt_with(
+        pool,
+        admitted,
+        &super::slack_ingress::attachment_dir(),
+        true,
+    )
+    .await
 }
 
 /// [`prepare_prompt`] with attachments saved under `dir`.
@@ -2261,7 +2370,9 @@ fn owner_id(config: &SlackTurnConfig) -> Option<&str> {
 /// ([`owner_id`]), or the Slack user of a supervisor owner principal.
 pub(crate) async fn is_owner(config: &SlackTurnConfig, pool: &SqlitePool, user: &str) -> bool {
     owner_id(config) == Some(user)
-        || super::slack_supervisor::owner_principal(pool, None, user).await.is_some()
+        || super::slack_supervisor::owner_principal(pool, None, user)
+            .await
+            .is_some()
 }
 
 /// The owner's reply in a thread where the bot promised later work: a promise he calls off is
@@ -2398,7 +2509,9 @@ async fn owner_reaction(config: &SlackTurnConfig, pool: &SqlitePool, payload: &V
         return;
     }
     let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env());
-    match crate::report_feedback::handle_reaction(pool, &judge, "slack", channel, ts, reaction).await {
+    match crate::report_feedback::handle_reaction(pool, &judge, "slack", channel, ts, reaction)
+        .await
+    {
         Ok(Some(reply)) => post(channel, Some(ts), &reply).await,
         Ok(None) => {}
         Err(error) => tracing::warn!(%error, "owner alert reaction was not applied"),
@@ -2491,7 +2604,7 @@ pub async fn drain_outbox(pool: &SqlitePool, lead: &str) -> Result<usize> {
                 crate::report_feedback::posted_from_outbox(pool, id, &posted).await?;
                 sent += 1;
             }
-            Ok(None) => {},
+            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%error, outbox_id = id, "slack outbox row was not posted");
                 return Ok(sent);
@@ -2571,7 +2684,10 @@ mod tests {
             kind: "question".into(),
             text: "❓ Proceed?".into(),
             approval: prompt_id.map(|prompt_id| crate::sessions::watch::ApprovalCard {
-                session_id: target.split_once(':').map(|(_, id)| id.to_owned()).unwrap_or_default(),
+                session_id: target
+                    .split_once(':')
+                    .map(|(_, id)| id.to_owned())
+                    .unwrap_or_default(),
                 prompt_id: prompt_id.into(),
                 screen_revision: "r9".into(),
                 options: vec!["Proceed".into(), "Stop".into()],
@@ -2590,7 +2706,10 @@ mod tests {
         crate::report_feedback::posted_from_outbox(
             pool,
             id,
-            &crate::chat::reply::PostedMessage { channel: channel.into(), ts: Some(ts.into()) },
+            &crate::chat::reply::PostedMessage {
+                channel: channel.into(),
+                ts: Some(ts.into()),
+            },
         )
         .await
         .unwrap();
@@ -2607,9 +2726,18 @@ mod tests {
         let taken = deliver_watch_reply(&control, &config(), &pool, &watch_admitted("2")).await;
         assert!(taken);
         let ops = control.ops();
-        assert_eq!(ops.len(), 2, "a read then an answer, never a chat turn: {ops:?}");
+        assert_eq!(
+            ops.len(),
+            2,
+            "a read then an answer, never a chat turn: {ops:?}"
+        );
         match &ops[1].1 {
-            crate::agent_control::AgentOp::Answer { session_id, prompt_id, answer, .. } => {
+            crate::agent_control::AgentOp::Answer {
+                session_id,
+                prompt_id,
+                answer,
+                ..
+            } => {
                 assert_eq!(session_id, "pane");
                 assert_eq!(prompt_id, "prompt-1");
                 assert_eq!(answer, &json!({"optionIndex": 1}));
@@ -2625,7 +2753,8 @@ mod tests {
         // The agent answered its own prompt and moved on: no pending question is left.
         let control = crate::agent_control::RecordingControl::default();
         *control.result.lock().unwrap() = json!({"session": {"sessionId": "pane"}});
-        let taken = deliver_watch_reply(&control, &config(), &pool, &watch_admitted("ship it")).await;
+        let taken =
+            deliver_watch_reply(&control, &config(), &pool, &watch_admitted("ship it")).await;
         assert!(taken);
         let ops = control.ops();
         assert!(
@@ -2758,10 +2887,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 0, "a supervised turn never gets a ladder row");
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind='owner_reply_failed'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind='owner_reply_failed'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(count, 0);
     }
 
@@ -2771,31 +2901,76 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let mut turn = SessionTurn {
             key: SessionKey::new("slack", None::<String>, "D1", None::<String>, "U1"),
-            reply_channel: Some("D1".into()), reply_thread: None,
-            status_ts: Some("1.0".into()), text: "Why did the build fail?".into(), background: false,
+            reply_channel: Some("D1".into()),
+            reply_thread: None,
+            status_ts: Some("1.0".into()),
+            text: "Why did the build fail?".into(),
+            background: false,
         };
         let text = "The build failed because the runner was offline.";
-        let mut interim = delivery_report(&pool, &turn, &"중간 처리 내용을 확인하고 있습니다. ".repeat(30), false).await.unwrap();
+        let mut interim = delivery_report(
+            &pool,
+            &turn,
+            &"중간 처리 내용을 확인하고 있습니다. ".repeat(30),
+            false,
+        )
+        .await
+        .unwrap();
         assert!(!interim.reply_to_owner);
         crate::report_gate::consolidate_turn_report(&pool, "owner", &mut interim)
-            .await.unwrap();
-        assert_eq!(queue(&pool, "owner", &interim, false).await.unwrap().0, Decision::Internal);
+            .await
+            .unwrap();
+        assert_eq!(
+            queue(&pool, "owner", &interim, false).await.unwrap().0,
+            Decision::Internal
+        );
         let report = delivery_report(&pool, &turn, text, true).await.unwrap();
-        assert_eq!(queue(&pool, "owner", &report, false).await.unwrap().0, Decision::Sent);
-        assert_eq!(queue(&pool, "owner", &report, false).await.unwrap().0, Decision::Duplicate);
-        let scope = crate::report_rules::scope_from_alert("slack_turn", None, None, Some(&report.topic_key));
-        crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Mute, "stop", None).await.unwrap();
-        assert_eq!(queue(&pool, "owner", &report, false).await.unwrap().0, Decision::Muted);
+        assert_eq!(
+            queue(&pool, "owner", &report, false).await.unwrap().0,
+            Decision::Sent
+        );
+        assert_eq!(
+            queue(&pool, "owner", &report, false).await.unwrap().0,
+            Decision::Duplicate
+        );
+        let scope = crate::report_rules::scope_from_alert(
+            "slack_turn",
+            None,
+            None,
+            Some(&report.topic_key),
+        );
+        crate::report_rules::record(
+            &pool,
+            &scope,
+            crate::report_rules::Effect::Mute,
+            "stop",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            queue(&pool, "owner", &report, false).await.unwrap().0,
+            Decision::Muted
+        );
         turn.status_ts = None;
         turn.text = "[LANE_EVENT] build finished".into();
-        assert_eq!(queue(&pool, "owner", &turn_report(&turn, text), false).await.unwrap().0, Decision::Internal);
+        assert_eq!(
+            queue(&pool, "owner", &turn_report(&turn, text), false)
+                .await
+                .unwrap()
+                .0,
+            Decision::Internal
+        );
     }
 
     fn owner_turn() -> SessionTurn {
         SessionTurn {
             key: SessionKey::new("slack", None::<String>, "D1", None::<String>, "U1"),
-            reply_channel: Some("D1".into()), reply_thread: None,
-            status_ts: Some("1.0".into()), text: "배포가 왜 실패했는지 알려줘".into(), background: false,
+            reply_channel: Some("D1".into()),
+            reply_thread: None,
+            status_ts: Some("1.0".into()),
+            text: "배포가 왜 실패했는지 알려줘".into(),
+            background: false,
         }
     }
 
@@ -2809,23 +2984,61 @@ mod tests {
         });
         let turn = owner_turn();
         let text = "로그를 모으는 중이에요. 결과가 나오면 바로 이어서 원인을 정리할게요.";
-        let commitments = track_reply_commitments(&pool, &judge, &turn.key.user_id, &turn, text, chrono::Utc::now())
-            .await.unwrap();
+        let commitments = track_reply_commitments(
+            &pool,
+            &judge,
+            &turn.key.user_id,
+            &turn,
+            text,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
         assert!(commitments.opens);
         let mut report = delivery_report(&pool, &turn, text, true).await.unwrap();
         apply_commitments(&mut report, commitments);
-        crate::report_gate::consolidate_turn_report(&pool, "owner", &mut report).await.unwrap();
-        assert_eq!(crate::report_gate::queue(&pool, "owner", &report, false).await.unwrap().0, Decision::Internal);
+        crate::report_gate::consolidate_turn_report(&pool, "owner", &mut report)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::report_gate::queue(&pool, "owner", &report, false)
+                .await
+                .unwrap()
+                .0,
+            Decision::Internal
+        );
         let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM commitments WHERE state='open'")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(open, 1);
 
         // An owner-facing answer that also promises more is still sent.
-        let mut report = delivery_report(&pool, &turn, "인증서 만료가 원인이었습니다. 재배포 결과도 알려드릴게요.", true)
-            .await.unwrap();
-        apply_commitments(&mut report, Commitments { fulfils: false, opens: true });
-        crate::report_gate::consolidate_turn_report(&pool, "owner", &mut report).await.unwrap();
-        assert_eq!(crate::report_gate::queue(&pool, "owner", &report, false).await.unwrap().0, Decision::Sent);
+        let mut report = delivery_report(
+            &pool,
+            &turn,
+            "인증서 만료가 원인이었습니다. 재배포 결과도 알려드릴게요.",
+            true,
+        )
+        .await
+        .unwrap();
+        apply_commitments(
+            &mut report,
+            Commitments {
+                fulfils: false,
+                opens: true,
+            },
+        );
+        crate::report_gate::consolidate_turn_report(&pool, "owner", &mut report)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::report_gate::queue(&pool, "owner", &report, false)
+                .await
+                .unwrap()
+                .0,
+            Decision::Sent
+        );
     }
 
     #[tokio::test]
@@ -2836,41 +3049,123 @@ mod tests {
         // A question the owner asked in a shared channel thread is owed an answer there too.
         let asked = SessionTurn {
             key: SessionKey::new("slack", Some("T1"), "C1", Some("9.0"), ""),
-            reply_channel: Some("C1".into()), reply_thread: Some("9.0".into()),
-            status_ts: Some("9.1".into()), text: "근본 원인이 뭐지".into(), background: false,
+            reply_channel: Some("C1".into()),
+            reply_thread: Some("9.0".into()),
+            status_ts: Some("9.1".into()),
+            text: "근본 원인이 뭐지".into(),
+            background: false,
         };
-        let tracked = track_reply_commitments(&pool, &judge, "UOWNER", &asked,
-            "로그를 모으는 중이에요. 결과가 나오면 원인을 정리할게요.", chrono::Utc::now()).await.unwrap();
+        let tracked = track_reply_commitments(
+            &pool,
+            &judge,
+            "UOWNER",
+            &asked,
+            "로그를 모으는 중이에요. 결과가 나오면 원인을 정리할게요.",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
         assert!(tracked.opens);
         // An unprompted turn in a channel that is not the owner's lead is still not tracked.
-        let unprompted = SessionTurn { status_ts: None, ..asked.clone() };
-        assert!(!track_reply_commitments(&pool, &judge, "UOWNER", &unprompted,
-            "결과가 나오면 알려드릴게요.", chrono::Utc::now()).await.unwrap().opens);
+        let unprompted = SessionTurn {
+            status_ts: None,
+            ..asked.clone()
+        };
+        assert!(
+            !track_reply_commitments(
+                &pool,
+                &judge,
+                "UOWNER",
+                &unprompted,
+                "결과가 나오면 알려드릴게요.",
+                chrono::Utc::now()
+            )
+            .await
+            .unwrap()
+            .opens
+        );
 
         // A lane event that also fulfils a promise keeps its inbox identity, so a second
         // report about the same item is still a duplicate.
-        crate::inbox::ingest(&pool, "mail:1", "mail", "mail:1", "", "2026-10-30T00:00:00Z").await.unwrap();
-        sqlx::query("UPDATE inbox_items SET author='GitLab' WHERE id='mail:1'").execute(&pool).await.unwrap();
+        crate::inbox::ingest(
+            &pool,
+            "mail:1",
+            "mail",
+            "mail:1",
+            "",
+            "2026-10-30T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE inbox_items SET author='GitLab' WHERE id='mail:1'")
+            .execute(&pool)
+            .await
+            .unwrap();
         let event = SessionTurn {
             key: SessionKey::new("slack", None::<String>, "D1", None::<String>, "U1"),
-            reply_channel: Some("D1".into()), reply_thread: None, status_ts: None,
-            text: "[LANE_EVENT]\n- inbox_urgent: inbox:mail:1 due 2026-10-30".into(), background: true,
+            reply_channel: Some("D1".into()),
+            reply_thread: None,
+            status_ts: None,
+            text: "[LANE_EVENT]\n- inbox_urgent: inbox:mail:1 due 2026-10-30".into(),
+            background: true,
         };
-        let first = delivery_report(&pool, &event, "GitLab 새 위치 로그인 알림을 확인해 주세요.", true).await.unwrap();
-        assert_eq!(crate::report_gate::queue(&pool, "owner", &first, false).await.unwrap().0, Decision::Sent);
-        let mut second = delivery_report(&pool, &event, "그 로그인은 대표님 맥에서 한 것이라 하실 일은 없습니다.", true).await.unwrap();
-        apply_commitments(&mut second, Commitments { fulfils: true, opens: false });
+        let first = delivery_report(
+            &pool,
+            &event,
+            "GitLab 새 위치 로그인 알림을 확인해 주세요.",
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::report_gate::queue(&pool, "owner", &first, false)
+                .await
+                .unwrap()
+                .0,
+            Decision::Sent
+        );
+        let mut second = delivery_report(
+            &pool,
+            &event,
+            "그 로그인은 대표님 맥에서 한 것이라 하실 일은 없습니다.",
+            true,
+        )
+        .await
+        .unwrap();
+        apply_commitments(
+            &mut second,
+            Commitments {
+                fulfils: true,
+                opens: false,
+            },
+        );
         assert_eq!(second.topic_key, "inbox:mail:1");
-        assert_eq!(crate::report_gate::queue(&pool, "owner", &second, false).await.unwrap().0, Decision::Duplicate);
+        assert_eq!(
+            crate::report_gate::queue(&pool, "owner", &second, false)
+                .await
+                .unwrap()
+                .0,
+            Decision::Duplicate
+        );
     }
 
     /// The report `emit_result` hands to the gate: built, classified by code, then queued.
-    async fn gated(pool: &SqlitePool, expected_salience: &'static str, text: &str, final_answer: bool) -> (crate::report_gate::Decision, Option<i64>) {
-        let mut report = delivery_report(pool, &owner_turn(), text, final_answer).await.unwrap();
+    async fn gated(
+        pool: &SqlitePool,
+        expected_salience: &'static str,
+        text: &str,
+        final_answer: bool,
+    ) -> (crate::report_gate::Decision, Option<i64>) {
+        let mut report = delivery_report(pool, &owner_turn(), text, final_answer)
+            .await
+            .unwrap();
         crate::report_gate::consolidate_turn_report(pool, "owner", &mut report)
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_eq!(report.salience.as_str(), expected_salience);
-        crate::report_gate::queue(pool, "owner", &report, false).await.unwrap()
+        crate::report_gate::queue(pool, "owner", &report, false)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -2879,19 +3174,36 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let progress = "원인 분석을 계속 진행하고 있고, 정리되는 대로 다시 공유드리려고 합니다. 로그와 배포 기록을 차례로 살펴보는 중이며 관련 설정도 함께 비교하고 있습니다.";
         // An interim message carrying a failure/action is delivered immediately.
-        let (decision, id) = gated(&pool, "action", "배포는 서명 인증서 만료로 실패했습니다.", false).await;
+        let (decision, id) = gated(
+            &pool,
+            "action",
+            "배포는 서명 인증서 만료로 실패했습니다.",
+            false,
+        )
+        .await;
         assert_eq!(decision, Decision::Sent);
         // Admitted but not yet posted: the owner has received nothing, so the final reply is sent.
-        assert_eq!(gated(&pool, "internal", progress, true).await.0, Decision::Sent);
+        assert_eq!(
+            gated(&pool, "internal", progress, true).await.0,
+            Decision::Sent
+        );
         // Once the answer has a transport receipt, a final that adds only progress is suppressed
         // although it is final and replies to the owner.
-        crate::chat::reply::mark_delivered(&pool, id.unwrap()).await.unwrap();
+        crate::chat::reply::mark_delivered(&pool, id.unwrap())
+            .await
+            .unwrap();
         let progress = "근거 자료를 더 모으는 작업을 이어서 진행하고 있고, 확인되는 대로 다시 공유드리려고 합니다. 추가 로그와 설정 비교도 함께 살펴보고 있습니다.";
-        assert_eq!(gated(&pool, "internal", progress, true).await.0, Decision::Internal);
+        assert_eq!(
+            gated(&pool, "internal", progress, true).await.0,
+            Decision::Internal
+        );
 
         // Without any delivered message in the turn, the owner still gets the real final reply.
         let pool = crate::storage::memory().await.unwrap();
-        assert_eq!(gated(&pool, "internal", progress, true).await.0, Decision::Sent);
+        assert_eq!(
+            gated(&pool, "internal", progress, true).await.0,
+            Decision::Sent
+        );
     }
 
     #[tokio::test]
@@ -2905,13 +3217,27 @@ mod tests {
         assert!(crate::report_gate::is_leak(tooled));
         let (decision, outbox) = gated(&pool, "action", tooled, false).await;
         assert_eq!(decision, Decision::Sent);
-        assert!(crate::report_gate::prepare_delivery_at(&pool, outbox.unwrap(), chrono::Utc::now())
-            .await.unwrap().is_some());
+        assert!(crate::report_gate::prepare_delivery_at(
+            &pool,
+            outbox.unwrap(),
+            chrono::Utc::now()
+        )
+        .await
+        .unwrap()
+        .is_some());
         // A pure-progress interim message is still kept internal by the same judgment.
         let progress = "인증서 상태를 확인하고 배포 로그를 다시 살펴보는 작업을 이어서 진행하고 있으며, 끝나면 정리해서 공유드리려고 합니다. 조금 더 시간이 걸릴 수 있습니다.";
-        assert_eq!(gated(&pool, "internal", progress, false).await.0, Decision::Internal);
+        assert_eq!(
+            gated(&pool, "internal", progress, false).await.0,
+            Decision::Internal
+        );
         // Judged tool chatter stays internal too.
-        assert_eq!(gated(&pool, "internal", "Running Bash(cargo test) now", false).await.0, Decision::Internal);
+        assert_eq!(
+            gated(&pool, "internal", "Running Bash(cargo test) now", false)
+                .await
+                .0,
+            Decision::Internal
+        );
     }
 
     #[tokio::test]
@@ -2919,10 +3245,20 @@ mod tests {
         use crate::report_gate::{Decision, Salience};
         let pool = crate::storage::memory().await.unwrap();
         let text = "배포는 서명 인증서가 어제 만료되어 실패했습니다.";
-        let mut report = delivery_report(&pool, &owner_turn(), text, true).await.unwrap();
-        crate::report_gate::consolidate_turn_report(&pool, "owner", &mut report).await.unwrap();
+        let mut report = delivery_report(&pool, &owner_turn(), text, true)
+            .await
+            .unwrap();
+        crate::report_gate::consolidate_turn_report(&pool, "owner", &mut report)
+            .await
+            .unwrap();
         assert_eq!(report.salience, Salience::Result);
-        assert_eq!(crate::report_gate::queue(&pool, "owner", &report, false).await.unwrap().0, Decision::Sent);
+        assert_eq!(
+            crate::report_gate::queue(&pool, "owner", &report, false)
+                .await
+                .unwrap()
+                .0,
+            Decision::Sent
+        );
     }
 
     #[tokio::test]
@@ -2930,13 +3266,31 @@ mod tests {
         use crate::report_gate::{Decision, Salience};
         let pool = crate::storage::memory().await.unwrap();
         for (text, final_answer, expected) in [
-            ("배포를 계속하려면 새 인증서를 승인해 주세요.", false, Salience::Action),
-            ("배포는 서명 인증서 만료로 실패했습니다.", true, Salience::Result),
+            (
+                "배포를 계속하려면 새 인증서를 승인해 주세요.",
+                false,
+                Salience::Action,
+            ),
+            (
+                "배포는 서명 인증서 만료로 실패했습니다.",
+                true,
+                Salience::Result,
+            ),
         ] {
-            let mut report = delivery_report(&pool, &owner_turn(), text, final_answer).await.unwrap();
-            crate::report_gate::consolidate_turn_report(&pool, "owner", &mut report).await.unwrap();
+            let mut report = delivery_report(&pool, &owner_turn(), text, final_answer)
+                .await
+                .unwrap();
+            crate::report_gate::consolidate_turn_report(&pool, "owner", &mut report)
+                .await
+                .unwrap();
             assert_eq!(report.salience, expected);
-            assert_eq!(crate::report_gate::queue(&pool, "owner", &report, false).await.unwrap().0, Decision::Sent);
+            assert_eq!(
+                crate::report_gate::queue(&pool, "owner", &report, false)
+                    .await
+                    .unwrap()
+                    .0,
+                Decision::Sent
+            );
         }
     }
 
@@ -2959,13 +3313,25 @@ mod tests {
             last_sent_at: String::new(),
             salience: "action".into(),
         };
-        assert_eq!(decide(&report, Some(&prior), None, false), Decision::Duplicate);
+        assert_eq!(
+            decide(&report, Some(&prior), None, false),
+            Decision::Duplicate
+        );
         turn.text = "[LANE_EVENT]\n- action_loop: [GitHub] CI failed".into();
-        assert_eq!(turn_report(&turn, "검사가 실패했습니다.").source, "action_loop");
+        assert_eq!(
+            turn_report(&turn, "검사가 실패했습니다.").source,
+            "action_loop"
+        );
         turn.text = "[LANE_EVENT]\n- action_loop: [카톡 · 봇 처리] 요청".into();
-        assert_eq!(turn_report(&turn, "요청을 처리했습니다.").source, "action_loop");
+        assert_eq!(
+            turn_report(&turn, "요청을 처리했습니다.").source,
+            "action_loop"
+        );
         turn.text = "결과를 알려줘".into();
-        assert_eq!(turn_report(&turn, "검사를 마쳤습니다.").salience, Salience::Result);
+        assert_eq!(
+            turn_report(&turn, "검사를 마쳤습니다.").salience,
+            Salience::Result
+        );
         turn.text = "[LANE_EVENT]\n- kibitzer: [report_state=abc] {}".into();
         let first = turn_report(&turn, "서류를 제출해 주세요.");
         let prior = TopicRow {
@@ -2975,36 +3341,76 @@ mod tests {
             salience: "action".into(),
         };
         let reworded = turn_report(&turn, "신청 서류를 보내 주세요.");
-        assert_eq!(decide(&reworded, Some(&prior), None, false), Decision::Duplicate);
+        assert_eq!(
+            decide(&reworded, Some(&prior), None, false),
+            Decision::Duplicate
+        );
         turn.text = "[LANE_EVENT]\n- kibitzer: [report_state=changed] {}".into();
-        assert_eq!(decide(&turn_report(&turn, "새 신청을 확인해 주세요."),
-            Some(&prior), None, false), Decision::Sent);
+        assert_eq!(
+            decide(
+                &turn_report(&turn, "새 신청을 확인해 주세요."),
+                Some(&prior),
+                None,
+                false
+            ),
+            Decision::Sent
+        );
         // A wake without the state marker still shares the lead's open-items topic, so its
         // repeat is compared with the last delivered reminder instead of passing as new.
         turn.text = "[LANE_EVENT]\n- kibitzer: {\"wake\":true}".into();
         let unmarked = turn_report(&turn, "서류를 제출해 주세요.");
-        assert_eq!((unmarked.source.as_str(), unmarked.topic_key.as_str()),
-            ("kibitzer", prior.topic_key.as_str()));
+        assert_eq!(
+            (unmarked.source.as_str(), unmarked.topic_key.as_str()),
+            ("kibitzer", prior.topic_key.as_str())
+        );
     }
 
     #[tokio::test]
     async fn urgent_lane_keeps_source_mute_without_a_prior_topic() {
         use crate::report_gate::{queue, Decision};
         let pool = crate::storage::memory().await.unwrap();
-        crate::inbox::ingest(&pool, "mail:1", "mail", "1", "결제가 필요합니다.", "2026-10-30T00:00:00Z").await.unwrap();
+        crate::inbox::ingest(
+            &pool,
+            "mail:1",
+            "mail",
+            "1",
+            "결제가 필요합니다.",
+            "2026-10-30T00:00:00Z",
+        )
+        .await
+        .unwrap();
         sqlx::query("UPDATE inbox_items SET author='billing@example.test' WHERE id='mail:1'")
-            .execute(&pool).await.unwrap();
+            .execute(&pool)
+            .await
+            .unwrap();
         let turn = SessionTurn {
             key: SessionKey::new("slack", None::<String>, "D1", None::<String>, "U1"),
-            reply_channel: Some("D1".into()), reply_thread: None, status_ts: None,
-            text: "[LANE_EVENT]\n- inbox_urgent: inbox:mail:1 due 2026-10-30".into(), background: true,
+            reply_channel: Some("D1".into()),
+            reply_thread: None,
+            status_ts: None,
+            text: "[LANE_EVENT]\n- inbox_urgent: inbox:mail:1 due 2026-10-30".into(),
+            background: true,
         };
-        let scope = crate::report_rules::scope_from_alert("mail", Some("billing@example.test"), None, None);
-        crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Mute, "stop", None).await.unwrap();
-        let report = delivery_report(&pool, &turn, "결제를 확인해 주세요.", true).await.unwrap();
+        let scope =
+            crate::report_rules::scope_from_alert("mail", Some("billing@example.test"), None, None);
+        crate::report_rules::record(
+            &pool,
+            &scope,
+            crate::report_rules::Effect::Mute,
+            "stop",
+            None,
+        )
+        .await
+        .unwrap();
+        let report = delivery_report(&pool, &turn, "결제를 확인해 주세요.", true)
+            .await
+            .unwrap();
         assert_eq!(report.source, "mail");
         assert_eq!(report.sender.as_deref(), Some("billing@example.test"));
-        assert_eq!(queue(&pool, "owner", &report, false).await.unwrap().0, Decision::Muted);
+        assert_eq!(
+            queue(&pool, "owner", &report, false).await.unwrap().0,
+            Decision::Muted
+        );
     }
 
     fn config() -> SlackTurnConfig {
@@ -3079,9 +3485,13 @@ mod tests {
     async fn an_unmentioned_owner_message_passes_admit() {
         // Given an allow-listed sender authenticated as the supervisor owner.
         let pool = crate::storage::memory().await.unwrap();
-        crate::supervisor::ensure_identity(&pool, "slack:T1:UOWNER").await.unwrap();
+        crate::supervisor::ensure_identity(&pool, "slack:T1:UOWNER")
+            .await
+            .unwrap();
         let c = config();
-        let event = payload(json!({"type":"message","user":"UOWNER","channel":"COTHER","ts":"8.1","text":"hi"}));
+        let event = payload(
+            json!({"type":"message","user":"UOWNER","channel":"COTHER","ts":"8.1","text":"hi"}),
+        );
 
         // When the owner speaks without a mention in a non-free channel.
         let admitted = admit_for_hub(&pool, &c, &event).await;
@@ -3094,8 +3504,12 @@ mod tests {
     async fn owner_admission_preserves_channel_exclusions_and_sender_authentication() {
         // Given an owner identity and a non-free channel.
         let pool = crate::storage::memory().await.unwrap();
-        crate::supervisor::ensure_identity(&pool, "slack:T1:UOWNER").await.unwrap();
-        let event = payload(json!({"type":"message","user":"UOWNER","channel":"COTHER","ts":"8.2","text":"hi"}));
+        crate::supervisor::ensure_identity(&pool, "slack:T1:UOWNER")
+            .await
+            .unwrap();
+        let event = payload(
+            json!({"type":"message","user":"UOWNER","channel":"COTHER","ts":"8.2","text":"hi"}),
+        );
         let mut c = config();
         c.ignored_channels.push("COTHER".into());
         let mut scoped = config();
@@ -3190,19 +3604,42 @@ mod tests {
             "I'll wait for the Wishket Google login attempt result.",
             "Now add `ensureLogin` to wishket.ts plus the price fix.",
         ] {
-            assert_eq!(interim_route(text, Some(Salience::Action)), InterimRoute::Drop, "{text}");
+            assert_eq!(
+                interim_route(text, Some(Salience::Action)),
+                InterimRoute::Drop,
+                "{text}"
+            );
         }
         // Code and file names inside Korean prose do not make it foreign.
-        assert!(!is_foreign_interim("`wishket.ts`에 `ensureLogin`을 추가했습니다."));
+        assert!(!is_foreign_interim(
+            "`wishket.ts`에 `ensureLogin`을 추가했습니다."
+        ));
         // Transcript 50-60: progress notes update the status message, never post.
-        for salience in [None, Some(Salience::Internal), Some(Salience::Fyi), Some(Salience::Result)] {
-            assert_eq!(interim_route("자료를 찾아보겠습니다.", salience), InterimRoute::Coalesce);
+        for salience in [
+            None,
+            Some(Salience::Internal),
+            Some(Salience::Fyi),
+            Some(Salience::Result),
+        ] {
+            assert_eq!(
+                interim_route("자료를 찾아보겠습니다.", salience),
+                InterimRoute::Coalesce
+            );
         }
         // A question or decision for the owner keeps its own message.
-        assert_eq!(interim_route("어느 파일인지 알려 주세요.", Some(Salience::Action)), InterimRoute::Post);
-        assert_eq!(interim_route("1번과 2번 중 골라 주세요.", Some(Salience::Decision)), InterimRoute::Post);
+        assert_eq!(
+            interim_route("어느 파일인지 알려 주세요.", Some(Salience::Action)),
+            InterimRoute::Post
+        );
+        assert_eq!(
+            interim_route("1번과 2번 중 골라 주세요.", Some(Salience::Decision)),
+            InterimRoute::Post
+        );
         crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
-            assert_eq!(interim_route("로그인 결과를 기다리겠습니다.", None), InterimRoute::Drop);
+            assert_eq!(
+                interim_route("로그인 결과를 기다리겠습니다.", None),
+                InterimRoute::Drop
+            );
             assert_eq!(
                 interim_route("Which file do you mean?", Some(Salience::Action)),
                 InterimRoute::Post
@@ -3212,21 +3649,36 @@ mod tests {
 
     #[test]
     fn a_turn_whose_last_words_were_folded_into_the_status_answers_with_them() {
-        assert_eq!(final_or_held(Some("답".into()), Some("진행".into()), false).as_deref(), Some("답"));
-        assert_eq!(final_or_held(None, Some("결과입니다.".into()), false).as_deref(), Some("결과입니다."));
+        assert_eq!(
+            final_or_held(Some("답".into()), Some("진행".into()), false).as_deref(),
+            Some("답")
+        );
+        assert_eq!(
+            final_or_held(None, Some("결과입니다.".into()), false).as_deref(),
+            Some("결과입니다.")
+        );
         assert_eq!(final_or_held(None, Some("진행".into()), true), None);
     }
 
     #[test]
     fn every_turn_carries_the_owner_clock_and_language() {
         // 08:04 in Seoul is still the same day as a 09:30 deadline there.
-        let at = chrono::DateTime::parse_from_rfc3339("2026-10-31T23:04:00Z").unwrap().with_timezone(&chrono::Utc);
+        let at = chrono::DateTime::parse_from_rfc3339("2026-10-31T23:04:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
         let line = owner_clock_line(at);
-        assert!(line.contains("Sunday 2026-11-01 08:04 KST (Asia/Seoul)"), "{line}");
+        assert!(
+            line.contains("Sunday 2026-11-01 08:04 KST (Asia/Seoul)"),
+            "{line}"
+        );
         assert!(with_turn_rules(None).contains("Owner language: Korean."));
         assert!(!TURN_RULES.contains("natural Korean"));
         crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
-            assert!(owner_clock_line(at).contains("Saturday 2026-10-31 23:04 UTC"), "{}", owner_clock_line(at));
+            assert!(
+                owner_clock_line(at).contains("Saturday 2026-10-31 23:04 UTC"),
+                "{}",
+                owner_clock_line(at)
+            );
             assert!(with_turn_rules(Some("persona")).contains("Owner language: English."));
         });
     }
@@ -3239,19 +3691,50 @@ mod tests {
         let other = SessionKey::new("slack", None::<String>, "D2", Some("5.1"), "UOWNER");
         let now = chrono::Utc::now();
         assert_eq!(thread_replies_context(&pool, &lead, now).await, None);
-        super::super::transcript::record(&pool, &lead.storage_key(), "assistant", "어떻게 할지 정해 주세요. 1. 빼기 2. 두기").await.unwrap();
-        super::super::transcript::record(&pool, &thread.storage_key(), "user", "1").await.unwrap();
-        super::super::transcript::record(&pool, &thread.storage_key(), "assistant", "이번 발행에서 뺐습니다.").await.unwrap();
-        super::super::transcript::record(&pool, &other.storage_key(), "user", "다른 대화").await.unwrap();
+        super::super::transcript::record(
+            &pool,
+            &lead.storage_key(),
+            "assistant",
+            "어떻게 할지 정해 주세요. 1. 빼기 2. 두기",
+        )
+        .await
+        .unwrap();
+        super::super::transcript::record(&pool, &thread.storage_key(), "user", "1")
+            .await
+            .unwrap();
+        super::super::transcript::record(
+            &pool,
+            &thread.storage_key(),
+            "assistant",
+            "이번 발행에서 뺐습니다.",
+        )
+        .await
+        .unwrap();
+        super::super::transcript::record(&pool, &other.storage_key(), "user", "다른 대화")
+            .await
+            .unwrap();
         let context = thread_replies_context(&pool, &lead, now).await.unwrap();
-        assert!(context.contains("- thread 77.1 owner: 1\n- thread 77.1 bot: 이번 발행에서 뺐습니다."), "{context}");
+        assert!(
+            context.contains("- thread 77.1 owner: 1\n- thread 77.1 bot: 이번 발행에서 뺐습니다."),
+            "{context}"
+        );
         assert!(!context.contains("다른 대화"), "{context}");
         // The context stays visible to later lead turns, not only the next one.
-        super::super::transcript::record(&pool, &lead.storage_key(), "assistant", "크론은 정상입니다.").await.unwrap();
+        super::super::transcript::record(
+            &pool,
+            &lead.storage_key(),
+            "assistant",
+            "크론은 정상입니다.",
+        )
+        .await
+        .unwrap();
         assert!(thread_replies_context(&pool, &lead, now).await.is_some());
         // A thread session gets none, and a day later the answers have aged out.
         assert_eq!(thread_replies_context(&pool, &thread, now).await, None);
-        assert_eq!(thread_replies_context(&pool, &lead, now + chrono::Duration::hours(25)).await, None);
+        assert_eq!(
+            thread_replies_context(&pool, &lead, now + chrono::Duration::hours(25)).await,
+            None
+        );
     }
 
     #[tokio::test]
@@ -3318,7 +3801,9 @@ mod tests {
     fn without_a_configured_owner_nobody_is_admitted() {
         let mut c = config();
         c.allowed_users.clear();
-        let dm = payload(json!({"type":"message","channel_type":"im","user":"UOWNER","channel":"D1","ts":"1.6","text":"yo"}));
+        let dm = payload(
+            json!({"type":"message","channel_type":"im","user":"UOWNER","channel":"D1","ts":"1.6","text":"yo"}),
+        );
         assert!(admit(&c, &dm, "UBOT", false).is_none());
     }
 
@@ -3334,8 +3819,11 @@ mod tests {
     fn ack_turn(ts: &str) -> SessionTurn {
         SessionTurn {
             key: SessionKey::new("slack", None::<String>, "D1", None::<String>, "U1"),
-            reply_channel: Some("D1".into()), reply_thread: None,
-            status_ts: Some(ts.into()), text: "deploy it".into(), background: false,
+            reply_channel: Some("D1".into()),
+            reply_thread: None,
+            status_ts: Some(ts.into()),
+            text: "deploy it".into(),
+            background: false,
         }
     }
 
@@ -3345,11 +3833,16 @@ mod tests {
 
     async fn ack_notices(pool: &SqlitePool) -> Vec<(String, Option<i64>)> {
         sqlx::query_as("SELECT state, outbox_id FROM turn_failure_notices WHERE kind='ack_timeout'")
-            .fetch_all(pool).await.unwrap()
+            .fetch_all(pool)
+            .await
+            .unwrap()
     }
 
     async fn outbox_count(pool: &SqlitePool) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox").fetch_one(pool).await.unwrap()
+        sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -3357,10 +3850,19 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         // The hub's retry replaced the timed-out attempt with an answer: the final result is Ok.
         let recovered: Result<omo_client::TurnOutcome> = Ok(omo_client::TurnOutcome {
-            thread_id: "t".into(), resumed: false, turn_id: "u".into(), text: "done".into(),
-            approvals_allowed: 0, approvals_denied: 0, messages_delivered: 0, tool_calls: 0,
+            thread_id: "t".into(),
+            resumed: false,
+            turn_id: "u".into(),
+            text: "done".into(),
+            approvals_allowed: 0,
+            approvals_denied: 0,
+            messages_delivered: 0,
+            tool_calls: 0,
         });
-        assert_eq!(notify_ack_failure(&pool, &ack_turn("1.0"), &recovered).await, None);
+        assert_eq!(
+            notify_ack_failure(&pool, &ack_turn("1.0"), &recovered).await,
+            None
+        );
         assert!(ack_notices(&pool).await.is_empty());
         assert_eq!(outbox_count(&pool).await, 0);
     }
@@ -3368,12 +3870,20 @@ mod tests {
     #[tokio::test]
     async fn exhausted_ack_timeout_queues_exactly_one_receipted_notice() {
         let pool = crate::storage::memory().await.unwrap();
-        let Some(AckNotice::Queued(id)) = notify_ack_failure(&pool, &ack_turn("1.0"), &ack_timeout()).await else {
+        let Some(AckNotice::Queued(id)) =
+            notify_ack_failure(&pool, &ack_turn("1.0"), &ack_timeout()).await
+        else {
             panic!("the exhausted ack timeout queued no notice");
         };
-        assert_eq!(ack_notices(&pool).await, vec![("queued".to_owned(), Some(id))]);
+        assert_eq!(
+            ack_notices(&pool).await,
+            vec![("queued".to_owned(), Some(id))]
+        );
         let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id=?")
-            .bind(id).fetch_one(&pool).await.unwrap();
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(
             text,
             undeliverable_notice(omo_client::TURN_START_ACK_TIMEOUT)
@@ -3454,12 +3964,24 @@ mod tests {
     async fn the_same_owner_turn_is_noticed_once() {
         let pool = crate::storage::memory().await.unwrap();
         let turn = ack_turn("1.0");
-        assert!(matches!(notify_ack_failure(&pool, &turn, &ack_timeout()).await, Some(AckNotice::Queued(_))));
-        assert_eq!(notify_ack_failure(&pool, &turn, &ack_timeout()).await, Some(AckNotice::Duplicate));
+        assert!(matches!(
+            notify_ack_failure(&pool, &turn, &ack_timeout()).await,
+            Some(AckNotice::Queued(_))
+        ));
+        assert_eq!(
+            notify_ack_failure(&pool, &turn, &ack_timeout()).await,
+            Some(AckNotice::Duplicate)
+        );
         assert_eq!(outbox_count(&pool).await, 1);
         // Another owner turn in another conversation gets its own notice.
-        let elsewhere = SessionTurn { reply_channel: Some("D2".into()), ..ack_turn("2.0") };
-        assert!(matches!(notify_ack_failure(&pool, &elsewhere, &ack_timeout()).await, Some(AckNotice::Queued(_))));
+        let elsewhere = SessionTurn {
+            reply_channel: Some("D2".into()),
+            ..ack_turn("2.0")
+        };
+        assert!(matches!(
+            notify_ack_failure(&pool, &elsewhere, &ack_timeout()).await,
+            Some(AckNotice::Queued(_))
+        ));
         assert_eq!(outbox_count(&pool).await, 2);
     }
 
@@ -3467,19 +3989,41 @@ mod tests {
     async fn three_identical_notices_within_a_minute_queue_one_outbox_row() {
         let pool = crate::storage::memory().await.unwrap();
         // Three owner turns in one conversation fail to reach the engine together.
-        assert!(matches!(notify_ack_failure(&pool, &ack_turn("1.0"), &ack_timeout()).await, Some(AckNotice::Queued(_))));
-        assert_eq!(notify_ack_failure(&pool, &ack_turn("2.0"), &ack_timeout()).await, Some(AckNotice::Duplicate));
-        assert_eq!(notify_ack_failure(&pool, &ack_turn("3.0"), &ack_timeout()).await, Some(AckNotice::Duplicate));
+        assert!(matches!(
+            notify_ack_failure(&pool, &ack_turn("1.0"), &ack_timeout()).await,
+            Some(AckNotice::Queued(_))
+        ));
+        assert_eq!(
+            notify_ack_failure(&pool, &ack_turn("2.0"), &ack_timeout()).await,
+            Some(AckNotice::Duplicate)
+        );
+        assert_eq!(
+            notify_ack_failure(&pool, &ack_turn("3.0"), &ack_timeout()).await,
+            Some(AckNotice::Duplicate)
+        );
         assert_eq!(outbox_count(&pool).await, 1);
-        let states: Vec<String> = ack_notices(&pool).await.into_iter().map(|(state, _)| state).collect();
-        assert_eq!(states.iter().filter(|state| *state == "queued").count(), 1, "{states:?}");
-        assert_eq!(states.iter().filter(|state| *state == "duplicate").count(), 2, "{states:?}");
+        let states: Vec<String> = ack_notices(&pool)
+            .await
+            .into_iter()
+            .map(|(state, _)| state)
+            .collect();
+        assert_eq!(
+            states.iter().filter(|state| *state == "queued").count(),
+            1,
+            "{states:?}"
+        );
+        assert_eq!(
+            states.iter().filter(|state| *state == "duplicate").count(),
+            2,
+            "{states:?}"
+        );
     }
 
     #[tokio::test]
     async fn concurrent_ack_failures_in_one_conversation_queue_one_notice() {
         // A file store has several connections, so the two failures really race for the lock.
-        let path = std::env::temp_dir().join(format!("ferryx-ack-race-{}.db", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("ferryx-ack-race-{}.db", uuid::Uuid::new_v4()));
         let pool = crate::storage::connect(&path).await.unwrap();
         let (first, second) = (ack_turn("1.0"), ack_turn("2.0"));
         let (timeout_a, timeout_b) = (ack_timeout(), ack_timeout());
@@ -3488,8 +4032,22 @@ mod tests {
             notify_ack_failure(&pool, &second, &timeout_b),
         );
         let outcomes = [a, b];
-        assert_eq!(outcomes.iter().filter(|o| matches!(o, Some(AckNotice::Queued(_)))).count(), 1, "{outcomes:?}");
-        assert_eq!(outcomes.iter().filter(|o| **o == Some(AckNotice::Duplicate)).count(), 1, "{outcomes:?}");
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|o| matches!(o, Some(AckNotice::Queued(_))))
+                .count(),
+            1,
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|o| **o == Some(AckNotice::Duplicate))
+                .count(),
+            1,
+            "{outcomes:?}"
+        );
         assert_eq!(outbox_count(&pool).await, 1);
         crate::storage::close_fully(&pool).await;
         let _ = std::fs::remove_file(&path);
@@ -3500,12 +4058,24 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         sqlx::query("CREATE TRIGGER reject_outbox BEFORE INSERT ON chat_outbox BEGIN SELECT RAISE(ABORT, 'outbox down'); END")
             .execute(&pool).await.unwrap();
-        assert_eq!(notify_ack_failure(&pool, &ack_turn("1.0"), &ack_timeout()).await, Some(AckNotice::Uncertain));
-        assert_eq!(ack_notices(&pool).await, vec![("uncertain".to_owned(), None)]);
+        assert_eq!(
+            notify_ack_failure(&pool, &ack_turn("1.0"), &ack_timeout()).await,
+            Some(AckNotice::Uncertain)
+        );
+        assert_eq!(
+            ack_notices(&pool).await,
+            vec![("uncertain".to_owned(), None)]
+        );
         assert_eq!(outbox_count(&pool).await, 0);
         // A later attempt for the same turn does not paper over the uncertain state.
-        assert_eq!(notify_ack_failure(&pool, &ack_turn("1.0"), &ack_timeout()).await, Some(AckNotice::Duplicate));
-        assert_eq!(ack_notices(&pool).await, vec![("uncertain".to_owned(), None)]);
+        assert_eq!(
+            notify_ack_failure(&pool, &ack_turn("1.0"), &ack_timeout()).await,
+            Some(AckNotice::Duplicate)
+        );
+        assert_eq!(
+            ack_notices(&pool).await,
+            vec![("uncertain".to_owned(), None)]
+        );
     }
 
     #[tokio::test]
@@ -3534,8 +4104,14 @@ mod tests {
             ..turn.clone()
         };
         assert_eq!(owner_turn_id(&resumed).as_deref(), Some("1.0"));
-        assert!(matches!(notify_ack_failure(&pool, &resumed, &ack_timeout()).await, Some(AckNotice::Queued(_))));
-        assert_eq!(notify_ack_failure(&pool, &resumed, &ack_timeout()).await, Some(AckNotice::Duplicate));
+        assert!(matches!(
+            notify_ack_failure(&pool, &resumed, &ack_timeout()).await,
+            Some(AckNotice::Queued(_))
+        ));
+        assert_eq!(
+            notify_ack_failure(&pool, &resumed, &ack_timeout()).await,
+            Some(AckNotice::Duplicate)
+        );
         assert_eq!(outbox_count(&pool).await, 1);
         assert_eq!(ack_notices(&pool).await.len(), 1);
     }
@@ -3582,17 +4158,33 @@ mod tests {
         // The claim write fails; the best-effort uncertainty row is not rejected.
         sqlx::query("CREATE TRIGGER reject_claim BEFORE INSERT ON turn_failure_notices WHEN NEW.state='claimed' BEGIN SELECT RAISE(ABORT, 'claim store down'); END")
             .execute(&pool).await.unwrap();
-        assert_eq!(notify_ack_failure(&pool, &ack_turn("1.0"), &ack_timeout()).await, Some(AckNotice::Uncertain));
-        assert_eq!(ack_notices(&pool).await, vec![("uncertain".to_owned(), None)]);
+        assert_eq!(
+            notify_ack_failure(&pool, &ack_turn("1.0"), &ack_timeout()).await,
+            Some(AckNotice::Uncertain)
+        );
+        assert_eq!(
+            ack_notices(&pool).await,
+            vec![("uncertain".to_owned(), None)]
+        );
         assert_eq!(outbox_count(&pool).await, 0);
         // Never upgraded to delivered by a later attempt for the same owner turn.
-        assert_eq!(notify_ack_failure(&pool, &ack_turn("1.0"), &ack_timeout()).await, Some(AckNotice::Duplicate));
-        assert_eq!(ack_notices(&pool).await, vec![("uncertain".to_owned(), None)]);
+        assert_eq!(
+            notify_ack_failure(&pool, &ack_turn("1.0"), &ack_timeout()).await,
+            Some(AckNotice::Duplicate)
+        );
+        assert_eq!(
+            ack_notices(&pool).await,
+            vec![("uncertain".to_owned(), None)]
+        );
     }
 
     #[test]
     fn a_dashboard_turn_has_no_stable_owner_turn_id() {
-        let web = SessionTurn { status_ts: None, text: "hi".into(), ..ack_turn("1.0") };
+        let web = SessionTurn {
+            status_ts: None,
+            text: "hi".into(),
+            ..ack_turn("1.0")
+        };
         assert_eq!(owner_turn_id(&web), None);
     }
 
@@ -3633,9 +4225,17 @@ mod tests {
         for (upgraded, tag) in [(false, "lanes-fresh"), (true, "lanes-upgraded")] {
             let pool = system::owner_pool().await;
             if upgraded {
-                crate::supervisor::cutover::note_import(&pool).await.unwrap();
+                crate::supervisor::cutover::note_import(&pool)
+                    .await
+                    .unwrap();
             }
-            system::queue_event(&pool, &system::dm(), "action_loop", "a routine bot-handled item").await;
+            system::queue_event(
+                &pool,
+                &system::dm(),
+                "action_loop",
+                "a routine bot-handled item",
+            )
+            .await;
             let (harness, supervisor) = system::engine(tag, &pool);
             let turns = SystemTurns::new(pool.clone(), supervisor, system::dm());
             assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
@@ -3643,10 +4243,11 @@ mod tests {
             let engine = system::system_prompts(&harness);
             assert_eq!(engine.len(), 1, "{engine:?}");
             assert!(engine[0].contains("action_loop"), "{engine:?}");
-            let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+            let open: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
             assert_eq!(open, 0, "the engine admitted the event");
         }
     }
@@ -3662,10 +4263,11 @@ mod tests {
         let mut last_sweep = None;
         delivery_tick(&pool, &system::dm(), &mut last_sweep).await;
         assert!(last_sweep.is_some(), "the sweeps ran");
-        let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let open: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(open, 1, "the lane_events row is left to its own loop");
     }
 

@@ -37,13 +37,20 @@ impl SlackWorkTools {
             "project" => {
                 draft.work.project_id = Some(selected.clone());
                 if draft.work.host_id.is_none() {
-                    if let Ok(Some(host_id)) = crate::supervisor::app_work::single_host(&self.pool, &selected).await {
+                    if let Ok(Some(host_id)) =
+                        crate::supervisor::app_work::single_host(&self.pool, &selected).await
+                    {
                         draft.work.host_id = Some(host_id);
                     }
                 }
             }
             "host" => draft.work.host_id = Some(selected),
-            _ => return Err(WorkToolRejection::new("SUPERVISOR_QUESTION_INVALID", "Unsupported clarification.")),
+            _ => {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_QUESTION_INVALID",
+                    "Unsupported clarification.",
+                ))
+            }
         }
         let mut outcome = admission::handle_message(
             &self.pool,
@@ -104,7 +111,10 @@ impl WorkToolHandler for SlackWorkTools {
                                 record.outcomes.push(outcome.clone());
                             });
                             return serde_json::to_value(&outcome).map_err(|error| {
-                                WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
+                                WorkToolRejection::new(
+                                    "SUPERVISOR_WORK_INVALID",
+                                    &error.to_string(),
+                                )
                             });
                         }
                         Err(rejection) => {
@@ -154,17 +164,23 @@ impl WorkToolHandler for SlackWorkTools {
                         work.cwd = cwd;
                     }
                     if let Some(project_id) = &actor.choices.project_id {
-                        if let Some(hint) = work.project_id.as_ref().filter(|hint| *hint != project_id) {
+                        if let Some(hint) =
+                            work.project_id.as_ref().filter(|hint| *hint != project_id)
+                        {
                             tracing::info!(%hint, %project_id, "ignored model project hint conflicting with authenticated owner binding");
                         }
                         work.project_id = Some(project_id.clone());
                         if actor.choices.host_id.is_some() {
                             work.host_id = actor.choices.host_id.clone();
-                        } else if let Ok(Some(host_id)) = crate::supervisor::app_work::single_host(&self.pool, project_id).await {
+                        } else if let Ok(Some(host_id)) =
+                            crate::supervisor::app_work::single_host(&self.pool, project_id).await
+                        {
                             work.host_id = Some(host_id);
                         }
                     } else if let Some(project_id) = work.project_id.clone() {
-                        if let Ok(Some(host_id)) = crate::supervisor::app_work::single_host(&self.pool, &project_id).await {
+                        if let Ok(Some(host_id)) =
+                            crate::supervisor::app_work::single_host(&self.pool, &project_id).await
+                        {
                             work.host_id = Some(host_id);
                         }
                     } else {
@@ -219,8 +235,12 @@ impl WorkToolHandler for SlackWorkTools {
                         }
                     }
                 }
-                if let (Some(project_id), Some(cwd)) = (work.project_id.as_deref(), work.cwd.take()) {
-                    work.cwd = crate::supervisor::app_work::validate_cwd_hint(&self.pool, project_id, &cwd).await;
+                if let (Some(project_id), Some(cwd)) = (work.project_id.as_deref(), work.cwd.take())
+                {
+                    work.cwd = crate::supervisor::app_work::validate_cwd_hint(
+                        &self.pool, project_id, &cwd,
+                    )
+                    .await;
                 }
                 // The project the owner confirms first: option 1 of the question it asks.
                 let mut confirming = None;
@@ -276,8 +296,15 @@ impl WorkToolHandler for SlackWorkTools {
                     {
                         let identity = crate::supervisor::identity_of(&self.pool, &actor.principal)
                             .await
-                            .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
-                            .ok_or_else(|| WorkToolRejection::new("SUPERVISOR_IDENTITY_MISSING", "no supervisor identity for this owner"))?;
+                            .map_err(|error| {
+                                WorkToolRejection::new(error.code(), &error.to_string())
+                            })?
+                            .ok_or_else(|| {
+                                WorkToolRejection::new(
+                                    "SUPERVISOR_IDENTITY_MISSING",
+                                    "no supervisor identity for this owner",
+                                )
+                            })?;
                         let options = if missing == "project" {
                             crate::supervisor::app_work::project_options(
                                 &self.pool,
@@ -287,33 +314,55 @@ impl WorkToolHandler for SlackWorkTools {
                             )
                             .await
                         } else {
-                            crate::supervisor::app_work::host_options(&self.pool, work.project_id.as_deref().unwrap_or_default()).await
+                            crate::supervisor::app_work::host_options(
+                                &self.pool,
+                                work.project_id.as_deref().unwrap_or_default(),
+                            )
+                            .await
                         }
-                        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                        .map_err(|error| {
+                            WorkToolRejection::new(error.code(), &error.to_string())
+                        })?;
                         let options = match &confirming {
-                            Some(project_id) => {
-                                crate::supervisor::app_work::confirmation_options(
-                                    &self.pool, project_id, options,
-                                )
-                                .await
-                                .map_err(|error| {
-                                    WorkToolRejection::new(error.code(), &error.to_string())
-                                })?
-                            }
+                            Some(project_id) => crate::supervisor::app_work::confirmation_options(
+                                &self.pool, project_id, options,
+                            )
+                            .await
+                            .map_err(|error| {
+                                WorkToolRejection::new(error.code(), &error.to_string())
+                            })?,
                             None => options,
                         };
-                        let channel_id = request.scope.channel_key.split(':').nth(3).unwrap_or_default();
-                        let thread_id = request.scope.channel_key.split(':').nth(4).unwrap_or_default();
+                        let channel_id = request
+                            .scope
+                            .channel_key
+                            .split(':')
+                            .nth(3)
+                            .unwrap_or_default();
+                        let thread_id = request
+                            .scope
+                            .channel_key
+                            .split(':')
+                            .nth(4)
+                            .unwrap_or_default();
                         let (question_id, question) = crate::supervisor::questions::ask(
                             &self.pool,
                             &crate::supervisor::questions::QuestionDraft {
-                                work: work.clone(), supervisor_id: identity.supervisor_id,
-                                owner_principal: actor.principal.clone(), adapter: ChannelProvider::Slack,
-                                conversation_id: request.scope.key(), channel_id: channel_id.to_owned(),
-                                thread_id: thread_id.to_owned(), missing: missing.clone(),
+                                work: work.clone(),
+                                supervisor_id: identity.supervisor_id,
+                                owner_principal: actor.principal.clone(),
+                                adapter: ChannelProvider::Slack,
+                                conversation_id: request.scope.key(),
+                                channel_id: channel_id.to_owned(),
+                                thread_id: thread_id.to_owned(),
+                                missing: missing.clone(),
                             },
                             &options,
-                        ).await.map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                        )
+                        .await
+                        .map_err(|error| {
+                            WorkToolRejection::new(error.code(), &error.to_string())
+                        })?;
                         let question = match &confirming {
                             Some(_) => {
                                 crate::supervisor::app_work::recommend_inferred(
@@ -375,7 +424,11 @@ impl WorkToolHandler for SlackWorkTools {
             }
             WorkToolCall::Correct { goal_id, text } => {
                 let corrected = match crate::supervisor::app_work::correct_for_actor(
-                    &self.pool, &self.runtime, &actor, &goal_id, &text,
+                    &self.pool,
+                    &self.runtime,
+                    &actor,
+                    &goal_id,
+                    &text,
                 )
                 .await
                 {
@@ -417,7 +470,9 @@ impl WorkToolHandler for SlackWorkTools {
                         &now,
                     );
                 });
-                Ok(json!({ "questionId": question_id, "recommended": option_index, "question": now }))
+                Ok(
+                    json!({ "questionId": question_id, "recommended": option_index, "question": now }),
+                )
             }
             WorkToolCall::Secretary(call) => {
                 crate::secretary::handle_installed(&self.pool, &actor, call).await

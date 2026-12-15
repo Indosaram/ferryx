@@ -165,7 +165,10 @@ impl NotifyPolicy {
         zone.from_local_datetime(&end_naive)
             .earliest()
             // The end hour falls in a DST gap: release an hour later, after the gap.
-            .or_else(|| zone.from_local_datetime(&(end_naive + TimeDelta::hours(1))).earliest())
+            .or_else(|| {
+                zone.from_local_datetime(&(end_naive + TimeDelta::hours(1)))
+                    .earliest()
+            })
             .map_or(ready, |at| at.with_timezone(&Utc))
     }
 }
@@ -392,10 +395,7 @@ fn session_notices(obs: &Observation, was_streaming: Option<bool>) -> Vec<Notice
             target: obs.target.clone(),
             kind: "blocked".into(),
             text: {
-                let context = compact(
-                    &last_assistant.replace(['\n', '\r'], " "),
-                    220,
-                );
+                let context = compact(&last_assistant.replace(['\n', '\r'], " "), 220);
                 let context = context.trim();
                 if context.is_empty() {
                     format!(
@@ -535,9 +535,14 @@ mod tests {
     #[tokio::test]
     async fn a_blocked_notice_without_a_question_carries_the_screen_text() {
         let pool = crate::storage::memory().await.unwrap();
-        let watcher = Watcher::new(pool, NotifyPolicy {
-            notify_after: Duration::from_secs(60), quiet_hours: None, mode: NotifyMode::Actionable,
-        });
+        let watcher = Watcher::new(
+            pool,
+            NotifyPolicy {
+                notify_after: Duration::from_secs(60),
+                quiet_hours: None,
+                mode: NotifyMode::Actionable,
+            },
+        );
         let start = Utc::now();
         let mut blocked = question(false);
         blocked.question = None;
@@ -547,13 +552,21 @@ mod tests {
         watcher.on_observation(&blocked, start).await.unwrap();
         let later = start + chrono::Duration::seconds(61);
         let outcome = watcher.on_observation(&blocked, later).await.unwrap();
-        let notice = outcome.due.iter().find(|notice| notice.kind == "blocked").unwrap();
+        let notice = outcome
+            .due
+            .iter()
+            .find(|notice| notice.kind == "blocked")
+            .unwrap();
         assert!(
-            notice.text.contains("Apply patch to src/main.rs? [y]es / [n]o"),
+            notice
+                .text
+                .contains("Apply patch to src/main.rs? [y]es / [n]o"),
             "the screen text the pane waits on rides along: {}",
             notice.text
         );
-        assert!(notice.text.starts_with("⛔ host-a · agent: waiting on input"));
+        assert!(notice
+            .text
+            .starts_with("⛔ host-a · agent: waiting on input"));
     }
 
     #[test]
@@ -567,7 +580,11 @@ mod tests {
             .iter()
             .find(|notice| notice.kind == "completion")
             .unwrap();
-        assert!(completion.text.ends_with("\n↳ tests pass."), "{}", completion.text);
+        assert!(
+            completion.text.ends_with("\n↳ tests pass."),
+            "{}",
+            completion.text
+        );
         done.last_assistant = "I read this as a check.\n[SILENT]".into();
         let notices = session_notices(&done, Some(true));
         let completion = notices
@@ -580,15 +597,25 @@ mod tests {
     #[tokio::test]
     async fn another_target_cannot_drain_a_pending_completion() {
         let pool = crate::storage::memory().await.unwrap();
-        let watcher = Watcher::new(pool, NotifyPolicy {
-            notify_after: Duration::from_secs(60), quiet_hours: None, mode: NotifyMode::Actionable,
-        });
+        let watcher = Watcher::new(
+            pool,
+            NotifyPolicy {
+                notify_after: Duration::from_secs(60),
+                quiet_hours: None,
+                mode: NotifyMode::Actionable,
+            },
+        );
         let start = Utc::now();
         let mut first = question(true);
         first.question = None;
         watcher.on_observation(&first, start).await.unwrap();
         first.streaming = false;
-        assert!(watcher.on_observation(&first, start).await.unwrap().due.is_empty());
+        assert!(watcher
+            .on_observation(&first, start)
+            .await
+            .unwrap()
+            .due
+            .is_empty());
         let mut other = first.clone();
         other.target = "host-a:sess-2".into();
         other.session_id = "sess-2".into();
@@ -777,10 +804,7 @@ mod tests {
         ended.last_assistant =
             "Ask: rerun the digest - wanted: a short list.\nFor you: 3 items left.\nNow: none.\nNext: none.".into();
         let notices = session_notices(&ended, Some(true));
-        let kinds: Vec<&str> = notices
-            .iter()
-            .map(|notice| notice.kind.as_str())
-            .collect();
+        let kinds: Vec<&str> = notices.iter().map(|notice| notice.kind.as_str()).collect();
         assert_eq!(kinds, vec!["completion"]);
         assert!(!owner_post(mode, "completion"));
         assert!(!owner_actionable("completion"));

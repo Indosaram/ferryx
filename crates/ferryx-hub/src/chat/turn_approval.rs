@@ -116,7 +116,10 @@ pub fn approval_report(
         "turn_approval",
         format!("approval:{id}"),
         crate::report_gate::Salience::Decision,
-        format!("{}: {summary}\n{reason}", crate::locale::current().pick("승인 요청", "Approval request")),
+        format!(
+            "{}: {summary}\n{reason}",
+            crate::locale::current().pick("승인 요청", "Approval request")
+        ),
     )
     .with_thread(session_key.to_owned())
 }
@@ -634,7 +637,11 @@ mod tests {
             "push the branch\neffect: external_send | target: origin",
         );
         assert_eq!(report.salience, crate::report_gate::Salience::Decision);
-        assert!(report.body.starts_with("승인 요청: git push origin main\n"), "{}", report.body);
+        assert!(
+            report.body.starts_with("승인 요청: git push origin main\n"),
+            "{}",
+            report.body
+        );
         crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
             let english = approval_report(Uuid::new_v4(), "slack:D1", "git push", "why");
             assert_eq!(english.body, "Approval request: git push\nwhy");

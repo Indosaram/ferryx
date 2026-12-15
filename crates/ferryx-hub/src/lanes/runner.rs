@@ -65,12 +65,11 @@ impl LaneRunner {
         // Resume settlement before reading the pane: the claim may have survived a crash
         // even when its pane (or the claim line in its history) did not.
         if status == "done_claimed" {
-            let evidence: Option<String> = sqlx::query_scalar(
-                "SELECT claim_evidence FROM lanes WHERE key = ?",
-            )
-            .bind(key)
-            .fetch_one(&self.pool)
-            .await?;
+            let evidence: Option<String> =
+                sqlx::query_scalar("SELECT claim_evidence FROM lanes WHERE key = ?")
+                    .bind(key)
+                    .fetch_one(&self.pool)
+                    .await?;
             if evidence.filter(|value| !value.trim().is_empty()).is_none() {
                 transition(
                     &self.pool,
@@ -87,8 +86,8 @@ impl LaneRunner {
                     runtime: &self.runtime,
                     stopper: Some(&AgentControlStopper(self.control.clone())),
                 }
-                    .settle_claim(SettleTarget { key, cwd: &cwd }, chrono::Utc::now())
-                    .await?;
+                .settle_claim(SettleTarget { key, cwd: &cwd }, chrono::Utc::now())
+                .await?;
             }
             let status = state::status_of(&self.pool, key)
                 .await?
@@ -102,24 +101,25 @@ impl LaneRunner {
             // concurrent cargo builds starve every pane on the host. The slot is held until the
             // lane is `working`, so a concurrent drive counts it.
             let cap = self.thresholds.build_lanes_max;
-            let _build_slot = if cap > 0 && super::guard::lane_mentions_build(&title, &brief_path).await {
-                let slot = super::guard::build_launch_slot().await;
-                let working = super::guard::working_build_lanes(&self.pool, None).await?;
-                if working >= cap {
-                    tracing::info!(
-                        lane = key,
-                        working,
-                        cap,
-                        "build lane stays queued at the build lane limit"
-                    );
-                    let reason = super::guard::build_lanes_full(key, working, cap);
-                    super::guard::set_queued_reason(&self.pool, key, Some(&reason)).await?;
-                    return Err(HubError::message(reason));
-                }
-                Some(slot)
-            } else {
-                None
-            };
+            let _build_slot =
+                if cap > 0 && super::guard::lane_mentions_build(&title, &brief_path).await {
+                    let slot = super::guard::build_launch_slot().await;
+                    let working = super::guard::working_build_lanes(&self.pool, None).await?;
+                    if working >= cap {
+                        tracing::info!(
+                            lane = key,
+                            working,
+                            cap,
+                            "build lane stays queued at the build lane limit"
+                        );
+                        let reason = super::guard::build_lanes_full(key, working, cap);
+                        super::guard::set_queued_reason(&self.pool, key, Some(&reason)).await?;
+                        return Err(HubError::message(reason));
+                    }
+                    Some(slot)
+                } else {
+                    None
+                };
             if self.load.admit(&self.thresholds) {
                 // omo's auto worktree: a lane at a repository root gets its own checkout.
                 if let Some(tree) = super::worktree::create(&self.pool, key, &cwd).await? {
@@ -177,25 +177,45 @@ impl LaneRunner {
             super::guard::set_queued_reason(&self.pool, key, None).await?;
             drop(_build_slot);
             // A lane with a brief file (cron remediation) sends the brief with the title.
-            self.send_brief(key, host.as_deref(), &session_id, &title, &done_signals, &brief_path)
-                .await?;
+            self.send_brief(
+                key,
+                host.as_deref(),
+                &session_id,
+                &title,
+                &done_signals,
+                &brief_path,
+            )
+            .await?;
         } else if host.is_none() {
             // A reopened lane gets its removed worktree back before the pane is read.
             super::worktree::restore(&self.pool, key).await?;
         }
         // A re-driven lane whose brief was never acknowledged (a lost or ambiguous send), or
         // whose brief changed since, gets the brief again.
-        if matches!(status.as_str(), "working" | "blocked") && !session_id.is_empty() && !brief_path.trim().is_empty() {
-            let ack: (Option<String>, Option<String>) = sqlx::query_as(
-                "SELECT brief_ack_path, brief_ack_sha256 FROM lanes WHERE key = ?",
-            )
-            .bind(key)
-            .fetch_one(&self.pool)
-            .await?;
-            let current = tokio::fs::read_to_string(brief_path.trim()).await.ok().map(|c| brief_sha256(&c));
-            if ack.0.as_deref() != Some(brief_path.trim()) || current.is_none() || ack.1 != current {
-                self.send_brief(key, host.as_deref(), &session_id, &title, &done_signals, &brief_path)
+        if matches!(status.as_str(), "working" | "blocked")
+            && !session_id.is_empty()
+            && !brief_path.trim().is_empty()
+        {
+            let ack: (Option<String>, Option<String>) =
+                sqlx::query_as("SELECT brief_ack_path, brief_ack_sha256 FROM lanes WHERE key = ?")
+                    .bind(key)
+                    .fetch_one(&self.pool)
                     .await?;
+            let current = tokio::fs::read_to_string(brief_path.trim())
+                .await
+                .ok()
+                .map(|c| brief_sha256(&c));
+            if ack.0.as_deref() != Some(brief_path.trim()) || current.is_none() || ack.1 != current
+            {
+                self.send_brief(
+                    key,
+                    host.as_deref(),
+                    &session_id,
+                    &title,
+                    &done_signals,
+                    &brief_path,
+                )
+                .await?;
             }
         }
         let status = state::status_of(&self.pool, key)
@@ -251,7 +271,10 @@ impl LaneRunner {
             "" => None,
             path => tokio::fs::read_to_string(path).await.ok(),
         };
-        let brief = content.as_deref().map(|brief| format!("\n\n{brief}")).unwrap_or_default();
+        let brief = content
+            .as_deref()
+            .map(|brief| format!("\n\n{brief}"))
+            .unwrap_or_default();
         let text = format!(
             "{title}{brief}\n\nDone = {done_signals}\n\nClaim completion with a standalone line: [CLAIM_DONE] {key} | <checkable evidence>. A [REPORT] done line is not a claim."
         );
@@ -299,7 +322,7 @@ impl LaneRunner {
                             .execute(&self.pool)
                             .await?;
                         None
-                    },
+                    }
                     (path, Some(content)) => {
                         sqlx::query(
                             "UPDATE lanes SET brief_ack_path = ?, brief_ack_sha256 = ?, brief_ack_at = CURRENT_TIMESTAMP, brief_escalation = NULL WHERE key = ? AND brief_ack_at = ?",
@@ -312,11 +335,19 @@ impl LaneRunner {
                         .await?;
                         None
                     }
-                    (path, None) => Some(format!("{BRIEF_SEND_AMBIGUOUS}: brief {path} unreadable; sent without it")),
+                    (path, None) => Some(format!(
+                        "{BRIEF_SEND_AMBIGUOUS}: brief {path} unreadable; sent without it"
+                    )),
                 }
             }
-            Ok(result) => Some(format!("{BRIEF_SEND_AMBIGUOUS}: send result has no success marker: {result}")),
-            Err(error) if error.to_string().contains(crate::agent_control::OPERATION_OUTCOME_UNKNOWN) => {
+            Ok(result) => Some(format!(
+                "{BRIEF_SEND_AMBIGUOUS}: send result has no success marker: {result}"
+            )),
+            Err(error)
+                if error
+                    .to_string()
+                    .contains(crate::agent_control::OPERATION_OUTCOME_UNKNOWN) =>
+            {
                 Some(format!("{BRIEF_SEND_AMBIGUOUS}: {error}"))
             }
             Err(error) => {
@@ -364,13 +395,16 @@ mod tests {
 
     /// The lane's claim window has passed: settle it the way its scheduled wake would.
     async fn settle_after_the_window(pool: &SqlitePool, key: &str, cwd: &str) -> LaneStatus {
-        sqlx::query("UPDATE lanes SET claim_objection_until = '2020-01-01T00:00:00Z' WHERE key = ?")
-            .bind(key)
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE lanes SET claim_objection_until = '2020-01-01T00:00:00Z' WHERE key = ?",
+        )
+        .bind(key)
+        .execute(pool)
+        .await
+        .unwrap();
         settle_claim(
-            pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             SettleTarget { key, cwd },
             chrono::Utc::now(),
         )
@@ -420,9 +454,14 @@ mod tests {
             },
         };
         // A paused lane is not driven: no launch, no read.
-        crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "lane-g4", "session:lead")
-            .await
-            .unwrap();
+        crate::lanes::pause::pause(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            "lane-g4",
+            "session:lead",
+        )
+        .await
+        .unwrap();
         assert!(runner.drive("lane-g4").await.is_err());
         assert!(control.ops().is_empty());
         crate::lanes::pause::resume(&pool, "lane-g4").await.unwrap();
@@ -430,48 +469,75 @@ mod tests {
         assert_eq!(report.session_id, "pane-g4");
         // Screen text is never evidence: a claim line on the pane claims nothing.
         assert_eq!(report.status, LaneStatus::Working);
-        let claim: Option<String> = sqlx::query_scalar("SELECT claim_evidence FROM lanes WHERE key = 'lane-g4'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let claim: Option<String> =
+            sqlx::query_scalar("SELECT claim_evidence FROM lanes WHERE key = 'lane-g4'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(claim, None);
         let ops = control.ops();
         assert!(ops.iter().any(|(_, op)| matches!(op, AgentOp::Send { .. })));
-        assert!(!ops.iter().any(|(_, op)| matches!(op, AgentOp::Read { .. })), "the pane is never read for a claim");
+        assert!(
+            !ops.iter().any(|(_, op)| matches!(op, AgentOp::Read { .. })),
+            "the pane is never read for a claim"
+        );
         // Nor does a claim line in the pane's history.
         *control.result.lock().unwrap() = json!({
             "session": {"history": ["[CLAIM_DONE] lane-g4 | marker exists"]}
         });
-        assert_eq!(runner.drive("lane-g4").await.unwrap().status, LaneStatus::Working);
+        assert_eq!(
+            runner.drive("lane-g4").await.unwrap().status,
+            LaneStatus::Working
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn interrupted_claims_are_rechecked_without_a_pane_claim() {
-        let dir = std::env::temp_dir().join(format!(
-            "ferryx-hub-interrupted-{}", std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-hub-interrupted-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("marker"), "ok").unwrap();
         for (key, signals, evidence, expected) in [
-            ("recheck-ok", "file marker", Some("marker exists"), LaneStatus::DoneClaimed),
-            ("recheck-failed", "file absent", Some("marker exists"), LaneStatus::DoneClaimed),
+            (
+                "recheck-ok",
+                "file marker",
+                Some("marker exists"),
+                LaneStatus::DoneClaimed,
+            ),
+            (
+                "recheck-failed",
+                "file absent",
+                Some("marker exists"),
+                LaneStatus::DoneClaimed,
+            ),
             ("recheck-empty", "file marker", None, LaneStatus::NotDone),
         ] {
             let pool = crate::storage::memory().await.unwrap();
             state::insert_lane(&pool, key, "check", "lead", dir.to_str().unwrap(), signals)
-                .await.unwrap();
-            transition(&pool, key, LaneStatus::Working, None).await.unwrap();
+                .await
+                .unwrap();
+            transition(&pool, key, LaneStatus::Working, None)
+                .await
+                .unwrap();
             if let Some(evidence) = evidence {
                 set_claim(&pool, key, evidence).await.unwrap();
             }
             transition(&pool, key, LaneStatus::DoneClaimed, Some("claim"))
-                .await.unwrap();
+                .await
+                .unwrap();
             let control = Arc::new(RecordingControl::default());
-            let runner = full_runner(pool.clone(), control.clone(), Arc::new(RemoteLauncher::default()));
+            let runner = full_runner(
+                pool.clone(),
+                control.clone(),
+                Arc::new(RemoteLauncher::default()),
+            );
             assert_eq!(runner.drive(key).await.unwrap().status, expected, "{key}");
             assert_eq!(state::status_of(&pool, key).await.unwrap(), Some(expected));
-            assert!(control.ops().is_empty(), "recovery must not depend on a pane");
+            assert!(
+                control.ops().is_empty(),
+                "recovery must not depend on a pane"
+            );
             // After the window the live checks decide: the passing one closes, the failing one
             // is objected to, and the evidence-less claim was refused before any window.
             if let Some(evidence) = evidence {
@@ -511,7 +577,10 @@ mod tests {
             _cwd: &str,
             lane_key: &str,
         ) -> Result<crate::agent_control::RemotePane> {
-            self.remote.lock().unwrap().push((host_id.into(), lane_key.into()));
+            self.remote
+                .lock()
+                .unwrap()
+                .push((host_id.into(), lane_key.into()));
             Ok(crate::agent_control::RemotePane {
                 session_id: "remote-pane".into(),
                 cwd: "/remote/lane".into(),
@@ -519,23 +588,45 @@ mod tests {
         }
     }
 
-    fn full_runner(pool: SqlitePool, control: Arc<RecordingControl>, launcher: Arc<RemoteLauncher>) -> LaneRunner {
+    fn full_runner(
+        pool: SqlitePool,
+        control: Arc<RecordingControl>,
+        launcher: Arc<RemoteLauncher>,
+    ) -> LaneRunner {
         LaneRunner {
             pool,
             runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control,
             launcher,
-            load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 4 },
-            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4, build_lanes_max: 2 },
+            load: HostLoad {
+                load: 0.1,
+                mem_free_pct: 50,
+                disk_free_gb: 100,
+                active_lanes: 4,
+            },
+            thresholds: GuardThresholds {
+                load_alert: 10.0,
+                mem_free_min_pct: 10,
+                disk_free_min_gb: 1,
+                lanes_max: 4,
+                build_lanes_max: 2,
+            },
         }
     }
 
     #[tokio::test]
     async fn a_refused_lane_runs_on_a_paired_host_and_is_driven_there() {
         let pool = crate::storage::memory().await.unwrap();
-        state::insert_lane(&pool, "lane-r", "ship it", "lead", "/repo", "merged acme/app#12")
-            .await
-            .unwrap();
+        state::insert_lane(
+            &pool,
+            "lane-r",
+            "ship it",
+            "lead",
+            "/repo",
+            "merged acme/app#12",
+        )
+        .await
+        .unwrap();
         let control = Arc::new(RecordingControl::default());
         *control.result.lock().unwrap() = json!({"sessions": []});
         // A fresh, healthy sample whose load average would have refused it under the old gate.
@@ -553,8 +644,14 @@ mod tests {
         let report = runner.drive("lane-r").await.unwrap();
         assert_eq!(report.session_id, "remote-pane");
         assert_eq!(report.status, LaneStatus::Working);
-        assert_eq!(*launcher.remote.lock().unwrap(), vec![("linux".to_owned(), "lane-r".to_owned())]);
-        assert_eq!(state::lane_host(&pool, "lane-r").await.unwrap().as_deref(), Some("linux"));
+        assert_eq!(
+            *launcher.remote.lock().unwrap(),
+            vec![("linux".to_owned(), "lane-r".to_owned())]
+        );
+        assert_eq!(
+            state::lane_host(&pool, "lane-r").await.unwrap().as_deref(),
+            Some("linux")
+        );
         // The brief goes to the host the lane runs on; the pane is never read for a claim.
         let ops = control.ops();
         for (host, op) in &ops {
@@ -563,12 +660,20 @@ mod tests {
             }
         }
         assert!(ops.iter().any(|(_, op)| matches!(op, AgentOp::Send { .. })));
-        assert!(!ops.iter().any(|(_, op)| matches!(op, AgentOp::Read { .. })), "the pane is never read for a claim");
         assert!(
-            ops.iter().any(|(host, op)| host.as_deref() == Some("linux") && matches!(op, AgentOp::HostResources)),
+            !ops.iter().any(|(_, op)| matches!(op, AgentOp::Read { .. })),
+            "the pane is never read for a claim"
+        );
+        assert!(
+            ops.iter().any(|(host, op)| host.as_deref() == Some("linux")
+                && matches!(op, AgentOp::HostResources)),
             "placement read the host's resources: {ops:?}"
         );
-        assert_eq!(super::super::placement::seat_ledger().reserved("linux"), 0, "the seat is given back");
+        assert_eq!(
+            super::super::placement::seat_ledger().reserved("linux"),
+            0,
+            "the seat is given back"
+        );
         assert_eq!(state::local_active_lanes(&pool).await.unwrap(), 0);
     }
 
@@ -585,7 +690,10 @@ mod tests {
         assert!(error.to_string().contains("guard refused"), "{error}");
         assert!(launcher.remote.lock().unwrap().is_empty());
         assert!(control.ops().is_empty());
-        assert_eq!(state::status_of(&pool, "lane-f").await.unwrap(), Some(LaneStatus::Queued));
+        assert_eq!(
+            state::status_of(&pool, "lane-f").await.unwrap(),
+            Some(LaneStatus::Queued)
+        );
     }
 
     #[tokio::test]
@@ -613,20 +721,38 @@ mod tests {
         .unwrap();
         // No intake record at all (a fresh install): the refusal is permanent, not a cutover's.
         let control = Arc::new(RecordingControl::default());
-        *control.result.lock().unwrap() = json!({"session": {"screen": {"text": "", "revision": "1"}}});
+        *control.result.lock().unwrap() =
+            json!({"session": {"screen": {"text": "", "revision": "1"}}});
         let runner = LaneRunner {
             pool: pool.clone(),
             runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-x")),
-            load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },
-            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4, build_lanes_max: 2 },
+            load: HostLoad {
+                load: 0.1,
+                mem_free_pct: 50,
+                disk_free_gb: 100,
+                active_lanes: 0,
+            },
+            thresholds: GuardThresholds {
+                load_alert: 10.0,
+                mem_free_min_pct: 10,
+                disk_free_min_gb: 1,
+                lanes_max: 4,
+                build_lanes_max: 2,
+            },
         };
         let refused = runner.drive("lane-goal").await.unwrap_err();
-        assert!(matches!(refused, HubError::LegacyLaneHistorical(_)), "{refused:?}");
+        assert!(
+            matches!(refused, HubError::LegacyLaneHistorical(_)),
+            "{refused:?}"
+        );
         assert_eq!(refused.code(), Some(LEGACY_LANE_HISTORICAL));
         assert!(control.ops().is_empty(), "nothing was launched or sent");
-        assert_eq!(state::status_of(&pool, "lane-goal").await.unwrap(), Some(LaneStatus::Queued));
+        assert_eq!(
+            state::status_of(&pool, "lane-goal").await.unwrap(),
+            Some(LaneStatus::Queued)
+        );
         // A lane without a legacy goal (a cron remediation lane) still runs.
         let report = runner.drive("lane-cron").await.unwrap();
         assert_eq!(report.status, LaneStatus::Working);
@@ -638,9 +764,16 @@ mod tests {
     #[tokio::test]
     async fn a_legacy_origin_lane_without_a_goal_is_history_and_a_later_lane_runs() {
         let pool = crate::storage::memory().await.unwrap();
-        state::insert_lane(&pool, "lane-old", "work", "lead", "/repo", "merged acme/app#1")
-            .await
-            .unwrap();
+        state::insert_lane(
+            &pool,
+            "lane-old",
+            "work",
+            "lead",
+            "/repo",
+            "merged acme/app#1",
+        )
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT OR IGNORE INTO supervisor_legacy_history(id, source, detected_at) VALUES(1, 'upgrade', ?)",
         )
@@ -651,23 +784,45 @@ mod tests {
         crate::supervisor::cutover::convert_at_startup(&pool, std::time::Duration::from_secs(5))
             .await
             .unwrap();
-        state::insert_lane(&pool, "lane-new", "work", "lead", "/repo", "merged acme/app#1")
-            .await
-            .unwrap();
+        state::insert_lane(
+            &pool,
+            "lane-new",
+            "work",
+            "lead",
+            "/repo",
+            "merged acme/app#1",
+        )
+        .await
+        .unwrap();
         let control = Arc::new(RecordingControl::default());
-        *control.result.lock().unwrap() = json!({"session": {"screen": {"text": "", "revision": "1"}}});
+        *control.result.lock().unwrap() =
+            json!({"session": {"screen": {"text": "", "revision": "1"}}});
         let runner = LaneRunner {
             pool: pool.clone(),
             runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-x")),
-            load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },
-            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4, build_lanes_max: 2 },
+            load: HostLoad {
+                load: 0.1,
+                mem_free_pct: 50,
+                disk_free_gb: 100,
+                active_lanes: 0,
+            },
+            thresholds: GuardThresholds {
+                load_alert: 10.0,
+                mem_free_min_pct: 10,
+                disk_free_min_gb: 1,
+                lanes_max: 4,
+                build_lanes_max: 2,
+            },
         };
         let refused = runner.drive("lane-old").await.unwrap_err();
         assert_eq!(refused.code(), Some(LEGACY_LANE_HISTORICAL), "{refused:?}");
         assert!(control.ops().is_empty(), "nothing was launched or sent");
-        assert_eq!(state::status_of(&pool, "lane-old").await.unwrap(), Some(LaneStatus::Queued));
+        assert_eq!(
+            state::status_of(&pool, "lane-old").await.unwrap(),
+            Some(LaneStatus::Queued)
+        );
         let report = runner.drive("lane-new").await.unwrap();
         assert_eq!(report.status, LaneStatus::Working);
     }
@@ -728,7 +883,10 @@ mod tests {
             state::status_of(&pool, "build-c").await.unwrap(),
             Some(LaneStatus::Queued)
         );
-        assert_eq!(queued_reason(&pool, "build-c").await.as_deref(), Some(held.as_str()));
+        assert_eq!(
+            queued_reason(&pool, "build-c").await.as_deref(),
+            Some(held.as_str())
+        );
         assert_eq!(
             control.ops().len(),
             launched,
@@ -750,7 +908,11 @@ mod tests {
             runner.drive("build-c").await.unwrap().status,
             LaneStatus::Working
         );
-        assert_eq!(queued_reason(&pool, "build-c").await, None, "a launched lane has no queued reason");
+        assert_eq!(
+            queued_reason(&pool, "build-c").await,
+            None,
+            "a launched lane has no queued reason"
+        );
     }
 
     async fn queued_reason(pool: &SqlitePool, key: &str) -> Option<String> {
@@ -766,9 +928,16 @@ mod tests {
     async fn concurrent_build_drives_never_exceed_the_limit() {
         let pool = crate::storage::memory().await.unwrap();
         for key in ["race-a", "race-b"] {
-            state::insert_lane(&pool, key, "cargo build", "lead", "/repo", "merged acme/app#1")
-                .await
-                .unwrap();
+            state::insert_lane(
+                &pool,
+                key,
+                "cargo build",
+                "lead",
+                "/repo",
+                "merged acme/app#1",
+            )
+            .await
+            .unwrap();
         }
         let control = Arc::new(RecordingControl::default());
         *control.result.lock().unwrap() =
@@ -793,21 +962,40 @@ mod tests {
             },
         };
         let (a, b) = tokio::join!(runner.drive("race-a"), runner.drive("race-b"));
-        assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1, "{a:?} {b:?}");
+        assert_eq!(
+            usize::from(a.is_ok()) + usize::from(b.is_ok()),
+            1,
+            "{a:?} {b:?}"
+        );
         let held = a.err().or(b.err()).unwrap().to_string();
         assert!(held.starts_with(BUILD_LANES_FULL), "{held}");
     }
 
-    async fn brief_lane(name: &str) -> (SqlitePool, LaneRunner, Arc<RecordingControl>, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("ferryx-hub-brief-{name}-{}", std::process::id()));
+    async fn brief_lane(
+        name: &str,
+    ) -> (
+        SqlitePool,
+        LaneRunner,
+        Arc<RecordingControl>,
+        std::path::PathBuf,
+    ) {
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-hub-brief-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let brief = dir.join("brief.md");
         std::fs::write(&brief, "fix the cron job").unwrap();
         let pool = crate::storage::memory().await.unwrap();
-        state::insert_lane(&pool, "lane-b", "remediate", "lead", dir.to_str().unwrap(), "merged acme/app#1")
-            .await
-            .unwrap();
+        state::insert_lane(
+            &pool,
+            "lane-b",
+            "remediate",
+            "lead",
+            dir.to_str().unwrap(),
+            "merged acme/app#1",
+        )
+        .await
+        .unwrap();
         sqlx::query("UPDATE lanes SET brief_path = ? WHERE key = 'lane-b'")
             .bind(brief.to_str().unwrap())
             .execute(&pool)
@@ -819,8 +1007,19 @@ mod tests {
             runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane-b")),
-            load: HostLoad { load: 0.1, mem_free_pct: 50, disk_free_gb: 100, active_lanes: 0 },
-            thresholds: GuardThresholds { load_alert: 10.0, mem_free_min_pct: 10, disk_free_min_gb: 1, lanes_max: 4, build_lanes_max: 2 },
+            load: HostLoad {
+                load: 0.1,
+                mem_free_pct: 50,
+                disk_free_gb: 100,
+                active_lanes: 0,
+            },
+            thresholds: GuardThresholds {
+                load_alert: 10.0,
+                mem_free_min_pct: 10,
+                disk_free_min_gb: 1,
+                lanes_max: 4,
+                build_lanes_max: 2,
+            },
         };
         (pool, runner, control, brief)
     }
@@ -856,10 +1055,12 @@ mod tests {
     async fn a_redrive_with_a_missing_ack_resends_the_brief() {
         let (pool, runner, control, brief) = brief_lane("missing").await;
         runner.drive("lane-b").await.unwrap();
-        sqlx::query("UPDATE lanes SET brief_ack_path = NULL, brief_ack_sha256 = NULL WHERE key = 'lane-b'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE lanes SET brief_ack_path = NULL, brief_ack_sha256 = NULL WHERE key = 'lane-b'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         runner.drive("lane-b").await.unwrap();
         assert_eq!(brief_sends(&control), 2);
         let (path, sha, _) = brief_ack(&pool).await;
@@ -889,8 +1090,11 @@ mod tests {
         let (path, sha, escalation) = brief_ack(&pool).await;
         assert!(path.is_none() && sha.is_none());
         assert!(escalation.is_some());
-        let at: Option<String> = sqlx::query_scalar("SELECT brief_ack_at FROM lanes WHERE key = 'lane-b'")
-            .fetch_one(&pool).await.unwrap();
+        let at: Option<String> =
+            sqlx::query_scalar("SELECT brief_ack_at FROM lanes WHERE key = 'lane-b'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(at.is_none());
         std::fs::write(&brief, "fix the cron job").unwrap();
         *control.result.lock().unwrap() = json!({"ok": true});
@@ -924,8 +1128,12 @@ mod tests {
     #[tokio::test]
     async fn two_concurrent_drives_send_the_brief_once() {
         let (pool, mut runner, control, _brief) = brief_lane("concurrent").await;
-        sqlx::query("UPDATE lanes SET status = 'working', omo_thread_id = 'pane-b' WHERE key = 'lane-b'")
-            .execute(&pool).await.unwrap();
+        sqlx::query(
+            "UPDATE lanes SET status = 'working', omo_thread_id = 'pane-b' WHERE key = 'lane-b'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let held = Arc::new(HeldBriefControl {
             inner: control.clone(),
             entered: tokio::sync::Notify::new(),
@@ -944,7 +1152,9 @@ mod tests {
             };
             let (first, ()) = tokio::join!(first, second);
             first.unwrap();
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(brief_sends(&control), 1);
         assert!(brief_ack(&pool).await.1.is_some());
     }
@@ -958,8 +1168,11 @@ mod tests {
         assert_eq!(brief_sends(&control), 1);
         let (path, sha, escalation) = brief_ack(&pool).await;
         assert!(path.is_none() && sha.is_none());
-        let at: Option<String> = sqlx::query_scalar("SELECT brief_ack_at FROM lanes WHERE key = 'lane-b'")
-            .fetch_one(&pool).await.unwrap();
+        let at: Option<String> =
+            sqlx::query_scalar("SELECT brief_ack_at FROM lanes WHERE key = 'lane-b'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(at.is_none());
         assert!(escalation.unwrap().starts_with(BRIEF_SEND_AMBIGUOUS));
         // The ack is still absent, so the next drive tries again.
@@ -1036,16 +1249,26 @@ mod tests {
     async fn a_negative_or_unidentified_marker_stays_ambiguous() {
         for (name, result) in [
             ("ok-false", json!({"ok": false})),
-            ("ok-false-receipt", { let mut r = production_receipt("accepted"); r["ok"] = json!(false); r }),
+            ("ok-false-receipt", {
+                let mut r = production_receipt("accepted");
+                r["ok"] = json!(false);
+                r
+            }),
             ("staged", production_receipt("staged")),
-            ("other-request", json!({"receipt": {"requestId": "other", "stage": "accepted"}})),
+            (
+                "other-request",
+                json!({"receipt": {"requestId": "other", "stage": "accepted"}}),
+            ),
         ] {
             let (pool, runner, control, _brief) = brief_lane(name).await;
             *control.result.lock().unwrap() = result;
             runner.drive("lane-b").await.unwrap();
             let (path, sha, escalation) = brief_ack(&pool).await;
             assert!(path.is_none() && sha.is_none(), "{name}");
-            assert!(escalation.unwrap().starts_with(BRIEF_SEND_AMBIGUOUS), "{name}");
+            assert!(
+                escalation.unwrap().starts_with(BRIEF_SEND_AMBIGUOUS),
+                "{name}"
+            );
         }
     }
 }
