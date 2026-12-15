@@ -2376,16 +2376,17 @@ pub(crate) async fn note_run_health(
         return Ok(());
     }
     let signature = problem_signature(kind, &detail);
-    let opened = record_problem(pool, job_id, run_id, kind, &signature, &detail).await?;
+    record_problem(pool, job_id, run_id, kind, &signature, &detail).await?;
     if crate::cron_exec::EnvironmentFault::parse(&detail).is_some() {
         // A host/environment fault is one incident for every job it fails: its one owner item
         // (remediation or `escalate_incident`) tells the owner, not a per-job outage notice.
         return Ok(());
     }
     // The outage row, keyed by the failure signature, decides whether the owner hears about
-    // this failure: once when it starts, never while it repeats, again only on a new cause.
+    // this failure: once it held for two runs, never while it repeats or flaps, again only on a
+    // new cause. It is confirmed on a later run than the one that opened the problem.
     let notice = crate::outages::observe(pool, job_id, &signature, true, Utc::now()).await?;
-    if let (Some(_), Some(_)) = (opened, notice) {
+    if notice.is_some() {
         // omo-gateway triages every new problem (cron_remediate via the queued event), so
         // the announcement says remediation is under way when a remediator is running.
         let remediating = crate::cron_remediate::installed().is_some();
@@ -2536,7 +2537,7 @@ async fn announce_cron_failure(
         "owner",
     );
     let report = crate::report_gate::Report::new(
-        uuid::Uuid::new_v4().to_string(), "cron", format!("cron-outage:{job_id}"),
+        uuid::Uuid::new_v4().to_string(), "cron", crate::outages::alert_topic(job_id),
         crate::report_gate::Salience::Action,
         text,
     ).with_state(&problem_signature("notice", notice));
@@ -3649,17 +3650,20 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        note_run_health(
-            &pool,
-            "broken",
-            "run-1",
-            "failed",
-            "",
-            Some("disk full"),
-            &serde_json::json!({}),
-        )
-        .await
-        .unwrap();
+        // A failure is announced once it held for two runs.
+        for run in ["run-1", "run-2"] {
+            note_run_health(
+                &pool,
+                "broken",
+                run,
+                "failed",
+                "",
+                Some("disk full"),
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        }
         let logged: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM hub_log WHERE message LIKE '[크론 broken]%'",
         )
@@ -3680,7 +3684,7 @@ mod tests {
         note_run_health(
             &pool,
             "broken",
-            "run-1",
+            "run-2",
             "failed",
             "",
             Some("disk full"),
@@ -3699,17 +3703,19 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        note_run_health(
-            &pool,
-            "broken",
-            "run-2",
-            "failed",
-            "",
-            Some("socket refused"),
-            &serde_json::json!({}),
-        )
-        .await
-        .unwrap();
+        for run in ["run-3", "run-4"] {
+            note_run_health(
+                &pool,
+                "broken",
+                run,
+                "failed",
+                "",
+                Some("socket refused"),
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        }
         let queued: Vec<(String, String)> =
             sqlx::query_as("SELECT session_key, text FROM chat_outbox")
                 .fetch_all(&pool)
@@ -3721,8 +3727,9 @@ mod tests {
         assert_eq!(session.channel_id, "CHOME");
     }
 
-    /// A failing job is one outage: one notice when it starts, nothing while the same cause
-    /// repeats on new runs, one notice when a clean run recovers it, and nothing after that.
+    /// A failing job is one outage: one notice once it failed two runs in a row, nothing while
+    /// the same cause repeats on new runs, one notice when two clean runs recover it, and nothing
+    /// after that. A relapse past the flap window is a new outage, confirmed the same way.
     #[tokio::test]
     async fn a_repeating_cron_failure_is_reported_once_and_its_recovery_once() {
         let pool = crate::storage::memory().await.unwrap();
@@ -3758,7 +3765,7 @@ mod tests {
         };
         fail("run-1").await;
         // The problem row is fixed by a later clean run in production; here the same cause
-        // simply keeps failing on new runs, which reopens nothing and posts nothing.
+        // keeps failing on new runs: the second run confirms the outage, the third posts nothing.
         sqlx::query("UPDATE cron_problems SET status = 'fixed'")
             .execute(&pool)
             .await
@@ -3779,7 +3786,15 @@ mod tests {
         let texts = posted(pool.clone()).await;
         assert_eq!(texts.len(), 2, "{texts:?}");
         assert!(texts[1].contains("다시 정상적으로 실행됐습니다"), "{texts:?}");
+        // The flap window has passed since the recovery was reported.
+        sqlx::query(
+            "UPDATE outages SET reported_at = '2000-01-01T00:00:00Z' WHERE subject = 'collect'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         fail("run-6").await;
+        fail("run-7").await;
         assert_eq!(posted(pool.clone()).await.len(), 3, "a recovered job that fails again is new");
     }
 
@@ -4298,9 +4313,11 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-            note_run_health(&pool, "broken", "run-1", "failed", "", Some("disk full"), &serde_json::json!({}))
-                .await
-                .unwrap();
+            for run in ["run-1", "run-2"] {
+                note_run_health(&pool, "broken", run, "failed", "", Some("disk full"), &serde_json::json!({}))
+                    .await
+                    .unwrap();
+            }
             let logged: String = sqlx::query_scalar("SELECT message FROM hub_log")
                 .fetch_one(&pool)
                 .await
