@@ -773,6 +773,8 @@ async fn post_message(
     }
     let (content, images) =
         crate::table_image::transform_markdown_tables(&crate::outbound_redact::redact(text));
+    let url = format!("https://discord.com/api/v10/channels/{channel}/messages");
+    super::slack::refuse_live_endpoint(&url)?;
     let mut body = serde_json::json!({ "content": content });
     if let Some(id) = reply_to {
         body["message_reference"] = serde_json::json!({
@@ -782,10 +784,7 @@ async fn post_message(
     }
     let response = if images.is_empty() {
         client
-            .post(format!(
-                "https://discord.com/api/v10/channels/{}/messages",
-                channel
-            ))
+            .post(&url)
             .header("Authorization", format!("Bot {token}"))
             .json(&body)
             .send()
@@ -808,10 +807,7 @@ async fn post_message(
             form = form.part(format!("files[{index}]"), part);
         }
         client
-            .post(format!(
-                "https://discord.com/api/v10/channels/{}/messages",
-                channel
-            ))
+            .post(&url)
             .header("Authorization", format!("Bot {token}"))
             .multipart(form)
             .send()
@@ -848,8 +844,10 @@ async fn dm_channel(
     token: &str,
     user_id: &str,
 ) -> Result<String> {
+    let url = "https://discord.com/api/v10/users/@me/channels";
+    super::slack::refuse_live_endpoint(url)?;
     let response = client
-        .post("https://discord.com/api/v10/users/@me/channels")
+        .post(url)
         .header("Authorization", format!("Bot {token}"))
         .json(&serde_json::json!({ "recipient_id": user_id }))
         .send()
@@ -908,6 +906,10 @@ pub async fn react(channel: &str, message_id: &str, emoji: &str, add: bool) {
         let url = format!(
             "https://discord.com/api/v10/channels/{channel}/messages/{message_id}/reactions/{encoded}/@me"
         );
+        if let Err(error) = super::slack::refuse_live_endpoint(&url) {
+            tracing::debug!(%error, "discord reaction was not sent");
+            return;
+        }
         let client = reqwest::Client::new();
         let request = if add { client.put(url) } else { client.delete(url) };
         match request
@@ -1012,8 +1014,10 @@ where
     Fut: std::future::Future<Output = ()> + Send,
 {
     let client = reqwest::Client::new();
+    let gateway_url = "https://discord.com/api/v10/gateway/bot";
+    super::slack::refuse_live_endpoint(gateway_url)?;
     let gateway: Value = client
-        .get("https://discord.com/api/v10/gateway/bot")
+        .get(gateway_url)
         .header("Authorization", format!("Bot {token}"))
         .send()
         .await
@@ -1128,8 +1132,10 @@ where
 #[cfg(feature = "hub-discord")]
 async fn register_global_commands(token: &str) -> Result<()> {
     let client = reqwest::Client::new();
+    let me_url = "https://discord.com/api/v10/oauth2/applications/@me";
+    super::slack::refuse_live_endpoint(me_url)?;
     let me: Value = client
-        .get("https://discord.com/api/v10/oauth2/applications/@me")
+        .get(me_url)
         .header("Authorization", format!("Bot {token}"))
         .send()
         .await

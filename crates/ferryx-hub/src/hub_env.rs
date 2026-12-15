@@ -65,11 +65,22 @@ pub fn workspace_root_from(configured: Option<String>, home: Option<&std::path::
 }
 
 /// `~/.ferryx/hub/env`, or `FERRYX_HUB_ENV_FILE`. The home is [`home_dir`].
+///
+/// A test of this crate never falls back to the default path: on the machine that runs the
+/// hub that file holds the live Slack token and home channel, and a test that read them posted
+/// a fixture alert to the owner's channel. An explicit `FERRYX_HUB_ENV_FILE` is still honored.
 pub fn env_file_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("FERRYX_HUB_ENV_FILE").filter(|path| !path.is_empty()) {
+    env_file_path_from(std::env::var_os("FERRYX_HUB_ENV_FILE"), home_dir())
+}
+
+fn env_file_path_from(explicit: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(path) = explicit.filter(|path| !path.is_empty()) {
         return Some(PathBuf::from(path));
     }
-    home_dir().map(|home| home.join(".ferryx").join("hub").join("env"))
+    if cfg!(test) {
+        return None;
+    }
+    home.map(|home| home.join(".ferryx").join("hub").join("env"))
 }
 
 /// Entries from the hub env file, read once. A missing or unreadable file is empty.
@@ -542,5 +553,20 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The live hub's `~/.ferryx/hub/env` holds its Slack token and home channel; a test reads
+    /// only an env file it names explicitly.
+    #[test]
+    fn live_endpoint_in_test_env_skips_the_default_hub_env_file() {
+        let home = PathBuf::from("/home/owner");
+        assert_eq!(env_file_path_from(None, Some(home.clone())), None);
+        let empty = Some(OsString::new());
+        assert_eq!(env_file_path_from(empty, Some(home.clone())), None);
+        let explicit = PathBuf::from("/tmp/scratch/env");
+        assert_eq!(
+            env_file_path_from(Some(explicit.clone().into_os_string()), Some(home)),
+            Some(explicit)
+        );
     }
 }
