@@ -395,10 +395,27 @@ const NEGATION_KO_WORDS: [&str; 7] = ["안", "못", "마", "마라", "마요", "
 /// A word that starts with 안/못 negates when one of these follows (`안됐어`, `못끝냈어`).
 const NEGATED_KO_VERBS: [&str; 5] = ["됐", "돼", "되", "끝", "해"];
 /// An English sentence that starts with one of these asks (`is R3 done`).
-const QUESTION_EN: [&str; 22] = [
-    "is", "are", "was", "were", "did", "does", "do", "has", "have", "had", "how", "what", "why",
-    "when", "where", "which", "who", "can", "could", "should", "will", "would",
+const QUESTION_EN: [&str; 15] = [
+    "is", "are", "was", "were", "did", "does", "do", "has", "have", "had", "can", "could",
+    "should", "will", "would",
 ];
+/// English question words: a sentence holding one anywhere asks (`tell me when R3 is done`,
+/// `R4 depends on R3 which is done`).
+const QUESTION_WH_EN: [&str; 9] = [
+    "how", "what", "why", "when", "where", "which", "who", "whom", "whose",
+];
+/// English words that make a later close word conditional (`let me know once R3 is resolved`).
+const CONDITIONAL_EN: [&str; 7] = ["if", "when", "once", "until", "after", "whether", "unless"];
+/// Korean conditional and wish endings: after a close stem in its own word (`끝났으면`,
+/// `해결했으면 좋겠어`, `무시하거든`, `해결됐기를`) or ending an earlier word (`R3 끝나면, R4 무시해`).
+const CONDITIONAL_KO: [&str; 3] = ["면", "거든", "기를"];
+/// English separators that end a clause (`Ignore R3 and look at R4 first`); one inside a pure
+/// list of ids (`R1, R2 and R3 are done`) does not.
+const CLAUSE_EN: [&str; 4] = [",", " and ", " but ", " then "];
+/// Korean connective endings that end a clause (`R3 무시하고 R4 먼저 해`).
+const CLAUSE_KO: [&str; 5] = ["고", "서", "는데", "지만", "면서"];
+/// Korean particles that join ids into one list (`R3와 R4 끝났어`).
+const LIST_KO: [&str; 4] = ["와", "과", "랑", "하고"];
 /// Korean question words matched anywhere (`R3 어떻게 됐어`).
 const QUESTION_KO: [&str; 10] = [
     "어떻게",
@@ -640,7 +657,9 @@ fn parse_record_id(id: &str) -> Option<i64> {
 }
 
 /// Writes `directives` for `project_id` at `now`, all or nothing: every closed id must be an
-/// open entry of that project and every added entry must validate, or nothing is written.
+/// open entry of that project and every added entry must validate, or nothing is written. An
+/// added entry whose kind and text equal an open entry of the project (one a repeated reply
+/// already added) is skipped.
 pub async fn apply(
     pool: &SqlitePool,
     project_id: &str,
@@ -667,6 +686,18 @@ pub async fn apply(
         applied.closed.push(closing.id);
     }
     for entry in &valid {
+        let repeated: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_project_record
+                 WHERE project_id = ? AND kind = ? AND text = ? AND closed_at IS NULL)",
+        )
+        .bind(project_id)
+        .bind(entry.kind.as_str())
+        .bind(entry.text.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        if repeated {
+            continue;
+        }
         applied
             .added
             .push(insert(&mut tx, project_id, entry, now).await?);
@@ -679,8 +710,9 @@ pub async fn apply(
 /// sentence names an entry by its short id (`R12`, a whole word) together with a dismiss word
 /// (closed as declined) or a done word (closed as done), as `owner_closes` reads it. Returns
 /// one line per closed entry, `Owner closed R12 (declined).` Call it only with text the hub
-/// verified the owner wrote; an id that is not an open entry is skipped, so a replayed message
-/// closes nothing twice.
+/// verified the owner wrote. The open check and the close share one write transaction, so an id
+/// that is not an open entry, whether replayed or closed meanwhile by another surface, is
+/// skipped and the closes around it still return their lines.
 pub async fn owner_close(
     pool: &SqlitePool,
     owner_text: &str,
@@ -688,15 +720,19 @@ pub async fn owner_close(
 ) -> Result<Vec<String>, SupervisorError> {
     let mut lines = Vec::new();
     for (id, reason) in owner_closes(owner_text) {
-        let project: Option<String> = sqlx::query_scalar(
-            "SELECT project_id FROM supervisor_project_record
-              WHERE id = ? AND closed_at IS NULL",
+        let mut tx = pool.begin_write().await?;
+        let open: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_project_record
+                 WHERE id = ? AND closed_at IS NULL)",
         )
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_one(&mut *tx)
         .await?;
-        let Some(project) = project else { continue };
-        close(pool, &project, id, reason, now).await?;
+        if !open {
+            continue;
+        }
+        mark_closed(&mut tx, id, reason, None, now).await?;
+        tx.commit().await?;
         lines.push(format!("Owner closed R{id} ({}).", reason.as_str()));
     }
     Ok(lines)
@@ -720,10 +756,15 @@ pub async fn owner_turn_message(
     }
 }
 
-/// The entries `owner_text` closes, in order, once each, with the reason of the close word
-/// nearest each id. Only a statement or an imperative closes: a sentence that asks
-/// (`R3 해결됐어?`, `R3 어떻게 됐어`, `is R3 done`) or negates (`R3 무시하지 마`,
-/// `R3 is not done`) closes nothing it names.
+/// The entries `owner_text` closes, in order, once each. A close is permanent, so it is read
+/// conservatively: a missed close costs less than a false one.
+///
+/// A sentence that asks (`R3 해결됐어?`, `R3 어떻게 됐어`, `is R3 done`, `tell me when R3 is
+/// done`) or negates (`R3 무시하지 마`, `R3 is not done`) closes nothing it names. Otherwise
+/// each clause (cut at `,`, `and`, `but`, `then` and Korean connective endings such as
+/// `무시하고`) closes the ids it names only when they form one pure list (`R1, R2 and R3`,
+/// `R3와 R4`), its close words agree on the reason, and none of them is conditional or a wish
+/// (`once R3 is done`, `R3 끝났으면`). A clause naming ids outside one list closes nothing.
 fn owner_closes(owner_text: &str) -> Vec<(i64, CloseReason)> {
     let mut closes: Vec<(i64, CloseReason)> = Vec::new();
     for sentence in owner_text.split_inclusive(['.', '!', '?', ';', '\n', '。', '？', '！']) {
@@ -733,12 +774,26 @@ fn owner_closes(owner_text: &str) -> Vec<(i64, CloseReason)> {
         if asks(&lower) || negates(&lower) {
             continue;
         }
+        let groups = id_groups(sentence);
         let words = close_words(sentence, &lower);
-        for (at, id) in named_record_ids(sentence) {
-            let nearest = words.iter().min_by_key(|(word_at, _)| word_at.abs_diff(at));
-            if let Some(&(_, reason)) = nearest {
+        for clause in clauses(sentence, &lower, &groups) {
+            let mut named = groups.iter().filter(|group| clause.contains(&group.start));
+            let (Some(group), None) = (named.next(), named.next()) else {
+                continue;
+            };
+            let said: Vec<&CloseWord> = words
+                .iter()
+                .filter(|word| clause.contains(&word.at))
+                .collect();
+            let Some(first) = said.first() else { continue };
+            if said.iter().any(|word| {
+                word.reason != first.reason || conditional(&lower, word)
+            }) {
+                continue;
+            }
+            for &id in &group.ids {
                 if !closes.iter().any(|(seen, _)| *seen == id) {
-                    closes.push((id, reason));
+                    closes.push((id, first.reason));
                 }
             }
         }
@@ -746,15 +801,151 @@ fn owner_closes(owner_text: &str) -> Vec<(i64, CloseReason)> {
     closes
 }
 
-/// The close words in `sentence` by byte position; `lower` is `sentence` ASCII-lowercased.
-fn close_words(sentence: &str, lower: &str) -> Vec<(usize, CloseReason)> {
+/// Ids that share one close word: a run of ids joined only by `,`, `and` or a Korean list
+/// particle, with the byte span from the first id to the end of the last.
+struct IdGroup {
+    start: usize,
+    end: usize,
+    ids: Vec<i64>,
+}
+
+/// The id lists named in `sentence`, in order.
+fn id_groups(sentence: &str) -> Vec<IdGroup> {
+    let mut groups: Vec<IdGroup> = Vec::new();
+    for (at, id) in named_record_ids(sentence) {
+        let end = at
+            + 1
+            + sentence[at + 1..]
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+        match groups.last_mut() {
+            Some(group) if pure_list(&sentence[group.end..at]) => {
+                group.end = end;
+                group.ids.push(id);
+            }
+            _ => groups.push(IdGroup {
+                start: at,
+                end,
+                ids: vec![id],
+            }),
+        }
+    }
+    groups
+}
+
+/// Whether the text `between` two ids only joins them into a list (`, `, ` and `, `, and `,
+/// `와 `, `하고 `).
+fn pure_list(between: &str) -> bool {
+    let joiner: String = between
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',')
+        .collect();
+    match joiner.to_ascii_lowercase().as_str() {
+        "" => between.contains(','),
+        "and" => true,
+        joiner => LIST_KO.contains(&joiner),
+    }
+}
+
+/// The byte ranges of the clauses of `sentence`, cut at [`CLAUSE_EN`] separators and after
+/// words ending in a [`CLAUSE_KO`] connective, never inside an id list of `groups`.
+fn clauses(sentence: &str, lower: &str, groups: &[IdGroup]) -> Vec<std::ops::Range<usize>> {
+    let mut cuts: Vec<(usize, usize)> = CLAUSE_EN
+        .iter()
+        .flat_map(|separator| {
+            lower
+                .match_indices(separator)
+                .map(|(at, separator)| (at, at + separator.len()))
+        })
+        .collect();
+    cuts.extend(
+        word_spans(sentence)
+            .filter(|(_, word)| {
+                let word = trim_word(word);
+                CLAUSE_KO.iter().any(|ending| word.ends_with(ending))
+            })
+            .map(|(at, word)| (at + word.len(), at + word.len())),
+    );
+    cuts.retain(|&(start, end)| {
+        !groups
+            .iter()
+            .any(|group| group.start < end && start < group.end)
+    });
+    cuts.sort_unstable();
+    let mut clauses = Vec::new();
+    let mut from = 0;
+    for (start, end) in cuts {
+        if start < from {
+            continue;
+        }
+        clauses.push(from..start);
+        from = end;
+    }
+    clauses.push(from..sentence.len());
+    clauses
+}
+
+/// The whitespace-separated words of `text` with their byte positions.
+fn word_spans(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.split_whitespace()
+        .map(move |word| (word.as_ptr() as usize - text.as_ptr() as usize, word))
+}
+
+/// Whether the close word `word` of the sentence `lower` sits in a conditional or a wish: an
+/// English [`CONDITIONAL_EN`] word before it, an earlier word ending in a [`CONDITIONAL_KO`]
+/// ending or starting with `때`, or its own word going on with one (`끝났으면`, `무시하거든`,
+/// `해결됐기를`, `끝났을 때`).
+fn conditional(lower: &str, word: &CloseWord) -> bool {
+    let before = &lower[..word.at];
+    if CONDITIONAL_EN.iter().any(|condition| has_word(before, condition))
+        || before.split_whitespace().map(trim_word).any(|earlier| {
+            earlier.starts_with('때')
+                || CONDITIONAL_KO
+                    .iter()
+                    .any(|ending| earlier.ends_with(ending))
+        })
+    {
+        return true;
+    }
+    let rest = lower[word.end..]
+        .split(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
+    let next = lower[word.end + rest.len()..]
+        .split_whitespace()
+        .next()
+        .unwrap_or_default();
+    CONDITIONAL_KO.iter().any(|ending| rest.contains(ending))
+        || rest.contains('때')
+        || (rest.chars().next_back().is_some_and(rieul_final) && next.starts_with('때'))
+}
+
+/// Whether `c` is a Hangul syllable ending in ㄹ (`을`, `할`), as before `때`.
+fn rieul_final(c: char) -> bool {
+    ('가'..='힣').contains(&c) && (u32::from(c) - u32::from('가')) % 28 == 8
+}
+
+/// A close word in a sentence: its byte span and the reason it closes with.
+struct CloseWord {
+    at: usize,
+    end: usize,
+    reason: CloseReason,
+}
+
+/// The close words in `sentence`; `lower` is `sentence` ASCII-lowercased.
+fn close_words(sentence: &str, lower: &str) -> Vec<CloseWord> {
     let mut words = Vec::new();
     for (list, reason) in [
         (&DISMISS_EN[..], CloseReason::Declined),
         (&DONE_EN[..], CloseReason::Done),
     ] {
         for word in list {
-            words.extend(word_starts(lower, word).map(|at| (at, reason)));
+            words.extend(word_starts(lower, word).map(|at| CloseWord {
+                at,
+                end: at + word.len(),
+                reason,
+            }));
         }
     }
     for (list, reason) in [
@@ -762,7 +953,11 @@ fn close_words(sentence: &str, lower: &str) -> Vec<(usize, CloseReason)> {
         (&DONE_KO[..], CloseReason::Done),
     ] {
         for stem in list {
-            words.extend(lower.match_indices(stem).map(|(at, _)| (at, reason)));
+            words.extend(lower.match_indices(stem).map(|(at, _)| CloseWord {
+                at,
+                end: at + stem.len(),
+                reason,
+            }));
         }
     }
     let mut rest = sentence
@@ -772,7 +967,11 @@ fn close_words(sentence: &str, lower: &str) -> Vec<(usize, CloseReason)> {
         let word = trim_word(word);
         if DISMISS_KO_ALONE.contains(&word) {
             if let Some(at) = sentence.find(word) {
-                words.push((at, CloseReason::Declined));
+                words.push(CloseWord {
+                    at,
+                    end: at + word.len(),
+                    reason: CloseReason::Declined,
+                });
             }
         }
     }
@@ -780,7 +979,8 @@ fn close_words(sentence: &str, lower: &str) -> Vec<(usize, CloseReason)> {
 }
 
 /// Whether the sentence `lower` asks rather than states: it ends with a question mark, starts
-/// with an English question word, or carries a Korean question word or ending.
+/// with an English auxiliary, or carries an English question word or a Korean question word or
+/// ending anywhere.
 fn asks(lower: &str) -> bool {
     let sentence = lower.trim();
     if sentence.ends_with(['?', '？']) {
@@ -790,6 +990,7 @@ fn asks(lower: &str) -> bool {
     if words
         .next()
         .is_some_and(|first| QUESTION_EN.contains(&first))
+        || QUESTION_WH_EN.iter().any(|word| has_word(sentence, word))
     {
         return true;
     }
@@ -1616,6 +1817,19 @@ mod tests {
             format!("r{a} is done"),
             format!("PR{a} done"),
             format!("R{a}0 무시해"),
+            // A conditional or a wish is not a close.
+            format!("R{a} 끝났으면 알려줘"),
+            format!("R{a} 해결했으면 좋겠어"),
+            format!("R{a} 끝났을 때 알려줘"),
+            format!("R{a} 무시하거든 알려줘"),
+            format!("R{a} 해결됐기를 바라"),
+            format!("R{a} 끝나면, R{c} 무시해"),
+            format!("tell me when R{a} is done"),
+            format!("let me know once R{a} is resolved"),
+            format!("once R{a} is done, ignore R{c}"),
+            // A close word belongs to its own id, not to another id in the sentence.
+            format!("R{c} depends on R{a} which is done"),
+            format!("R{c} needs R{a} done"),
             "무시해".to_string(),
         ];
         for text in &nothing {
@@ -1659,10 +1873,48 @@ mod tests {
         assert_eq!(message, "hi");
     }
 
-    /// A close is a statement or an imperative about the id: each id takes the reason of the
-    /// close word nearest it, and a question in another sentence does not stop it.
+    /// A close word closes only the ids of its own clause, or of one pure list of ids; an id
+    /// that is already closed is skipped without dropping the other closes.
     #[tokio::test]
-    async fn owner_statements_close_with_the_nearest_reason() {
+    async fn an_owner_close_binds_to_the_ids_of_its_clause() {
+        let f = fixture().await;
+        let mut ids = Vec::new();
+        for text in ["a", "b", "c", "d", "e", "g", "h", "i", "j"] {
+            ids.push(f.add(entry(&f.x, "risk", text, &[]), day(1)).await);
+        }
+        let &[a, b, c, d, e, g, h, i, j] = ids.as_slice() else {
+            unreachable!()
+        };
+        let cases: [(String, &[(i64, &str)]); 6] = [
+            (format!("R{a} 무시하고 R{b} 먼저 해"), &[(a, "declined")]),
+            (
+                format!("Ignore R{c} and look at R{d} first"),
+                &[(c, "declined")],
+            ),
+            (format!("R{e}와 R{g} 끝났어"), &[(e, "done"), (g, "done")]),
+            (
+                format!("R{h}, R{i} and R{j} are done"),
+                &[(h, "done"), (i, "done"), (j, "done")],
+            ),
+            // R{a} is closed already: it is skipped and R{b} still closes.
+            (format!("R{a} 무시하고 R{b} 무시해"), &[(b, "declined")]),
+            (format!("ignore R{d}, R{c} is done"), &[(d, "declined")]),
+        ];
+        for (text, expected) in &cases {
+            let lines = owner_close(&f.pool, text, day(2)).await.unwrap();
+            let expected: Vec<String> = expected
+                .iter()
+                .map(|(id, reason)| format!("Owner closed R{id} ({reason})."))
+                .collect();
+            assert_eq!(lines, expected, "{text}");
+        }
+        assert!(open_ids(&f, &f.x).await.is_empty());
+    }
+
+    /// A close is a statement or an imperative about the id: each id takes the reason of the
+    /// close word in its own clause, and a question in another sentence does not stop it.
+    #[tokio::test]
+    async fn owner_statements_close_with_their_clause_reason() {
         let f = fixture().await;
         let mut ids = Vec::new();
         for text in ["a", "b", "c", "d", "e", "g", "h"] {
