@@ -996,10 +996,10 @@ pub async fn install_published(
 async fn blocking<T: Send + 'static>(
     operation: impl FnOnce() -> Result<T, InstallError> + Send + 'static,
 ) -> Result<T, InstallError> {
-    tokio::task::spawn_blocking(operation)
+    crate::ipc::run_blocking(move || Ok(operation()))
         .await
         .map_err(|error| InstallError::Io {
-            detail: format!("blocking task failed: {error}"),
+            detail: error.message,
         })?
 }
 

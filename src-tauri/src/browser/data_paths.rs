@@ -77,14 +77,19 @@ pub fn app_data_root<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<Pat
     .ok_or_else(|| failure.unwrap_or_else(|| "no app data dir".into()))
 }
 
-/// The app identifier: the app data dir is `<platform data dir>/<identifier>`.
-const APP_IDENTIFIER: &str = "com.ferryx.app";
+/// The app identifier of `tauri.conf.json`: the desktop app's data dir is
+/// `<platform data dir>/<identifier>`, so the daemon reads the same value the app is built with.
+fn app_identifier() -> Option<String> {
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../../tauri.conf.json")).ok()?;
+    config.get("identifier")?.as_str().map(str::to_owned)
+}
 
 /// The browser data root of a process with no Tauri app (the daemon): the isolation override,
 /// else the same app data dir the desktop app resolves, so both find one engine install.
 pub fn process_data_root() -> Option<PathBuf> {
     data_root(std::env::var_os("FERRYX_DATA_DIR").as_deref(), || {
-        dirs::data_dir().map(|dir| dir.join(APP_IDENTIFIER))
+        Some(dirs::data_dir()?.join(app_identifier()?))
     })
 }
 
@@ -173,5 +178,13 @@ mod tests {
         assert_ne!(a, data_store_identifier(Path::new("/qa/b/webview")));
         assert_eq!(a[6] >> 4, 4);
         assert_eq!(a[8] >> 6, 0b10);
+    }
+
+    /// The daemon's data root follows the identifier the app is configured with, not a copy.
+    #[test]
+    fn the_daemon_reads_the_app_identifier_from_the_tauri_config() {
+        let identifier = app_identifier().expect("tauri.conf.json names an identifier");
+        assert!(!identifier.is_empty());
+        assert!(!identifier.contains(['/', '\\']), "{identifier} is one path segment");
     }
 }
