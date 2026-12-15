@@ -580,6 +580,10 @@ pub struct AgentEventBus {
     observation_sink: Mutex<Option<ObservationSink>>,
     removal_sink: Mutex<Option<RemovalSink>>,
     tx: broadcast::Sender<AgentObservation>,
+    /// The id of every session [`Self::remove_session`] removed, with [`Self::head`] at its
+    /// removal, so machine sockets can tell their peers the session is gone and drop its older
+    /// readings.
+    removed_tx: broadcast::Sender<(String, u64)>,
     /// Advisory `referenceHistoryChanged` frames. A relay forwards these bytes opaquely.
     history_tx: broadcast::Sender<String>,
     machine_events: Mutex<Option<Arc<crate::remote::machine_events::MachineEvents>>>,
@@ -736,6 +740,7 @@ impl AgentEventBus {
         let capacity = capacity.max(1);
         let (tx, _) = broadcast::channel(capacity);
         let (history_tx, _) = broadcast::channel(64);
+        let (removed_tx, _) = broadcast::channel(64);
         Self {
             log: Mutex::new(Log {
                 revision: 0,
@@ -751,6 +756,7 @@ impl AgentEventBus {
             observation_sink: Mutex::new(None),
             removal_sink: Mutex::new(None),
             tx,
+            removed_tx,
             history_tx,
             machine_events: Mutex::new(None),
             local_sequence: Mutex::new(0),
@@ -900,6 +906,12 @@ impl AgentEventBus {
         self.tx.subscribe()
     }
 
+    /// The ids of sessions removed from now on. A lagged receiver no longer knows which sessions
+    /// are gone and must have its subscribers read the whole list again.
+    pub fn subscribe_removals(&self) -> broadcast::Receiver<(String, u64)> {
+        self.removed_tx.subscribe()
+    }
+
     /// Subscribe before a history frame is published. A lagged receiver only loses hints.
     pub fn subscribe_history(&self) -> broadcast::Receiver<String> {
         self.history_tx.subscribe()
@@ -975,6 +987,8 @@ impl AgentEventBus {
         if let Some(sink) = sink {
             sink(session_id);
         }
+        // Announced even for a session with no reading: a peer may hold its row from a list.
+        let _ = self.removed_tx.send((session_id.to_owned(), self.head()));
         latest || seed || read || input
     }
 

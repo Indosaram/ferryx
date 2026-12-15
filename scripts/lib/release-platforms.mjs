@@ -744,17 +744,84 @@ export function foreignBuildWaitMinutes(env = process.env) {
 }
 
 /**
- * Bash that blocks while cargo or rustc processes outside this script's own process group run on
- * the host, for at most `capSeconds`, logging every `logEverySeconds` and naming what it waited
+ * Bash that blocks while cargo or rustc processes outside this script's own process group compile
+ * on the host, for at most `capSeconds`, logging every `logEverySeconds` and naming what it waited
  * for. Past the cap it compiles anyway: a busy host slows the release, it does not stop it.
+ *
+ * A cargo/rustc counts only while it, or a process under it (build script, cc, linker), is
+ * runnable (not stopped or a zombie) and its CPU time advanced by at least `minCpuPercent` of the
+ * `sampleSeconds` between two samples. An idle `cargo run`, a suspended pane's build or an
+ * orphaned cargo waiting on nothing does not hold the release.
+ *
+ * CPU time comes from `<procRoot>/<pid>/stat` (utime+stime in clock ticks) where that exists, as on
+ * Linux, whose `ps time` has whole-second resolution and would raise a 5% floor over 5 s to 20%;
+ * elsewhere from `ps time`, which macOS reports in hundredths of a second.
  */
-export function foreignBuildWaitPosix({ capSeconds, pollSeconds = 15, logEverySeconds = 300 }) {
+export function foreignBuildWaitPosix({
+  capSeconds,
+  pollSeconds = 15,
+  logEverySeconds = 300,
+  sampleSeconds = 5,
+  minCpuPercent = 5,
+  procRoot = "/proc",
+}) {
   if (!(capSeconds > 0)) return "";
-  return `# Do not share cores with another session's build or test: wait while cargo/rustc run on this
-# host outside this script's process group (the release's own processes).
+  return `# Do not share cores with another session's build or test: wait while cargo/rustc compile on
+# this host outside this script's process group (the release's own processes). One counts only
+# while it or a process under it is runnable and used CPU between two samples.
+# One line per process: pid ppid pgid state cpu-seconds comm.
+ferryx_ps_sample() {
+  if [ -r ${quoteSh(procRoot)}/self/stat ]; then
+    ferryx_clk_tck=$(getconf CLK_TCK 2>/dev/null || echo 100)
+    for ferryx_stat in ${quoteSh(procRoot)}/[0-9]*/stat; do
+      if { read -r ferryx_stat_line < "$ferryx_stat"; } 2>/dev/null; then printf '%s\\n' "$ferryx_stat_line"; fi
+    done | awk -v hz="$ferryx_clk_tck" '{
+      # comm sits in parentheses and may hold spaces or parentheses itself.
+      close_at = 0
+      for (i = length($0); i > 0; i--) if (substr($0, i, 1) == ")") { close_at = i; break }
+      open_at = index($0, "(")
+      if (!open_at || close_at <= open_at) next
+      if (split(substr($0, close_at + 2), f, " ") < 13) next
+      printf "%s %s %s %s %.2f %s\\n", $1, f[2], f[3], f[1], (f[12] + f[13]) / hz, substr($0, open_at + 1, close_at - open_at - 1)
+    }'
+    return 0
+  fi
+  LC_ALL=C ps -A -o pid= -o ppid= -o pgid= -o state= -o time= -o comm=
+}
 ferryx_foreign_builds() {
   own_pgid=$(ps -o pgid= -p $$ | tr -d ' ')
-  ps -A -o pid= -o pgid= -o comm= | awk -v own="$own_pgid" '{ name = $0; sub(/^ *[0-9]+ +[0-9]+ +/, "", name); sub(/.*\\//, "", name); if ((name == "cargo" || name == "rustc") && $2 != own) printf "%s %s; ", $1, name }'
+  foreign_sample_before="$(ferryx_ps_sample)"
+  sleep ${sampleSeconds}
+  { printf '%s\\n--\\n' "$foreign_sample_before"; ferryx_ps_sample; } | awk -v own="$own_pgid" -v window=${sampleSeconds} -v pct=${minCpuPercent} '
+    function cpu_seconds(t,   days, parts, n, i, total) {
+      days = 0
+      if (index(t, "-")) { days = substr(t, 1, index(t, "-") - 1); t = substr(t, index(t, "-") + 1) }
+      n = split(t, parts, ":")
+      total = 0
+      for (i = 1; i <= n; i++) total = total * 60 + parts[i]
+      return days * 86400 + total
+    }
+    $0 == "--" { after = 1; next }
+    !after { before[$1] = cpu_seconds($5); next }
+    {
+      name = $0; sub(/^ *[0-9]+ +[0-9]+ +[0-9]+ +[^ ]+ +[^ ]+ +/, "", name); sub(/.*\\//, "", name)
+      count++; order[count] = $1
+      ppid[$1] = $2; pgid[$1] = $3; state[$1] = $4; cpu[$1] = cpu_seconds($5); comm[$1] = name
+    }
+    END {
+      for (i = 1; i <= count; i++) {
+        pid = order[i]
+        used = cpu[pid] - ((pid in before) ? before[pid] : 0)
+        if (state[pid] ~ /^[TtZ]/ || used <= 0 || used * 100 < pct * window) continue
+        at = pid
+        for (depth = 0; depth < 64 && (at in ppid); depth++) {
+          if (comm[at] == "cargo" || comm[at] == "rustc") { if (pgid[at] != own) busy[at] = 1; break }
+          if (ppid[at] == at) break
+          at = ppid[at]
+        }
+      }
+      for (i = 1; i <= count; i++) if (order[i] in busy) printf "%s %s; ", order[i], comm[order[i]]
+    }'
 }
 foreign_wait_cap=${Math.ceil(capSeconds)}
 foreign_wait_start=$(date +%s)
@@ -829,17 +896,60 @@ while (-not $cargoTargetLock) {
 `;
 }
 
-/** PowerShell counterpart of foreignBuildWaitPosix for the Windows build host. */
-export function foreignBuildWaitPowerShell({ capSeconds, pollSeconds = 15, logEverySeconds = 300 }) {
+/**
+ * PowerShell counterpart of foreignBuildWaitPosix for the Windows build host: a cargo/rustc counts
+ * only while its CPU time, or that of a process under it, advanced between two samples.
+ */
+export function foreignBuildWaitPowerShell({
+  capSeconds,
+  pollSeconds = 15,
+  logEverySeconds = 300,
+  sampleSeconds = 5,
+  minCpuPercent = 5,
+}) {
   if (!(capSeconds > 0)) return "";
-  return `# Do not share cores with another session's build or test: wait while cargo/rustc run on this
-# host. The script has started no cargo of its own yet, so every one found is foreign.
+  // Win32_Process reports CPU time in 100 ns units.
+  const minCpuTicks = Math.ceil(sampleSeconds * minCpuPercent * 1e5);
+  return `# Do not share cores with another session's build or test: wait while cargo/rustc compile on
+# this host. The script has started no cargo of its own yet, so every one found is foreign. One
+# counts only while it or a process under it used CPU between two samples.
+function Get-FerryxCpuSample {
+  $sample = @{}
+  foreach ($process in @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue)) {
+    $sample[[int]$process.ProcessId] = [pscustomobject]@{
+      Parent = [int]$process.ParentProcessId
+      Name = ([string]$process.Name) -replace '\\.exe$', ''
+      Cpu = [double]$process.KernelModeTime + [double]$process.UserModeTime
+    }
+  }
+  $sample
+}
+function Get-FerryxForeignBuilds {
+  $before = Get-FerryxCpuSample
+  Start-Sleep -Seconds ${sampleSeconds}
+  $after = Get-FerryxCpuSample
+  $busy = @{}
+  foreach ($processId in $after.Keys) {
+    $used = $after[$processId].Cpu
+    if ($before.ContainsKey($processId)) { $used -= $before[$processId].Cpu }
+    if ($used -le 0 -or $used -lt ${minCpuTicks}) { continue }
+    $at = $processId
+    for ($depth = 0; $depth -lt 64 -and $after.ContainsKey($at); $depth++) {
+      $name = $after[$at].Name
+      if ($name -eq 'cargo' -or $name -eq 'rustc') { $busy[$at] = "$at $name"; break }
+      $parent = $after[$at].Parent
+      if ($parent -eq $at) { break }
+      $at = $parent
+    }
+  }
+  @($busy.Keys | Sort-Object | ForEach-Object { $busy[$_] }) -join '; '
+}
 $foreignWaitCap = ${Math.ceil(capSeconds)}
 $foreignWaitStart = Get-Date
 $foreignWaitSeen = ''
 $foreignWaitLogged = -1
 while ($true) {
-  $foreignBuilds = @(Get-Process -Name cargo, rustc -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) $($_.ProcessName)" }) -join '; '
+  $foreignBuilds = Get-FerryxForeignBuilds
   if (-not $foreignBuilds) { break }
   $foreignWaitSeen = $foreignBuilds
   $foreignWaited = [int]((Get-Date) - $foreignWaitStart).TotalSeconds
@@ -1860,14 +1970,22 @@ export const DEFAULT_BUILD_TIMEOUT_MS = 3 * 60 * 60 * 1000;
 export const DEFAULT_TRANSFER_TIMEOUT_MS = 5 * 60 * 1000;
 export const DEFAULT_STAGING_TIMEOUT_MS = 60 * 1000;
 
+/**
+ * Timeouts of a host build. The compile budget comes from `timeoutMs`, FERRYX_BUILD_TIMEOUT_MS,
+ * the host's `buildTimeoutMinutes` or DEFAULT_BUILD_TIMEOUT_MS; the build step gets that budget
+ * plus the longest the generated script may wait before its first compile (the cargo-target lock
+ * and the foreign-build wait, each capped at FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES), so a wait
+ * never eats compile time.
+ */
 export function resolveBuildTimeouts({ hostConfig, timeoutMs, env = process.env } = {}) {
   const envTimeoutMs = Number(env?.FERRYX_BUILD_TIMEOUT_MS);
-  const buildTimeoutMs =
+  const compileTimeoutMs =
     (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : null) ??
     (Number.isFinite(envTimeoutMs) && envTimeoutMs > 0 ? envTimeoutMs : null) ??
     (hostConfig?.buildTimeoutMinutes ? hostConfig.buildTimeoutMinutes * 60 * 1000 : DEFAULT_BUILD_TIMEOUT_MS);
-  const transferTimeoutMs = Math.min(buildTimeoutMs, DEFAULT_TRANSFER_TIMEOUT_MS);
-  const stagingTimeoutMs = Math.min(buildTimeoutMs, DEFAULT_STAGING_TIMEOUT_MS);
+  const buildTimeoutMs = compileTimeoutMs + 2 * foreignBuildWaitMinutes(env) * 60 * 1000;
+  const transferTimeoutMs = Math.min(compileTimeoutMs, DEFAULT_TRANSFER_TIMEOUT_MS);
+  const stagingTimeoutMs = Math.min(compileTimeoutMs, DEFAULT_STAGING_TIMEOUT_MS);
   return { buildTimeoutMs, transferTimeoutMs, stagingTimeoutMs };
 }
 

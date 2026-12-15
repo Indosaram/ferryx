@@ -172,6 +172,15 @@ impl LayoutBucket {
     }
 }
 
+/// What runs a local machine session's process on this daemon (see
+/// [`DaemonSessionService::machine_process`]).
+pub(crate) enum MachineProcess {
+    /// This daemon holds the PTY master, spawned here or adopted across a rolling handover.
+    Pty(Arc<crate::terminal::PtySession>),
+    /// This daemon's keeper holds the master and serves the session's I/O.
+    Keeper,
+}
+
 /// Whether a remote (SSH) transport state still names a live target.
 ///
 /// `Connected` is live, and `Reconnecting` is the same target between redials: the helper keeps
@@ -1981,30 +1990,30 @@ impl DaemonSessionService {
         {
             return Err("SESSION_OWNERSHIP_CHANGED".into());
         }
-        // A keeper-routed spawn returns before any `PtySession` exists (`terminal/pty.rs`), so the
-        // direct lookup is false for a session this daemon is in fact serving. Asking the keeper
-        // first is what keeps a machine/phone attach working for every pane the default keeper
-        // routing created. Geometry comes from the durable record the spawn wrote, which is the
-        // only source the keeper's own status does not carry.
-        if self.terminal_service.keeper_serves(&target.session_id) {
-            let mut session = session.clone();
-            if let Some((cols, rows)) = self.terminal_service.keeper_geometry(&target.session_id) {
-                (session.cols, session.rows) = (cols, rows);
-            }
-            return Ok(session);
-        }
-        let pty = self
-            .terminal_service
-            .get_session(&target.session_id)
-            .ok_or("SESSION_EXPIRED")?;
-        if !matches!(
-            pty.state(),
-            PtySessionState::Starting | PtySessionState::Running
-        ) {
-            return Err("SESSION_EXPIRED".into());
-        }
         let mut session = session.clone();
-        (session.cols, session.rows) = pty.get_size();
+        match self
+            .machine_process(&target.session_id)
+            .ok_or("SESSION_EXPIRED")?
+        {
+            // Geometry comes from the durable record the keeper spawn wrote, which is the only
+            // source the keeper's own status does not carry.
+            MachineProcess::Keeper => {
+                if let Some((cols, rows)) =
+                    self.terminal_service.keeper_geometry(&target.session_id)
+                {
+                    (session.cols, session.rows) = (cols, rows);
+                }
+            }
+            MachineProcess::Pty(pty) => {
+                if !matches!(
+                    pty.state(),
+                    PtySessionState::Starting | PtySessionState::Running
+                ) {
+                    return Err("SESSION_EXPIRED".into());
+                }
+                (session.cols, session.rows) = pty.get_size();
+            }
+        }
         Ok(session)
     }
 
@@ -2281,34 +2290,32 @@ impl DaemonSessionService {
             return Err("SESSION_OWNERSHIP_CHANGED".into());
         };
 
-        // A keeper-routed session has no `PtySession` on this daemon, so the direct lookup below
-        // would refuse a live session as `SESSION_EXPIRED`. The keeper's own status is the proof it
-        // is running, and the durable record the spawn wrote carries the geometry.
-        if self.terminal_service.keeper_serves(session_id) {
-            let (cols, rows) = self
-                .terminal_service
-                .keeper_geometry(session_id)
-                .unwrap_or((meta.spawn_fingerprint.cols, meta.spawn_fingerprint.rows));
-            return Ok(crate::remote::machine_protocol::Session {
-                title: None,
-                agent_type,
-                target,
-                workspace_id: meta.workspace_id.clone(),
-                worktree,
-                cwd,
-                cols,
-                rows,
-                running: true,
-                provider_session,
-                start_sequence,
-                end_sequence,
-                pid: None,
-            });
-        }
-        let pty = self
-            .terminal_service
-            .get_session(session_id)
-            .ok_or("SESSION_EXPIRED")?;
+        // The keeper's own status is the proof a keeper pane is running, and the durable record
+        // the spawn wrote carries the geometry.
+        let pty = match self.machine_process(session_id).ok_or("SESSION_EXPIRED")? {
+            MachineProcess::Pty(pty) => pty,
+            MachineProcess::Keeper => {
+                let (cols, rows) = self
+                    .terminal_service
+                    .keeper_geometry(session_id)
+                    .unwrap_or((meta.spawn_fingerprint.cols, meta.spawn_fingerprint.rows));
+                return Ok(crate::remote::machine_protocol::Session {
+                    title: None,
+                    agent_type,
+                    target,
+                    workspace_id: meta.workspace_id.clone(),
+                    worktree,
+                    cwd,
+                    cols,
+                    rows,
+                    running: true,
+                    provider_session,
+                    start_sequence,
+                    end_sequence,
+                    pid: None,
+                });
+            }
+        };
         let (cols, rows) = pty.get_size();
         let running = matches!(
             pty.state(),
@@ -2360,6 +2367,22 @@ impl DaemonSessionService {
 
     pub(crate) fn machine_pty(&self, id: &str) -> Option<Arc<crate::terminal::PtySession>> {
         self.terminal_service.get_session(id)
+    }
+
+    /// Whether this daemon runs a local session's process, and through what.
+    ///
+    /// The one liveness question detail, attach/read admission and close all ask, so a peer can
+    /// read and attach exactly the sessions it can close. A keeper-routed spawn returns before any
+    /// `PtySession` exists (`terminal/pty.rs`), so `get_session` alone reports every keeper pane
+    /// (the macOS default) as gone. The keeper is asked first because `close_machine_session`
+    /// routes to it first. Liveness is a process fact, never an epoch comparison: a target keeps
+    /// the epoch it was issued under, so a session adopted across a rolling handover is served by
+    /// a daemon whose epoch differs from it.
+    pub(crate) fn machine_process(&self, id: &str) -> Option<MachineProcess> {
+        if self.terminal_service.keeper_serves(id) {
+            return Some(MachineProcess::Keeper);
+        }
+        self.terminal_service.get_session(id).map(MachineProcess::Pty)
     }
 
     /// True when this daemon can drive the session even though no local `PtySession`
@@ -2639,29 +2662,33 @@ impl DaemonSessionService {
                 exit,
             });
         }
-        if record.session.target.daemon_epoch != epoch {
-            return Ok(SessionDetail::Expired {
-                target: record.session.target,
-            });
+        match self.machine_process(id) {
+            None => {
+                return Ok(SessionDetail::Expired {
+                    target: record.session.target,
+                });
+            }
+            Some(MachineProcess::Keeper) => {
+                if let Some(size) = self.terminal_service.keeper_geometry(id) {
+                    (record.session.cols, record.session.rows) = size;
+                }
+            }
+            Some(MachineProcess::Pty(pty)) => {
+                if let PtySessionState::Exited { code } = pty.state() {
+                    record.session.running = false;
+                    return Ok(SessionDetail::Exited {
+                        session: record.session,
+                        exit: crate::remote::machine_protocol::ExitMetadata { code, signal: None },
+                    });
+                }
+                if matches!(pty.state(), PtySessionState::Failed { .. }) {
+                    return Ok(SessionDetail::Expired {
+                        target: record.session.target,
+                    });
+                }
+                (record.session.cols, record.session.rows) = pty.get_size();
+            }
         }
-        let Some(pty) = self.terminal_service.get_session(id) else {
-            return Ok(SessionDetail::Expired {
-                target: record.session.target,
-            });
-        };
-        if let PtySessionState::Exited { code } = pty.state() {
-            record.session.running = false;
-            return Ok(SessionDetail::Exited {
-                session: record.session,
-                exit: crate::remote::machine_protocol::ExitMetadata { code, signal: None },
-            });
-        }
-        if matches!(pty.state(), PtySessionState::Failed { .. }) {
-            return Ok(SessionDetail::Expired {
-                target: record.session.target,
-            });
-        }
-        (record.session.cols, record.session.rows) = pty.get_size();
         let (start, end) = self
             .terminal_service
             .output_hub()
@@ -2702,13 +2729,16 @@ impl DaemonSessionService {
         if controller != device {
             return Err("CONTROL_CONFLICT".into());
         }
-        // Expiry is a process fact, not an epoch comparison: a session adopted across a handover
-        // is still this daemon's to end. A keeper-routed spawn has no `PtySession`, so `get_session`
-        // alone reports every keeper pane (the default on macOS) as gone.
-        let pty = self.terminal_service.get_session(id);
-        if record.exit.is_none() && pty.is_none() && !self.terminal_service.keeper_serves(id) {
+        // Expiry is the same process fact detail and attach admission read, so a session adopted
+        // across a handover or held by the keeper is still this daemon's to end.
+        let process = self.machine_process(id);
+        if record.exit.is_none() && process.is_none() {
             return Err("SESSION_EXPIRED".into());
         }
+        let pty = match process {
+            Some(MachineProcess::Pty(pty)) => Some(pty),
+            Some(MachineProcess::Keeper) | None => None,
+        };
         let services = self.workspace_service.clone();
         let device_owned = device.to_owned();
         let request_owned = request.to_owned();
