@@ -736,6 +736,10 @@ prunable reason gitdir gone
         let created = manager.create_worktree(CreateWorktreeOptions::new("ws-ro", "task", &path));
         fs::set_permissions(&info, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(created.is_ok(), "{created:?}");
-        assert!(!info.join("exclude").exists());
+        // A process that is not held to file modes (root) writes the exclude anyway.
+        assert_eq!(
+            info.join("exclude").exists(),
+            !crate::test_support::file_modes_are_enforced()
+        );
     }
 }

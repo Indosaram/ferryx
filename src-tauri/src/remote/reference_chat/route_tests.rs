@@ -3526,6 +3526,36 @@ async fn a_failed_staged_file_delete_is_not_204_and_keeps_the_entry() {
         .request("DELETE", &own, Some(&fixture.control), None)
         .await;
     std::fs::set_permissions(&base, original).expect("unlock base");
+    if !crate::test_support::file_modes_are_enforced() {
+        // A process that is not held to file modes (root) removes the directory despite the lock,
+        // so the first delete really cleaned and dropped the entry. The route treats an id this
+        // target no longer holds as already removed (rs-files-routes-r22-1), so the repeat is an
+        // idempotent 204 rather than a 404.
+        assert_eq!(first, 204, "a delete that removed the file: {first_body}");
+        assert!(!attachment_dir.exists(), "the delete removed the bytes");
+        assert_eq!(second, 204, "a repeated delete of a cleaned entry is idempotent: {second_body}");
+        let (status, body) = fixture
+            .server
+            .request(
+                "GET",
+                &format!("{}?{query}", fixture.route("files")),
+                Some(&fixture.control),
+                None,
+            )
+            .await;
+        assert_eq!(status, 200, "the target's staged files must be listable: {body}");
+        let listed: serde_json::Value = serde_json::from_str(&body).expect("a file list");
+        assert!(
+            listed["files"]
+                .as_array()
+                .expect("files array")
+                .iter()
+                .all(|file| file["receipt"]["attachmentId"] != attachment_id.as_str()),
+            "a cleaned entry is no longer listed: {body}"
+        );
+        fixture.server.stop().await;
+        return;
+    }
     assert_ne!(first, 204, "a delete that could not remove the file: {first_body}");
     assert_ne!(
         second, 404,

@@ -17,6 +17,7 @@ vi.mock("../tauri", async (importOriginal) => ({
 vi.mock("../supervisor", () => ({ setSupervisorLanePaused: vi.fn() }));
 
 import { desktopPanelActions } from "./desktopActions";
+import { supervisorErrorMessage } from "../ipcErrors";
 import type { PanelDecisionTarget } from "./actions";
 
 function actions() {
@@ -58,5 +59,20 @@ describe("desktop supervisor panel IPC", () => {
     mocks.pause.mockRejectedValue({ code: "SUPERVISOR_UNAVAILABLE", message: "the holder did not answer", details: {} });
     const result = await actions().setPaused(true);
     expect(result).toMatchObject({ ok: false, stale: false, code: "SUPERVISOR_UNAVAILABLE" });
+  });
+
+  it("says what a holder refusal forwarded to a standby means by its code, not the generic phrase", async () => {
+    const generic = "The paired host could not complete the request.";
+    mocks.pause.mockRejectedValue({ code: "SUPERVISOR_PROJECT_UNKNOWN", message: generic, details: { status: 409 } });
+    await expect(actions().setPaused(true)).resolves.toEqual({
+      ok: false,
+      stale: false,
+      message: supervisorErrorMessage({ code: "SUPERVISOR_PROJECT_UNKNOWN", message: generic }),
+      code: "SUPERVISOR_PROJECT_UNKNOWN",
+    });
+    mocks.pause.mockRejectedValue({ code: "INVALID_STATE", message: generic, details: { status: 409 } });
+    const invalid = await actions().setPaused(true);
+    expect(invalid).toMatchObject({ ok: false, code: "INVALID_STATE" });
+    expect(invalid.ok ? "" : invalid.message).not.toBe(generic);
   });
 });

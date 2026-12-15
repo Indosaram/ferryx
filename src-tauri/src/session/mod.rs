@@ -2931,10 +2931,19 @@ mod tests {
         // Restore before asserting so the tempdir can be cleaned up even on failure.
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert!(
-            outcome.is_err(),
-            "an impossible quarantine must fail loudly, not report a backup that does not exist"
-        );
+        if crate::test_support::file_modes_are_enforced() {
+            assert!(
+                outcome.is_err(),
+                "an impossible quarantine must fail loudly, not report a backup that does not exist"
+            );
+        } else {
+            // A process that is not held to file modes (root) can quarantine, so the backup it
+            // reports must really hold the corrupt bytes.
+            let (session, backup) = outcome.expect("the quarantine succeeds");
+            assert!(session.is_none());
+            let backup = backup.expect("a corrupt file reports its backup");
+            assert_eq!(fs::read_to_string(&backup).unwrap(), "{ broken json ...");
+        }
         assert_eq!(
             fs::read_to_string(&session_file).unwrap(),
             "{ broken json ...",
