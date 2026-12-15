@@ -78,13 +78,31 @@ static URL_USERINFO: LazyLock<Regex> =
 static SLACK_WEBHOOK: LazyLock<Regex> = LazyLock::new(|| {
     regex(r#"(?i)(https?://hooks\.slack\.com/(?:services|workflows|triggers)/)([^\s<>|)"'\[]+)"#)
 });
-/// Secret-bearing URL query parameters; a value ends before `)` so a markdown link survives.
-static URL_PARAMS: LazyLock<Regex> = LazyLock::new(|| {
+/// Names of URL parameters that carry a secret.
+static SECRET_PARAM_NAMES: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
-        r"(?i)([?&](?:[a-z_]*token|code|[a-z_]*key|sig|signature|auth|session|magic|otp",
-        r#"|payment_key|[a-z_]*secret|auto_?login)=)([^&#\s<>|)"'\[]+)"#,
+        r"(?i)^(?:[a-z_]*token|code|[a-z_]*key|sig|signature|auth|session|magic|otp",
+        r"|payment_key|[a-z_]*secret|auto_?login)$",
     ))
 });
+/// A URL parameter in a query (`?a=`, `&a=`, `&amp;a=`) or a fragment (`#token=`); the value
+/// ends before `)` so a markdown link survives.
+static URL_PARAMS: LazyLock<Regex> =
+    LazyLock::new(|| regex(r#"([?&#](?:amp;)?([A-Za-z0-9_.-]+)=)([^&#\s<>|)"'\[]+)"#));
+/// The same inside a percent-encoded URL, such as a redirect target
+/// (`target=https%3A%2F%2Fx%2F%3Fautologin%3D...`), single or double encoded. The value stops at
+/// an encoded `&` or `#` and at the encoded `%` that would start a double-encoded one.
+static ENCODED_URL_PARAMS: LazyLock<Regex> = LazyLock::new(|| {
+    regex(concat!(
+        r"(?i)(%(?:25)?(?:3F|26|23)([A-Za-z0-9_.-]+)%(?:25)?3D)",
+        r"((?:[A-Za-z0-9_.~!*+-]|%(?:25)?(?:[013-9A-F][0-9A-F]|2[0-247-9A-F]))+)",
+    ))
+});
+/// Percent escapes that occur in base64 values: `+`, `/` and `=`, single or double encoded.
+static BASE64_ESCAPES: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)%(?:25)?(?:2B|2F|3D)"));
+/// How long a random-looking parameter value must be to count as a secret whatever its name
+/// (`t=` of a payment link, `od=` of a mail sign-in link).
+const OPAQUE_PARAM_MIN: usize = 32;
 /// Password-like labels, an optional particle or label word (`비밀번호가`, `비밀번호 안내:`,
 /// `password is`), and the value. The value needs a digit or symbol, so prose such as
 /// "비밀번호를 변경하세요" or "password reset link" is left alone.
@@ -170,9 +188,8 @@ pub fn redact_with(text: &str, literals: &str) -> String {
     out = JSON_SECRETS
         .replace_all(&out, keep_both.as_str())
         .into_owned();
-    out = URL_PARAMS
-        .replace_all(&out, keep_label.as_str())
-        .into_owned();
+    out = mask_url_params(&out, &ENCODED_URL_PARAMS);
+    out = mask_url_params(&out, &URL_PARAMS);
     out = replace_ascii_bounded(&out, &PASSWORDS, |caps| {
         let value = &caps[3];
         let has_separator = !caps[2].is_empty();
@@ -191,6 +208,37 @@ pub fn redact_with(text: &str, literals: &str) -> String {
     replace_numbers(&out, &CODE_DIGITS, |text, range| {
         is_code(text, range, &labels)
     })
+}
+
+/// Masks the value of each `pattern` match (groups: 1 = everything up to the value, 2 = name,
+/// 3 = value) that [`secret_param`] calls a secret.
+fn mask_url_params(text: &str, pattern: &Regex) -> String {
+    pattern
+        .replace_all(text, |caps: &Captures| {
+            if secret_param(&caps[2], &caps[3]) {
+                format!("{}{REDACTED}", &caps[1])
+            } else {
+                caps[0].to_owned()
+            }
+        })
+        .into_owned()
+}
+
+/// A parameter is a secret by its name (`token`, `code`, `autologin`, ...) or because its value
+/// is long and random-looking. Hex-only values (UUIDs, commit hashes, Notion page ids) are
+/// identifiers, and values with `/`, `.` or other escapes are paths or URLs, so both stay.
+fn secret_param(name: &str, value: &str) -> bool {
+    if SECRET_PARAM_NAMES.is_match(name) {
+        return true;
+    }
+    let value = BASE64_ESCAPES.replace_all(value, "=");
+    value.len() >= OPAQUE_PARAM_MIN
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-=+".contains(c))
+        && value.chars().any(|c| c.is_ascii_digit())
+        && value.chars().any(|c| c.is_ascii_alphabetic())
+        && !value.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
 /// Replaces `literal` everywhere except inside an existing [`REDACTED`] marker, so a literal
@@ -609,6 +657,83 @@ mod tests {
             masked("https://pin.it/a?code=99887766&auth=zz&sig=s1"),
             "https://pin.it/a?code=[redacted]&auth=[redacted]&sig=[redacted]"
         );
+    }
+
+    /// Shapes of the links task 31 found still unmasked in old bot posts (synthetic values of the
+    /// same length and alphabet): a clone.is `#token=` fragment, a Pinterest sign-in mail link with
+    /// an opaque `od=` and an autologin token inside the percent-encoded `target=`, and a payment
+    /// link whose long `t=` sits next to `code=`.
+    #[test]
+    fn fragment_encoded_and_opaque_url_tokens_are_masked() {
+        let token = format!("{}mN4", "kQ7_xZ2-".repeat(5));
+        let od = "Vb8xR2pL".repeat(23);
+        let user = "AbCdEfGhIjKlMnOpQrStUvWx";
+        let pairs = [
+            (
+                format!("https://clone.is/AbCdEf123456#token={token}"),
+                "https://clone.is/AbCdEf123456#token=[redacted]".to_owned(),
+            ),
+            (
+                format!("<https://clone.is/AbCdEf123456#token={token}|Clone 열기>"),
+                "<https://clone.is/AbCdEf123456#token=[redacted]|Clone 열기>".to_owned(),
+            ),
+            (
+                format!("https://abcdefghijklm.co.kr/abcdefghijklmn?code=12345678&t={token}"),
+                "https://abcdefghijklm.co.kr/abcdefghijklmn?code=[redacted]&t=[redacted]"
+                    .to_owned(),
+            ),
+            (
+                format!("https://abcdefghijklm.co.kr/abcdefghijklmn?code=1&amp;t={token} 예약"),
+                "https://abcdefghijklm.co.kr/abcdefghijklmn?code=[redacted]&amp;t=[redacted] 예약"
+                    .to_owned(),
+            ),
+            (
+                format!(
+                    "https://www.pinterest.com/email/click/?user_id={user}&od={od}%3D%3D\
+                     &target=https%3A%2F%2Fwww.pinterest.com%2Fautologin%2F%3Fautologin_token%3D\
+                     {token}%26next%3D%252Fhome%252Fpins"
+                ),
+                format!(
+                    "https://www.pinterest.com/email/click/?user_id={user}&od=[redacted]\
+                     &target=https%3A%2F%2Fwww.pinterest.com%2Fautologin%2F%3Fautologin_token%3D\
+                     [redacted]%26next%3D%252Fhome%252Fpins"
+                ),
+            ),
+            (
+                format!(
+                    "go?target=https%253A%252F%252Fx.co%252F%253Fauto_login%253D{token}%2526a%253Db"
+                ),
+                "go?target=https%253A%252F%252Fx.co%252F%253Fauto_login%253D[redacted]%2526a%253Db"
+                    .to_owned(),
+            ),
+            (
+                format!("go?target=https%3A%2F%2Fx.com%2Fgo%3Fs%3D{token}%23top"),
+                "go?target=https%3A%2F%2Fx.com%2Fgo%3Fs%3D[redacted]%23top".to_owned(),
+            ),
+        ];
+        check(
+            &pairs
+                .iter()
+                .map(|(raw, want)| (raw.as_str(), want.as_str()))
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn identifiers_paths_and_short_values_in_urls_are_left_alone() {
+        for text in [
+            "https://www.notion.so/Plan-abc?p=0123456789abcdef0123456789abcdef&pm=s",
+            "https://x.com/a?id=123e4567-e89b-12d3-a456-426614174000",
+            "https://github.com/o/r/compare?sha=0123456789abcdef0123456789abcdef01234567",
+            "https://x.com/login?next=/settings/notifications/channel1234567890abcdef",
+            "https://github.com/o/r/blob/main/a.rs#L120-L140",
+            "https://x.com/r?target=https%3A%2F%2Fexample.com%2Fdocs%3Fpage%3D2%26lang%3Dko",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+            "https://x.com/s?q=release+notes+2026",
+            "https://x.com/app#/settings?tab=profile",
+        ] {
+            assert_eq!(masked(text), text);
+        }
     }
 
     #[test]
