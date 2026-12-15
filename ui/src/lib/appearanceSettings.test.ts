@@ -108,6 +108,8 @@ describe("appearanceSettings legacy migration and ThemeFile CSS", () => {
       activeCustomThemeId: appDoc.id,
     });
     expect(document.querySelector("style[data-custom-theme-css]")).toBeNull();
-    expect(document.getElementById("ferryx-theme-custom-css")?.textContent).toContain("--custom-app-marker");
+    const appCss = document.querySelector("style[data-ferryx-app-theme-css]")?.textContent
+      ?? document.adoptedStyleSheets.flatMap((sheet) => [...sheet.cssRules].map((rule) => rule.cssText)).join("\n");
+    expect(appCss).toContain("--custom-app-marker");
   });
 });
