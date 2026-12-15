@@ -60,7 +60,7 @@ async fn attach_handshake_hides_sentinel_from_relay() {
             )
             .await
             .expect("attached session");
-            let SessionTransport::Attached(mut secure) = transport else {
+            let SessionTransport::Attached { mut secure, .. } = transport else {
                 panic!("expected an attached transport");
             };
             secure.recv_frame().await.expect("decrypted frame")

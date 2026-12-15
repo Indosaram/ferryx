@@ -1,4 +1,12 @@
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock, Weak};
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpStream, ToSocketAddrs};
+use tokio::sync::watch;
 
 use super::attach_crypto::{AttachError, AttachResponder, SecureStream};
 use super::attach_identity::AttachIdentity;
@@ -7,12 +15,131 @@ use super::attach_identity::AttachIdentity;
 /// traffic) or a stream that already completed the attach handshake.
 pub enum SessionTransport<S> {
     Plain(S),
-    Attached(SecureStream<S>),
+    /// A completed attach handshake and the initiator's static attach key, which names the
+    /// device for the whole session (D1.12).
+    Attached {
+        secure: SecureStream<S>,
+        device_key: [u8; 32],
+    },
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> SessionTransport<S> {
     pub fn is_attached(&self) -> bool {
-        matches!(self, Self::Attached(_))
+        matches!(self, Self::Attached { .. })
+    }
+}
+
+/// Loopback gateway connections opened for an authenticated attach session (D1.12): the
+/// connection's own address and the gateway address it reached, mapped to the device's static
+/// attach key. A gateway route that only an attached device may call (the WebRTC offer) looks up
+/// the peer address axum reports. A plain loopback caller, a LAN bearer caller and the relay's
+/// plaintext `/host/` path are never registered.
+#[derive(Default)]
+pub struct AttachPeerRegistry {
+    peers: parking_lot::Mutex<HashMap<(SocketAddr, SocketAddr), [u8; 32]>>,
+    len_tx: watch::Sender<usize>,
+}
+
+/// Removes its connection from the registry on drop.
+pub struct AttachPeerGuard {
+    registry: Weak<AttachPeerRegistry>,
+    key: (SocketAddr, SocketAddr),
+}
+
+impl Drop for AttachPeerGuard {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            let mut peers = registry.peers.lock();
+            peers.remove(&self.key);
+            registry.len_tx.send_replace(peers.len());
+        }
+    }
+}
+
+impl AttachPeerRegistry {
+    /// The one registry of this process. The relay client opens attach gateway connections
+    /// without a handle on the gateway state, so the state points at this same registry.
+    pub fn process() -> Arc<Self> {
+        static REGISTRY: OnceLock<Arc<AttachPeerRegistry>> = OnceLock::new();
+        Arc::clone(REGISTRY.get_or_init(Arc::default))
+    }
+
+    pub fn register(
+        self: &Arc<Self>,
+        local: SocketAddr,
+        gateway: SocketAddr,
+        device_key: [u8; 32],
+    ) -> AttachPeerGuard {
+        let mut peers = self.peers.lock();
+        peers.insert((local, gateway), device_key);
+        self.len_tx.send_replace(peers.len());
+        AttachPeerGuard {
+            registry: Arc::downgrade(self),
+            key: (local, gateway),
+        }
+    }
+
+    /// The device key of the attach session that opened the connection `peer` -> `gateway`.
+    pub fn device_key(&self, peer: SocketAddr, gateway: SocketAddr) -> Option<[u8; 32]> {
+        self.peers.lock().get(&(peer, gateway)).copied()
+    }
+
+    /// Observes the entry count; lets callers await a registration or removal.
+    pub fn subscribe_len(&self) -> watch::Receiver<usize> {
+        self.len_tx.subscribe()
+    }
+}
+
+/// A loopback gateway connection that stays registered in an [`AttachPeerRegistry`] for exactly
+/// as long as it is open. The registration lives in the stream, so under FXMUX1 each channel's
+/// gateway connection is registered until that channel closes.
+pub struct RegisteredGatewayStream<S> {
+    inner: S,
+    _registration: AttachPeerGuard,
+}
+
+/// Opens the loopback gateway connection for one attach-session request (or one FXMUX1 channel)
+/// and registers it with `device_key` right after connect, before its first byte, so the gateway
+/// never sees a request on an unregistered attach connection (D1.12).
+pub async fn connect_registered_gateway<A: ToSocketAddrs>(
+    gateway_addr: A,
+    device_key: [u8; 32],
+    registry: &Arc<AttachPeerRegistry>,
+) -> std::io::Result<RegisteredGatewayStream<TcpStream>> {
+    let gateway = TcpStream::connect(gateway_addr).await?;
+    gateway.set_nodelay(true)?;
+    let registration = registry.register(gateway.local_addr()?, gateway.peer_addr()?, device_key);
+    Ok(RegisteredGatewayStream {
+        inner: gateway,
+        _registration: registration,
+    })
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for RegisteredGatewayStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for RegisteredGatewayStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
@@ -38,8 +165,7 @@ where
     let attach = attach.ok_or(AttachError::BadKeyEncoding)?;
     let responder = AttachResponder::new(attach, machine_id, session_id, enrollment_epoch)?;
     let (secure, device_key) = responder.accept(stream, authorize).await?;
-    let _ = device_key;
-    Ok(SessionTransport::Attached(secure))
+    Ok(SessionTransport::Attached { secure, device_key })
 }
 
 pub async fn serve_secure_gateway<S, G, F, Fut>(
@@ -216,7 +342,7 @@ mod tests {
 
         let transport = responder_task.await.expect("join").expect("opaque session");
         assert!(transport.is_attached());
-        let SessionTransport::Attached(mut secure_server) = transport else {
+        let SessionTransport::Attached { secure: mut secure_server, .. } = transport else {
             panic!("expected an attached transport");
         };
         let received = secure_server.recv_frame().await.expect("recv");
@@ -264,7 +390,7 @@ mod tests {
         let (mut secure_client, _) = initiator.connect(client).await.expect("handshake");
 
         let transport = responder_task.await.expect("join").expect("session");
-        let SessionTransport::Attached(secure_server) = transport else {
+        let SessionTransport::Attached { secure: secure_server, .. } = transport else {
             panic!("expected an attached transport");
         };
         let (mut gateway_peer, gateway_local) = tokio::io::duplex(64 * 1024);
@@ -316,7 +442,9 @@ mod tests {
         let initiator = AttachInitiator::new(&device_private, &machine.public_key, "machine-1", "s1", "2")
             .expect("initiator");
         let (mut secure_client, _) = initiator.connect(client).await.expect("handshake");
-        let SessionTransport::Attached(secure_server) = responder_task.await.expect("join").expect("session") else {
+        let SessionTransport::Attached { secure: secure_server, .. } =
+            responder_task.await.expect("join").expect("session")
+        else {
             panic!("expected an attached transport");
         };
         // The gateway stays open, as a loopback gateway does after a response.
@@ -364,5 +492,156 @@ mod tests {
         let outcome = establish_session(server, true, None, "machine-1", "s1", "2", |_| true).await;
         assert!(outcome.is_err());
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn attached_session_exposes_device_key() {
+        let machine = attach_identity();
+        let device_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let device_public = *x25519_dalek::PublicKey::from(&device_secret).as_bytes();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let responder = tokio::spawn({
+            let machine = machine.clone();
+            async move {
+                establish_session(server, true, Some(&machine), "machine-1", "s1", "2", |_| true)
+                    .await
+            }
+        });
+        let initiator = AttachInitiator::new(
+            &device_secret.to_bytes(),
+            &machine.public_key,
+            "machine-1",
+            "s1",
+            "2",
+        )
+        .expect("initiator");
+        let (_client_secure, _) = initiator.connect(client).await.expect("handshake");
+        let SessionTransport::Attached { device_key, .. } =
+            responder.await.expect("join").expect("session")
+        else {
+            panic!("expected an attached transport");
+        };
+        assert_eq!(device_key, device_public, "the initiator's static key names the device");
+    }
+
+    #[tokio::test]
+    async fn attach_peer_registry_deregisters_on_drop() {
+        let registry = Arc::new(AttachPeerRegistry::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = listener.local_addr().unwrap();
+        let accepted = tokio::spawn(async move { listener.accept().await });
+        let stream = connect_registered_gateway(gateway, [7; 32], &registry)
+            .await
+            .expect("gateway connection");
+        let (_socket, peer) = accepted.await.expect("join").expect("accept");
+        // The address the gateway reports for its peer is the registered one.
+        assert_eq!(registry.device_key(peer, gateway), Some([7; 32]));
+        let other_gateway: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert_eq!(registry.device_key(peer, other_gateway), None);
+
+        drop(stream);
+        assert_eq!(registry.device_key(peer, gateway), None, "closing deregisters");
+
+        // A registration that outlives its registry is dropped harmlessly.
+        let late = registry.register(peer, gateway, [8; 32]);
+        drop(registry);
+        drop(late);
+    }
+
+    /// Every FXMUX1 channel opens its own gateway connection, and each stays registered with the
+    /// session's device key until that channel's connection closes (D1.12).
+    #[tokio::test]
+    async fn mux_streams_each_registered_until_close() {
+        use crate::remote::relay_mux::RelayMuxClient;
+
+        let registry = Arc::new(AttachPeerRegistry::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = listener.local_addr().unwrap();
+        let (peers_tx, mut peers_rx) = tokio::sync::mpsc::unbounded_channel();
+        // The gateway reports each connection's peer and echoes until the peer half-closes.
+        tokio::spawn(async move {
+            while let Ok((mut socket, peer)) = listener.accept().await {
+                let _ = peers_tx.send(peer);
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 1024];
+                    while let Ok(read @ 1..) = socket.read(&mut buffer).await {
+                        if socket.write_all(&buffer[..read]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let machine = attach_identity();
+        let device_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let expected_key = *x25519_dalek::PublicKey::from(&device_secret).as_bytes();
+        let (client, server) = tokio::io::duplex(256 * 1024);
+        tokio::spawn({
+            let machine = machine.clone();
+            let registry = Arc::clone(&registry);
+            async move {
+                let SessionTransport::Attached { secure, device_key } =
+                    establish_session(server, true, Some(&machine), "machine-1", "s1", "2", |_| true)
+                        .await
+                        .expect("session")
+                else {
+                    panic!("expected an attached transport");
+                };
+                serve_secure_gateway(secure, move || {
+                    let registry = Arc::clone(&registry);
+                    async move { connect_registered_gateway(gateway, device_key, &registry).await }
+                })
+                .await
+            }
+        });
+        let initiator = AttachInitiator::new(
+            &device_secret.to_bytes(),
+            &machine.public_key,
+            "machine-1",
+            "s1",
+            "2",
+        )
+        .expect("initiator");
+        let (client_secure, _) = initiator.connect(client).await.expect("handshake");
+        let mux = RelayMuxClient::handshake(client_secure, Duration::from_secs(30), Duration::from_secs(90))
+            .await
+            .expect("mux handshake");
+        let mut registered = registry.subscribe_len();
+
+        // One channel at a time, so each gateway peer reported belongs to the channel just opened.
+        let mut streams = Vec::new();
+        let mut peers = Vec::new();
+        for payload in [b"one", b"two"] {
+            let mut stream = mux.open_stream().expect("channel");
+            stream.write_all(payload).await.expect("write");
+            let mut echo = [0u8; 3];
+            tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echo))
+                .await
+                .expect("echo in time")
+                .expect("echo");
+            assert_eq!(&echo, payload);
+            peers.push(peers_rx.recv().await.expect("gateway peer"));
+            streams.push(stream);
+        }
+        for peer in &peers {
+            assert_eq!(registry.device_key(*peer, gateway), Some(expected_key));
+        }
+
+        // Closing one channel ends only that channel's registration.
+        streams[0].shutdown().await.expect("close first");
+        tokio::time::timeout(Duration::from_secs(5), registered.wait_for(|len| *len == 1))
+            .await
+            .expect("first channel deregistered in time")
+            .expect("registry alive");
+        assert_eq!(registry.device_key(peers[0], gateway), None);
+        assert_eq!(registry.device_key(peers[1], gateway), Some(expected_key));
+
+        streams[1].shutdown().await.expect("close second");
+        tokio::time::timeout(Duration::from_secs(5), registered.wait_for(|len| *len == 0))
+            .await
+            .expect("second channel deregistered in time")
+            .expect("registry alive");
+        mux.mark_dead();
     }
 }

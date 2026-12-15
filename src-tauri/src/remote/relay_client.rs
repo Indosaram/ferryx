@@ -1438,14 +1438,24 @@ impl RelayClient {
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
         match transport {
-            crate::remote::session_transport::SessionTransport::Attached(secure) => {
+            crate::remote::session_transport::SessionTransport::Attached {
+                secure,
+                device_key,
+            } => {
                 let gateway_addr = self.gateway_addr.clone();
+                // Each gateway connection is registered with the attached device's key for as
+                // long as it is open, so the gateway can tell it from a plain loopback caller.
+                let registry = crate::remote::session_transport::AttachPeerRegistry::process();
                 crate::remote::session_transport::serve_secure_gateway(secure, move || {
                     let gateway_addr = gateway_addr.clone();
+                    let registry = Arc::clone(&registry);
                     async move {
-                        let gateway = TcpStream::connect(&gateway_addr).await?;
-                        gateway.set_nodelay(true)?;
-                        Ok(gateway)
+                        crate::remote::session_transport::connect_registered_gateway(
+                            gateway_addr,
+                            device_key,
+                            &registry,
+                        )
+                        .await
                     }
                 })
                 .await

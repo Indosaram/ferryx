@@ -10309,7 +10309,7 @@ mod tests {
                 )
                 .await
                 .expect("attached session");
-                let SessionTransport::Attached(mut secure) = transport else {
+                let SessionTransport::Attached { mut secure, .. } = transport else {
                     panic!("expected an attached transport");
                 };
                 let received = secure.recv_frame().await.expect("decrypted frame");
@@ -10426,7 +10426,7 @@ mod tests {
             )
             .await
             .expect("attached session");
-            let SessionTransport::Attached(secure) = transport else {
+            let SessionTransport::Attached { secure, .. } = transport else {
                 panic!("expected an attached transport");
             };
             let _ = proxy_secure_to_gateway(secure, gateway).await;

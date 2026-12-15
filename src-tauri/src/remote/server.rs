@@ -14020,6 +14020,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         let deps = Arc::new(crate::remote::attach_router::AttachRouterDeps {
             gateway_addr: format!("127.0.0.1:{gateway_port}"),
             authorize: Arc::new(move |key| auth.authorizes_attach_key_bytes(key)),
+            attach_peers: Arc::clone(&state.attach_peers),
         });
         router = router.merge(crate::remote::attach_router::attach_router(deps));
     }
