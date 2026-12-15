@@ -28,14 +28,18 @@ impl Default for NudgeClock {
 }
 
 impl NudgeClock {
-    pub fn allows(self, now: DateTime<Utc>, last_nudge: Option<DateTime<Utc>>) -> bool {
+    /// Whether `now` falls in the owner-local quiet hours.
+    pub fn is_quiet(self, now: DateTime<Utc>) -> bool {
         let hour = crate::locale::current().local_hour(now);
-        let quiet = if self.quiet_start <= self.quiet_end {
+        if self.quiet_start <= self.quiet_end {
             (self.quiet_start..self.quiet_end).contains(&hour)
         } else {
             hour >= self.quiet_start || hour < self.quiet_end
-        };
-        if quiet {
+        }
+    }
+
+    pub fn allows(self, now: DateTime<Utc>, last_nudge: Option<DateTime<Utc>>) -> bool {
+        if self.is_quiet(now) {
             return false;
         }
         match last_nudge {
@@ -569,6 +573,33 @@ mod tests {
         let recent = day - TimeDelta::minutes(10);
         assert!(!clock.allows(day, Some(recent)));
         assert!(clock.allows(day, Some(day - TimeDelta::minutes(30))));
+    }
+
+    #[test]
+    fn quiet_hours_are_owner_local_and_may_wrap_midnight() {
+        let at = |rfc: &str| {
+            DateTime::parse_from_rfc3339(rfc)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let clock = NudgeClock::default();
+        // Seoul: 14:59Z is 23:59 (awake), 15:00Z is 00:00 and 22:59Z is 07:59 (quiet), 23:00Z
+        // is 08:00 (awake).
+        assert!(!clock.is_quiet(at("2026-10-21T14:59:00Z")));
+        assert!(clock.is_quiet(at("2026-10-21T15:00:00Z")));
+        assert!(clock.is_quiet(at("2026-10-21T22:59:00Z")));
+        assert!(!clock.is_quiet(at("2026-10-21T23:00:00Z")));
+        let wrapping = NudgeClock {
+            quiet_start: 22,
+            quiet_end: 6,
+        };
+        crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
+            assert!(wrapping.is_quiet(at("2026-10-21T23:00:00Z")));
+            assert!(wrapping.is_quiet(at("2026-10-21T05:59:00Z")));
+            assert!(!wrapping.is_quiet(at("2026-10-21T06:00:00Z")));
+            assert!(!wrapping.is_quiet(at("2026-10-21T21:59:00Z")));
+            assert!(!wrapping.allows(at("2026-10-21T23:00:00Z"), None));
+        });
     }
 
     #[test]

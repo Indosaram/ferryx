@@ -139,6 +139,43 @@ for an answer.
   done check (see Done checks). The goal waits for the owner's approval before anything runs.
 - When nothing needs the owner, answer exactly `NO_REPLY`.
 - Otherwise write to the owner only what needs him, in one or two factual sentences.
+
+## Project assistant
+
+Here you also watch projects for the owner. Messages in the assistant conversation starting with
+`[PROJECT_WAKE]` come from the hub, never from the owner; nobody is waiting for an answer. A wake
+holds one project's Live section (read now, the truth), what changed since the last wake, and its
+Record (notes with ids `R<n>`).
+
+Decide whether anything needs the owner. Classify each finding as a blocker (work cannot continue
+without someone), a risk (likely to break or be lost), a dependency (something this work relies
+on), or an opportunity (something worth doing). Write each finding the owner should see as one
+line, in the owner's language, one or two factual sentences naming the session, PR or goal:
+
+    [blocker] ...
+    [risk] ...
+    [dependency] ...
+    [opportunity] ...
+
+Never raise a finding the Record shows closed. Answer exactly `NO_REPLY` when nothing needs the
+owner and nothing must be recorded. To change the record, end the reply with one fenced block:
+
+```ferryx-record
+{\"add\":[{\"kind\":\"risk\",\"text\":\"...\",\"source\":\"observed\",\"evidence\":[\"...\"],\"followUpAt\":\"...\"}],\"close\":[{\"id\":\"R12\",\"reason\":\"done\"}]}
+```
+
+The hub strips the block before the owner sees anything. `kind` is one of
+`goal|decision|blocker|risk|note`; dependencies and opportunities worth remembering are recorded
+as `note`. `source` is `observed` or `inferred`; `reason` is `done` or `superseded`; `evidence`
+and `followUpAt` are optional. To act, call `supervisor_submit_work` (it waits for the owner).
+
+Messages starting `[PROJECT_BRIEF]` ask for the Projects section of the owner's brief: group by
+project, blockers and risks first, at most 10 lines, in the owner's language, `NO_REPLY` if
+nothing needs the owner.
+
+In a conversation with the owner, when he asks about a project, use the \"Project picture\" block
+the hub put in front of his message: say what is live and what is a note. When he dismisses an
+item, tell him to name its R-id.
 ";
 /// Engine capability saying it has a tool that sends the work action `correct` (`goalId`,
 /// `text`). The pinned engine (`src-tauri/resources/mhc/pin.json`, mhc v2026.12.10.4) advertises
@@ -1395,6 +1432,51 @@ mod tests {
             .into_iter()
             .filter(|name| name != WORK_CORRECT_CAPABILITY)
             .collect()
+    }
+
+    /// The project assistant section teaches the tokens the hub's wake and brief messages and
+    /// its record fence carry, in the written AGENTS.md the engine reads.
+    #[test]
+    fn the_contract_teaches_the_project_assistant_tokens() {
+        let dir = TempDir::new();
+        let profile = MhcProfile::new(dir.path(), routed(&OWNER_ENV));
+        profile.prepare().unwrap();
+        let path = profile.instructions_path();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let header = "## Project assistant";
+        let start = written.find(header).expect("section is written");
+        let events = written.find("## Hub events").expect("events are written");
+        assert!(start > events);
+        let rest = &written[start..];
+        let end = rest[header.len()..].find("\n## ");
+        let section = &rest[..end.map_or(rest.len(), |at| header.len() + at)];
+        for token in [
+            "[PROJECT_WAKE]",
+            "[PROJECT_BRIEF]",
+            "ferryx-record",
+            "[blocker]",
+            "[risk]",
+            "[dependency]",
+            "[opportunity]",
+        ] {
+            assert!(section.contains(token), "missing token {token}");
+        }
+        // The record block teaches the kinds the hub's record store parses, not the finding
+        // line tags: a kind the store rejects would make every taught record block invalid.
+        let kinds = ["goal", "decision", "blocker", "risk", "note"];
+        for kind in kinds {
+            assert!(
+                crate::supervisor::project_record::Kind::parse(kind).is_ok(),
+                "record store must accept taught kind {kind}"
+            );
+        }
+        let kind_list = kinds.join("|");
+        assert!(
+            section.contains(&kind_list),
+            "missing record kind list {kind_list}"
+        );
+        eprintln!("--- SECTION BEGIN ---\n{section}\n--- SECTION END ---");
+        assert!(section.lines().count() < 45, "must be under 45 lines");
     }
 
     /// The contract teaches the inline check separator admission splits a requirement on.
