@@ -70,10 +70,11 @@ pub async fn build(
     prs: Option<&PrLane>,
     now: DateTime<Utc>,
 ) -> Result<Vec<ProjectDigest>, SupervisorError> {
-    let projects: Vec<(String, String)> =
-        sqlx::query_as("SELECT project_id, name FROM supervisor_projects ORDER BY name, project_id")
-            .fetch_all(pool)
-            .await?;
+    let projects: Vec<(String, String)> = sqlx::query_as(
+        "SELECT project_id, name FROM supervisor_projects ORDER BY name, project_id",
+    )
+    .fetch_all(pool)
+    .await?;
     let hosts: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT project_id, host_id, git_common_dir FROM supervisor_project_hosts
           ORDER BY project_id, host_id",
@@ -233,7 +234,8 @@ fn render(
         );
         let checked = prs.and_then(|lane| {
             lane.prs.iter().find(|lane_pr| {
-                lane_pr.repo.eq_ignore_ascii_case(&pr.repo) && lane_pr.head_ref_name == pr.head_branch
+                lane_pr.repo.eq_ignore_ascii_case(&pr.repo)
+                    && lane_pr.head_ref_name == pr.head_branch
             })
         });
         if let Some(checked) = checked {
@@ -460,13 +462,19 @@ mod tests {
         sqlx::query(
             "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status,
                     done_signals, last_activity_at, host_id)
-             VALUES(?,?,?,?,?,'working','file marker','2026-12-14T00:00:00Z','mac')",
+             VALUES(?,?,?,?,?,?,'file marker','2026-12-14T00:00:00Z','mac')",
         )
         .bind(key)
         .bind(key)
         .bind("lead")
         .bind(cwd)
         .bind("lead")
+        // A completed goal needs a verified lane (migration 0067's lifecycle trigger).
+        .bind(if goal == Some("completed") {
+            "verified_done"
+        } else {
+            "working"
+        })
         .execute(pool)
         .await
         .unwrap();
@@ -543,27 +551,50 @@ mod tests {
     #[tokio::test]
     async fn two_sessions_on_one_branch_are_a_fact_line() {
         let fixture = fixture().await;
-        let mut stale = session("s3", "mac", "/work/ferryx/.ferryx-worktrees/c", Some("feat/a"));
+        let mut stale = session(
+            "s3",
+            "mac",
+            "/work/ferryx/.ferryx-worktrees/c",
+            Some("feat/a"),
+        );
         stale.stale = true;
         let sessions = [
             session("s1", "mac", "/work/ferryx", Some("feat/a")),
-            session("s2", "mac", "/work/ferryx/.ferryx-worktrees/b", Some("feat/a")),
+            session(
+                "s2",
+                "mac",
+                "/work/ferryx/.ferryx-worktrees/b",
+                Some("feat/a"),
+            ),
             stale,
         ];
         let digest = only(&fixture, &sessions[..2], None, now()).await;
-        println!("--- rendered digest (2 sessions) ---\n{}\n--- hash {}", digest.text, digest.hash);
+        println!(
+            "--- rendered digest (2 sessions) ---\n{}\n--- hash {}",
+            digest.text, digest.hash
+        );
         assert!(digest.text.contains("- same branch in 2 sessions: feat/a"));
         assert!(digest.text.contains("  last: editing the s1 module"));
         // A stale session is listed but does not count toward the fact.
         let with_stale = only(&fixture, &sessions, None, now()).await;
-        assert!(with_stale.text.contains("- same branch in 2 sessions: feat/a"));
+        assert!(with_stale
+            .text
+            .contains("- same branch in 2 sessions: feat/a"));
         assert!(with_stale.text.contains("task s3"));
     }
 
     #[tokio::test]
     async fn a_failing_pr_check_is_in_the_digest() {
         let fixture = fixture().await;
-        lane_pr(&fixture, "lane-b", "/work/ferryx/.ferryx-worktrees/b", 7, "fix/b", None).await;
+        lane_pr(
+            &fixture,
+            "lane-b",
+            "/work/ferryx/.ferryx-worktrees/b",
+            7,
+            "fix/b",
+            None,
+        )
+        .await;
         let lane = pr_lane(7, "fix/b", CheckState::Failure);
         let digest = only(&fixture, &[], Some(&lane), now()).await;
         assert!(digest.text.contains(
@@ -573,13 +604,24 @@ mod tests {
             .text
             .contains("- no session on open PR branch: example/ferryx#7"));
         let green = pr_lane(7, "fix/b", CheckState::Success);
-        assert_ne!(only(&fixture, &[], Some(&green), now()).await.hash, digest.hash);
+        assert_ne!(
+            only(&fixture, &[], Some(&green), now()).await.hash,
+            digest.hash
+        );
     }
 
     #[tokio::test]
     async fn a_completed_goal_with_an_open_pr_is_a_fact_line() {
         let fixture = fixture().await;
-        lane_pr(&fixture, "lane-a", "/work/ferryx", 12, "feat/a", Some("completed")).await;
+        lane_pr(
+            &fixture,
+            "lane-a",
+            "/work/ferryx",
+            12,
+            "feat/a",
+            Some("completed"),
+        )
+        .await;
         let sessions = [session("s1", "mac", "/work/ferryx", Some("feat/a"))];
         let digest = only(&fixture, &sessions, None, now()).await;
         assert!(digest
@@ -593,7 +635,15 @@ mod tests {
     #[tokio::test]
     async fn the_digest_is_order_independent() {
         let fixture = fixture().await;
-        lane_pr(&fixture, "lane-a", "/work/ferryx", 12, "feat/a", Some("running")).await;
+        lane_pr(
+            &fixture,
+            "lane-a",
+            "/work/ferryx",
+            12,
+            "feat/a",
+            Some("running"),
+        )
+        .await;
         lane_pr(&fixture, "lane-b", "/work/ferryx", 7, "fix/b", None).await;
         let mut sessions = vec![
             session("s1", "mac", "/work/ferryx", Some("feat/a")),
@@ -628,7 +678,9 @@ mod tests {
         .unwrap();
         let sessions = [session("s1", "mac", "/work/ferryx", Some("feat/a"))];
         let first = only(&fixture, &sessions, None, now()).await;
-        assert!(first.text.contains(" risk | due 2026-12-15 | the relay certificate"));
+        assert!(first
+            .text
+            .contains(" risk | due 2026-12-15 | the relay certificate"));
         assert!(first.text.contains("in state 15-30m"));
         let later = only(&fixture, &sessions, None, now() + Duration::minutes(2)).await;
         assert_eq!(later.hash, first.hash);
@@ -663,13 +715,17 @@ mod tests {
             session("s9", "mac", "/elsewhere", None),
         ];
         let digest = only(&fixture, &sessions, None, now()).await;
-        assert!(digest.text.contains("- mac | task s1 | claude | working | branch - |"));
+        assert!(digest
+            .text
+            .contains("- mac | task s1 | claude | working | branch - |"));
         assert!(!digest.text.contains("task s9"));
     }
 
     #[test]
     fn a_long_digest_is_capped_with_a_count() {
-        let lines: Vec<String> = (0..1_000).map(|n| format!("- line {n:04} ......")).collect();
+        let lines: Vec<String> = (0..1_000)
+            .map(|n| format!("- line {n:04} ......"))
+            .collect();
         let text = cap(&lines);
         assert!(text.chars().count() <= MAX_TEXT_CHARS);
         let kept = text.lines().count() - 1;

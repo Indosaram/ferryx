@@ -166,10 +166,8 @@ pub async fn cron_project(
     )
     .fetch_all(pool)
     .await?;
-    Ok(
-        project_of(&hosts, crate::agent_control::LOCAL_HOST_ID, cwd)
-            .map(|(project, host)| (project.to_owned(), host.to_owned())),
-    )
+    Ok(project_of(&hosts, crate::agent_control::LOCAL_HOST_ID, cwd)
+        .map(|(project, host)| (project.to_owned(), host.to_owned())))
 }
 
 /// The `(project_id, host_id)` whose checkout holds `cwd` on `host_id`, from
@@ -518,8 +516,14 @@ pub(crate) mod tests {
             ("p2".to_owned(), "host-b".to_owned(), "/a/b/.git".to_owned()),
         ];
         assert_eq!(project_of(&hosts, "local", "/a/b/c"), Some(("p1", "local")));
-        assert_eq!(project_of(&hosts, "host-b", "/a/b/c"), Some(("p2", "host-b")));
-        assert_eq!(project_of(&hosts, "host-c", "/a/b/c"), Some(("p2", "host-b")));
+        assert_eq!(
+            project_of(&hosts, "host-b", "/a/b/c"),
+            Some(("p2", "host-b"))
+        );
+        assert_eq!(
+            project_of(&hosts, "host-c", "/a/b/c"),
+            Some(("p2", "host-b"))
+        );
         assert_eq!(project_of(&hosts, "local", "/ab"), None);
     }
 
