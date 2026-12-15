@@ -47,6 +47,40 @@ fn is_loopback_api(value: &str) -> bool {
     !host.contains('@') && matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
+/// Every Slack, Discord and Telegram transport checks its URL here before it sends. Under
+/// `cfg(test)` a live platform host (or a subdomain of one) is refused with `live endpoint in
+/// test`, so no test can post with a token the machine happens to hold; release builds never
+/// refuse. Only the host is named in the error: a Telegram URL carries the token in its path.
+#[cfg(any(
+    feature = "hub-slack",
+    feature = "hub-discord",
+    feature = "hub-telegram",
+))]
+pub(crate) fn refuse_live_endpoint(url: &str) -> Result<()> {
+    const LIVE_CHAT_HOSTS: [&str; 3] = ["slack.com", "discord.com", "api.telegram.org"];
+    if !cfg!(test) {
+        return Ok(());
+    }
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = host.rsplit_once(':').map_or(host, |(name, port)| {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            name
+        } else {
+            host
+        }
+    });
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if LIVE_CHAT_HOSTS
+        .iter()
+        .any(|live| host == *live || host.ends_with(&format!(".{live}")))
+    {
+        return Err(HubError::message(format!("live endpoint in test: {host}")));
+    }
+    Ok(())
+}
+
 pub fn app_token() -> Option<String> {
     secret_from_env("SLACK_APP_TOKEN")
 }
@@ -926,6 +960,7 @@ pub async fn upload_external(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    refuse_live_endpoint(upload_url)?;
     let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60));
     if is_loopback_api(upload_url) {
         builder = builder.no_proxy();
@@ -1089,6 +1124,7 @@ async fn slack_form(method: &str, fields: &[(&str, &str)]) -> Result<Value> {
         return Ok(json!({"ok": false}));
     };
     let base = api_base();
+    refuse_live_endpoint(&base)?;
     let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15));
     if is_loopback_api(&base) {
         builder = builder.no_proxy();
@@ -1210,6 +1246,7 @@ async fn slack_call_checked(
         return Ok(None);
     };
     let base = api_base();
+    refuse_live_endpoint(&base).map_err(CallFailure::Definite)?;
     let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15));
     if is_loopback_api(&base) {
         builder = builder.no_proxy();
@@ -1816,6 +1853,7 @@ async fn connect_once(
         Err(_) => return Err(HubError::message("slack connections.open timed out")),
         Ok(result) => result?,
     };
+    refuse_live_endpoint(&url)?;
     let socket =
         match tokio::time::timeout(pace.connect_timeout, tokio_tungstenite::connect_async(&url))
             .await
@@ -1833,6 +1871,7 @@ async fn connect_once(
 
 #[cfg(feature = "hub-slack")]
 async fn open_socket_url(credentials: &SocketCredentials, timeout: Duration) -> Result<String> {
+    refuse_live_endpoint(&credentials.api_base)?;
     let mut builder = reqwest::Client::builder()
         .connect_timeout(timeout)
         .timeout(timeout);
@@ -3355,5 +3394,41 @@ mod tests {
             labels.get(&format!("req-{last}")).as_deref(),
             Some(format!("opt-{last}").as_str())
         );
+    }
+
+    #[cfg(any(
+        feature = "hub-slack",
+        feature = "hub-discord",
+        feature = "hub-telegram",
+    ))]
+    #[test]
+    fn live_endpoint_in_test_names_only_live_chat_hosts() {
+        for live in [
+            "https://slack.com/api",
+            "https://SLACK.com./api/chat.postMessage",
+            "wss://wss-primary.slack.com/link/?ticket=abc",
+            "https://files.slack.com/upload/v1/abc",
+            "http://user@slack.com:443/api",
+            "https://discord.com/api/v10/channels/1/messages",
+            "https://api.telegram.org/bot123:secret-part/getMe",
+        ] {
+            let error = refuse_live_endpoint(live).unwrap_err().to_string();
+            assert!(
+                error.starts_with("live endpoint in test: "),
+                "{live}: {error}"
+            );
+            assert!(
+                !error.contains("secret-part"),
+                "the token in a URL path is never named"
+            );
+        }
+        for stand_in in [
+            "http://127.0.0.1:4100/api",
+            "http://localhost:9/api",
+            "https://notslack.com/api",
+            "https://slack.com.example.test/api",
+        ] {
+            assert!(refuse_live_endpoint(stand_in).is_ok(), "{stand_in}");
+        }
     }
 }
