@@ -958,6 +958,7 @@ struct Engine {
     rpc: Rpc,
     group: GroupKill,
     _launch: GuardDirectory,
+    _tracked: crate::engine_children::Tracked,
 }
 struct GroupKill(Option<u32>);
 impl GroupKill {
@@ -1048,12 +1049,14 @@ async fn spawn_engine(config: &OmoClientConfig, request: &TurnRequest) -> Result
         engaged: false,
     };
     let group = GroupKill(child.id());
+    let tracked = crate::engine_children::track(child.id()).await;
     Ok((
         Engine {
             child,
             rpc,
             group,
             _launch: guard,
+            _tracked: tracked,
         },
         session_path,
     ))

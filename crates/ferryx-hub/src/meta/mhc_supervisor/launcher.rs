@@ -135,6 +135,7 @@ impl EngineLauncher for ProcessLauncher {
             .take()
             .ok_or_else(|| SupervisorFault::launch("engine stdout was not piped"))?;
         let pid = child.id();
+        let tracked = crate::engine_children::track(pid).await;
         if let Some(pid) = pid {
             if let Err(error) = profile.record_pid(pid) {
                 tracing::warn!(%error, pid, "mhc supervisor pid was not recorded");
@@ -142,6 +143,7 @@ impl EngineLauncher for ProcessLauncher {
         }
         let (kill, killed) = oneshot::channel::<()>();
         let exited: ExitFuture = Box::pin(async move {
+            let _tracked = tracked;
             let waited = tokio::select! {
                 status = child.wait() => Some(status),
                 _ = killed => None,
