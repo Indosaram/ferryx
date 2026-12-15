@@ -31,9 +31,9 @@ visual contract; fallback alignment reduces line-wrap changes during font swap.
 - Section h2: `text-[clamp(2rem,4vw,3rem)] font-medium tracking-[-0.035em] leading-[1.05]`
 - Card h3: `text-[clamp(1.375rem,2.2vw,1.875rem)] font-medium tracking-[-0.025em] leading-[1.15]`; small h3 `text-[17px] font-medium tracking-[-0.015em]`
 - Body: `text-[15px]`-`text-[17px] leading-relaxed text-ink-soft`, max ~65ch (`max-w-2xl`)
-- Eyebrow: `text-[11px] font-medium uppercase tracking-[0.14em] text-ink-faint`
+- Eyebrow: `text-[13px] font-medium text-ink-faint`, sentence case. Never uppercase plus wide tracking: OpenGestalt's DOM audit flags repeated uppercase tracked labels as mono-corner-stamp slop, and 11px fails its 12px mobile floor.
 - Meta: `text-[13px] text-ink-faint`; code/paths: `font-mono text-[12px]-[13px]`
-- Micro: text-[10px] only for badges/chips inside menus (navbar Latest release badge, download menu file-type tags); text-[18px] only inside terminal-chrome visuals.
+- Micro: text-[10px] only for badges/chips inside menus (navbar Latest release badge, download menu file-type tags); text-[12px] is the floor for anything visible on the page at 390px, including terminal-chrome labels; text-[18px] only inside terminal-chrome visuals.
 Preserve the original English heading copy and capitalization when restoring the landing.
 
 ## 4. Spacing & layout
@@ -45,7 +45,8 @@ Container `mx-auto max-w-6xl px-4 sm:px-6` (narrow sections `max-w-5xl` / `max-w
 - Card: `rounded-2xl border border-line bg-surface p-6 sm:p-8 shadow-card`; hover only when the card is a link: `hover:border-line-strong`.
 - Chip: `rounded-full border border-line bg-surface px-3 py-1 text-[13px] text-ink-soft`.
 - TerminalChrome: FeatureVisuals `Chrome` (dark window, 3 dots, mono label).
-- TextLink: `underline underline-offset-4 hover:text-ink` in meta lines; `inline-flex font-medium text-ink hover:text-ink-soft` + an aria-hidden arrow glyph for section CTAs.
+- TextLink: `inline-block py-2.5 underline underline-offset-4 hover:text-ink` in meta lines; `inline-flex min-h-11 items-center gap-1.5 font-medium text-ink hover:text-ink-soft` + a trailing Lucide `ArrowRight` icon (aria-hidden, h-4 w-4) for section CTAs. The label text never ends in an arrow glyph.
+- Touch targets: every link or button visible at 390px is at least 36px tall (44px preferred): footer links `min-h-11`, agent chips `min-h-9`, navbar controls `h-9`/`h-11`.
 - CodeSnippet: `rounded-xl bg-code-bg border border-code-border text-code-ink font-mono text-[13px] p-4 overflow-x-auto`.
 - SkipLink: sr-only until focus-visible; on focus becomes a Chip-styled link at the top-left of the section it skips (focus-visible:not-sr-only focus-visible:absolute focus-visible:z-30).
 States: hover = border or background shift only; never colored accent borders for selection; keyboard focus-visible ring is the only colored edge.
@@ -61,7 +62,8 @@ Mobile-first; verify 375 / 768 / 1280. Grids collapse to one column below `sm`/`
 - Contrast: body uses ink-soft (passes AA on page/surface in both themes); ink-faint only for meta text >= 11px.
 - The SSR-safe LazyLiveDemo wrapper dynamically imports the workspace preview on visibility, reserving 560px for its loading state.
 - index.astro meta theme-color uses literal hex (#f6f4f1 / #0b0b0d) because the meta tag cannot read CSS variables; keep it equal to --page-rgb in each theme.
-- Inline arrows in text links use the → glyph inside <span aria-hidden="true">, never ASCII "->".
+- Inline arrows in text links are an aria-hidden Lucide `ArrowRight` icon or the → glyph inside <span aria-hidden="true">, never ASCII "->" and never part of the label text.
+- Decorative separators are drawn shapes (`h-4 w-px bg-line-strong`), not text glyphs, so they never count as low-contrast text.
 - Inter and JetBrains Mono retain the existing brand typography and asynchronous Google Fonts loading. Self-hosting was measured and rejected after mobile FCP/LCP regressed; retain the original loading contract.
 - The decorative preview background uses a lazy AVIF/WebP picture with the original JPEG fallback, the same centered cover crop and clipped blur. It does not contribute accessible content.
 - In the website preview, terminal Tab moves to the following architecture link in Features and Shift+Tab to the preceding skip link, instead of forwarding page navigation into the mock terminal.
