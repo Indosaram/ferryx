@@ -308,7 +308,6 @@ mod tests {
             .await
             .expect("a new key runs")
             .unwrap();
-        drop(set);
         drop(role_tx);
         tokio::time::timeout(Duration::from_secs(5), follower)
             .await

@@ -327,7 +327,9 @@ pub async fn record_job_count(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error
 
 /// Jobs that were there at the last stop or start and are gone now. The count found is the
 /// next start's baseline.
-async fn jobs_missing(conn: &mut sqlx::SqliteConnection) -> Result<Option<LivenessIssue>, sqlx::Error> {
+async fn jobs_missing(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<Option<LivenessIssue>, sqlx::Error> {
     let before: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
         .bind(LAST_JOB_COUNT_KEY)
         .fetch_optional(&mut *conn)
@@ -349,7 +351,10 @@ async fn jobs_missing(conn: &mut sqlx::SqliteConnection) -> Result<Option<Livene
 
 /// The start self-check: owner, workspace, jobs and the supervisor lease. A database read that
 /// fails skips its check and is logged, like [`pipeline_issues`].
-pub async fn boot_check(pool: &sqlx::SqlitePool, facts: &BootFacts) -> crate::error::Result<BootCheck> {
+pub async fn boot_check(
+    pool: &sqlx::SqlitePool,
+    facts: &BootFacts,
+) -> crate::error::Result<BootCheck> {
     use crate::storage::WriteTx;
     let mut tx = pool.begin_write().await?;
     let check = boot_check_in(&mut tx, facts).await;
@@ -471,10 +476,17 @@ pub async fn self_check(
                 &line,
             )
             .with_state(&format!("{state}@{id}"));
-            crate::report_gate::queue_delivery_in(&mut tx, home_session, &report, false, &line, None)
-                .await?
-                .1
-                .map(|id| (id, line))
+            crate::report_gate::queue_delivery_in(
+                &mut tx,
+                home_session,
+                &report,
+                false,
+                &line,
+                None,
+            )
+            .await?
+            .1
+            .map(|id| (id, line))
         }
         None => None,
     };
@@ -899,7 +911,11 @@ mod tests {
         assert!(!start(&pool, &transport, &healthy(), true).await);
         let posts = transport.0.lock().unwrap();
         assert_eq!(posts.len(), 1, "{posts:?}");
-        assert!(posts[0].contains("예약 작업이 0개예요(중지 전 1개)"), "{}", posts[0]);
+        assert!(
+            posts[0].contains("예약 작업이 0개예요(중지 전 1개)"),
+            "{}",
+            posts[0]
+        );
     }
 
     #[tokio::test]
@@ -925,7 +941,11 @@ mod tests {
         assert_eq!(queued, 1);
         let posts = transport.0.lock().unwrap();
         assert_eq!(posts.len(), 1, "{posts:?}");
-        assert!(posts[0].contains("FERRYX_HUB_TELEGRAM_OWNER"), "{}", posts[0]);
+        assert!(
+            posts[0].contains("FERRYX_HUB_TELEGRAM_OWNER"),
+            "{}",
+            posts[0]
+        );
         drop(posts);
         assert_eq!(queued_lines(&pool).await.len(), 1);
     }

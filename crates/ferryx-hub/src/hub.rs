@@ -579,7 +579,10 @@ mod tests {
         let missing = |config: HubConfig| {
             hub_with(pool.clone(), std::time::Duration::ZERO, config).missing_owner_variable()
         };
-        assert_eq!(missing(HubConfig::default()), Some("FERRYX_HUB_SLACK_OWNER"));
+        assert_eq!(
+            missing(HubConfig::default()),
+            Some("FERRYX_HUB_SLACK_OWNER")
+        );
         assert_eq!(missing(home_config()), None);
         for (platform, variable) in [
             ("discord", "FERRYX_HUB_DISCORD_OWNER"),

@@ -1522,7 +1522,8 @@ mod tests {
                 .fetch_optional(&pool)
                 .await
                 .unwrap();
-        assert_eq!(none, None, "no jobs records nothing");
+        // An empty table is recorded too: a start after it is not missing jobs.
+        assert_eq!(none.as_deref(), Some("0"));
         sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled) VALUES('a','every 1m','{}',1),('b','every 1m','{}',0)")
             .execute(&pool).await.unwrap();
         mark_stopped(&pool).await.unwrap();
