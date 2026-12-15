@@ -25,6 +25,12 @@ const MB = 1024 * 1024;
 
 type HostCall = { path: string; init: RequestInit | undefined; respond: (response: Response) => void };
 
+// The wait-for-request deadline runs on the real clock. Tests that drive the install poll switch
+// to fake timers, and a deadline on the fake clock would expire as soon as they advance it past
+// the deadline, before the poll they are waiting for had a chance to send its request.
+const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
+
 /** A host whose answers the test gives one request at a time, and whose events socket it drives. */
 function fakeHost() {
   const calls: HostCall[] = [];
@@ -38,14 +44,14 @@ function fakeHost() {
   const nextCall = (index: number, timeoutMs = 2000): Promise<HostCall> => {
     if (calls[index]) return Promise.resolve(calls[index]);
     return new Promise<HostCall>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = realSetTimeout(() => {
         callListeners.delete(listener);
         reject(new Error(`Timed out waiting for host request #${index}`));
       }, timeoutMs);
       const listener = () => {
         const call = calls[index];
         if (!call) return;
-        clearTimeout(timer);
+        realClearTimeout(timer);
         callListeners.delete(listener);
         resolve(call);
       };

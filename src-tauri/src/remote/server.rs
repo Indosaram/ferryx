@@ -4404,13 +4404,9 @@ async fn handle_terminal_socket(
                             && can_control
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
-                            if let Some(answer) = local_remote_write(
-                                &read_state,
-                                &session_id_clone,
-                                &ctrl,
-                                remote,
-                            )
-                            .await
+                            if let Some(answer) =
+                                local_remote_write(&read_state, &session_id_clone, &ctrl, remote)
+                                    .await
                             {
                                 if input_answer_tx.send(answer).await.is_err() {
                                     break;
@@ -5508,13 +5504,9 @@ async fn handle_terminal_grid_socket(
                             && can_control
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
-                            if let Some(answer) = local_remote_write(
-                                &read_state,
-                                &session_id_clone,
-                                &ctrl,
-                                remote,
-                            )
-                            .await
+                            if let Some(answer) =
+                                local_remote_write(&read_state, &session_id_clone, &ctrl, remote)
+                                    .await
                             {
                                 if !send_bounded_grid_message(&recv_tx, answer).await {
                                     break;
@@ -14656,7 +14648,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/browser/sessions/{browserId}",
             delete(close_headless_browser_session),
         )
-        .route("/api/v1/browser/engine", get(headless_browser_engine_status))
+        .route(
+            "/api/v1/browser/engine",
+            get(headless_browser_engine_status),
+        )
         .route(
             "/api/v1/browser/engine/install",
             post(install_headless_browser_engine),
@@ -14841,9 +14836,7 @@ fn is_user_activity(method: &axum::http::Method, path: &str) -> bool {
 fn is_automatic_supervisor_route(path: &str) -> bool {
     matches!(
         path,
-        "/api/v1/supervisor/fence"
-            | "/api/v1/supervisor/observe"
-            | "/api/v1/supervisor/peer/read"
+        "/api/v1/supervisor/fence" | "/api/v1/supervisor/observe" | "/api/v1/supervisor/peer/read"
     )
 }
 
@@ -14867,7 +14860,10 @@ mod user_activity_tests {
             assert!(!is_user_activity(&Method::POST, path), "{path}");
         }
         // The user's own supervisor requests still keep the host awake.
-        for path in ["/api/v1/supervisor/request", "/api/v1/supervisor/peer/converse"] {
+        for path in [
+            "/api/v1/supervisor/request",
+            "/api/v1/supervisor/peer/converse",
+        ] {
             assert!(is_user_activity(&Method::POST, path), "{path}");
         }
         assert!(!is_user_activity(&Method::GET, "/api/v1/supervisor"));

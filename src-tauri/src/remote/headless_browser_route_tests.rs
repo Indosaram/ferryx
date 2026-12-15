@@ -125,7 +125,10 @@ impl Gateway {
     async fn close(&self, token: &str, browser_id: &str) -> (StatusCode, String) {
         let response = self
             .client
-            .delete(format!("{}/api/v1/browser/sessions/{browser_id}", self.base))
+            .delete(format!(
+                "{}/api/v1/browser/sessions/{browser_id}",
+                self.base
+            ))
             .bearer_auth(token)
             .send()
             .await

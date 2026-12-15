@@ -978,7 +978,12 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
                 }
             }
             // Headless tabs are listed whatever scope the desktop publishes (module docs).
-            sessions.extend(self.headless.service().list_sessions(&headless_scope()).await?);
+            sessions.extend(
+                self.headless
+                    .service()
+                    .list_sessions(&headless_scope())
+                    .await?,
+            );
             Ok(sessions)
         })
     }

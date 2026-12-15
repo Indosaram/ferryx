@@ -627,7 +627,10 @@ async fn a_failed_open_closes_the_engine_tab_and_never_takes_the_lease() {
     let opened = backend
         .open_tab("https://example.com", DEFAULT_VIEWPORT, Some(&lease))
         .await;
-    assert!(matches!(opened, Err(RemoteBrowserError::ExecutionFailed(_))));
+    assert!(matches!(
+        opened,
+        Err(RemoteBrowserError::ExecutionFailed(_))
+    ));
     let tab = engine.last_tab();
     assert_eq!(*engine.closed.lock(), [tab]);
     assert!(backend
