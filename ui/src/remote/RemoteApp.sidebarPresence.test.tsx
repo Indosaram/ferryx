@@ -130,6 +130,7 @@ describe("account sidebar presence", () => {
   beforeEach(() => {
     clearStoredAccountSessionToken();
     localStorage.clear();
+    localStorage.setItem("ferryx.sidebar.showWorktrees", "true");
     sessionStorage.clear();
     remoteHostStore.reset();
   });

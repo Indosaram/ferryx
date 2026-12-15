@@ -1,19 +1,21 @@
-//! `ferryx-cli direct status|probe`: direct-path telemetry and a route-pinned latency probe.
+//! `ferryx-cli direct status|probe|nat`: direct-path telemetry, a route-pinned latency probe and
+//! this machine's NAT classification.
 //!
 //! `status` reads the daemon's live metrics (`DaemonRequest::DirectPathStatus`). `probe` runs in
 //! this process against one paired host over exactly the route it names and never falls back:
 //! `--route direct` without a direct path exits 3 with the reason instead of measuring the relay.
+//! `nat` asks two STUN servers from one UDP socket and classifies the mapping (D1.14).
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 use crate::ipc::{IpcError, IpcErrorCode};
-use crate::paired_host::direct_connect::{connect_once, DirectAttempt};
+use crate::paired_host::direct_connect::{connect_once, diagnose_nat, DirectAttempt};
 use crate::paired_host::direct_metrics::{percentiles, DirectPathStatusResponse};
 use crate::paired_host::inventory::{CredentialLease, HostView};
 use crate::paired_host::secure_http::{SecureHttpSession, CLIENT_BUILD, CLIENT_BUILD_HEADER};
 
-pub const DIRECT_USAGE: &str = "expected `ferryx-cli direct <status [--json]|probe --machine <id> --route <relay|direct> [--samples <n>]>`";
+pub const DIRECT_USAGE: &str = "expected `ferryx-cli direct <status [--json]|probe --machine <id> --route <relay|direct> [--samples <n>]|nat [--json]>`";
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_USAGE: i32 = 2;
@@ -42,6 +44,9 @@ pub enum DirectCliCommand {
         machine: String,
         route: ProbeRoute,
         samples: usize,
+    },
+    Nat {
+        json: bool,
     },
 }
 
@@ -92,6 +97,11 @@ pub fn parse_direct_cli(args: &[String]) -> Result<DirectCliCommand, String> {
             [] => Ok(DirectCliCommand::Status { json: false }),
             [flag] if flag == "--json" => Ok(DirectCliCommand::Status { json: true }),
             _ => Err(format!("unknown direct status option\n{DIRECT_USAGE}")),
+        },
+        Some("nat") => match rest {
+            [] => Ok(DirectCliCommand::Nat { json: false }),
+            [flag] if flag == "--json" => Ok(DirectCliCommand::Nat { json: true }),
+            _ => Err(format!("unknown direct nat option\n{DIRECT_USAGE}")),
         },
         Some("probe") => {
             let (mut machine, mut route, mut samples) = (None, None, None);
@@ -150,12 +160,12 @@ pub fn parse_direct_cli(args: &[String]) -> Result<DirectCliCommand, String> {
     }
 }
 
-/// `status` output: compact JSON with `--json`, indented otherwise.
-pub fn format_status(status: &DirectPathStatusResponse, json: bool) -> String {
+/// `status` and `nat` output: compact JSON with `--json`, indented otherwise.
+pub fn format_report<T: Serialize>(report: &T, json: bool) -> String {
     let rendered = if json {
-        serde_json::to_string(status)
+        serde_json::to_string(report)
     } else {
-        serde_json::to_string_pretty(status)
+        serde_json::to_string_pretty(report)
     };
     rendered.unwrap_or_else(|error| {
         serde_json::json!({ "reason": "encode_failed", "message": error.to_string() }).to_string()
@@ -383,7 +393,7 @@ pub fn run_direct_cli(args: &[String]) -> i32 {
         DirectCliCommand::Status { json } => {
             let client = crate::daemon::DaemonClient::existing_only(Duration::ZERO);
             match runtime.block_on(client.direct_path_status()) {
-                Ok(status) => (format_status(&status, json), EXIT_OK),
+                Ok(status) => (format_report(&status, json), EXIT_OK),
                 Err(error) => status_failure(&error),
             }
         }
@@ -392,6 +402,13 @@ pub fn run_direct_cli(args: &[String]) -> i32 {
             route,
             samples,
         } => probe_outcome(&runtime.block_on(probe(&machine, route, samples))),
+        DirectCliCommand::Nat { json } => match runtime.block_on(diagnose_nat()) {
+            Ok(diagnosis) => (format_report(&diagnosis, json), EXIT_OK),
+            Err(message) => (
+                serde_json::json!({ "reason": "stun_unresolved", "message": message }).to_string(),
+                EXIT_OTHER,
+            ),
+        },
     };
     println!("{output}");
     code
@@ -409,7 +426,7 @@ mod tests {
     #[test]
     fn cli_direct_status_formats_json() {
         let empty: serde_json::Value =
-            serde_json::from_str(&format_status(&DirectPathStatusResponse::default(), true))
+            serde_json::from_str(&format_report(&DirectPathStatusResponse::default(), true))
                 .unwrap();
         assert_eq!(empty, serde_json::json!({ "peers": [] }));
 
@@ -424,7 +441,7 @@ mod tests {
             }],
         };
         for json in [true, false] {
-            let printed = format_status(&status, json);
+            let printed = format_report(&status, json);
             assert_eq!(
                 printed.contains('\n'),
                 !json,
@@ -528,8 +545,17 @@ mod tests {
                 samples: 200
             })
         );
+        assert_eq!(
+            parse_direct_cli(&argv(&["ferryx-cli", "direct", "nat"])),
+            Ok(DirectCliCommand::Nat { json: false })
+        );
+        assert_eq!(
+            parse_direct_cli(&argv(&["ferryx-cli", "direct", "nat", "--json"])),
+            Ok(DirectCliCommand::Nat { json: true })
+        );
         for bad in [
             &["ferryx-cli", "direct"][..],
+            &["ferryx-cli", "direct", "nat", "--machine"],
             &["ferryx-cli", "direct", "nope"],
             &["ferryx-cli", "direct", "status", "--bogus"],
             &["ferryx-cli", "direct", "probe", "--machine", "m-1"],

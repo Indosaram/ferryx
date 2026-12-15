@@ -113,3 +113,77 @@ async fn unreachable_host_is_a_transport_error() {
     .unwrap_err();
     assert!(matches!(err, DirectConnectError::Transport(_)));
 }
+
+#[test]
+fn symmetric_nat_skip_requires_both_ends() {
+    use NatClass::{EndpointDependent, EndpointIndependent, Unknown};
+
+    // Both ends map per destination: skipped with the typed reason, counted as symmetric_nat.
+    let skipped = check_nat_pair(EndpointDependent, EndpointDependent).unwrap_err();
+    assert_eq!(skipped, DirectConnectError::SymmetricNat);
+    assert_eq!(
+        DirectFailureReason::from_connect_error(&skipped).as_str(),
+        "symmetric_nat"
+    );
+
+    // One symmetric end against a cone end, either way round, is still attempted, and so is any
+    // pair with an unknown end (an old host publishes no class at all).
+    for (own, host) in [
+        (EndpointDependent, EndpointIndependent),
+        (EndpointIndependent, EndpointDependent),
+        (EndpointDependent, Unknown),
+        (Unknown, EndpointDependent),
+        (Unknown, Unknown),
+        (EndpointIndependent, EndpointIndependent),
+    ] {
+        assert_eq!(
+            check_nat_pair(own, host),
+            Ok(()),
+            "{own:?} -> {host:?} must be attempted"
+        );
+    }
+
+    // A capabilities document without `directNatClass` reads as unknown, never as symmetric.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Capabilities {
+        #[serde(default)]
+        direct_nat_class: NatClass,
+    }
+    let old: Capabilities = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.direct_nat_class, Unknown);
+    assert_eq!(
+        check_nat_pair(EndpointDependent, old.direct_nat_class),
+        Ok(())
+    );
+}
+
+#[test]
+fn nat_diagnosis_reports_classes_and_blocked_udp() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    let addr = |port| Some(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), port));
+
+    let cone = NatDiagnosis::from_mapped(&[addr(40000), addr(40000)]);
+    assert_eq!(
+        serde_json::to_value(&cone).unwrap(),
+        serde_json::json!({
+            "servers": DEFAULT_STUN_SERVERS,
+            "mapped_v4": ["203.0.113.7:40000", "203.0.113.7:40000"],
+            "mapping": "endpoint_independent",
+            "udp_out": "ok",
+        })
+    );
+    let symmetric = NatDiagnosis::from_mapped(&[addr(40000), addr(40001)]);
+    assert_eq!(symmetric.mapping, NatClass::EndpointDependent);
+    let half = NatDiagnosis::from_mapped(&[addr(40000), None]);
+    assert_eq!(
+        (half.mapping, half.udp_out),
+        (NatClass::Unknown, UdpOut::Ok)
+    );
+    let blocked = NatDiagnosis::from_mapped(&[None, None]);
+    assert_eq!(
+        serde_json::to_value(&blocked).unwrap()["udp_out"],
+        "blocked"
+    );
+    assert_eq!(blocked.mapping, NatClass::Unknown);
+}

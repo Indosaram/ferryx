@@ -13,7 +13,7 @@
 //! taken from the shared admission inbox, so other sessions' datagrams are never consumed.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use ferryx_rd_net::direct_path::{stun_mapped_address, stun_request, stun_transaction_id};
@@ -31,6 +31,11 @@ pub(super) const MAX_DIRECT_PATH_OFFERS: u8 = 4;
 const PUNCH_ROUNDS: usize = 3;
 /// How long an answer waits for the host's public address before going out without it.
 pub(super) const STUN_WAIT: Duration = Duration::from_millis(700);
+/// How long the punch check waits for a network filter's verdict on its punches (measured on a
+/// corporate Mac: the rejection arrived 2-100 ms after the send).
+const FILTER_VERDICT_WAIT: Duration = Duration::from_millis(150);
+/// How long the punch check waits for the datagram it sends itself over loopback.
+const LOOPBACK_WAIT: Duration = Duration::from_millis(100);
 
 /// An accepted offer whose answer waits for the STUN reply.
 struct PendingAnswer {
@@ -86,6 +91,13 @@ impl DirectPathHost {
             .filter(|address| usable(address.ip()) && address.port() != 0)
             .collect();
         if client.is_empty() {
+            return empty;
+        }
+        if !punch_keeps_socket_reachable(&client) {
+            tracing::warn!(
+                candidates = client.len(),
+                "a network filter rejects UDP to the client's addresses; media stays on the tunnel"
+            );
             return empty;
         }
         punch(socket, &client);
@@ -214,6 +226,48 @@ fn punch(socket: &UdpSocket, client: &[SocketAddr]) {
             let _ = socket.send_to(DIRECT_PATH_PUNCH, address);
         }
     }
+}
+
+/// Whether a socket that punched `client` still receives datagrams from a new loopback peer.
+///
+/// A macOS network extension that rejects a new outbound UDP flow (measured: GlobalProtect's
+/// content filter on a corporate Mac) leaves the sending socket refusing every peer that writes
+/// to it afterwards. The media socket's tunnel peer is the loopback gateway bridge, which opens a
+/// new socket per stream, so punching from the media socket there refused the bridge's first
+/// datagram and ended each stream. The check punches from a throwaway socket instead, waits out
+/// the filter's verdict, then sends that socket a datagram from a fresh loopback socket.
+fn punch_keeps_socket_reachable(client: &[SocketAddr]) -> bool {
+    let check = || -> io::Result<bool> {
+        let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let port = probe.local_addr()?.port();
+        punch(&probe, client);
+        let mut buffer = [0_u8; 64];
+        // A rejection surfaces here as an error; a socket nobody answers waits the bound out.
+        probe.set_read_timeout(Some(FILTER_VERDICT_WAIT))?;
+        let _ = probe.recv_from(&mut buffer);
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let peer_address = peer.local_addr()?;
+        peer.send_to(&[0], (Ipv4Addr::LOCALHOST, port))?;
+        probe.set_read_timeout(Some(LOOPBACK_WAIT))?;
+        let deadline = Instant::now() + LOOPBACK_WAIT;
+        while Instant::now() < deadline {
+            match probe.recv_from(&mut buffer) {
+                Ok((_, from)) if from == peer_address => return Ok(true),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(false)
+                }
+                // A client's reply or the ICMP feedback for a punch: keep waiting.
+                Ok(_) | Err(_) => {}
+            }
+        }
+        Ok(false)
+    };
+    check().unwrap_or(false)
 }
 
 fn usable(ip: IpAddr) -> bool {
@@ -447,6 +501,23 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "answered once"
+        );
+    }
+
+    #[test]
+    fn punch_check_passes_when_the_punching_socket_stays_reachable() {
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = client.local_addr().unwrap();
+        assert!(punch_keeps_socket_reachable(&[address]));
+        let mut buffer = [0; 64];
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let (length, _) = client.recv_from(&mut buffer).unwrap();
+        assert_eq!(
+            &buffer[..length],
+            DIRECT_PATH_PUNCH,
+            "the check punches the client"
         );
     }
 

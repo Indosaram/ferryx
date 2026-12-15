@@ -1002,8 +1002,9 @@ impl SessionRouter {
         self.legacy_peers.read().clone()
     }
 
-    /// Stops routing to a predecessor that no longer holds any session: a retired generation, or
-    /// one proven dead whose last route was dropped.
+    /// Stops routing to a predecessor that no longer holds any session: a retired generation, one
+    /// proven dead whose last route was dropped, or one that exited after handing every session it
+    /// routed to this daemon.
     pub(crate) fn remove_legacy_peer(&self, peer: &Arc<LegacyPeer>) {
         self.legacy_peers
             .write()
@@ -1194,7 +1195,8 @@ impl SessionRouter {
     /// survive in their records. The ids it still routes are listed from the route without any I/O,
     /// so the summary or attach that names one runs retained recovery, which restores the session
     /// or drops a route nothing can restore (`recover_retained_session_locked`). A dead peer that
-    /// routes nothing is removed, with its handover route.
+    /// routes nothing is removed, with its handover route. One whose every routed session this
+    /// daemon already serves itself (it exited after handing them all over) is dropped as well.
     async fn dead_peer_sessions(&self, peer: &Arc<LegacyPeer>) -> Vec<String> {
         let routed = peer.session_ids();
         if routed.is_empty() {
@@ -1203,6 +1205,12 @@ impl SessionRouter {
                 tracing::warn!(%error, legacy_socket = %peer.socket_path().display(),
                     "Stopped routing to an exited legacy daemon but could not prune its handover route");
             }
+        } else if routed.iter().all(|id| self.serves_locally(id)) {
+            self.remove_legacy_peer(peer);
+            tracing::info!(
+                legacy_socket = %peer.socket_path().display(),
+                "Stopped routing to a predecessor that exited after handing over every session it routed"
+            );
         }
         routed
     }
@@ -1895,6 +1903,30 @@ mod dead_predecessor_listing_tests {
         assert!(
             daemon.session_router.legacy_peers().is_empty(),
             "a predecessor confirmed gone with nothing left to route is still polled"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dead_predecessor_still_routing_a_session_stays_and_is_reported_once() {
+        let (dir, daemon) = fixture();
+        let peer = Arc::new(LegacyPeer::new(
+            dead_predecessor_socket(dir.path()),
+            Vec::new(),
+        ));
+        daemon.session_router.add_legacy_peer(Arc::clone(&peer));
+
+        daemon.session_router.list_sessions().await;
+
+        // Its session can still be recovered from the route, so the route stays.
+        assert!(daemon
+            .session_router
+            .find_legacy_peer_for_session("not-restored")
+            .is_some());
+        // It is known dead after the first listing, so the second one never dials it again and
+        // the outage is reported once.
+        assert!(
+            peer.is_dead(),
+            "the failed listings were not recorded as one reported outage"
         );
     }
 }

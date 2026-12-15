@@ -57,6 +57,8 @@ import { Sidebar } from "../Sidebar";
 import type { SidebarModel } from "./sidebarModel";
 import { sidebarParityFixture as fx } from "./sidebarParityFixture";
 
+beforeEach(() => { localStorage.setItem("ferryx.sidebar.showWorktrees", "true"); });
+
 /**
  * Controls whose action exists only on the desktop (window chrome, native menus, worktree and
  * project management, deep links into desktop settings). Each is dropped from the desktop tree;

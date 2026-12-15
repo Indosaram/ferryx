@@ -15,6 +15,8 @@ import {
   loadSidebarOpenStartup,
   saveRevealOnWorktreeCreate,
   saveSidebarOpenStartup,
+  saveSidebarShowWorktrees,
+  useSidebarShowWorktrees,
   useGeneralSettings,
 } from "../../lib/generalSettings";
 import {
@@ -403,6 +405,7 @@ export function GeneralSection() {
   const [managedExternally, setManagedExternally] = useState<boolean>(false);
   const [sidebarOpenStartup, setSidebarOpenStartup] = useState<boolean>(() => loadSidebarOpenStartup());
   const [revealOnWorktreeCreate, setRevealOnWorktreeCreate] = useState<boolean>(() => loadRevealOnWorktreeCreate());
+  const sidebarShowWorktrees = useSidebarShowWorktrees();
   const advancedFeatures = useAdvancedFeatures();
   const [supervisor, setSupervisor] = useState<{ supported: boolean; enabled: boolean } | null>(null);
   const [supervisorBusy, setSupervisorBusy] = useState(false);
@@ -497,6 +500,17 @@ export function GeneralSection() {
                 setRevealOnWorktreeCreate(checked);
                 saveRevealOnWorktreeCreate(checked);
               }}
+            />
+          </SettingRow>
+          <SettingRow
+            label="Show worktrees in the sidebar"
+            description="List every worktree under its machine. When off, each machine shows only its own checkout plus the open and pinned worktrees, and the rest open from the machine's worktree count."
+          >
+            <Switch
+              id="general-sidebar-show-worktrees"
+              aria-label="Show worktrees in the sidebar"
+              checked={sidebarShowWorktrees}
+              onCheckedChange={saveSidebarShowWorktrees}
             />
           </SettingRow>
           <SettingRow

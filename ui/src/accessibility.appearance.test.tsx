@@ -15,6 +15,8 @@ import {
 import { type ThemeDocumentV1 } from "./lib/themeDocument";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./remote/appearance/RemoteAppearanceSheet";
 
+beforeEach(() => { localStorage.setItem("ferryx.sidebar.showWorktrees", "true"); });
+
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 import { CURATED_THEMES, themeDefinitionToDocument } from "./lib/themePalettes";
 const savedTheme: ThemeDocumentV1 = { version: 1, id: "audit-theme", name: "Audit theme", appearance: "dark", colors: { canvas: "#0a0a0a" } };

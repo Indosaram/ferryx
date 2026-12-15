@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
@@ -25,6 +26,116 @@ pub enum StunError {
     NonIpv4Address,
     #[error("No mapped address attribute found in STUN response")]
     AddressNotFound,
+}
+
+/// How a NAT maps one local UDP socket, judged from the full `ip:port` two STUN servers saw.
+///
+/// The wire form (`directNatClass` in capabilities, `natClass` in v2 offers) is snake_case. A
+/// missing or unrecognised value reads as [`NatClass::Unknown`], which never skips a punch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NatClass {
+    /// Every server saw the same `ip:port`: a punch to the published endpoint can land.
+    EndpointIndependent,
+    /// The servers saw a different port or a different IP (per-destination mapping, or a
+    /// multi-egress network): the published endpoint is not the one a peer will see.
+    EndpointDependent,
+    /// Fewer than two answers.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl NatClass {
+    /// Classifies one socket from the mapped addresses of each server, in server order (`None`
+    /// for a server that did not answer).
+    pub fn from_mapped(mapped: &[Option<SocketAddrV4>]) -> Self {
+        let answers: Vec<SocketAddrV4> = mapped.iter().flatten().copied().collect();
+        if answers.len() < 2 {
+            return Self::Unknown;
+        }
+        if answers.iter().any(|addr| *addr != answers[0]) {
+            return Self::EndpointDependent;
+        }
+        if answers.len() < mapped.len() {
+            return Self::Unknown;
+        }
+        Self::EndpointIndependent
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EndpointIndependent => "endpoint_independent",
+            Self::EndpointDependent => "endpoint_dependent",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The one skip rule (D1.14): a punch is futile only when BOTH ends map per destination. One
+/// endpoint-independent end still gets an attempt, and `Unknown` is never skipped.
+pub fn symmetric_nat_skip(own: NatClass, peer: NatClass) -> bool {
+    own == NatClass::EndpointDependent && peer == NatClass::EndpointDependent
+}
+
+/// Total time [`probe_nat_mapping`] waits for answers.
+pub const NAT_PROBE_TIMEOUT: Duration = Duration::from_millis(3000);
+const NAT_PROBE_RETRANSMIT: Duration = Duration::from_millis(500);
+
+/// Asks every server in `servers` for this socket's mapped address and returns the answers in
+/// server order (`None` = no answer within `timeout`). Unlike [`discover_public_endpoint`], which
+/// returns the first answer, this waits for each server so [`NatClass::from_mapped`] can compare
+/// them. Unanswered servers are re-asked every 500 ms; send failures (for example a firewall
+/// refusing outbound UDP) count as no answer, so the call always ends by `timeout`.
+pub async fn probe_nat_mapping(
+    socket: &UdpSocket,
+    servers: &[SocketAddr],
+    timeout: Duration,
+) -> Vec<Option<SocketAddrV4>> {
+    let tx_ids: Vec<[u8; 12]> = servers.iter().map(|_| rand::random()).collect();
+    let mut mapped: Vec<Option<SocketAddrV4>> = vec![None; servers.len()];
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut next_send = tokio::time::Instant::now();
+    let mut recv_buf = [0u8; 512];
+    while mapped.iter().any(Option::is_none) && tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            _ = tokio::time::sleep_until(next_send) => {
+                for (index, server) in servers.iter().enumerate() {
+                    if mapped[index].is_some() || !server.is_ipv4() {
+                        continue;
+                    }
+                    let request = create_binding_request(tx_ids[index]);
+                    if let Err(e) = socket.send_to(&request, *server).await {
+                        tracing::debug!(%server, "NAT probe send failed: {e}");
+                    }
+                }
+                next_send += NAT_PROBE_RETRANSMIT;
+            }
+            received = tokio::time::timeout_at(deadline, socket.recv_from(&mut recv_buf)) => {
+                match received {
+                    Ok(Ok((len, from))) => {
+                        for (index, server) in servers.iter().enumerate() {
+                            if *server != from || mapped[index].is_some() {
+                                continue;
+                            }
+                            if let Ok(addr) = parse_binding_response(&recv_buf[..len], &tx_ids[index]) {
+                                tracing::trace!(%from, mapped = %addr, "NAT probe answer");
+                                mapped[index] = Some(addr);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Err(e)) if is_transient_recv_error(&e) => {}
+                    Ok(Err(e)) => {
+                        tracing::debug!("NAT probe receive failed: {e}");
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    mapped
 }
 
 pub fn create_binding_request(transaction_id: [u8; 12]) -> [u8; 20] {
@@ -165,7 +276,10 @@ pub async fn discover_public_endpoint(
             Ok(Ok((len, from))) => {
                 if let Some(tx_id) = pending.get(&from) {
                     match parse_binding_response(&recv_buf[..len], tx_id) {
-                        Ok(addr) => return Ok(addr),
+                        Ok(addr) => {
+                            tracing::trace!(%from, mapped = %addr, "STUN answer");
+                            return Ok(addr);
+                        }
                         Err(e) => {
                             tracing::debug!("Failed parsing STUN response from {from}: {e}");
                         }
@@ -190,6 +304,133 @@ pub async fn discover_public_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn binding_response(request: &[u8], mapped: SocketAddrV4) -> [u8; 32] {
+        let mut response = [0u8; 32];
+        response[..20].copy_from_slice(&request[..20]);
+        response[..2].copy_from_slice(&STUN_BINDING_RESPONSE.to_be_bytes());
+        response[2..4].copy_from_slice(&12u16.to_be_bytes());
+        response[20..22].copy_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+        response[22..24].copy_from_slice(&8u16.to_be_bytes());
+        response[25] = 1;
+        response[26..28]
+            .copy_from_slice(&(mapped.port() ^ STUN_MAGIC_COOKIE_UPPER_16).to_be_bytes());
+        response[28..32]
+            .copy_from_slice(&(u32::from(*mapped.ip()) ^ STUN_MAGIC_COOKIE).to_be_bytes());
+        response
+    }
+
+    #[test]
+    fn nat_class_compares_full_mapped_addr() {
+        let addr = |a: u8, port: u16| Some(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, a), port));
+        // Equal ip:port from both servers.
+        assert_eq!(
+            NatClass::from_mapped(&[addr(7, 40000), addr(7, 40000)]),
+            NatClass::EndpointIndependent
+        );
+        // Same IP, different port: per-destination port mapping.
+        assert_eq!(
+            NatClass::from_mapped(&[addr(7, 40000), addr(7, 40001)]),
+            NatClass::EndpointDependent
+        );
+        // Same port, different IP: a multi-egress network is endpoint-dependent too.
+        assert_eq!(
+            NatClass::from_mapped(&[addr(7, 40000), addr(8, 40000)]),
+            NatClass::EndpointDependent
+        );
+        // A missing answer is unknown, never a guess.
+        assert_eq!(
+            NatClass::from_mapped(&[addr(7, 40000), None]),
+            NatClass::Unknown
+        );
+        assert_eq!(NatClass::from_mapped(&[None, None]), NatClass::Unknown);
+        assert_eq!(NatClass::from_mapped(&[addr(7, 40000)]), NatClass::Unknown);
+        assert_eq!(NatClass::from_mapped(&[]), NatClass::Unknown);
+        // Two answers that already differ decide it even if a third server is silent.
+        assert_eq!(
+            NatClass::from_mapped(&[addr(7, 40000), addr(7, 40002), None]),
+            NatClass::EndpointDependent
+        );
+
+        // Wire form: snake_case, and an unrecognised class reads as unknown.
+        assert_eq!(
+            serde_json::to_string(&NatClass::EndpointDependent).unwrap(),
+            "\"endpoint_dependent\""
+        );
+        for class in [
+            NatClass::EndpointIndependent,
+            NatClass::EndpointDependent,
+            NatClass::Unknown,
+        ] {
+            let wire = serde_json::to_string(&class).unwrap();
+            assert_eq!(wire, format!("\"{}\"", class.as_str()));
+            assert_eq!(serde_json::from_str::<NatClass>(&wire).unwrap(), class);
+        }
+        assert_eq!(
+            serde_json::from_str::<NatClass>("\"carrier_grade\"").unwrap(),
+            NatClass::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn nat_probe_asks_every_server_on_one_socket() {
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let servers = [first.local_addr().unwrap(), second.local_addr().unwrap()];
+        let answer = |server: &'static str, port: u16| {
+            let socket = if server == "first" { &first } else { &second };
+            async move {
+                let mut request = [0u8; 512];
+                let (len, from) = socket.recv_from(&mut request).await.unwrap();
+                assert_eq!(len, 20);
+                let mapped = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), port);
+                socket
+                    .send_to(&binding_response(&request, mapped), from)
+                    .await
+                    .unwrap();
+                from
+            }
+        };
+        let (mapped, from_first, from_second) = tokio::join!(
+            probe_nat_mapping(&client, &servers, Duration::from_millis(1000)),
+            answer("first", 40000),
+            answer("second", 40001)
+        );
+        assert_eq!(
+            from_first, from_second,
+            "both servers must see the same local socket"
+        );
+        assert_eq!(
+            mapped,
+            vec![
+                Some(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 40000)),
+                Some(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 40001)),
+            ]
+        );
+        assert_eq!(NatClass::from_mapped(&mapped), NatClass::EndpointDependent);
+    }
+
+    #[tokio::test]
+    async fn nat_probe_ends_by_its_timeout_when_nothing_answers() {
+        let silent_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let servers = [
+            silent_a.local_addr().unwrap(),
+            silent_b.local_addr().unwrap(),
+        ];
+        let start = tokio::time::Instant::now();
+        let mapped = tokio::time::timeout(
+            Duration::from_secs(5),
+            probe_nat_mapping(&client, &servers, Duration::from_millis(300)),
+        )
+        .await
+        .expect("the probe must end by its own timeout");
+        assert_eq!(mapped, vec![None, None]);
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        assert_eq!(NatClass::from_mapped(&mapped), NatClass::Unknown);
+    }
 
     #[tokio::test]
     async fn discovery_races_past_a_blackholed_first_server() {

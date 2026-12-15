@@ -126,6 +126,41 @@ async fn real_http_non_json_redirect_and_body_limit() {
     }
 }
 #[tokio::test]
+async fn paired_client_treats_aborted_body_as_transport_error() {
+    // A streaming relay answers 200 before the body is complete; when the host is lost mid-body
+    // the body aborts, which must be a transport failure and never a decoded partial payload.
+    let route = Router::new().route(
+        "/host/a/api/v1/fs/directories",
+        get(|| async {
+            let partial = futures_util::stream::iter([
+                Ok(axum::body::Bytes::from_static(br#"{"entries":[{"name":"#)),
+                Err(std::io::Error::other("host lost mid-body")),
+            ]);
+            (
+                [("content-type", "application/json")],
+                axum::body::Body::from_stream(partial),
+            )
+                .into_response()
+        }),
+    );
+    let (root, service, host, task) = fixture(route).await;
+    let error = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::Directories {
+                    path: Some("/".into()),
+                    include_hidden: false,
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "HOST_UNAVAILABLE");
+    cleanup(root, task).await;
+}
+#[tokio::test]
 async fn http_non_2xx_preserves_status_for_non_json_and_malformed_json() {
     for (status_code, content_type_header, body, expected_code, expected_class, retryable) in [
         (

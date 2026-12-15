@@ -5,7 +5,7 @@ import type { PairedHostReachabilityView } from "../../lib/pairedHostReachabilit
 import type { RegisteredProject } from "../../lib/tauri";
 import type { Worktree } from "../../lib/types";
 import type { RemoteHostState } from "../../state/remoteHostStore";
-import { buildSidebarModel, filterSidebarModel, sidebarLiveState, worktreeActivityKey, type SidebarModelInput } from "./sidebarModel";
+import { buildSidebarModel, filterSidebarModel, sidebarLiveState, sidebarMachineBlocks, worktreeActivityKey, type SidebarModelInput } from "./sidebarModel";
 import { initialCollapsedProjects } from "./sidebarRows";
 import { sidebarSessionSignals } from "./sidebarSessionSignals";
 import { supervisorTypingIn } from "./sidebarSupervisor";
@@ -104,6 +104,40 @@ describe("buildSidebarModel", () => {
       } : null }),
     }));
     expect(model.projects[0].worktrees[0]).toMatchObject({ hostPlatform: "linux", hostConnectivity: expected });
+  });
+
+  it("keys each row by its machine, merging an SSH host that reaches a paired machine", () => {
+    const pairedSame = { ...paired, workspaceId: "daemon:ferryx", repoRoot: "/work/ferryx", gitRoot: "/work/ferryx", gitRemote: REMOTE };
+    const model = buildSidebarModel(fixture({
+      projects: [local, ssh, pairedSame],
+      inactiveProjectWorktrees: {
+        [ssh.workspaceId]: [row(ssh.repoRoot, "main"), row("/srv/ferryx-wt/a", "a")],
+        [pairedSame.workspaceId]: [row(pairedSame.repoRoot, "main"), row("/work/ferryx-wt/b", "b")],
+      },
+      remoteState: { ...offlineHosts, hosts: { studio: { ...offlineHosts.hosts.studio, sshHostId: "box" } } },
+    }));
+    const rows = model.projects[0].worktrees;
+    const byPath = (path: string) => rows.find((node) => node.path === path);
+    expect(byPath(local.repoRoot)).toMatchObject({ machineKey: "local", root: true });
+    expect(byPath("/code/ferryx/.orca-worktrees/relay")).toMatchObject({ machineKey: "local", root: false });
+    expect(byPath(pairedSame.repoRoot)).toMatchObject({ machineKey: "machine:m-studio", root: true });
+    expect(byPath("/work/ferryx-wt/b")).toMatchObject({ machineKey: "machine:m-studio", root: false });
+    expect(byPath("/srv/ferryx-wt/a")).toMatchObject({ machineKey: "machine:m-studio", root: false });
+  });
+
+  it("shows each machine's checkout and hides its worktrees unless they are open or pinned", () => {
+    const model = buildSidebarModel(fixture({
+      projects: [local],
+      worktrees: [row("/code/ferryx", "main"), row("/code/ferryx/wt/a", "a"), row("/code/ferryx/wt/b", "b"), row("/code/ferryx/wt/c", "c")],
+    }));
+    const rows = model.projects[0].worktrees;
+    const blocks = sidebarMachineBlocks(rows, (node) => node.path === "/code/ferryx/wt/b");
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0].shown.map((node) => node.path)).toEqual(["/code/ferryx", "/code/ferryx/wt/b"]);
+    expect(blocks[0].hidden.map((node) => node.path)).toEqual(["/code/ferryx/wt/a", "/code/ferryx/wt/c"]);
+    // A snapshot from an older desktop carries no machine key: nothing can be told apart, so all show.
+    const legacy = rows.map(({ machineKey: _machineKey, root: _root, ...node }) => node);
+    expect(sidebarMachineBlocks(legacy, () => false)[0].hidden).toEqual([]);
   });
 
   it("carries resolved platform and SSH connectivity on a synthesized standalone root", () => {

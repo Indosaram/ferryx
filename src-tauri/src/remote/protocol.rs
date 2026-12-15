@@ -111,6 +111,46 @@ pub struct AccountGrantOfferDelivered {
 /// requests on the control channel.
 pub const SUPERVISOR_LEASE_CAPABILITY: &str = "supervisorLeaseV1";
 
+/// Request header on the daemon's control upgrade listing the optional features the daemon
+/// serves. A relay that predates it ignores unknown headers.
+pub const DAEMON_CAPABILITIES_HEADER: &str = "x-ferryx-daemon-capabilities";
+
+/// Capability a daemon advertises in [`DAEMON_CAPABILITIES_HEADER`] when it can serve a
+/// browser bridge session as a raw WebSocket frame bridge ([`WsBridgeOpen`]).
+pub const DAEMON_WS_BRIDGE_CAPABILITY: &str = "wsBridgeV1";
+
+/// Version carried by every ws-bridge handshake frame.
+pub const WS_BRIDGE_VERSION: u8 = 1;
+
+/// First frame (Text) the relay sends on the data half of a `ws_bridge` session: the gateway
+/// WebSocket the daemon must open on loopback and the device token to open it with.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsBridgeOpen {
+    pub v: u8,
+    pub target: String,
+    pub authorization: String,
+}
+
+impl std::fmt::Debug for WsBridgeOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsBridgeOpen")
+            .field("v", &self.v)
+            .field("target", &self.target)
+            .field("authorization", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The daemon's answer (Text) to [`WsBridgeOpen`]: `ready` once the gateway accepted the
+/// upgrade, otherwise the HTTP status that refused it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsBridgeReady {
+    pub v: u8,
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+}
+
 /// Asks for the account's supervisor lease. The machine and its account come from the
 /// authenticated control socket, never from this frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

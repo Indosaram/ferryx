@@ -1,11 +1,11 @@
-import { Inbox, PanelLeftClose, Plus } from "lucide-react";
-import { createContext, Fragment, type ReactNode } from "react";
+import { ChevronDown, ChevronRight, Inbox, PanelLeftClose, Plus } from "lucide-react";
+import { createContext, Fragment, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
 import { IconButton } from "../ui/IconButton";
 import { SectionHeader } from "../ui/SectionHeader";
 import { SIDEBAR_EMPTY_TEXT } from "./sidebarLabels";
-import { filterSidebarModel, type SidebarLive, type SidebarModel, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebarModel";
+import { filterSidebarModel, sidebarMachineBlocks, type SidebarLive, type SidebarModel, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebarModel";
 import { SidebarFilter } from "./SidebarFilter";
 import { SidebarHoverCardProvider } from "./SidebarHoverCard";
 import { SidebarFooter } from "./SidebarFooter";
@@ -14,6 +14,34 @@ import { SidebarViewTabs, type SidebarViewId } from "./SidebarViewTabs";
 import { SidebarEmptyStatus, SidebarWorktreeRow, SidebarWorktreesEmpty, type SidebarDensity } from "./SidebarWorktreeRow";
 
 const IDLE_ROW: SidebarRowLive = { active: false, slot: null, supervisorTyping: false };
+
+/** Reveals or hides one machine's worktrees under its checkout row. */
+function WorktreesToggle({ open, count, density, onToggle }: {
+  readonly open: boolean;
+  readonly count: number;
+  readonly density: SidebarDensity;
+  readonly onToggle: () => void;
+}) {
+  const touch = density === "touch";
+  const Icon = open ? ChevronDown : ChevronRight;
+  return (
+    <div role="listitem">
+      <button
+        type="button"
+        data-testid="sidebar-worktrees-toggle"
+        aria-expanded={open}
+        onClick={onToggle}
+        className={cn(
+          "flex w-full items-center gap-1 rounded-md px-2 text-left text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          touch ? "min-h-9 text-sm hover:bg-chat-row-hover" : "h-6 text-[11px] hover:bg-white/[0.04]",
+        )}
+      >
+        <Icon aria-hidden="true" className={cn("shrink-0", touch ? "size-3.5" : "size-3")} />
+        {open ? "Hide worktrees" : `${count} ${count === 1 ? "worktree" : "worktrees"}`}
+      </button>
+    </div>
+  );
+}
 
 /**
  * Lets a mounted supervisor panel inside `SidebarView` know whether the Supervisor tab is active
@@ -94,6 +122,15 @@ export function SidebarView({
   hoverCardDisabled = false,
 }: SidebarViewProps) {
   const touch = density === "touch";
+  // Worktrees stay out of the way until asked for; which machines are open lives with this view.
+  const [openMachines, setOpenMachines] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleMachine = (id: string) => setOpenMachines((current) => {
+    const next = new Set(current);
+    if (!next.delete(id)) next.add(id);
+    return next;
+  });
+  const searching = filter.query.trim() !== "";
+  const listAll = model.showWorktrees !== false;
   const activeView: SidebarViewId = view === "supervisor" && !supervisor ? "worktrees" : view;
   const worktreesHidden = activeView !== "worktrees";
   const collapsed = new Set(model.collapsedGroupIds);
@@ -119,7 +156,7 @@ export function SidebarView({
         {...chrome}
       />
     );
-    const rowElements = rows.map((node) => {
+    const renderNode = (node: SidebarWorktreeNode) => {
       const rowLive = live.rows[node.key] ?? IDLE_ROW;
       return (
         <Fragment key={node.key}>
@@ -128,6 +165,25 @@ export function SidebarView({
               <SidebarWorktreeRow node={node} live={rowLive} density={density} onSelect={() => actions.selectWorktree(project, node)} />
             </div>
           )}
+        </Fragment>
+      );
+    };
+    const blocks = sidebarMachineBlocks(
+      rows,
+      (node) => listAll || searching || live.rows[node.key]?.active === true || node.lifecycle === "pinned",
+    );
+    const renderedRows: SidebarWorktreeNode[] = [];
+    const rowElements = blocks.map((block) => {
+      const toggleId = `${project.groupId}\0${block.machineKey}`;
+      const open = openMachines.has(toggleId);
+      const visible = open ? block.rows : block.shown;
+      renderedRows.push(...visible);
+      return (
+        <Fragment key={toggleId}>
+          {visible.map(renderNode)}
+          {block.hidden.length > 0 ? (
+            <WorktreesToggle open={open} count={block.hidden.length} density={density} onToggle={() => toggleMachine(toggleId)} />
+          ) : null}
         </Fragment>
       );
     });
@@ -143,7 +199,7 @@ export function SidebarView({
         className="ml-3 border-l border-worktree-sidebar-border pl-2 pr-0.5 pt-0.5"
         onPointerDown={(event) => event.stopPropagation()}
       >
-        {reorder ? reorder.rows(project, rows, list) : list}
+        {reorder ? reorder.rows(project, renderedRows, list) : list}
       </div>
     ) : null;
     return reorder ? (

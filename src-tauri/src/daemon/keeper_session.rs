@@ -2631,15 +2631,6 @@ fn close_clears_runtime(result: &Result<(), KeeperSessionError>) -> bool {
     }
 }
 
-/// Whether a `RELEASE_PTY` was refused only because the keeper already retired the session.
-///
-/// That is the normal end of a closed pane: the keeper's `KILL` removes the session before its
-/// direct reader can give the PTY back. Treating it like a broken call poisoned the handoff
-/// connection and told every other direct reader to give its PTY back as well.
-fn release_found_session_retired(error: &ferryx_ptykeeper::handoff::HandoffError) -> bool {
-    error.code() == Some(KEEPER_CODE_UNKNOWN_SESSION)
-}
-
 /// Drops what a runtime holds for a session whose pump ended on `UNKNOWN_SESSION`, then retires the
 /// keeper's entry for it.
 ///
@@ -2679,6 +2670,15 @@ fn retire_ended_pump(
             "the keeper kept an exited session; the next close or daemon start retires it"
         ),
     }
+}
+
+/// Whether a `RELEASE_PTY` was refused only because the keeper already retired the session.
+///
+/// That is the normal end of a closed pane: the keeper's `KILL` removes the session before its
+/// direct reader can give the PTY back. Treating it like a broken call poisoned the handoff
+/// connection and told every other direct reader to give its PTY back as well.
+fn release_found_session_retired(error: &ferryx_ptykeeper::handoff::HandoffError) -> bool {
+    error.code() == Some(KEEPER_CODE_UNKNOWN_SESSION)
 }
 
 /// Whether a poll failed because the keeper no longer holds this session at all.
@@ -3145,8 +3145,7 @@ impl KeeperRuntime {
     /// The attach is what fences the epoch: the keeper refuses anything at or below the newest one
     /// it has seen, so this single call is what makes this runtime the session's reader. The attach
     /// asks for no live tap, so its connection returns to the shared pool and the pump drains output
-    /// with fenced `REPLAY` pages from then on. The session's status is recorded here, before the
-    /// pump runs, and the pump drops it again if the keeper retires the session.
+    /// with fenced `REPLAY` pages from then on.
     fn start_pump(
         &self,
         session_id: &str,
@@ -3246,19 +3245,6 @@ impl KeeperRuntime {
             self.ownership
                 .checkpoint_anchor(session_id, keeper_base, Instant::now());
         }
-        // Installed before the pump thread exists, so a child that exits at once cannot have its
-        // pump forget the session before its status is recorded and leave that status behind.
-        self.statuses.lock().insert(
-            session_id.to_string(),
-            KeeperSessionStatus {
-                session_id: session_id.to_string(),
-                epoch,
-                parser_reset_required: gap.is_some(),
-                sequence_offset: delivered,
-                pid,
-                process_start_time,
-            },
-        );
         let pump = KeeperPump {
             session_id: session_id.to_string(),
             epoch,
@@ -3968,8 +3954,6 @@ mod tests {
         assert!(matches!(runtime.current_epoch("s-1"), Ok(7)));
     }
 
-    /// An ended pump forgets only the entries of its own epoch: a reattach that installed a newer
-    /// pump for the same id keeps serving it.
     #[test]
     fn a_verb_for_a_session_this_runtime_does_not_serve_is_refused_by_name() {
         let (_dir, runtime) = runtime_without_a_keeper();

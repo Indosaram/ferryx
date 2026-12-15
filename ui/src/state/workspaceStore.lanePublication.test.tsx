@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { act, cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SidebarView } from "../components/sidebar/SidebarView";
 import { buildSidebarModel, sidebarLiveState } from "../components/sidebar/sidebarModel";
@@ -8,6 +8,8 @@ import { setLaneLifecycleTransport, type LaneLifecycleModel, type LaneLifecycleT
 import type { PanelEvent } from "../lib/supervisorPanel/contract";
 import * as tauri from "../lib/tauri";
 import { clearHmrWorkspaceState, useWorkspaceStore, type WorkspaceServices, type WorkspaceState } from "./workspaceStore";
+
+beforeEach(() => { localStorage.setItem("ferryx.sidebar.showWorktrees", "true"); });
 
 const workspaceId = "lane-publication";
 const root = { path: "/code/publication", head: "abc", branch: "main", bare: false, detached: false, locked: null, prunable: null };

@@ -739,6 +739,7 @@ describe("App unified attention E2E", () => {
     resetAgentOutcomeAcksForTest();
 
     localStorage.clear();
+    localStorage.setItem("ferryx.sidebar.showWorktrees", "true");
     resetDaemonAttentionForTest();
     resetNotificationLeaderForTests();
     stopNativeWindowFocusTracking();

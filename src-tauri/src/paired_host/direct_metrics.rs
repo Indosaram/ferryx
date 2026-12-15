@@ -39,6 +39,9 @@ pub enum DirectFailureReason {
     Capacity,
     /// Host side: the offer was refused for any other reason (auth, malformed, expired).
     Refused,
+    /// Both ends are endpoint-dependent (symmetric) NAT, so the punch was skipped (D1.14). A
+    /// predicted relay outcome, not a failed attempt: M5 does not count it as a failure.
+    SymmetricNat,
 }
 
 impl DirectFailureReason {
@@ -51,6 +54,7 @@ impl DirectFailureReason {
             Self::Suspended => "suspended",
             Self::Capacity => "capacity",
             Self::Refused => "refused",
+            Self::SymmetricNat => "symmetric_nat",
         }
     }
 
@@ -60,6 +64,7 @@ impl DirectFailureReason {
             DirectConnectError::Unsupported => Self::Unsupported,
             DirectConnectError::Untrusted => Self::Untrusted,
             DirectConnectError::Transport(_) => Self::Transport,
+            DirectConnectError::SymmetricNat => Self::SymmetricNat,
         }
     }
 

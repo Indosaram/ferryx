@@ -46,6 +46,8 @@ struct FakeConversation {
     error: Mutex<Option<String>>,
     /// When set, a turn signals it started and then runs until it is stopped.
     block: Option<Arc<tokio::sync::Notify>>,
+    /// When set, after a submit that asked a question the turn recommends this option.
+    recommend: Option<usize>,
     turns: AtomicUsize,
     messages: Mutex<Vec<String>>,
     ingested: Mutex<Vec<(String, String)>>,
@@ -64,6 +66,7 @@ impl FakeConversation {
             fail: AtomicBool::new(false),
             error: Mutex::new(None),
             block: None,
+            recommend: None,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
             ingested: Mutex::new(Vec::new()),
@@ -93,6 +96,7 @@ impl FakeConversation {
             fail: AtomicBool::new(false),
             error: Mutex::new(Some(error.to_owned())),
             block: None,
+            recommend: None,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
             ingested: Mutex::new(Vec::new()),
@@ -112,6 +116,7 @@ impl FakeConversation {
             fail: AtomicBool::new(false),
             error: Mutex::new(None),
             block: Some(started),
+            recommend: None,
             turns: AtomicUsize::new(0),
             messages: Mutex::new(Vec::new()),
             ingested: Mutex::new(Vec::new()),
@@ -172,6 +177,28 @@ impl SupervisorConversation for FakeConversation {
                 })
                 .await
                 .map_err(|rejection| rejection.message)?;
+            if let Some(option_index) = self.recommend {
+                let question_id: String = sqlx::query_scalar(
+                    "SELECT question_id FROM supervisor_questions WHERE status = 'open' ORDER BY created_at DESC LIMIT 1",
+                )
+                .fetch_one(&self.tools.pool)
+                .await
+                .map_err(|error| error.to_string())?;
+                self.tools
+                    .handle(WorkToolRequest {
+                        engine_corrects: false,
+                        request_id: "req-2".into(),
+                        scope: scope.clone(),
+                        turn: Some(turn),
+                        call: WorkToolCall::RecommendOption {
+                            question_id,
+                            option_index,
+                            reason: "it holds the code".into(),
+                        },
+                    })
+                    .await
+                    .map_err(|rejection| rejection.message)?;
+            }
         }
         Ok(self.reply.clone())
     }
