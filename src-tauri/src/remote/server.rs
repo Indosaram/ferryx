@@ -8043,11 +8043,17 @@ fn browser_http_error(err: RemoteBrowserError) -> (StatusCode, String) {
                 }
             ),
         ),
-        RemoteBrowserError::EngineOffscreenUnsupported { installed, required } => (
+        RemoteBrowserError::EngineOffscreenUnsupported {
+            installed,
+            required,
+        } => (
             StatusCode::NOT_IMPLEMENTED,
             format!(
                 "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED: {}",
-                RemoteBrowserError::EngineOffscreenUnsupported { installed, required }
+                RemoteBrowserError::EngineOffscreenUnsupported {
+                    installed,
+                    required
+                }
             ),
         ),
         other => (
@@ -8395,7 +8401,9 @@ async fn close_headless_browser_session(
     AxumPath(browser_id): AxumPath<String>,
 ) -> Result<Response, (StatusCode, String)> {
     let headless = headless_browser_for_control(&state, &headers).await?;
-    headless.close_tab(&browser_id).map_err(browser_http_error)?;
+    headless
+        .close_tab(&browser_id)
+        .map_err(browser_http_error)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -8405,12 +8413,15 @@ async fn install_headless_browser_engine(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, String)> {
-    use super::headless_browser_backend::{ENGINE_INSTALL_FINISHED_EVENT, ENGINE_INSTALL_PROGRESS_EVENT};
+    use super::headless_browser_backend::{
+        ENGINE_INSTALL_FINISHED_EVENT, ENGINE_INSTALL_PROGRESS_EVENT,
+    };
     let headless = headless_browser_for_control(&state, &headers).await?;
     match headless.readiness().await {
         Ok(()) => {
-            return Ok(Json(serde_json::json!({ "installed": true, "started": false }))
-                .into_response())
+            return Ok(
+                Json(serde_json::json!({ "installed": true, "started": false })).into_response(),
+            )
         }
         Err(RemoteBrowserError::EngineNotInstalled { installable: true }) => {}
         Err(error) => return Err(browser_http_error(error)),
@@ -8424,18 +8435,20 @@ async fn install_headless_browser_engine(
                 serde_json::json!({ "receivedBytes": received, "totalBytes": total }),
             );
         }),
-        Box::new(move |result: Result<(), crate::browser::engine_install::InstallError>| {
-            let payload = match result {
-                Ok(()) => serde_json::json!({ "ok": true }),
-                Err(error) => serde_json::json!({
-                    "ok": false,
-                    "code": "BROWSER_ENGINE_INSTALL_FAILED",
-                    "message": error.to_string(),
-                    "details": error,
-                }),
-            };
-            finished_state.emit_desktop_event(ENGINE_INSTALL_FINISHED_EVENT, payload);
-        }),
+        Box::new(
+            move |result: Result<(), crate::browser::engine_install::InstallError>| {
+                let payload = match result {
+                    Ok(()) => serde_json::json!({ "ok": true }),
+                    Err(error) => serde_json::json!({
+                        "ok": false,
+                        "code": "BROWSER_ENGINE_INSTALL_FAILED",
+                        "message": error.to_string(),
+                        "details": error,
+                    }),
+                };
+                finished_state.emit_desktop_event(ENGINE_INSTALL_FINISHED_EVENT, payload);
+            },
+        ),
     );
     match started {
         Ok(()) => Ok((

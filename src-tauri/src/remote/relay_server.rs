@@ -7285,14 +7285,23 @@ mod tests {
     fn test_allowed_http_route_admits_headless_browser_routes() {
         assert!(allowed_http_route(&Method::POST, "browser/sessions"));
         assert!(allowed_http_route(&Method::GET, "browser/sessions"));
-        assert!(allowed_http_route(&Method::DELETE, "browser/sessions/headless-1"));
+        assert!(allowed_http_route(
+            &Method::DELETE,
+            "browser/sessions/headless-1"
+        ));
         assert!(!allowed_http_route(&Method::DELETE, "browser/sessions"));
-        assert!(!allowed_http_route(&Method::GET, "browser/sessions/headless-1"));
+        assert!(!allowed_http_route(
+            &Method::GET,
+            "browser/sessions/headless-1"
+        ));
         assert!(!allowed_http_route(&Method::DELETE, "browser/sessions/.."));
         assert!(allowed_http_route(&Method::POST, "browser/engine/install"));
         assert!(!allowed_http_route(&Method::GET, "browser/engine/install"));
         assert!(!allowed_http_route(&Method::POST, "browser/engine"));
-        assert!(!allowed_http_route(&Method::POST, "browser/engine/install/extra"));
+        assert!(!allowed_http_route(
+            &Method::POST,
+            "browser/engine/install/extra"
+        ));
     }
 
     #[test]

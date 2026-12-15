@@ -951,8 +951,10 @@ pub async fn install_published(
     on_progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<PathBuf, InstallError> {
     let guard = InstallGuard::acquire()?;
-    let client = http_client(CONNECT_TIMEOUT, READ_TIMEOUT)
-        .map_err(|error| InstallError::Network { detail: error.to_string() })?;
+    let client =
+        http_client(CONNECT_TIMEOUT, READ_TIMEOUT).map_err(|error| InstallError::Network {
+            detail: error.to_string(),
+        })?;
     let cleanup_dir = data_dir.to_path_buf();
     blocking(move || {
         clean_leftovers(&cleanup_dir);
@@ -961,7 +963,10 @@ pub async fn install_published(
     .await?;
     let mut last_percent: Option<u64> = None;
     let mut throttled = |received: u64, total: u64| {
-        let percent = received.saturating_mul(100).checked_div(total).unwrap_or(100);
+        let percent = received
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(100);
         if last_percent.is_some_and(|last| percent <= last) && received < total {
             return;
         }
@@ -993,7 +998,9 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T, InstallError> {
     tokio::task::spawn_blocking(operation)
         .await
-        .map_err(|error| InstallError::Io { detail: format!("blocking task failed: {error}") })?
+        .map_err(|error| InstallError::Io {
+            detail: format!("blocking task failed: {error}"),
+        })?
 }
 
 /// Why a tab that should have used Chromium opened in the system webview instead.

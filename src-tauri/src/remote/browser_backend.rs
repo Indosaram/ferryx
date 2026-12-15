@@ -120,7 +120,10 @@ pub enum RemoteBrowserError {
     /// tabs off screen on this OS, so no headless tab can open. `required` is the first engine
     /// version that can.
     #[error("The Chromium browser engine cannot render headless tabs here: requires engine >= {required}")]
-    EngineOffscreenUnsupported { installed: Option<String>, required: String },
+    EngineOffscreenUnsupported {
+        installed: Option<String>,
+        required: String,
+    },
 }
 
 impl RemoteBrowserError {

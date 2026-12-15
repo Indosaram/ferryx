@@ -73,7 +73,10 @@ pub fn is_headless_browser_id(browser_id: &str) -> bool {
 
 /// The sharing scope of a daemon's headless tabs while no desktop app has published one.
 pub fn headless_scope() -> DesktopScope {
-    DesktopScope { workspace_id: HEADLESS_PROFILE_ID.to_string(), worktree_slug: String::new() }
+    DesktopScope {
+        workspace_id: HEADLESS_PROFILE_ID.to_string(),
+        worktree_slug: String::new(),
+    }
 }
 
 /// The Chromium user data of headless tabs: a named profile no desktop tab uses.
@@ -117,8 +120,14 @@ pub struct HeadlessFrame {
 /// What the engine reports of one tab (`tab` is the tab's engine id).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeadlessTabEvent {
-    Address { tab: String, url: String },
-    Title { tab: String, title: String },
+    Address {
+        tab: String,
+        url: String,
+    },
+    Title {
+        tab: String,
+        title: String,
+    },
     Loading {
         tab: String,
         loading: bool,
@@ -126,7 +135,9 @@ pub enum HeadlessTabEvent {
         can_go_forward: bool,
         url: Option<String>,
     },
-    Closed { tab: String },
+    Closed {
+        tab: String,
+    },
 }
 
 impl HeadlessTabEvent {
@@ -201,7 +212,12 @@ impl Shared {
 
     fn on_event(&self, event: HeadlessTabEvent) {
         let tab = event.tab().to_string();
-        let Some(browser_id) = self.tabs.lock().get(&tab).map(|open| open.browser_id.clone()) else {
+        let Some(browser_id) = self
+            .tabs
+            .lock()
+            .get(&tab)
+            .map(|open| open.browser_id.clone())
+        else {
             return;
         };
         let manager = &self.manager;
@@ -220,14 +236,27 @@ impl Shared {
             HeadlessTabEvent::Title { title, .. } => manager
                 .update_navigation_state(&browser_id, None, Some(title), None, None, None, None)
                 .map(drop),
-            HeadlessTabEvent::Loading { loading: true, can_go_back, can_go_forward, .. } => {
+            HeadlessTabEvent::Loading {
+                loading: true,
+                can_go_back,
+                can_go_forward,
+                ..
+            } => {
                 if superseded(EngineLoadEvent::Started) {
                     return;
                 }
                 // A main-frame load is a new document: refs observed on the last one go stale.
-                manager.begin_engine_load(&browser_id, can_go_back, can_go_forward).map(drop)
+                manager
+                    .begin_engine_load(&browser_id, can_go_back, can_go_forward)
+                    .map(drop)
             }
-            HeadlessTabEvent::Loading { loading: false, can_go_back, can_go_forward, url, .. } => {
+            HeadlessTabEvent::Loading {
+                loading: false,
+                can_go_back,
+                can_go_forward,
+                url,
+                ..
+            } => {
                 if superseded(EngineLoadEvent::Finished(url.as_deref())) {
                     return;
                 }
@@ -288,7 +317,9 @@ impl HeadlessBrowserBackend {
         let remote_service = Arc::new(BrowserRemoteService::with_snapshot_source(
             (*manager).clone(),
             Arc::new(RemoteDriverBroker::new()),
-            Arc::new(HeadlessFrameSource { engine: Arc::clone(&engine) }),
+            Arc::new(HeadlessFrameSource {
+                engine: Arc::clone(&engine),
+            }),
         ));
         let service = Arc::new(InProcessBrowserServiceBackend::new(
             remote_service,
@@ -301,7 +332,9 @@ impl HeadlessBrowserBackend {
             installing: AtomicBool::new(false),
         });
         #[cfg(feature = "desktop")]
-        service.set_executor(Arc::new(HeadlessCommandExecutor { shared: Arc::clone(&shared) }));
+        service.set_executor(Arc::new(HeadlessCommandExecutor {
+            shared: Arc::clone(&shared),
+        }));
         Arc::new(Self { shared, service })
     }
 
@@ -340,9 +373,13 @@ impl HeadlessBrowserBackend {
             .shared
             .manager
             .register_session(CreateBrowserRequest {
-                browser_id: Some(format!("{HEADLESS_BROWSER_ID_PREFIX}{}", uuid::Uuid::new_v4())),
+                browser_id: Some(format!(
+                    "{HEADLESS_BROWSER_ID_PREFIX}{}",
+                    uuid::Uuid::new_v4()
+                )),
                 workspace_id: Some(scope.workspace_id.clone()),
-                worktree_path: (!scope.worktree_slug.is_empty()).then(|| scope.worktree_slug.clone()),
+                worktree_path: (!scope.worktree_slug.is_empty())
+                    .then(|| scope.worktree_slug.clone()),
                 url: url.clone(),
                 profile: None,
                 zoom_factor: None,
@@ -358,7 +395,10 @@ impl HeadlessBrowserBackend {
         let tab = state.webview_label.clone();
         self.shared.tabs.lock().insert(
             tab.clone(),
-            HeadlessTab { browser_id: state.browser_id.clone(), _awake: awake },
+            HeadlessTab {
+                browser_id: state.browser_id.clone(),
+                _awake: awake,
+            },
         );
         let engine = Arc::clone(&self.shared.engine);
         let events = self.shared.events();
@@ -399,7 +439,10 @@ impl HeadlessBrowserBackend {
         BrowserCapabilities {
             browser_available: usable,
             supported_formats: vec!["jpeg".into(), "png".into()],
-            supported_commands: HEADLESS_COMMANDS.iter().map(|command| command.to_string()).collect(),
+            supported_commands: HEADLESS_COMMANDS
+                .iter()
+                .map(|command| command.to_string())
+                .collect(),
             max_edge: MAX_CAPTURE_EDGE,
             max_fps: 8,
         }
@@ -467,7 +510,9 @@ impl BrowserSnapshotSource for HeadlessFrameSource {
     > {
         Box::pin(async move {
             let frame = self.engine.frame(webview_label).ok_or_else(|| {
-                IpcError::internal(format!("headless tab {webview_label} has painted no frame yet"))
+                IpcError::internal(format!(
+                    "headless tab {webview_label} has painted no frame yet"
+                ))
             })?;
             tokio::task::spawn_blocking(move || encode_frame(&frame, options))
                 .await
@@ -477,18 +522,31 @@ impl BrowserSnapshotSource for HeadlessFrameSource {
 }
 
 /// Encodes a BGRA page as PNG or JPEG, scaled down to fit the requested bounds.
-pub fn encode_frame(frame: &HeadlessFrame, options: SnapshotOptions) -> Result<BrowserSnapshot, IpcError> {
+pub fn encode_frame(
+    frame: &HeadlessFrame,
+    options: SnapshotOptions,
+) -> Result<BrowserSnapshot, IpcError> {
     use image::ImageEncoder as _;
     let (width, height) = (frame.width, frame.height);
     if width == 0 || height == 0 || frame.bgra.len() != width as usize * height as usize * 4 {
-        return Err(IpcError::internal("a headless frame does not match its size"));
+        return Err(IpcError::internal(
+            "a headless frame does not match its size",
+        ));
     }
-    let rgb: Vec<u8> = frame.bgra.chunks_exact(4).flat_map(|pixel| [pixel[2], pixel[1], pixel[0]]).collect();
+    let rgb: Vec<u8> = frame
+        .bgra
+        .chunks_exact(4)
+        .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
+        .collect();
     let mut image = image::RgbImage::from_raw(width, height, rgb)
         .ok_or_else(|| IpcError::internal("a headless frame does not match its size"))?;
-    let (max_width, max_height) = (options.max_width.unwrap_or(width), options.max_height.unwrap_or(height));
+    let (max_width, max_height) = (
+        options.max_width.unwrap_or(width),
+        options.max_height.unwrap_or(height),
+    );
     if width > max_width || height > max_height {
-        let scale = (f64::from(max_width) / f64::from(width)).min(f64::from(max_height) / f64::from(height));
+        let scale = (f64::from(max_width) / f64::from(width))
+            .min(f64::from(max_height) / f64::from(height));
         let scaled = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
         image = image::imageops::resize(
             &image,
@@ -508,7 +566,12 @@ pub fn encode_frame(frame: &HeadlessFrame, options: SnapshotOptions) -> Result<B
         ),
         SnapshotFormat::Jpeg { quality } => {
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality.clamp(1, 100))
-                .write_image(image.as_raw(), width, height, image::ExtendedColorType::Rgb8)
+                .write_image(
+                    image.as_raw(),
+                    width,
+                    height,
+                    image::ExtendedColorType::Rgb8,
+                )
         }
     };
     encoded.map_err(|error| IpcError::internal(format!("frame encoding failed: {error}")))?;
@@ -534,7 +597,10 @@ impl crate::remote::browser_backend::BrowserCommandExecutor for HeadlessCommandE
 
 #[cfg(feature = "desktop")]
 impl Shared {
-    async fn execute(&self, ctx: BrowserCommandContext) -> Result<BrowserCommandResult, RemoteBrowserError> {
+    async fn execute(
+        &self,
+        ctx: BrowserCommandContext,
+    ) -> Result<BrowserCommandResult, RemoteBrowserError> {
         use crate::browser::remote_input::{decode_action_result, decode_point_click_result};
         use crate::ipc::browser as page;
         let browser_id = ctx.browser_id.as_str();
@@ -546,14 +612,21 @@ impl Shared {
                 RemoteBrowserError::InvalidRequest(format!("{} requires params", ctx.command))
             })
         };
-        let done = |value: Option<serde_json::Value>| -> Result<BrowserCommandResult, RemoteBrowserError> {
-            Ok(BrowserCommandResult { success: true, value })
-        };
+        let done =
+            |value: Option<serde_json::Value>| -> Result<BrowserCommandResult, RemoteBrowserError> {
+                Ok(BrowserCommandResult {
+                    success: true,
+                    value,
+                })
+            };
         match ctx.command.as_str() {
             "navigate" => {
-                let url = params()?.get("url").and_then(|url| url.as_str()).ok_or_else(|| {
-                    RemoteBrowserError::InvalidRequest("missing url param".into())
-                })?;
+                let url = params()?
+                    .get("url")
+                    .and_then(|url| url.as_str())
+                    .ok_or_else(|| {
+                        RemoteBrowserError::InvalidRequest("missing url param".into())
+                    })?;
                 let url = self
                     .manager
                     .update_url_with_context(browser_id, url, BrowserSecurityContext::Remote)
@@ -575,35 +648,49 @@ impl Shared {
                 done(None)
             }
             "reload" => {
-                self.manager.begin_reload(browser_id).map_err(manager_error)?;
+                self.manager
+                    .begin_reload(browser_id)
+                    .map_err(manager_error)?;
                 self.engine.reload(tab)?;
                 done(None)
             }
             "snapshot" => {
-                if ctx.params.as_ref().and_then(|params| params.get("mode")).and_then(|mode| mode.as_str())
+                if ctx
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get("mode"))
+                    .and_then(|mode| mode.as_str())
                     == Some("text")
                 {
                     return Err(RemoteBrowserError::InvalidRequest(
                         "a headless tab serves the reference snapshot only, not text mode".into(),
                     ));
                 }
-                let result = self.engine.evaluate(tab, page::AUTOMATION_SNAPSHOT_SCRIPT).await?;
+                let result = self
+                    .engine
+                    .evaluate(tab, page::AUTOMATION_SNAPSHOT_SCRIPT)
+                    .await?;
                 page::remote_snapshot_result(&self.manager, browser_id, state.generation, &result)
             }
             "click" => {
                 let script = page::remote_click_script(&self.manager, browser_id, params()?)?;
                 let result = self.engine.evaluate(tab, &script).await?;
-                decode_point_click_result(&result).map_err(page::point_click_decode_error_to_remote)?;
+                decode_point_click_result(&result)
+                    .map_err(page::point_click_decode_error_to_remote)?;
                 done(Some(serde_json::json!({ "clicked": true })))
             }
             "fill" => {
-                let script = page::build_fill_script(Some(self.manager.as_ref()), browser_id, params()?)?;
+                let script =
+                    page::build_fill_script(Some(self.manager.as_ref()), browser_id, params()?)?;
                 let result = self.engine.evaluate(tab, &script).await?;
                 decode_action_result(&result).map_err(page::fill_decode_error_to_remote)?;
                 done(Some(serde_json::json!({ "filled": true })))
             }
             "keypress" => {
-                let key = params()?.get("key").and_then(|key| key.as_str()).unwrap_or("");
+                let key = params()?
+                    .get("key")
+                    .and_then(|key| key.as_str())
+                    .unwrap_or("");
                 let script = page::remote_keypress_script(key)
                     .map_err(|error| RemoteBrowserError::InvalidRequest(error.to_string()))?;
                 self.engine.evaluate(tab, &script).await?;
@@ -664,8 +751,17 @@ mod cef {
                 width: i32::try_from(width).unwrap_or(i32::MAX),
                 height: i32::try_from(height).unwrap_or(i32::MAX),
             };
-            cef_engine::open(&launch, HEADLESS_PROFILE_ID, sink, tab, rect, url, true, None)
-                .map_err(manager_error)
+            cef_engine::open(
+                &launch,
+                HEADLESS_PROFILE_ID,
+                sink,
+                tab,
+                rect,
+                url,
+                true,
+                None,
+            )
+            .map_err(manager_error)
         }
 
         fn close(&self, tab: &str) {
@@ -698,7 +794,9 @@ mod cef {
             script: &'a str,
         ) -> BoxFuture<'a, Result<String, RemoteBrowserError>> {
             Box::pin(async move {
-                crate::browser::agent::cef_backend::eval(tab, script).await.map_err(manager_error)
+                crate::browser::agent::cef_backend::eval(tab, script)
+                    .await
+                    .map_err(manager_error)
             })
         }
 
@@ -716,8 +814,12 @@ mod cef {
                 #[cfg(target_os = "windows")]
                 tokio::task::spawn_blocking(move || cef_engine::grant_sandbox_read(&dir))
                     .await
-                    .map_err(|error| InstallError::Io { detail: error.to_string() })?
-                    .map_err(|error| InstallError::Io { detail: error.to_string() })?;
+                    .map_err(|error| InstallError::Io {
+                        detail: error.to_string(),
+                    })?
+                    .map_err(|error| InstallError::Io {
+                        detail: error.to_string(),
+                    })?;
                 #[cfg(not(target_os = "windows"))]
                 let _ = dir;
                 Ok(())
@@ -732,9 +834,19 @@ mod cef {
         let tab_event = match event {
             Event::Address { tab, url } => HeadlessTabEvent::Address { tab, url },
             Event::Title { tab, title } => HeadlessTabEvent::Title { tab, title },
-            Event::Loading { tab, loading, can_go_back, can_go_forward, url } => {
-                HeadlessTabEvent::Loading { tab, loading, can_go_back, can_go_forward, url }
-            }
+            Event::Loading {
+                tab,
+                loading,
+                can_go_back,
+                can_go_forward,
+                url,
+            } => HeadlessTabEvent::Loading {
+                tab,
+                loading,
+                can_go_back,
+                can_go_forward,
+                url,
+            },
             Event::Closed { tab, .. } => HeadlessTabEvent::Closed { tab },
             // A restarting engine reloads its tabs; one that stays down closes them.
             Event::Crashed { .. } => return,
@@ -771,7 +883,11 @@ pub struct DaemonBrowserBackend {
 
 impl DaemonBrowserBackend {
     pub fn new(gui: Arc<dyn RemoteBrowserBackend>, headless: Arc<HeadlessBrowserBackend>) -> Self {
-        Self { gui, headless, headless_subscriptions: Mutex::new(Default::default()) }
+        Self {
+            gui,
+            headless,
+            headless_subscriptions: Mutex::new(Default::default()),
+        }
     }
 
     async fn gui_attached(&self) -> bool {
@@ -858,7 +974,11 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
         &'a self,
         browser_id: &'a str,
     ) -> BoxFuture<'a, Result<FrameStreamReceiver, RemoteBrowserError>> {
-        Box::pin(async move { self.route(browser_id).subscribe_shared_frames(browser_id).await })
+        Box::pin(async move {
+            self.route(browser_id)
+                .subscribe_shared_frames(browser_id)
+                .await
+        })
     }
 
     fn subscribe_viewer<'a>(
@@ -869,7 +989,15 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
         options: Option<BrowserSubscribeOptions>,
     ) -> BoxFuture<
         'a,
-        Result<(String, u32, BrowserSubscribeOptions, BrowserSubscribeIdentity), RemoteBrowserError>,
+        Result<
+            (
+                String,
+                u32,
+                BrowserSubscribeOptions,
+                BrowserSubscribeIdentity,
+            ),
+            RemoteBrowserError,
+        >,
     > {
         Box::pin(async move {
             let subscribed = self
@@ -877,7 +1005,9 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
                 .subscribe_viewer(browser_id, device_id, viewer_instance_id, options)
                 .await?;
             if is_headless_browser_id(browser_id) {
-                self.headless_subscriptions.lock().insert(subscribed.0.clone());
+                self.headless_subscriptions
+                    .lock()
+                    .insert(subscribed.0.clone());
             }
             Ok(subscribed)
         })
@@ -893,7 +1023,13 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
     ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
         Box::pin(async move {
             self.route(browser_id)
-                .claim_driver(browser_id, device_id, connection_id, subscription_id, lease_epoch)
+                .claim_driver(
+                    browser_id,
+                    device_id,
+                    connection_id,
+                    subscription_id,
+                    lease_epoch,
+                )
                 .await
         })
     }
@@ -931,7 +1067,9 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
     ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
         Box::pin(async move {
             self.headless_subscriptions.lock().remove(subscription_id);
-            self.route(browser_id).unsubscribe_viewer(browser_id, subscription_id).await
+            self.route(browser_id)
+                .unsubscribe_viewer(browser_id, subscription_id)
+                .await
         })
     }
 
@@ -948,8 +1086,8 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
 }
 
 #[cfg(test)]
-#[path = "headless_browser_backend_tests.rs"]
-mod tests;
-#[cfg(test)]
 #[path = "headless_browser_route_tests.rs"]
 mod route_tests;
+#[cfg(test)]
+#[path = "headless_browser_backend_tests.rs"]
+mod tests;

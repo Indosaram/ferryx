@@ -9650,7 +9650,12 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                     let result = eval_webview(webview, AUTOMATION_SNAPSHOT_SCRIPT.to_string())
                         .await
                         .map_err(|e| RemoteBrowserError::ExecutionFailed(e.to_string()))?;
-                    remote_snapshot_result(&self.manager, &ctx.browser_id, state.generation, &result)
+                    remote_snapshot_result(
+                        &self.manager,
+                        &ctx.browser_id,
+                        state.generation,
+                        &result,
+                    )
                 }
                 "getState" => {
                     let state = self
@@ -9710,12 +9715,12 @@ pub(crate) fn remote_click_script(
 ) -> Result<String, crate::remote::browser_backend::RemoteBrowserError> {
     use crate::remote::browser_backend::RemoteBrowserError;
     // R5-10, R6-6: Point-click viewport revision recheck at execution time (mismatch => BROWSER_STALE_FRAME)
-    let (_, _, current_vp_rev) = manager
-        .get_geometry(browser_id)
-        .unwrap_or((None, 1.0, 1));
+    let (_, _, current_vp_rev) = manager.get_geometry(browser_id).unwrap_or((None, 1.0, 1));
     if let Some(expected_vp) = expected_viewport_revision(p)? {
         if expected_vp != current_vp_rev {
-            return Err(RemoteBrowserError::StaleFrame("viewport revision changed since frame capture".into()));
+            return Err(RemoteBrowserError::StaleFrame(
+                "viewport revision changed since frame capture".into(),
+            ));
         }
     }
 
@@ -9743,9 +9748,7 @@ pub(crate) fn remote_click_script(
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| {
-                RemoteBrowserError::InvalidRequest(
-                    "remote click requires snapshotId".into(),
-                )
+                RemoteBrowserError::InvalidRequest("remote click requires snapshotId".into())
             })?;
         let map_rev = p
             .get("mapRevision")
@@ -9755,16 +9758,12 @@ pub(crate) fn remote_click_script(
                     .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
             })
             .ok_or_else(|| {
-                RemoteBrowserError::InvalidRequest(
-                    "remote click requires mapRevision".into(),
-                )
+                RemoteBrowserError::InvalidRequest("remote click requires mapRevision".into())
             })?;
         let selector = manager
             .verify_remote_target(browser_id, snap_id, map_rev, ref_str)
             .map_err(|e| {
-                RemoteBrowserError::TargetNotFound(format!(
-                    "target resolution failed: {e}"
-                ))
+                RemoteBrowserError::TargetNotFound(format!("target resolution failed: {e}"))
             })?;
         let sel_json = serde_json::to_string(&selector).unwrap_or_default();
         crate::browser::remote_input::build_selector_click_script(&sel_json)
@@ -9790,9 +9789,7 @@ pub(crate) fn remote_click_script(
                 height: c.get("height").and_then(|n| n.as_f64()).unwrap_or(768.0),
             }
         } else {
-            let (bounds, _, _) = manager
-                .get_geometry(browser_id)
-                .unwrap_or((None, 1.0, 1));
+            let (bounds, _, _) = manager.get_geometry(browser_id).unwrap_or((None, 1.0, 1));
             bounds.unwrap_or(LogicalRect {
                 x: 0.0,
                 y: 0.0,
@@ -9800,10 +9797,9 @@ pub(crate) fn remote_click_script(
                 height: 768.0,
             })
         };
-        let pt = crate::browser::remote_input::map_point_mainframe(
-            u, v, &rect, false, false, false,
-        )
-        .map_err(|e| RemoteBrowserError::InvalidRequest(e.to_string()))?;
+        let pt =
+            crate::browser::remote_input::map_point_mainframe(u, v, &rect, false, false, false)
+                .map_err(|e| RemoteBrowserError::InvalidRequest(e.to_string()))?;
         crate::browser::remote_input::build_point_click_script(pt.x, pt.y)
     } else {
         return Err(RemoteBrowserError::TargetNotFound(
@@ -9827,16 +9823,12 @@ pub(crate) fn remote_snapshot_result(
 > {
     use crate::remote::browser_backend::{BrowserCommandResult, RemoteBrowserError};
     let snapshot_json: String = serde_json::from_str(result).map_err(|error| {
-        RemoteBrowserError::ExecutionFailed(format!(
-            "invalid snapshot callback result: {error}"
-        ))
+        RemoteBrowserError::ExecutionFailed(format!("invalid snapshot callback result: {error}"))
     })?;
-    let snapshot: AutomationSnapshotResult = serde_json::from_str(&snapshot_json)
-        .map_err(|error| {
-        RemoteBrowserError::ExecutionFailed(format!(
-            "invalid snapshot response: {error}"
-        ))
-    })?;
+    let snapshot: AutomationSnapshotResult =
+        serde_json::from_str(&snapshot_json).map_err(|error| {
+            RemoteBrowserError::ExecutionFailed(format!("invalid snapshot response: {error}"))
+        })?;
     let targets = snapshot
         .elements
         .iter()

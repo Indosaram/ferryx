@@ -5,8 +5,8 @@ use crate::remote::auth::DevicePermission;
 use crate::remote::server::create_remote_router;
 use crate::remote::state::RemoteGatewayState;
 use crate::terminal::TerminalService;
-use axum::http::StatusCode;
 use crate::worktree::WorkspaceRegistry;
+use axum::http::StatusCode;
 
 struct Gateway {
     state: Arc<RemoteGatewayState>,
@@ -25,7 +25,10 @@ impl Drop for Gateway {
 
 impl Gateway {
     async fn start(engine: Option<Arc<FakeEngine>>) -> Self {
-        let state = RemoteGatewayState::new(Arc::new(TerminalService::default()), WorkspaceRegistry::new());
+        let state = RemoteGatewayState::new(
+            Arc::new(TerminalService::default()),
+            WorkspaceRegistry::new(),
+        );
         let state = Arc::new(match engine {
             Some(engine) => state.with_headless_browser(HeadlessBrowserBackend::new(engine)),
             None => state,
@@ -42,12 +45,21 @@ impl Gateway {
                 .await;
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        Self { state, base, client, stop: Some(stop) }
+        Self {
+            state,
+            base,
+            client,
+            stop: Some(stop),
+        }
     }
 
     fn token(&self, permission: DevicePermission) -> String {
         let pin = self.state.auth_manager.create_pairing_code(permission);
-        self.state.auth_manager.exchange_pairing_code(&pin, "headless-test").unwrap().0
+        self.state
+            .auth_manager
+            .exchange_pairing_code(&pin, "headless-test")
+            .unwrap()
+            .0
     }
 
     async fn open(&self, token: Option<&str>, url: &str) -> (StatusCode, String) {
@@ -59,7 +71,10 @@ impl Gateway {
             request = request.bearer_auth(token);
         }
         let response = request.send().await.unwrap();
-        (StatusCode::from_u16(response.status().as_u16()).unwrap(), response.text().await.unwrap())
+        (
+            StatusCode::from_u16(response.status().as_u16()).unwrap(),
+            response.text().await.unwrap(),
+        )
     }
 
     async fn list(&self, token: &str) -> Vec<serde_json::Value> {
@@ -82,14 +97,20 @@ impl Gateway {
             .send()
             .await
             .unwrap();
-        (StatusCode::from_u16(response.status().as_u16()).unwrap(), response.text().await.unwrap())
+        (
+            StatusCode::from_u16(response.status().as_u16()).unwrap(),
+            response.text().await.unwrap(),
+        )
     }
 }
 
 #[tokio::test]
 async fn opening_a_headless_tab_needs_a_control_device() {
     let gateway = Gateway::start(Some(FakeEngine::ready())).await;
-    assert_eq!(gateway.open(None, "https://example.com").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        gateway.open(None, "https://example.com").await.0,
+        StatusCode::UNAUTHORIZED
+    );
     let viewer = gateway.token(DevicePermission::View);
     let (status, body) = gateway.open(Some(&viewer), "https://example.com").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -130,7 +151,10 @@ async fn a_headless_tab_is_shared_without_a_desktop_and_holds_the_lease_while_op
 
     let closed = gateway
         .client
-        .delete(format!("{}/api/v1/browser/sessions/{browser_id}", gateway.base))
+        .delete(format!(
+            "{}/api/v1/browser/sessions/{browser_id}",
+            gateway.base
+        ))
         .bearer_auth(&control)
         .send()
         .await
@@ -142,8 +166,9 @@ async fn a_headless_tab_is_shared_without_a_desktop_and_holds_the_lease_while_op
 
 #[tokio::test]
 async fn a_missing_engine_is_refused_until_the_explicit_install_finishes() {
-    let engine =
-        FakeEngine::with_readiness(Err(RemoteBrowserError::EngineNotInstalled { installable: true }));
+    let engine = FakeEngine::with_readiness(Err(RemoteBrowserError::EngineNotInstalled {
+        installable: true,
+    }));
     let gateway = Gateway::start(Some(engine.clone())).await;
     let control = gateway.token(DevicePermission::Control);
     let (status, body) = gateway.open(Some(&control), "https://example.com").await;
@@ -173,7 +198,10 @@ async fn a_missing_engine_is_refused_until_the_explicit_install_finishes() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let (status, body) = gateway.install(&control).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["started"], false);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["started"],
+        false
+    );
 }
 
 #[tokio::test]
@@ -186,8 +214,14 @@ async fn an_engine_that_cannot_paint_off_screen_is_a_typed_refusal() {
     let control = gateway.token(DevicePermission::Control);
     let (status, body) = gateway.open(Some(&control), "https://example.com").await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert!(body.starts_with("BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED:"), "{body}");
-    assert!(body.contains("requires engine >= 156.2.0-ferryx.3"), "{body}");
+    assert!(
+        body.starts_with("BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED:"),
+        "{body}"
+    );
+    assert!(
+        body.contains("requires engine >= 156.2.0-ferryx.3"),
+        "{body}"
+    );
     let (status, body) = gateway.install(&control).await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
     assert!(engine.opened.lock().is_empty());

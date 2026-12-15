@@ -36,7 +36,12 @@ impl FakeEngine {
     }
 
     fn last_tab(&self) -> String {
-        self.opened.lock().last().expect("a tab was opened").0.clone()
+        self.opened
+            .lock()
+            .last()
+            .expect("a tab was opened")
+            .0
+            .clone()
     }
 }
 
@@ -52,7 +57,9 @@ impl HeadlessEngine for FakeEngine {
         viewport: (u32, u32),
         events: TabEvents,
     ) -> Result<(), RemoteBrowserError> {
-        self.opened.lock().push((tab.to_string(), url.to_string(), viewport));
+        self.opened
+            .lock()
+            .push((tab.to_string(), url.to_string(), viewport));
         self.events.lock().get_or_insert(events);
         Ok(())
     }
@@ -109,7 +116,10 @@ fn scope() -> DesktopScope {
 
 #[test]
 fn linux_serves_headless_tabs_with_the_published_engine() {
-    assert_eq!(engine_readiness("linux", true, Some("156.2.0-ferryx.2")), Ok(()));
+    assert_eq!(
+        engine_readiness("linux", true, Some("156.2.0-ferryx.2")),
+        Ok(())
+    );
     assert_eq!(
         engine_readiness("linux", true, None),
         Err(RemoteBrowserError::EngineNotInstalled { installable: true })
@@ -134,7 +144,11 @@ fn macos_and_windows_refuse_an_engine_that_cannot_paint_off_screen() {
             }),
             "{os}"
         );
-        assert_eq!(engine_readiness(os, true, Some("156.2.0-ferryx.3")), Ok(()), "{os}");
+        assert_eq!(
+            engine_readiness(os, true, Some("156.2.0-ferryx.3")),
+            Ok(()),
+            "{os}"
+        );
     }
     // The published engine cannot serve the tab there, so no install is offered either.
     if !engine_install::version_supports_offscreen("macos", engine_install::ENGINE_VERSION) {
@@ -167,8 +181,13 @@ fn the_refusals_carry_their_typed_codes() {
         required: "156.2.0-ferryx.3".into(),
     };
     let (code, retryable, _) = map_remote_browser_error(&unsupported);
-    assert_eq!((code, retryable), ("BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED", false));
-    assert!(unsupported.to_string().contains("requires engine >= 156.2.0-ferryx.3"));
+    assert_eq!(
+        (code, retryable),
+        ("BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED", false)
+    );
+    assert!(unsupported
+        .to_string()
+        .contains("requires engine >= 156.2.0-ferryx.3"));
 }
 
 #[test]
@@ -177,8 +196,14 @@ fn headless_tabs_use_a_profile_no_desktop_tab_uses() {
     let dir = headless_profile_dir(root);
     assert_eq!(dir, root.join("browser-profiles").join("remote-headless"));
     for desktop_profile in ["default", "private", "work"] {
-        assert_ne!(dir, crate::browser::data_paths::cef_profile_dir(root, desktop_profile));
-        assert_ne!(dir, crate::browser::data_paths::named_profile_dir(root, desktop_profile));
+        assert_ne!(
+            dir,
+            crate::browser::data_paths::cef_profile_dir(root, desktop_profile)
+        );
+        assert_ne!(
+            dir,
+            crate::browser::data_paths::named_profile_dir(root, desktop_profile)
+        );
     }
 }
 
@@ -188,11 +213,20 @@ async fn a_remote_url_policy_refusal_opens_no_tab() {
     let backend = HeadlessBrowserBackend::new(engine.clone());
     let lease = ActivityLease::new();
     for url in ["file:///etc/passwd", "javascript:alert(1)"] {
-        let refused = backend.open_tab(&scope(), url, DEFAULT_VIEWPORT, lease.attach()).await;
-        assert!(matches!(refused, Err(RemoteBrowserError::SchemeDenied(_))), "{url}: {refused:?}");
+        let refused = backend
+            .open_tab(&scope(), url, DEFAULT_VIEWPORT, lease.attach())
+            .await;
+        assert!(
+            matches!(refused, Err(RemoteBrowserError::SchemeDenied(_))),
+            "{url}: {refused:?}"
+        );
     }
     assert!(engine.opened.lock().is_empty());
-    assert_eq!(lease.sockets(), 0, "a refused tab must not keep the host awake");
+    assert_eq!(
+        lease.sockets(),
+        0,
+        "a refused tab must not keep the host awake"
+    );
 }
 
 #[tokio::test]
@@ -207,11 +241,22 @@ async fn a_missing_or_unfit_engine_is_refused_before_any_tab_opens() {
         let engine = FakeEngine::with_readiness(Err(refusal.clone()));
         let backend = HeadlessBrowserBackend::new(engine.clone());
         let lease = ActivityLease::new();
-        let opened =
-            backend.open_tab(&scope(), "https://example.com", DEFAULT_VIEWPORT, lease.attach()).await;
+        let opened = backend
+            .open_tab(
+                &scope(),
+                "https://example.com",
+                DEFAULT_VIEWPORT,
+                lease.attach(),
+            )
+            .await;
         assert_eq!(opened, Err(refusal));
         assert!(engine.opened.lock().is_empty());
-        assert!(backend.service().list_sessions(&scope()).await.unwrap().is_empty());
+        assert!(backend
+            .service()
+            .list_sessions(&scope())
+            .await
+            .unwrap()
+            .is_empty());
         assert_eq!(lease.sockets(), 0);
     }
 }
@@ -231,14 +276,28 @@ async fn a_live_headless_tab_holds_the_awake_lease_until_it_closes() {
     assert_eq!(url, "https://example.com/");
     assert_eq!(viewport, (MIN_VIEWPORT_SIDE, MAX_CAPTURE_EDGE));
     let listed = backend.service().list_sessions(&scope()).await.unwrap();
-    assert_eq!(listed.iter().map(|s| s.browser_id.as_str()).collect::<Vec<_>>(), [opened.browser_id.as_str()]);
+    assert_eq!(
+        listed
+            .iter()
+            .map(|s| s.browser_id.as_str())
+            .collect::<Vec<_>>(),
+        [opened.browser_id.as_str()]
+    );
 
     backend.close_tab(&opened.browser_id).expect("tab closes");
     assert_eq!(lease.sockets(), 0);
     assert_eq!(engine.closed.lock().len(), 1);
-    assert!(backend.service().list_sessions(&scope()).await.unwrap().is_empty());
+    assert!(backend
+        .service()
+        .list_sessions(&scope())
+        .await
+        .unwrap()
+        .is_empty());
     let closed_again = backend.close_tab(&opened.browser_id);
-    assert_eq!(closed_again, Err(RemoteBrowserError::NotFound(opened.browser_id.clone())));
+    assert_eq!(
+        closed_again,
+        Err(RemoteBrowserError::NotFound(opened.browser_id.clone()))
+    );
 }
 
 #[tokio::test]
@@ -247,18 +306,33 @@ async fn an_engine_close_ends_the_tab_and_its_lease() {
     let backend = HeadlessBrowserBackend::new(engine.clone());
     let lease = ActivityLease::new();
     let opened = backend
-        .open_tab(&scope(), "https://example.com", DEFAULT_VIEWPORT, lease.attach())
+        .open_tab(
+            &scope(),
+            "https://example.com",
+            DEFAULT_VIEWPORT,
+            lease.attach(),
+        )
         .await
         .unwrap();
     let tab = engine.last_tab();
-    engine.emit(HeadlessTabEvent::Address { tab: tab.clone(), url: "https://example.org/".into() });
-    let state = backend.service().get_state(&opened.browser_id, &scope()).await.unwrap();
+    engine.emit(HeadlessTabEvent::Address {
+        tab: tab.clone(),
+        url: "https://example.org/".into(),
+    });
+    let state = backend
+        .service()
+        .get_state(&opened.browser_id, &scope())
+        .await
+        .unwrap();
     assert_eq!(state.url.as_deref(), Some("https://example.org/"));
 
     engine.emit(HeadlessTabEvent::Closed { tab });
     assert_eq!(lease.sockets(), 0);
     assert!(matches!(
-        backend.service().get_state(&opened.browser_id, &scope()).await,
+        backend
+            .service()
+            .get_state(&opened.browser_id, &scope())
+            .await,
         Err(RemoteBrowserError::NotFound(_))
     ));
 }
@@ -269,7 +343,12 @@ async fn a_read_command_runs_without_a_lease_and_a_mutation_needs_its_fences() {
     let backend = HeadlessBrowserBackend::new(engine.clone());
     let lease = ActivityLease::new();
     let opened = backend
-        .open_tab(&scope(), "https://example.com", DEFAULT_VIEWPORT, lease.attach())
+        .open_tab(
+            &scope(),
+            "https://example.com",
+            DEFAULT_VIEWPORT,
+            lease.attach(),
+        )
         .await
         .unwrap();
     let command = |name: &str| BrowserCommandContext {
@@ -283,7 +362,11 @@ async fn a_read_command_runs_without_a_lease_and_a_mutation_needs_its_fences() {
         device_id: None,
         connection_id: None,
     };
-    let state = backend.service().execute_command(command("getState")).await.unwrap();
+    let state = backend
+        .service()
+        .execute_command(command("getState"))
+        .await
+        .unwrap();
     assert_eq!(state.value.unwrap()["url"], "https://example.com/");
     assert!(matches!(
         backend.service().execute_command(command("navigate")).await,
@@ -294,7 +377,11 @@ async fn a_read_command_runs_without_a_lease_and_a_mutation_needs_its_fences() {
 #[test]
 fn a_frame_is_encoded_as_negotiated_and_scaled_to_fit() {
     // 2x1 BGRA: one red pixel, one blue pixel.
-    let frame = HeadlessFrame { width: 2, height: 1, bgra: vec![0, 0, 255, 255, 255, 0, 0, 255] };
+    let frame = HeadlessFrame {
+        width: 2,
+        height: 1,
+        bgra: vec![0, 0, 255, 255, 255, 0, 0, 255],
+    };
     let png = encode_frame(&frame, SnapshotOptions::png()).unwrap();
     assert_eq!((png.width, png.height), (2, 1));
     let decoded = image::load_from_memory(&png.bytes).unwrap().to_rgb8();
@@ -303,29 +390,51 @@ fn a_frame_is_encoded_as_negotiated_and_scaled_to_fit() {
 
     let scaled = encode_frame(
         &frame,
-        SnapshotOptions { format: SnapshotFormat::Jpeg { quality: 80 }, max_width: Some(1), max_height: None },
+        SnapshotOptions {
+            format: SnapshotFormat::Jpeg { quality: 80 },
+            max_width: Some(1),
+            max_height: None,
+        },
     )
     .unwrap();
     assert_eq!((scaled.width, scaled.height), (1, 1));
     assert!(scaled.bytes.starts_with(&[0xFF, 0xD8]));
 
-    let torn = HeadlessFrame { width: 2, height: 2, bgra: vec![0; 8] };
+    let torn = HeadlessFrame {
+        width: 2,
+        height: 2,
+        bgra: vec![0; 8],
+    };
     assert!(encode_frame(&torn, SnapshotOptions::png()).is_err());
 }
 
 #[tokio::test]
 async fn a_viewer_frame_comes_from_the_tabs_off_screen_copy() {
     let engine = FakeEngine::ready();
-    let source = HeadlessFrameSource { engine: engine.clone() };
-    assert!(source.capture_snapshot("browser-x", SnapshotOptions::png()).await.is_err());
-    *engine.frame.lock() = Some(HeadlessFrame { width: 4, height: 2, bgra: vec![128; 32] });
-    let snapshot = source.capture_snapshot("browser-x", SnapshotOptions::png()).await.unwrap();
+    let source = HeadlessFrameSource {
+        engine: engine.clone(),
+    };
+    assert!(source
+        .capture_snapshot("browser-x", SnapshotOptions::png())
+        .await
+        .is_err());
+    *engine.frame.lock() = Some(HeadlessFrame {
+        width: 4,
+        height: 2,
+        bgra: vec![128; 32],
+    });
+    let snapshot = source
+        .capture_snapshot("browser-x", SnapshotOptions::png())
+        .await
+        .unwrap();
     assert_eq!((snapshot.width, snapshot.height), (4, 2));
 }
 
 #[tokio::test]
 async fn an_install_reports_progress_and_a_second_one_is_busy() {
-    let engine = FakeEngine::with_readiness(Err(RemoteBrowserError::EngineNotInstalled { installable: true }));
+    let engine = FakeEngine::with_readiness(Err(RemoteBrowserError::EngineNotInstalled {
+        installable: true,
+    }));
     let (release, gate) = tokio::sync::oneshot::channel();
     *engine.install_gate.lock() = Some(gate);
     let backend = HeadlessBrowserBackend::new(engine.clone());
@@ -343,7 +452,10 @@ async fn an_install_reports_progress_and_a_second_one_is_busy() {
         .unwrap();
     assert_eq!(progress.recv().await, Some((50, 100)));
     assert!(matches!(
-        backend.start_install(Box::new(|_: u64, _: u64| {}), Box::new(|_: Result<(), InstallError>| {})),
+        backend.start_install(
+            Box::new(|_: u64, _: u64| {}),
+            Box::new(|_: Result<(), InstallError>| {})
+        ),
         Err(InstallError::Busy)
     ));
     release.send(()).unwrap();
@@ -396,7 +508,10 @@ impl RemoteBrowserBackend for FakeDesktop {
         _ctx: BrowserCommandContext,
     ) -> BoxFuture<'_, Result<BrowserCommandResult, RemoteBrowserError>> {
         Box::pin(async move {
-            Ok(BrowserCommandResult { success: true, value: Some(serde_json::json!({ "from": "desktop" })) })
+            Ok(BrowserCommandResult {
+                success: true,
+                value: Some(serde_json::json!({ "from": "desktop" })),
+            })
         })
     }
 
@@ -420,7 +535,12 @@ async fn the_daemon_serves_the_desktop_browser_while_attached_and_headless_tabs_
     let headless = HeadlessBrowserBackend::new(engine.clone());
     let lease = ActivityLease::new();
     let tab = headless
-        .open_tab(&scope(), "https://example.com", DEFAULT_VIEWPORT, lease.attach())
+        .open_tab(
+            &scope(),
+            "https://example.com",
+            DEFAULT_VIEWPORT,
+            lease.attach(),
+        )
         .await
         .unwrap();
     let get_state = |browser_id: &str| BrowserCommandContext {
@@ -435,24 +555,53 @@ async fn the_daemon_serves_the_desktop_browser_while_attached_and_headless_tabs_
         connection_id: None,
     };
 
-    let attached = DaemonBrowserBackend::new(Arc::new(FakeDesktop { available: true }), Arc::clone(&headless));
-    assert_eq!(attached.capabilities().await.max_edge, 1024, "the desktop app's browser is served");
-    let listed: Vec<_> =
-        attached.list_sessions(&scope()).await.unwrap().into_iter().map(|s| s.browser_id).collect();
+    let attached = DaemonBrowserBackend::new(
+        Arc::new(FakeDesktop { available: true }),
+        Arc::clone(&headless),
+    );
+    assert_eq!(
+        attached.capabilities().await.max_edge,
+        1024,
+        "the desktop app's browser is served"
+    );
+    let listed: Vec<_> = attached
+        .list_sessions(&scope())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.browser_id)
+        .collect();
     assert_eq!(listed, ["gui-1".to_string(), tab.browser_id.clone()]);
     let desktop = attached.execute_command(get_state("gui-1")).await.unwrap();
     assert_eq!(desktop.value.unwrap()["from"], "desktop");
-    let own = attached.execute_command(get_state(&tab.browser_id)).await.unwrap();
+    let own = attached
+        .execute_command(get_state(&tab.browser_id))
+        .await
+        .unwrap();
     assert_eq!(own.value.unwrap()["browserId"], tab.browser_id.as_str());
 
-    let detached = DaemonBrowserBackend::new(Arc::new(FakeDesktop { available: false }), Arc::clone(&headless));
+    let detached = DaemonBrowserBackend::new(
+        Arc::new(FakeDesktop { available: false }),
+        Arc::clone(&headless),
+    );
     let capabilities = detached.capabilities().await;
     assert!(capabilities.browser_available);
-    assert_eq!(capabilities.max_edge, MAX_CAPTURE_EDGE, "the headless browser is served");
-    let listed: Vec<_> =
-        detached.list_sessions(&scope()).await.unwrap().into_iter().map(|s| s.browser_id).collect();
+    assert_eq!(
+        capabilities.max_edge, MAX_CAPTURE_EDGE,
+        "the headless browser is served"
+    );
+    let listed: Vec<_> = detached
+        .list_sessions(&scope())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.browser_id)
+        .collect();
     assert_eq!(listed, [tab.browser_id.clone()]);
-    assert!(detached.execute_command(get_state(&tab.browser_id)).await.is_ok());
+    assert!(detached
+        .execute_command(get_state(&tab.browser_id))
+        .await
+        .is_ok());
 }
 
 #[tokio::test]

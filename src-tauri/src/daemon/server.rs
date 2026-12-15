@@ -6025,7 +6025,9 @@ impl DaemonServer {
         ))]
         let remote_state = match crate::browser::data_paths::process_data_root() {
             Some(data_root) => remote_state.with_headless_browser(
-                crate::remote::headless_browser_backend::HeadlessBrowserBackend::with_cef(data_root),
+                crate::remote::headless_browser_backend::HeadlessBrowserBackend::with_cef(
+                    data_root,
+                ),
             ),
             None => {
                 tracing::warn!("no app data directory: the daemon serves no headless browser");
