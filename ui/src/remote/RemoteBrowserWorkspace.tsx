@@ -538,7 +538,14 @@ type NewTabPhase =
   | { kind: "form"; error: Error | null }
   | { kind: "opening" }
   | { kind: "needsInstall" }
-  | { kind: "installing"; receivedBytes: number | null; totalBytes: number | null; joined: boolean }
+  | {
+      kind: "installing";
+      receivedBytes: number | null;
+      totalBytes: number | null;
+      joined: boolean;
+      /** The host has answered the install request (or this phone only follows another's). */
+      answered: boolean;
+    }
   | { kind: "installFailed"; reason: string | null; message: string }
   | { kind: "offscreenUnsupported" };
 
@@ -647,6 +654,7 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
               receivedBytes: update.receivedBytes,
               totalBytes: update.totalBytes,
               joined: current.kind === "installing" ? current.joined : true,
+              answered: current.kind === "installing" ? current.answered : true,
             });
           }
           return;
@@ -660,8 +668,9 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
 
   // The events socket is only one way to hear the outcome: it can drop, and an older host or a
   // relay path may never carry it. While the card waits, the host's install state is read on a
-  // bounded interval too, so the card always moves on.
-  const installing = phase.kind === "installing";
+  // bounded interval too, so the card always moves on. Reads start once the install request has
+  // been answered, so a read never races the request that starts the install.
+  const installing = phase.kind === "installing" && phase.answered;
   useEffect(() => {
     if (!installing) return;
     let cancelled = false;
@@ -692,19 +701,27 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
   }, [installing, request, finishInstall, setPhase]);
 
   const install = useCallback(async () => {
-    const starting: NewTabPhase = { kind: "installing", receivedBytes: null, totalBytes: null, joined: false };
+    const starting: NewTabPhase = {
+      kind: "installing",
+      receivedBytes: null,
+      totalBytes: null,
+      joined: false,
+      answered: false,
+    };
     setPhase(starting);
     try {
       const answer = await installBrowserEngine(request);
       // The finished event can arrive before this answer; it has already moved the card on.
-      if (phaseRef.current.kind !== "installing") return;
+      const current = phaseRef.current;
+      if (current.kind !== "installing") return;
       if (answer.installed) finishInstall();
+      else setPhase({ ...current, answered: true });
     } catch (err) {
       if (phaseRef.current.kind !== "installing") return;
       const code = routeCode(err);
       if (code === "BROWSER_ENGINE_INSTALL_BUSY") {
         const current = phaseRef.current;
-        if (current.kind === "installing") setPhase({ ...current, joined: true });
+        if (current.kind === "installing") setPhase({ ...current, joined: true, answered: true });
       } else if (code === "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED") {
         setPhase({ kind: "offscreenUnsupported" });
       } else if (code === "BROWSER_ENGINE_NOT_INSTALLED") {

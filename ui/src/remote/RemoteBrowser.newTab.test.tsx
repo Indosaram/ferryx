@@ -251,6 +251,24 @@ describe("RemoteBrowserNewTab", () => {
     expect(onOpened).toHaveBeenCalledWith(OPENED);
   });
 
+  it("reads no install status until the host has answered a slow install request", async () => {
+    const host = fakeHost();
+    renderNewTab(host);
+    await reachInstallCard(host);
+    vi.useFakeTimers();
+
+    const installSent = host.nextCall(1);
+    fireEvent.click(screen.getByTestId("remote-browser-engine-install-btn"));
+    const install = await installSent;
+    await act(() => vi.advanceTimersByTimeAsync(INSTALL_STATUS_POLL_MS * 3));
+    expect(host.calls.map((call) => call.path)).toEqual(["/api/v1/browser/sessions", "/api/v1/browser/engine/install"]);
+
+    await answer(install, json(202, { installed: false, started: true }));
+    const statusSent = host.nextCall(2);
+    await act(() => vi.advanceTimersByTimeAsync(INSTALL_STATUS_POLL_MS));
+    expect((await statusSent).path).toBe("/api/v1/browser/engine");
+  });
+
   it("shows a failed install the host reports when its event never arrived", async () => {
     const host = fakeHost();
     renderNewTab(host);

@@ -2421,11 +2421,17 @@ impl RemoteGatewayState {
     /// (`{event, payload}`), and the machine event domain (`{type, payload}`) that Machine-scope
     /// sockets read, which never see `event_tx` (an account phone over the relay is one).
     pub fn emit_remote_event(&self, event: &str, payload: serde_json::Value) {
+        self.emit_machine_event(event, payload.clone());
+        self.emit_desktop_event(event, payload);
+    }
+
+    /// An event on the machine event domain only. Its replay ring and fleet watchers are shared
+    /// by every machine event, so a frequent event (download progress) goes here only now and then.
+    pub fn emit_machine_event(&self, event: &str, payload: serde_json::Value) {
         if let Some(services) = &self.machine_services {
             let machine_events = &services.workspaces.machine_events;
-            machine_events.publish(event, None, None, payload.clone());
+            machine_events.publish(event, None, None, payload);
         }
-        self.emit_desktop_event(event, payload);
     }
 
     fn emit_active_selection_changed(&self, payload: serde_json::Value) {

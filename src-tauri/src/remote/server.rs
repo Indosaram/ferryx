@@ -8553,6 +8553,35 @@ async fn headless_browser_engine_status(
     .into_response())
 }
 
+/// Which tenth (0-10) of the download `received` of `total` bytes has reached; 0 while the total
+/// is unknown.
+fn install_progress_tenth(received: u64, total: u64) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    (u128::from(received.min(total)) * 10 / u128::from(total)) as u64
+}
+
+#[cfg(test)]
+mod install_progress_tests {
+    use super::install_progress_tenth;
+
+    #[test]
+    fn a_download_reaches_the_machine_events_at_most_eleven_times() {
+        let total = 1_000_000;
+        let mut published = Vec::new();
+        for received in (0..=total).step_by(997).chain([total]) {
+            let tenth = install_progress_tenth(received, total);
+            if published.last() != Some(&tenth) {
+                published.push(tenth);
+            }
+        }
+        assert_eq!(published, (0..=10).collect::<Vec<_>>());
+        assert_eq!(install_progress_tenth(5, 0), 0);
+        assert_eq!(install_progress_tenth(u64::MAX, u64::MAX), 10);
+    }
+}
+
 /// Installs the published engine, only when asked: opening a tab never downloads it.
 /// Progress and the outcome arrive on the events socket, both the mirror's and the machine one.
 async fn install_headless_browser_engine(
@@ -8574,12 +8603,19 @@ async fn install_headless_browser_engine(
     }
     let progress_state = Arc::clone(&state);
     let finished_state = Arc::clone(&state);
+    // The mirror hears every progress report; the machine domain, whose replay ring and fleet
+    // watchers every machine event shares, only the first and each further tenth. A phone polls
+    // the install status between them.
+    let mut published_tenth = None;
     let started = headless.start_install(
         Box::new(move |received: u64, total: u64| {
-            progress_state.emit_remote_event(
-                ENGINE_INSTALL_PROGRESS_EVENT,
-                serde_json::json!({ "receivedBytes": received, "totalBytes": total }),
-            );
+            let payload = serde_json::json!({ "receivedBytes": received, "totalBytes": total });
+            let tenth = install_progress_tenth(received, total);
+            if published_tenth != Some(tenth) {
+                published_tenth = Some(tenth);
+                progress_state.emit_machine_event(ENGINE_INSTALL_PROGRESS_EVENT, payload.clone());
+            }
+            progress_state.emit_desktop_event(ENGINE_INSTALL_PROGRESS_EVENT, payload);
         }),
         Box::new(
             move |result: Result<(), crate::browser::engine_install::InstallError>| {

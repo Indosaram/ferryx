@@ -3366,6 +3366,24 @@ fn device_token_unconfirmed(status: StatusCode) -> Response {
     .into_response()
 }
 
+/// `GET /host/{machine}/api/v1/browser/engine`, the headless engine's install status: forwarded
+/// like any other HTTP route. Its own route, because `browser/{browser_id}` is the screencast
+/// socket and would otherwise take `engine` as a browser id and demand a WebSocket upgrade.
+async fn host_browser_engine_handler(
+    state: State<RelayState>,
+    AxumPath(machine): AxumPath<String>,
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+    request: Request<Body>,
+) -> Result<Response, StatusCode> {
+    host_http_handler(
+        state,
+        AxumPath((machine, "browser/engine".into())),
+        peer,
+        request,
+    )
+    .await
+}
+
 async fn host_http_handler(
     State(state): State<RelayState>,
     AxumPath((machine, path)): AxumPath<(String, String)>,
@@ -5274,6 +5292,11 @@ pub fn relay_router_with_account(
         .route(
             "/host/{machine_id}/api/v1/browser/identify",
             get(browser_identify_http_handler),
+        )
+        // Static, so it wins over the screencast's `{browser_id}` and reaches the HTTP forwarder.
+        .route(
+            "/host/{machine_id}/api/v1/browser/engine",
+            get(host_browser_engine_handler),
         )
         .route(
             "/host/{machine_id}/api/v1/browser/{browser_id}",
@@ -9034,6 +9057,25 @@ mod tests {
             state.inner.plaintext_deprecations.load(Ordering::Relaxed),
             0
         );
+    }
+
+    /// The engine status poll is plain HTTP: through the real router it reaches the HTTP
+    /// forwarder (here refusing plaintext with its JSON envelope), not the screencast socket's
+    /// `browser/{browser_id}` route, which would refuse a non-upgrade GET with bare text.
+    #[tokio::test]
+    async fn the_engine_status_get_reaches_the_http_forwarder_not_the_screencast() {
+        let state = RelayState::with_key_store(vec![], None).unwrap();
+        state.inner.require_e2e.store(true, Ordering::Relaxed);
+        let (base, server) = spawn_test_relay_with_state(state).await;
+        let url = format!(
+            "{}/host/fresh-machine/api/v1/browser/engine",
+            base.replacen("ws://", "http://", 1)
+        );
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = client.get(url).send().await.unwrap().text().await.unwrap();
+        server.abort();
+        let body: serde_json::Value = serde_json::from_str(&body).expect("the forwarder's JSON");
+        assert_eq!(body["error"]["code"], "E2E_REQUIRED");
     }
     use super::*;
     use tokio::net::TcpListener;

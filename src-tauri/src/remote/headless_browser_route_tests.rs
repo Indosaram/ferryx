@@ -501,7 +501,9 @@ async fn a_machine_scope_events_socket_hears_the_engine_install() {
         }
     };
     assert_eq!(finished["payload"], serde_json::json!({ "ok": true }));
-    assert_eq!(progress.last().unwrap()["receivedBytes"], 100);
+    // Only a new tenth of the download reaches the machine domain: 50% and 100% here.
+    let received: Vec<_> = progress.iter().map(|p| p["receivedBytes"].clone()).collect();
+    assert_eq!(received, [50, 100]);
 
     drop(socket);
     let events = state.machine_services.as_ref().unwrap();
