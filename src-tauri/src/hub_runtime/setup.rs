@@ -2016,7 +2016,10 @@ mod tests {
         )
         .await;
         assert_eq!(picture, None, "the record read is past the deadline");
-        assert!(started.elapsed() >= whole, "the fleet was cut at the deadline");
+        assert!(
+            started.elapsed() >= whole,
+            "the fleet was cut at the deadline"
+        );
     }
 
     /// A session on this computer working in `cwd`.
