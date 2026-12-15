@@ -77,7 +77,9 @@ probe() {
       # Windows has no /proc and no uptime load field, so the numbers come from
       # PowerShell. It is fed on stdin: the remote COMSPEC may be pwsh (so a
       # one-line -Command string is re-parsed and mangled) and -EncodedCommand
-      # would bury a base64 blob in this script. stdin needs neither.
+      # would bury a base64 blob in this script. stdin needs neither. `-Command -`
+      # only runs a line once the next one arrives, so the script ends with a blank
+      # line: without it the final Write-Output never runs and the host reads as unreachable.
       tmo 40 ssh -o ConnectTimeout=8 -o BatchMode=yes -T "$2" "powershell -NoProfile -NonInteractive -Command -" 2>/dev/null <<'PWSH' | tr -d '\r' | tail -1
 $ProgressPreference='SilentlyContinue'
 $c=[int](Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
@@ -101,6 +103,7 @@ if (Test-Path $rd) {
 }
 if (-not $r) { $r='-' }
 Write-Output "$c $l $m $d $b $r"
+
 PWSH
       ;;
     instabox)   tmo 40 instabox exec "$2" -- 'echo "$(nproc) $(cut -d" " -f1 /proc/loadavg) $(awk "/MemAvailable/{printf \"%d\",\$2/1048576}" /proc/meminfo) $(df -k /data | awk "NR==2{printf \"%d\",\$4/1048576}") $(pgrep -x -c "cargo|rustc|zig")"' 2>/dev/null | tail -1 ;;
