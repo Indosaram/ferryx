@@ -34,9 +34,7 @@ impl UdpRecoveryRoutes {
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error)
-                    if is_icmp_feedback(&error) || error.raw_os_error() == Some(10040) =>
-                {
+                Err(error) if is_icmp_feedback(&error) || error.raw_os_error() == Some(10040) => {
                     continue
                 }
                 Err(error) => return Err(error),
@@ -141,7 +139,9 @@ mod tests {
         assert!(!is_icmp_feedback(&io::Error::from_raw_os_error(
             Errno::BADF.raw_os_error()
         )));
-        assert!(!is_icmp_feedback(&io::Error::from(io::ErrorKind::WouldBlock)));
+        assert!(!is_icmp_feedback(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
     }
 
     #[test]
