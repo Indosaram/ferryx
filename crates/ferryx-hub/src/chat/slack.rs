@@ -47,13 +47,14 @@ fn is_loopback_api(value: &str) -> bool {
     !host.contains('@') && matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-/// Every Slack, Discord and Telegram transport checks its URL here before it sends. Under
-/// `cfg(test)` a live platform host (or a subdomain of one) is refused with `live endpoint in
-/// test`, so no test can post with a token the machine happens to hold; release builds never
+/// Every Slack, Discord and Telegram transport, and the thread-context reply fetch that hub-voice
+/// also builds, checks its URL here before it sends. Under `cfg(test)` a live platform host (or a
+/// subdomain of one) is refused with `live endpoint in test`, so no test can post with a token the machine happens to hold; release builds never
 /// refuse. Only the host is named in the error: a Telegram URL carries the token in its path.
 #[cfg(any(
     feature = "hub-slack",
     feature = "hub-discord",
+    feature = "hub-voice",
     feature = "hub-telegram",
 ))]
 pub(crate) fn refuse_live_endpoint(url: &str) -> Result<()> {
@@ -3665,6 +3666,7 @@ mod tests {
     #[cfg(any(
         feature = "hub-slack",
         feature = "hub-discord",
+        feature = "hub-voice",
         feature = "hub-telegram",
     ))]
     #[test]
