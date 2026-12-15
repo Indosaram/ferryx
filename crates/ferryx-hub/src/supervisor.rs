@@ -956,6 +956,7 @@ pub mod owner_memory;
 pub mod ownership;
 pub mod panel_contract;
 pub mod pr_lane;
+pub mod project_digest;
 pub mod project_memory;
 pub mod project_record;
 pub mod prompt_judge;
