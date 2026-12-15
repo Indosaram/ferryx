@@ -1486,6 +1486,10 @@ struct JournalPartSeq {
     seq: u64,
 }
 
+/// A journal's last meta record: session id, provider, cwd, terminal session id, thread id and
+/// settings.
+type JournalMetaFields = (String, String, String, Option<String>, Option<String>, SessionSettings);
+
 fn scan_ended_sessions(journal_dir: &Path) -> Vec<(String, Arc<SessionHandle>)> {
     use std::io::BufRead;
     let Ok(entries) = std::fs::read_dir(journal_dir) else {
@@ -1502,7 +1506,7 @@ fn scan_ended_sessions(journal_dir: &Path) -> Vec<(String, Arc<SessionHandle>)> 
         };
         let mut reader = std::io::BufReader::new(file);
         let mut line = String::new();
-        let mut meta: Option<(String, String, String, Option<String>, Option<String>, SessionSettings)> = None;
+        let mut meta: Option<JournalMetaFields> = None;
         let mut latest_seq = 0u64;
         loop {
             line.clear();

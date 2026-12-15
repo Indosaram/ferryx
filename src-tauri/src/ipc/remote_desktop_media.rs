@@ -962,17 +962,12 @@ mod platform {
         time::{Duration, Instant},
     };
 
-    #[derive(PartialEq, Eq)]
+    #[derive(PartialEq, Eq, Default)]
     enum ObservedText {
+        #[default]
         None,
         Text(String),
         Oversized,
-    }
-
-    impl Default for ObservedText {
-        fn default() -> Self {
-            Self::None
-        }
     }
 
     #[derive(Default)]
@@ -1292,7 +1287,7 @@ mod platform {
                     {
                         return None;
                     }
-                    if !lines.iter().any(|ty| *ty == "image/png") {
+                    if !lines.contains(&"image/png") {
                         return None;
                     }
                     let png =
