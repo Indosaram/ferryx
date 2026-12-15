@@ -1289,13 +1289,12 @@ impl Judge {
         )
         .with_state(&day)
         .repeat_by_text();
-        let owner_session = session.storage_key();
-        // Boxed: delivering a report may consult the judge again.
-        use std::{future::Future, pin::Pin};
-        let delivery: Pin<Box<dyn Future<Output = Result<bool>> + Send + '_>> =
-            Box::pin(crate::owner_alert::notify_report(pool, &owner_session, &report));
-        if let Err(error) = delivery.await {
-            tracing::warn!(%error, "owner triage budget alert was not posted");
+        // Queued only: the owner delivery tick posts it. Posting here would run report delivery,
+        // which consults this judge again.
+        if let Err(error) =
+            crate::report_gate::queue(pool, &session.storage_key(), &report, false).await
+        {
+            tracing::warn!(%error, "owner triage budget alert was not queued");
         }
     }
 
