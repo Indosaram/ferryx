@@ -577,7 +577,11 @@ mod tests {
 
     #[test]
     fn quiet_hours_are_owner_local_and_may_wrap_midnight() {
-        let at = |rfc: &str| DateTime::parse_from_rfc3339(rfc).unwrap().with_timezone(&Utc);
+        let at = |rfc: &str| {
+            DateTime::parse_from_rfc3339(rfc)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
         let clock = NudgeClock::default();
         // Seoul: 14:59Z is 23:59 (awake), 15:00Z is 00:00 and 22:59Z is 07:59 (quiet), 23:00Z
         // is 08:00 (awake).

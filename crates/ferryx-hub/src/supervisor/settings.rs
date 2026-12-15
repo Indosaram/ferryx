@@ -327,8 +327,7 @@ mod tests {
         );
         assert!(assistant.validate().is_ok());
 
-        let partial: AssistantSettings =
-            serde_json::from_str(r#"{"maxWakesPerDay":10}"#).unwrap();
+        let partial: AssistantSettings = serde_json::from_str(r#"{"maxWakesPerDay":10}"#).unwrap();
         assert_eq!(partial.max_wakes_per_day, 10);
         assert_eq!(partial.recheck_active_minutes, 60, "other fields default");
     }
