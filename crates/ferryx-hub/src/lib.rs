@@ -59,6 +59,7 @@ pub mod mirror;
 pub mod model_health;
 pub mod model_policy;
 pub mod outages;
+pub mod outbound_redact;
 pub mod owner_alert;
 pub mod owner_directives;
 pub mod paired_lane;

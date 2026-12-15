@@ -41,12 +41,15 @@ pub async fn post_json(method: &str, body: &Value) -> Result<Value> {
             crate::holder::SUPERVISOR_STANDBY
         )));
     }
+    let mut body = body.clone();
+    crate::outbound_redact::redact_slack_body(method, &mut body);
     let token = token()?;
     let base = super::slack::api_base();
+    super::slack::refuse_live_endpoint(&base)?;
     let value: Value = client(&base)?
         .post(format!("{base}/{method}"))
         .bearer_auth(token)
-        .json(body)
+        .json(&body)
         .send()
         .await
         .map_err(|error| HubError::message(error.to_string()))?
@@ -60,6 +63,7 @@ pub async fn post_json(method: &str, body: &Value) -> Result<Value> {
 pub async fn post_form(method: &str, fields: &[(&str, &str)]) -> Result<Value> {
     let token = token()?;
     let base = super::slack::api_base();
+    super::slack::refuse_live_endpoint(&base)?;
     let value: Value = client(&base)?
         .post(format!("{base}/{method}"))
         .bearer_auth(token)
@@ -318,5 +322,87 @@ pub mod mock {
             let _ = axum::serve(listener, app).await;
         });
         (format!("http://127.0.0.1:{port}"), calls)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHILD_KEY: &str = "FERRYX_HUB_LIVE_ENDPOINT_CHILD";
+
+    /// A machine that holds a real Slack bot token in its process environment still cannot
+    /// post from a test: the attempt fails at the live-endpoint guard, before any network.
+    /// The token is set only in a child test process, so no other test of this binary sees it.
+    #[test]
+    fn live_endpoint_in_test_refuses_a_post_with_slack_bot_token_set() {
+        if std::env::var_os(CHILD_KEY).is_some() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let error = runtime
+                .block_on(post_message("C-OWNER-HOME", "[크론 job] 오류: boom"))
+                .expect_err("a post with a live token must fail in a test")
+                .to_string();
+            println!("child: SLACK_BOT_TOKEN set, post attempt error = {error}");
+            assert_eq!(error, "live endpoint in test: slack.com");
+            return;
+        }
+        let name = concat!(
+            module_path!(),
+            "::live_endpoint_in_test_refuses_a_post_with_slack_bot_token_set"
+        );
+        let name = name.split_once("::").map_or(name, |(_, rest)| rest);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_KEY, "1")
+            .env("SLACK_BOT_TOKEN", "xoxb-live-endpoint-in-test")
+            .env_remove("SLACK_BOT_TOKEN_FILE")
+            .env_remove("FERRYX_HUB_SLACK_API")
+            .env_remove("FERRYX_HUB_ENV_FILE")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        println!("{stdout}");
+        assert!(output.status.success(), "child failed: {stdout}\n{stderr}");
+        // An exact filter that matched nothing also exits 0: the child must have run this test.
+        assert!(stdout.contains("test result: ok. 1 passed"), "{stdout}");
+        assert!(
+            stdout.contains("post attempt error = live endpoint in test: slack.com"),
+            "{stdout}"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_endpoint_in_test_refuses_a_forced_live_base_and_a_mock_still_records() {
+        let refused = crate::chat::slack::with_test_api(
+            "https://slack.com/api".into(),
+            "xoxb-test".into(),
+            post_message("C1", "forced live"),
+        )
+        .await
+        .expect_err("a live base is refused in a test")
+        .to_string();
+        println!("forced live base -> {refused}");
+        assert_eq!(refused, "live endpoint in test: slack.com");
+
+        let (base, calls) = mock::serve("B1").await;
+        let ts = crate::chat::slack::with_test_api(
+            base,
+            "xoxb-test".into(),
+            post_message("C1", "to the mock"),
+        )
+        .await
+        .unwrap();
+        let calls = calls.lock().unwrap().clone();
+        println!("mock base -> ts {ts}, captured {calls:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "chat.postMessage");
+        assert_eq!(
+            calls[0].1,
+            serde_json::json!({"channel": "C1", "text": "to the mock"})
+        );
     }
 }
