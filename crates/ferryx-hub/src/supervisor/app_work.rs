@@ -479,6 +479,11 @@ impl WorkToolHandler for AppWorkTools {
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
                 crate::secretary::handle_installed(&self.pool, &actor, call).await
             }
+            WorkToolCall::Directive { text, effect } => {
+                // A setting is the owner's to change: his own live turn only.
+                turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
+                crate::owner_directives::apply_work_directive(&self.pool, &text, effect).await
+            }
             WorkToolCall::Status { goal_id: None } => {
                 // This turn's own outcomes: not a statement about earlier work.
                 let outcomes: Vec<SubmitOutcome> = match turn {

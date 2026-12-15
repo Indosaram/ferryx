@@ -44,6 +44,8 @@ impl Hub {
         // A checkpoint import staged `hub.sqlite.incoming`: swap it in before the pool exists.
         let pool =
             crate::checkpoint_import::open_with_staged_swap(&path, Utc::now().timestamp()).await?;
+        // Engines a crashed or killed previous hub left running are terminated in the background.
+        crate::engine_children::start(&pool).await;
         // Admission stays closed until this generation has looked at every open lane.
         let startup = crate::lanes::reconcile::install_startup_latch();
         // T7: recompute the last two UTC days of supervisor measurements before anything is
@@ -158,6 +160,26 @@ impl Hub {
     /// exactly as Slack DMs address the user id, so both platforms post the same way; a
     /// Telegram private chat's id is the user's id, so Telegram does too.
     fn owner_id(&self) -> String {
+        self.configured_owner_id().unwrap_or_else(|| "owner".into())
+    }
+
+    /// The variable that sets the home platform's owner id, when none is set: without one
+    /// owner notices have no DM. `None` when the owner is configured.
+    pub fn missing_owner_variable(&self) -> Option<&'static str> {
+        if self.configured_owner_id().is_some() {
+            return None;
+        }
+        let platform = self.home_platform();
+        Some(if platform.eq_ignore_ascii_case("discord") {
+            "FERRYX_HUB_DISCORD_OWNER"
+        } else if platform.eq_ignore_ascii_case("telegram") {
+            "FERRYX_HUB_TELEGRAM_OWNER"
+        } else {
+            "FERRYX_HUB_SLACK_OWNER"
+        })
+    }
+
+    fn configured_owner_id(&self) -> Option<String> {
         let platform = self.home_platform();
         let configured = if platform.eq_ignore_ascii_case("discord") {
             self.config.owner_discord_id.clone()
@@ -166,9 +188,7 @@ impl Hub {
         } else {
             self.config.owner_slack_id.clone()
         };
-        configured
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| "owner".into())
+        configured.filter(|id| !id.trim().is_empty())
     }
 
     /// Where anything that needs the owner to act goes: approval cards, questions, auto-answer
@@ -553,6 +573,31 @@ mod tests {
             .fetch_all(pool)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_missing_owner_variable_follows_the_home_platform() {
+        let pool = crate::storage::memory().await.unwrap();
+        let missing = |config: HubConfig| {
+            hub_with(pool.clone(), std::time::Duration::ZERO, config).missing_owner_variable()
+        };
+        assert_eq!(
+            missing(HubConfig::default()),
+            Some("FERRYX_HUB_SLACK_OWNER")
+        );
+        assert_eq!(missing(home_config()), None);
+        for (platform, variable) in [
+            ("discord", "FERRYX_HUB_DISCORD_OWNER"),
+            ("telegram", "FERRYX_HUB_TELEGRAM_OWNER"),
+        ] {
+            let config = HubConfig {
+                home_platform: Some(platform.into()),
+                // A Slack owner does not stand in for the home platform's.
+                owner_slack_id: Some("UOWNER".into()),
+                ..HubConfig::default()
+            };
+            assert_eq!(missing(config), Some(variable), "{platform}");
+        }
     }
 
     #[tokio::test]

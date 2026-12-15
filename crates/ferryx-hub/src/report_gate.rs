@@ -573,7 +573,7 @@ const TOOL_NAMES: &[&str] = &[
     "[web_search:",
 ];
 
-fn stack_trace() -> &'static Regex {
+pub(crate) fn stack_trace() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?m)^\s*at .*:\d+").expect("static regex"))
 }
@@ -628,10 +628,23 @@ fn narration_markers() -> (&'static NarrationMarkers, &'static Regex) {
     (markers, cell.get_or_init(|| Regex::new(markers.narration).expect("static regex")))
 }
 
+/// Openings of the 11-15 English narration posts (apostrophe normalized, lowercase). They are
+/// narration at any length and even when the line goes on to ask the owner something.
+const NARRATION_OPENINGS: [&str; 4] = [
+    "i'll run the command exactly",
+    "i'll run the requested",
+    "i'll start the requested",
+    "the terminal screen",
+];
+
 /// Progress narration, tool chatter, raw logs, or a body mostly not in the owner's language.
 pub fn is_leak(body: &str) -> bool {
     let body = body.trim();
+    let opening = body.to_lowercase().replace('\u{2019}', "'");
     if TOOL_NAMES.iter().any(|name| body.contains(name))
+        || NARRATION_OPENINGS
+            .iter()
+            .any(|marker| opening.starts_with(marker))
         || stack_trace().is_match(body)
         || raw_log_prefix().is_match(body)
         || [&KOREAN_NARRATION, &ENGLISH_NARRATION]
@@ -1635,6 +1648,28 @@ mod tests {
         assert_eq!(nothing.repeats, None, "an internal report needs no comparison");
         assert_eq!(nothing.state_hash, hash);
         assert_eq!(queue(&pool, &dm, &nothing, false).await.unwrap().0, Decision::Internal);
+    }
+
+    #[test]
+    fn is_leak_catches_the_11_15_narration_samples() {
+        use crate::locale::{with, OwnerLocale};
+        let long_tail = " Could you confirm the output looks right once it finishes? ".repeat(4);
+        with(OwnerLocale::english_utc(), || {
+            for opening in [
+                "I’ll run the command exactly as written",
+                "I'll run the command exactly as written",
+                "I’ll run the requested build now",
+                "I'll run the requested build now",
+                "I’ll start the requested lane",
+                "I'll start the requested lane",
+                "The terminal screen shows the prompt",
+            ] {
+                let body = format!("{opening}.{long_tail}");
+                assert!(is_leak(&body), "{body}");
+            }
+            assert!(!is_leak("The deploy finished and the site is live."));
+            assert!(!is_leak("Next week the invoice is due."));
+        });
     }
 
     #[test]

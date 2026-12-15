@@ -956,6 +956,104 @@ async fn clear_pause_after_success(pool: &SqlitePool, job_id: &str, at: &str) ->
     clear_pause(pool, job_id, true, Utc::now()).await
 }
 
+/// Payload keys an owner directive never sets: the breaker owns the pause fields (a pause is
+/// cleared by resuming the job), and what a job runs changes only through `cron.run`.
+const DIRECTIVE_LOCKED_KEYS: &[&str] = &[
+    PAUSED_REASON_KEY,
+    PAUSED_AT_KEY,
+    PAUSED_SIGNATURE_KEY,
+    "command",
+    "script",
+    "shell",
+];
+
+/// RFC 7396 merge: a `null` removes the key, an object merges into an object, anything else
+/// replaces the value.
+fn merge_patch(target: &mut Value, patch: &Value) {
+    let Value::Object(patch) = patch else {
+        *target = patch.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = Value::Object(serde_json::Map::new());
+    }
+    if let Value::Object(target) = target {
+        for (key, value) in patch {
+            if value.is_null() {
+                target.remove(key);
+            } else {
+                merge_patch(target.entry(key.clone()).or_insert(Value::Null), value);
+            }
+        }
+    }
+}
+
+/// Applies an owner directive's settings `patch` (RFC 7396) to `job_id`'s payload in one write
+/// transaction. A patch that changes the schedule or its time zone must still parse, and an
+/// enabled job is rescheduled from it. Returns the top-level keys the patch named, or `None`
+/// when there is no such job.
+pub async fn patch_job_payload(
+    pool: &SqlitePool,
+    job_id: &str,
+    patch: &serde_json::Map<String, Value>,
+) -> Result<Option<Vec<String>>> {
+    if let Some(key) = patch
+        .keys()
+        .find(|key| DIRECTIVE_LOCKED_KEYS.contains(&key.as_str()))
+    {
+        return Err(HubError::message(format!(
+            "cron job setting {key} cannot be changed by a directive"
+        )));
+    }
+    let mut tx = pool.begin_write().await?;
+    let row: Option<(String, String, i64)> =
+        sqlx::query_as("SELECT expression, payload_json, enabled FROM scheduled_jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((expression, payload_json, enabled)) = row else {
+        return Ok(None);
+    };
+    let mut payload: Value = serde_json::from_str(&payload_json)
+        .map_err(|error| HubError::message(format!("invalid cron payload: {error}")))?;
+    let patch = Value::Object(patch.clone());
+    merge_patch(&mut payload, &patch);
+    let now = Utc::now();
+    let reschedules = ["schedule", "timezone", "tz"]
+        .iter()
+        .any(|key| patch.get(key).is_some());
+    let next_run_at = if reschedules {
+        let expression = job_expression(&expression, &payload);
+        Some(next_run_tz(&expression, now, payload_timezone(&payload))?.to_rfc3339())
+    } else {
+        None
+    };
+    let text = serde_json::to_string(&payload)
+        .map_err(|error| HubError::message(format!("encode cron payload: {error}")))?;
+    sqlx::query(
+        "UPDATE scheduled_jobs SET payload_json = ?,
+             next_run_at = CASE WHEN ? IS NOT NULL AND enabled = 1 THEN ? ELSE next_run_at END,
+             updated_at = ? WHERE id = ?",
+    )
+    .bind(&text)
+    .bind(&next_run_at)
+    .bind(&next_run_at)
+    .bind(now.to_rfc3339())
+    .bind(job_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if reschedules && enabled == 1 {
+        poke_scheduler();
+    }
+    Ok(Some(
+        patch
+            .as_object()
+            .map(|patch| patch.keys().cloned().collect())
+            .unwrap_or_default(),
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeRequest {
     Run {
@@ -2385,6 +2483,9 @@ pub async fn drive_due_outcome_with(
     model: &dyn crate::lanes::kibitzer::ModelTurn,
     skills_root: Option<&std::path::Path>,
 ) -> Result<DriveOutcome> {
+    if let Err(error) = confirm_due_outages(pool, now).await {
+        tracing::warn!(%error, "due cron outages were not confirmed");
+    }
     let claimed = claim_due(pool, now, std::process::id()).await?;
     let claimed_count = claimed.len();
     if claimed.is_empty() {
@@ -2580,25 +2681,72 @@ pub(crate) async fn note_run_health(
         return Ok(());
     }
     let signature = problem_signature(kind, &detail);
-    let opened = record_problem(pool, job_id, run_id, kind, &signature, &detail).await?;
+    record_problem(pool, job_id, run_id, kind, &signature, &detail).await?;
     if crate::cron_exec::EnvironmentFault::parse(&detail).is_some() {
         // A host/environment fault is one incident for every job it fails: its one owner item
         // (remediation or `escalate_incident`) tells the owner, not a per-job outage notice.
         return Ok(());
     }
     // The outage row, keyed by the failure signature, decides whether the owner hears about
-    // this failure: once when it starts, never while it repeats, again only on a new cause.
-    let notice = crate::outages::observe(pool, job_id, &signature, true, Utc::now()).await?;
-    if let (Some(_), Some(_)) = (opened, notice) {
-        // omo-gateway triages every new problem (cron_remediate via the queued event), so
-        // the announcement says remediation is under way when a remediator is running.
-        let remediating = crate::cron_remediate::installed().is_some();
-        let detail = crate::cron_remediate::strip_ansi(&detail);
-        let text = crate::locale::text(
-            &format!("실행이 실패했습니다. 오류: {detail}\n같은 원인으로 반복되는 동안은 다시 알리지 않고, 복구되면 알려드립니다."),
-            &format!("failed. Error: {detail}\nI will not repeat this while the same cause continues, and will tell you when it recovers."),
-        );
-        announce_cron_failure(pool, job_id, &text, remediating).await;
+    // this failure: once it held for two runs, never while it repeats or flaps, again only on a
+    // new cause. It is confirmed on a later run than the one that opened the problem.
+    // A job with no next run (a one-shot, or one past its retry limit) is never observed again,
+    // so its failure is confirmed now.
+    const NO_NEXT_RUN: &str = "SELECT next_run_at IS NULL FROM scheduled_jobs WHERE id = ?";
+    let last = sqlx::query_scalar::<_, bool>(NO_NEXT_RUN)
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or(false);
+    let notice =
+        crate::outages::observe_final(pool, job_id, &signature, true, last, Utc::now()).await?;
+    if notice.is_some() {
+        announce_outage(pool, job_id, &detail).await;
+    }
+    Ok(())
+}
+
+/// Announces a confirmed cron outage with the failure's detail.
+async fn announce_outage(pool: &SqlitePool, job_id: &str, detail: &str) {
+    // omo-gateway triages every new problem (cron_remediate via the queued event), so
+    // the announcement says remediation is under way when a remediator is running.
+    let remediating = crate::cron_remediate::installed().is_some();
+    let detail = crate::cron_remediate::strip_ansi(detail);
+    let text = crate::locale::text(
+        &format!("실행이 실패했습니다. 오류: {detail}\n같은 원인으로 반복되는 동안은 다시 알리지 않고, 복구되면 알려드립니다."),
+        &format!("failed. Error: {detail}\nI will not repeat this while the same cause continues, and will tell you when it recovers."),
+    );
+    announce_cron_failure(pool, job_id, &text, remediating).await;
+}
+
+/// The scheduler tick's half of the outage hysteresis: a cron failure 10 minutes old is
+/// announced although its job has not run again, and a recovery clean as long is reported. Only
+/// enabled cron jobs are swept: another subject (the PR lane) is no cron job, and a paused or
+/// deleted job runs no more, so neither is announced as a cron outage here.
+pub(crate) async fn confirm_due_outages(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
+    let jobs: Vec<String> = sqlx::query_scalar("SELECT id FROM scheduled_jobs WHERE enabled = 1")
+        .fetch_all(pool)
+        .await?;
+    for (job_id, cause, notice) in crate::outages::confirm_due(pool, &jobs, now).await? {
+        let detail: Option<String> = sqlx::query_scalar(
+            "SELECT detail FROM cron_problems WHERE job_id = ? AND signature = ?
+              ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 1",
+        )
+        .bind(&job_id)
+        .bind(&cause)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+        match notice.state {
+            crate::outages::OutageState::Active => {
+                announce_outage(pool, &job_id, detail.as_deref().unwrap_or(&cause)).await
+            }
+            crate::outages::OutageState::Recovered => {
+                let recovered =
+                    crate::locale::text("다시 정상적으로 실행됐습니다.", "runs normally again.");
+                announce_cron_failure(pool, &job_id, &recovered, false).await;
+            }
+        }
     }
     Ok(())
 }
@@ -2740,7 +2888,7 @@ async fn announce_cron_failure(
         "owner",
     );
     let report = crate::report_gate::Report::new(
-        uuid::Uuid::new_v4().to_string(), "cron", format!("cron-outage:{job_id}"),
+        uuid::Uuid::new_v4().to_string(), "cron", crate::outages::alert_topic(job_id),
         crate::report_gate::Salience::Action,
         text,
     ).with_state(&problem_signature("notice", notice));
@@ -3876,17 +4024,20 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        note_run_health(
-            &pool,
-            "broken",
-            "run-1",
-            "failed",
-            "",
-            Some("disk full"),
-            &serde_json::json!({}),
-        )
-        .await
-        .unwrap();
+        // A failure is announced once it held for two runs.
+        for run in ["run-1", "run-2"] {
+            note_run_health(
+                &pool,
+                "broken",
+                run,
+                "failed",
+                "",
+                Some("disk full"),
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        }
         let logged: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM hub_log WHERE message LIKE '[크론 broken]%'",
         )
@@ -3907,7 +4058,7 @@ mod tests {
         note_run_health(
             &pool,
             "broken",
-            "run-1",
+            "run-2",
             "failed",
             "",
             Some("disk full"),
@@ -3926,17 +4077,19 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        note_run_health(
-            &pool,
-            "broken",
-            "run-2",
-            "failed",
-            "",
-            Some("socket refused"),
-            &serde_json::json!({}),
-        )
-        .await
-        .unwrap();
+        for run in ["run-3", "run-4"] {
+            note_run_health(
+                &pool,
+                "broken",
+                run,
+                "failed",
+                "",
+                Some("socket refused"),
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        }
         let queued: Vec<(String, String)> =
             sqlx::query_as("SELECT session_key, text FROM chat_outbox")
                 .fetch_all(&pool)
@@ -3948,8 +4101,84 @@ mod tests {
         assert_eq!(session.channel_id, "CHOME");
     }
 
-    /// A failing job is one outage: one notice when it starts, nothing while the same cause
-    /// repeats on new runs, one notice when a clean run recovers it, and nothing after that.
+    /// A one-shot job is never observed again, so its failure is announced at once; a daily job
+    /// that failed once is announced by the scheduler tick 10 minutes later, not a day late.
+    #[tokio::test]
+    async fn a_one_shot_failure_is_announced_at_once_and_a_daily_one_after_ten_minutes() {
+        let pool = crate::storage::memory().await.unwrap();
+        let tomorrow = (Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) VALUES('once-job','once:2026-12-08T00:00:00Z','{}',1,NULL), ('daily','0 9 * * *','{}',1,?)")
+            .bind(&tomorrow)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let logged = |pool: SqlitePool| async move {
+            sqlx::query_scalar::<_, String>("SELECT message FROM hub_log ORDER BY rowid")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        };
+        for job in ["once-job", "daily"] {
+            note_run_health(
+                &pool,
+                job,
+                "run-1",
+                "failed",
+                "",
+                Some("disk full"),
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        }
+        // A PR-lane outage, a paused job and a deleted job each fail once: the sweep is for
+        // enabled cron jobs only, so none of them is announced as a cron outage.
+        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) VALUES('paused','0 9 * * *','{}',0,?)")
+            .bind(&tomorrow)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for subject in ["GitHub pull requests", "paused", "gone"] {
+            crate::outages::observe(&pool, subject, "boom", true, Utc::now())
+                .await
+                .unwrap();
+        }
+        let lines = logged(pool.clone()).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("[크론 once-job] 실행이 실패했습니다"),
+            "{lines:?}"
+        );
+        confirm_due_outages(&pool, Utc::now() + chrono::Duration::minutes(5))
+            .await
+            .unwrap();
+        assert_eq!(logged(pool.clone()).await.len(), 1, "not yet 10 minutes");
+        confirm_due_outages(&pool, Utc::now() + chrono::Duration::minutes(11))
+            .await
+            .unwrap();
+        let lines = logged(pool.clone()).await;
+        println!("hub_log after the 10-minute sweep: {lines:?}");
+        for line in &lines {
+            for word in ["GitHub", "paused", "gone"] {
+                assert!(!line.contains(word), "only enabled cron jobs are swept: {lines:?}");
+            }
+        }
+        const UNREPORTED: &str = "SELECT subject FROM outages WHERE reported_at IS NULL ORDER BY 1";
+        let unreported: Vec<String> = sqlx::query_scalar(UNREPORTED)
+            .fetch_all(&pool)
+            .await
+            .expect("unreported outages");
+        assert_eq!(unreported, vec!["GitHub pull requests", "gone", "paused"]);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[1].starts_with("[크론 daily] 실행이 실패했습니다. 오류: disk full"),
+            "{lines:?}"
+        );
+    }
+
+    /// A failing job is one outage: one notice once it failed two runs in a row, nothing while
+    /// the same cause repeats on new runs, one notice when two clean runs recover it, and nothing
+    /// after that. A relapse past the flap window is a new outage, confirmed the same way.
     #[tokio::test]
     async fn a_repeating_cron_failure_is_reported_once_and_its_recovery_once() {
         let pool = crate::storage::memory().await.unwrap();
@@ -3985,7 +4214,7 @@ mod tests {
         };
         fail("run-1").await;
         // The problem row is fixed by a later clean run in production; here the same cause
-        // simply keeps failing on new runs, which reopens nothing and posts nothing.
+        // keeps failing on new runs: the second run confirms the outage, the third posts nothing.
         sqlx::query("UPDATE cron_problems SET status = 'fixed'")
             .execute(&pool)
             .await
@@ -4006,7 +4235,15 @@ mod tests {
         let texts = posted(pool.clone()).await;
         assert_eq!(texts.len(), 2, "{texts:?}");
         assert!(texts[1].contains("다시 정상적으로 실행됐습니다"), "{texts:?}");
+        // The flap window has passed since the recovery was reported.
+        sqlx::query(
+            "UPDATE outages SET reported_at = '2000-01-01T00:00:00Z' WHERE subject = 'collect'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         fail("run-6").await;
+        fail("run-7").await;
         assert_eq!(posted(pool.clone()).await.len(), 3, "a recovered job that fails again is new");
     }
 
@@ -4525,9 +4762,11 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-            note_run_health(&pool, "broken", "run-1", "failed", "", Some("disk full"), &serde_json::json!({}))
-                .await
-                .unwrap();
+            for run in ["run-1", "run-2"] {
+                note_run_health(&pool, "broken", run, "failed", "", Some("disk full"), &serde_json::json!({}))
+                    .await
+                    .unwrap();
+            }
             let logged: String = sqlx::query_scalar("SELECT message FROM hub_log")
                 .fetch_one(&pool)
                 .await
