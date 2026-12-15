@@ -26,6 +26,31 @@ use tokio::net::TcpStream as LegacyStream;
 use tokio::net::UnixStream as LegacyStream;
 use tokio::sync::broadcast;
 
+/// The predecessors a daemon routes sessions to. [`TerminalService`] owns the list and the
+/// [`SessionRouter`] built over it shares it, so a pane ending in the terminal layer can drop its
+/// stale route without a handle on the router.
+pub(crate) type LegacyRoutes = Arc<RwLock<Vec<Arc<LegacyPeer>>>>;
+
+/// Drops an ended pane's id from every predecessor confirmed dead that still routes it.
+///
+/// A pane inherited from a predecessor stays on that predecessor's route after it exits here, so
+/// [`SessionRouter::find_legacy_peer_for_session`] would send the id to a dead socket and the
+/// listing could never drop the dead peer, whose ids must all be served here first. A live
+/// predecessor is left alone: its own listing is the authority on what it routes.
+#[cfg(unix)]
+pub(crate) async fn forget_ended_session_route(routes: &LegacyRoutes, session_id: &str) {
+    let peers = routes.read().clone();
+    for peer in peers {
+        if !peer.contains_session(session_id) || !peer.confirmed_dead().await {
+            continue;
+        }
+        peer.remove_session(session_id);
+        if let Err(error) = peer.persist_sessions().await {
+            tracing::warn!(session_id, %error, "An exited pane left a dead predecessor's route but the route could not be persisted");
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LegacyPeer {
     socket_path: PathBuf,
@@ -891,7 +916,7 @@ impl LegacyPeer {
 
 pub struct SessionRouter {
     terminal_service: Arc<TerminalService>,
-    legacy_peers: Arc<RwLock<Vec<Arc<LegacyPeer>>>>,
+    legacy_peers: LegacyRoutes,
     pub(crate) recovery_lock: tokio::sync::Mutex<()>,
     workspace_ids: RwLock<std::collections::HashMap<String, (String, Option<PathBuf>)>>,
 }
@@ -899,8 +924,8 @@ pub struct SessionRouter {
 impl SessionRouter {
     pub fn new(terminal_service: Arc<TerminalService>) -> Self {
         Self {
+            legacy_peers: Arc::clone(terminal_service.legacy_routes()),
             terminal_service,
-            legacy_peers: Arc::new(RwLock::new(Vec::new())),
             recovery_lock: tokio::sync::Mutex::new(()),
             workspace_ids: RwLock::new(std::collections::HashMap::new()),
         }

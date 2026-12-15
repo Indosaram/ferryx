@@ -253,6 +253,8 @@ pub struct TerminalService {
     /// lookup on this, so a build with no keeper keeps exactly the direct-ownership behaviour.
     #[cfg(unix)]
     keeper: Arc<parking_lot::RwLock<Option<Arc<crate::daemon::keeper_session::KeeperRuntime>>>>,
+    /// The predecessors this daemon routes sessions to, shared with its `SessionRouter`.
+    legacy_routes: crate::daemon::proxy::LegacyRoutes,
 }
 
 /// How long `cancel_paste` waits for the chunk in flight to stop at its next await point.
@@ -418,6 +420,7 @@ impl TerminalService {
             pastes: Arc::new(PasteRegistry::default()),
             #[cfg(unix)]
             keeper: Arc::new(parking_lot::RwLock::new(None)),
+            legacy_routes: Arc::default(),
         };
         // The daemon owns the PTYs and their output hub, so the private QA
         // channel is installed here as well; without the runner env this is a
@@ -431,6 +434,11 @@ impl TerminalService {
 
     pub fn paired(&self) -> &Arc<super::paired_runtime::Runtime> {
         &self.paired
+    }
+
+    /// The predecessor routes; every `SessionRouter` built over this service shares this list.
+    pub(crate) fn legacy_routes(&self) -> &crate::daemon::proxy::LegacyRoutes {
+        &self.legacy_routes
     }
 
     /// Installs the keeper path. From here on, a new local session goes to the keeper when the
@@ -557,7 +565,6 @@ impl TerminalService {
         let session_id = session_id.to_string();
         tokio::spawn(async move {
             drain_keeper_output(&output_hub, &reply_service, &session_id, &mut rx).await;
-            reply_service.revoke_keeper_vault_capability(&session_id);
             reply_service.settle_ended_keeper_pane(&session_id).await;
             end_output(&output_hub, &session_id);
             let mut registry = lifecycle.lock();
@@ -641,6 +648,8 @@ impl TerminalService {
     /// capability is revoked first, because the durable record names the principal, and the record
     /// is dropped after, so the pane is neither listed, re-attached at the next start nor counted
     /// by the rollback gate. A pane the runtime still serves (a fenced or failing pump) keeps both.
+    /// A pane inherited from a predecessor confirmed dead also leaves that predecessor's route, so
+    /// its id is no longer sent to the dead socket and the listing can drop the predecessor.
     #[cfg(unix)]
     async fn settle_ended_keeper_pane(&self, session_id: &str) {
         let Some(keeper) = self.keeper() else {
@@ -660,6 +669,7 @@ impl TerminalService {
         if let Err(error) = settled {
             tracing::warn!(session_id, %error, "an exited keeper pane was not settled");
         }
+        crate::daemon::proxy::forget_ended_session_route(&self.legacy_routes, session_id).await;
     }
 
     /// The geometry the keeper recorded for a session when it spawned the child.
@@ -2440,6 +2450,48 @@ mod keeper_install_tests {
             .await
             .expect("an authorized close still ends it");
         assert!(keeper.status(ID).is_none());
+    }
+
+    /// Review of b8af53a1e, finding 1: a pane inherited from a predecessor that has since died
+    /// stayed on the dead predecessor's route after it exited here, so its id was still routed to
+    /// the dead socket and the listing could never drop the predecessor.
+    #[tokio::test]
+    async fn an_exited_inherited_pane_leaves_the_dead_predecessors_route() {
+        use std::os::unix::fs::PermissionsExt;
+        let runtime_dir = tempfile::Builder::new().prefix("fxip").tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(runtime_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        // A predecessor socket named for a pid that has exited, left on disk as a refused endpoint.
+        let mut predecessor = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = predecessor.id();
+        predecessor.wait().unwrap();
+        let socket = runtime_dir.path().join(format!("legacy-{pid}-1.sock"));
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+
+        let keeper_dir = tempfile::tempdir().expect("isolated keeper directory");
+        let service = Arc::new(TerminalService::default());
+        service.install_keeper(keeper_runtime(keeper_dir.path()));
+        let router = crate::daemon::proxy::SessionRouter::new(Arc::clone(&service));
+        let peer = Arc::new(crate::daemon::proxy::LegacyPeer::new(
+            socket,
+            vec!["inherited".into()],
+        ));
+        router.add_legacy_peer(Arc::clone(&peer));
+
+        // The pump already dropped the runtime entries of the exited pane, so the keeper no longer
+        // owns it.
+        service.settle_ended_keeper_pane("inherited").await;
+
+        assert!(
+            !peer.contains_session("inherited"),
+            "the exited pane is still on the dead predecessor's route"
+        );
+        assert!(router.find_legacy_peer_for_session("inherited").is_none());
+        router.list_sessions().await;
+        assert!(
+            router.legacy_peers().is_empty(),
+            "a dead predecessor routing nothing is still polled"
+        );
     }
 }
 
