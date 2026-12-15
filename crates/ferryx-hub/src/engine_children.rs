@@ -23,7 +23,8 @@ const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 /// reused its pid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
-    /// Start time as the OS prints it (Linux: clock ticks since boot; macOS/BSD: `lstart`).
+    /// Start time as the OS prints it (Linux: `<boot_id>:<clock ticks since boot>`; macOS/BSD:
+    /// `lstart` in the C locale).
     pub started: String,
     /// SHA-256 of the whitespace-normalized command line.
     pub command_sha256: String,
@@ -107,6 +108,10 @@ pub async fn track(pid: Option<u32>) -> Tracked {
     let Some(pid) = pid else {
         return Tracked::default();
     };
+    // Nothing is recorded where the reaper cannot run; `start` logs that once.
+    if cfg!(not(unix)) {
+        return Tracked::default();
+    }
     let identity = match tokio::task::spawn_blocking(move || probe(pid)).await {
         Ok(Some(identity)) => identity,
         Ok(None) => {
@@ -339,13 +344,10 @@ fn reap_rows(candidates: Vec<Candidate>) -> (ReapReport, Vec<i64>) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     for (row, pid, leads_group) in doomed {
-        let leader_running = matches_row(&row);
-        if leader_running {
+        // Re-probed right before SIGKILL: a leader that exited, or whose pid now runs something
+        // else (exec, reuse), proves nothing about the group any more, so nothing is killed.
+        if matches_row(&row) {
             report.killed += 1;
-        }
-        // Grandchildren may ignore SIGTERM after their leader exited; the group id cannot be
-        // reused while any of them is alive, so the group is killed even when the leader is gone.
-        if leader_running || leads_group {
             signal(pid, leads_group, libc::SIGKILL);
         }
     }
@@ -408,6 +410,19 @@ fn identity(started: String, argv: &[String]) -> Option<Identity> {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn boot_id() -> Option<&'static str> {
+    static BOOT_ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BOOT_ID
+        .get_or_init(|| {
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .ok()
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty())
+        })
+        .as_deref()
+}
+
 /// The identity of a running, non-zombie process; `None` once it has exited.
 #[cfg(target_os = "linux")]
 pub fn probe(pid: u32) -> Option<Identity> {
@@ -418,7 +433,9 @@ pub fn probe(pid: u32) -> Option<Identity> {
     if matches!(fields.first(), Some(&"Z") | Some(&"X") | None) {
         return None;
     }
-    let started = (*fields.get(19)?).to_owned();
+    // starttime counts ticks since boot and repeats after a reboot; the boot id makes the token
+    // unique across boots, so a row from before a reboot never matches a live process.
+    let started = format!("{}:{}", boot_id()?, fields.get(19)?);
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let argv: Vec<String> = raw
         .split(|byte| *byte == 0)
@@ -431,7 +448,10 @@ pub fn probe(pid: u32) -> Option<Identity> {
 /// The identity of a running, non-zombie process; `None` once it has exited.
 #[cfg(all(unix, not(target_os = "linux")))]
 pub fn probe(pid: u32) -> Option<Identity> {
+    // lstart is printed in the locale's date format; C keeps it the five-token form parsed below.
     let output = std::process::Command::new("ps")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .args([
             "-ww",
             "-p",
@@ -604,6 +624,70 @@ mod tests {
         assert!(reused.try_wait().unwrap().is_none());
         reused.kill().unwrap();
         reused.wait().unwrap();
+    }
+
+    /// A row recorded during another boot (same pid and tick count, different boot id) is stale:
+    /// deleted and never signalled, even though a live process with that pid and command exists.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn engine_children_other_boot_row_is_never_signalled() {
+        let pool = crate::storage::memory().await.unwrap();
+        let mut child = spawn_sleep();
+        let mut identity = probe(child.id()).unwrap();
+        let (_, ticks) = identity.started.split_once(':').expect("boot id prefix");
+        identity.started = format!("00000000-0000-0000-0000-000000000000:{ticks}");
+        let row = Row {
+            pid: i64::from(child.id()),
+            pgid: i64::from(child.id()),
+            identity,
+        };
+        let owner = probe(std::process::id()).unwrap();
+        let (_, owner_ticks) = owner.started.split_once(':').unwrap();
+        let owner_started = format!("00000000-0000-0000-0000-000000000000:{owner_ticks}");
+        insert(
+            &pool,
+            "before-reboot",
+            i64::from(std::process::id()),
+            &owner_started,
+            &row,
+        )
+        .await
+        .unwrap();
+
+        let report = reap_previous(&pool, "current-generation").await.unwrap();
+
+        assert_eq!(report.stale, 1, "{report:?}");
+        assert_eq!(report.signalled, 0, "{report:?}");
+        assert_eq!(rows(&pool).await, 0);
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// A leader that answers SIGTERM by exec'ing another program keeps its pid but loses its
+    /// recorded identity; the reaper re-probes before SIGKILL and never kills that group.
+    #[tokio::test]
+    async fn engine_children_identity_change_after_term_is_not_group_killed() {
+        let pool = crate::storage::memory().await.unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", "trap 'exec sleep 301' TERM; while :; do sleep 0.1; done"])
+            .process_group(0)
+            .spawn()
+            .expect("sh spawns");
+        record_under(&pool, "old-generation", "a hub that has exited", &child).await;
+
+        let report = reap_previous(&pool, "current-generation").await.unwrap();
+
+        assert_eq!(report.signalled, 1, "{report:?}");
+        assert_eq!(report.killed, 0, "{report:?}");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the re-exec'd leader was not SIGKILLed"
+        );
+        let now = probe(child.id()).expect("still running");
+        assert_eq!(now.program, "sleep");
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     /// The command line hash and start token are stable for one process and distinguish argv.
