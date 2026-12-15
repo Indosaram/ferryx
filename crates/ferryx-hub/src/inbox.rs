@@ -55,22 +55,72 @@ pub fn classify(
     Class::parse(model_class.unwrap_or(""))
 }
 
-/// Words that make an owner item urgent today: a deadline, or money about to leave.
-const URGENT_WORDS: &[&str] = &[
-    "오늘",
-    "마감",
-    "기한",
-    "결제",
-    "송금",
-    "돈 나가",
-    "due today",
-    "overdue",
-    "payment",
+/// Endings after "오늘" that keep it meaning today ("오늘까지", "오늘 안에"); "오늘날" and
+/// "오늘의" do not.
+const TODAY_ENDINGS: &[&str] = &[
+    "", "까지", "중", "중에", "중으로", "안", "안에", "안으로", "내", "내로", "내에", "은", "는",
+    "도", "이", "밤", "밤까지", "저녁", "오후", "오전", "부터", "만",
 ];
+/// Endings that report a deadline or a payment as already settled ("마감됨", "결제되었습니다").
+const SETTLED_ENDINGS: &[&str] = &["되", "됨", "된", "됐", "했", "함", "하였", "완료"];
+/// Words around "payment" that make it a receipt, not a request.
+const PAYMENT_SETTLED: &[&str] = &[
+    "received",
+    "receipt",
+    "successful",
+    "succeeded",
+    "confirmed",
+    "complete",
+    "completed",
+    "processed",
+];
+
+/// Whether `text` names a deadline today or money about to leave, read word by word so that
+/// "오늘날", "오늘의 추천", "무기한", "마감되었습니다", "결제 완료" and "payment received" do not
+/// count. No model is asked.
+fn names_deadline_or_payment(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let is_settled = |word: &str| SETTLED_ENDINGS.iter().any(|done| word.starts_with(done));
+    words.iter().enumerate().any(|(at, word)| {
+        let next = words.get(at + 1).copied().unwrap_or_default();
+        if let Some(ending) = word.strip_prefix("오늘") {
+            if TODAY_ENDINGS.contains(&ending) {
+                return true;
+            }
+        }
+        if let Some((before, _)) = word.split_once("기한") {
+            if !before.ends_with('무') {
+                return true;
+            }
+        }
+        for stem in ["마감", "결제", "송금"] {
+            if let Some((_, ending)) = word.split_once(stem) {
+                if !is_settled(ending) && !is_settled(next) {
+                    return true;
+                }
+            }
+        }
+        match *word {
+            "돈" => next.starts_with("나가") || next.starts_with("나간"),
+            "overdue" => true,
+            "due" => next == "today",
+            "payment" | "payments" => {
+                let mut around = words[at.saturating_sub(4)..].iter().take(8);
+                !around.any(|word| PAYMENT_SETTLED.contains(word) || word.starts_with("thank"))
+            }
+            _ => false,
+        }
+    })
+}
 
 /// Whether an owner item goes to the owner now instead of waiting for the digest: it arrived
 /// less than [`STALE_AFTER_HOURS`] ago and is due before the end of the owner's local day, or
-/// its text names a deadline or a payment ([`URGENT_WORDS`]). Other classes are never urgent.
+/// its text names a deadline or a payment ([`names_deadline_or_payment`]). Other classes are
+/// never urgent.
 pub fn is_urgent(
     class: Class,
     text: &str,
@@ -81,9 +131,7 @@ pub fn is_urgent(
     if class != Class::Owner || is_stale(received, now) {
         return false;
     }
-    let lower = text.to_lowercase();
-    due.is_some_and(|due| due < end_of_owner_day(now))
-        || URGENT_WORDS.iter().any(|word| lower.contains(word))
+    due.is_some_and(|due| due < end_of_owner_day(now)) || names_deadline_or_payment(text)
 }
 
 /// The next midnight in the owner's time zone after `now`.
@@ -1773,6 +1821,49 @@ mod urgent {
                 now
             ));
         });
+    }
+
+    /// 2026-12-15 verify: bare substrings escalated history, standing terms, closed deadlines
+    /// and receipts. Each word is read with its ending and the word after it.
+    #[test]
+    fn deadline_and_payment_words_are_read_as_words_not_substrings() {
+        let urgent = [
+            "오늘 해줘여, 이거 돈 나가",
+            "오늘까지 회신 부탁드립니다",
+            "오늘 안에 결제 부탁드립니다",
+            "제출 마감일까지 이틀 남았습니다",
+            "서류 마감 임박",
+            "납부기한이 지났습니다",
+            "카드 결제 실패",
+            "미결제 금액 안내",
+            "송금 부탁해요",
+            "Your invoice is OVERDUE",
+            "Payment failed",
+            "payment due today",
+            "The report is due today",
+        ];
+        let not_urgent = [
+            "오늘날의 기술 동향",
+            "오늘의 추천 상품",
+            "무기한 연기되었습니다",
+            "접수가 마감되었습니다",
+            "신청 마감됨",
+            "결제 완료",
+            "결제되었습니다",
+            "결제가 완료되었습니다",
+            "송금 완료 안내",
+            "Payment received",
+            "Payment successful",
+            "Your payment was received",
+            "Thank you for your payment",
+            "다음 주 회의 자료 검토 부탁드립니다",
+        ];
+        for text in urgent {
+            assert!(names_deadline_or_payment(text), "should be urgent: {text}");
+        }
+        for text in not_urgent {
+            assert!(!names_deadline_or_payment(text), "should not be urgent: {text}");
+        }
     }
 
     #[tokio::test]

@@ -233,7 +233,9 @@ async fn reissuable_alerts(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<
 }
 
 /// How much one owner item needs the owner. No model is asked; the rules are:
-/// - an urgent item (due today, or about a deadline or payment) is `Action` from any source;
+/// - an urgent item (due today, or about a deadline or payment) is `Action` from any source,
+///   KakaoTalk group chats included, unless it is a KakaoTalk message the owner already read in
+///   the app;
 /// - mail is `Action` only when it is an account/security/billing notice
 ///   ([`crate::inbox_prefilter::is_account_critical`]) or its brief names an ask; other mail goes
 ///   to the daily digest as `Fyi`, still with its brief;
@@ -248,7 +250,7 @@ pub(crate) fn alert_salience(
     rules: &crate::inbox_prefilter::PrefilterRules,
 ) -> crate::report_gate::Salience {
     use crate::report_gate::Salience;
-    if alert.urgent {
+    if alert.urgent && !(alert.source == "kakao" && read_in_app(alert)) {
         return Salience::Action;
     }
     match alert.source.as_str() {
@@ -2087,5 +2089,53 @@ mod tests {
         let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_digest_pending WHERE report_id = ?")
             .bind(&id).fetch_one(&pool).await.unwrap();
         assert_eq!(waiting, 1);
+    }
+
+    /// An urgent KakaoTalk alert the owner read in the app before delivery is re-issued to the
+    /// digest like any other read message; an unread urgent group message still alerts.
+    #[tokio::test]
+    async fn an_urgent_kakao_alert_read_in_the_app_is_not_realerted() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        chat_item(&pool, "400", "room-u", "urgent-fixture", now).await;
+        sqlx::query("UPDATE inbox_decisions SET urgent = 1 WHERE item_id = '400'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(sweep(&pool, "owner-dm", now).await.unwrap(), 1);
+        assert_eq!(live_outbox(&pool).await.len(), 1);
+        sqlx::query(
+            "INSERT INTO kakao_room_reads(room_id, last_read_log_id, unread_count, updated_at)
+             VALUES('room-u', '400', 0, 'now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let alerts = reissuable_alerts(&pool, now).await.unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].urgent);
+        let report = alert_report(&alerts[0], None, &no_rules());
+        assert_eq!(report.salience, crate::report_gate::Salience::Fyi);
+        let obligation = format!("{OBLIGATION_PREFIX}400");
+        let text = alert_text(&alerts[0], None);
+        reissue(&pool, "owner-dm", &obligation, &report, &text)
+            .await
+            .unwrap();
+        assert!(live_outbox(&pool).await.is_empty(), "the read urgent line is not sent");
+
+        let group = PendingAlert {
+            item_id: "kakao:g".into(),
+            source: "kakao".into(),
+            source_ref: "500".into(),
+            snippet: "urgent-fixture".into(),
+            room_type: Some("MultiChat".into()),
+            urgent: true,
+            ..Default::default()
+        };
+        let salience = alert_salience(&group, None, &no_rules());
+        assert_eq!(salience, crate::report_gate::Salience::Action);
+        let read = PendingAlert { last_read_log_id: Some("500".into()), ..group };
+        let salience = alert_salience(&read, None, &no_rules());
+        assert_eq!(salience, crate::report_gate::Salience::Fyi);
     }
 }
