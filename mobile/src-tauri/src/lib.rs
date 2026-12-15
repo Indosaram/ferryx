@@ -15,6 +15,7 @@ mod android_notify;
 mod apns;
 mod attach_bridge;
 mod biometric;
+mod carplay_credentials;
 mod preview_proxy;
 mod share;
 
@@ -37,7 +38,9 @@ pub fn run() {
             biometric::secret_list_names,
             biometric::secret_save,
             biometric::secret_delete,
-            biometric::secret_approve_and_seal
+            biometric::secret_approve_and_seal,
+            carplay_credentials::write_carplay_credentials,
+            carplay_credentials::clear_carplay_credentials
         ])
         .setup(|app| {
             apns::remember_app(app.handle().clone());

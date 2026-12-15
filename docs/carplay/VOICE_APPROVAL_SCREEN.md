@@ -116,11 +116,19 @@ keeps the work.
 
 The car never owns a login. `CarPlayCredentials` reads
 `Application Support/Ferryx/carplay-credentials.json` — `{"baseURL": "...", "token": "..."}` —
-written by the phone app, and `HTTPCarPlayPanelClient` uses it as a bearer token. **Nothing
-writes that file yet**, so a build today reports "Sign in to Ferryx on your phone" and stops. The
-writer is a small follow-up: a Tauri command that writes the file when the phone signs in and
-removes it on sign-out. Until it exists the surface is honest about being unusable rather than
-silently empty.
+where `baseURL` is the connected supervisor host's gateway base URL and `token` is that host's
+device bearer token (never the account server session token, which host gateways reject). The
+mobile Rust crate exposes `write_carplay_credentials(baseUrl, token)` (atomic `0600` write on
+iOS, no-op stub on non-iOS targets) and `clear_carplay_credentials()` in
+`mobile/src-tauri/src/carplay_credentials.rs`, invoked through guarded helpers in
+`ui/src/remote/accountSession.ts`. Direct-host credential sync is implemented in
+`ui/src/remote/RemoteApp.tsx` (via the `carPlayBaseUrl` effect): when connected to a direct-paired
+host (`accountHostBaseUrl === null && activeHost`) with a device bearer token, it writes
+`{"baseURL", "token"}`; otherwise (including host disconnect/forget or an active account tunnel) it
+clears the file, and `clearStoredAccountSessionToken()` also clears it on sign-out. Account tunnels
+are Noise IK end to end rather than plain HTTPS to `/api/v1/supervisor/*`, so they give CarPlay no
+credentials and the car says "Sign in to Ferryx on your phone to use this screen." until a
+direct-paired host is connected (or E2E tunnel transport is added to CarPlay).
 
 ## Acceptance, once Apple grants the entitlement
 

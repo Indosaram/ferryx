@@ -531,6 +531,34 @@ export function storeAccountSessionToken(token: string, origin: string = getConf
   dispatchAccountSessionChanged(issuer);
 }
 
+function isIosTauriShell(): boolean {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return false;
+  const nav = typeof navigator !== "undefined" ? navigator : null;
+  const ua = nav?.userAgent ?? "";
+  const platform = nav?.platform ?? "";
+  return /iPhone|iPad|iPod/i.test(ua) || /iPhone|iPad|iPod/i.test(platform);
+}
+
+/**
+ * Mirrors the connected supervisor host's gateway base URL and device bearer token into
+ * the iOS CarPlay credentials file (`Application Support/Ferryx/carplay-credentials.json`).
+ * Never pass an account session token: the host gateway only accepts a device bearer token.
+ */
+export function writeCarPlayCredentials(baseUrl: string, token: string): void {
+  if (!baseUrl || !token || !isIosTauriShell()) return;
+  void import("@tauri-apps/api/core")
+    .then(({ invoke }) => invoke("write_carplay_credentials", { baseUrl, token }))
+    .catch(() => {});
+}
+
+/** Clears the iOS CarPlay credentials file. No-op outside the iOS Tauri shell. */
+export function clearCarPlayCredentials(): void {
+  if (!isIosTauriShell()) return;
+  void import("@tauri-apps/api/core")
+    .then(({ invoke }) => invoke("clear_carplay_credentials"))
+    .catch(() => {});
+}
+
 export function clearStoredAccountSessionToken(): void {
   const storage = typeof window !== "undefined" ? window.localStorage : null;
   const issuer = storage?.getItem(ACCOUNT_TOKEN_ORIGIN_KEY) ?? null;
@@ -542,6 +570,7 @@ export function clearStoredAccountSessionToken(): void {
     clearAccountLastSelectedTarget();
   }
   if (issuer) clearStoredAccountEntitlementSnapshot(issuer);
+  clearCarPlayCredentials();
   dispatchAccountSessionChanged(issuer ?? getConfiguredAccountOrigin());
 }
 
