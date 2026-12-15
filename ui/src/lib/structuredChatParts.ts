@@ -46,13 +46,6 @@ const TOOL_STATUS: Record<StructuredToolCallStatus, ReferenceToolStatus> = {
   cancelled: "cancelled",
 };
 
-/** A `fileChange` part's unified diff body: one section per changed path, as the provider sent it. */
-export function structuredFileChangePatch(part: Extract<StructuredPart, { type: "fileChange" }>): string {
-  return part.changes
-    .map((change) => `--- ${change.kind}: ${change.path}\n${change.diff}`.trimEnd())
-    .join("\n\n");
-}
-
 /** One structured part as a reference part. `null` means "kept in state, not drawn inline". */
 export function structuredPartToReferencePart(part: StructuredPart): ReferencePart | null {
   switch (part.type) {
@@ -74,16 +67,17 @@ export function structuredPartToReferencePart(part: StructuredPart): ReferencePa
         callId: part.id,
       };
     case "fileChange": {
-      const patch = structuredFileChangePatch(part);
+      // Diff bodies are retired: a file change is an edit call that names its paths.
+      const paths = part.changes.map((change) => change.path);
       return {
-        kind: "diff",
-        patch: {
-          ref: `structured:${part.id}`,
-          byteLength: patch.length,
-          digest: part.id,
-          truncated: false,
-        },
-        body: patch,
+        kind: "tool",
+        name: "edit",
+        summary: paths.length === 1 ? paths[0]! : `${paths.length} files`,
+        input: "",
+        output: part.changes.map((change) => `${change.kind}: ${change.path}`).join("\n"),
+        error: part.status === "failed" || part.status === "declined" ? true : null,
+        status: TOOL_STATUS[part.status],
+        callId: part.id,
       };
     }
     case "approvalRequest":
