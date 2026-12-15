@@ -6482,6 +6482,7 @@ mod remote_request_sweep_tests {
         assert!(at("remote-request-held.json.lock").exists());
         assert!(at("remote-sessions.json").exists(), "other files are never touched");
         drop(holder);
+    }
 
     /// The resume of a session that ran in another checkout must land in that checkout: the store
     /// record, not the pane's workspace, names the project. Pinned because the jail that guards a
