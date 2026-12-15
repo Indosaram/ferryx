@@ -166,6 +166,9 @@ const ROUTES: &[RouteEntry] = &[
     route("POST", "/api/v1/supervisor/actions/{id}/undo", Device, "Undo one supervisor action."),
     route("POST", "/api/v1/supervisor/observe", Device, "A standby's observation of its own panes."),
     route("POST", "/api/v1/supervisor/lane-lifecycle", Device, "Forward a lane-lifecycle operation to the holder."),
+    route("POST", "/api/v1/supervisor/peer/read", Device, "A same-account standby desktop reads one supervisor view from the holder (attach channel only)."),
+    route("POST", "/api/v1/supervisor/peer/converse", Device, "A same-account standby desktop sends an owner message to the holder's supervisor (attach channel only)."),
+    route("POST", "/api/v1/supervisor/peer/control", Device, "A same-account standby desktop sends one panel control to the holder (attach channel only)."),
     // Reference chat
     route("GET", "/api/v1/reference-chat/{sessionId}/history", Device, "Reference-chat history."),
     route("GET", "/api/v1/reference-chat/{sessionId}/payload", Device, "One transcript part by opaque ref."),
