@@ -2,7 +2,7 @@
 // model that machine's desktop published. The remote adds only what the desktop cannot know:
 // which groups this browser folded and which row is being attached right now.
 import { isTauri } from "@tauri-apps/api/core";
-import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle } from "lucide-react";
+import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle, Trash2 } from "lucide-react";
 import { useEffect, useId, useState, type ComponentProps, type ReactNode } from "react";
 import { SidebarHoverCardProvider, sidebarActivityLabel, useSidebarHoverCardTrigger } from "../components/sidebar/SidebarHoverCard";
 
@@ -82,6 +82,8 @@ export type RemoteSidebarProps = {
   readonly groupedTouch?: boolean;
   readonly pending: RemoteSidebarPending | null;
   readonly onSelect: (target: RemoteSidebarTarget) => void;
+  /** Phone home rows: offers Delete on managed worktrees (never the main checkout); absent hides it. */
+  readonly onDeleteWorktree?: (target: RemoteSidebarTarget) => void;
   readonly onRetrySection?: (machineId: string) => void;
   /** Opens the connection details for a machine whose read stalled. */
   readonly onViewConnectionDetails?: (machineId: string) => void;
@@ -406,6 +408,18 @@ function TouchWorktreeSection({
                               ) : null}
                               <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-tertiary" />
                             </GroupedTouchWorktreeButton>
+                            {sidebar.onDeleteWorktree && node.worktreeSlug && !node.stale ? (
+                              <button
+                                type="button"
+                                data-testid="remote-sidebar-row-delete"
+                                aria-label={`Delete ${node.label}`}
+                                disabled={locked}
+                                onClick={() => sidebar.onDeleteWorktree?.({ machineId: section.machineId, project, node })}
+                                className="mr-1 grid size-11 shrink-0 place-items-center rounded-lg text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                              >
+                                <Trash2 aria-hidden="true" className="size-4" />
+                              </button>
+                            ) : null}
                             {node.pullRequest?.url ? (
                               <a
                                 href={node.pullRequest.url}
