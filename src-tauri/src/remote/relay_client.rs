@@ -3513,18 +3513,22 @@ mod tests {
 
     #[tokio::test]
     async fn ws_bridge_gateway_401_answers_ready_false_401() {
-        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Response};
         let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gateway_addr = gateway.local_addr().unwrap().to_string();
+        // The gateway refuses the upgrade the way axum does for a bad device token.
         let gateway_task = tokio::spawn(async move {
-            let (tcp, _) = gateway.accept().await.unwrap();
-            let refuse = |_: &HandshakeRequest, _: Response| -> Result<Response, ErrorResponse> {
-                Err(tokio_tungstenite::tungstenite::http::Response::builder()
-                    .status(401)
-                    .body(None)
-                    .unwrap())
-            };
-            assert!(tokio_tungstenite::accept_hdr_async(tcp, refuse).await.is_err());
+            let (mut tcp, _) = gateway.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0u8; 1];
+                tcp.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            assert!(head.starts_with("GET /api/v1/events HTTP/1.1\r\n"), "{head}");
+            tcp.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
         });
         let (mut relay, daemon) = bridge_data_pair().await;
         let bridge = spawn_bridge(daemon, gateway_addr);
