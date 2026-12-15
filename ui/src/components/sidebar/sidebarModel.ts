@@ -19,7 +19,7 @@ import {
   worktreeLabel,
   worktreeRowHost,
 } from "./sidebarLabels";
-import { deduplicateSidebarProjects } from "./sidebarDedup";
+import { deduplicateSidebarProjects, resolveSshHostToPairedHost } from "./sidebarDedup";
 import { applyWorktreeOrder, groupWorktreesByProject, worktreeSortableId, type SidebarRowsInput } from "./sidebarRows";
 import {
   pairedSlotStatus,
@@ -66,6 +66,13 @@ export type SidebarWorktreeNode = {
   hostConnectivity?: HostConnectivity | null;
   stale: boolean;
   listingFailure: string | null;
+  /**
+   * The machine this row lives on, the same for every way of reaching it (local, SSH, paired), so
+   * the view can draw one block per machine. Absent on snapshots from older desktops.
+   */
+  machineKey?: string;
+  /** True for a member's own checkout (its repo root); every other row is a worktree. */
+  root?: boolean;
 };
 
 export type SidebarProjectNode = {
@@ -89,6 +96,11 @@ export type SidebarModel = {
   projects: SidebarProjectNode[];
   collapsedGroupIds: string[];
   advancedFeatures: boolean;
+  /**
+   * Every worktree row is listed. When false each machine shows only its checkout and the rest sit
+   * behind a per-machine toggle. Absent on older snapshots, which list every row.
+   */
+  showWorktrees?: boolean;
   emptyState: "noProjects" | null;
   /** Set only on a published snapshot: the desktop's live-only signals at publish time. */
   signals?: SidebarSessionSignals;
@@ -114,6 +126,8 @@ export type SidebarModelInput = SidebarRowsInput & {
   readonly laneLifecycles?: Readonly<Record<string, SidebarLaneLifecycle>>;
   readonly collapsedGroupIds: ReadonlySet<string>;
   readonly advancedFeatures: boolean;
+  /** The owner's "Show worktrees in the sidebar" choice; builders without one list every row. */
+  readonly showWorktrees?: boolean;
   readonly listingFailures: Readonly<Record<string, string>>;
 };
 
@@ -128,6 +142,22 @@ export function worktreeLifecycleKey(row: Worktree, workspaceId: string): string
 function memberKind(project: RegisteredProject): SidebarMemberKind {
   if (project.target?.kind === "ssh") return "ssh";
   return project.target?.kind === "pairedDaemon" ? "paired" : "local";
+}
+
+const sameRoot = (a: string, b: string) =>
+  a.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() === b.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+
+/**
+ * One key per machine whichever way it is reached: a paired host keys on its machine id, and an
+ * SSH host that resolves to a paired host takes that host's key, so both land in one block.
+ */
+function machineKey(project: RegisteredProject, input: SidebarModelInput, sshToPaired: ReadonlyMap<string, string>): string {
+  const target = project.target;
+  if (!target || target.kind === "local") return "local";
+  const pairedHostId = target.kind === "pairedDaemon" ? target.hostId : sshToPaired.get(target.hostId);
+  if (pairedHostId === undefined) return `ssh:${target.hostId}`;
+  const machineId = input.remoteState.hosts[pairedHostId]?.machineId;
+  return machineId ? `machine:${machineId}` : `paired:${pairedHostId}`;
 }
 
 function worktreeNode(groupId: string, row: Worktree, input: SidebarModelInput, label = worktreeLabel(row)): SidebarWorktreeNode {
@@ -173,10 +203,16 @@ function projectNode(group: ProjectGroup, rows: readonly Worktree[], input: Side
   const standalone = isStandaloneRemoteGroup(group);
   const root = rows.find((row) => row.path === project.repoRoot && (row.workspaceId ?? project.workspaceId) === project.workspaceId)
     ?? projectRootWorktree(project, hostLabel ?? undefined);
+  const sshToPaired = resolveSshHostToPairedHost(input.hosts, input.remoteState);
+  const placed = (row: Worktree, node: SidebarWorktreeNode): SidebarWorktreeNode => {
+    const member = group.memberProjects.find((candidate) => candidate.workspaceId === (row.workspaceId ?? project.workspaceId))
+      ?? project;
+    return { ...node, machineKey: machineKey(member, input, sshToPaired), root: sameRoot(row.path, member.repoRoot) };
+  };
   // A lone SSH project is one root row named after the folder, never a managed slug.
   const worktrees = standalone
-    ? [worktreeNode(group.groupId, root, input, workspaceName(root))]
-    : rows.map((row) => worktreeNode(group.groupId, row, input));
+    ? [{ ...placed(root, worktreeNode(group.groupId, root, input, workspaceName(root))), root: true }]
+    : rows.map((row) => placed(row, worktreeNode(group.groupId, row, input)));
   return {
     groupId: group.groupId,
     label: projectDisplayLabel(project, hostLabel, groupHeaderShowsHost(group)),
@@ -277,6 +313,7 @@ export function buildSidebarModel(input: SidebarModelInput): SidebarModel {
     projects,
     collapsedGroupIds: projects.map((node) => node.groupId).filter((id) => input.collapsedGroupIds.has(id)),
     advancedFeatures: input.advancedFeatures,
+    showWorktrees: input.showWorktrees ?? true,
     emptyState: input.projects.length === 0 ? "noProjects" : null,
   };
 }
@@ -298,6 +335,43 @@ export function filterSidebarModel(model: SidebarModel, query: string) {
 
 export function worktreeActivityKey(workspaceId: string, path: string): string {
   return `${workspaceId}\0${path}`;
+}
+
+/** One machine's rows inside a project: what stays on screen and what the toggle reveals. */
+export type SidebarMachineBlock = {
+  readonly machineKey: string;
+  /** Every row of the machine in sidebar order; `shown` and `hidden` partition it. */
+  readonly rows: readonly SidebarWorktreeNode[];
+  readonly shown: readonly SidebarWorktreeNode[];
+  readonly hidden: readonly SidebarWorktreeNode[];
+};
+
+/**
+ * Splits a project's rows into one block per machine, in the order each machine first appears.
+ * A machine's own checkout always shows; its worktrees stay hidden unless `keepVisible` says so
+ * (the open row, a pinned row, a search hit). Rows from a snapshot that predates `machineKey`
+ * all show, since there is no way to tell a checkout from a worktree there.
+ */
+export function sidebarMachineBlocks(
+  rows: readonly SidebarWorktreeNode[],
+  keepVisible: (node: SidebarWorktreeNode) => boolean,
+): SidebarMachineBlock[] {
+  const blocks = new Map<string, SidebarWorktreeNode[]>();
+  for (const node of rows) {
+    const key = node.machineKey ?? "";
+    const block = blocks.get(key);
+    if (block) block.push(node);
+    else blocks.set(key, [node]);
+  }
+  return [...blocks].map(([machineKey, machineRows]) => {
+    const visible = (node: SidebarWorktreeNode) => node.machineKey === undefined || node.root === true || keepVisible(node);
+    return {
+      machineKey,
+      rows: machineRows,
+      shown: machineRows.filter(visible),
+      hidden: machineRows.filter((node) => !visible(node)),
+    };
+  });
 }
 
 export type SidebarLiveSignals = {

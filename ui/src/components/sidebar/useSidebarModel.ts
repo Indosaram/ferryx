@@ -5,6 +5,7 @@
 import { useEffect, useMemo, useReducer, useSyncExternalStore } from "react";
 
 import { useAdvancedFeatures } from "../../lib/advancedFeatures";
+import { useSidebarShowWorktrees } from "../../lib/generalSettings";
 import { getPairedHostReachability, subscribePairedHostReachability } from "../../lib/pairedHostReachability";
 import { getPairedHostRoute, subscribePairedHostRoute } from "../../lib/pairedHostRoute";
 import { getPairedHostPlatforms, resolvePairedHostPlatform, subscribePairedHostPlatforms } from "../../lib/pairedHostPlatform";
@@ -50,6 +51,7 @@ export function useSidebarModel(source: DesktopSidebarSource, persisted: Desktop
   const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const listingFailures = useSyncExternalStore(worktreeListingFailureStore.subscribe, worktreeListingFailureStore.getState);
   const advancedFeatures = useAdvancedFeatures();
+  const showWorktrees = useSidebarShowWorktrees();
   const platforms = useSyncExternalStore(subscribePairedHostPlatforms, getPairedHostPlatforms, getPairedHostPlatforms);
   const tailscaleTargets = useTailscaleTargetsByHost();
   // Paired rows read reachability non-reactively, so rebuild whenever it changes.
@@ -83,7 +85,8 @@ export function useSidebarModel(source: DesktopSidebarSource, persisted: Desktop
     ...(laneLifecycles ? { laneLifecycles } : {}),
     collapsedGroupIds,
     advancedFeatures,
+    showWorktrees,
     listingFailures,
-  }), [advancedFeatures, collapsedGroupIds, laneLifecycles, laneOrder, listingFailures, rowsInput, worktreeOrder]);
+  }), [advancedFeatures, collapsedGroupIds, laneLifecycles, laneOrder, listingFailures, rowsInput, showWorktrees, worktreeOrder]);
   return { model, rowsInput };
 }

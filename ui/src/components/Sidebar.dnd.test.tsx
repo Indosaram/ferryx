@@ -111,6 +111,7 @@ function visibleWorktreeNames() {
 
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("ferryx.sidebar.showWorktrees", "true");
   dndHarness.sensors.length = 0;
   localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify([]));
 });

@@ -66,6 +66,8 @@ export const FILE_OPEN_TARGETS_STORAGE_KEY = "ferryx.fileOpen.targets";
 export const ADVANCED_FEATURES_STORAGE_KEY = "ferryx.ui.advancedFeatures";
 /** General > "Reveal new worktrees in the sidebar": "true" or "false", absent means on. */
 export const SIDEBAR_REVEAL_ON_WORKTREE_CREATE_STORAGE_KEY = "ferryx.sidebar.revealOnWorktreeCreate";
+/** General > "Show worktrees in the sidebar": "true" lists every worktree; absent or "false" hides them. */
+export const SIDEBAR_SHOW_WORKTREES_STORAGE_KEY = "ferryx.sidebar.showWorktrees";
 
 /**
  * The per-mode sidebar width key: `ferryx.sidebar.width.<mode>`.
