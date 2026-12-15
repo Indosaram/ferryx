@@ -33,7 +33,8 @@ pub(crate) async fn settle_owner_delivery(
     use crate::supervisor::obligations::{mark_answered, mark_delivery_uncertain};
     let mut last_error = String::new();
     for _ in 0..2 {
-        match post_checked(answer.channel, answer.thread, answer.text).await {
+        let posted = post_checked(answer.channel, answer.thread, answer.text);
+        match crate::outbound_rate::keep(posted).await {
             Ok(outcome) => {
                 if outcome.answered_owner() {
                     if let Err(error) = mark_answered(pool, "slack", source_message_id).await {
@@ -65,7 +66,12 @@ impl crate::supervisor::obligations::ObligationNotifier for SlackObligationNotif
     ) -> crate::error::Result<bool> {
         let Some(channel) = obligation.channel_id.as_deref() else { return Ok(false) };
         let outcome =
-            super::slack_turn::post_checked(channel, obligation.thread_id.as_deref(), text).await?;
+            crate::outbound_rate::keep(super::slack_turn::post_checked(
+                channel,
+                obligation.thread_id.as_deref(),
+                text,
+            ))
+            .await?;
         Ok(outcome.answered_owner())
     }
 }

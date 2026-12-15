@@ -881,6 +881,12 @@ async fn post_message_posted(
     let Some(response) = slack_call("chat.postMessage", body).await? else {
         return Ok(None);
     };
+    if crate::outbound_rate::was_held(&response) {
+        return Ok(Some(super::reply::PostedMessage {
+            channel: session.channel_id.clone(),
+            ts: None,
+        }));
+    }
     let _ = attach_voice_reply(
         &session.channel_id,
         session.thread_id.as_deref(),
@@ -1256,6 +1262,9 @@ async fn slack_call_checked(
     let Some(token) = bot_token() else {
         return Ok(None);
     };
+    if crate::outbound_rate::hold_slack_post(method, &body).await {
+        return Ok(Some(crate::outbound_rate::held_response(&body)));
+    }
     let base = api_base();
     refuse_live_endpoint(&base).map_err(CallFailure::Definite)?;
     let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15));
@@ -1401,15 +1410,18 @@ pub async fn deliver_omo(channel: &str, thread: Option<&str>, text: &str) -> Res
     );
     let (text, tables) =
         crate::table_image::transform_markdown_tables(&crate::outbound_redact::redact(text));
-    let mut posted = false;
+    let (mut posted, mut sent) = (false, false);
     for chunk in super::mrkdwn::render(&text) {
         let mut body = json!({ "channel": channel, "text": chunk });
         if let Some(thread) = thread {
             body["thread_ts"] = json!(thread);
         }
-        posted |= slack_method("chat.postMessage", body).await?;
+        if let Some(response) = slack_call("chat.postMessage", body).await? {
+            posted = true;
+            sent |= !crate::outbound_rate::was_held(&response);
+        }
     }
-    if posted {
+    if sent {
         let _ = attach_voice_reply(channel, thread, thread, &text).await;
         upload_tables(&session, &tables).await?;
     }
