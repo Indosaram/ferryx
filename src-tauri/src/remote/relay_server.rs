@@ -368,6 +368,10 @@ pub struct IncomingSessionNotice {
     pub session_id: String,
     #[serde(default)]
     pub opaque: bool,
+    /// Set only for a daemon that advertised `wsBridgeV1`: the data half carries a raw
+    /// WebSocket frame bridge (`WsBridgeOpen`) instead of a byte stream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ws_bridge: bool,
 }
 
 /// Which of the two tunnel halves a pending registry entry holds.
@@ -1990,6 +1994,7 @@ impl RelayState {
         match channel.tx.try_send(IncomingSessionNotice {
             session_id: session_id.into(),
             opaque,
+            ws_bridge: false,
         }) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => return Err(IssueRejection::Busy),
@@ -2406,6 +2411,7 @@ impl RelayState {
                 .try_send(IncomingSessionNotice {
                     session_id,
                     opaque: false,
+                    ws_bridge: false,
                 })
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
@@ -2507,7 +2513,7 @@ async fn socket_ticket_handler(
     Ok(Json(SocketTicketResponse { ticket, expires_at }).into_response())
 }
 
-fn valid_socket_target(target: &str) -> bool {
+pub(crate) fn valid_socket_target(target: &str) -> bool {
     target == "/api/v1/events"
         || target.strip_prefix("/api/v1/terminal/").is_some_and(|id| {
             !id.is_empty()

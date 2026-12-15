@@ -9,8 +9,9 @@
 //!   check), an 8 MiB-class `GET /api/v1/capabilities` body (identity or chunked framing, chosen
 //!   per request by the `x-relay-perf-framing` header) and a terminal WebSocket that echoes probe
 //!   messages, discards client data and streams paced output on request. Prints `READY` once the
-//!   relay accepted the control channel. `--advertise-ws-bridge` is recorded but inert until the
-//!   daemon can advertise the ws-bridge capability.
+//!   relay accepted the control channel. Without `--advertise-ws-bridge` it sets
+//!   `FERRYX_RELAY_WS_BRIDGE=0`, so the daemon omits the ws-bridge capability and the relay keeps
+//!   the duplex bridge.
 //! - `probe`: waits (bounded) for the relay's `/healthz`; exits 3 with `relay not reachable`.
 //! - `m1`: timed GETs of the capabilities body through the relay; one JSON line per run.
 //! - `m2`: paced browser terminal streams through the relay's WebSocket bridge with a 10 Hz echo
@@ -326,10 +327,9 @@ async fn daemon(args: &Args) -> Outcome {
     let machine_id = args.text("machine-id")?.to_owned();
     let token = args.token()?;
     let ready_secs: u64 = args.number("ready-timeout-secs", 20)?;
-    if args.flag("advertise-ws-bridge") {
-        eprintln!(
-            "relay_perf daemon: --advertise-ws-bridge recorded; inert until the daemon ws-bridge capability exists"
-        );
+    if !args.flag("advertise-ws-bridge") {
+        // Read by the relay client at every control connect; set before the client starts.
+        std::env::set_var("FERRYX_RELAY_WS_BRIDGE", "0");
     }
 
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
