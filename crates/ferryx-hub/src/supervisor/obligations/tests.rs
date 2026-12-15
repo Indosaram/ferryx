@@ -400,7 +400,10 @@ fn a_launch_hold_reads_as_waiting_on_setup_or_failed_never_as_running() {
         holding_line(OwnerLanguage::Korean, "running", Some(&failed)),
         line,
     ] {
-        assert!(!line.contains("진행") && !line.contains("다시 시도하고"), "{line}");
+        assert!(
+            !line.contains("진행") && !line.contains("다시 시도하고"),
+            "{line}"
+        );
     }
 }
 

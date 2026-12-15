@@ -78,7 +78,10 @@ fn report_state(state: RunState, setup_wait: bool) -> String {
 
 /// [`report_key`] of a degraded goal waiting on setup.
 pub fn setup_wait_key(goal_id: &str, revision: i64) -> String {
-    format!("{}:setup", report_key(goal_id, revision, RunState::Degraded))
+    format!(
+        "{}:setup",
+        report_key(goal_id, revision, RunState::Degraded)
+    )
 }
 
 /// Whether `state` is a settle the owner must hear about.

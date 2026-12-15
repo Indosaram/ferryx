@@ -208,7 +208,10 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
     fail_for_config(&dispatcher).await;
     let (report, detail) = degraded_report(&pool, &goal_id, true).await;
     let report = report.expect("the setup wait is reported");
-    assert!(report.starts_with("⏸ 설정 대기: Write result.txt\n"), "{report}");
+    assert!(
+        report.starts_with("⏸ 설정 대기: Write result.txt\n"),
+        "{report}"
+    );
     assert!(report.contains("자동으로 다시 시도"), "{report}");
     assert!(!report.starts_with("failed"), "{report}");
     let hold = launch_hold(&detail).expect("a launch hold");
@@ -221,20 +224,33 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
     );
     let line = holding_of(&detail);
     assert!(line.contains("⏸ 설정 대기: "), "{line}");
-    assert!(!line.contains("진행"), "a held launch is never shown running: {line}");
+    assert!(
+        !line.contains("진행"),
+        "a held launch is never shown running: {line}"
+    );
 
     // The retry semantics are unchanged: the sweep retries it until the limit, and only the hold
     // left with no retry is reported as failed.
     for attempt in 1..=AUTO_RETRY_LIMIT {
-        assert_eq!(dispatcher.retry_config_failures().await.len(), 1, "attempt {attempt}");
+        assert_eq!(
+            dispatcher.retry_config_failures().await.len(),
+            1,
+            "attempt {attempt}"
+        );
         assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
         fail_for_config(&dispatcher).await;
         let (failure, _) = degraded_report(&pool, &goal_id, false).await;
         if attempt < AUTO_RETRY_LIMIT {
-            assert_eq!(failure, None, "attempt {attempt}: retries are left, nothing failed yet");
+            assert_eq!(
+                failure, None,
+                "attempt {attempt}: retries are left, nothing failed yet"
+            );
         } else {
             let failure = failure.expect("the last failed retry is reported");
-            assert!(failure.starts_with("failed: Write result.txt\n"), "{failure}");
+            assert!(
+                failure.starts_with("failed: Write result.txt\n"),
+                "{failure}"
+            );
             assert!(failure.contains("Tell me to retry"), "{failure}");
         }
         backdate_last_retry(&pool, &goal_id).await;
@@ -249,7 +265,10 @@ async fn a_terminal_launch_failure_is_shown_failed_and_is_not_retried() {
     let dispatcher = dispatcher(
         &pool,
         Arc::new(RecordingControl::observing()),
-        Arc::new(FixedLauncher::without_agent(PANE, "the agent pane crashed while starting")),
+        Arc::new(FixedLauncher::without_agent(
+            PANE,
+            "the agent pane crashed while starting",
+        )),
     );
     let results = dispatcher.drain().await;
     assert!(
@@ -263,10 +282,16 @@ async fn a_terminal_launch_failure_is_shown_failed_and_is_not_retried() {
     let (report, detail) = degraded_report(&pool, &goal_id, false).await;
     let report = report.expect("the failure is reported");
     assert!(report.starts_with("failed: Write result.txt\n"), "{report}");
-    assert_eq!(degraded_report(&pool, &goal_id, true).await.0, None, "never as waiting on setup");
+    assert_eq!(
+        degraded_report(&pool, &goal_id, true).await.0,
+        None,
+        "never as waiting on setup"
+    );
     assert_eq!(
         launch_hold(&detail),
-        Some(LaunchHold::Failed("the agent pane crashed while starting".into()))
+        Some(LaunchHold::Failed(
+            "the agent pane crashed while starting".into()
+        ))
     );
     assert_eq!(
         holding_of(&detail),
@@ -292,7 +317,11 @@ fn only_launch_failures_are_launch_holds() {
         launch_hold("LAUNCH_FAILED: lane sv-x is missing"),
         Some(LaunchHold::Failed("lane sv-x is missing".into()))
     );
-    for other in ["VERIFIER_FAILED: verify.sh exited 1", "LAUNCH_FAILED_CONFIGURED: not the code", ""] {
+    for other in [
+        "VERIFIER_FAILED: verify.sh exited 1",
+        "LAUNCH_FAILED_CONFIGURED: not the code",
+        "",
+    ] {
         assert_eq!(launch_hold(other), None, "{other}");
     }
     assert_eq!(

@@ -131,8 +131,11 @@ impl GoalProgress {
         if self.run_state != "degraded" {
             return None;
         }
-        self.detail.as_deref().and_then(crate::supervisor::launch_hold)
+        self.detail
+            .as_deref()
+            .and_then(crate::supervisor::launch_hold)
     }
+
     /// Work is still running: not settled, held, paused or cancelled.
     pub fn active(&self) -> bool {
         matches!(

@@ -71,8 +71,8 @@ pub fn launch_hold(detail: &str) -> Option<LaunchHold> {
             .map(|rest| rest.lines().next().unwrap_or("").trim().to_owned())
     };
     if is_config_launch_failure(detail) {
-        let setup = reason(dispatcher::LAUNCH_FAILED_CONFIG)
-            .or_else(|| reason(dispatcher::LAUNCH_FAILED));
+        let setup =
+            reason(dispatcher::LAUNCH_FAILED_CONFIG).or_else(|| reason(dispatcher::LAUNCH_FAILED));
         return Some(LaunchHold::Setup(setup.unwrap_or_default()));
     }
     reason(dispatcher::LAUNCH_FAILED).map(LaunchHold::Failed)
@@ -89,13 +89,11 @@ impl LaunchHold {
 
     /// `⏸ 설정 대기: <reason>` or `⛔ 실행 실패: <reason>`, in Korean or English.
     pub fn owner_line_in(&self, korean: bool) -> String {
-        let (label, reason) = match self {
-            Self::Setup(reason) => (
-                if korean { "설정 대기" } else { "waiting on setup" },
-                reason,
-            ),
-            Self::Failed(reason) => (if korean { "실행 실패" } else { "launch failed" }, reason),
+        let (korean_label, english_label, reason) = match self {
+            Self::Setup(reason) => ("설정 대기", "waiting on setup", reason),
+            Self::Failed(reason) => ("실행 실패", "launch failed", reason),
         };
+        let label = if korean { korean_label } else { english_label };
         let prefix = self.status().prefix();
         if reason.is_empty() {
             format!("{prefix}{label}")
