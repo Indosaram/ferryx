@@ -58,6 +58,10 @@ pub const CONSENT_EVENT: &str = "rd-host-consent";
 pub const STATE_CHANGED_EVENT: &str = "rd-host-state-changed";
 /// Bound on how long starting the host (capture probe, encoder setup, bind) may take.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a stream request waits for loopback to refuse a probe datagram to the running host's
+/// UDP port. A refusal arrives at once on loopback; a live port never answers, so this is the
+/// whole cost on the healthy path.
+const UDP_PROBE_WAIT: Duration = Duration::from_millis(50);
 /// How long one request waits for Windows to describe a capturable output (the secure desktop or
 /// a display that is still waking up) before it fails. Inside [`START_TIMEOUT`].
 #[cfg(target_os = "windows")]
@@ -764,6 +768,19 @@ impl RemoteDesktopHost {
                 SocketAddr::from((Ipv4Addr::LOCALHOST, status.udp_port)),
             ));
         }
+        // The host can lose its UDP socket while TCP keeps accepting: macOS detached it from the
+        // kernel on a machine where the port stayed free and every datagram to it was refused.
+        // The stream bridge then failed on the first datagram and the viewer reconnected forever
+        // into the same dead port, so a stream request rebinds a host whose UDP port is refused.
+        if let Some(udp) = inner.running.as_ref().map(|running| running.udp) {
+            if loopback_udp_refused(udp.port(), UDP_PROBE_WAIT) {
+                tracing::warn!(
+                    udp_port = udp.port(),
+                    "remote desktop host UDP port refuses datagrams; restarting the host"
+                );
+                Self::stop_locked(&mut inner);
+            }
+        }
         if inner.running.is_none() {
             self.start_locked(&mut inner);
         }
@@ -1205,6 +1222,27 @@ async fn next_datagram(
     }
 }
 
+/// Whether loopback refuses a datagram to UDP `port`, i.e. nothing receives there. The kernel
+/// answers a datagram to an unbound port with ICMP port unreachable, which a connected socket
+/// reports as `ConnectionRefused` (`ConnectionReset` on Windows). A live port stays silent, so
+/// this waits out `wait` and answers `false`.
+fn loopback_udp_refused(port: u16, wait: Duration) -> bool {
+    let probe = || -> std::io::Result<()> {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        socket.connect((Ipv4Addr::LOCALHOST, port))?;
+        socket.set_read_timeout(Some(wait))?;
+        socket.send(&[0])?;
+        socket.recv(&mut [0_u8; 1]).map(drop)
+    };
+    matches!(
+        probe(),
+        Err(error) if matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+        )
+    )
+}
+
 async fn bridge(
     socket: WebSocket,
     tcp_addr: SocketAddr,
@@ -1387,10 +1425,20 @@ async fn stream_handler(
         .on_upgrade(move |socket| async move {
             tokio::select! {
                 biased;
-                _ = revocation.wait_for(|revoked| *revoked) => {}
-                result = bridge(socket, tcp, udp, datagrams) => {
-                    if let Err(error) = result {
-                        tracing::debug!(%error, "remote desktop stream ended");
+                _ = revocation.wait_for(|revoked| *revoked) => {
+                    tracing::warn!(
+                        device = %device.id,
+                        "remote desktop stream ended: device revoked"
+                    );
+                }
+                result = bridge(socket, tcp, udp, datagrams) => match result {
+                    Ok(()) => tracing::info!(device = %device.id, "remote desktop stream ended"),
+                    Err(error) => {
+                        tracing::warn!(
+                            device = %device.id,
+                            %error,
+                            "remote desktop stream ended with an error"
+                        );
                     }
                 }
             }
@@ -1439,6 +1487,22 @@ pub fn router(state: Arc<RemoteGatewayState>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_udp_probe_tells_a_dead_port_from_a_live_one() {
+        let live = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let live_port = live.local_addr().unwrap().port();
+        assert!(!loopback_udp_refused(live_port, Duration::from_millis(100)));
+        // The probe datagram reached the live socket, which is why no refusal came back.
+        live.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(live.recv(&mut [0_u8; 4]).unwrap(), 1);
+
+        let dead = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        // Returns as soon as the refusal arrives; the bound only caps a broken stack.
+        assert!(loopback_udp_refused(dead_port, Duration::from_secs(5)));
+    }
 
     #[test]
     fn stream_frames_round_trip_on_both_channels() {

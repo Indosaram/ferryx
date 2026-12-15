@@ -1338,9 +1338,18 @@ pub async fn open_secure_websocket(
     )
     .await?;
     let (local, gateway) = tokio::io::duplex(256 * 1024);
+    let session_kind = target.session_kind;
     tokio::spawn(async move {
         // Ends when either side closes; dropping the socket closes `local`.
-        let _ = crate::remote::session_transport::proxy_secure_to_gateway(secure, gateway).await;
+        if let Err(error) =
+            crate::remote::session_transport::proxy_secure_to_gateway(secure, gateway).await
+        {
+            tracing::warn!(
+                ?session_kind,
+                %error,
+                "paired host e2e tunnel splice ended with an error"
+            );
+        }
     });
     let request = build_request()?;
     let (socket, _) = tokio::time::timeout(
