@@ -494,13 +494,18 @@ mod tests {
     #[test]
     fn punch_check_passes_when_the_punching_socket_stays_reachable() {
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        assert!(punch_keeps_socket_reachable(&[client.local_addr().unwrap()]));
+        let address = client.local_addr().unwrap();
+        assert!(punch_keeps_socket_reachable(&[address]));
         let mut buffer = [0; 64];
         client
             .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
         let (length, _) = client.recv_from(&mut buffer).unwrap();
-        assert_eq!(&buffer[..length], DIRECT_PATH_PUNCH, "the check punches the client");
+        assert_eq!(
+            &buffer[..length],
+            DIRECT_PATH_PUNCH,
+            "the check punches the client"
+        );
     }
 
     #[test]
