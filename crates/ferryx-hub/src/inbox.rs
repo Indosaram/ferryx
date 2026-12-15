@@ -639,15 +639,13 @@ const DIGEST_OWNER_STALE_HOURS: i64 = 72;
 const DIGEST_BOT_HOURS: i64 = 72;
 /// Bot conversations named on the bot line.
 const DIGEST_BOT_NAMES: usize = 3;
-/// The whole digest, in bytes, so it is at most this many characters and stays one Slack
-/// message (`chat::mrkdwn::MESSAGE_LIMIT` is 3900 bytes) after the mrkdwn conversion.
+/// The whole digest, in bytes of Slack text ([`slack_len`]), so it stays one Slack message
+/// (`chat::mrkdwn::MESSAGE_LIMIT` is 3900 bytes) after the mrkdwn conversion and escaping.
 const DIGEST_MAX_BYTES: usize = 3500;
 /// The cron and sign-in part of the digest, so the owner's own items always keep room.
 const DIGEST_TAIL_MAX_BYTES: usize = 1500;
 /// Characters of what to do on one owner line.
 const DIGEST_WHAT_CHARS: usize = 80;
-/// The dashboard address when `FERRYX_HUB_TRACKER_ADDR` is not set (the desktop's default).
-const DEFAULT_TRACKER_ADDR: &str = "127.0.0.1:9119";
 
 #[derive(sqlx::FromRow)]
 struct DigestRow {
@@ -702,13 +700,46 @@ fn digest_text_line(text: &str, max_chars: usize) -> String {
     crate::owner_alert::one_line(&kept.join("\n"), max_chars)
 }
 
-/// Where the owner reads the full list: the hub dashboard.
-fn dashboard_link() -> String {
-    let addr = crate::hub_env::var("FERRYX_HUB_TRACKER_ADDR")
-        .ok()
-        .filter(|addr| !addr.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_TRACKER_ADDR.to_owned());
-    format!("http://{}/", addr.trim())
+/// Where the owner reads the full list: the hub dashboard at the configured tracker address.
+fn dashboard_link() -> Option<String> {
+    dashboard_url(&crate::hub_env::var("FERRYX_HUB_TRACKER_ADDR").ok()?)
+}
+
+/// The dashboard URL of tracker address `addr`, or None when the owner cannot open it from
+/// Slack: a loopback or unspecified bind address only works on the hub's own machine.
+fn dashboard_url(addr: &str) -> Option<String> {
+    let addr = addr.trim();
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+    let host = host.trim_matches(['[', ']']);
+    let ip = host.parse::<std::net::IpAddr>().ok();
+    let local = ip.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified());
+    if local || host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    Some(format!("http://{addr}/"))
+}
+
+/// Bytes `text` takes in Slack once converted to mrkdwn, where `&`, `<` and `>` are escaped.
+fn slack_len(text: &str) -> usize {
+    crate::chat::mrkdwn::to_mrkdwn(text).len()
+}
+
+/// The line that counts the items a section leaves out, with the dashboard link if there is one.
+fn overflow_line(count: usize) -> String {
+    let locale = crate::locale::current();
+    let mut line = if locale.is_korean() {
+        format!("- 외 {count}건")
+    } else {
+        format!("- +{count} more")
+    };
+    if let Some(link) = dashboard_link() {
+        line.push_str(&if locale.is_korean() {
+            format!(" — 전체 목록: {link}")
+        } else {
+            format!(" — full list: {link}")
+        });
+    }
+    line
 }
 
 /// Rows arrive newest first; one entry per conversation keeps the newest action or message,
@@ -775,7 +806,6 @@ fn group_digest_rows(rows: Vec<DigestRow>) -> Vec<DigestGroup> {
     groups
 }
 
-/// A cron failure snippet opens with "cron script failed with Some(N): "; the cause follows it.
 /// What to do on one owner line: `text` without the cron failure prefix (a cron item stores
 /// the same failure text as its snippet and its proposed action) as one clean line.
 fn digest_what(source: &str, text: &str) -> Option<String> {
@@ -786,6 +816,7 @@ fn digest_what(source: &str, text: &str) -> Option<String> {
     Some(digest_text_line(text, DIGEST_WHAT_CHARS)).filter(|what| !what.is_empty())
 }
 
+/// A cron failure snippet opens with "cron script failed with Some(N): "; the cause follows it.
 fn strip_cron_boilerplate(snippet: &str) -> &str {
     let trimmed = snippet.trim_start();
     trimmed
@@ -803,38 +834,32 @@ struct DigestBlock {
 }
 
 impl DigestBlock {
-    /// The section within `budget` bytes. Entries that do not fit join the left-out items,
-    /// which are said once as "외 N건" with the dashboard link.
+    /// The section within `budget` bytes of Slack text ([`slack_len`]). Entries that do not
+    /// fit join the left-out items, which are said once on an [`overflow_line`].
     fn render(&self, budget: usize) -> String {
-        let locale = crate::locale::current();
-        let link = dashboard_link();
-        let overflow = |count: usize| {
-            if locale.is_korean() {
-                format!("- 외 {count}건 — 전체 목록: {link}")
-            } else {
-                format!("- +{count} more — full list: {link}")
-            }
-        };
         let mut out = self.heading.clone();
+        let mut used = slack_len(&out);
         let mut hidden = self.hidden;
         for (index, (line, _)) in self.lines.iter().enumerate() {
             let after: usize = self.lines[index + 1..].iter().map(|(_, count)| count).sum();
             let rest = hidden + after;
             let reserve = if rest > 0 {
-                overflow(rest).len() + 1
+                slack_len(&overflow_line(rest)) + 1
             } else {
                 0
             };
-            if out.len() + 1 + line.len() + reserve > budget {
+            let len = slack_len(line) + 1;
+            if used + len + reserve > budget {
                 hidden = rest + self.lines[index].1;
                 break;
             }
+            used += len;
             out.push('\n');
             out.push_str(line);
         }
         if hidden > 0 {
             out.push('\n');
-            out.push_str(&overflow(hidden));
+            out.push_str(&overflow_line(hidden));
         }
         out
     }
@@ -1086,26 +1111,30 @@ pub async fn build_scheduled_digest(
         }
     });
     // The cron and sign-in sections share what the bot and usage lines leave of the tail.
-    let fixed = bot_line.as_ref().map_or(0, |line| line.len() + 2) + usage_line.len();
-    let mut budget = DIGEST_TAIL_MAX_BYTES.saturating_sub(fixed);
+    let usage_room = slack_len(&usage_line) + 2;
+    let bot_room = bot_line.as_ref().map_or(0, |line| slack_len(line) + 2);
+    let mut budget = DIGEST_TAIL_MAX_BYTES.saturating_sub(bot_room + usage_room);
     let mut tail: Vec<String> = bot_line.into_iter().collect();
     for block in [cron, auth].into_iter().flatten() {
         let text = block.render(budget.saturating_sub(2));
-        budget = budget.saturating_sub(text.len() + 2);
+        budget = budget.saturating_sub(slack_len(&text) + 2);
         tail.push(text);
     }
-    tail.push(usage_line);
-    let tail = tail.join("\n\n");
-    let owner = owner.render(DIGEST_MAX_BYTES.saturating_sub(tail.len() + 2));
-    let mut message = format!("{owner}\n\n{tail}");
-    if message.len() > DIGEST_MAX_BYTES {
-        let mut end = DIGEST_MAX_BYTES;
-        while !message.is_char_boundary(end) {
-            end -= 1;
+    let tail_room = tail.iter().map(|part| slack_len(part) + 2).sum::<usize>();
+    let owner = owner.render(DIGEST_MAX_BYTES.saturating_sub(tail_room + usage_room));
+    let mut body = std::iter::once(owner).chain(tail).collect::<Vec<_>>().join("\n\n");
+    // Last resort, never reached within the budgets above: drop whole lines from the end of
+    // the body, never the usage line, until the message fits.
+    while slack_len(&body) + usage_room > DIGEST_MAX_BYTES {
+        match body.rfind('\n') {
+            Some(cut) => body.truncate(cut),
+            None => {
+                body.pop();
+            }
         }
-        message.truncate(end);
     }
-    Ok(Some(message))
+    body.truncate(body.trim_end().len());
+    Ok(Some(format!("{body}\n\n{usage_line}")))
 }
 
 #[cfg(test)]
@@ -1194,7 +1223,7 @@ mod tests {
         let text =
             owner_digest_section("x", many, DIGEST_OWNER_MAX_GROUPS).render(DIGEST_MAX_BYTES);
         assert!(
-            text.ends_with(&format!("\n- 외 8건 — 전체 목록: {}", dashboard_link())),
+            text.ends_with(&format!("\n{}", overflow_line(8))),
             "{text}"
         );
     }
@@ -1214,8 +1243,8 @@ mod tests {
                     "## Needs you — 3 conversations, 4 items\n\
                      - [KakaoTalk] room0 (Ann): where are you?\n\
                      - [KakaoTalk] room1 (Ann): where are you?\n\
-                     - +1 more — full list: {}",
-                    dashboard_link()
+                     {}",
+                    overflow_line(1)
                 )
             );
             assert_eq!(
@@ -1278,14 +1307,7 @@ mod tests {
                 .all(|line| line.contains(": TypeError: x is undefined https://mail.google.com/")),
             "{text}"
         );
-        assert_eq!(
-            overflow[0],
-            format!(
-                "- 외 {}건 — 전체 목록: {}",
-                40 - items.len(),
-                dashboard_link()
-            )
-        );
+        assert_eq!(overflow[0], overflow_line(40 - items.len()));
     }
 
     async fn owner_row(pool: &SqlitePool, id: &str, source: &str, thread: &str, (author, snippet): (&str, &str), at: &str, status: &str) {
@@ -1444,7 +1466,7 @@ mod tests {
             DIGEST_OWNER_MAX_GROUPS
         );
         assert!(
-            lines.contains(&format!("- 외 30건 — 전체 목록: {}", dashboard_link()).as_str()),
+            lines.contains(&overflow_line(30).as_str()),
             "{digest}"
         );
         assert!(
@@ -1543,6 +1565,44 @@ mod tests {
         assert!(
             digest.lines().any(|line| line == "- [크론] job-a: boom"),
             "{digest}"
+        );
+    }
+
+    /// Slack escapes `&`, `<` and `>`, so forty owner items full of them still fit one message
+    /// only because the budget is measured on the escaped text.
+    #[tokio::test]
+    async fn an_escape_heavy_day_is_one_slack_message() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let at = (now - TimeDelta::hours(1)).to_rfc3339();
+        let snippet = "&<>".repeat(60);
+        for n in 0..40 {
+            let id = format!("o{n}");
+            let who = format!("<R&D> team {n}");
+            owner_row(&pool, &id, "mail", &id, (&who, &snippet), &at, "open").await;
+            sqlx::query("UPDATE inbox_items SET link = ? WHERE id = ?")
+                .bind(format!("https://e.com/?a=1&b=2&c={n:0>40}"))
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
+        assert!(slack_len(&digest) <= DIGEST_MAX_BYTES, "{}", slack_len(&digest));
+        assert_eq!(crate::chat::mrkdwn::render(&digest).len(), 1, "{digest}");
+        assert!(digest.lines().last().unwrap().starts_with("사용량: "), "{digest}");
+    }
+
+    #[test]
+    fn only_an_address_the_owner_can_open_becomes_the_overflow_link() {
+        for local in ["127.0.0.1:9119", "0.0.0.0:9119", "[::1]:9119", "localhost:9119", ""] {
+            assert_eq!(dashboard_url(local), None, "{local}");
+        }
+        assert_eq!(
+            dashboard_url("100.64.0.7:9119").as_deref(),
+            Some("http://100.64.0.7:9119/")
         );
     }
 
