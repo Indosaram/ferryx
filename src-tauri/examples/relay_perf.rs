@@ -1,0 +1,862 @@
+//! Relay perf harness (plan relay-perf-wave2, todo 1). `scripts/relay-perf/run.sh` drives it on a
+//! Linux build host that reaches a firewalled staging relay through an SSH local forward.
+//!
+//!   cargo run --release --example relay_perf --no-default-features --features server -- <mode> [--flag value ...]
+//!
+//! Modes:
+//! - `daemon`: a harness daemon. The real token-mode `RelayClient` tunnels the relay's sessions to
+//!   an in-process synthetic gateway that serves `GET /api/v1/devices` (the relay's device-token
+//!   check), an 8 MiB-class `GET /api/v1/capabilities` body (identity or chunked framing, chosen
+//!   per request by the `x-relay-perf-framing` header) and a terminal WebSocket that echoes probe
+//!   messages, discards client data and streams paced output on request. Prints `READY` once the
+//!   relay accepted the control channel. `--advertise-ws-bridge` is recorded but inert until the
+//!   daemon can advertise the ws-bridge capability.
+//! - `probe`: waits (bounded) for the relay's `/healthz`; exits 3 with `relay not reachable`.
+//! - `m1`: timed GETs of the capabilities body through the relay; one JSON line per run.
+//! - `m2`: paced browser terminal streams through the relay's WebSocket bridge with a 10 Hz echo
+//!   RTT probe; one JSON line per run.
+//! - `summarize`: joins the client JSON lines with the relay, daemon and socket samples into one
+//!   JSON document with per-run rows, medians and p95.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::body::{Body, Bytes};
+use axum::extract::ws::{Message as GatewayMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use ferryx_lib::remote::relay_client::RelayClient;
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
+use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+/// The relay caps one proxied response at 8 MiB including the head and any chunk framing
+/// (`MAX_HTTP_SIZE` in `relay_server.rs`), so the body leaves room for both.
+const BODY_BYTES: usize = 8 * 1024 * 1024 - 64 * 1024;
+const CHUNK_BYTES: usize = 64 * 1024;
+const FRAMING_HEADER: &str = "x-relay-perf-framing";
+const TERMINAL_ID: &str = "relay-perf";
+const MIB: f64 = 1024.0 * 1024.0;
+/// Samples are taken every 200 ms; a window closes on the first sample at or after its end.
+const SAMPLE_SLACK_MS: u64 = 600;
+/// The idle RSS baseline is the median over this span right before a run starts.
+const IDLE_WINDOW_MS: u64 = 1000;
+
+/// Exit status for "the relay could not be reached"; `run.sh` reports it as such.
+const EXIT_UNREACHABLE: i32 = 3;
+
+#[derive(Debug)]
+struct Failure {
+    code: i32,
+    message: String,
+}
+
+impl Failure {
+    fn unreachable(message: String) -> Self {
+        Self {
+            code: EXIT_UNREACHABLE,
+            message: format!("relay not reachable: {message}"),
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self { code: 1, message }
+    }
+}
+
+type Outcome = Result<(), Failure>;
+
+struct Args {
+    values: HashMap<String, String>,
+    flags: HashSet<String>,
+}
+
+impl Args {
+    fn parse(raw: &[String]) -> Result<Self, String> {
+        let mut values = HashMap::new();
+        let mut flags = HashSet::new();
+        let mut index = 0;
+        while index < raw.len() {
+            let key = raw[index]
+                .strip_prefix("--")
+                .ok_or_else(|| format!("unexpected argument {:?}", raw[index]))?;
+            match raw.get(index + 1) {
+                Some(value) if !value.starts_with("--") => {
+                    values.insert(key.to_owned(), value.clone());
+                    index += 2;
+                }
+                _ => {
+                    flags.insert(key.to_owned());
+                    index += 1;
+                }
+            }
+        }
+        Ok(Self { values, flags })
+    }
+
+    fn text(&self, key: &str) -> Result<&str, String> {
+        self.values
+            .get(key)
+            .map(String::as_str)
+            .ok_or_else(|| format!("missing --{key}"))
+    }
+
+    fn number<T: FromStr>(&self, key: &str, default: T) -> Result<T, String> {
+        match self.values.get(key) {
+            None => Ok(default),
+            Some(value) => value
+                .parse()
+                .map_err(|_| format!("invalid --{key} {value:?}")),
+        }
+    }
+
+    fn flag(&self, key: &str) -> bool {
+        self.flags.contains(key)
+    }
+
+    fn token(&self) -> Result<String, String> {
+        let path = self.text("token-file")?;
+        let token = std::fs::read_to_string(path)
+            .map_err(|err| format!("cannot read --token-file {path}: {err}"))?
+            .trim()
+            .to_owned();
+        if token.is_empty() {
+            return Err(format!("--token-file {path} is empty"));
+        }
+        Ok(token)
+    }
+
+    fn relay(&self) -> Result<String, String> {
+        Ok(self.text("relay")?.trim_end_matches('/').to_owned())
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let Some((mode, rest)) = raw.split_first() else {
+        eprintln!("usage: relay_perf <daemon|probe|m1|m2|summarize> [--flag value ...]");
+        std::process::exit(2);
+    };
+    let outcome = match Args::parse(rest) {
+        Err(message) => Err(Failure { code: 2, message }),
+        Ok(args) => match mode.as_str() {
+            "daemon" => daemon(&args).await,
+            "probe" => probe(&args).await,
+            "m1" => m1(&args).await,
+            "m2" => m2(&args).await,
+            "summarize" => summarize(&args),
+            other => Err(Failure {
+                code: 2,
+                message: format!("unknown mode {other:?}"),
+            }),
+        },
+    };
+    if let Err(failure) = outcome {
+        eprintln!("relay_perf {mode}: {}", failure.message);
+        std::process::exit(failure.code);
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn millis(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+#[derive(Clone)]
+struct Gateway {
+    token: Arc<str>,
+    body: Bytes,
+}
+
+fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|value| value == token)
+}
+
+async fn devices(State(gateway): State<Gateway>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &gateway.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!([])).into_response()
+}
+
+async fn capabilities(State(gateway): State<Gateway>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &gateway.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let chunked = headers
+        .get(FRAMING_HEADER)
+        .is_some_and(|value| value.as_bytes() == b"chunked");
+    let content_type = [(CONTENT_TYPE, "application/octet-stream")];
+    if !chunked {
+        return (content_type, gateway.body.clone()).into_response();
+    }
+    // A stream without a size hint goes out with `Transfer-Encoding: chunked`.
+    let body = gateway.body.clone();
+    let chunks = (0..body.len()).step_by(CHUNK_BYTES).map(move |start| {
+        Ok::<_, std::io::Error>(body.slice(start..(start + CHUNK_BYTES).min(body.len())))
+    });
+    (content_type, Body::from_stream(futures_util::stream::iter(chunks))).into_response()
+}
+
+async fn terminal(
+    State(gateway): State<Gateway>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !authorized(&headers, &gateway.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    ws.on_upgrade(serve_terminal)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamSpec {
+    bytes_per_sec: u64,
+    msg_bytes: usize,
+    secs: u64,
+}
+
+/// Text `start {json}` begins a paced output stream, Text `p <seq>` is echoed at once, Binary is
+/// discarded. Output and echoes share one writer, as a real terminal's do.
+async fn serve_terminal(socket: WebSocket) {
+    let (mut sink, mut stream) = socket.split();
+    let (tx, mut rx) = mpsc::channel::<GatewayMessage>(64);
+    let writer = tokio::spawn(async move {
+        while let Some(message) = rx.recv().await {
+            if sink.send(message).await.is_err() {
+                break;
+            }
+        }
+        let _ = sink.close().await;
+    });
+    let mut source = None;
+    while let Some(Ok(message)) = stream.next().await {
+        match message {
+            GatewayMessage::Text(text) => {
+                let text = text.as_str();
+                if let Some(spec) = text.strip_prefix("start ") {
+                    let Ok(spec) = serde_json::from_str::<StreamSpec>(spec) else {
+                        break;
+                    };
+                    if spec.msg_bytes == 0 || spec.bytes_per_sec == 0 {
+                        break;
+                    }
+                    if let Some(previous) = source.replace(tokio::spawn(run_source(tx.clone(), spec))) {
+                        previous.abort();
+                    }
+                } else if text.starts_with("p ")
+                    && tx.send(GatewayMessage::Text(text.to_owned().into())).await.is_err()
+                {
+                    break;
+                }
+            }
+            GatewayMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    if let Some(source) = source {
+        source.abort();
+    }
+    drop(tx);
+    let _ = writer.await;
+}
+
+async fn run_source(tx: mpsc::Sender<GatewayMessage>, spec: StreamSpec) {
+    let payload = Bytes::from(vec![0x5a; spec.msg_bytes]);
+    let total = spec.bytes_per_sec * spec.secs / spec.msg_bytes as u64;
+    let per_sec = spec.bytes_per_sec as f64 / spec.msg_bytes as f64;
+    let started = tokio::time::Instant::now();
+    let mut tick = tokio::time::interval(Duration::from_millis(5));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut sent = 0u64;
+    while sent < total {
+        tick.tick().await;
+        let due = ((started.elapsed().as_secs_f64() * per_sec) as u64).min(total);
+        while sent < due {
+            if tx.send(GatewayMessage::Binary(payload.clone())).await.is_err() {
+                return;
+            }
+            sent += 1;
+        }
+    }
+    let done = format!("done {}", sent * spec.msg_bytes as u64);
+    let _ = tx.send(GatewayMessage::Text(done.into())).await;
+}
+
+async fn daemon(args: &Args) -> Outcome {
+    let relay = args.relay()?;
+    let machine_id = args.text("machine-id")?.to_owned();
+    let token = args.token()?;
+    let ready_secs: u64 = args.number("ready-timeout-secs", 20)?;
+    if args.flag("advertise-ws-bridge") {
+        eprintln!(
+            "relay_perf daemon: --advertise-ws-bridge recorded; inert until the daemon ws-bridge capability exists"
+        );
+    }
+
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .map_err(|err| format!("cannot bind the synthetic gateway: {err}"))?;
+    let gateway_addr = listener
+        .local_addr()
+        .map_err(|err| format!("synthetic gateway address: {err}"))?;
+    let router = Router::new()
+        .route("/api/v1/devices", get(devices))
+        .route("/api/v1/capabilities", get(capabilities))
+        .route("/api/v1/terminal/{terminal_id}", get(terminal))
+        .with_state(Gateway {
+            token: Arc::from(token.as_str()),
+            body: Bytes::from((0..BODY_BYTES).map(|i| (i % 251) as u8).collect::<Vec<u8>>()),
+        });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let client = RelayClient::with_gateway(relay.clone(), token, gateway_addr.to_string())
+        .with_machine_id(machine_id);
+    let runner = client.clone();
+    let tunnel = tokio::spawn(async move { runner.run().await });
+
+    let accepted = tokio::time::timeout(Duration::from_secs(ready_secs), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(50));
+        while !client.control_channel_accepted() {
+            poll.tick().await;
+        }
+    })
+    .await;
+    if accepted.is_err() {
+        let reason = client
+            .last_control_close_reason()
+            .unwrap_or_else(|| "no close reason".to_owned());
+        return Err(Failure::unreachable(format!(
+            "{relay} did not accept the control channel within {ready_secs}s ({reason})"
+        )));
+    }
+    println!("READY");
+    let _ = std::io::stdout().flush();
+
+    tokio::select! {
+        result = server => Err(format!("synthetic gateway stopped: {result:?}").into()),
+        result = tunnel => Err(format!("relay client stopped: {result:?}").into()),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    }
+}
+
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .tcp_nodelay(true)
+        .build()
+        .map_err(|err| format!("http client: {err}"))
+}
+
+async fn probe(args: &Args) -> Outcome {
+    let url = format!("{}/healthz", args.relay()?);
+    let secs: u64 = args.number("timeout-secs", 15)?;
+    let client = http_client()?;
+    let found = tokio::time::timeout(Duration::from_secs(secs), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            poll.tick().await;
+            let response = client
+                .get(&url)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await;
+            if response.is_ok_and(|response| response.status().is_success()) {
+                return;
+            }
+        }
+    })
+    .await;
+    match found {
+        Ok(()) => {
+            println!("relay reachable: {url}");
+            Ok(())
+        }
+        Err(_) => Err(Failure::unreachable(format!(
+            "{url} did not answer within {secs}s"
+        ))),
+    }
+}
+
+struct JsonLines(std::fs::File);
+
+impl JsonLines {
+    fn open(path: &str) -> Result<Self, String> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map(Self)
+            .map_err(|err| format!("cannot open --out {path}: {err}"))
+    }
+
+    fn write(&mut self, value: &Value) -> Result<(), String> {
+        writeln!(self.0, "{value}").map_err(|err| format!("cannot write a result line: {err}"))
+    }
+}
+
+async fn fetch_capabilities(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    framing: &str,
+) -> Result<(Duration, Duration, usize), String> {
+    let started = Instant::now();
+    let mut response = client
+        .get(url)
+        .bearer_auth(token)
+        .header(FRAMING_HEADER, framing)
+        .send()
+        .await
+        .map_err(|err| format!("GET {url}: {err}"))?;
+    let status = response.status().as_u16();
+    let mut ttfb = None;
+    let mut bytes = 0usize;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("GET {url} body: {err}"))?
+    {
+        ttfb.get_or_insert_with(|| started.elapsed());
+        bytes += chunk.len();
+    }
+    let total = started.elapsed();
+    if status != 200 || bytes != BODY_BYTES {
+        return Err(format!(
+            "GET {url}: status {status} with {bytes} body bytes, expected 200 with {BODY_BYTES}"
+        ));
+    }
+    Ok((ttfb.unwrap_or(total), total, bytes))
+}
+
+async fn m1(args: &Args) -> Outcome {
+    let relay = args.relay()?;
+    let machine = args.text("machine-id")?;
+    let token = args.token()?;
+    let runs: usize = args.number("runs", 20)?;
+    let gap_ms: u64 = args.number("gap-ms", 1500)?;
+    let framing = args.text("framing")?.to_owned();
+    if framing != "identity" && framing != "chunked" {
+        return Err(format!("--framing must be identity or chunked, not {framing:?}").into());
+    }
+    let mut out = JsonLines::open(args.text("out")?)?;
+    let url = format!("{relay}/host/{machine}/api/v1/capabilities");
+    let client = http_client()?;
+
+    // The relay validates the device token once and caches it; this unrecorded request keeps
+    // that extra round trip out of the first measured run.
+    fetch_capabilities(&client, &url, &token, &framing).await?;
+    for run in 0..runs {
+        // Idle gap: the summary takes the relay's idle RSS from the second before each run.
+        tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+        let start_ms = now_ms();
+        let (ttfb, total, bytes) = fetch_capabilities(&client, &url, &token, &framing).await?;
+        out.write(&json!({
+            "metric": "m1",
+            "framing": framing,
+            "run": run,
+            "startMs": start_ms,
+            "endMs": now_ms(),
+            "bytes": bytes,
+            "ttfbMs": millis(ttfb),
+            "totalMs": millis(total),
+        }))?;
+    }
+    Ok(())
+}
+
+async fn m2(args: &Args) -> Outcome {
+    let relay = args.relay()?;
+    let machine = args.text("machine-id")?;
+    let token = args.token()?;
+    let runs: usize = args.number("runs", 20)?;
+    let secs: u64 = args.number("secs", 60)?;
+    let bytes_per_sec: u64 = args.number("bytes-per-sec", 2 * 1024 * 1024)?;
+    let msg_bytes: usize = args.number("msg-bytes", 1024)?;
+    let probe_hz: u64 = args.number("probe-hz", 10)?;
+    let gap_ms: u64 = args.number("gap-ms", 1500)?;
+    if msg_bytes == 0 || bytes_per_sec == 0 || !(1..=1000).contains(&probe_hz) {
+        return Err("--msg-bytes and --bytes-per-sec must be positive and --probe-hz 1..=1000"
+            .to_owned()
+            .into());
+    }
+    let mut out = JsonLines::open(args.text("out")?)?;
+    let client = http_client()?;
+    let target = format!("/api/v1/terminal/{TERMINAL_ID}");
+    let ws_base = relay
+        .replacen("https://", "wss://", 1)
+        .replacen("http://", "ws://", 1);
+
+    for run in 0..runs {
+        tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+        let ticket: Value = client
+            .post(format!("{relay}/host/{machine}/api/v1/socket-ticket"))
+            .bearer_auth(&token)
+            .json(&json!({ "target": target }))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|err| format!("m2 run {run}: socket ticket: {err}"))?
+            .json()
+            .await
+            .map_err(|err| format!("m2 run {run}: socket ticket body: {err}"))?;
+        let ticket = ticket["ticket"]
+            .as_str()
+            .ok_or_else(|| format!("m2 run {run}: socket ticket response has no ticket"))?;
+        let url = format!("{ws_base}/host/{machine}{target}?ticket={ticket}");
+        let (socket, _) = tokio_tungstenite::connect_async_with_config(url.as_str(), None, true)
+            .await
+            .map_err(|err| format!("m2 run {run}: connect {ws_base}/host/{machine}{target}: {err}"))?;
+        let (mut sink, mut stream) = socket.split();
+
+        let start_ms = now_ms();
+        let spec = json!({ "bytesPerSec": bytes_per_sec, "msgBytes": msg_bytes, "secs": secs });
+        sink.send(ClientMessage::Text(format!("start {spec}").into()))
+            .await
+            .map_err(|err| format!("m2 run {run}: start: {err}"))?;
+        let mut probe = tokio::time::interval(Duration::from_millis(1000 / probe_hz));
+        probe.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let deadline = tokio::time::sleep(Duration::from_secs(secs + 30));
+        tokio::pin!(deadline);
+        let mut pending: HashMap<u64, Instant> = HashMap::new();
+        let mut seq = 0u64;
+        let mut rtts = Vec::new();
+        let mut bytes = 0u64;
+        let mut messages = 0u64;
+        let announced = loop {
+            tokio::select! {
+                _ = &mut deadline => {
+                    return Err(format!("m2 run {run}: stream did not finish within {}s", secs + 30).into());
+                }
+                _ = probe.tick() => {
+                    seq += 1;
+                    pending.insert(seq, Instant::now());
+                    sink.send(ClientMessage::Text(format!("p {seq}").into()))
+                        .await
+                        .map_err(|err| format!("m2 run {run}: probe: {err}"))?;
+                }
+                message = stream.next() => match message {
+                    Some(Ok(ClientMessage::Binary(data))) => {
+                        bytes += data.len() as u64;
+                        messages += 1;
+                    }
+                    Some(Ok(ClientMessage::Text(text))) => {
+                        let text = text.as_str();
+                        if let Some(echo) = text.strip_prefix("p ") {
+                            if let Some(sent) = echo.parse().ok().and_then(|n: u64| pending.remove(&n)) {
+                                rtts.push(millis(sent.elapsed()));
+                            }
+                        } else if let Some(total) = text.strip_prefix("done ") {
+                            break total.parse::<u64>().map_err(|_| {
+                                format!("m2 run {run}: malformed done message {text:?}")
+                            })?;
+                        }
+                    }
+                    Some(Ok(ClientMessage::Close(_))) | None => {
+                        return Err(format!("m2 run {run}: the bridge closed before the stream finished").into());
+                    }
+                    Some(Err(err)) => return Err(format!("m2 run {run}: {err}").into()),
+                    _ => {}
+                },
+            }
+        };
+        let end_ms = now_ms();
+        let _ = sink.send(ClientMessage::Close(None)).await;
+        if announced != bytes {
+            return Err(format!("m2 run {run}: received {bytes} bytes, the gateway sent {announced}").into());
+        }
+        out.write(&json!({
+            "metric": "m2",
+            "run": run,
+            "startMs": start_ms,
+            "endMs": end_ms,
+            "bytes": bytes,
+            "messages": messages,
+            "rttMs": rtts,
+        }))?;
+    }
+    Ok(())
+}
+
+struct ProcSample {
+    ms: u64,
+    ticks: u64,
+    rss_kib: u64,
+}
+
+struct SocketSample {
+    ms: u64,
+    port: u64,
+    bytes: u64,
+}
+
+fn sample_fields(path: &str) -> Result<Vec<Vec<u64>>, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|err| format!("cannot read samples {path}: {err}"))?;
+    Ok(text
+        .lines()
+        .filter_map(|line| {
+            line.split_whitespace()
+                .map(|value| value.parse().ok())
+                .collect::<Option<Vec<u64>>>()
+        })
+        .collect())
+}
+
+/// `<ms> <utime+stime ticks> <VmRSS KiB> [VmHWM KiB]` per line.
+fn proc_samples(path: &str) -> Result<Vec<ProcSample>, String> {
+    Ok(sample_fields(path)?
+        .into_iter()
+        .filter(|fields| fields.len() >= 3)
+        .map(|fields| ProcSample {
+            ms: fields[0],
+            ticks: fields[1],
+            rss_kib: fields[2],
+        })
+        .collect())
+}
+
+/// `<ms> <local port> <bytes_acked> <bytes_received>` per socket per sample.
+fn socket_samples(path: &str) -> Result<Vec<SocketSample>, String> {
+    Ok(sample_fields(path)?
+        .into_iter()
+        .filter(|fields| fields.len() >= 4)
+        .map(|fields| SocketSample {
+            ms: fields[0],
+            port: fields[1],
+            bytes: fields[2] + fields[3],
+        })
+        .collect())
+}
+
+fn cpu_seconds(samples: &[ProcSample], start: u64, end: u64, clk_tck: f64) -> Option<f64> {
+    let before = samples.iter().rev().find(|sample| sample.ms <= start)?;
+    let after = samples.iter().find(|sample| sample.ms >= end)?;
+    Some(after.ticks.saturating_sub(before.ticks) as f64 / clk_tck)
+}
+
+fn rss_delta_kib(samples: &[ProcSample], start: u64, end: u64) -> Option<f64> {
+    let idle: Vec<f64> = samples
+        .iter()
+        .filter(|sample| sample.ms < start && sample.ms + IDLE_WINDOW_MS >= start)
+        .map(|sample| sample.rss_kib as f64)
+        .collect();
+    let idle = percentile(&idle, 0.5)?;
+    let peak = samples
+        .iter()
+        .filter(|sample| sample.ms >= start && sample.ms <= end + SAMPLE_SLACK_MS)
+        .map(|sample| sample.rss_kib)
+        .max()?;
+    Some(peak as f64 - idle)
+}
+
+/// TCP payload bytes (both directions) the daemon's relay sockets carried during the window. A
+/// socket that already existed counts from its last value before the window.
+fn socket_bytes(samples: &[SocketSample], start: u64, end: u64) -> u64 {
+    let mut ports: HashMap<u64, (u64, Option<u64>)> = HashMap::new();
+    for sample in samples {
+        let entry = ports.entry(sample.port).or_insert((0, None));
+        if sample.ms <= start {
+            entry.0 = sample.bytes;
+        } else if sample.ms <= end + SAMPLE_SLACK_MS {
+            entry.1 = Some(entry.1.map_or(sample.bytes, |peak| peak.max(sample.bytes)));
+        }
+    }
+    ports
+        .values()
+        .map(|(baseline, peak)| peak.map_or(0, |peak| peak.saturating_sub(*baseline)))
+        .sum()
+}
+
+/// Nearest-rank percentile.
+fn percentile(values: &[f64], quantile: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let rank = ((quantile * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len());
+    Some(sorted[rank - 1])
+}
+
+fn stats(values: &[f64]) -> Value {
+    json!({
+        "n": values.len(),
+        "p50": percentile(values, 0.5),
+        "p95": percentile(values, 0.95),
+        "min": percentile(values, 0.0),
+        "max": percentile(values, 1.0),
+    })
+}
+
+fn field_u64(row: &Value, key: &str) -> Result<u64, String> {
+    row[key]
+        .as_u64()
+        .ok_or_else(|| format!("client row without {key}: {row}"))
+}
+
+fn field_f64(row: &Value, key: &str) -> Result<f64, String> {
+    row[key]
+        .as_f64()
+        .ok_or_else(|| format!("client row without {key}: {row}"))
+}
+
+fn summarize(args: &Args) -> Outcome {
+    let label = args.text("label")?;
+    let out = args.text("out")?;
+    let client_path = args.text("client")?;
+    let rows: Vec<Value> = std::fs::read_to_string(client_path)
+        .map_err(|err| format!("cannot read --client {client_path}: {err}"))?
+        .lines()
+        .map(|line| serde_json::from_str(line).map_err(|err| format!("malformed client row {line:?}: {err}")))
+        .collect::<Result<_, _>>()?;
+    let relay = proc_samples(args.text("relay-samples")?)?;
+    let daemon = proc_samples(args.text("daemon-samples")?)?;
+    let sockets = socket_samples(args.text("socket-samples")?)?;
+    let relay_clk: f64 = args.number("relay-clk-tck", 100.0)?;
+    let daemon_clk: f64 = args.number("daemon-clk-tck", 100.0)?;
+    let m1_runs: usize = args.number("m1-runs", 20)?;
+    let m2_runs: usize = args.number("m2-runs", 20)?;
+    let meta_path = args.text("meta")?;
+    let meta: Value = serde_json::from_str(
+        &std::fs::read_to_string(meta_path)
+            .map_err(|err| format!("cannot read --meta {meta_path}: {err}"))?,
+    )
+    .map_err(|err| format!("malformed --meta {meta_path}: {err}"))?;
+
+    let mut m1 = serde_json::Map::new();
+    for framing in ["identity", "chunked"] {
+        let runs: Vec<&Value> = rows
+            .iter()
+            .filter(|row| row["metric"] == "m1" && row["framing"] == framing)
+            .collect();
+        if runs.len() != m1_runs {
+            return Err(format!("m1 {framing}: {} runs recorded, expected {m1_runs}", runs.len()).into());
+        }
+        let (mut ttfb, mut total, mut cpu, mut rss) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut per_run = Vec::new();
+        for row in runs {
+            let (start, end) = (field_u64(row, "startMs")?, field_u64(row, "endMs")?);
+            let run_cpu = cpu_seconds(&relay, start, end, relay_clk)
+                .ok_or_else(|| format!("relay samples do not cover m1 {framing} run {}", row["run"]))?;
+            let run_rss = rss_delta_kib(&relay, start, end)
+                .ok_or_else(|| format!("relay samples do not cover m1 {framing} run {}", row["run"]))?;
+            ttfb.push(field_f64(row, "ttfbMs")?);
+            total.push(field_f64(row, "totalMs")?);
+            cpu.push(run_cpu);
+            rss.push(run_rss);
+            per_run.push(json!({
+                "run": row["run"],
+                "ttfbMs": row["ttfbMs"],
+                "totalMs": row["totalMs"],
+                "relayCpuS": run_cpu,
+                "relayRssDeltaKib": run_rss,
+            }));
+        }
+        m1.insert(
+            framing.to_owned(),
+            json!({
+                "runs": per_run.len(),
+                "bodyBytes": BODY_BYTES,
+                "ttfbMs": stats(&ttfb),
+                "totalMs": stats(&total),
+                "relayCpuS": stats(&cpu),
+                "relayRssDeltaKib": stats(&rss),
+                "perRun": per_run,
+            }),
+        );
+    }
+
+    let runs: Vec<&Value> = rows.iter().filter(|row| row["metric"] == "m2").collect();
+    if runs.len() != m2_runs {
+        return Err(format!("m2: {} runs recorded, expected {m2_runs}", runs.len()).into());
+    }
+    let (mut relay_per_mib, mut daemon_per_mib, mut wan_per_mib, mut payload) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut rtts, mut run_p95) = (Vec::new(), Vec::new());
+    let mut per_run = Vec::new();
+    for row in runs {
+        let (start, end) = (field_u64(row, "startMs")?, field_u64(row, "endMs")?);
+        let mib = field_u64(row, "bytes")? as f64 / MIB;
+        if mib <= 0.0 {
+            return Err(format!("m2 run {} carried no payload", row["run"]).into());
+        }
+        let relay_cpu = cpu_seconds(&relay, start, end, relay_clk)
+            .ok_or_else(|| format!("relay samples do not cover m2 run {}", row["run"]))?;
+        let daemon_cpu = cpu_seconds(&daemon, start, end, daemon_clk)
+            .ok_or_else(|| format!("daemon samples do not cover m2 run {}", row["run"]))?;
+        let wan = socket_bytes(&sockets, start, end);
+        let run_rtts: Vec<f64> = row["rttMs"]
+            .as_array()
+            .map(|values| values.iter().filter_map(Value::as_f64).collect())
+            .unwrap_or_default();
+        let p95 = percentile(&run_rtts, 0.95)
+            .ok_or_else(|| format!("m2 run {} has no RTT samples", row["run"]))?;
+        relay_per_mib.push(relay_cpu / mib);
+        daemon_per_mib.push(daemon_cpu / mib);
+        wan_per_mib.push(wan as f64 / mib);
+        payload.push(mib);
+        run_p95.push(p95);
+        per_run.push(json!({
+            "run": row["run"],
+            "payloadMib": mib,
+            "relayCpuS": relay_cpu,
+            "daemonCpuS": daemon_cpu,
+            "wanBytes": wan,
+            "rttMs": stats(&run_rtts),
+        }));
+        rtts.extend(run_rtts);
+    }
+
+    let document = json!({
+        "label": label,
+        "complete": true,
+        "generatedAtMs": now_ms(),
+        "meta": meta,
+        "m1": m1,
+        "m2": {
+            "runs": per_run.len(),
+            "payloadMib": stats(&payload),
+            "relayCpuSPerMib": stats(&relay_per_mib),
+            "rttMs": stats(&rtts),
+            "runRttP95Ms": stats(&run_p95),
+            "perRun": per_run,
+        },
+        "m6": {
+            "daemonCpuSPerMib": stats(&daemon_per_mib),
+            "wanBytesPerPayloadMib": stats(&wan_per_mib),
+        },
+    });
+    // Written aside and renamed, so a document at `out` is always a finished one.
+    let partial = format!("{out}.partial");
+    let pretty = serde_json::to_string_pretty(&document).map_err(|err| format!("encode summary: {err}"))?;
+    std::fs::write(&partial, pretty + "\n").map_err(|err| format!("cannot write {partial}: {err}"))?;
+    std::fs::rename(&partial, out).map_err(|err| format!("cannot move {partial} to {out}: {err}"))?;
+    println!("{out}");
+    Ok(())
+}
