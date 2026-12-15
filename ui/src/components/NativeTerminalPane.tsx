@@ -1385,7 +1385,7 @@ export function NativeTerminalPane({
       const frame = requestAnimationFrame(focusInput);
       const timer = window.setTimeout(focusInput, 40);
       if (isTauri()) {
-        sendFocus(true);
+        sendFocus(!externalInputOwned);
       }
 
       const handleWindowFocus = () => {

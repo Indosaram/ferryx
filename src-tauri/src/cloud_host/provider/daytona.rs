@@ -11,7 +11,7 @@
 //!
 //! | Call | Request | Response |
 //! | --- | --- | --- |
-//! | create | `POST /sandbox` `{name,labels,env,autoStopInterval}` | `200` Sandbox (`state: creating`) |
+//! | create | `POST /sandbox` `{name,labels,env,autoStopInterval,snapshot?}` | `200` Sandbox (`state: creating`) |
 //! | get | `GET /sandbox/{sandboxIdOrName}` | `200` Sandbox; `404` when gone |
 //! | list | `GET /sandbox?limit=100&cursor=&labels=<json>` | `{items,nextCursor}` |
 //! | stop | `POST /sandbox/{sandboxIdOrName}/stop` | `200` Sandbox (`state: stopping`) |
@@ -68,6 +68,10 @@ pub struct DaytonaProvider {
     client: reqwest::Client,
     /// `None` when no key was found: every call then reports `Config`.
     token: Option<String>,
+    /// Snapshot every box boots from (`DAYTONA_SNAPSHOT`); `None` keeps the account default,
+    /// whose box is 1 vCPU / 1 GB / 3 GB. Resources ride on the snapshot: Daytona accepts
+    /// `cpu`/`memory`/`disk` on create only together with a build, never with a snapshot.
+    snapshot: Option<String>,
 }
 
 impl DaytonaProvider {
@@ -76,13 +80,17 @@ impl DaytonaProvider {
             .user_agent(concat!("ferryx-cloud-host/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
-        Self { client, token }
+        Self { client, token, snapshot: None }
     }
 
-    /// Key from `DAYTONA_API_KEY` only: the CLI keeps its own credential store.
+    /// Key from `DAYTONA_API_KEY`, snapshot from `DAYTONA_SNAPSHOT`: the CLI keeps its own
+    /// credential store.
     pub fn from_env() -> Self {
         let token = crate::cloud_host::secrets::load_var("DAYTONA_API_KEY");
-        Self::new(token)
+        Self {
+            snapshot: crate::cloud_host::secrets::load_var("DAYTONA_SNAPSHOT"),
+            ..Self::new(token)
+        }
     }
 
     /// A provider with no credential, for the "call without a key reports Config" path.
@@ -164,16 +172,8 @@ impl SandboxProvider for DaytonaProvider {
         if let Some(sandbox_id) = self.find_by_key(&request.idempotency_key).await? {
             return Ok(sandbox_id);
         }
-        let mut labels = BTreeMap::new();
-        labels.insert("fx".to_string(), request.idempotency_key.clone());
-        let mut body = json!({ "name": request.name, "labels": labels });
-        if let Some(ttl_seconds) = request.ttl_seconds {
-            body["autoStopInterval"] = json!(minutes(ttl_seconds));
-        }
-        if !request.env.is_empty() {
-            body["env"] = json!(request.env);
-        }
         let url = format!("{API_BASE}/sandbox");
+        let body = create_body(&request, self.snapshot.as_deref());
         let (status, text) = self.send(reqwest::Method::POST, &url, Some(body)).await?;
         match status {
             200 | 201 => Ok(parse_json::<SandboxBody>(&text, "create")?.id),
@@ -399,6 +399,23 @@ fn minutes(ttl_seconds: u64) -> u64 {
     ttl_seconds.div_ceil(60).max(1)
 }
 
+/// `POST /sandbox` body: the `fx` label is the idempotency marker `find_by_key` looks up.
+fn create_body(request: &CreateSandbox, snapshot: Option<&str>) -> Value {
+    let mut labels = BTreeMap::new();
+    labels.insert("fx".to_string(), request.idempotency_key.clone());
+    let mut body = json!({ "name": request.name, "labels": labels });
+    if let Some(snapshot) = snapshot {
+        body["snapshot"] = json!(snapshot);
+    }
+    if let Some(ttl_seconds) = request.ttl_seconds {
+        body["autoStopInterval"] = json!(minutes(ttl_seconds));
+    }
+    if !request.env.is_empty() {
+        body["env"] = json!(request.env);
+    }
+    body
+}
+
 // ---------------------------------------------------------------------------------------------
 // Wire types
 
@@ -538,6 +555,21 @@ mod tests {
         include_str!("../../../tests/fixtures/cloud_host/daytona/ssh_access.json");
     const ERROR_401: &str =
         include_str!("../../../tests/fixtures/cloud_host/daytona/error_401.json");
+
+    #[test]
+    fn create_body_names_the_snapshot_only_when_one_is_configured() {
+        let request = CreateSandbox {
+            idempotency_key: "k1".into(),
+            name: "fx-pool-1".into(),
+            ttl_seconds: Some(3_600),
+            env: BTreeMap::new(),
+        };
+        let with = create_body(&request, Some("ferryx-build"));
+        assert_eq!(with["snapshot"], "ferryx-build");
+        assert_eq!(with["labels"]["fx"], "k1");
+        assert_eq!(with["autoStopInterval"], 60);
+        assert!(create_body(&request, None).get("snapshot").is_none());
+    }
 
     #[test]
     fn create_live_carries_the_idempotency_label_and_the_toolbox_base() {

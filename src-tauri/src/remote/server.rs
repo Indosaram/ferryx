@@ -6462,7 +6462,7 @@ async fn get_capabilities(
         capability_names.push(crate::daemon::mail_service::MAIL_CAPABILITY);
     }
     let mut document = serde_json::json!({
-        "apiVersion": 1,
+        "apiVersion": super::api_catalog::GATEWAY_API_VERSION,
         "schemaMajor": super::machine_protocol::SCHEMA_MAJOR,
         "schemaFingerprint": super::machine_protocol::schema_fingerprint(),
         "daemonEpoch": state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire).to_string(),
@@ -13303,6 +13303,8 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .expose_headers([axum::http::HeaderName::from_static(ROTATED_TOKEN_HEADER)]);
 
     let mut router = Router::new()
+        .route(super::api_catalog::LLMS_TXT_PATH, get(super::api_catalog::llms_txt))
+        .route(super::api_catalog::API_HELP_PATH, get(super::api_catalog::api_help))
         .route("/api/v1/health", get(health_check))
         .route("/api/v1/capabilities", get(get_capabilities))
         .route(

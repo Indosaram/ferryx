@@ -43,9 +43,14 @@ import {
   RD_FRAME_KIND_CURSOR,
   RD_FRAME_KIND_META,
   RD_FRAME_KIND_NATIVE_PRESENTED,
+  RD_FRAME_KIND_NOTICE,
   RD_FRAME_KIND_STATUS,
   RD_FRAME_KIND_VIDEO,
+  RD_IME_MODE_STORAGE_KEY,
   RD_MAX_UNICODE_TEXT_UNITS,
+  RD_MOD_CTRL,
+  RD_MOD_SHIFT,
+  RD_REMAP_CMD_TO_CTRL_STORAGE_KEY,
   type RdInputEvent,
   type RdSessionMeta,
 } from "../lib/remoteDesktop";
@@ -102,6 +107,14 @@ function clipboardFrame(text: string): Uint8Array {
   const body = new TextEncoder().encode(JSON.stringify({ text }));
   const bytes = new Uint8Array(1 + body.length);
   bytes[0] = RD_FRAME_KIND_CLIPBOARD;
+  bytes.set(body, 1);
+  return bytes;
+}
+
+function noticeFrame(level: "error" | "info", message: string): Uint8Array {
+  const body = new TextEncoder().encode(JSON.stringify({ level, message }));
+  const bytes = new Uint8Array(1 + body.length);
+  bytes[0] = RD_FRAME_KIND_NOTICE;
   bytes.set(body, 1);
   return bytes;
 }
@@ -371,7 +384,7 @@ describe("RemoteDesktopPane", () => {
     await waitFor(() => expect(drawImage).toHaveBeenCalledTimes(1));
 
     fireEvent.keyDown(canvas, { code: "ShiftLeft", key: "Shift" });
-    await waitFor(() => expect(sentInputEvents()).toContainEqual({ kind: "key", code: "ShiftLeft", down: true }));
+    await waitFor(() => expect(sentInputEvents()).toContainEqual({ kind: "key", code: "ShiftLeft", down: true, modifiers: 0 }));
 
     view.rerender(<RemoteDesktopPane hostId="host-1" label="Studio" visible={false} />);
 
@@ -565,7 +578,7 @@ describe("RemoteDesktopPane", () => {
     expect(keyDown).toBe(false);
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_input", {
       rdSessionId: "rd-1",
-      events: [{ kind: "key", code: "KeyA", down: true }],
+      events: [{ kind: "key", code: "KeyA", down: true, modifiers: 0 }],
     }));
   });
 
@@ -701,7 +714,7 @@ describe("RemoteDesktopPane", () => {
     expect(keyDown).toBe(false);
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_input", {
       rdSessionId: "rd-wgpu",
-      events: [{ kind: "key", code: "KeyA", down: true }],
+      events: [{ kind: "key", code: "KeyA", down: true, modifiers: 0 }],
     }));
 
     view.unmount();
@@ -1089,7 +1102,7 @@ describe("RemoteDesktopPane Pointer Lock", () => {
 
     // A held key must be lifted when the window loses focus, not left down on the host.
     fireEvent.keyDown(canvas, { code: "KeyW", key: "w" });
-    await waitFor(() => expect(sentInputEvents()).toContainEqual({ kind: "key", code: "KeyW", down: true }));
+    await waitFor(() => expect(sentInputEvents()).toContainEqual({ kind: "key", code: "KeyW", down: true, modifiers: 0 }));
 
     fireEvent(window, new Event("blur"));
     await waitFor(() => expect(exitPointerLock).toHaveBeenCalled());
@@ -1106,7 +1119,7 @@ describe("RemoteDesktopPane Pointer Lock", () => {
     await waitFor(() => expect(requestPointerLock).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(pane).toHaveAttribute("data-rd-pointer-locked", "true"));
     fireEvent.keyDown(canvas, { code: "KeyD", key: "d" });
-    await waitFor(() => expect(sentInputEvents()).toContainEqual({ kind: "key", code: "KeyD", down: true }));
+    await waitFor(() => expect(sentInputEvents()).toContainEqual({ kind: "key", code: "KeyD", down: true, modifiers: 0 }));
 
     // A drop covering the pane owns the pointer now: the stream must not keep the lock.
     view.rerender(<RemoteDesktopPane hostId="host-1" label="Studio" visible occluded />);
@@ -1316,7 +1329,7 @@ describe("RemoteDesktopPane toolbar and stats HUD wiring", () => {
     expect(canvas).toHaveStyle({ cursor: "none" });
     fireEvent.change(screen.getByRole("combobox", { name: "Scroll sensitivity" }), { target: { value: "2" } });
     fireEvent.wheel(canvas, { deltaX: 3, deltaY: 5, deltaMode: 0 });
-    await waitFor(() => expect(sentInputEvents()).toContainEqual({ kind: "wheel", dx: 6, dy: 10 }));
+    await waitFor(() => expect(sentInputEvents()).toContainEqual({ kind: "wheel", dx: 6, dy: 10, discrete: false }));
     fireEvent.change(screen.getByRole("combobox", { name: "Stream codec" }), { target: { value: "h264" } });
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_set_options", { rdSessionId: "rd-1", options: { codec: "h264" } }));
     fireEvent.click(screen.getByRole("checkbox", { name: "Share clipboard" }));
@@ -1661,5 +1674,227 @@ describe("RemoteDesktopPane IME proxy, caps, fullscreen and control layout", () 
 
     fireEvent.click(pill);
     expect(screen.queryByRole("button", { name: "Session controls" })).toBeNull();
+  });
+
+  it("syncs rdSetInputCapture on focus, blur, captureShortcuts, remapCmdToCtrl (default true), and unmount", async () => {
+    const { view } = await renderConnected();
+    const imeProxy = screen.getByTestId("remote-desktop-ime-proxy") as HTMLTextAreaElement;
+
+    // Unfocused initially: capture gate inactive, default remapCmdToCtrl=true.
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_set_input_capture", {
+      sessionId: null,
+      captureShortcuts: false,
+      remapCmdToCtrl: true,
+    }));
+
+    act(() => { imeProxy.focus(); });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_set_input_capture", {
+      sessionId: "rd-1",
+      captureShortcuts: true,
+      remapCmdToCtrl: true,
+    }));
+
+    // Toggle remapCmdToCtrl off in Keys menu and verify persistence + IPC sync.
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    fireEvent.click(screen.getByTestId("rd-remap-cmd-ctrl-toggle"));
+    expect(window.localStorage.getItem(RD_REMAP_CMD_TO_CTRL_STORAGE_KEY)).toBe("false");
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    act(() => { imeProxy.focus(); });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_set_input_capture", {
+      sessionId: "rd-1",
+      captureShortcuts: true,
+      remapCmdToCtrl: false,
+    }));
+
+    // Toggle captureShortcuts off -> capture gate deactivates.
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    fireEvent.click(screen.getByTestId("rd-capture-shortcuts-toggle"));
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    act(() => { imeProxy.focus(); });
+    await waitFor(() => expect(invoke).toHaveBeenLastCalledWith("cmd_rd_set_input_capture", {
+      sessionId: null,
+      captureShortcuts: false,
+      remapCmdToCtrl: false,
+    }));
+
+    // Re-enable captureShortcuts, then blur -> capture gate clears.
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    fireEvent.click(screen.getByTestId("rd-capture-shortcuts-toggle"));
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    act(() => { imeProxy.focus(); });
+    await waitFor(() => expect(invoke).toHaveBeenLastCalledWith("cmd_rd_set_input_capture", {
+      sessionId: "rd-1",
+      captureShortcuts: true,
+      remapCmdToCtrl: false,
+    }));
+
+    fireEvent.blur(imeProxy, { relatedTarget: document.body });
+    await waitFor(() => expect(invoke).toHaveBeenLastCalledWith("cmd_rd_set_input_capture", {
+      sessionId: null,
+      captureShortcuts: false,
+      remapCmdToCtrl: false,
+    }));
+
+    invoke.mockClear();
+    view.unmount();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_set_input_capture", {
+      sessionId: null,
+      captureShortcuts: false,
+      remapCmdToCtrl: false,
+    }));
+  });
+
+  it("passes modifier bitmask, lets Dead key pass, blocks post-compositionend duplicate keydown, and respects remote IME mode", async () => {
+    await renderConnected();
+    const imeProxy = screen.getByTestId("remote-desktop-ime-proxy") as HTMLTextAreaElement;
+
+    // 1. Key events carry the DOM modifier bitmask.
+    fireEvent.keyDown(imeProxy, { code: "KeyC", key: "c", ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(sentInputEvents()).toContainEqual({
+      kind: "key",
+      code: "KeyC",
+      down: true,
+      modifiers: RD_MOD_CTRL | RD_MOD_SHIFT,
+    }));
+
+    // 2. Dead key passes through without preventDefault in local IME mode.
+    const deadEvent = new KeyboardEvent("keydown", { key: "Dead", code: "Quote", bubbles: true, cancelable: true });
+    imeProxy.dispatchEvent(deadEvent);
+    expect(deadEvent.defaultPrevented).toBe(false);
+    expect(sentInputEvents().some((e) => e.kind === "key" && e.code === "Quote")).toBe(false);
+
+    // 3. Post-compositionend re-delivered keydown is suppressed (no duplicate unicodeText or KeyDown).
+    invoke.mockClear();
+    fireEvent.compositionStart(imeProxy);
+    fireEvent.compositionEnd(imeProxy, { data: "한" });
+    fireEvent.keyDown(imeProxy, { key: "한", code: "KeyG", repeat: false });
+    fireEvent.keyUp(imeProxy, { key: "한", code: "KeyG" });
+    await waitFor(() => expect(sentInputEvents()).toEqual([{ kind: "unicodeText", text: "한" }]));
+
+    // 4. Switching to Remote IME mode forwards physical key codes (including Lang1 and non-ASCII keys).
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    fireEvent.click(screen.getByTestId("rd-ime-mode-toggle"));
+    expect(screen.getByTestId("rd-ime-mode-label")).toHaveTextContent("Remote IME (Raw keys)");
+    expect(window.localStorage.getItem(RD_IME_MODE_STORAGE_KEY)).toBe("remote");
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+
+    invoke.mockClear();
+    fireEvent.keyDown(imeProxy, { key: "한", code: "KeyG" });
+    fireEvent.keyDown(imeProxy, { key: "HangulMode", code: "Lang1" });
+    await waitFor(() => expect(sentInputEvents()).toEqual([
+      { kind: "key", code: "KeyG", down: true, modifiers: 0 },
+      { kind: "key", code: "Lang1", down: true, modifiers: 0 },
+    ]));
+  });
+
+  it("preserves textarea.value across immediate next compositionstart and renders preedit pill on compositionupdate", async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => {
+      frames.push(cb);
+      return frames.length;
+    }));
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+    await renderConnected();
+    const imeProxy = screen.getByTestId("remote-desktop-ime-proxy") as HTMLTextAreaElement;
+
+    fireEvent.compositionStart(imeProxy);
+    fireEvent.compositionUpdate(imeProxy, { data: "하" });
+    expect(screen.getByTestId("rd-ime-preedit")).toHaveTextContent("하");
+
+    imeProxy.value = "한";
+    fireEvent.compositionEnd(imeProxy, { data: "한" });
+    // Preedit clears immediately, but textarea.value is NOT wiped synchronously inside compositionend.
+    expect(screen.queryByTestId("rd-ime-preedit")).toBeNull();
+    expect(imeProxy.value).toBe("한");
+
+    // Next 2-bulsik syllable starts immediately before rAF runs -> deferred wipe must NOT clear it.
+    imeProxy.value = "한ㄱ";
+    fireEvent.compositionStart(imeProxy);
+    for (const cb of frames.splice(0)) cb(16);
+    expect(imeProxy.value).toBe("한ㄱ");
+
+    // Once composition ends without a new start, rAF clears textarea.value cleanly.
+    fireEvent.compositionEnd(imeProxy, { data: "글" });
+    for (const cb of frames.splice(0)) cb(32);
+    expect(imeProxy.value).toBe("");
+    await waitFor(() => expect(sentInputEvents()).toEqual([
+      { kind: "unicodeText", text: "한" },
+      { kind: "unicodeText", text: "글" },
+    ]));
+  });
+
+  it("syncs pasted text via clipboard channel instead of typing unicodeText keystrokes", async () => {
+    await renderConnected();
+    const imeProxy = screen.getByTestId("remote-desktop-ime-proxy") as HTMLTextAreaElement;
+
+    const clipboardData = {
+      items: [{ type: "text/plain" }],
+      getData: (type: string) => (type === "text/plain" ? "pasted snippet\nline 2" : ""),
+    };
+    fireEvent.paste(imeProxy, { clipboardData });
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_send_clipboard", {
+      rdSessionId: "rd-1",
+      text: "pasted snippet\nline 2",
+    }));
+    expect(sentInputEvents().some((event) => event.kind === "unicodeText")).toBe(false);
+  });
+
+  it("syncs pointer position before wheel events, sends discrete flag, and sets wheel-owner in fullscreen", async () => {
+    const { pane } = await renderConnected();
+    const canvas = screen.getByTestId("remote-desktop-canvas") as HTMLCanvasElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(paneRect(400, 200));
+    act(() => channels[0].onmessage(nativePresentedFrame(400, 200)));
+
+    expect(pane).toHaveAttribute("data-native-terminal-wheel-owner", "false");
+    fireEvent.click(screen.getByTestId("rd-fullscreen-toggle"));
+    expect(pane).toHaveAttribute("data-rd-fullscreen", "true");
+    expect(pane).toHaveAttribute("data-native-terminal-wheel-owner", "true");
+    fireEvent.click(screen.getByTestId("rd-fullscreen-toggle"));
+    expect(pane).toHaveAttribute("data-native-terminal-wheel-owner", "false");
+
+    // First wheel at (100, 50) syncs pointer position before forwarding the discrete wheel notch.
+    fireEvent.wheel(canvas, { clientX: 100, clientY: 50, deltaX: 0, deltaY: 120, deltaMode: 0 });
+    await waitFor(() => expect(sentInputEvents()).toEqual([
+      { kind: "mouseMove", x: 0.25, y: 0.25 },
+      { kind: "wheel", dx: 0, dy: 120, discrete: true },
+    ]));
+
+    // Second wheel at the exact same pointer coordinates skips redundant mouseMove.
+    invoke.mockClear();
+    fireEvent.wheel(canvas, { clientX: 100, clientY: 50, deltaX: 0, deltaY: 3, deltaMode: 1 });
+    await waitFor(() => expect(sentInputEvents()).toEqual([
+      { kind: "wheel", dx: 0, dy: 100, discrete: true },
+    ]));
+  });
+
+  it("displays FRAME_KIND_NOTICE banners and uses native clipboard IPC wrappers in clipboard panel", async () => {
+    await renderConnected();
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_rd_read_local_clipboard") return "native-local-clip";
+      if (command === "cmd_rd_write_local_clipboard") return undefined;
+      return undefined;
+    });
+
+    act(() => channels[0].onmessage(noticeFrame("error", "Remote host clipboard sync failed")));
+    const notice = await screen.findByTestId("rd-toolbar-notice");
+    expect(notice).toHaveAttribute("role", "alert");
+    expect(notice).toHaveTextContent("Remote host clipboard sync failed");
+
+    act(() => channels[0].onmessage(clipboardFrame("from-remote-host")));
+    fireEvent.click(screen.getByTestId("rd-clipboard-trigger"));
+
+    fireEvent.click(screen.getByTestId("rd-clipboard-send-local"));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_read_local_clipboard", undefined));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_send_clipboard", {
+      rdSessionId: "rd-1",
+      text: "native-local-clip",
+    }));
+
+    fireEvent.click(screen.getByTestId("rd-clipboard-copy-remote"));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_write_local_clipboard", {
+      text: "from-remote-host",
+    }));
   });
 });

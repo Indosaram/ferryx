@@ -99,7 +99,17 @@ trap 'on_signal' INT TERM HUP
 roster=${FERRYX_BUILD_HOSTS_FILE:-$HOME/.config/ferryx/build-hosts}
 read -r transport target extra < <(awk -v h="$host" '$1==h && $2 !~ /^#/ {$1=""; print; exit}' "$roster")
 for tok in ${extra:-}; do
-  case "$tok" in cli=?*) [ -n "${FERRYX_CLI:-}" ] || fx_cli=${tok#cli=} ;; esac
+  case "$tok" in
+    cli=?*) [ -n "${FERRYX_CLI:-}" ] || fx_cli=${tok#cli=} ;;
+    # The image a cloud box boots from, read by the provider adapter at acquire time
+    # (`E2B_TEMPLATE`, `DAYTONA_SNAPSHOT`); a line without it keeps the account default, which
+    # is too small to build (e2b `base`: 2 vCPU / 512 MB; Daytona: 1 vCPU / 1 GB / 3 GB).
+    template=?*)
+      case "$target" in
+        e2b) export E2B_TEMPLATE=${tok#template=} ;;
+        daytona) export DAYTONA_SNAPSHOT=${tok#template=} ;;
+      esac ;;
+  esac
 done
 [ -n "${transport:-}" ] || { echo "build-remote: host $host is not in the roster" >&2; exit 1; }
 [ -n "${target:-}" ] || { echo "build-remote: host $host has no target in the roster" >&2; exit 1; }
@@ -438,7 +448,7 @@ PY
     if [ -z "$rev" ] || [ -z "$(git -C "$repo_dir" branch -r --contains "$rev" 2>/dev/null | head -1)" ]; then
       echo "build-remote: ${rev:-${FERRYX_BUILD_REV:-HEAD}} is on no pushed branch; a cloud box clones $repo_url, so push it or set FERRYX_BUILD_REV to a pushed revision" >&2
       status=1
-    elif ! acq=$("$fx_cli" cloud acquire --provider "$target" --owner-pid "$owner" --json 2>"$stage/acquire.err"); then
+    elif ! acq=$("$fx_cli" cloud acquire --provider "$target" --ttl "${FERRYX_BUILD_CLOUD_TTL:-1h}" --owner-pid "$owner" --json 2>"$stage/acquire.err"); then
       echo "build-remote: cloud acquire on $target failed:" >&2
       grep -v -e '^reconcile:' -e '^This API operation' "$stage/acquire.err" | tail -5 >&2
       status=1
@@ -454,9 +464,19 @@ cd "\$HOME"
 {
   echo '== provision $rev'
   bash "\$HOME/fxjob/provision.sh" '$repo_url' '$rev' "\$HOME/code/ferryx" &&
-  { echo '== command'; . "\$HOME/.cargo/env"; export PATH="\$HOME/.bun/bin:\$PATH"; cd "\$HOME"; bash "\$HOME/fxjob/cmd.sh"; }
+  { echo '== command'; [ ! -f "\$HOME/.cargo/env" ] || . "\$HOME/.cargo/env"; export PATH="\$HOME/.bun/bin:\$PATH"
+    # Boxes have 10-14 GB of disk: debuginfo and incremental state would fill it in one test build.
+    export CARGO_PROFILE_DEV_DEBUG=\${CARGO_PROFILE_DEV_DEBUG:-0} CARGO_PROFILE_TEST_DEBUG=\${CARGO_PROFILE_TEST_DEBUG:-0} CARGO_INCREMENTAL=\${CARGO_INCREMENTAL:-0}
+    cd "\$HOME"; bash "\$HOME/fxjob/cmd.sh"; }
 } >"\$HOME/fxjob/log" 2>&1
-echo \$? >"\$HOME/fxjob/rc.tmp" && mv "\$HOME/fxjob/rc.tmp" "\$HOME/fxjob/rc"
+rc=\$?
+# A command that filled the disk would leave no room for the rc file, and the poll below would
+# wait forever; the box is thrown away, so drop the cargo target and write it again.
+if ! { echo \$rc >"\$HOME/fxjob/rc.tmp"; } 2>/dev/null; then
+  rm -rf "\$HOME/code/ferryx/src-tauri/target" "\$HOME/fxjob/rc.tmp"
+  echo \$rc >"\$HOME/fxjob/rc.tmp"
+fi
+mv "\$HOME/fxjob/rc.tmp" "\$HOME/fxjob/rc"
 JOB
       # Uploaded in 60 KB pieces: one exec is one shell argument, and Linux caps a single
       # argument at 128 KB, which a command carrying an inline patch can exceed.
@@ -477,7 +497,7 @@ JOB
         # answering (E2B ends every box after one hour) fails the run after 5 misses.
         off=0; misses=0; status=""
         while [ -z "$status" ]; do
-          if "$fx_cli" cloud exec "$cloud_box" -- "cat \"\$HOME/fxjob/rc\" 2>/dev/null; echo; tail -c +$((off + 1)) \"\$HOME/fxjob/log\" 2>/dev/null | head -c 1048576 | base64 | tr -d '\\n'" >"$stage/poll" 2>>"$stage/exec.err"; then
+          if "$fx_cli" cloud exec "$cloud_box" -- "printf %s \"\$(cat \"\$HOME/fxjob/rc\" 2>/dev/null)\"; echo; tail -c +$((off + 1)) \"\$HOME/fxjob/log\" 2>/dev/null | head -c 1048576 | base64 | tr -d '\\n'" >"$stage/poll" 2>>"$stage/exec.err"; then
             misses=0
             rc_line=$(sed -n 1p "$stage/poll")
             sed -n 2p "$stage/poll" | base64 -d >"$stage/chunk" 2>/dev/null || : >"$stage/chunk"

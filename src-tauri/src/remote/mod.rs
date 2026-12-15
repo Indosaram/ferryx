@@ -1,4 +1,5 @@
 pub mod account_protocol;
+pub mod api_catalog;
 pub mod account_grants;
 pub mod apns;
 pub mod approval_receipts;

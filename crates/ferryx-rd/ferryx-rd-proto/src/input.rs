@@ -173,8 +173,41 @@ pub struct InputEvent {
     pub scroll_dy: f32,
 }
 
+/// Scroll wheel unit encoded in `InputEvent::key_code` for `InputEventType::ScrollWheel`
+/// when `Capabilities::WHEEL_UNIT` is negotiated. Legacy peers leave `key_code == 0`.
+pub const WHEEL_UNIT_PIXEL: u16 = 0;
+pub const WHEEL_UNIT_DISCRETE: u16 = 1;
+
 impl InputEvent {
     pub const SIZE: usize = 21;
+
+    pub fn scroll_wheel(
+        x: f32,
+        y: f32,
+        scroll_dx: f32,
+        scroll_dy: f32,
+        modifiers: Modifiers,
+        discrete: bool,
+    ) -> Self {
+        Self {
+            event_type: InputEventType::ScrollWheel,
+            x,
+            y,
+            key_code: if discrete {
+                WHEEL_UNIT_DISCRETE
+            } else {
+                WHEEL_UNIT_PIXEL
+            },
+            modifiers,
+            scroll_dx,
+            scroll_dy,
+        }
+    }
+
+    pub const fn is_discrete_wheel(&self) -> bool {
+        matches!(self.event_type, InputEventType::ScrollWheel)
+            && self.key_code == WHEEL_UNIT_DISCRETE
+    }
 
     pub fn unicode_char(code_unit: u16, x: f32, y: f32) -> Self {
         Self {
@@ -329,5 +362,20 @@ mod tests {
         let encoded = event.encode().unwrap();
         let decoded = InputEvent::decode(&encoded).unwrap();
         assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn encodes_and_decodes_scroll_wheel_units_within_fixed_size() {
+        let discrete = InputEvent::scroll_wheel(0.25, 0.75, 0.0, 120.0, Modifiers::CONTROL, true);
+        assert!(discrete.is_discrete_wheel());
+        let encoded = discrete.encode().unwrap();
+        assert_eq!(encoded.len(), InputEvent::SIZE);
+        let decoded = InputEvent::decode(&encoded).unwrap();
+        assert_eq!(decoded, discrete);
+        assert!(decoded.is_discrete_wheel());
+
+        let pixel = InputEvent::scroll_wheel(0.25, 0.75, -4.5, 12.0, Modifiers::empty(), false);
+        assert!(!pixel.is_discrete_wheel());
+        assert_eq!(InputEvent::decode(&pixel.encode().unwrap()).unwrap(), pixel);
     }
 }
