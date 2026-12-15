@@ -167,12 +167,15 @@ impl PrefilterRules {
         }
         let author = item.author.as_deref().unwrap_or_default().to_lowercase();
         let subject = item.title.as_deref().unwrap_or_default().to_lowercase();
-        if is_newsletter(&author) || muted_ci_failure(&author, &subject, report_rules) {
+        if muted_ci_failure(&author, &subject, report_rules) {
             return Some("fyi");
         }
-        if is_account_critical(&format!("{author} {subject}")) && !is_repository_activity(&subject)
-        {
+        if is_provider_notice(&author, &subject) && repo_tag(&subject).is_none() {
             return Some("owner");
+        }
+        // A payment failure from a newsletter platform is not a newsletter.
+        if is_newsletter(&author) && !is_account_critical(&subject) {
+            return Some("fyi");
         }
         let text = format!(
             "{} {}",
@@ -294,7 +297,7 @@ fn mentions_leaked_code(text: &str) -> bool {
             }
             match *keyword {
                 "passcode" => !is_meeting_invite(text),
-                "보안코드" => !is_account_critical(text) && has_code_digits(after),
+                "보안코드" => !is_known_account_notice(text) && has_code_digits(after),
                 _ => true,
             }
         })
@@ -329,7 +332,13 @@ fn contains_any(text: &str, needles: &[&str]) -> bool {
 /// Security, billing and account notices: sign-in alerts, password and 2FA changes, failed
 /// payments, suspended or expiring accounts. `text` is the lowercased sender, subject and snippet.
 pub(crate) fn is_account_critical(text: &str) -> bool {
-    if contains_any(
+    is_known_account_notice(text) || contains_any(text, INCIDENT_WORDS)
+}
+
+/// The account-notice wordings the sign-in-code filter ([`mentions_leaked_code`]) also reads;
+/// [`INCIDENT_WORDS`] never exempt a code mail from being dropped.
+fn is_known_account_notice(text: &str) -> bool {
+    contains_any(
         text,
         &[
             "security alert",
@@ -374,50 +383,46 @@ pub(crate) fn is_account_critical(text: &str) -> bool {
             "update your card",
             "has been paused",
             "sites are offline",
-            // 2026-12-14 audit: a Railway security incident and a GitHub billing warning
-            // never reached the owner.
-            "security incident",
-            "security notice",
-            "security breach",
-            "data breach",
-            "보안 사고",
-            "보안사고",
-            "보안 경고",
-            "suspended",
-            "suspension",
-            "정지되",
-            "unable to charge",
-            "could not charge",
-            "couldn't charge",
-            "payment was unsuccessful",
-            "payment unsuccessful",
-            "payment issue",
-            "결제에 실패",
-            "결제 오류",
-            "spending limit",
         ],
-    ) {
-        return true;
-    }
-    sender_domains(text).any(|(mailbox, domain)| {
-        CRITICAL_MAILBOXES
-            .iter()
-            .any(|prefix| mailbox.starts_with(*prefix))
-            || domain_is(domain, "accounts.google.com")
-            || (CRITICAL_PROVIDERS
-                .iter()
-                .any(|provider| domain_is(domain, provider))
-                && contains_any(text, PROVIDER_NOTICE_WORDS))
-    })
+    )
 }
 
-/// Mailboxes whose mail is a billing or security notice whoever sends it.
-const CRITICAL_MAILBOXES: &[&str] = &["billing", "security", "payments", "invoice"];
+const INCIDENT_WORDS: &[&str] = &[
+    // 2026-12-14 audit: a Railway security incident and a GitHub billing warning
+    // never reached the owner.
+    "security incident",
+    "security notice",
+    "security breach",
+    "data breach",
+    "보안 사고",
+    "보안사고",
+    "보안 경고",
+    "suspended",
+    "suspension",
+    "정지되",
+    "unable to charge",
+    "could not charge",
+    "couldn't charge",
+    "payment was unsuccessful",
+    "payment unsuccessful",
+    "payment issue",
+    "결제에 실패",
+    "결제 오류",
+    "spending limit",
+];
 
-/// Infrastructure and account providers the owner pays: their mail is account-critical when it
-/// speaks of money or an incident ([`PROVIDER_NOTICE_WORDS`]); their other mail (deploys,
-/// activity) is not.
-const CRITICAL_PROVIDERS: &[&str] = &[
+/// A paid provider's or account provider's notice about a failed payment, a suspension, an
+/// incident or a security alert. A receipt or any other provider mail is not one, and no other
+/// sender's mail is decided here. `sender` and `subject` are lowercased.
+fn is_provider_notice(sender: &str, subject: &str) -> bool {
+    sender_domains(sender).any(|(_, domain)| {
+        NOTICE_PROVIDERS
+            .iter()
+            .any(|provider| domain_is(domain, provider))
+    }) && (contains_any(subject, NOTICE_TOPICS) || contains_any(subject, INCIDENT_WORDS))
+}
+
+const NOTICE_PROVIDERS: &[&str] = &[
     "github.com",
     "railway.app",
     "railway.com",
@@ -425,21 +430,23 @@ const CRITICAL_PROVIDERS: &[&str] = &[
     "cloudflare.com",
     "amazonaws.com",
     "aws.amazon.com",
-    "google.com",
+    "accounts.google.com",
 ];
 
-const PROVIDER_NOTICE_WORDS: &[&str] = &[
-    "payment",
-    "billing",
-    "invoice",
-    "suspend",
-    "incident",
-    "breach",
-    "spending limit",
-    "charge",
-    "결제",
-    "청구",
-    "정지",
+const NOTICE_TOPICS: &[&str] = &[
+    "payment failed",
+    "payment declined",
+    "card declined",
+    "past due",
+    "overdue",
+    "account suspended",
+    "has been suspended",
+    "security alert",
+    "new sign-in",
+    "unusual activity",
+    "suspicious",
+    "결제 실패",
+    "계정 정지",
 ];
 
 const ADDRESS_SEPARATORS: [char; 7] = ['<', '>', ',', ';', '"', '(', ')'];
@@ -488,13 +495,16 @@ const NEWSLETTER_DOMAINS: &[&str] = &[
     "maily.so",
 ];
 
-/// A repository notification (`[owner/repo] ...`): a pull request or issue about billing code
-/// is work in a repository, not a notice about the owner's account. `subject` is lowercased.
-fn is_repository_activity(subject: &str) -> bool {
+/// The `owner/repo` tag of a repository notification: the first `[...]` with a `/` anywhere in
+/// the subject, so `Re: [owner/repo] ...` counts. Work in a repository (a pull request about
+/// billing code) is never an account notice. `subject` is lowercased.
+fn repo_tag(subject: &str) -> Option<&str> {
     subject
-        .strip_prefix('[')
-        .and_then(|rest| rest.split_once(']'))
-        .is_some_and(|(repo, _)| repo.contains('/'))
+        .split('[')
+        .skip(1)
+        .filter_map(|rest| rest.split_once(']'))
+        .map(|(tag, _)| tag.trim())
+        .find(|tag| tag.contains('/') && !tag.contains(' '))
 }
 
 /// Whether a GitHub Actions failure mail (`[owner/repo] Run failed: ...`) is about a repository
@@ -506,12 +516,7 @@ fn muted_ci_failure(sender: &str, subject: &str, rules: &[crate::report_rules::R
     {
         return false;
     }
-    let Some(repo) = subject
-        .strip_prefix('[')
-        .and_then(|rest| rest.split_once(']'))
-        .map(|(repo, _)| repo.trim())
-        .filter(|repo| repo.contains('/'))
-    else {
+    let Some(repo) = repo_tag(subject) else {
         return false;
     };
     let name = repo.rsplit('/').next().unwrap_or(repo);
@@ -830,7 +835,7 @@ mod tests {
             item.mail_categories = vec!["updates".into()];
             item
         };
-        // Happy: security and billing notices reach the owner as `owner`.
+        // Happy: a paid provider's failure, suspension, incident or security alert is `owner`.
         for (author, title) in [
             (
                 "Railway <team@railway.app>",
@@ -840,10 +845,9 @@ mod tests {
                 "GitHub <noreply@github.com>",
                 "[GitHub] We could not charge your payment method",
             ),
-            ("GitHub <billing@github.com>", "Your receipt"),
             (
                 "Vercel <noreply@vercel.com>",
-                "Your Vercel invoice is ready",
+                "Payment failed for your Vercel team",
             ),
             (
                 "Cloudflare <noreply@notify.cloudflare.com>",
@@ -855,16 +859,42 @@ mod tests {
             ),
             (
                 "Google <no-reply@accounts.google.com>",
-                "Critical alert for your account",
+                "Security alert: new sign-in on Mac",
             ),
-            ("Shop <help@shop.example>", "결제에 실패했습니다"),
-            ("Host <ops@host.example>", "계정 정지 안내"),
         ] {
             let notice = mail(author, title, "details inside");
             assert_eq!(rules.drop_reason(&notice), None, "{title}");
             assert_eq!(rules.direct_class(&notice, &[]), Some("owner"), "{title}");
         }
-        // A provider's ordinary mail and repository work about billing code are not notices.
+        // Receipts, look-alike domains and other senders' mail are never forced to `owner`.
+        for (author, title) in [
+            ("GitHub <billing@github.com>", "Your receipt"),
+            ("Vercel <billing@vercel.com>", "Payment received, thank you"),
+            ("Shop <billing@shop.example>", "Payment failed"),
+            ("Fake <security@github.com.evil.example>", "Security alert"),
+            ("Host <ops@host.example>", "계정 정지 안내"),
+        ] {
+            let other = mail(author, title, "x");
+            assert_ne!(rules.direct_class(&other, &[]), Some("owner"), "{title}");
+        }
+        // Repository work is never an account notice, also as a reply or forward.
+        for title in [
+            "Re: [Indosaram/ferryx] Payment failed handling (PR #12)",
+            "Fwd: Re: [indosaram/ferryx] security alert banner (Issue #3)",
+        ] {
+            let note = mail("Kim <notifications@github.com>", title, "x");
+            assert_ne!(rules.direct_class(&note, &[]), Some("owner"), "{title}");
+        }
+        // A payment failure from a newsletter platform is not filed as a newsletter.
+        let failed = mail("Substack <no-reply@substack.com>", "Payment failed", "x");
+        assert_ne!(rules.direct_class(&failed, &[]), Some("fyi"));
+        // A sign-in code mail is still dropped first, whatever incident words it carries.
+        let code = mail(
+            "Bank <help@bank.example>",
+            "보안 사고 예방 보안코드",
+            "보안코드 482913",
+        );
+        assert_eq!(rules.drop_reason(&code), Some("mail_otp"));
         let deploy = mail(
             "Vercel <notifications@vercel.com>",
             "Deployment ready",

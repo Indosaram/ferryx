@@ -417,15 +417,16 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let record = |detail: &'static str| {
+        let record = |status: &'static str, detail: &'static str, told_owner: bool| {
             let pool = pool.clone();
             async move {
                 crate::autonomy::record_outcome(
                     &pool,
                     "inbox:mail:acc:v1",
-                    "executed",
+                    status,
                     None,
                     Some(detail),
+                    told_owner,
                     &crate::autonomy::Readback::from_env(),
                 )
                 .await
@@ -450,24 +451,19 @@ mod tests {
                 .unwrap();
             }
         };
-        assert!(
-            record("surfaced to owner").await.is_err(),
-            "no alert at all"
-        );
+        let told = |status| record(status, "surfaced to owner", true);
+        assert!(told("executed").await.is_err(), "no alert at all");
+        assert!(told("failed").await.is_err(), "the claim is checked whatever the status");
         set_state("suppressed").await;
-        assert!(
-            record("surfaced to owner").await.is_err(),
-            "the gate held it back"
-        );
+        assert!(told("executed").await.is_err(), "the gate held it back");
         set_state("pending").await;
-        assert!(
-            record("대표에게 보고함").await.is_err(),
-            "queued, not delivered"
-        );
-        // Handled without telling anyone is not a surfacing claim.
-        record("replied with the catalog").await.unwrap();
+        assert!(told("executed").await.is_err(), "queued, not delivered");
+        // An honest outcome that does not claim the owner was told passes.
+        record("failed", "owner not told: alert still queued", false)
+            .await
+            .unwrap();
         set_state("delivered").await;
-        record("surfaced to owner").await.unwrap();
+        told("executed").await.unwrap();
         let detail: String = sqlx::query_scalar(
             "SELECT detail FROM action_loop_outcomes WHERE item_key = 'inbox:mail:acc:v1'",
         )

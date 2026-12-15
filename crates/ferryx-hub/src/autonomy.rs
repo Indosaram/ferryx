@@ -738,31 +738,17 @@ impl Readback {
     }
 }
 
-/// Whether an outcome detail says the owner was told about the item.
-fn claims_owner_told(detail: &str) -> bool {
-    let detail = detail.to_lowercase();
-    [
-        "surfaced",
-        "notified",
-        "told",
-        "alerted",
-        "알렸",
-        "보고했",
-        "보고함",
-        "전달했",
-        "전달함",
-    ]
-    .iter()
-    .any(|word| detail.contains(*word))
-}
-
 /// `verified` sticks only when `{program} cal get {external_id}` prints the item key.
+/// `told_owner` says the outcome claims the owner was told about an inbox item (for example
+/// "surfaced to owner"); whatever the status, that claim is refused until the item's owner
+/// alert is delivered (sent by the report gate and taken by the transport).
 pub async fn record_outcome(
     pool: &SqlitePool,
     item_key: &str,
     status: &str,
     external_id: Option<&str>,
     detail: Option<&str>,
+    told_owner: bool,
     readback: &Readback,
 ) -> Result<()> {
     if !matches!(status, "executed" | "verified" | "failed") {
@@ -785,6 +771,13 @@ pub async fn record_outcome(
             "{item_key} is already verified and cannot be overwritten with {status}"
         )));
     }
+    if let Some(item_id) = item_key.strip_prefix("inbox:") {
+        if told_owner && !crate::owner_alert::delivered(pool, item_id).await? {
+            return Err(HubError::message(format!(
+                "the gateway has no delivered owner alert for `{item_key}` yet, so this outcome would claim the owner was told when he was not"
+            )));
+        }
+    }
     if status == "executed" {
         if let Some(item_id) = item_key.strip_prefix("inbox:") {
             let kind: Option<String> =
@@ -792,12 +785,10 @@ pub async fn record_outcome(
                     .bind(item_key)
                     .fetch_optional(pool)
                     .await?;
-            // An owner item closed without an external action, or any item whose detail says
-            // the owner was told, is true only once his alert went out: the report gate sent it
-            // and the transport took the line (2026-12-14 audit: a vendor reply was recorded
-            // as "surfaced to owner" with no post at all).
+            // An owner item closed without an external action claims the owner was told.
             let owner_item = matches!(kind.as_deref(), Some("inbox_owner" | "inbox_urgent"));
-            if ((owner_item && external_id.is_none()) || detail.is_some_and(claims_owner_told))
+            if owner_item
+                && external_id.is_none()
                 && !crate::owner_alert::delivered(pool, item_id).await?
             {
                 return Err(HubError::message(format!(
@@ -1020,6 +1011,7 @@ mod tests {
             "verified",
             Some("evt"),
             None,
+            false,
             &Readback {
                 program: "false".into(),
             },
@@ -1046,6 +1038,7 @@ mod tests {
             "verified",
             Some("inbox:i9"),
             None,
+            false,
             &Readback {
                 program: script.to_string_lossy().into_owned(),
             },
@@ -1163,6 +1156,7 @@ mod tests {
             "executed",
             None,
             Some("surfaced"),
+            true,
             &Readback::from_env(),
         )
         .await
@@ -1182,6 +1176,7 @@ mod tests {
             "executed",
             None,
             Some("surfaced"),
+            true,
             &Readback::from_env(),
         )
         .await
