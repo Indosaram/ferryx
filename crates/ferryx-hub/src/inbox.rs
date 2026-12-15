@@ -1760,6 +1760,9 @@ mod urgent {
         // A KakaoTalk group message that does not name the owner is neither held nor sent to
         // the digest once it is urgent.
         assert_eq!(swept, 3);
+        for id in ["pay", "group", "later"] {
+            println!("item {id}: gate decision {:?}", gate_decision(&pool, id).await);
+        }
         assert_eq!(gate_decision(&pool, "pay").await.as_deref(), Some("sent"));
         assert_eq!(gate_decision(&pool, "group").await.as_deref(), Some("sent"));
         assert_eq!(gate_decision(&pool, "later").await.as_deref(), Some("digest"));
