@@ -113,7 +113,7 @@ for tok in ${extra:-}; do
     template=?*)
       case "$target" in
         e2b) export E2B_TEMPLATE=${tok#template=} ;;
-        daytona) export DAYTONA_SNAPSHOT=${tok#template=} ;;
+        daytona|daytona-alt) export DAYTONA_SNAPSHOT=${tok#template=} ;;
       esac ;;
   esac
 done

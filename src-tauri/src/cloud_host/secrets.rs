@@ -8,6 +8,7 @@ pub const SECRETS_FILE_ENV: &str = "FERRYX_CLOUD_SECRETS_FILE";
 
 pub const ALLOWED_KEYS: &[&str] = &[
     "DAYTONA_API_KEY",
+    "DAYTONA_ALT_API_KEY",
     "E2B_API_KEY",
     "FREESTYLE_API_KEY",
     "BL_API_KEY",
@@ -18,6 +19,7 @@ pub const ALLOWED_KEYS: &[&str] = &[
 
 pub const AUTO_PROVIDER_ORDER: &[&str] = &[
     "daytona",
+    "daytona-alt",
     "e2b",
     "freestyle",
     "blaxel",
@@ -267,6 +269,7 @@ pub fn provider_statuses_with(
     };
 
     let daytona_missing = check_keys(&["DAYTONA_API_KEY"]);
+    let daytona_alt_missing = check_keys(&["DAYTONA_ALT_API_KEY"]);
     let e2b_missing = check_keys(&["E2B_API_KEY"]);
     let freestyle_missing = check_keys(&["FREESTYLE_API_KEY"]);
     let blaxel_missing = check_keys(&["BL_API_KEY", "BL_WORKSPACE"]);
@@ -284,6 +287,16 @@ pub fn provider_statuses_with(
             secret_keys: vec!["DAYTONA_API_KEY".to_owned()],
             missing_keys: daytona_missing,
             note: "Default auto provider · SSH + model bridge".to_owned(),
+        },
+        ProviderStatus {
+            id: "daytona-alt".to_owned(),
+            label: "Daytona (second organization)".to_owned(),
+            transport: "ssh".to_owned(),
+            free_quota: "That organization's credit".to_owned(),
+            configured: daytona_alt_missing.is_empty(),
+            secret_keys: vec!["DAYTONA_ALT_API_KEY".to_owned()],
+            missing_keys: daytona_alt_missing,
+            note: "Another Daytona organization's key · SSH + model bridge".to_owned(),
         },
         ProviderStatus {
             id: "e2b".to_owned(),
