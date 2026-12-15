@@ -166,6 +166,35 @@ pub async fn list_persisted(
     entries
 }
 
+/// Every host's last persisted list (`fleet_inventory_cache`) as fleet sessions, without asking
+/// any host. A row older than `max_age_ms` at `now_ms`, or with an unreadable time, is stale.
+pub async fn cached_sessions(
+    pool: &sqlx::SqlitePool,
+    max_age_ms: i64,
+    now_ms: i64,
+) -> std::result::Result<Vec<FleetSession>, sqlx::Error> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT host_id, sessions, updated_at FROM fleet_inventory_cache ORDER BY host_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let entries: Vec<InventoryEntry> = rows
+        .into_iter()
+        .filter_map(|(host_id, text, updated_at)| {
+            let sessions = serde_json::from_str::<Vec<Value>>(&text).ok()?;
+            let fresh = chrono::DateTime::parse_from_rfc3339(&updated_at)
+                .is_ok_and(|at| now_ms - at.timestamp_millis() <= max_age_ms);
+            Some(InventoryEntry {
+                host_id,
+                sessions,
+                error: None,
+                stale: !fresh,
+            })
+        })
+        .collect();
+    Ok(merge_sessions(&HashMap::new(), &entries, now_ms))
+}
+
 /// Polls up to `concurrency` non-`'static` futures concurrently while preserving input order.
 async fn run_bounded<T, Fut>(futs: Vec<Fut>, concurrency: usize) -> Vec<T>
 where
@@ -621,6 +650,39 @@ mod tests {
     use crate::agent_control::RecordingControl;
     use serde_json::json;
     use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn cached_sessions_reads_every_persisted_host_and_marks_old_rows_stale() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-15T12:00:00Z").unwrap();
+        let rows = [
+            ("fresh", "2026-12-15T11:55:00Z"),
+            ("old", "2026-12-15T11:00:00Z"),
+            ("garbled", "not a time"),
+        ];
+        for (host, at) in rows {
+            sqlx::query(
+                "INSERT INTO fleet_inventory_cache(host_id, sessions, updated_at) VALUES (?, ?, ?)",
+            )
+            .bind(host)
+            .bind(json!([{"sessionId": format!("{host}-1"), "cwd": "/w"}]).to_string())
+            .bind(at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let sessions = cached_sessions(&pool, 10 * 60 * 1000, now.timestamp_millis())
+            .await
+            .unwrap();
+        let stale: Vec<(&str, bool)> = sessions
+            .iter()
+            .map(|session| (session.host_id.as_str(), session.stale))
+            .collect();
+        assert_eq!(
+            stale,
+            [("fresh", false), ("garbled", true), ("old", true)]
+        );
+    }
 
     #[tokio::test]
     async fn list_keeps_a_failed_host_as_an_entry_and_a_hung_host_as_stale_cache() {

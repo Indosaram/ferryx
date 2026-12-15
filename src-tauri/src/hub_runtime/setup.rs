@@ -702,39 +702,102 @@ fn repo_identity_of_dir(cwd: &str) -> Option<String> {
         .map(|(identity, _)| identity)
 }
 
-/// The owner-notes block for a new agent session in `cwd`, or None: no hub open here (standby
-/// or none), not a git checkout, the project's switch off, nothing taught, or any failure.
-pub async fn agent_memory_block(state: &RemoteGatewayState, cwd: String) -> Option<String> {
+/// The owner-notes block and the project picture for a new agent session in `cwd`, or None: no
+/// hub open here (standby or none), not a git checkout of a supervised project, nothing to give,
+/// or any failure.
+pub async fn agent_memory_block(
+    state: &std::sync::Arc<RemoteGatewayState>,
+    cwd: String,
+) -> Option<String> {
     // A parked hub is read on a short-lived connection: a session start never opens it.
     if super::hub_parked() {
         let pool = super::existing_pool(&super::parked_database()).await?;
-        let block = memory_block_on(&pool, cwd).await;
+        let block = memory_block_on(&pool, cwd, None).await;
         ferryx_hub::storage::close_fully(&pool).await;
         return block;
     }
     let (pool, _) = hub_pool(state).await.ok()?;
-    memory_block_on(&pool, cwd).await
+    memory_block_on(&pool, cwd, Some(state)).await
 }
 
-/// [`agent_memory_block`] read from `pool`.
-async fn memory_block_on(pool: &ferryx_hub::goals::SqlitePool, cwd: String) -> Option<String> {
-    // Nothing is switched on (the default): no git call per session start.
-    if !ferryx_hub::supervisor::project_memory::any_injection_enabled(pool)
+/// How long a session start waits for the project picture; past it the session gets none.
+const PICTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+/// A cached paired-host list older than this is stale: the hub rewrites an unchanged host's row
+/// every five minutes while it follows the host.
+const PICTURE_FLEET_FRESH_MS: i64 = 10 * 60 * 1000;
+
+/// [`agent_memory_block`] read from `pool`. `state` is the running hub's gateway, `None` for a
+/// parked hub, whose picture then carries the record only.
+async fn memory_block_on(
+    pool: &ferryx_hub::goals::SqlitePool,
+    cwd: String,
+    state: Option<&std::sync::Arc<RemoteGatewayState>>,
+) -> Option<String> {
+    use ferryx_hub::supervisor::project_memory;
+    let notes_on = project_memory::any_injection_enabled(pool)
         .await
-        .unwrap_or(false)
-    {
+        .unwrap_or(false);
+    // Nothing is switched on and no project has a record entry (the default): no git call per
+    // session start.
+    if !notes_on && !project_memory::any_open_record(pool).await.unwrap_or(false) {
         return None;
     }
     let identity = crate::ipc::run_blocking(move || Ok(repo_identity_of_dir(&cwd)))
         .await
         .ok()??;
-    match ferryx_hub::supervisor::project_memory::agent_memory_block(pool, &identity).await {
-        Ok(block) => block,
-        Err(error) => {
-            tracing::warn!(%error, "project memory block was not read");
+    let notes = if notes_on {
+        match project_memory::agent_memory_block(pool, &identity).await {
+            Ok(block) => block,
+            Err(error) => {
+                tracing::warn!(%error, "project memory block was not read");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let picture = tokio::time::timeout(PICTURE_TIMEOUT, async {
+        let fleet = match state {
+            Some(state) => Some(picture_fleet(state, pool).await),
+            None => None,
+        };
+        project_memory::project_picture(pool, &identity, fleet.as_deref()).await
+    })
+    .await;
+    let picture = match picture {
+        Ok(Ok(picture)) => picture,
+        Ok(Err(error)) => {
+            tracing::warn!(code = error.code(), "project picture was not read");
             None
         }
+        Err(_) => {
+            tracing::warn!("project picture timed out");
+            None
+        }
+    };
+    match (notes, picture) {
+        (Some(notes), Some(picture)) => Some(format!("{notes}\n\n{picture}")),
+        (notes, picture) => notes.or(picture),
     }
+}
+
+/// The cached fleet a picture reads: this computer's sessions, read in-process, and the paired
+/// hosts' last persisted lists. No paired host is asked.
+async fn picture_fleet(
+    state: &std::sync::Arc<RemoteGatewayState>,
+    pool: &ferryx_hub::goals::SqlitePool,
+) -> Vec<ferryx_hub::supervisor::panel_contract::FleetSession> {
+    let mut sessions = super::local_fleet_sessions(state).await;
+    match ferryx_hub::fleet::cached_sessions(pool, PICTURE_FLEET_FRESH_MS, super::unix_ms()).await
+    {
+        Ok(cached) => sessions.extend(
+            cached
+                .into_iter()
+                .filter(|session| !super::panel_autonomy::is_local_host(&session.host_id)),
+        ),
+        Err(error) => tracing::warn!(%error, "cached fleet was not read"),
+    }
+    sessions
 }
 
 /// The snapshot's `setup` field: the SetupStatus, or null when it cannot be read.
@@ -1679,5 +1742,136 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(refused.code(), "NOT_FOUND");
+    }
+
+    const PICTURE_REPO: &str = "https://github.com/example/p";
+
+    /// A supervised project checked out at `repo` on this computer, with one open blocker per
+    /// text in `entries`. Returns the pool.
+    async fn picture_fixture(repo: &Path, entries: &[String]) -> ferryx_hub::goals::SqlitePool {
+        use ferryx_hub::supervisor::project_record::{self, NewEntry, Origin};
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let git_dir = repo.join(".git").to_string_lossy().into_owned();
+        let (_, project, _) = ferryx_hub::supervisor::provision_owner(
+            &pool,
+            "desktop:owner",
+            "p",
+            PICTURE_REPO,
+            "local",
+            &git_dir,
+        )
+        .await
+        .unwrap();
+        for text in entries {
+            project_record::add(
+                &pool,
+                &NewEntry {
+                    project_id: &project.project_id,
+                    kind: "blocker",
+                    text,
+                    source: "observed",
+                    evidence: &[],
+                    follow_up_at: None,
+                },
+                Origin::Hub,
+                serde_json::from_value(json!("2026-12-15T09:00:00Z")).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        pool
+    }
+
+    fn picture_session(id: &str, cwd: &Path, stale: bool) -> ferryx_hub::supervisor::panel_contract::FleetSession {
+        let entry = ferryx_hub::fleet::InventoryEntry {
+            host_id: "machine:mac-b".into(),
+            sessions: vec![json!({"sessionId": id, "title": id, "cwd": cwd.to_string_lossy(),
+                "agent": "claude", "state": "working", "branch": "feat/x"})],
+            error: None,
+            stale,
+        };
+        let labels = std::collections::HashMap::from([("machine:mac-b".to_owned(), "mac-b".to_owned())]);
+        ferryx_hub::fleet::merge_sessions(&labels, &[entry], 1).remove(0)
+    }
+
+    /// A session started in a supervised project with an open record entry and no switch row
+    /// gets the picture (record lines, and with the hub running the project's other live
+    /// sessions); a parked hub's picture carries the record only.
+    #[tokio::test]
+    async fn a_session_in_a_known_project_gets_the_project_picture() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git_repo_with_origin(temp.path(), "p", "https://github.com/Example/P.git");
+        let pool = picture_fixture(&repo, &["CI is red on main".to_owned()]).await;
+        let dir = repo.to_string_lossy().into_owned();
+
+        let parked = memory_block_on(&pool, dir.clone(), None)
+            .await
+            .expect("a record entry and no switch row serve the picture");
+        assert!(parked.starts_with(ferryx_hub::supervisor::project_memory::PICTURE_TITLE), "{parked}");
+        assert!(parked.contains("] CI is red on main"), "{parked}");
+        assert!(!parked.contains("<owner-notes>"), "the owner-notes switch is off: {parked}");
+        assert!(!parked.contains("Other agent sessions"), "parked: record only: {parked}");
+
+        let state = std::sync::Arc::new(RemoteGatewayState::new(
+            std::sync::Arc::new(crate::terminal::TerminalService::default()),
+            crate::WorkspaceRegistry::new(),
+        ));
+        let running = memory_block_on(&pool, dir, Some(&state))
+            .await
+            .expect("the running hub serves it within the timeout");
+        assert!(running.contains("] CI is red on main"), "{running}");
+
+        let elsewhere = temp.path().join("elsewhere");
+        let sessions = [
+            picture_session("live-one", &repo.join("src"), false),
+            picture_session("stale-one", &repo, true),
+            picture_session("other-repo", &elsewhere, false),
+        ];
+        let picture = ferryx_hub::supervisor::project_memory::project_picture(
+            &pool,
+            PICTURE_REPO,
+            Some(&sessions),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let session_lines: Vec<&str> = picture.lines().filter(|line| line.starts_with("- ")).collect();
+        assert_eq!(
+            session_lines,
+            ["- mac-b | live-one | claude | working | branch feat/x"],
+            "{picture}"
+        );
+        eprintln!("QA-PICTURE-BEGIN\n{picture}\nQA-PICTURE-END");
+    }
+
+    /// An explicit off switch hides the picture even with record entries; a project with no open
+    /// entry and no switch row gets nothing; the picture never passes 3,000 chars or 12 entries.
+    #[tokio::test]
+    async fn an_explicit_off_switch_hides_the_picture() {
+        use ferryx_hub::supervisor::project_memory;
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git_repo_with_origin(temp.path(), "p", "https://github.com/example/p.git");
+        let dir = repo.to_string_lossy().into_owned();
+
+        let empty = picture_fixture(&repo, &[]).await;
+        assert_eq!(memory_block_on(&empty, dir.clone(), None).await, None, "nothing to give");
+
+        let entries: Vec<String> = (0..15).map(|n| format!("finding {n} {}", "x".repeat(400))).collect();
+        let pool = picture_fixture(&repo, &entries).await;
+        let picture = memory_block_on(&pool, dir.clone(), None).await.unwrap();
+        assert!(picture.chars().count() <= project_memory::PICTURE_MAX_CHARS, "{}", picture.len());
+        let short: Vec<String> = (0..15).map(|n| format!("short {n}")).collect();
+        let many = picture_fixture(&repo, &short).await;
+        let picture = memory_block_on(&many, dir.clone(), None).await.unwrap();
+        assert_eq!(
+            picture.lines().filter(|line| line.starts_with('R')).count(),
+            project_memory::PICTURE_MAX_ENTRIES,
+            "{picture}"
+        );
+
+        project_memory::set_injection(&pool, PICTURE_REPO, false).await.unwrap();
+        assert_eq!(memory_block_on(&pool, dir.clone(), None).await, None, "switched off");
+        project_memory::set_injection(&pool, PICTURE_REPO, true).await.unwrap();
+        assert!(memory_block_on(&pool, dir, None).await.is_some(), "switched on again");
     }
 }
