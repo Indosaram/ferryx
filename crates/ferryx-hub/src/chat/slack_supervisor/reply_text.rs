@@ -110,9 +110,9 @@ pub fn render_reply(model: &str, record: &TurnRecord) -> String {
                 persisted = true;
                 notes.push(work.acknowledgment.clone());
             }
-            SubmitOutcome::NeedsChoice { missing, detail } => notes.push(format!(
-                "Not registered yet: choose the {missing} first ({detail})."
-            )),
+            SubmitOutcome::NeedsChoice { missing, detail } => notes.push(
+                crate::supervisor::questions::not_registered_note(missing, detail),
+            ),
             SubmitOutcome::Conversational { .. } => {}
         }
     }

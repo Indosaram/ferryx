@@ -99,6 +99,89 @@ pub fn render(
     lines.join("\n")
 }
 
+/// The note a reply carries while a submit waits for the owner's choice: what is missing, how
+/// to answer, then `detail`, which carries the numbered options ([`render`]) when the question
+/// was asked.
+pub fn not_registered_note(missing: &str, detail: &str) -> String {
+    let korean_missing = match missing {
+        "project" => "프로젝트",
+        "host" => "호스트",
+        other => other,
+    };
+    let lead = crate::locale::text(
+        &format!("아직 등록되지 않았어요. 먼저 {korean_missing}를 골라 주세요. 번호나 이름으로 답하면 돼요."),
+        &format!("Not registered yet: choose the {missing} first. Answer with a number or a name."),
+    );
+    format!("{lead}\n{}", detail.trim())
+}
+
+/// Shortest answer and name a typo-tolerant match ([`names_closely`]) compares: shorter names
+/// are a few edits from almost anything.
+pub const CLOSE_MATCH_MIN_CHARS: usize = 4;
+
+/// Names shorter than this tolerate one typo only; longer ones two.
+const TWO_TYPO_MIN_CHARS: usize = 6;
+
+/// Everyday replies that are never a typo of a project name, however close they are to one
+/// (`done` is one edit from `dome`, `fine` two from `pane`).
+const COMMON_REPLIES: &[&str] = &[
+    "again", "all", "any", "both", "cancel", "check", "close", "continue", "done", "fine", "fix",
+    "good", "great", "help", "here", "later", "maybe", "more", "next", "nice", "none", "nope",
+    "okay", "open", "please", "ready", "right", "same", "start", "stop", "sure", "thank", "thanks",
+    "that", "there", "this", "wait", "what", "when", "where", "which", "with", "wrong", "yeah",
+    "yep", "yes",
+];
+
+/// Replies that confirm the recommended option of a question.
+const AFFIRMATIVE_REPLIES: &[&str] = &[
+    "yes", "y", "ok", "okay", "sure", "confirm", "go", "네", "예", "응", "그래", "좋아", "확인",
+    "진행",
+];
+
+/// Whether `answer` confirms (`yes`, `네`, ...), ignoring case and trailing punctuation.
+pub fn is_affirmative(answer: &str) -> bool {
+    let answer = answer
+        .trim()
+        .trim_end_matches(['.', '!', '~'])
+        .to_lowercase();
+    AFFIRMATIVE_REPLIES.contains(&answer.as_str())
+}
+
+/// Whether the owner's `answer` names `name` with a typo (case-insensitive): one edit for a
+/// name shorter than six characters, two for a longer one, so `feryx` names `ferryx`. The
+/// answer must be one word of [`CLOSE_MATCH_MIN_CHARS`] or more that is not an everyday reply
+/// (`done`, `fine`, `yes`, ...).
+pub fn names_closely(answer: &str, name: &str) -> bool {
+    let answer = answer.trim().to_lowercase();
+    if answer.split_whitespace().count() != 1 || COMMON_REPLIES.contains(&answer.as_str()) {
+        return false;
+    }
+    let answer: Vec<char> = answer.chars().collect();
+    let name: Vec<char> = name.trim().to_lowercase().chars().collect();
+    if answer.len() < CLOSE_MATCH_MIN_CHARS || name.len() < CLOSE_MATCH_MIN_CHARS {
+        return false;
+    }
+    let allowed = if name.len() < TWO_TYPO_MIN_CHARS {
+        1
+    } else {
+        2
+    };
+    if answer == name || answer.len().abs_diff(name.len()) > allowed {
+        return false;
+    }
+    // Levenshtein distance, one row at a time.
+    let mut previous: Vec<usize> = (0..=name.len()).collect();
+    for (i, a) in answer.iter().enumerate() {
+        let mut current = vec![i + 1; name.len() + 1];
+        for (j, b) in name.iter().enumerate() {
+            let substitution = previous[j] + usize::from(a != b);
+            current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+        }
+        previous = current;
+    }
+    previous[name.len()] <= allowed
+}
+
 /// Why a recommendation was refused. The model reads the message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecommendError {
@@ -223,21 +306,37 @@ pub fn show_recommendation(
     replaced
 }
 
+/// An owner's answer to an open question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answered {
+    /// The submit the question held.
+    pub draft: QuestionDraft,
+    /// The chosen option's id (a repository picked from disk is registered as a project).
+    pub selected: String,
+    /// The answer was a typo of the option's name, not the name or its number: the reply says
+    /// which option was taken.
+    pub by_typo: bool,
+}
+
+/// Answers the owner's open question `question_id` with `answer_text`: an option number, an
+/// option name, a confirmation (`yes`, `네`) of the recommended option, or a typo of exactly
+/// one option's name ([`names_closely`]). `None` when the question is not open or the answer
+/// picks nothing; the question is marked answered otherwise.
 pub async fn answer_question(
     pool: &SqlitePool,
     owner_principal: &str,
     question_id: &str,
     answer_text: &str,
-) -> Result<Option<(QuestionDraft, String)>, AdmissionError> {
-    let row: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT status, draft_json, options_json FROM supervisor_questions
+) -> Result<Option<Answered>, AdmissionError> {
+    let row: Option<(String, String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT status, draft_json, options_json, recommended_index FROM supervisor_questions
          WHERE question_id = ? AND owner_principal = ?",
     )
     .bind(question_id)
     .bind(owner_principal)
     .fetch_optional(pool)
     .await?;
-    let Some((status, draft_json, options_json)) = row else {
+    let Some((status, draft_json, options_json, recommended)) = row else {
         return Ok(None);
     };
     if status != "open" {
@@ -261,9 +360,28 @@ pub async fn answer_question(
                 .and_then(|token| token.trim_end_matches('.').parse::<usize>().ok())
                 .and_then(|number| number.checked_sub(1))
                 .and_then(|index| options.get(index))
+        })
+        .or_else(|| {
+            // A confirmation takes the recommended option (1-based), when there is one.
+            let index = usize::try_from(recommended?).ok()?.checked_sub(1)?;
+            if is_affirmative(answer) {
+                options.get(index)
+            } else {
+                None
+            }
         });
-    let Some(selected) = selected else {
-        return Ok(None);
+    let (selected, by_typo) = match selected {
+        Some(selected) => (selected, false),
+        None => {
+            // A typo of exactly one option's name (`feryx` for `ferryx`); several are refused.
+            let mut close = options
+                .iter()
+                .filter(|option| names_closely(answer, &option.name));
+            match (close.next(), close.next()) {
+                (Some(only), None) => (only, true),
+                _ => return Ok(None),
+            }
+        }
     };
     // A repository found on disk becomes a project when the owner picks it.
     let selected_id = if draft.missing == "project" {
@@ -287,5 +405,9 @@ pub async fn answer_question(
     tx.commit().await?;
     // An answered question no longer keeps the lead awake.
     crate::meta::mhc_supervisor::poke_installed_lead();
-    Ok(Some((draft, selected_id)))
+    Ok(Some(Answered {
+        draft,
+        selected: selected_id,
+        by_typo,
+    }))
 }

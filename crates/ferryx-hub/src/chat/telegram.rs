@@ -1255,7 +1255,7 @@ fn render_reply(model: &str, outcomes: &[SubmitOutcome]) -> String {
                 work.acknowledgment.clone()
             }
             SubmitOutcome::NeedsChoice { missing, detail } => {
-                format!("Not registered yet: choose the {missing} first ({detail}).")
+                crate::supervisor::questions::not_registered_note(missing, detail)
             }
             SubmitOutcome::Conversational { .. } => continue,
         };
