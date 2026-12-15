@@ -508,12 +508,28 @@ mod tests {
 
     use super::*;
 
+    /// Spawns `sleep 300` in its own group and returns once `probe` sees the exec'd `sleep`:
+    /// right after fork the child still carries the parent's identity (or none is readable).
     fn spawn_sleep() -> Child {
-        Command::new("sleep")
-            .arg("300")
+        let mut child = Command::new("sh")
+            .args(["-c", "echo READY; exec sleep 300"])
+            .stdout(std::process::Stdio::piped())
             .process_group(0)
             .spawn()
-            .expect("sleep spawns")
+            .expect("sh spawns");
+        let stdout = child.stdout.take().unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut line).unwrap();
+        assert_eq!(line.trim(), "READY", "the shell started");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while probe(child.id()).is_none_or(|identity| identity.program != "sleep") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child exec'd sleep within 10s"
+            );
+            std::thread::yield_now();
+        }
+        child
     }
 
     /// Waits for our own child to exit; `None` if it is still running at the deadline.
@@ -696,7 +712,9 @@ mod tests {
         let ready = tokio::task::spawn_blocking(move || {
             use std::io::BufRead;
             let mut line = String::new();
-            std::io::BufReader::new(stdout).read_line(&mut line).unwrap();
+            std::io::BufReader::new(stdout)
+                .read_line(&mut line)
+                .unwrap();
             line
         })
         .await
