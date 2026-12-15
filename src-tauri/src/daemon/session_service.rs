@@ -778,29 +778,26 @@ fn resolve_spawn_cwd(
     Ok(allowed)
 }
 
-/// Rejects a session-store cwd this user does not own; `None` means it is admissible.
-#[cfg(unix)]
+/// Rejects a session-store cwd that cannot be read or that this user does not own; `None` means
+/// it is admissible. Every OS refuses a cwd it cannot stat. Windows has no POSIX owner to
+/// compare, so there a readable store cwd is admitted.
 fn store_cwd_owner_error(canonical: &Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
+    let shown = canonical.display();
     let metadata = match fs::metadata(canonical) {
         Ok(metadata) => metadata,
-        Err(error) => {
-            let shown = canonical.display();
-            return Some(format!("CWD '{shown}' cannot be read: {error}"));
-        }
+        Err(error) => return Some(format!("CWD '{shown}' cannot be read: {error}")),
     };
-    // SAFETY: getuid takes no arguments, dereferences nothing and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    if metadata.uid() != uid {
-        let shown = canonical.display();
-        return Some(format!("CWD '{shown}' belongs to another user"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: getuid takes no arguments, dereferences nothing and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        if metadata.uid() != uid {
+            return Some(format!("CWD '{shown}' belongs to another user"));
+        }
     }
-    None
-}
-
-/// Windows has no POSIX owner to compare, so a store cwd is admitted as read.
-#[cfg(not(unix))]
-fn store_cwd_owner_error(_canonical: &Path) -> Option<String> {
+    #[cfg(not(unix))]
+    let _ = metadata;
     None
 }
 
