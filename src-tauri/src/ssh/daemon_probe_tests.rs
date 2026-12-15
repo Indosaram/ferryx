@@ -31,7 +31,10 @@ fn full_identity() -> String {
 }
 
 fn marker_in(command: &str) -> String {
-    let tail = command.split(MARKER_PREFIX).nth(1).expect("marker in command");
+    let tail = command
+        .split(MARKER_PREFIX)
+        .nth(1)
+        .expect("marker in command");
     format!("{MARKER_PREFIX}{}", &tail[..32])
 }
 
@@ -87,7 +90,9 @@ async fn reports_each_outcome() {
 
     let cache = ProbeCache::default();
     assert_eq!(
-        probe_answering(&cache, &target, "none", "", "").await.unwrap(),
+        probe_answering(&cache, &target, "none", "", "")
+            .await
+            .unwrap(),
         DaemonProbe::NotInstalled
     );
 
@@ -205,7 +210,11 @@ async fn caches_only_a_found_daemon_for_the_same_endpoint() {
     probe_cached_with(&cache, &moved, RemoteExecutor::Sh, now, run_found)
         .await
         .unwrap();
-    assert_eq!(runs.get(), 2, "an edited endpoint under the same id re-probes");
+    assert_eq!(
+        runs.get(),
+        2,
+        "an edited endpoint under the same id re-probes"
+    );
 
     let later = now + DAEMON_CACHE_TTL;
     probe_cached_with(&cache, &moved, RemoteExecutor::Sh, later, run_found)
