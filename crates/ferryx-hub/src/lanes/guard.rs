@@ -101,20 +101,73 @@ pub async fn lane_mentions_build(title: &str, brief_path: &str) -> bool {
             .is_ok_and(|brief| mentions_build(&brief))
 }
 
-/// Lanes in `working` on this machine whose task text names a build.
-pub async fn working_build_lanes(pool: &sqlx::SqlitePool) -> crate::error::Result<u64> {
-    let lanes: Vec<(String, String)> = sqlx::query_as(
-        "SELECT title, brief_path FROM lanes WHERE status = 'working' AND (host_id IS NULL OR host_id = '')",
+/// Held from counting this machine's build lanes until the launch is recorded (a legacy lane in
+/// `working`, a supervisor goal claimed), so two concurrent launches cannot both see a free slot.
+pub async fn build_launch_slot() -> tokio::sync::MutexGuard<'static, ()> {
+    static SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    SLOT.lock().await
+}
+
+/// Build lanes working on this machine: legacy lanes in `working` with no remote host, and, when
+/// `local_host_id` is known, supervisor goals bound to it in a running state whose lane or latest
+/// instruction names a build. A lane on a paired host is never counted.
+pub async fn working_build_lanes(
+    pool: &sqlx::SqlitePool,
+    local_host_id: Option<&str>,
+) -> crate::error::Result<u64> {
+    let mut lanes: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT title, brief_path, '' FROM lanes
+          WHERE status = 'working' AND (host_id IS NULL OR host_id = '')
+            AND NOT EXISTS (SELECT 1 FROM supervisor_goals g WHERE g.lane_key = lanes.key)",
     )
     .fetch_all(pool)
     .await?;
+    if let Some(host) = local_host_id {
+        lanes.extend(
+            sqlx::query_as::<_, (String, String, String)>(
+                "SELECT l.title, l.brief_path,
+                        COALESCE((SELECT d.instruction FROM supervisor_dispatches d
+                                   WHERE d.goal_id = g.goal_id ORDER BY d.id DESC LIMIT 1), '')
+                   FROM supervisor_goals g
+                   JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id
+                   JOIN lanes l ON l.key = g.lane_key
+                  WHERE b.host_id = ?
+                    AND g.run_state IN ('dispatching','running','waiting_children','waiting_event','verifying')",
+            )
+            .bind(host)
+            .fetch_all(pool)
+            .await?,
+        );
+    }
     let mut count = 0;
-    for (title, brief_path) in lanes {
-        if lane_mentions_build(&title, &brief_path).await {
+    for (title, brief_path, instruction) in lanes {
+        if mentions_build(&instruction) || lane_mentions_build(&title, &brief_path).await {
             count += 1;
         }
     }
     Ok(count)
+}
+
+/// Records (or with `None` clears) why a lane is still queued, for status and chat views.
+pub async fn set_queued_reason(
+    pool: &sqlx::SqlitePool,
+    key: &str,
+    reason: Option<&str>,
+) -> crate::error::Result<()> {
+    sqlx::query("UPDATE lanes SET queued_reason = ? WHERE key = ? AND queued_reason IS NOT ?")
+        .bind(reason)
+        .bind(key)
+        .bind(reason)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// The hold detail of a build lane kept queued at the limit.
+pub fn build_lanes_full(key: &str, working: u64, cap: u64) -> String {
+    format!(
+        "{BUILD_LANES_FULL}: lane {key} stays queued: {working} build lanes already work on this machine, the limit is {cap} ({MAX_BUILD_LANES_KEY})"
+    )
 }
 
 fn env_f64(primary: &str, legacy: &str, default: f64) -> f64 {
