@@ -679,6 +679,7 @@ pub(super) async fn spawn_lease_client(
     LEASE_INSTALLED.notify_waiters();
     let roles = handle.subscribe();
     let handle_roles = handle.subscribe();
+    let gate_roles = handle.subscribe();
     let gate: Arc<dyn LeaseGate> = Arc::new(handle);
     // The hub crate's holder predicate (chat sends, goal settles) follows this client; a
     // rebound client replaces the previous client's gate.
@@ -687,8 +688,43 @@ pub(super) async fn spawn_lease_client(
     BOOT_TASKS.track(&pairing);
     let archiving = tokio::spawn(archive_on_first_standby(roles, own_machine_id));
     BOOT_TASKS.track(&archiving);
+    let checks = tokio::spawn(self_check_on_lease_change(gate_roles));
+    BOOT_TASKS.track(&checks);
     (gate, task)
 }
+
+/// Runs the hub's start self-check again whenever the lease this machine sees changes (holder,
+/// standby under a named holder, unavailable), so the owner hears about a standby once and a
+/// promotion retracts a standby line nobody posted yet. A change before the hub is published
+/// ([`HUB_PUBLISHED`]) is kept and checked as soon as it is.
+async fn self_check_on_lease_change(
+    roles: tokio::sync::watch::Receiver<crate::daemon::supervisor_lease_role::Role>,
+) {
+    ferryx_hub::lifecycle::rerun_on_change(
+        roles,
+        HUB_PUBLISHED.subscribe(),
+        || {
+            let lease = lease_status(lease_gate().as_deref());
+            (
+                lease.role,
+                lease.known_holder(),
+                lease.lease_unavailable.is_some(),
+                lease.no_holder_past_ttl,
+            )
+        },
+        || async {
+            if let Some(launch) = supervisor_launch() {
+                launch.effects.self_check(&launch).await;
+            }
+        },
+    )
+    .await;
+}
+
+/// Whether the hub and its launch inputs are published ([`publish_hub`]); false again once a
+/// parked hub drops them.
+pub(super) static HUB_PUBLISHED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
 
 /// The holder another machine is for `role`, as the holder link knows it; `None` when this
 /// machine holds (or may hold) the lease or the holder's machine is unknown.

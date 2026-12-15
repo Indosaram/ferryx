@@ -480,14 +480,15 @@ async fn save_state(pool: &SqlitePool, key: &SessionKey, state: &SessionState) -
     Ok(())
 }
 
-/// omo-gateway's egress filters before rendering: report-claim markers, then reasoning tags.
+/// omo-gateway's egress filters before rendering: report-claim markers, reasoning tags, then
+/// agent scaffolding (banners, handoff block, `[SILENT]` tags).
 pub fn outgoing_text(text: &str) -> String {
     let stripped = if super::claims::report_claims_enabled() {
         super::claims::strip_and_extract_claims(text).0
     } else {
         text.to_owned()
     };
-    strip_handoff_block(&omo_client::filter_reasoning(&stripped))
+    crate::outbound_redact::strip_scaffolding(&omo_client::filter_reasoning(&stripped))
 }
 
 /// Binding reply rules every Slack session turn carries: in the thread's developer
@@ -518,28 +519,6 @@ fn with_turn_rules(system_prompt: Option<&str>) -> String {
         Some(prompt) => format!("{prompt}\n\n{}", turn_rules()),
         None => turn_rules(),
     }
-}
-
-/// Drops a leaked agent handoff block (`Ask: ... For you: ... Now: ... Next: ...`) at the start
-/// of a reply, keeping its `For you` report and everything after the block.
-fn strip_handoff_block(text: &str) -> String {
-    let trimmed = text.trim_start();
-    if !trimmed.trim_start_matches('*').starts_with("Ask:") {
-        return text.to_owned();
-    }
-    let (block, rest) = trimmed.split_once("\n\n").unwrap_or((trimmed, ""));
-    let Some((_, report)) = block.split_once("For you:") else {
-        return text.to_owned();
-    };
-    let report = report
-        .split_once("Now:")
-        .map_or(report, |(report, _)| report)
-        .trim_matches(|c: char| c == '*' || c == '—' || c.is_whitespace());
-    [report, rest.trim()]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
 }
 
 /// What became of one Slack reply the hub tried to post.

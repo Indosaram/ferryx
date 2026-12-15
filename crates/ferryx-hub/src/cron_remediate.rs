@@ -197,6 +197,8 @@ pub enum Outcome {
     NeedsOwner(String),
     /// The rerun failed too; carries a one-line cause.
     Failed(String),
+    /// Nothing could tell why the job failed; carries the humanized cause ([`humanize_cause`]).
+    Unclear(String),
 }
 
 impl Outcome {
@@ -206,6 +208,7 @@ impl Outcome {
             Self::Unverified(_) => "unverified",
             Self::NeedsOwner(_) => "needs_owner",
             Self::Failed(_) => "failed",
+            Self::Unclear(_) => "unclear",
         }
     }
 
@@ -238,6 +241,13 @@ impl Outcome {
                 text(
                     &format!("{job}: 재실행도 실패했습니다: {cause}"),
                     &format!("{job}: the rerun failed too: {cause}"),
+                )
+            }
+            Self::Unclear(cause) => {
+                let cause = one_line(cause);
+                text(
+                    &format!("{job}: 실패 원인을 확정하지 못했습니다: {cause}"),
+                    &format!("{job}: the cause of the failure is unclear: {cause}"),
                 )
             }
         }
@@ -292,6 +302,212 @@ pub fn failure_marker(output: &str) -> Option<String> {
                     .any(|prefix| lower.starts_with(prefix))
         })
         .map(|line| line.chars().take(200).collect())
+}
+
+/// What a collector's error code means for the owner. The codes are the ones
+/// outsourcing-autopilot prints (`src/auth-notice.ts`, `src/login-method.ts`, `src/fiverr.ts`,
+/// `src/freemoa.ts`, `src/wishket.ts`, `src/freelancer.ts`); a recognized code decides the cause without asking the judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureClass {
+    /// The sign-in led to a sign-up page or another account: only the owner knows which account.
+    AmbiguousIdentity,
+    /// The site waits for a passkey approval only the owner can give.
+    PasskeyRequired,
+    /// Still logged out. The collector's preflight (`ensureSession`) already made its one
+    /// automatic re-login with the owner's chosen method before the run failed, so the hub does
+    /// not try again and does not open a repair lane: the owner has to sign in.
+    LoginRequired,
+    /// The browser did not answer a DevTools (CDP) command: transient, rerun automatically.
+    BrowserTimeout,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Signal {
+    /// An upper-case error code, matched as a whole token (`LOGIN_REQUIRED` does not match
+    /// inside `FIVERR_LOGIN_REQUIRED`).
+    Code(&'static str),
+    /// A CDP command that timed out.
+    CdpTimeout,
+}
+
+/// Checked in order; the first signal found decides. An explicit identity, passkey or login
+/// failure decides even when a browser timeout is reported with it (2026-10-29: the same
+/// freemoa login failure arrived plain and wrapped in a CDP timeout).
+const FAILURE_TABLE: [(Signal, FailureClass); 8] = [
+    (
+        Signal::Code("AMBIGUOUS_IDENTITY"),
+        FailureClass::AmbiguousIdentity,
+    ),
+    (
+        Signal::Code("PASSKEY_REQUIRED"),
+        FailureClass::PasskeyRequired,
+    ),
+    (
+        Signal::Code("FIVERR_LOGIN_REQUIRED"),
+        FailureClass::LoginRequired,
+    ),
+    (
+        Signal::Code("ACCOUNT_LOGIN_REQUIRED"),
+        FailureClass::LoginRequired,
+    ),
+    (Signal::Code("LOGIN_REQUIRED"), FailureClass::LoginRequired),
+    (Signal::Code("LOGIN_FAILED"), FailureClass::LoginRequired),
+    (
+        Signal::Code("LOGIN_FORM_MISSING"),
+        FailureClass::LoginRequired,
+    ),
+    (Signal::CdpTimeout, FailureClass::BrowserTimeout),
+];
+
+/// Sites a collector names in its errors (`<step>: <CODE>`): (needle, Korean, English).
+const FAILURE_SITES: [(&str, &str, &str); 5] = [
+    ("kmong", "크몽", "Kmong"),
+    ("freemoa", "프리모아", "Freemoa"),
+    ("fiverr", "Fiverr", "Fiverr"),
+    ("wishket", "위시켓", "Wishket"),
+    ("freelancer", "프리랜서", "Freelancer"),
+];
+
+/// A failure recognized by [`classify_failure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Classified {
+    pub class: FailureClass,
+    /// The code that decided it, or `CDP timeout`.
+    pub signal: &'static str,
+    /// The site the failing line names, as (Korean, English).
+    pub site: Option<(&'static str, &'static str)>,
+}
+
+/// Byte offset of `code` as a whole upper-case token in `text`.
+fn code_at(text: &str, code: &str) -> Option<usize> {
+    let token = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    text.match_indices(code).map(|(at, _)| at).find(|&at| {
+        !text[..at].chars().next_back().is_some_and(token)
+            && !text[at + code.len()..].chars().next().is_some_and(token)
+    })
+}
+
+fn cdp_timeout_at(text: &str) -> Option<usize> {
+    static CDP: OnceLock<regex::Regex> = OnceLock::new();
+    CDP.get_or_init(|| {
+        regex::Regex::new(r"(?i)\bcdp\b[^\n]{0,80}?\btime(?:d\s*out|out)\b")
+            .expect("cdp timeout pattern compiles")
+    })
+    .find(text)
+    .map(|found| found.start())
+}
+
+/// The site named on the line at `at`, else anywhere in `text`.
+fn failure_site(text: &str, at: usize) -> Option<(&'static str, &'static str)> {
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    let find = |haystack: &str| {
+        let lower = haystack.to_ascii_lowercase();
+        FAILURE_SITES
+            .iter()
+            .find(|(needle, _, _)| lower.contains(needle))
+            .map(|&(_, korean, english)| (korean, english))
+    };
+    find(&text[start..end]).or_else(|| find(text))
+}
+
+/// The failure class a run error or output names by its code ([`FAILURE_TABLE`]).
+pub fn classify_failure(text: &str) -> Option<Classified> {
+    FAILURE_TABLE.iter().find_map(|&(signal, class)| {
+        let (at, name) = match signal {
+            Signal::Code(code) => (code_at(text, code)?, code),
+            Signal::CdpTimeout => (cdp_timeout_at(text)?, "CDP timeout"),
+        };
+        Some(Classified {
+            class,
+            signal: name,
+            site: failure_site(text, at),
+        })
+    })
+}
+
+impl Classified {
+    fn site(&self) -> String {
+        let (korean, english) = self.site.unwrap_or(("해당 사이트", "the site"));
+        text(korean, english)
+    }
+
+    /// Whether the hub reruns the job by itself (a job that publishes still waits for approval).
+    pub fn retries(&self) -> bool {
+        self.class == FailureClass::BrowserTimeout
+    }
+
+    /// What the owner is told.
+    pub fn outcome(&self) -> Outcome {
+        let site = self.site();
+        match self.class {
+            FailureClass::AmbiguousIdentity => Outcome::NeedsOwner(text(
+                &format!("Aside(u0)에서 이 작업이 쓸 {site} 계정을 선택"),
+                &format!("choose which {site} account the job should use in Aside (u0)"),
+            )),
+            FailureClass::PasskeyRequired => Outcome::NeedsOwner(text(
+                &format!("Aside(u0)에서 {site} 패스키 확인을 승인"),
+                &format!("approve the {site} passkey in Aside (u0)"),
+            )),
+            FailureClass::LoginRequired => Outcome::NeedsOwner(text(
+                &format!("Aside(u0)에서 {site}에 다시 로그인"),
+                &format!("log in to {site} in Aside (u0)"),
+            )),
+            FailureClass::BrowserTimeout => Outcome::Failed(text(
+                "브라우저가 응답하지 않았습니다",
+                "browser did not respond",
+            )),
+        }
+    }
+
+    /// The failure in plain words, with the code that decided it.
+    pub fn cause(&self) -> String {
+        let site = self.site();
+        let code = self.signal;
+        match self.class {
+            FailureClass::AmbiguousIdentity => text(
+                &format!("{site} 로그인이 회원가입이나 다른 계정 화면으로 이어졌습니다 ({code})"),
+                &format!("the {site} sign-in led to a sign-up page or another account ({code})"),
+            ),
+            FailureClass::PasskeyRequired => text(
+                &format!("{site} 패스키 확인이 필요합니다 ({code})"),
+                &format!("{site} is waiting for a passkey approval ({code})"),
+            ),
+            FailureClass::LoginRequired => text(
+                &format!("자동 재로그인 후에도 {site} 로그인이 필요합니다 ({code})"),
+                &format!("{site} still needs a login after the automatic re-login ({code})"),
+            ),
+            FailureClass::BrowserTimeout => text(
+                "브라우저가 응답하지 않았습니다 (CDP 시간 초과)",
+                "the browser did not respond (CDP timeout)",
+            ),
+        }
+    }
+}
+
+/// A failure's cause in plain words for an owner notice, never empty: the recognized code's
+/// meaning, else the first line of the recorded error, else of the run's output.
+pub fn humanize_cause(cause: &str, output: &str) -> String {
+    let cause = scrub(cause);
+    if let Some(classified) = classify_failure(&cause) {
+        return classified.cause();
+    }
+    let line = one_line(&cause);
+    if !line.is_empty() {
+        return line;
+    }
+    let output = scrub(output);
+    if let Some(classified) = classify_failure(&output) {
+        return classified.cause();
+    }
+    let line = failure_marker(&output).unwrap_or_else(|| one_line(&output));
+    if !line.is_empty() {
+        return line;
+    }
+    text(
+        "오류 메시지 없이 실패했습니다",
+        "it failed without printing an error",
+    )
 }
 
 /// A published item's URL or id in a publishing job's output.
@@ -1156,7 +1372,17 @@ impl Remediator {
             }
             return Ok(());
         }
-        let state = format!("{}\n{}", detail.cause, output.as_deref().unwrap_or(""));
+        let output_text = output.as_deref().unwrap_or("");
+        let publishes = publishing(&problem.job_id, &payload);
+        // A collector error code decides the cause by table: no judge call, no repair lane.
+        if let Some(classified) = classify_failure(&scrub(&detail.cause))
+            .or_else(|| classify_failure(&scrub(output_text)))
+        {
+            return self
+                .escalate_classified(problem, &detail, classified, publishes)
+                .await;
+        }
+        let state = format!("{}\n{}", detail.cause, output_text);
         let choice = self
             .judge
             .choice(
@@ -1166,7 +1392,6 @@ impl Remediator {
                 &CAUSES,
             )
             .await?;
-        let publishes = publishing(&problem.job_id, &payload);
         let active_lane = active_lane_for_job(&self.pool, &problem.job_id).await?;
         let reuse_active_lane = active_lane.is_some();
         let key = active_lane.unwrap_or_else(|| lane_key(&problem.job_id));
@@ -1178,21 +1403,17 @@ impl Remediator {
         problem.detail = detail.encode()?;
         match choice.selected.as_str() {
             "unknown" => {
-                let reason = if choice.is_capped {
+                // The notice always quotes the cause in plain words, never a bare "unclear".
+                let evidence = choice.is_capped.then(|| {
                     text(
                         "일일 자동 진단 한도에 도달해 원인을 판정하지 못했습니다",
                         "the daily diagnosis cap was reached before the cause could be classified",
                     )
-                } else {
-                    text(
-                        "실패 원인을 확인하지 못했습니다",
-                        "the cause of the failure is unclear",
-                    )
-                };
+                });
                 self.needs_owner(
                     &problem,
-                    &Outcome::Unverified(reason),
-                    Some(&text(&format!("실행 오류: {}", detail.cause), &format!("run error: {}", detail.cause))),
+                    &Outcome::Unclear(humanize_cause(&detail.cause, output_text)),
+                    evidence.as_deref(),
                 )
                 .await?;
             }
@@ -1314,6 +1535,35 @@ impl Remediator {
             other => return Err(HubError::message(format!("invalid cron cause: {other}"))),
         }
         Ok(())
+    }
+
+    /// Handles a failure [`classify_failure`] recognized: a browser timeout gets the transient
+    /// rerun (a publishing job waits for the owner's approval instead); identity, passkey and
+    /// login codes go straight to the owner with the one thing to do.
+    async fn escalate_classified(
+        &self,
+        mut problem: Problem,
+        detail: &Detail,
+        classified: Classified,
+        publishes: bool,
+    ) -> Result<()> {
+        let encoded = detail.encode()?;
+        if claim_problem(&self.pool, problem.id, &encoded, None).await? == 0 {
+            return Ok(());
+        }
+        problem.detail = encoded;
+        tracing::info!(problem = problem.id, job = %problem.job_id, signal = classified.signal, "cron failure classified by its error code");
+        if classified.retries() && !publishes {
+            self.verify_once(problem.id).await?;
+            return Ok(());
+        }
+        let outcome = if classified.retries() {
+            Outcome::NeedsOwner(text("게시 재실행을 승인", "approve the publishing rerun"))
+        } else {
+            classified.outcome()
+        };
+        self.needs_owner(&problem, &outcome, Some(&classified.cause()))
+            .await
     }
 
     /// Escalates a host/environment fault: the problem waits for the owner without a rerun or a
@@ -1633,7 +1883,18 @@ impl Remediator {
             serde_json::to_string(&receipt)
                 .map_err(|error| HubError::message(error.to_string()))?,
         );
-        let outcome = rerun_outcome(&self.judge, &problem.job_id, &receipt, &payload).await?;
+        let mut outcome = rerun_outcome(&self.judge, &problem.job_id, &receipt, &payload).await?;
+        // A failed rerun that names a collector error code is told as that code's owner action.
+        if receipt.status != "succeeded" {
+            let failure = format!(
+                "{}\n{}",
+                receipt.error.as_deref().unwrap_or(""),
+                receipt.output.as_deref().unwrap_or("")
+            );
+            if let Some(classified) = classify_failure(&scrub(&failure)) {
+                outcome = classified.outcome();
+            }
+        }
         let ok = matches!(outcome, Outcome::Verified(_));
         detail.outcome = Some(outcome.label().to_owned());
         tracing::info!(
@@ -1689,12 +1950,13 @@ impl Remediator {
         } else {
             // The owner reads what failed and what the hub does next, never the raw receipt
             // (kept in `detail.evidence`).
+            let cause = humanize_cause(&detail.cause, "");
             self.needs_owner(
                 &problem,
                 &outcome,
                 Some(&text(
-                    &format!("원래 오류: {}", detail.cause),
-                    &format!("original error: {}", detail.cause),
+                    &format!("원래 오류: {cause}"),
+                    &format!("original error: {cause}"),
                 )),
             )
             .await?;

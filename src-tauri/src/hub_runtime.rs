@@ -177,6 +177,7 @@ fn supervisor_launch() -> Option<HubLaunch> {
 fn publish_hub(launch: &HubLaunch, running: &Arc<tokio::sync::Mutex<Option<Generation>>>) {
     slot_set(&SUPERVISOR_VIEW, Some((Arc::clone(&launch.hub), Arc::clone(running))));
     slot_set(&SUPERVISOR_LAUNCH, Some(launch.clone()));
+    HUB_PUBLISHED.send_replace(true);
 }
 
 /// What opening a parked hub needs: the daemon and the hub config `start` read.

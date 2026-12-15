@@ -12,6 +12,9 @@ use crate::error::Result;
 
 pub const DEFAULT_NOTIFY_AFTER: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_QUIET_HOURS: (u32, u32) = (0, 8);
+/// Headline prefix of a bare turn end: a turn ending is not verified work, so it never carries
+/// the done check mark.
+pub const TURN_ENDED_PREFIX: &str = "⏹ ";
 
 /// Which owner-facing notices are posted to Slack or Discord.
 ///
@@ -381,6 +384,8 @@ impl Watcher {
 fn session_notices(obs: &Observation, was_streaming: Option<bool>) -> Vec<Notice> {
     let mut notices = Vec::new();
     let shown = format!("{}:{}", obs.machine, short_id(&obs.session_id));
+    // The pane's last answer is quoted to the owner; agent scaffolding never rides along.
+    let last_assistant = crate::outbound_redact::strip_scaffolding(&obs.last_assistant);
     if obs.blocking_question && obs.question.is_none() {
         notices.push(Notice {
             dedupe_key: format!("b:{}:{}", obs.target, obs.message_count),
@@ -388,7 +393,7 @@ fn session_notices(obs: &Observation, was_streaming: Option<bool>) -> Vec<Notice
             kind: "blocked".into(),
             text: {
                 let context = compact(
-                    &obs.last_assistant.replace(['\n', '\r'], " "),
+                    &last_assistant.replace(['\n', '\r'], " "),
                     220,
                 );
                 let context = context.trim();
@@ -429,13 +434,13 @@ fn session_notices(obs: &Observation, was_streaming: Option<bool>) -> Vec<Notice
                 "c",
                 "completion",
                 format!(
-                    "✅ {} · {} turn complete (`{shown}`)",
+                    "{TURN_ENDED_PREFIX}{} · {} turn ended (`{shown}`)",
                     obs.machine, obs.name
                 ),
             )
         };
         let mut text = headline;
-        let excerpt = compact(&obs.last_assistant.replace(['\n', '\r'], " "), 300);
+        let excerpt = compact(&last_assistant.replace(['\n', '\r'], " "), 300);
         let excerpt = excerpt.trim();
         if !excerpt.is_empty() {
             text.push_str("\n↳ ");
@@ -549,6 +554,27 @@ mod tests {
             notice.text
         );
         assert!(notice.text.starts_with("⛔ host-a · agent: waiting on input"));
+    }
+
+    #[test]
+    fn strip_scaffolding_keeps_banners_out_of_completion_excerpts() {
+        let mut done = question(false);
+        done.question = None;
+        done.last_assistant =
+            "ULTRAWORK MODE ENABLED!\n\nAsk: x - wanted: y.\nFor you: tests pass.\nNow: none.\nNext: none.".into();
+        let notices = session_notices(&done, Some(true));
+        let completion = notices
+            .iter()
+            .find(|notice| notice.kind == "completion")
+            .unwrap();
+        assert!(completion.text.ends_with("\n↳ tests pass."), "{}", completion.text);
+        done.last_assistant = "I read this as a check.\n[SILENT]".into();
+        let notices = session_notices(&done, Some(true));
+        let completion = notices
+            .iter()
+            .find(|notice| notice.kind == "completion")
+            .unwrap();
+        assert!(!completion.text.contains('↳'), "{}", completion.text);
     }
 
     #[tokio::test]

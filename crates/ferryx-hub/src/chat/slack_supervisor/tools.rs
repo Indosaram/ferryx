@@ -295,6 +295,9 @@ impl WorkToolHandler for SlackWorkTools {
             WorkToolCall::Secretary(call) => {
                 crate::secretary::handle_installed(&self.pool, &actor, call).await
             }
+            WorkToolCall::Directive { text, effect } => {
+                crate::owner_directives::apply_work_directive(&self.pool, &text, effect).await
+            }
             call => match &self.sessions {
                 Some(sessions) => sessions.execute(call).await,
                 None => Err(WorkToolRejection::new(

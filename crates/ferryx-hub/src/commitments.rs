@@ -433,9 +433,10 @@ pub async fn owner_reply(
             scrub_for_external(&what),
             scrub_for_external(text)
         );
+        // The owner's own turn: spends the owner triage budget, never the internal one.
         let choice = judge
             .choice(
-                Purpose::Commitment,
+                Purpose::OwnerCommitmentClose,
                 &state,
                 OWNER_CLOSE_INSTRUCTIONS,
                 &["called_off", "keep"],
@@ -827,6 +828,39 @@ mod tests {
         let follow_ups = sweep(&pool, at("2026-10-31T00:00:00Z")).await.expect("sweep");
         assert_eq!(follow_ups.len(), 1);
         assert_eq!(follow_ups[0].commitment_id, other);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_owner_calls_a_promise_off_after_internal_checks_spent_their_budget() {
+        use std::os::unix::fs::PermissionsExt;
+        let pool = pool().await;
+        let promise = record(&pool, "D1:9.1", "D1:9.2", "정리해서 공유드릴게요", default_due(at("2026-10-30T00:00:00Z")), None)
+            .await
+            .expect("record");
+        let dir = std::env::temp_dir().join(format!("fx-owner-close-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("typesafe-judge");
+        std::fs::write(&bin, "#!/bin/sh\necho called_off\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The internal budget (promise detection, directive delivery) is spent for the day.
+        for _ in 0..2 {
+            sqlx::query(
+                "INSERT INTO judge_calls(id, purpose, kind, ms, outcome, used_fallback, created_at) VALUES(?, 'commitment', 'choice', 1, 'none', 0, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let judge = Judge::bare()
+            .with_pool(pool.clone())
+            .with_bin(&bin)
+            .with_budget_caps(10, 2);
+        let closed = owner_reply(&pool, &judge, "D1:9.1", "그건 안 해도 돼").await.expect("called off");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(closed, vec![promise]);
     }
 
     #[tokio::test]

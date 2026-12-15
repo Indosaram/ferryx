@@ -215,9 +215,105 @@ pub async fn bind_control_socket(path: &Path) -> Result<tokio::net::UnixListener
     bound.map_err(|error| HubError::message(error.to_string()))
 }
 
+/// Runs `run` after each change of `changes` whose `key` differs from the last one run, but only
+/// while `ready` is true: a change that arrives before then is kept and run (once, with the key
+/// of that moment) as soon as `ready` turns true. Returns when `changes` closes. The daemon
+/// reruns the start self-check this way on each supervisor lease change, so a change between the
+/// boot check and the hub's publication is not lost.
+pub async fn rerun_on_change<T, K, R, F, Fut>(
+    mut changes: tokio::sync::watch::Receiver<T>,
+    mut ready: tokio::sync::watch::Receiver<bool>,
+    mut key: R,
+    mut run: F,
+) where
+    K: PartialEq,
+    R: FnMut() -> K,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut seen: Option<K> = None;
+    let mut pending = false;
+    let mut ready_open = true;
+    loop {
+        tokio::select! {
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                pending = true;
+            }
+            changed = ready.changed(), if ready_open => {
+                if changed.is_err() {
+                    ready_open = false;
+                }
+            }
+        }
+        if !pending || !*ready.borrow_and_update() {
+            continue;
+        }
+        pending = false;
+        let now = key();
+        if seen.as_ref() == Some(&now) {
+            continue;
+        }
+        seen = Some(now);
+        run().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_change_before_ready_runs_once_ready_and_repeats_are_skipped() {
+        let (role_tx, roles) = tokio::sync::watch::channel(0_u32);
+        let (ready_tx, ready) = tokio::sync::watch::channel(false);
+        let (ran_tx, mut ran) = tokio::sync::mpsc::unbounded_channel();
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = std::sync::Arc::clone(&current);
+        let follower = tokio::spawn(rerun_on_change(
+            roles,
+            ready,
+            move || seen.load(std::sync::atomic::Ordering::SeqCst),
+            move || {
+                let ran_tx = ran_tx.clone();
+                async move {
+                    let _ = ran_tx.send(());
+                }
+            },
+        ));
+        let set = |value: u32| {
+            current.store(value, std::sync::atomic::Ordering::SeqCst);
+            role_tx.send_replace(value);
+        };
+        // Before the hub is published: kept, not run.
+        set(1);
+        tokio::task::yield_now().await;
+        assert!(ran.try_recv().is_err(), "ran before ready");
+        // Published: the kept change runs once.
+        ready_tx.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(5), ran.recv())
+            .await
+            .expect("the deferred change runs once ready")
+            .unwrap();
+        // The same key again is skipped; a new one runs.
+        set(1);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(ran.try_recv().is_err(), "the same key ran again");
+        set(2);
+        tokio::time::timeout(Duration::from_secs(5), ran.recv())
+            .await
+            .expect("a new key runs")
+            .unwrap();
+        drop(role_tx);
+        tokio::time::timeout(Duration::from_secs(5), follower)
+            .await
+            .expect("the follower ends with its changes")
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn retiring_aborts_every_task_once_and_refuses_new_ones() {

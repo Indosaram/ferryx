@@ -290,7 +290,9 @@ where
         command: card.proposed_action.clone(),
         reason: format!("{shown}\neffect: {} | target: {target}", effect.as_str()),
         proposal_id: id,
-        allow_always: !requires_always_ask(effect, tainted) && effect.allows_any_precedent(),
+        allow_always: !requires_always_ask(effect, tainted)
+            && effect.allows_any_precedent()
+            && crate::security::destructive_or_external(Some(effect), "").is_none(),
     });
     Ok(CardOutcome::Asked)
 }
@@ -394,6 +396,9 @@ async fn matching_precedent(
     .bind(signature)
     .fetch_optional(pool)
     .await?;
+    // A reply to a third party is approved by the owner each time: only a deny carries over.
+    let outward = crate::security::destructive_or_external(Some(effect), "").is_some();
+    let exact = exact.filter(|(_, decision)| !outward || decision != "allow");
     if exact.is_some() {
         return Ok(exact);
     }
@@ -581,7 +586,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_exact_allow_precedent_runs_the_draft_with_no_card() {
+    /// Todo 24 replaced the old rule (an exact allow precedent sent the reply with no card): a
+    /// send to a third party is approved once at a time, so it asks and offers no Always.
+    async fn an_exact_allow_precedent_still_asks_before_an_outward_send() {
         let pool = crate::storage::memory().await.unwrap();
         seed(&pool, "item-send", "carol@example.com").await;
         sqlx::query(
@@ -611,11 +618,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(outcome, CardOutcome::Executed);
-        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(asks.is_empty());
-        let (state, effect, _) = state_of(&pool, "item-send").await;
-        assert_eq!(state, "auto_allowed");
+        assert_eq!(outcome, CardOutcome::Asked);
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(asks.len(), 1);
+        assert!(!asks[0].allow_always);
+        let (_, effect, _) = state_of(&pool, "item-send").await;
         assert_eq!(effect, "external_send");
     }
 

@@ -332,7 +332,11 @@ fn holding_lines_are_sentences_in_the_owners_language() {
             assert!(!line.contains(status), "{line}");
         }
         for state in states {
-            let goal = GoalProgress { title: "Fix the release build".into(), run_state: state.into() };
+            let goal = GoalProgress {
+                title: "Fix the release build".into(),
+                run_state: state.into(),
+                hold: None,
+            };
             for line in [holding_line(language, "running", Some(&goal)), progress_line(language, &goal)] {
                 assert!(line.contains("Fix the release build"), "{line}");
                 assert!(!line.contains(state), "a raw run state leaked: {line}");
@@ -340,15 +344,67 @@ fn holding_lines_are_sentences_in_the_owners_language() {
         }
     }
     assert_eq!(holding_line(OwnerLanguage::Korean, "running", None), "생각 중이에요. 정리되는 대로 바로 답할게요.");
-    let running = GoalProgress { title: "릴리스 빌드 고치기".into(), run_state: "running".into() };
+    let running = GoalProgress {
+        title: "릴리스 빌드 고치기".into(),
+        run_state: "running".into(),
+        hold: None,
+    };
     assert_eq!(
         holding_line(OwnerLanguage::Korean, "running", Some(&running)),
         "'릴리스 빌드 고치기' 작업은 지금 작업자가 진행하고 있어요. 끝나면 여기에 알려드릴게요."
     );
     assert_eq!(
-        progress_line(OwnerLanguage::English, &GoalProgress { title: "Fix CI".into(), run_state: "verifying".into() }),
+        progress_line(
+            OwnerLanguage::English,
+            &GoalProgress {
+                title: "Fix CI".into(),
+                run_state: "verifying".into(),
+                hold: None,
+            }
+        ),
         "Progress on 'Fix CI': its result is being verified."
     );
+}
+
+#[test]
+fn a_launch_hold_reads_as_waiting_on_setup_or_failed_never_as_running() {
+    let held = |detail: &str| GoalProgress {
+        title: "릴리스 빌드 고치기".into(),
+        run_state: "degraded".into(),
+        hold: crate::supervisor::launch_hold(detail),
+    };
+    let setup = held("LAUNCH_FAILED_CONFIG: the host has 2 GB of free disk");
+    assert!(!setup.active(), "a held launch is not running");
+    assert_eq!(
+        holding_line(OwnerLanguage::Korean, "running", Some(&setup)),
+        "'릴리스 빌드 고치기' 작업: ⏸ 설정 대기: the host has 2 GB of free disk"
+    );
+    assert_eq!(
+        holding_line(OwnerLanguage::English, "running", Some(&setup)),
+        "'릴리스 빌드 고치기': ⏸ waiting on setup: the host has 2 GB of free disk"
+    );
+    let failed = held("LAUNCH_FAILED: lane sv-x is missing");
+    assert_eq!(
+        holding_line(OwnerLanguage::Korean, "running", Some(&failed)),
+        "'릴리스 빌드 고치기' 작업: ⛔ 실행 실패: lane sv-x is missing"
+    );
+    // Another failure is not a retry in progress: only a configuration hold retries itself.
+    let verifier = held("VERIFIER_FAILED: verify.sh exited 1");
+    let line = holding_line(OwnerLanguage::Korean, "running", Some(&verifier));
+    assert_eq!(
+        line,
+        "'릴리스 빌드 고치기' 작업은 지금 문제가 생겨 멈춰 있어요. 끝나면 여기에 알려드릴게요."
+    );
+    for line in [
+        holding_line(OwnerLanguage::Korean, "running", Some(&setup)),
+        holding_line(OwnerLanguage::Korean, "running", Some(&failed)),
+        line,
+    ] {
+        assert!(
+            !line.contains("진행") && !line.contains("다시 시도하고"),
+            "{line}"
+        );
+    }
 }
 
 /// A goal the request admitted, with its lane title, in `run_state`.
