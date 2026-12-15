@@ -129,10 +129,10 @@ describe("custom theme application", () => {
     expect(document.querySelector("style[data-custom-theme-css]")).toBeNull();
   });
 
-  it("hides buttons only within chat, never the recovery control", () => {
+  it("hides buttons only within chat, never controls outside chat scope", () => {
     const { scope, button, recovery } = fixture();
     const before = getComputedStyle(recovery).display;
-    applyAppearanceSettings({ ...defaults(), customCss: "button { display: none }" });
+    applyAppearanceSettings(withTheme(lightTheme({ css: "button { display: none }" })));
     expect(scope.hasAttribute("data-chat-scope")).toBe(true);
     expect(getComputedStyle(button).display).toBe("none");
     expect(getComputedStyle(recovery).display).toBe(before);
@@ -142,7 +142,7 @@ describe("custom theme application", () => {
   });
 
   it("marks chat mounted after activation using the mutation event, without polling", async () => {
-    applyAppearanceSettings({ ...defaults(), customCss: "button { color: red }" });
+    applyAppearanceSettings(withTheme(lightTheme({ css: "button { color: red }" })));
     const changed = new Promise<void>((resolve) => {
       const observer = new MutationObserver((records) => {
         if (records.some((record) => record.attributeName === "data-chat-scope")) { observer.disconnect(); resolve(); }
@@ -154,7 +154,7 @@ describe("custom theme application", () => {
     expect(scope.hasAttribute("data-chat-scope")).toBe(true);
   }, 1000);
 
-  it("preserves built-in -> theme CSS -> standalone CSS precedence and exact reset", () => {
+  it("preserves built-in -> theme CSS precedence and exact reset", () => {
     const { button } = fixture();
     const palette = document.createElement("style");
     palette.dataset.testPalette = "";
@@ -166,8 +166,6 @@ describe("custom theme application", () => {
     const settings = withTheme(lightTheme({ css: "#chat { color: red }" }));
     applyAppearanceSettings(settings);
     expect(getComputedStyle(button).color).toBe("rgb(255, 0, 0)");
-    applyAppearanceSettings({ ...settings, customCss: "#chat { color: green }" });
-    expect(getComputedStyle(button).color).toBe("rgb(0, 128, 0)");
     applyAppearanceSettings(defaults());
     expect(getComputedStyle(button).color).toBe(builtin);
     expect(document.documentElement.outerHTML.split("<head>")[0]).toBe(builtinRoot);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Copy, FileUp, Palette, Pencil, Plus, RotateCcw, Sparkles } from "lucide-react";
 
 import {
@@ -28,15 +28,19 @@ import {
 } from "../../lib/themePalettes";
 import { isT3ThemeFormat, isVsCodeThemeFile, parseAnyThemeImport } from "../../lib/vscodeThemeImport";
 import { isTauriRuntime, saveSupervisorTranscriptFile } from "../../lib/tauri";
-import { Button } from "../ui/button";
 import {
   Select,
   SelectContent,
   SelectItem,
-  SelectTrigger,
   SelectValue,
 } from "../ui/select";
-import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
+import {
+  FieldSelectTrigger,
+  MicroButton,
+  SettingRow,
+  SettingsGroup,
+  SettingsHeading,
+} from "./primitives";
 import { AppearanceChatPreview } from "./AppearanceChatPreview";
 import { ThemeEditorPanel } from "./ThemeEditorPanel";
 import { ThemeImportDialog } from "./ThemeImportDialog";
@@ -53,7 +57,7 @@ export function AppearanceSection() {
       <SettingsHeading
         icon={<Palette />}
         title="Appearance"
-        description="Customize the theme palette, light/dark theme halves, accent colors, custom CSS, and interface density."
+        description="Choose and install t3code themes, and pick light, dark or system."
       />
       <h2 id="settings-appearance-heading" className="sr-only">
         Appearance
@@ -61,16 +65,15 @@ export function AppearanceSection() {
       <SettingsGroup
         title="Display & Styling"
         action={
-          <Button
+          <MicroButton
             type="button"
             variant="outline"
-            size="sm"
             onClick={resetSettings}
-            className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+            className="no-drag shrink-0 gap-1.5 text-muted-foreground hover:text-foreground"
           >
             <RotateCcw className="size-3" />
             Reset to defaults
-          </Button>
+          </MicroButton>
         }
       >
         <div className="border-b border-border">
@@ -92,74 +95,17 @@ export function AppearanceSection() {
                 })
               }
             >
-              <SelectTrigger
+              <FieldSelectTrigger
                 id="appearance-theme-mode"
                 aria-label="Theme mode"
-                className="h-8 w-[180px] text-[11px]"
               >
                 <SelectValue placeholder="Theme mode" />
-              </SelectTrigger>
+              </FieldSelectTrigger>
               <SelectContent>
                 <SelectItem value="charcoal">Charcoal (Default)</SelectItem>
                 <SelectItem value="dark">Dark</SelectItem>
                 <SelectItem value="light">Light</SelectItem>
                 <SelectItem value="system">System (follow OS)</SelectItem>
-              </SelectContent>
-            </Select>
-          </SettingRow>
-
-          <SettingRow
-            label="Accent color"
-            description="Accent highlight color used for active badges, selection rings, and indicators."
-          >
-            <Select
-              value={settings.accentColor}
-              onValueChange={(val) =>
-                updateSettings({
-                  accentColor: val as AppearanceSettingsState["accentColor"],
-                })
-              }
-            >
-              <SelectTrigger
-                id="appearance-accent-color"
-                aria-label="Accent color"
-                className="h-8 w-[180px] text-[11px]"
-              >
-                <SelectValue placeholder="Accent color" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="default">Slate (Default)</SelectItem>
-                <SelectItem value="blue">Ocean Blue</SelectItem>
-                <SelectItem value="emerald">Emerald</SelectItem>
-                <SelectItem value="purple">Violet</SelectItem>
-                <SelectItem value="amber">Amber</SelectItem>
-                <SelectItem value="rose">Rose</SelectItem>
-              </SelectContent>
-            </Select>
-          </SettingRow>
-
-          <SettingRow
-            label="Interface density"
-            description="Adjust spacing and padding across tabs, sidebars, and dialog chrome."
-          >
-            <Select
-              value={settings.density}
-              onValueChange={(val) =>
-                updateSettings({
-                  density: val as AppearanceSettingsState["density"],
-                })
-              }
-            >
-              <SelectTrigger
-                id="appearance-density"
-                aria-label="Interface density"
-                className="h-8 w-[180px] text-[11px]"
-              >
-                <SelectValue placeholder="Interface density" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="compact">Compact (Default)</SelectItem>
-                <SelectItem value="comfortable">Comfortable</SelectItem>
               </SelectContent>
             </Select>
           </SettingRow>
@@ -220,12 +166,8 @@ export function ThemeLibrary({
   resolvedTheme,
 }: ThemeLibraryProps) {
   const publishedThemes = usePublishedEnvironmentThemes();
-  const [json, setJson] = useState("");
   const [errors, setErrors] = useState<ThemeValidationError[]>([]);
   const [status, setStatus] = useState("");
-  const [cssOpen, setCssOpen] = useState(false);
-  const [css, setCss] = useState(settings.customCss);
-  const [cssErrors, setCssErrors] = useState<ThemeValidationError[]>([]);
   const [renameId, setRenameId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [editorTarget, setEditorTarget] = useState<ThemeDocumentV1 | null | undefined>(undefined);
@@ -245,10 +187,6 @@ export function ThemeLibrary({
     () => new Set(settings.customThemes.map((t) => t.id)),
     [settings.customThemes],
   );
-
-  useEffect(() => {
-    setCss(settings.customCss);
-  }, [settings.customCss]);
 
   function saveAndActivateDocument(doc: ThemeDocumentV1) {
     updateSettings({
@@ -344,18 +282,11 @@ export function ThemeLibrary({
     }
     return {
       version: 1,
-      id: `builtin-${settings.theme}-${settings.accentColor}`,
-      name: `${settings.theme} / ${settings.accentColor}`,
+      id: `builtin-${settings.theme}`,
+      name: settings.theme,
       base: resolvedTheme === "light" ? "light" : "dark",
       tokens,
     };
-  }
-
-  function authorTheme() {
-    const doc = currentDocument();
-    setJson(JSON.stringify({ ...doc, id: `theme-${crypto.randomUUID()}`, name: "My theme" }, null, 2));
-    setErrors([]);
-    setStatus("New theme draft ready in Theme JSON. Edit it, then import it to save.");
   }
 
   async function exportText(fileName: string, text: string, type: string) {
@@ -410,28 +341,26 @@ export function ThemeLibrary({
   return (
     <SettingsGroup
       title="Theme library"
-      description="Create custom OKLCH palettes, pick colors from the app, import T3 Code or VS Code themes, and write custom CSS."
+      description="Create custom OKLCH palettes, pick colors from the app, and import T3 Code or VS Code themes."
       action={
         <div className="flex flex-wrap items-center gap-1.5">
-          <Button
+          <MicroButton
             type="button"
             variant="outline"
-            size="sm"
             onClick={() => setImportDialogOpen(true)}
-            className="h-7 gap-1 px-2.5 text-[11px]"
+            className="gap-1"
           >
             <FileUp className="size-3" aria-hidden="true" />
             Import T3 / VS Code
-          </Button>
-          <Button
+          </MicroButton>
+          <MicroButton
             type="button"
-            size="sm"
             onClick={() => setEditorTarget(null)}
-            className="h-7 gap-1 px-2.5 text-[11px]"
+            className="gap-1"
           >
             <Plus className="size-3" aria-hidden="true" />
             Create theme
-          </Button>
+          </MicroButton>
         </div>
       }
     >
@@ -538,27 +467,24 @@ export function ThemeLibrary({
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5">
-                      <Button
+                      <MicroButton
                         type="button"
-                        size="sm"
                         variant={isSelected ? "default" : "outline"}
                         aria-pressed={isSelected}
                         onClick={() => updateSettings({ activeCustomThemeId: doc.id, themeHalves: undefined })}
-                        className="h-7 px-2.5 text-[11px]"
                       >
                         Use {doc.name}
-                      </Button>
-                      <Button
+                      </MicroButton>
+                      <MicroButton
                         type="button"
-                        size="sm"
                         variant="ghost"
                         aria-label={`Duplicate ${doc.name}`}
                         onClick={() => duplicateTheme(doc)}
-                        className="h-7 gap-1 px-2 text-[11px]"
+                        className="gap-1"
                       >
                         <Copy className="size-3" aria-hidden="true" />
                         Duplicate
-                      </Button>
+                      </MicroButton>
                     </div>
                   </li>
                 );
@@ -722,23 +648,8 @@ export function ThemeLibrary({
           <button type="button" className={controlClass} onClick={exportT3Theme}>
             Export as T3 Code JSON
           </button>
-          <button type="button" className={controlClass} onClick={authorTheme}>
-            New theme from current appearance
-          </button>
         </div>
 
-        <label className="block text-sm" htmlFor="theme-library-json">
-          Theme JSON
-        </label>
-        <textarea
-          id="theme-library-json"
-          className={`${controlClass} my-2 min-h-40 w-full font-mono`}
-          value={json}
-          onChange={(event) => setJson(event.target.value)}
-        />
-        <button type="button" className={controlClass} onClick={() => importJson(json)}>
-          Import pasted JSON
-        </button>
         <FieldErrors errors={errors} />
         <p role="status" className="my-2 text-sm">
           {status}
@@ -753,72 +664,6 @@ export function ThemeLibrary({
             onChange={(event) => updateSettings({ renderMath: event.target.checked })}
           />
         </SettingRow>
-
-        <button
-          type="button"
-          className={controlClass}
-          aria-expanded={cssOpen}
-          onClick={() => setCssOpen(!cssOpen)}
-        >
-          Custom CSS...
-        </button>
-        {cssOpen ? (
-          <div className="mt-3 space-y-2">
-            <p className="text-sm">
-              Theme CSS source: {active?.name ?? "Built-in (no document CSS)"}. Exported with the theme; applied before standalone CSS.
-            </p>
-            {active?.css ? (
-              <pre aria-label="Theme CSS source" className="selectable whitespace-pre-wrap break-all">
-                {active.css}
-              </pre>
-            ) : null}
-            <label htmlFor="appearance-custom-css" className="block text-sm">
-              Standalone custom CSS (applied last)
-            </label>
-            <textarea
-              id="appearance-custom-css"
-              className={`${controlClass} min-h-40 w-full font-mono`}
-              value={css}
-              onChange={(event) => setCss(event.target.value)}
-            />
-            <button
-              type="button"
-              className={controlClass}
-              onClick={() => {
-                const result = scopeCustomCss(css, active?.id ?? "custom-css");
-                if (!result.ok) {
-                  setCssErrors(
-                    result.errors.map((error) => ({ ...error, path: `customCss.${error.path}` })),
-                  );
-                  return;
-                }
-                updateSettings({ customCss: css });
-                setCssErrors([]);
-              }}
-            >
-              Apply custom CSS
-            </button>
-            <button
-              type="button"
-              className={controlClass}
-              onClick={() => void exportText("custom.ferryx.css", settings.customCss, "text/css")}
-            >
-              Export custom CSS
-            </button>
-            <FieldErrors errors={cssErrors} />
-          </div>
-        ) : null}
-        <button
-          type="button"
-          className={`${controlClass} ml-2`}
-          onClick={() => {
-            updateSettings({ customCss: "" });
-            setCss("");
-            setCssErrors([]);
-          }}
-        >
-          Remove custom CSS
-        </button>
       </div>
 
       <ThemeImportDialog

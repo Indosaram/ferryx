@@ -51,26 +51,20 @@ beforeEach(() => {
   terminalIpc.setTerminalAppearance.mockReset();
   terminalIpc.setTerminalAppearance.mockResolvedValue(null);
   document.documentElement.removeAttribute("data-theme");
-  document.documentElement.removeAttribute("data-accent");
-  document.documentElement.removeAttribute("data-density");
 });
 
 describe("settings runtime contracts", () => {
-  it("persists and applies appearance theme, accent, and density", () => {
-    const next = saveAppearanceSettings({ theme: "light", accentColor: "emerald", density: "comfortable" });
+  it("persists and applies appearance theme", () => {
+    const next = saveAppearanceSettings({ theme: "light" });
     const stored = loadAppearanceSettings();
     expect(stored.theme).toBe("light");
-    expect(stored.accentColor).toBe("emerald");
-    expect(stored.density).toBe("comfortable");
 
     applyAppearanceSettings(next);
     expect(document.documentElement.dataset.theme).toBe("light");
-    expect(document.documentElement.dataset.accent).toBe("emerald");
-    expect(document.documentElement.dataset.density).toBe("comfortable");
     expect(document.documentElement.style.colorScheme).toBe("light");
 
     resetAppearanceSettings();
-    expect(loadAppearanceSettings()).toMatchObject({ theme: "charcoal", accentColor: "default", density: "compact" });
+    expect(loadAppearanceSettings()).toMatchObject({ theme: "charcoal" });
   });
 
   it("applies live appearance updates when useApplyAppearanceSettings is mounted", () => {
@@ -81,12 +75,10 @@ describe("settings runtime contracts", () => {
     const { unmount } = render(createElement(AppearanceWatcher));
 
     act(() => {
-      saveAppearanceSettings({ theme: "light", accentColor: "emerald", density: "comfortable" });
+      saveAppearanceSettings({ theme: "light" });
     });
 
     expect(document.documentElement.dataset.theme).toBe("light");
-    expect(document.documentElement.dataset.accent).toBe("emerald");
-    expect(document.documentElement.dataset.density).toBe("comfortable");
     expect(document.documentElement.style.colorScheme).toBe("light");
 
     unmount();
@@ -105,24 +97,18 @@ describe("settings runtime contracts", () => {
   });
 
   it("reapplies persisted appearance through the runtime bridge after remount", () => {
-    saveAppearanceSettings({ theme: "light", accentColor: "blue", density: "comfortable" });
+    saveAppearanceSettings({ theme: "light" });
     applyAppearanceSettings(loadAppearanceSettings());
     expect(document.documentElement.dataset.theme).toBe("light");
 
     document.documentElement.removeAttribute("data-theme");
-    document.documentElement.removeAttribute("data-accent");
-    document.documentElement.removeAttribute("data-density");
 
     _resetSettingsRuntimeBridgeForTest();
     installSettingsRuntimeBridge();
 
     const stored = loadAppearanceSettings();
     expect(stored.theme).toBe("light");
-    expect(stored.accentColor).toBe("blue");
-    expect(stored.density).toBe("comfortable");
     expect(document.documentElement.dataset.theme).toBe("light");
-    expect(document.documentElement.dataset.accent).toBe("blue");
-    expect(document.documentElement.dataset.density).toBe("comfortable");
   });
 
   it("dispatches appearance changes in the same webview", () => {
@@ -131,8 +117,8 @@ describe("settings runtime contracts", () => {
       detail = (event as CustomEvent).detail;
     };
     window.addEventListener(APPEARANCE_SETTINGS_EVENT, listener, { once: true });
-    saveAppearanceSettings({ accentColor: "rose" });
-    expect(detail).toMatchObject({ accentColor: "rose" });
+    saveAppearanceSettings({ theme: "light" });
+    expect(detail).toMatchObject({ theme: "light" });
   });
 
   it("uses the configured search provider for address-bar queries", () => {
@@ -290,8 +276,7 @@ describe("settings runtime contracts", () => {
 
         watcher.rerender(createElement(AppearanceWatcher));
         act(() => {
-          saveAppearanceSettings({ accentColor: "rose", density: "comfortable", renderMath: false });
-          saveAppearanceSettings({ customCss: "p { color: red }" });
+          saveAppearanceSettings({ renderMath: false });
           saveBrowserSettings({ defaultZoom: 125 });
         });
         expect(terminalIpc.setTerminalAppearance.mock.calls).toEqual([["dark"], ["light"]]);

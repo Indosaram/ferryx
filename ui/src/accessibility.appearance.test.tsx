@@ -10,7 +10,7 @@ import { AppearanceSection } from "./components/settings/AppearanceSection";
 import { AppearanceChatPreview } from "./components/settings/AppearanceChatPreview";
 import {
   applyAppearanceSettings, DEFAULT_APPEARANCE_SETTINGS, loadAppearanceSettings,
-  saveAppearanceSettings, useAppearanceSettings, type AppearanceAccent,
+  saveAppearanceSettings, useAppearanceSettings,
 } from "./lib/appearanceSettings";
 import { parseThemeDocument, type ThemeDocumentV1 } from "./lib/themeDocument";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./remote/appearance/RemoteAppearanceSheet";
@@ -153,15 +153,11 @@ afterEach(() => {
 });
 
 describe("appearance accessibility audit", () => {
-  it("names desktop theme library, paste/file import and custom-CSS controls in DOM focus order", () => {
+  it("names desktop theme library and file import controls in DOM focus order", () => {
     const { container } = render(<AppearanceSection />);
-    fireEvent.click(screen.getByRole("button", { name: "Custom CSS..." }));
     auditNames(container);
     auditFocusOrder(container);
     expect(screen.getByLabelText("Import theme file")).toBeInTheDocument();
-    expect(screen.getByLabelText("Theme JSON")).toBeInTheDocument();
-    expect(screen.getByLabelText("Standalone custom CSS (applied last)")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Remove custom CSS" }).closest("[data-chat-scope]")).toBeNull();
   });
 
   it("names inline rename controls and retains their DOM focus order", () => {
@@ -295,9 +291,6 @@ function luminance(value: string) {
   return .2126 * linear[0] + .7152 * linear[1] + .0722 * linear[2];
 }
 
-const accents: AppearanceAccent[] = ["default", "blue", "emerald", "purple", "amber", "rose"];
-const matrix = (["dark", "light"] as const).flatMap((theme) => accents.map((accentColor) => ({ theme, accentColor })));
-
 function injectPaletteStyles() {
   // JSDOM cannot parse Tailwind directives. Retain actual top-level palette rules,
   // selectors, declarations and cascade order; do not substitute fixture colours.
@@ -310,10 +303,10 @@ function injectPaletteStyles() {
 }
 
 describe("appearance AA contrast enforcement", () => {
-  it.each(matrix)("measures semantic computed colour pairs for $theme / $accentColor", ({ theme, accentColor }) => {
+  it.each(["dark", "light"] as const)("measures semantic computed colour pairs for %s", (theme) => {
     const remove = injectPaletteStyles();
     try {
-      applyAppearanceSettings({ ...DEFAULT_APPEARANCE_SETTINGS, theme, accentColor });
+      applyAppearanceSettings({ ...DEFAULT_APPEARANCE_SETTINGS, theme });
       const computed = getComputedStyle(document.documentElement);
       for (const [foreground, background] of [
         ["--chat-primary-foreground", "--chat-primary"],
@@ -329,20 +322,8 @@ describe("appearance AA contrast enforcement", () => {
         const a = luminance(fg);
         const b = luminance(bg);
         const ratio = (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
-        expect(ratio, `${theme}/${accentColor}: ${foreground} (${fg}) on ${background} (${bg})`).toBeGreaterThanOrEqual(4.5);
+        expect(ratio, `${theme}: ${foreground} (${fg}) on ${background} (${bg})`).toBeGreaterThanOrEqual(4.5);
       }
-    } finally { remove(); }
-  });
-
-  it.each(["dark", "light"] as const)("tints the user bubble per accent in %s", (theme) => {
-    const remove = injectPaletteStyles();
-    try {
-      const bubbles = accents.map((accentColor) => {
-        applyAppearanceSettings({ ...DEFAULT_APPEARANCE_SETTINGS, theme, accentColor });
-        return getComputedStyle(document.documentElement).getPropertyValue("--chat-user-bubble").trim();
-      });
-      expect(bubbles.every((value) => value !== "")).toBe(true);
-      expect(new Set(bubbles).size, `bubbles: ${bubbles.join(" ")}`).toBe(accents.length);
     } finally { remove(); }
   });
 
@@ -350,7 +331,7 @@ describe("appearance AA contrast enforcement", () => {
     ["--chat-foreground", "--chat-surface"],
     ["--chat-foreground", "--chat-screen"],
     ["--chat-primary-foreground", "--chat-primary"],
-  ])("refuses imported #777 %s on #888 %s and names both tokens", (foreground, background) => {
+  ])("refuses imported #777 %s on #888 %s and names both tokens", async (foreground, background) => {
     const bad = { ...savedTheme, id: "low-contrast", tokens: { [foreground]: "#777", [background]: "#888" } };
     const parsed = parseThemeDocument(bad);
     expect(parsed.ok).toBe(false);
@@ -358,8 +339,13 @@ describe("appearance AA contrast enforcement", () => {
       && error.message.includes(foreground) && error.message.includes(background))).toBe(true);
     const before = loadAppearanceSettings();
     render(<AppearanceSection />);
-    fireEvent.change(screen.getByRole("textbox", { name: "Theme JSON" }), { target: { value: JSON.stringify(bad) } });
-    fireEvent.click(screen.getByRole("button", { name: "Import pasted JSON" }));
+    const text = JSON.stringify(bad);
+    const file = new File([text], "low-contrast.ferryx-theme.json", { type: "application/json" });
+    let finishRead!: (value: string) => void;
+    const read = new Promise<string>((resolve) => { finishRead = resolve; });
+    Object.defineProperty(file, "text", { value: () => read });
+    fireEvent.change(screen.getByLabelText("Import theme file"), { target: { files: [file] } });
+    await act(async () => { finishRead(text); await read; });
     const alert = screen.getByRole("alert");
     expect(alert).toHaveTextContent(foreground);
     expect(alert).toHaveTextContent(background);

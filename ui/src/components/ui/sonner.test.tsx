@@ -46,7 +46,7 @@ describe("sonner Toaster and useToastTheme", () => {
     act(() => {
       window.dispatchEvent(
         new CustomEvent(APPEARANCE_SETTINGS_EVENT, {
-          detail: { theme: "light", accentColor: "default", density: "compact" },
+          detail: { theme: "light" },
         }),
       );
     });

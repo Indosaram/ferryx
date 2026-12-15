@@ -82,20 +82,23 @@ describe("RemoteApp appearance", () => {
     expect(document.documentElement.dataset.theme).toBe("light");
   });
 
-  it("offers all built-ins and six accents but no density control, with 44px controls", () => {
+  it("offers built-in themes and ThemeFile import without accent or density controls, with 44px controls", () => {
     render(<Surface />);
     expect(screen.getByRole("button", { name: "Appearance" })).toHaveClass("size-11");
     openAppearance();
     const theme = screen.getByRole("combobox", { name: "Theme" });
     expect(Array.from(theme.querySelectorAll("option"), (option) => option.value)).toEqual(["charcoal", "dark", "light", "system"]);
-    const accent = screen.getByRole("combobox", { name: "Accent" });
-    expect(accent.querySelectorAll("option")).toHaveLength(6);
     expect(theme).toHaveClass("min-h-11");
-    expect(accent).toHaveClass("min-h-11");
+    expect(screen.queryByRole("combobox", { name: "Accent" })).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/density/i)).not.toBeInTheDocument();
-    fireEvent.change(accent, { target: { value: "rose" } });
-    expect(document.documentElement.dataset.accent).toBe("rose");
-    expect(loadAppearanceSettings().accentColor).toBe("rose");
+
+    fireEvent.click(screen.getByRole("button", { name: "Import T3 / VS Code theme" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Import theme JSON" }), {
+      target: { value: JSON.stringify(savedTheme) },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Import & apply theme" }));
+    expect(loadAppearanceSettings().activeCustomThemeId).toBe(savedTheme.id);
+    expect(document.documentElement.style.getPropertyValue("--background")).toBe("#ffffff");
   });
 
   it("applies the same saved token and effective base as the shared desktop applier and cycles out of it", () => {
@@ -124,25 +127,12 @@ describe("RemoteApp appearance", () => {
     expect(localStorage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY)).toBe("{broken");
   });
 
-  it("persists the math toggle, refuses unsafe CSS atomically, and keeps recovery outside chat", () => {
+  it("persists the math toggle and omits standalone css controls", () => {
     render(<Surface />);
     openAppearance();
     fireEvent.click(screen.getByRole("checkbox", { name: "Render math in chat" }));
     expect(loadAppearanceSettings().renderMath).toBe(false);
-    const editor = screen.getByRole("textbox", { name: "Custom CSS" });
-    fireEvent.change(editor, { target: { value: "@import url(https://evil.test);" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply custom CSS" }));
-    expect(screen.getByRole("alert")).toBeInTheDocument();
-    expect(loadAppearanceSettings().customCss).toBe("");
-    expect(document.querySelector("style[data-custom-theme-css]")).toBeNull();
-    fireEvent.change(editor, { target: { value: "button { display: none }" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply custom CSS" }));
-    expect(loadAppearanceSettings().customCss).toBe("button { display: none }");
-    const recovery = screen.getByRole("button", { name: "Remove custom CSS" });
-    expect(recovery.closest("[data-chat-scope]")).toBeNull();
-    expect(recovery).toBeVisible();
-    fireEvent.click(recovery);
-    expect(loadAppearanceSettings().customCss).toBe("");
-    expect(document.querySelector("style[data-custom-theme-css]")).toBeNull();
+    expect(screen.queryByRole("button", { name: /apply custom css/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /remove custom css/i })).not.toBeInTheDocument();
   });
 });

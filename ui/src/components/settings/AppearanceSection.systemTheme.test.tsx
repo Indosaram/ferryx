@@ -48,7 +48,7 @@ import {
 import { AppearanceSection } from "./AppearanceSection";
 import { AppearanceChatPreview } from "./AppearanceChatPreview";
 import { APPEARANCE_SETTINGS_STORAGE_KEY } from "../../lib/storageKeys";
-import { parseThemeDocument, type ThemeDocumentV1 } from "../../lib/themeDocument";
+import type { ThemeDocumentV1 } from "../../lib/themeDocument";
 
 type MediaStub = { matches: boolean; fire: () => void };
 
@@ -216,7 +216,7 @@ describe("AppearanceSection live chat preview", () => {
     expect(preview.querySelector('[data-testid="mobile-chat-workspace"]')).toBeNull();
   });
 
-  it.each(["dark", "light"] as const)("switches the %s accent on the same preview node without IPC or sockets", async (theme) => {
+  it.each(["dark", "light"] as const)("switches from %s to the opposite mode on the same preview node without IPC or sockets", async (theme) => {
     saveAppearanceSettings({ theme });
     const fetch = vi.fn(() => { throw new Error("Daemon unreachable"); });
     const socket = vi.fn(function () { throw new Error("Daemon unreachable"); });
@@ -226,10 +226,10 @@ describe("AppearanceSection live chat preview", () => {
     const preview = screen.getByTestId("appearance-chat-preview");
     const initial = getComputedStyle(document.documentElement).getPropertyValue("--chat-primary").trim();
     expect(initial).toBe(theme === "light" ? "#1d4ed8" : "#346bf1");
-    const trigger = screen.getByRole("combobox", { name: "Accent color" });
+    const trigger = screen.getByRole("combobox", { name: "Theme mode" });
     fireEvent.pointerDown(trigger, { pointerId: 1, button: 0 });
     fireEvent.click(trigger);
-    fireEvent.click(await screen.findByRole("option", { name: "Rose" }));
+    fireEvent.click(await screen.findByRole("option", { name: theme === "light" ? "Dark" : "Light" }));
     expect(screen.getByTestId("appearance-chat-preview")).toBe(preview);
     const selected = getComputedStyle(document.documentElement).getPropertyValue("--chat-primary").trim();
     expect(selected).not.toBe(initial);
@@ -243,21 +243,16 @@ describe("AppearanceSection live chat preview", () => {
     expect(socket).not.toHaveBeenCalled();
   });
 
-  it("uses production custom-theme scoping and standalone CSS precedence without touching recovery controls", () => {
+  it("uses production custom-theme scoping and clears overrides when returning to built-in", () => {
     const doc: ThemeDocumentV1 = { version: 1, id: "preview-theme", name: "Preview theme", base: "light",
       tokens: { "--chat-primary": "#123456" }, css: '[data-preview-row="inline-code"] { color: #123456; }' };
-    saveAppearanceSettings({ customThemes: [doc], activeCustomThemeId: doc.id,
-      customCss: '[data-preview-row="inline-code"] { color: #abcdef; }' });
+    saveAppearanceSettings({ customThemes: [doc], activeCustomThemeId: doc.id });
     render(<Harness />);
     const preview = screen.getByTestId("appearance-chat-preview");
     const row = preview.querySelector('[data-preview-row="inline-code"]')!;
     expect(preview).toHaveAttribute("data-chat-scope");
     expect(document.documentElement.dataset.customTheme).toBe(doc.id);
     expect(document.documentElement.style.getPropertyValue("--chat-primary")).toBe("#123456");
-    expect(getComputedStyle(row).color).toBe("rgb(171, 205, 239)");
-    expect(screen.getByRole("button", { name: "Remove custom CSS" }).closest("[data-chat-scope]")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Remove custom CSS" }));
-    expect(screen.getByTestId("appearance-chat-preview")).toBe(preview);
     expect(getComputedStyle(row).color).toBe("rgb(18, 52, 86)");
     fireEvent.click(screen.getByRole("button", { name: "Use charcoal" }));
     expect(screen.getByTestId("appearance-chat-preview")).toBe(preview);
@@ -282,11 +277,6 @@ const themeFixture: ThemeDocumentV1 = {
   version: 1, id: "ocean-night", name: "Ocean night", base: "light",
   tokens: { "--primary": "#123456" }, css: ".sample { color: #123456; }",
 };
-
-function pasteTheme(raw: unknown) {
-  fireEvent.change(screen.getByLabelText("Theme JSON"), { target: { value: JSON.stringify(raw) } });
-  fireEvent.click(screen.getByRole("button", { name: "Import pasted JSON" }));
-}
 
 // jsdom versions without Blob.text still exercise the real file-input/read/parse path.
 async function chooseThemeFile(text: string) {
@@ -338,8 +328,8 @@ describe("AppearanceSection theme library", () => {
     }
   });
 
-  it("exports and reimports the identical active document without standalone CSS", async () => {
-    saveAppearanceSettings({ customThemes: [themeFixture], activeCustomThemeId: themeFixture.id, customCss: ".sample { color: #abcdef; }" });
+  it("exports and reimports the identical active document", async () => {
+    saveAppearanceSettings({ customThemes: [themeFixture], activeCustomThemeId: themeFixture.id });
     render(<Harness />);
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Export active theme" })); });
     expect(native.saveFile).toHaveBeenCalledWith("ocean-night.ferryx-theme.json", JSON.stringify(themeFixture, null, 2));
@@ -347,7 +337,6 @@ describe("AppearanceSection theme library", () => {
     fireEvent.click(screen.getByRole("button", { name: "Delete Ocean night" }));
     await chooseThemeFile(exported);
     expect(loadAppearanceSettings().customThemes).toEqual([themeFixture]);
-    expect(loadAppearanceSettings().customCss).toBe(".sample { color: #abcdef; }");
   });
 
   it("renames, reselects and deletes a theme, restoring the built-in palette", () => {
@@ -381,62 +370,15 @@ describe("AppearanceSection theme library", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("base:");
   });
 
-  it("authors a JSON draft from current accent/base tokens without saving until import", () => {
-    saveAppearanceSettings({ theme: "light", accentColor: "rose" });
-    render(<Harness />);
-    const computed = getComputedStyle(document.documentElement);
-    vi.spyOn(window, "getComputedStyle").mockReturnValue({
-      getPropertyValue: (token: string) => token === "--primary" ? "#be123c" : computed.getPropertyValue(token),
-    } as CSSStyleDeclaration);
-    fireEvent.click(screen.getByRole("button", { name: "New theme from current appearance" }));
-    const draft = JSON.parse((screen.getByLabelText("Theme JSON") as HTMLTextAreaElement).value);
-    expect(parseThemeDocument(draft).ok).toBe(true);
-    expect(draft.base).toBe("light");
-    expect(draft.tokens["--primary"]).toBe("#be123c");
-    expect(loadAppearanceSettings().customThemes).toEqual([]);
-    fireEvent.click(screen.getByRole("button", { name: "Import pasted JSON" }));
-    expect(loadAppearanceSettings().customThemes).toEqual([draft]);
-  });
-
   it.each([
     ["empty document", {}, "version"],
     ["oversized CSS", { ...themeFixture, css: "x".repeat(40 * 1024) }, "css"],
     ["unsafe theme CSS", { ...themeFixture, css: ".sample { position: fixed; }" }, "theme.css.rule 0"],
     ["unreadable colours", { ...themeFixture, tokens: { "--chat-foreground": "#777", "--chat-surface": "#888" } }, "tokens.--chat-foreground"],
-  ])("refuses %s without adding a theme", (_label, raw, path) => {
+  ])("refuses %s without adding a theme", async (_label, raw, path) => {
     render(<Harness />);
-    pasteTheme(raw);
+    await chooseThemeFile(JSON.stringify(raw));
     expect(loadAppearanceSettings().customThemes).toEqual([]);
     expect(screen.getByRole("alert")).toHaveTextContent(`${path}:`);
-  });
-
-  it("refuses unsafe standalone CSS per rule without changing stored CSS", () => {
-    saveAppearanceSettings({ customCss: ".sample { color: #123456; }" });
-    render(<Harness />);
-    fireEvent.click(screen.getByRole("button", { name: "Custom CSS..." }));
-    fireEvent.change(screen.getByLabelText("Standalone custom CSS (applied last)"), { target: { value: ".sample { position: fixed; }" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply custom CSS" }));
-    expect(screen.getByRole("alert")).toHaveTextContent("customCss.rule 0:");
-    expect(loadAppearanceSettings().customCss).toBe(".sample { color: #123456; }");
-  });
-
-  it("applies standalone CSS after document CSS, exports it separately, and removes it outside chat", async () => {
-    saveAppearanceSettings({ customThemes: [themeFixture], activeCustomThemeId: themeFixture.id });
-    render(<><Harness /><div data-chat-scope=""><span className="sample" data-testid="css-sample">Sample</span></div></>);
-    fireEvent.click(screen.getByRole("button", { name: "Custom CSS..." }));
-    fireEvent.change(screen.getByLabelText("Standalone custom CSS (applied last)"), { target: { value: ".sample { color: #abcdef; }" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply custom CSS" }));
-    expect(getComputedStyle(screen.getByTestId("css-sample")).color).toBe("rgb(171, 205, 239)");
-    const sheets = [...document.querySelectorAll("style[data-custom-theme-css]")];
-    expect(sheets.map((sheet) => sheet.textContent)).toEqual([
-      expect.stringContaining("#123456"), expect.stringContaining("#abcdef"),
-    ]);
-    const recovery = screen.getByRole("button", { name: "Remove custom CSS" });
-    expect(recovery.closest("[data-chat-scope]")).toBeNull();
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Export custom CSS" })); });
-    expect(native.saveFile).toHaveBeenCalledWith("custom.ferryx.css", ".sample { color: #abcdef; }");
-    fireEvent.click(recovery);
-    expect(loadAppearanceSettings().customCss).toBe("");
-    expect(getComputedStyle(screen.getByTestId("css-sample")).color).toBe("rgb(18, 52, 86)");
   });
 });

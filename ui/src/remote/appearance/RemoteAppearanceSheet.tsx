@@ -4,17 +4,14 @@ import { cycleAppearanceTheme, openAppearanceSurface } from "../../lib/appearanc
 import {
   useAppearanceSettings,
   usePublishedEnvironmentThemes,
-  type AppearanceAccent,
   type AppearanceTheme,
 } from "../../lib/appearanceSettings";
-import { scopeCustomCss, type CustomCssError } from "../../lib/customThemeCss";
 import { CURATED_THEMES } from "../../lib/themePalettes";
 import { parseAnyThemeImport } from "../../lib/vscodeThemeImport";
 import { MobileSheet } from "../chat/MobileSheet";
 
 const CONTROL = "min-h-11 w-full rounded-lg border border-chat-border bg-chat-surface px-3 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 const THEMES: AppearanceTheme[] = ["charcoal", "dark", "light", "system"];
-const ACCENTS: AppearanceAccent[] = ["default", "blue", "emerald", "purple", "amber", "rose"];
 
 export function RemoteAppearanceButton({ open, onOpen }: { open: boolean; onOpen: () => void }) {
   return (
@@ -35,8 +32,6 @@ export function RemoteAppearanceButton({ open, onOpen }: { open: boolean; onOpen
 function AppearanceControls() {
   const { settings, invalidThemes, updateSettings } = useAppearanceSettings();
   const publishedThemes = usePublishedEnvironmentThemes();
-  const [css, setCss] = useState(settings.customCss);
-  const [errors, setErrors] = useState<CustomCssError[]>([]);
   const [importOpen, setImportOpen] = useState(false);
   const [importJson, setImportJson] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
@@ -128,22 +123,6 @@ function AppearanceControls() {
         Cycle theme
       </button>
 
-      <label className="block space-y-1 text-sm text-chat-foreground">
-        <span>Accent</span>
-        <select
-          aria-label="Accent"
-          className={CONTROL}
-          value={settings.accentColor}
-          onChange={(event) => updateSettings({ accentColor: event.target.value as AppearanceAccent })}
-        >
-          {ACCENTS.map((accent) => (
-            <option key={accent} value={accent}>
-              {accent[0].toUpperCase() + accent.slice(1)}
-            </option>
-          ))}
-        </select>
-      </label>
-
       <div>
         <button
           type="button"
@@ -221,60 +200,6 @@ function AppearanceControls() {
         />
         Render math in chat
       </label>
-
-      <form
-        className="space-y-2"
-        onSubmit={(event) => {
-          event.preventDefault();
-          const result = scopeCustomCss(css, settings.activeCustomThemeId ?? "custom-css");
-          if (!result.ok) {
-            setErrors(result.errors);
-            return;
-          }
-          setErrors([]);
-          updateSettings({ customCss: css });
-        }}
-      >
-        <label className="block space-y-1 text-sm text-chat-foreground">
-          <span>Custom CSS</span>
-          <textarea
-            aria-label="Custom CSS"
-            aria-describedby="remote-custom-css-hint"
-            aria-invalid={errors.length > 0}
-            className={`${CONTROL} min-h-28 py-3 font-mono`}
-            value={css}
-            onChange={(event) => setCss(event.target.value)}
-            spellCheck={false}
-            autoCapitalize="none"
-          />
-        </label>
-        <p id="remote-custom-css-hint" className="text-sm text-chat-foreground-secondary">
-          Applies only inside chat, after the saved theme&apos;s CSS. Appearance controls stay outside chat.
-        </p>
-        {errors.length > 0 ? (
-          <ul role="alert" className="text-sm text-chat-foreground">
-            {errors.map((error, index) => (
-              <li key={index}>
-                {error.path}: {error.message}
-              </li>
-            ))}
-          </ul>
-        ) : null}
-        <button type="submit" className={CONTROL}>
-          Apply custom CSS
-        </button>
-        <button
-          type="button"
-          className={CONTROL}
-          onClick={() => {
-            setCss("");
-            setErrors([]);
-            updateSettings({ customCss: "" });
-          }}
-        >
-          Remove custom CSS
-        </button>
-      </form>
     </div>
   );
 }

@@ -17,16 +17,11 @@ import {
 } from "./themePalettes";
 
 export type AppearanceTheme = "charcoal" | "dark" | "light" | "system";
-export type AppearanceAccent = "default" | "blue" | "emerald" | "purple" | "amber" | "rose";
-export type AppearanceDensity = "compact" | "comfortable";
 
 export type AppearanceSettingsState = {
   theme: AppearanceTheme;
-  accentColor: AppearanceAccent;
-  density: AppearanceDensity;
   customThemes: ThemeDocumentV1[];
   activeCustomThemeId: string | null;
-  customCss: string;
   renderMath: boolean;
   themeHalves?: ThemeHalves;
 };
@@ -45,19 +40,14 @@ export type AppearanceSettingsLoadResult = {
 
 export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettingsState = {
   theme: "charcoal",
-  accentColor: "default",
-  density: "compact",
   customThemes: [],
   activeCustomThemeId: null,
-  customCss: "",
   renderMath: true,
 };
 
 export const APPEARANCE_SETTINGS_EVENT = "ferryx:appearance-settings";
 
 const THEMES = new Set<AppearanceTheme>(["charcoal", "dark", "light", "system"]);
-const ACCENTS = new Set<AppearanceAccent>(["default", "blue", "emerald", "purple", "amber", "rose"]);
-const DENSITIES = new Set<AppearanceDensity>(["compact", "comfortable"]);
 const ALPHA_COMPANION_TOKENS = new Set([
   "--border",
   "--input",
@@ -174,15 +164,8 @@ function normalizeAppearanceSettings(value: unknown): AppearanceSettingsLoadResu
     theme: typeof source.theme === "string" && THEMES.has(source.theme as AppearanceTheme)
       ? (source.theme as AppearanceTheme)
       : DEFAULT_APPEARANCE_SETTINGS.theme,
-    accentColor: typeof source.accentColor === "string" && ACCENTS.has(source.accentColor as AppearanceAccent)
-      ? (source.accentColor as AppearanceAccent)
-      : DEFAULT_APPEARANCE_SETTINGS.accentColor,
-    density: typeof source.density === "string" && DENSITIES.has(source.density as AppearanceDensity)
-      ? (source.density as AppearanceDensity)
-      : DEFAULT_APPEARANCE_SETTINGS.density,
     customThemes,
     activeCustomThemeId: activeId,
-    customCss: typeof source.customCss === "string" ? source.customCss : "",
     renderMath: typeof source.renderMath === "boolean" ? source.renderMath : true,
     ...(themeHalves ? { themeHalves } : {}),
   }, invalidThemes };
@@ -458,18 +441,14 @@ export function applyAppearanceSettings(
   const parsed = candidate ? parseThemeDocument(candidate) : null;
   let activeTheme = parsed?.ok ? parsed.doc : null;
   const errors: CustomCssError[] = parsed && !parsed.ok ? parsed.errors : [];
-  const scopeId = activeTheme?.id ?? "custom-css";
-
   const isAppScopedCss = activeTheme?.cssScope === "app";
-  const themeCss = !isAppScopedCss
-    ? scopeCustomCss(activeTheme?.css ?? "", scopeId)
+  const themeCss = activeTheme && !isAppScopedCss
+    ? scopeCustomCss(activeTheme.css ?? "", activeTheme.id)
     : ({ ok: true as const, css: "" });
   if (!themeCss.ok) {
     errors.push(...themeCss.errors.map((error) => ({ ...error, path: `theme.css.${error.path}` })));
     activeTheme = null;
   }
-  const customCss = scopeCustomCss(settings.customCss, scopeId);
-  if (!customCss.ok) errors.push(...customCss.errors.map((error) => ({ ...error, path: `customCss.${error.path}` })));
 
   clearCustomAppearance(root);
   const fallbackTheme = choice.doc ? resolvedTheme(settings.theme) : choice.effectiveTheme;
@@ -481,8 +460,6 @@ export function applyAppearanceSettings(
   const theme = activeAppearance ?? fallbackTheme;
   root.dataset.theme = theme;
   root.dataset.themePreference = settings.theme;
-  root.dataset.accent = settings.accentColor;
-  root.dataset.density = settings.density;
   root.style.colorScheme = theme === "light" ? "light" : "dark";
   root.classList.toggle("dark", theme !== "light");
 
@@ -495,11 +472,11 @@ export function applyAppearanceSettings(
 
   const cssSources = [
     activeTheme && !isAppScopedCss && themeCss.ok ? themeCss.css : "",
-    customCss.ok ? customCss.css : "",
   ];
   const hasAppCss = Boolean(activeTheme && isAppScopedCss && activeTheme.css);
 
-  if (activeTheme || cssSources.some(Boolean)) {
+  if (activeTheme) {
+    const scopeId = activeTheme.id;
     const applied: AppliedCustomAppearance = { originalProperties: new Map(), styles: [], markedScopes: new Set() };
     appliedCustomAppearance.set(root, applied);
     root.dataset.customTheme = scopeId;

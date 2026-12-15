@@ -2,10 +2,9 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-const accents = ["default", "blue", "emerald", "purple", "amber", "rose"] as const;
 const themes = ["dark", "light"] as const;
 const brandTokens = ["--chat-primary", "--chat-primary-foreground", "--chat-link", "--chat-code"] as const;
-const accentChatTokens = [...brandTokens, "--chat-user-bubble"] as const;
+const chatBrandAndBubbleTokens = [...brandTokens, "--chat-user-bubble"] as const;
 // Vitest runs with cwd = ui/, so resolve from there; import.meta.url is not a
 // file: URL under the jsdom transform and throws before any test runs.
 const indexCss = readFileSync(resolve(process.cwd(), "src/index.css"), "utf8");
@@ -18,9 +17,8 @@ function rootRules(css: string): string {
   return css.replace(/\/\*[\s\S]*?\*\//g, "").match(/:root(?:\[[^\]]+\])*\s*\{[^}]*\}/g)?.join("\n") ?? "";
 }
 
-function probe(theme: string, accent: string): CSSStyleDeclaration {
+function probe(theme: string): CSSStyleDeclaration {
   document.documentElement.dataset.theme = theme;
-  document.documentElement.dataset.accent = accent;
   return getComputedStyle(document.documentElement);
 }
 
@@ -47,14 +45,12 @@ function contrast(a: string, b: string): number {
   return (hi + 0.05) / (lo + 0.05);
 }
 
-describe("chat accent root cascade", () => {
+describe("chat palette root cascade", () => {
   let stylesheet: HTMLStyleElement;
   let previousTheme: string | undefined;
-  let previousAccent: string | undefined;
 
   beforeEach(() => {
     previousTheme = document.documentElement.dataset.theme;
-    previousAccent = document.documentElement.dataset.accent;
     stylesheet = document.createElement("style");
     stylesheet.textContent = `${rootRules(indexCss)}\n${rootRules(runtimeCss)}`;
     document.head.append(stylesheet);
@@ -64,58 +60,20 @@ describe("chat accent root cascade", () => {
     stylesheet.remove();
     if (previousTheme === undefined) delete document.documentElement.dataset.theme;
     else document.documentElement.dataset.theme = previousTheme;
-    if (previousAccent === undefined) delete document.documentElement.dataset.accent;
-    else document.documentElement.dataset.accent = previousAccent;
   });
 
   describe.each(themes)("%s theme", (theme) => {
-    it("computes six distinct primary fills from the active accent", () => {
-      const fills = accents.map((accent) => value(probe(theme, accent), "--chat-primary"));
-      expect(new Set(fills).size).toBe(accents.length);
-    });
-
-    it("preserves every default brand and bubble token from the shipped base palette", () => {
-      document.documentElement.dataset.theme = theme;
-      delete document.documentElement.dataset.accent;
-      const base = getComputedStyle(document.documentElement);
-      const defaults = accentChatTokens.map((token) => [value(base, token), value(base, `${token}-rgb`)]);
-      const selected = probe(theme, "default");
-      expect(value(selected, "--chat-primary")).toBe(theme === "light" ? "#1d4ed8" : "#346bf1");
-      expect(accentChatTokens.map((token) => [value(selected, token), value(selected, `${token}-rgb`)])).toEqual(defaults);
-    });
-
-    it.each(accents)("keeps %s foreground readable and every brand RGB companion in sync", (accent) => {
-      const style = probe(theme, accent);
+    it("preserves the shipped brand primary and keeps every brand RGB companion in sync", () => {
+      const style = probe(theme);
+      expect(value(style, "--chat-primary")).toBe(theme === "light" ? "#1d4ed8" : "#346bf1");
       expect(contrast(value(style, "--chat-primary-foreground"), value(style, "--chat-primary"))).toBeGreaterThanOrEqual(4.5);
-      for (const token of accentChatTokens) {
+      for (const token of chatBrandAndBubbleTokens) {
         expect(value(style, `${token}-rgb`).split(/\s+/).map(Number)).toEqual(channels(value(style, token)));
-      }
-    });
-
-    it("does not leave rose brand colours at their default blue values", () => {
-      const defaults = probe(theme, "default");
-      const blueValues = ["--chat-primary", "--chat-link", "--chat-code"].map((token) => value(defaults, token));
-      const rose = probe(theme, "rose");
-      for (const token of ["--chat-primary", "--chat-link", "--chat-code"]) {
-        expect(blueValues).not.toContain(value(rose, token));
-      }
-    });
-
-    it("leaves all non-brand chat tokens unchanged when switching accents", () => {
-      const chatTokens = [...indexCss.matchAll(/(--chat-[\w-]+)\s*:/g)].map((match) => match[1]);
-      const neutralTokens = [...new Set(chatTokens)].filter((token) =>
-        !accentChatTokens.some((brand) => token === brand || token === `${brand}-rgb`),
-      );
-      const base = probe(theme, "default");
-      const defaults = neutralTokens.map((token) => value(base, token));
-      for (const accent of accents) {
-        const style = probe(theme, accent);
-        expect(neutralTokens.map((token) => value(style, token))).toEqual(defaults);
       }
     });
   });
 
   it("preserves the default primary in the charcoal palette", () => {
-    expect(value(probe("charcoal", "default"), "--chat-primary")).toBe("#346bf1");
+    expect(value(probe("charcoal"), "--chat-primary")).toBe("#346bf1");
   });
 });

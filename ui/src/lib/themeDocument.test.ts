@@ -161,7 +161,7 @@ describe("themeDocument appearance persistence diagnostics", () => {
     const result = loadAppearanceSettingsState(storage);
     expect(result.settings).toEqual(DEFAULT_APPEARANCE_SETTINGS);
     expect(result.invalidThemes).toEqual([{ raw: "{broken", errors: [{ path: "$", message: expect.any(String) }] }]);
-    saveAppearanceSettings({ accentColor: "rose" }, storage);
+    saveAppearanceSettings({ theme: "light" }, storage);
     expect(loadAppearanceSettingsState(storage).invalidThemes).toEqual(result.invalidThemes);
   });
 
@@ -180,7 +180,7 @@ describe("themeDocument appearance persistence diagnostics", () => {
   it("defaults math on, persists new fields, and clears dangling selection", () => {
     const storage = memoryStorage();
     expect(loadAppearanceSettings(storage).renderMath).toBe(true);
-    saveAppearanceSettings({ customCss: ".message { opacity: .9 }", renderMath: false, activeCustomThemeId: "missing" }, storage);
-    expect(loadAppearanceSettings(storage)).toMatchObject({ customCss: ".message { opacity: .9 }", renderMath: false, activeCustomThemeId: null });
+    saveAppearanceSettings({ renderMath: false, activeCustomThemeId: "missing" }, storage);
+    expect(loadAppearanceSettings(storage)).toMatchObject({ renderMath: false, activeCustomThemeId: null });
   });
 });
