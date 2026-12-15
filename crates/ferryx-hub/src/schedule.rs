@@ -2390,11 +2390,12 @@ pub(crate) async fn note_run_health(
     // new cause. It is confirmed on a later run than the one that opened the problem.
     // A job with no next run (a one-shot, or one past its retry limit) is never observed again,
     // so its failure is confirmed now.
-    let last = sqlx::query_scalar::<_, bool>("SELECT next_run_at IS NULL FROM scheduled_jobs WHERE id = ?")
-        .bind(job_id)
-        .fetch_optional(pool)
-        .await?
-        .unwrap_or(false);
+    let last =
+        sqlx::query_scalar::<_, bool>("SELECT next_run_at IS NULL FROM scheduled_jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or(false);
     let notice =
         crate::outages::observe_final(pool, job_id, &signature, true, last, Utc::now()).await?;
     if notice.is_some() {
@@ -3788,20 +3789,38 @@ mod tests {
                 .unwrap()
         };
         for job in ["once-job", "daily"] {
-            note_run_health(&pool, job, "run-1", "failed", "", Some("disk full"), &serde_json::json!({}))
-                .await
-                .unwrap();
+            note_run_health(
+                &pool,
+                job,
+                "run-1",
+                "failed",
+                "",
+                Some("disk full"),
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
         }
         let lines = logged(pool.clone()).await;
         assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].starts_with("[크론 once-job] 실행이 실패했습니다"), "{lines:?}");
-        confirm_due_outages(&pool, Utc::now() + chrono::Duration::minutes(5)).await.unwrap();
+        assert!(
+            lines[0].starts_with("[크론 once-job] 실행이 실패했습니다"),
+            "{lines:?}"
+        );
+        confirm_due_outages(&pool, Utc::now() + chrono::Duration::minutes(5))
+            .await
+            .unwrap();
         assert_eq!(logged(pool.clone()).await.len(), 1, "not yet 10 minutes");
-        confirm_due_outages(&pool, Utc::now() + chrono::Duration::minutes(11)).await.unwrap();
+        confirm_due_outages(&pool, Utc::now() + chrono::Duration::minutes(11))
+            .await
+            .unwrap();
         let lines = logged(pool.clone()).await;
         println!("hub_log after the 10-minute sweep: {lines:?}");
         assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[1].starts_with("[크론 daily] 실행이 실패했습니다. 오류: disk full"), "{lines:?}");
+        assert!(
+            lines[1].starts_with("[크론 daily] 실행이 실패했습니다. 오류: disk full"),
+            "{lines:?}"
+        );
     }
 
     /// A failing job is one outage: one notice once it failed two runs in a row, nothing while

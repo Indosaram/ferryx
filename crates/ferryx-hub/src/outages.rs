@@ -89,15 +89,35 @@ fn flap_line(flaps: i64, failing: bool) -> String {
 
 /// Edits the episode's original alert with its flap count. Never fails the observation: the
 /// state change is already recorded, and a missed edit only leaves the older count showing.
-async fn amend_alert(pool: &SqlitePool, subject: &str, alerted_at: Option<&str>, flaps: i64, failing: bool) {
+async fn amend_alert(
+    pool: &SqlitePool,
+    subject: &str,
+    alerted_at: Option<&str>,
+    flaps: i64,
+    failing: bool,
+) {
     let Some(alerted_at) = alerted_at else {
         return;
     };
     let line = flap_line(flaps, failing);
-    match crate::owner_alert::amend_alert(pool, &alert_topic(subject), alerted_at, FLAP_MARKER, &line).await {
+    match crate::owner_alert::amend_alert(
+        pool,
+        &alert_topic(subject),
+        alerted_at,
+        FLAP_MARKER,
+        &line,
+    )
+    .await
+    {
         Ok(true) => {}
-        Ok(false) => tracing::debug!(subject, flaps, "no posted outage alert to edit for this flap"),
-        Err(error) => tracing::warn!(%error, subject, flaps, "outage alert was not edited for this flap"),
+        Ok(false) => tracing::debug!(
+            subject,
+            flaps,
+            "no posted outage alert to edit for this flap"
+        ),
+        Err(error) => {
+            tracing::warn!(%error, subject, flaps, "outage alert was not edited for this flap")
+        }
     }
 }
 
@@ -136,7 +156,14 @@ pub async fn observe_final(
     let notice = if failing {
         fail_in(&mut tx, subject, cause, last, now, &at, &mut amend).await?
     } else {
-        recover_in(&mut tx, subject, &at, &stamp(now - Duration::minutes(CONFIRM_AFTER_MINUTES)), &mut amend).await?
+        recover_in(
+            &mut tx,
+            subject,
+            &at,
+            &stamp(now - Duration::minutes(CONFIRM_AFTER_MINUTES)),
+            &mut amend,
+        )
+        .await?
     };
     tx.commit().await?;
     if let Some((subject, alerted_at, flaps, failing)) = amend {
@@ -163,10 +190,12 @@ async fn fail_in(
     .await?;
     let streak = prior + 1;
     let since = since.unwrap_or_else(|| at.to_owned());
-    sqlx::query("UPDATE outages SET ok_streak = 0, ok_since = NULL WHERE subject = ? AND state = 'active'")
-        .bind(subject)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE outages SET ok_streak = 0, ok_since = NULL WHERE subject = ? AND state = 'active'",
+    )
+    .bind(subject)
+    .execute(&mut *tx)
+    .await?;
     let row = sqlx::query(
         "SELECT id, state, reported_at, last_reported_state, flap_count, alerted_at
            FROM outages WHERE subject = ? AND cause = ?",
@@ -192,13 +221,15 @@ async fn fail_in(
             id
         }
     };
-    sqlx::query("UPDATE outages SET fail_streak = ?, failing_since = ?, last_seen = ? WHERE id = ?")
-        .bind(streak)
-        .bind(&since)
-        .bind(at)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE outages SET fail_streak = ?, failing_since = ?, last_seen = ? WHERE id = ?",
+    )
+    .bind(streak)
+    .bind(&since)
+    .bind(at)
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
     if let Some(row) = &row {
         let reported: Option<String> = row.get("reported_at");
         if row.get::<String, _>("state") == "active" && reported.is_some() {
@@ -206,12 +237,17 @@ async fn fail_in(
         }
         if row.get::<String, _>("state") == "recovered" {
             let alerted_at: Option<String> = row.get("alerted_at");
-            let flapping = row.get::<Option<String>, _>("last_reported_state").as_deref() == Some("recovered")
+            let flapping = row
+                .get::<Option<String>, _>("last_reported_state")
+                .as_deref()
+                == Some("recovered")
                 && alerted_at.is_some()
                 && reported
                     .as_deref()
                     .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
-                    .is_some_and(|last| now - last.with_timezone(&Utc) <= Duration::minutes(FLAP_WINDOW_MINUTES));
+                    .is_some_and(|last| {
+                        now - last.with_timezone(&Utc) <= Duration::minutes(FLAP_WINDOW_MINUTES)
+                    });
             if flapping {
                 let flaps = row.get::<i64, _>("flap_count") + 1;
                 sqlx::query(
@@ -250,8 +286,9 @@ async fn fail_in(
 }
 
 fn is_due(since: &str, now: DateTime<Utc>) -> bool {
-    DateTime::parse_from_rfc3339(since)
-        .is_ok_and(|since| now - since.with_timezone(&Utc) >= Duration::minutes(CONFIRM_AFTER_MINUTES))
+    DateTime::parse_from_rfc3339(since).is_ok_and(|since| {
+        now - since.with_timezone(&Utc) >= Duration::minutes(CONFIRM_AFTER_MINUTES)
+    })
 }
 
 async fn confirm_failure_in(tx: &mut sqlx::SqliteConnection, id: &str, at: &str) -> Result<()> {
@@ -351,7 +388,10 @@ async fn close_recovered_in(
 /// old is confirmed although no second observation came (a daily job), and a recovery clean for as
 /// long is reported. Returns `(subject, cause, notice)` per changed outage; the cause of a
 /// confirmed failure is the subject's latest one.
-pub async fn confirm_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<(String, String, Notice)>> {
+pub async fn confirm_due(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+) -> Result<Vec<(String, String, Notice)>> {
     let at = stamp(now);
     let cutoff = stamp(now - Duration::minutes(CONFIRM_AFTER_MINUTES));
     let mut tx = pool.begin_write().await?;
@@ -369,7 +409,14 @@ pub async fn confirm_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<(S
         confirm_failure_in(&mut tx, &id, &at).await?;
         if notices.last().is_none_or(|(last, _, _)| *last != subject) {
             let body = active_body(&subject, &cause);
-            notices.push((subject, cause, Notice { body, state: OutageState::Active }));
+            notices.push((
+                subject,
+                cause,
+                Notice {
+                    body,
+                    state: OutageState::Active,
+                },
+            ));
         }
     }
     let subjects: Vec<String> = sqlx::query_scalar(
@@ -382,7 +429,9 @@ pub async fn confirm_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<(S
     let mut amends = Vec::new();
     for subject in subjects {
         let mut amend = None;
-        if let Some(notice) = close_recovered_in(&mut tx, Some(&subject), &at, &cutoff, &mut amend).await? {
+        if let Some(notice) =
+            close_recovered_in(&mut tx, Some(&subject), &at, &cutoff, &mut amend).await?
+        {
             notices.push((subject, String::new(), notice));
         }
         amends.extend(amend);
@@ -489,10 +538,16 @@ mod tests {
         assert_eq!(last_seen, "2026-10-28T04:00:00Z");
 
         // The subject is already failing: a new cause is confirmed on its first observation.
-        let other = observe(&pool, subject, "2FA 코드 필요", true, at("2026-10-28T05:00:00Z"))
-            .await
-            .expect("new cause")
-            .expect("a new cause of a failing subject is reported");
+        let other = observe(
+            &pool,
+            subject,
+            "2FA 코드 필요",
+            true,
+            at("2026-10-28T05:00:00Z"),
+        )
+        .await
+        .expect("new cause")
+        .expect("a new cause of a failing subject is reported");
         assert_eq!(other.state, OutageState::Active);
 
         let recovered = recover_twice(
@@ -614,41 +669,99 @@ mod tests {
     #[tokio::test]
     async fn hysteresis_time_last_observation_changing_causes_and_reset() {
         let pool = crate::storage::memory().await.expect("memory pool");
-        let once = observe_final(&pool, "once-job", "boom", true, true, at("2026-12-08T00:00:00Z"))
-            .await
-            .expect("observe");
-        assert_eq!(once.map(|notice| notice.state), Some(OutageState::Active), "no later run: alert now");
+        let once = observe_final(
+            &pool,
+            "once-job",
+            "boom",
+            true,
+            true,
+            at("2026-12-08T00:00:00Z"),
+        )
+        .await
+        .expect("observe");
+        assert_eq!(
+            once.map(|notice| notice.state),
+            Some(OutageState::Active),
+            "no later run: alert now"
+        );
 
-        assert_eq!(observe(&pool, "daily", "boom", true, at("2026-12-08T00:00:00Z")).await.unwrap(), None);
-        assert!(confirm_due(&pool, at("2026-12-08T00:09:59Z")).await.unwrap().is_empty());
-        let due = confirm_due(&pool, at("2026-12-08T00:10:00Z")).await.unwrap();
+        assert_eq!(
+            observe(&pool, "daily", "boom", true, at("2026-12-08T00:00:00Z"))
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(confirm_due(&pool, at("2026-12-08T00:09:59Z"))
+            .await
+            .unwrap()
+            .is_empty());
+        let due = confirm_due(&pool, at("2026-12-08T00:10:00Z"))
+            .await
+            .unwrap();
         println!("sweep after 10 minutes: {due:?}");
         assert_eq!(due.len(), 1, "{due:?}");
-        assert_eq!((due[0].0.as_str(), due[0].1.as_str(), due[0].2.state), ("daily", "boom", OutageState::Active));
-        assert!(confirm_due(&pool, at("2026-12-08T00:20:00Z")).await.unwrap().is_empty(), "confirmed once");
-        assert_eq!(observe(&pool, "daily", "", false, at("2026-12-09T00:00:00Z")).await.unwrap(), None);
-        let due = confirm_due(&pool, at("2026-12-09T00:10:00Z")).await.unwrap();
+        assert_eq!(
+            (due[0].0.as_str(), due[0].1.as_str(), due[0].2.state),
+            ("daily", "boom", OutageState::Active)
+        );
+        assert!(
+            confirm_due(&pool, at("2026-12-08T00:20:00Z"))
+                .await
+                .unwrap()
+                .is_empty(),
+            "confirmed once"
+        );
+        assert_eq!(
+            observe(&pool, "daily", "", false, at("2026-12-09T00:00:00Z"))
+                .await
+                .unwrap(),
+            None
+        );
+        let due = confirm_due(&pool, at("2026-12-09T00:10:00Z"))
+            .await
+            .unwrap();
         assert_eq!(due.len(), 1, "{due:?}");
         assert_eq!(due[0].2.state, OutageState::Recovered);
 
-        assert_eq!(observe(&pool, "flaky", "cause A", true, at("2026-12-08T01:00:00Z")).await.unwrap(), None);
+        assert_eq!(
+            observe(&pool, "flaky", "cause A", true, at("2026-12-08T01:00:00Z"))
+                .await
+                .unwrap(),
+            None
+        );
         let changed = observe(&pool, "flaky", "cause B", true, at("2026-12-08T01:01:00Z"))
             .await
             .unwrap()
             .expect("a second failure in a row alerts whatever its cause");
         assert!(changed.body.contains("cause B"), "{}", changed.body);
 
-        for (stamp, failing, cause) in [("01:02", false, ""), ("01:03", true, "cause C"), ("01:04", false, "")] {
-            let notice = observe(&pool, "flaky", cause, failing, at(&format!("2026-12-08T{stamp}:00Z"))).await.unwrap();
+        for (stamp, failing, cause) in [
+            ("01:02", false, ""),
+            ("01:03", true, "cause C"),
+            ("01:04", false, ""),
+        ] {
+            let notice = observe(
+                &pool,
+                "flaky",
+                cause,
+                failing,
+                at(&format!("2026-12-08T{stamp}:00Z")),
+            )
+            .await
+            .unwrap();
             assert_eq!(notice, None, "ok, fail(C), ok is no recovery ({stamp})");
         }
-        let states: Vec<(String, String)> =
-            sqlx::query_as("SELECT cause, state FROM outages WHERE subject = 'flaky' ORDER BY cause")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
+        let states: Vec<(String, String)> = sqlx::query_as(
+            "SELECT cause, state FROM outages WHERE subject = 'flaky' ORDER BY cause",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         println!("flaky rows after ok, fail(C), ok: {states:?}");
-        assert!(states.contains(&("cause B".into(), "active".into())), "{states:?}");
+        assert!(
+            states.contains(&("cause B".into(), "active".into())),
+            "{states:?}"
+        );
     }
 
     #[tokio::test]
