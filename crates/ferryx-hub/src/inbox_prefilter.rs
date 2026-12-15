@@ -75,7 +75,7 @@ impl PrefilterRules {
                         "one-time code",
                         "login code",
                     ],
-                ) || contains_any(&text, LEAKED_CODE_KEYWORDS)
+                ) || mentions_leaked_code(&text)
                 {
                     return Some("mail_otp");
                 }
@@ -143,7 +143,7 @@ impl PrefilterRules {
                         "verification code",
                         "security code",
                     ],
-                ) || contains_any(&text, LEAKED_CODE_KEYWORDS)
+                ) || mentions_leaked_code(&text)
                 {
                     return Some("imessage_otp");
                 }
@@ -248,8 +248,8 @@ fn is_application_in_progress(text: &str) -> bool {
 
 /// Sign-in code and temporary-password wordings that reached the owner's Slack before this
 /// list caught them (2026-12-14 audit: "Slack 확인 코드", "임시비밀번호", magic links). Such
-/// mail and iMessage are dropped before storage like the other code messages. Lowercase,
-/// matched against the lowercased sender, subject and snippet.
+/// mail and iMessage are dropped before storage like the other code messages. Lowercase;
+/// see [`mentions_leaked_code`] for the uses of these words that are not a code.
 const LEAKED_CODE_KEYWORDS: &[&str] = &[
     "확인 코드",
     "확인코드",
@@ -262,6 +262,50 @@ const LEAKED_CODE_KEYWORDS: &[&str] = &[
     "magic link",
     "로그인 링크",
 ];
+
+/// How far after `보안코드` (in characters) the code's digits must start.
+const CODE_DIGITS_REACH: usize = 24;
+
+/// Whether the lowercased sender, subject and snippet name a sign-in code or temporary
+/// password in one of the [`LEAKED_CODE_KEYWORDS`] wordings. Uses that mean something else
+/// still reach the owner: a code review (`확인 코드리뷰`), a meeting invite's passcode (outbound
+/// masking hides its value), and a card's `보안코드(CVC)` in a billing notice.
+fn mentions_leaked_code(text: &str) -> bool {
+    LEAKED_CODE_KEYWORDS.iter().any(|keyword| {
+        text.match_indices(keyword).any(|(at, _)| {
+            let after = text[at + keyword.len()..].trim_start();
+            if after.starts_with("리뷰") || after.starts_with("review") {
+                return false;
+            }
+            match *keyword {
+                "passcode" => !is_meeting_invite(text),
+                "보안코드" => !is_account_critical(text) && has_code_digits(after),
+                _ => true,
+            }
+        })
+    })
+}
+
+/// A Zoom, Teams, Meet or Webex invitation; its passcode is how the owner joins.
+fn is_meeting_invite(text: &str) -> bool {
+    contains_any(
+        text,
+        &[
+            "zoom.us/",
+            "teams.microsoft.com/",
+            "meet.google.com/",
+            "webex.com/",
+            "meeting id",
+            "회의 id",
+        ],
+    )
+}
+
+/// A 4-8 digit run starting within [`CODE_DIGITS_REACH`] characters of `after`.
+fn has_code_digits(after: &str) -> bool {
+    let near: String = after.chars().take(CODE_DIGITS_REACH).collect();
+    near.split(|ch: char| !ch.is_ascii_digit()).any(|run| (4..=8).contains(&run.len()))
+}
 
 fn contains_any(text: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| text.contains(needle))
@@ -550,6 +594,23 @@ mod tests {
             rules.drop_reason(&item("mail", "Person <p@x.example>", "PR #3786 확인 부탁")),
             None
         );
+
+        // The same words used for something else still reach triage.
+        let person = "Kim <kim@client.example>";
+        for (title, snippet) in [
+            ("Zoom meeting", "zoom.us/j/8123456789 Meeting ID: 812 345 6789 Passcode: 482913"),
+            ("Teams 회의 초대", "https://teams.microsoft.com/l/meetup-join/x Passcode: aB3dE5"),
+            ("Weekly sync", "Join at meet.google.com/abc-defg-hij, passcode 4829"),
+            ("카드 결제 실패", "보안코드(CVC) 불일치로 결제가 실패했습니다"),
+            ("Card update", "보안코드 3자리를 다시 입력해 주세요"),
+            ("PR #3786", "확인 코드리뷰 부탁드립니다"),
+            ("PR #3790", "확인코드 리뷰 요청"),
+            ("Review", "Please do a sign-in code review on PR #12"),
+        ] {
+            let mut mail = item("mail", person, snippet);
+            mail.title = Some(title.into());
+            assert_eq!(rules.drop_reason(&mail), None, "{title}");
+        }
     }
 
     #[test]
