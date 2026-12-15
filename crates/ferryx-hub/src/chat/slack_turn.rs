@@ -1181,7 +1181,10 @@ pub async fn run_session_turn(
         tracing::warn!(%error, "session message was not stored");
     }
     status(&turn, "eyes", true).await;
-    let mut state = load_state(pool, &turn.key).await.unwrap_or_default();
+    let stored = load_state(pool, &turn.key).await;
+    // A session's first Slack turn comes from ingress, which quoted the thread root already.
+    let root_quoted = stored.is_none() && !turn.background;
+    let mut state = stored.unwrap_or_default();
     if state.system_prompt.is_none() {
         state.system_prompt = inherited_system_prompt(pool, &turn.key).await;
     }
@@ -1238,8 +1241,9 @@ pub async fn run_session_turn(
             key: &turn.key,
             bot: bot.as_deref(),
             answering: turn.status_ts.as_deref(),
-            root_quoted: false,
+            root_quoted,
             fresh_engine: request.thread_id.is_none(),
+            engine: "",
         })
         .await
     } else {

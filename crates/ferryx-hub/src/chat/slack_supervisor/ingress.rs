@@ -131,12 +131,15 @@ pub async fn try_handle(
         briefings.as_ref().map(|briefings| briefings.text.as_str()),
     );
     // The bot's own latest posts in this thread (the root is already quoted in `prepared`).
+    // A block counts as seen per engine generation, so a restarted engine sees it again.
+    let engine = format!("supervisor:{}", conversation.engine_generation());
     let thread_turn = super::slack_turn::thread_context::ThreadTurn {
         key: &admitted.key,
         bot: Some(admitted.bot_user.as_str()),
         answering: Some(admitted.message_ts.as_str()),
         root_quoted: thread_root.is_some(),
         fresh_engine: false,
+        engine: &engine,
     };
     let thread = super::slack_turn::thread_context::load(&thread_turn).await;
     if let Some(thread) = &thread {
