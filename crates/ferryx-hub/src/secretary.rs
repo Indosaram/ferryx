@@ -204,12 +204,16 @@ pub enum ProjectBriefKind {
     Extra(NaiveTime),
 }
 
-/// The Projects section of one brief and the held brief items it carries.
+/// The Projects section of one brief, the held brief items it carries and, opaque to the
+/// secretary, the writer's hash of the standing inputs it was written from (handed back to
+/// [`ProjectBrief::delivered`] once the brief was sent).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSection {
     pub text: String,
     pub item_ids: Vec<i64>,
+    #[serde(default)]
+    pub inputs_hash: Option<String>,
 }
 
 /// Writes the Projects section of a brief (the project assistant,
@@ -219,8 +223,13 @@ pub trait ProjectBrief: Send + Sync {
     /// The section for a brief of `kind` at `now`, or `None` when there is nothing to say (or it
     /// could not be written).
     async fn projects(&self, kind: ProjectBriefKind, now: DateTime<Utc>) -> Option<ProjectSection>;
-    /// Marks `item_ids` as carried by a brief the owner was sent at `now`.
-    async fn delivered(&self, item_ids: &[i64], now: DateTime<Utc>) -> crate::error::Result<()>;
+    /// Marks `section` as carried by a brief of `kind` the owner was sent at `now`.
+    async fn delivered(
+        &self,
+        kind: ProjectBriefKind,
+        section: &ProjectSection,
+        now: DateTime<Utc>,
+    ) -> crate::error::Result<()>;
 }
 
 /// What the secretary reads with: probes, the calendars, the optional brief phraser, the

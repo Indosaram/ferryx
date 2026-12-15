@@ -357,14 +357,15 @@ async fn wake_on_waiting(rig: &Rig) -> i64 {
 }
 
 /// S1: a day of one-minute ticks with nothing changed costs no model call and says nothing,
-/// while the session ages in its state and both brief windows pass.
+/// while the session, already past the last age threshold, ages in its state and both brief
+/// windows pass.
 #[tokio::test]
 async fn s1_a_quiet_day_costs_no_model_call_and_sends_nothing() {
     let rig = rig("assistant-e2e-s1").await;
     rig.wake_reply("NO_REPLY");
     let start = at(1, 0);
     let mut ageing = session("s1", "working", "main");
-    ageing.state_since_ms = Some((start - TimeDelta::hours(1)).timestamp_millis());
+    ageing.state_since_ms = Some((start - TimeDelta::hours(5)).timestamp_millis());
     rig.fleet.set(vec![ageing]);
     rig.tick(start).await.expect("the first look wakes once");
     assert_eq!(prompts(&rig.harness).len(), 1);
@@ -398,6 +399,41 @@ async fn s1_a_quiet_day_costs_no_model_call_and_sends_nothing() {
     rig.fleet.set(vec![session("s1", "waiting", "main")]);
     assert!(rig.tick(start + TimeDelta::minutes(1441)).await.is_some());
     assert_eq!(tagged(&rig.harness, WAKE_TAG).len(), 2);
+}
+
+/// S1, with one open blocker: two quiet days of one-minute ticks and four brief windows ask about
+/// the blocker once, at the first window, and never again while nothing changes.
+#[tokio::test]
+async fn s1_a_standing_blocker_is_briefed_once_on_quiet_days() {
+    let rig = rig("assistant-e2e-s1-blocker").await;
+    wake_on_waiting(&rig).await;
+    assert_eq!(app_lines(&rig.pool).await, [BLOCKER]);
+    let settings = windows_only();
+    let start = at(1, 20);
+    for minute in 1..=2 * 1440 {
+        let now = start + TimeDelta::minutes(minute);
+        assert_eq!(rig.tick(now).await, None, "{now}");
+        rig.brief_tick(&settings, now).await;
+    }
+    let briefs = tagged(&rig.harness, BRIEF_TAG);
+    assert_eq!(briefs.len(), 1, "{briefs:?}");
+    assert!(
+        briefs[0].starts_with("[PROJECT_BRIEF]\nWindow: 13:00 brief\n"),
+        "{}",
+        briefs[0]
+    );
+    assert!(
+        briefs[0].contains("R1 [blocker|observed|"),
+        "{}",
+        briefs[0]
+    );
+    assert_eq!(tagged(&rig.harness, WAKE_TAG).len(), 2, "no wake either");
+    let lines = app_lines(&rig.pool).await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[1].starts_with("프로젝트 브리핑 — 13:00\n"),
+        "{lines:?}"
+    );
 }
 
 /// S2: a session turning to wait for input wakes the project once; the blocker reaches the
@@ -922,4 +958,65 @@ async fn s10_a_failing_engine_is_retried_after_five_and_fifteen_minutes_only() {
     // The next attempt waits 20 minutes.
     assert!(rig.tick(start + TimeDelta::minutes(35)).await.is_some());
     assert_eq!(wake_starts(&rig.pool).await.len(), 4);
+}
+
+/// S11: a session that stays working with no screen change wakes the project once when it has
+/// sat an hour in that state, with that fact in the wake, and the blocker reaches the owner; no
+/// further wake comes until it has sat four hours, and none after that for the rest of the day.
+#[tokio::test]
+async fn s11_a_session_stuck_in_its_state_wakes_the_project_once_per_threshold() {
+    const STUCK: &str = "[blocker] session:host-a/s1 working an hour, screen unchanged";
+    const HOUR: &str = "- in working over 1h: host-a task s1";
+    const FOUR: &str = "- in working over 4h: host-a task s1";
+    let rig = rig("assistant-e2e-s11").await;
+    let start = at(1, 0);
+    let mut stuck = session("s1", "working", "main");
+    stuck.state_since_ms = Some(start.timestamp_millis());
+    rig.fleet.set(vec![stuck]);
+    rig.wake_reply("NO_REPLY");
+    rig.tick(start).await.expect("the first look");
+    assert!(!tagged(&rig.harness, WAKE_TAG)[0].contains(" over 1h"));
+    for minute in 1..60 {
+        let now = start + TimeDelta::minutes(minute);
+        assert_eq!(rig.tick(now).await, None, "{now}");
+    }
+
+    rig.wake_reply(STUCK);
+    rig.tick(start + TimeDelta::hours(1))
+        .await
+        .expect("an hour in its state wakes the project");
+    let wakes = tagged(&rig.harness, WAKE_TAG);
+    assert_eq!(wakes.len(), 2, "{wakes:?}");
+    eprintln!("QA S11 wake prompt:\n{}", wakes[1]);
+    assert!(
+        wakes[1].contains(&format!("Facts:\n{HOUR}\n")),
+        "{}",
+        wakes[1]
+    );
+    assert!(wakes[1].contains(&format!("+ {HOUR}")), "{}", wakes[1]);
+    assert_eq!(app_lines(&rig.pool).await, [STUCK]);
+
+    rig.wake_reply("NO_REPLY");
+    for minute in 61..240 {
+        let now = start + TimeDelta::minutes(minute);
+        assert_eq!(rig.tick(now).await, None, "{now}");
+    }
+    assert_eq!(tagged(&rig.harness, WAKE_TAG).len(), 2, "not before 4h");
+    rig.tick(start + TimeDelta::hours(4))
+        .await
+        .expect("four hours in its state wakes it once more");
+    let wakes = tagged(&rig.harness, WAKE_TAG);
+    assert_eq!(wakes.len(), 3, "{wakes:?}");
+    assert!(wakes[2].contains(&format!("+ {FOUR}")), "{}", wakes[2]);
+    assert!(wakes[2].contains(&format!("- {HOUR}")), "{}", wakes[2]);
+    for minute in 241..=1440 {
+        let now = start + TimeDelta::minutes(minute);
+        assert_eq!(rig.tick(now).await, None, "{now}");
+    }
+    assert_eq!(
+        prompts(&rig.harness).len(),
+        3,
+        "three wakes in the day, no other prompt"
+    );
+    assert_eq!(app_lines(&rig.pool).await, [STUCK], "said once");
 }

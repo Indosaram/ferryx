@@ -19,8 +19,11 @@
 //! [`AssistantLoop`] wakes the supervisor for a project only when the project changed (todo 6):
 //! its digest hash differs from the last settled wake's, or a record follow-up came due since
 //! then. A change found once the recheck interval (60 minutes, 240 in quiet hours, by default)
-//! passed since that wake is the slow recheck's. Time alone never wakes the model: the hash
-//! leaves out a session's time in its state, so a tick with nothing changed costs no model call.
+//! passed since that wake is the slow recheck's. The clock alone never wakes the model on a
+//! schedule: the hash leaves out a session's time in its state, except that a live session
+//! sitting in one state past 1 hour, and again past 4 hours, is a fact of the digest
+//! ([`project_digest`], todo 13), so a stuck session wakes the project once per threshold and a
+//! tick with nothing changed costs no model call.
 //! One wake runs at a time, at most `maxWakesPerDay` a day, never while the supervisor is paused
 //! or disabled, and a project whose last wake failed (or never ended) waits out its backoff.
 //! The wake converses in [`assistant_scope`]
@@ -28,7 +31,9 @@
 //!
 //! [`AssistantBrief`] writes the Projects section of the owner's briefs (todo 9) with one
 //! `[PROJECT_BRIEF]` turn in the same conversation, from the open record and the held brief
-//! items, and only when there is something to say; the secretary timer sends it.
+//! items, and only when there is something to say: a held item, or open blockers and risks that
+//! differ from those the last delivered brief of the same kind (morning or extra window) was
+//! written from (todo 12). The secretary timer sends it.
 //!
 //! [`record_view`] is the owner's read of a project's record (`ferryx-cli supervisor assistant
 //! record`); the owner's switch and limits are [`settings::set_assistant`].
@@ -55,6 +60,7 @@ use crate::meta::mhc_supervisor::{
 };
 use crate::report_gate::state_hash;
 use crate::secretary::deliver::{self as secretary_deliver, Delivery};
+use crate::secretary::store as secretary_store;
 use crate::secretary::{ProjectBrief, ProjectBriefKind, ProjectSection};
 use crate::storage::WriteTx;
 
@@ -90,6 +96,9 @@ pub const BRIEF_TAG: &str = "[PROJECT_BRIEF]";
 pub const BRIEF_CAUSE: &str = "project_brief";
 /// Most held brief items one brief carries; the rest wait for the next.
 pub const MAX_BRIEF_ITEMS: usize = 30;
+/// `secretary_state` key prefix of the inputs the last delivered Projects section of a brief
+/// kind was written from ([`briefed_key`]).
+const BRIEFED_PREFIX: &str = "assistant-briefed:";
 
 /// The process-wide wake of [`AssistantLoop::serve`]; a nudge with no tick waiting is kept for
 /// the next one.
@@ -919,8 +928,10 @@ impl AssistantLoop {
 
 /// The Projects section of the owner's briefs ([`ProjectBrief`]): one assistant-scope
 /// `[PROJECT_BRIEF]` turn over every project with a held brief item or an open blocker or risk
-/// ([`brief_message`]). It costs no model call when there is no such project, or while the
-/// supervisor is paused or disabled or the assistant is off.
+/// ([`brief_message`]). It costs no model call when there is no such project, while the
+/// supervisor is paused or disabled or the assistant is off, or when no item is held and the open
+/// blockers and risks are those the last delivered brief of the same kind carried
+/// ([`standing_hash`]).
 pub struct AssistantBrief {
     pool: SqlitePool,
     supervisor: MhcSupervisor,
@@ -970,6 +981,15 @@ impl AssistantBrief {
         let Some((message, item_ids)) = brief_message(&self.pool, kind).await? else {
             return Ok(None);
         };
+        // Without a held item, a brief whose open blockers and risks are those the last
+        // delivered brief of this kind was written from has nothing new: no model call.
+        let standing = standing_hash(&self.pool).await?;
+        let briefed = secretary_store::state_get(&self.pool, &briefed_key(kind))
+            .await
+            .map_err(storage)?;
+        if item_ids.is_empty() && briefed.as_deref() == Some(standing.as_str()) {
+            return Ok(None);
+        }
         let turn = AppTurnGuard::begin_on(
             &self.supervisor.turns(),
             ASSISTANT_TURNS,
@@ -997,6 +1017,7 @@ impl AssistantBrief {
         Ok(Some(ProjectSection {
             text: text.to_owned(),
             item_ids,
+            inputs_hash: Some(standing),
         }))
     }
 }
@@ -1013,24 +1034,61 @@ impl ProjectBrief for AssistantBrief {
         }
     }
 
-    async fn delivered(&self, item_ids: &[i64], now: DateTime<Utc>) -> crate::error::Result<()> {
-        if item_ids.is_empty() {
-            return Ok(());
+    /// Marks the held items `section` carried as delivered and keeps the open blockers and risks
+    /// it was written from as the last delivered brief of `kind`'s ([`briefed_key`]).
+    async fn delivered(
+        &self,
+        kind: ProjectBriefKind,
+        section: &ProjectSection,
+        now: DateTime<Utc>,
+    ) -> crate::error::Result<()> {
+        if !section.item_ids.is_empty() {
+            let mut tx = self.pool.begin_write().await?;
+            for id in &section.item_ids {
+                sqlx::query(
+                    "UPDATE supervisor_assistant_brief_items SET delivered_at = ?
+                      WHERE id = ? AND delivered_at IS NULL",
+                )
+                .bind(stamp(now))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
         }
-        let mut tx = self.pool.begin_write().await?;
-        for id in item_ids {
-            sqlx::query(
-                "UPDATE supervisor_assistant_brief_items SET delivered_at = ?
-                  WHERE id = ? AND delivered_at IS NULL",
-            )
-            .bind(stamp(now))
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        if let Some(hash) = section.inputs_hash.as_deref() {
+            secretary_store::state_set(&self.pool, &briefed_key(kind), hash, now).await?;
         }
-        tx.commit().await?;
         Ok(())
     }
+}
+
+/// `secretary_state` key of the open blockers and risks ([`standing_hash`]) the last delivered
+/// Projects section of a brief of `kind` was written from. The morning brief is one kind and the
+/// extra windows, whatever their time, another.
+fn briefed_key(kind: ProjectBriefKind) -> String {
+    let kind = match kind {
+        ProjectBriefKind::Morning => "morning",
+        ProjectBriefKind::Extra(_) => "extra",
+    };
+    format!("{BRIEFED_PREFIX}{kind}")
+}
+
+/// The hash of every open blocker and risk of every project, by id, kind and text: what a
+/// brief keeps saying while nothing changes.
+async fn standing_hash(pool: &SqlitePool) -> Result<String, SupervisorError> {
+    let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
+        "SELECT project_id, id, kind, text FROM supervisor_project_record
+          WHERE closed_at IS NULL AND kind IN ('blocker', 'risk')
+          ORDER BY project_id, id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let lines: Vec<String> = rows
+        .into_iter()
+        .map(|(project, id, kind, text)| format!("{project} R{id} {kind} {text}"))
+        .collect();
+    Ok(state_hash(&lines.join("\n")))
 }
 
 /// The owner's look at a project's record (`ferryx-cli supervisor assistant record`): the
@@ -1169,7 +1227,8 @@ async fn brief_message(
 /// woken or its digest hash differs from the baseline's, [`Cause::Recheck`] once `recheck`
 /// passed since the baseline started and [`Cause::Change`] before; else [`Cause::FollowUp`]
 /// when an open record entry's follow-up came due since then. The digest text alone (a
-/// session's time in its state, which the hash leaves out) never wakes a project.
+/// session's time in its state, which the hash leaves out short of its age thresholds) never
+/// wakes a project.
 async fn wake_cause(
     pool: &SqlitePool,
     digest: &ProjectDigest,
@@ -2092,6 +2151,12 @@ mod loop_tests {
         .unwrap()
     }
 
+    /// A state entered five hours before `at`: past every digest age threshold by then, so the
+    /// session's ageing alone changes no hash.
+    fn past_every_threshold(at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        Some(at - TimeDelta::hours(5))
+    }
+
     struct Rig {
         pool: SqlitePool,
         project: String,
@@ -2201,8 +2266,9 @@ mod loop_tests {
     #[tokio::test]
     async fn an_unchanged_fleet_costs_no_model_call() {
         let rig = rig("assistant-unchanged").await;
-        // Seoul: 01:00Z to 09:20Z is 10:00 to 18:20, active hours with a 60-minute recheck.
-        let working = vec![session("working", "task", Some(at(0, 0)))];
+        // Seoul: 01:00Z to 09:20Z is 10:00 to 18:20, active hours with a 60-minute recheck. The
+        // session is already past the last age threshold, so only its shown time moves.
+        let working = vec![session("working", "task", past_every_threshold(at(1, 0)))];
         rig.fleet.set(working.clone());
         rig.assistant
             .tick(at(1, 0))
@@ -2312,20 +2378,19 @@ mod loop_tests {
         crate::locale::scope(OwnerLocale::korean(), async {
             // Seoul quiet hours are 15:00Z to 22:59Z (00:00 to 07:59 local).
             let quiet = rig("assistant-recheck-quiet").await;
-            quiet
-                .fleet
-                .set(vec![session("working", "task", Some(at(14, 0)))]);
+            let since = past_every_threshold(at(15, 0));
+            quiet.fleet.set(vec![session("working", "task", since)]);
             quiet
                 .assistant
                 .tick(at(15, 0))
                 .await
                 .unwrap()
                 .expect("a first wake");
-            // Hours of a session ageing in its state wake nothing, however long the wait.
+            // Hours of a session ageing in its state past the last age threshold wake nothing,
+            // however long the wait.
             idle_ticks(&quiet, at(15, 0), at(18, 59)).await;
-            quiet
-                .fleet
-                .set(vec![session("blocked", "task", Some(at(18, 59)))]);
+            let since = past_every_threshold(at(18, 59));
+            quiet.fleet.set(vec![session("blocked", "task", since)]);
             quiet
                 .assistant
                 .tick(at(18, 59))
@@ -3183,5 +3248,79 @@ mod brief_tests {
             .unwrap();
         assert_eq!(prompts(&rig.harness).len(), 1);
         assert!(undelivered(pool).await.is_empty());
+    }
+
+    async fn add_open(pool: &SqlitePool, project: &str, kind: &str, text: &str) -> i64 {
+        let refs: Vec<String> = Vec::new();
+        project_record::add(
+            pool,
+            &project_record::NewEntry {
+                project_id: project,
+                kind,
+                text,
+                source: "observed",
+                evidence: &refs,
+                follow_up_at: None,
+            },
+            project_record::Origin::Hub,
+            morning() - TimeDelta::hours(1),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// An open blocker nothing changes is briefed once per brief kind (the morning brief, the
+    /// extra windows) and then costs no model call; a held item or a new open entry is asked
+    /// about again.
+    #[tokio::test]
+    async fn an_unchanged_record_is_briefed_once_per_brief_kind() {
+        let rig = rig("brief-unchanged").await;
+        let pool = &rig.pool;
+        add_open(pool, &rig.project, "blocker", "s1 waits for an answer").await;
+        let deps = deps(pool, &rig.harness);
+        let settings = with_morning();
+        let day = TimeDelta::days(1);
+        for now in [morning(), one_pm(), five_pm()] {
+            tick(pool, &deps, &settings, now).await.unwrap();
+        }
+        let asked = prompts(&rig.harness);
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[0].contains("Window: morning brief"), "{}", asked[0]);
+        assert!(asked[1].contains("Window: 13:00 brief"), "{}", asked[1]);
+        assert_eq!(app_lines(pool).await.len(), 2);
+
+        // A whole day with nothing changed: no prompt; the morning brief goes without it.
+        for now in [morning() + day, one_pm() + day, five_pm() + day] {
+            tick(pool, &deps, &settings, now).await.unwrap();
+        }
+        assert_eq!(prompts(&rig.harness).len(), 2, "no model call");
+        let lines = app_lines(pool).await;
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[2].starts_with("아침 브리핑"), "{}", lines[2]);
+        assert!(!lines[2].contains("\n프로젝트\n"), "{}", lines[2]);
+
+        // A held item is asked about though the record stands still.
+        hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
+        tick(pool, &deps, &settings, morning() + day * 2)
+            .await
+            .unwrap();
+        assert_eq!(prompts(&rig.harness).len(), 3);
+        assert!(undelivered(pool).await.is_empty());
+        // So is a new open risk, once per kind.
+        add_open(pool, &rig.project, "risk", "a fix may be lost").await;
+        for now in [one_pm() + day * 2, five_pm() + day * 2] {
+            tick(pool, &deps, &settings, now).await.unwrap();
+        }
+        let asked = prompts(&rig.harness);
+        assert_eq!(asked.len(), 4, "{asked:?}");
+        assert!(asked[3].contains("a fix may be lost"), "{}", asked[3]);
+        tick(pool, &deps, &settings, morning() + day * 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            prompts(&rig.harness).len(),
+            5,
+            "the morning kind had not carried it"
+        );
     }
 }

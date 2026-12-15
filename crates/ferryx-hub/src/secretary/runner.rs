@@ -655,7 +655,7 @@ async fn morning(
     };
     send_brief(pool, &pending, &due_at, &text, now).await?;
     if let Some(section) = section {
-        carried(deps, &section, now).await;
+        carried(deps, kind, &section, now).await;
     }
     Ok(())
 }
@@ -717,13 +717,18 @@ async fn project_section(
     Ok(asked.section)
 }
 
-/// Marks the held items `section` carried as delivered, once its brief was sent. A failure is
-/// logged: the items then come again in a later brief, never get lost.
-async fn carried(deps: &Deps, section: &ProjectSection, now: DateTime<Utc>) {
+/// Tells the writer that `section` went out in a brief of `kind`, once that brief was sent. A
+/// failure is logged: the items then come again in a later brief, never get lost.
+async fn carried(
+    deps: &Deps,
+    kind: ProjectBriefKind,
+    section: &ProjectSection,
+    now: DateTime<Utc>,
+) {
     let Some(projects) = deps.projects.as_ref() else {
         return;
     };
-    if let Err(error) = projects.delivered(&section.item_ids, now).await {
+    if let Err(error) = projects.delivered(kind, section, now).await {
         tracing::warn!(%error, "a sent brief's items were not marked; a later brief repeats them");
     }
 }
@@ -803,7 +808,7 @@ async fn project_windows(
         );
         let text = format!("{title}\n{}", section.text);
         send_brief(pool, &pending, &due_at, &text, now).await?;
-        carried(deps, &section, now).await;
+        carried(deps, kind, &section, now).await;
     }
     Ok(())
 }

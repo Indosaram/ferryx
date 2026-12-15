@@ -5,8 +5,12 @@
 //! given, the PR lane's checks and reviews) and its record entries whose follow-up is due, and
 //! renders them as sorted fact lines. The hash covers every line but two display-only parts: the
 //! agent's last line and a session's time in its state (shown in 15-minute buckets), so the hash
-//! changes when a fact changes and not when the clock moves. Nothing here calls a model or the
-//! network, and no line holds a judgment: the assistant judges the facts.
+//! changes when a fact changes and not when the clock moves. The one exception is coarse on
+//! purpose: a live session that has sat in one state for [`AGE_THRESHOLDS`] (1 hour, then 4
+//! hours) gets a fact line saying so, which changes the hash once per threshold crossed, so a
+//! stuck session wakes the assistant twice at most and never on a schedule (todo 13). Nothing
+//! here calls a model or the network, and no line holds a judgment: the assistant judges the
+//! facts.
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -28,6 +32,9 @@ const LAST_LINE_CHARS: usize = 120;
 const MAX_FOLLOW_UPS: i64 = 20;
 /// Width of one bucket of a session's time in its state.
 const STATE_BUCKET_MINUTES: i64 = 15;
+/// The times in one state, in minutes, longest first, past which a live session gets an age fact
+/// line; only the longest one crossed is stated.
+const AGE_THRESHOLDS: [(i64, &str); 2] = [(240, "4h"), (60, "1h")];
 /// Shown prefix of a goal id.
 const SHORT_GOAL_ID: usize = 8;
 
@@ -228,6 +235,14 @@ fn render(
         *checkouts
             .entry((session.host_id.as_str(), comparable_path(&session.cwd)))
             .or_default() += 1;
+        if let Some(over) = age_threshold(session, now) {
+            facts.push(format!(
+                "in {} over {over}: {} {}",
+                session.state,
+                one_line(&session.host_label),
+                one_line(&session.title)
+            ));
+        }
     }
     facts.extend(
         branches
@@ -315,8 +330,17 @@ fn section(lines: &mut Vec<Line>, title: &str, items: Vec<String>) {
     lines.extend(items.into_iter().map(|item| hashed(format!("- {item}"))));
 }
 
+/// The longest of [`AGE_THRESHOLDS`] `session` has spent in its state at `now`, if any.
+fn age_threshold(session: &FleetSession, now: DateTime<Utc>) -> Option<&'static str> {
+    let minutes = (now.timestamp_millis() - session.state_since_ms?) / 60_000;
+    AGE_THRESHOLDS
+        .iter()
+        .find(|(threshold, _)| minutes >= *threshold)
+        .map(|(_, label)| *label)
+}
+
 /// A session's line; its time in state is shown last and not hashed, so the clock alone never
-/// changes the hash.
+/// changes the hash (an age threshold crossed is a fact line of its own, [`age_threshold`]).
 fn session_line(session: &FleetSession, now: DateTime<Utc>) -> Line {
     let in_state = session.state_since_ms.map_or_else(
         || "-".to_owned(),
@@ -718,9 +742,11 @@ mod tests {
             .text
             .contains(" risk | due 2026-12-15 | the relay certificate"));
         assert!(first.text.contains("| stale no | in state 15-30m"));
-        // Two hours on the clock with no state change: the time in state is shown, not hashed.
-        let later = only(&fixture, &sessions, None, now() + Duration::hours(2)).await;
-        assert!(later.text.contains("| in state 135-150m"));
+        // 39 more minutes on the clock with no state change: the time in state is shown, not
+        // hashed (the first age threshold is an hour in the state).
+        let later = only(&fixture, &sessions, None, now() + Duration::minutes(39)).await;
+        assert!(later.text.contains("| in state 45-60m"));
+        assert!(!later.text.contains(" over 1h"));
         assert_eq!(later.hash, first.hash);
         // The agent's last line is shown but not hashed.
         let mut chatty = sessions.clone();
@@ -730,6 +756,48 @@ mod tests {
         let mut stale = sessions.clone();
         stale[0].stale = true;
         assert_ne!(only(&fixture, &stale, None, now()).await.hash, first.hash);
+    }
+
+    #[tokio::test]
+    async fn a_session_sitting_in_its_state_crosses_each_age_threshold_once() {
+        let fixture = fixture().await;
+        // In its state for 20 minutes at now().
+        let sessions = [session("s1", "mac", "/work/ferryx", Some("feat/a"))];
+        let at = |minutes: i64| now() + Duration::minutes(minutes);
+        let fresh = only(&fixture, &sessions, None, at(0)).await;
+        assert!(!fresh.text.contains(" over "), "{}", fresh.text);
+        assert_eq!(
+            only(&fixture, &sessions, None, at(39)).await.hash,
+            fresh.hash
+        );
+
+        let hour = only(&fixture, &sessions, None, at(40)).await;
+        eprintln!("--- rendered digest (an hour in state) ---\n{}", hour.text);
+        assert!(hour
+            .text
+            .contains("Facts:\n- in working over 1h: mac task s1\n"));
+        assert_ne!(hour.hash, fresh.hash, "the first threshold");
+        assert_eq!(
+            only(&fixture, &sessions, None, at(219)).await.hash,
+            hour.hash
+        );
+
+        let four = only(&fixture, &sessions, None, at(220)).await;
+        assert!(four.text.contains("- in working over 4h: mac task s1"));
+        assert!(!four.text.contains("over 1h"), "only the longest");
+        assert_ne!(four.hash, hour.hash, "the second threshold");
+        let day = only(&fixture, &sessions, None, at(24 * 60)).await;
+        assert_eq!(day.hash, four.hash, "and nothing after it");
+
+        // A stale session, or one whose state time is unknown, states no age.
+        let mut stale = sessions.clone();
+        stale[0].stale = true;
+        let mut unknown = sessions.clone();
+        unknown[0].state_since_ms = None;
+        for quiet in [stale, unknown] {
+            let digest = only(&fixture, &quiet, None, at(300)).await;
+            assert!(!digest.text.contains(" over "), "{}", digest.text);
+        }
     }
 
     #[tokio::test]
