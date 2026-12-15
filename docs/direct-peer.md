@@ -293,6 +293,10 @@ capabilities read.
 | Rust compile (Windows) | pending |
 | `cargo test --lib -- cli::direct_trust` | pending |
 | Windows CLI smoke (identity / provision / revoke) | pending |
-| End-to-end direct connection between two machines | pending |
+| End-to-end direct connection between two machines | Measured 2026-12-15 on the released v2026.1216.1 (v1 QUIC offer; no host ran v2 or WebRTC): owner Mac to `bb0cbcf0d1d3` connects direct (rows below). Evidence: `.omo/evidence/relay-perf-wave2/task-11-relay-perf-wave2.json` |
+| RTT, owner Mac to `bb0cbcf0d1d3`, 200 samples per route (`ferryx-cli direct probe`) | relay p50 66.4 ms / p95 73.2 ms; direct p50 39.5 ms / p95 42.4 ms. From `omarchy` behind the same NAT: relay 45.0 / 49.1 ms, direct 38.2 / 40.2 ms. Evidence: `task-11-mac-probes.log`, `task-11-omarchy-probes.log` |
+| Direct success, owner Mac to `bb0cbcf0d1d3` (registered `udp_reachable`, expected Direct) | 20/20 fresh negotiations 15 s apart, from the Mac and from `omarchy` (100%). Back to back with no gap: 14/20; the other 6 were refused by the host with `429 CAPACITY_EXCEEDED` (8-session permit pool), reported by the client as `transport`. Evidence: `task-11-mac-probes-spaced.log`, `task-11-mac-probes.log` |
+| Direct success, owner Mac to `maho-mac` (registered `symmetric_nat`, expected Relay) | 0/40 direct (20 from the Mac, 20 from `omarchy`); every attempt stays on the relay with reason `transport` ("UDP hole punch timed out without mutual confirmation"), as registered. Relay RTT p50 15.4 ms / p95 23.8 ms. `maho-mac` re-measured `endpoint_dependent`. Evidence: `task-11-mac-probes.log`, `task-11-nat-recheck.log` |
+| Outbound UDP dropped on the client mid-measurement (`omarchy`) | A relay probe running at the same time completed 1000/1000 requests with no failure. The in-flight direct probe failed after 30.1 s (its HTTP timeout; the CLI probe does not switch routes). A fresh direct attempt while blocked failed in 0.3 s (`No STUN servers responded`) and stayed on the relay. After the rule was removed, direct worked again. Evidence: `task-11-relay-perf-wave2-failure.json` |
 
 Update this table only with results that have been measured.
