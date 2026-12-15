@@ -2435,7 +2435,10 @@ mod tests {
             .collect();
         if cfg!(target_os = "linux") {
             assert!(removed.iter().any(|key| key == "DISPLAY"), "{removed:?}");
-            assert!(removed.iter().any(|key| key == "WAYLAND_DISPLAY"), "{removed:?}");
+            assert!(
+                removed.iter().any(|key| key == "WAYLAND_DISPLAY"),
+                "{removed:?}"
+            );
         } else {
             assert!(removed.is_empty(), "{removed:?}");
         }
