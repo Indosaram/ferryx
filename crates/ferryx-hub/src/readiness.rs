@@ -254,7 +254,8 @@ pub struct BootCheck {
 impl BootCheck {
     /// The outcome's identity: the same outcome is announced once, a different one again.
     pub fn state(&self) -> String {
-        let mut parts: Vec<String> = self.issues.iter().map(|issue| issue.code.to_owned()).collect();
+        let mut parts: Vec<String> =
+            self.issues.iter().map(|issue| issue.code.to_owned()).collect();
         if let Some(holder) = &self.standby_holder {
             parts.push(format!("standby:{holder}"));
         }
@@ -269,7 +270,8 @@ impl BootCheck {
     pub fn line(&self) -> Option<String> {
         let mut parts = Vec::new();
         if !self.issues.is_empty() {
-            let details: Vec<&str> = self.issues.iter().map(|issue| issue.detail.as_str()).collect();
+            let details: Vec<&str> =
+                self.issues.iter().map(|issue| issue.detail.as_str()).collect();
             parts.push(crate::locale::text(
                 &format!("⚠️ 허브 시작 점검 실패: {}", details.join("; ")),
                 &format!("⚠️ Hub start check failed: {}", details.join("; ")),
@@ -318,7 +320,9 @@ async fn jobs_missing(pool: &sqlx::SqlitePool) -> Result<Option<LivenessIssue>, 
         .bind(LAST_JOB_COUNT_KEY)
         .fetch_optional(pool)
         .await?;
-    let before = before.and_then(|value| value.parse::<i64>().ok()).unwrap_or(0);
+    let before = before
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
     let now = job_count(pool).await?;
     if now > 0 {
         record_job_count(pool).await?;
@@ -363,9 +367,14 @@ pub async fn boot_check(pool: &sqlx::SqlitePool, facts: &BootFacts) -> BootCheck
     }
     if let Some(lease) = &facts.lease {
         use crate::control::LeaseRole;
-        let unavailable = lease.lease_unavailable.as_ref().map(|block| block.message.clone()).or_else(|| {
-            (lease.role == LeaseRole::Unleased).then(|| "the relay cannot arbitrate the lease".to_owned())
-        });
+        let unavailable = lease
+            .lease_unavailable
+            .as_ref()
+            .map(|block| block.message.clone())
+            .or_else(|| {
+                (lease.role == LeaseRole::Unleased)
+                    .then(|| "the relay cannot arbitrate the lease".to_owned())
+            });
         if let Some(reason) = unavailable {
             check.issues.push(LivenessIssue {
                 code: BOOT_LEASE_UNAVAILABLE,
@@ -439,7 +448,10 @@ pub async fn self_check(
                 &line,
             )
             .with_state(&format!("{state}@{id}"));
-            crate::report_gate::queue(pool, home_session, &report, false).await?.1.map(|id| (id, line))
+            crate::report_gate::queue(pool, home_session, &report, false)
+                .await?
+                .1
+                .map(|id| (id, line))
         }
         None => None,
     };
@@ -461,9 +473,11 @@ pub async fn self_check(
     )
     .await
     {
-        Ok(Some(posted)) => crate::report_feedback::posted_from_outbox(pool, id, &posted).await?,
-        Ok(None) => tracing::warn!("hub start self-check line is queued; no transport took it yet"),
-        Err(error) => tracing::warn!(%error, "hub start self-check line was not posted; the outbox retry will send it"),
+        Ok(Some(posted)) => {
+            crate::report_feedback::posted_from_outbox(pool, id, &posted).await?;
+        }
+        Ok(None) => tracing::warn!("hub self-check line is queued; no transport took it"),
+        Err(error) => tracing::warn!(%error, "hub self-check line not posted; retried later"),
     }
     Ok(true)
 }
@@ -641,12 +655,22 @@ mod tests {
     }
 
     fn home() -> String {
-        crate::chat::session::SessionKey::new("slack", None::<String>, "CHOME", None::<String>, "UOWNER")
-            .storage_key()
+        crate::chat::session::SessionKey::new(
+            "slack",
+            None::<String>,
+            "CHOME",
+            None::<String>,
+            "UOWNER",
+        )
+        .storage_key()
     }
 
     fn healthy() -> BootFacts {
-        BootFacts { owner_configured: true, workspace: Ok(()), lease: None }
+        BootFacts {
+            owner_configured: true,
+            workspace: Ok(()),
+            lease: None,
+        }
     }
 
     fn standby(label: Option<&str>) -> crate::control::LiveLease {
@@ -705,7 +729,10 @@ mod tests {
     async fn a_missing_owner_is_told_once_per_change() {
         let pool = liveness_pool().await;
         let transport = sent(true);
-        let no_owner = BootFacts { owner_configured: false, ..healthy() };
+        let no_owner = BootFacts {
+            owner_configured: false,
+            ..healthy()
+        };
 
         assert!(start(&pool, &transport, &no_owner, true).await);
         // The same state on the next start (and the one after) says nothing more.
@@ -714,7 +741,11 @@ mod tests {
         {
             let posts = transport.0.lock().unwrap();
             assert_eq!(posts.len(), 1, "{posts:?}");
-            assert!(posts[0].starts_with("⚠️ 허브 시작 점검 실패: 오너 ID가 설정되지 않았어요"), "{}", posts[0]);
+            assert!(
+                posts[0].starts_with("⚠️ 허브 시작 점검 실패: 오너 ID가 설정되지 않았어요"),
+                "{}",
+                posts[0]
+            );
         }
 
         // Fixed: silent. Broken again: told again, because the state changed in between.
@@ -729,7 +760,10 @@ mod tests {
         seed_job(&pool, "daily", 1, 0, "{}").await;
         let transport = sent(true);
         assert!(!start(&pool, &transport, &healthy(), true).await);
-        sqlx::query("DELETE FROM scheduled_jobs").execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM scheduled_jobs")
+            .execute(&pool)
+            .await
+            .unwrap();
         let broken = BootFacts {
             owner_configured: false,
             workspace: Err("FERRYX_HUB_WORKSPACE is unset".into()),
@@ -741,26 +775,45 @@ mod tests {
         let check = boot_check(&pool, &broken).await;
         assert_eq!(
             codes(&check.issues),
-            vec![BOOT_OWNER_MISSING, BOOT_WORKSPACE_UNRESOLVED, BOOT_JOBS_MISSING, BOOT_LEASE_UNAVAILABLE]
+            vec![
+                BOOT_OWNER_MISSING,
+                BOOT_WORKSPACE_UNRESOLVED,
+                BOOT_JOBS_MISSING,
+                BOOT_LEASE_UNAVAILABLE
+            ]
         );
         assert!(start(&pool, &transport, &broken, true).await);
         let posts = transport.0.lock().unwrap();
         assert_eq!(posts.len(), 1, "{posts:?}");
         assert_eq!(posts[0].lines().count(), 1, "{}", posts[0]);
-        assert!(posts[0].contains("예약 작업이 0개예요(중지 전 1개)"), "{}", posts[0]);
-        assert!(posts[0].contains("`FERRYX_HUB_WORKSPACE is unset`"), "{}", posts[0]);
+        assert!(
+            posts[0].contains("예약 작업이 0개예요(중지 전 1개)"),
+            "{}",
+            posts[0]
+        );
+        assert!(
+            posts[0].contains("`FERRYX_HUB_WORKSPACE is unset`"),
+            "{}",
+            posts[0]
+        );
     }
 
     #[tokio::test]
     async fn a_standby_announces_its_holder_once_and_a_promotion_retracts_an_unsent_line() {
         let pool = liveness_pool().await;
         // A standby that does not know its holder yet is still settling: nothing to say.
-        let settling = BootFacts { lease: Some(standby(None)), ..healthy() };
+        let settling = BootFacts {
+            lease: Some(standby(None)),
+            ..healthy()
+        };
         let transport = sent(true);
         assert!(!start(&pool, &transport, &settling, false).await);
 
         // Its own line goes out although every other standby send waits for the holder.
-        let named = BootFacts { lease: Some(standby(Some("Laptop B"))), ..healthy() };
+        let named = BootFacts {
+            lease: Some(standby(Some("Laptop B"))),
+            ..healthy()
+        };
         assert!(start(&pool, &transport, &named, false).await);
         assert!(!start(&pool, &transport, &named, false).await);
         assert_eq!(
@@ -770,7 +823,10 @@ mod tests {
 
         // Another holder is another state. Its line is not taken by the transport and stays
         // queued; promoted, this machine is healthy and cancels it before any flush.
-        let other = BootFacts { lease: Some(standby(Some("Desk"))), ..healthy() };
+        let other = BootFacts {
+            lease: Some(standby(Some("Desk"))),
+            ..healthy()
+        };
         assert!(start(&pool, &sent(false), &other, false).await);
         assert!(!start(&pool, &transport, &healthy(), true).await);
         let lines = queued_lines(&pool).await;
