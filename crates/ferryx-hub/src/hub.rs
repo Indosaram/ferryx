@@ -351,10 +351,12 @@ impl Hub {
     /// Actionable mode does this instead of posting the home-channel turn-complete.
     async fn reply_to_origin(&self, observation: &Observation, notice_text: &str) -> Result<()> {
         use crate::storage::WriteTx;
-        let text = if observation.last_assistant.trim().is_empty() {
+        // The origin thread gets the pane's answer, never its agent scaffolding.
+        let answer = crate::outbound_redact::strip_scaffolding(&observation.last_assistant);
+        let text = if answer.trim().is_empty() {
             notice_text
         } else {
-            observation.last_assistant.as_str()
+            answer.as_str()
         };
         let posted: Result<()> = async {
             let mut tx = self.pool.begin_write().await?;
@@ -961,6 +963,37 @@ mod tests {
         let back = SessionKey::from_storage_key(&queued[1].0).unwrap();
         assert_eq!(back.channel_id, "CORIGIN");
         assert_eq!(queued[1].1, "패치 적용을 완료했습니다.");
+    }
+
+    /// Regression guard for the 10-23 turn-complete flood: with no home channel the home
+    /// session falls back to the owner DM, and a watched turn end still never lands there. Only
+    /// the result of a task the owner started from that DM does, without the handoff template.
+    #[tokio::test]
+    async fn a_watched_completion_reaches_the_owner_dm_only_as_its_origin_result() {
+        let pool = crate::storage::memory().await.unwrap();
+        let config = HubConfig { owner_slack_id: Some("UOWNER".into()), ..HubConfig::default() };
+        let hub = hub_with(pool.clone(), std::time::Duration::ZERO, config);
+        assert_eq!(hub.home_session().channel_id, "UOWNER");
+        finish_turn(&hub, false).await;
+        assert!(crate::chat::reply::pending(&pool).await.unwrap().is_empty());
+
+        let origin = hub.owner_session();
+        sqlx::query("INSERT INTO hub_meta(key, value) VALUES('chat_origin:pane', ?)")
+            .bind(origin.storage_key()).execute(&pool).await.unwrap();
+        let mut start = turn(true, false);
+        start.message_count = 5;
+        let mut end = turn(false, false);
+        end.message_count = 5;
+        end.last_assistant = "Ask: 사진 저장 - wanted: 저장.\nFor you: 사진 3장 보냈어요.\nNow: 없음.\nNext: 없음.".into();
+        hub.ingest(&start).await.unwrap();
+        hub.ingest(&end).await.unwrap();
+        let queued: Vec<(String, String)> =
+            sqlx::query_as("SELECT session_key, text FROM chat_outbox ORDER BY id")
+                .fetch_all(&pool).await.unwrap();
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        let session = SessionKey::from_storage_key(&queued[0].0).unwrap();
+        assert_eq!((session.channel_id.as_str(), session.thread_id.as_deref()), ("UOWNER", None));
+        assert_eq!(queued[0].1, "사진 3장 보냈어요.");
     }
 
     #[test]
