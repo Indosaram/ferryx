@@ -2435,6 +2435,7 @@ async fn ws_events_handler(
         // not merged and the inventory is reported partial.
         let token = credential.into_bearer().unwrap_or_default();
         return Ok(ws.on_upgrade(move |socket| async move {
+            let _awake = state.activity_lease.attach();
             let _ = while_device_authorized(
                 &mut revocation,
                 super::machine_events::serve(socket, state, receiver, device, token),
@@ -2450,6 +2451,7 @@ async fn ws_events_handler(
     let history_rx = state.agent_events.subscribe_history();
     let active_selection = state.active_selection();
     Ok(ws.on_upgrade(move |socket| async move {
+        let _awake = state.activity_lease.attach();
         let _ = while_device_authorized(
             &mut revocation,
             handle_events_socket(
@@ -2761,6 +2763,7 @@ async fn ws_terminal_handler(
     .map_err(|_| (StatusCode::NOT_FOUND, "Session not found".into()))?;
 
     Ok(ws.on_upgrade(move |socket| async move {
+        let _awake = state.activity_lease.attach();
         let resized = Arc::new(std::sync::atomic::AtomicBool::new(initial_resized));
         let _ = while_device_authorized(
             &mut revocation,
@@ -3007,6 +3010,7 @@ async fn machine_terminal_upgrade(
         .max_write_buffer_size(1024 * 1024)
         .write_buffer_size(0)
         .on_upgrade(move |socket| async move {
+            let _awake = state.activity_lease.attach();
             let session_id = session.target.session_id.clone();
             let device_id = device.id.clone();
             let generation = lease.generation;
@@ -3769,6 +3773,9 @@ async fn handle_machine_terminal_socket(
                 }
                 match message {
                     Message::Binary(bytes) if bytes.len() <= 64 * 1024 => {
+                        if !crate::daemon::session_service::is_terminal_report(&bytes) {
+                            state.activity_lease.touch();
+                        }
                         // Typing here makes this viewer the size driver, so its size takes over.
                         if !crate::daemon::session_service::is_terminal_report(&bytes)
                             && services.sessions.claim_remote_size(
@@ -4290,6 +4297,9 @@ async fn handle_terminal_socket(
                         )
                     });
                     if can_control && !is_outage && !is_ssh {
+                        if !crate::daemon::session_service::is_terminal_report(&bytes) {
+                            read_state.activity_lease.touch();
+                        }
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
                         agent_control_service::note_human_keystrokes_bytes(
                             &session_id_clone,
@@ -4818,6 +4828,7 @@ async fn local_remote_write(
     };
     agent_control_service::note_raw_write(&state.agent_events, session_id);
     agent_control_service::note_human_keystrokes_bytes(session_id, data.as_bytes());
+    state.activity_lease.touch();
     let answer = match &sequenced {
         None => {
             let _ = state
@@ -5358,6 +5369,9 @@ async fn handle_terminal_grid_socket(
                         )
                     });
                     if can_control && !is_outage && !is_ssh {
+                        if !crate::daemon::session_service::is_terminal_report(&bytes) {
+                            read_state.activity_lease.touch();
+                        }
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
                         agent_control_service::note_human_keystrokes_bytes(
                             &session_id_clone,
@@ -8379,6 +8393,7 @@ async fn ws_browser_handler(
         .max_message_size(4 * 1024 * 1024)
         .max_frame_size(4 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
+            let _awake = auth_state.activity_lease.attach();
             run_browser_ws_session(
                 socket,
                 browser_id,
@@ -8393,6 +8408,18 @@ async fn ws_browser_handler(
             )
             .await;
         }))
+}
+
+/// Heartbeats and frame acks are sent by the client on its own; every other frame is the user's.
+fn browser_frame_is_client_input(text: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Kind<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: std::borrow::Cow<'a, str>,
+    }
+    serde_json::from_str::<Kind>(text).is_ok_and(|frame| {
+        !matches!(frame.kind.as_ref(), "browserHeartbeat" | "browserFrameAck")
+    })
 }
 
 async fn run_browser_ws_session(
@@ -8667,6 +8694,9 @@ async fn run_browser_ws_session(
                 }
                 match msg {
                     Ok(Message::Text(text)) => {
+                        if browser_frame_is_client_input(&text) {
+                            state.activity_lease.touch();
+                        }
                         let cancel_token = session.cancel_token.clone();
                         let (scope_interrupted, dispatch_res) = tokio::select! {
                             _ = selection_rx.changed() => {
@@ -10872,6 +10902,18 @@ pub(crate) async fn reference_chat_submit_with_clock(
             "a view-only device cannot type into a pane",
         );
     }
+    // The desktop's own chat reaches this route in-process under DESKTOP_REFERENCE_TRUST; only a
+    // remote device's turn keeps the host awake.
+    if DESKTOP_REFERENCE_TRUST.try_with(|_| ()).is_err() {
+        let gateway = Arc::downgrade(&state);
+        let session = session_id.clone();
+        state.activity_lease.hold_during_turn(move || {
+            let working = gateway.upgrade().is_some_and(|state| {
+                reference_chat_agent_status(&state, &session).as_deref() == Some("working")
+            });
+            async move { working }
+        });
+    }
     // The pane's OWN bracketed-paste mode, as this host's output hub recorded it: the shaping in
     // input.rs is normative and must not assume a mode the pane never enabled.
     let hub = state.terminal_service.output_hub();
@@ -12117,6 +12159,12 @@ async fn structured_chat_turn(
         .start_turn(&session_id, &body)
         .await
         .map_err(|error| Refusal::from(structured_chat_error(error)))?;
+    let store = Arc::clone(store);
+    state.activity_lease.hold_during_turn(move || {
+        let store = Arc::clone(&store);
+        let session_id = session_id.clone();
+        async move { store.turn_in_flight(&session_id).await }
+    });
     Ok(structured_chat_ok(serde_json::json!({"seq": seq})))
 }
 
@@ -14393,6 +14441,10 @@ async fn token_lifetime_middleware(
         return machine_error(StatusCode::UNAUTHORIZED, "TOKEN_EXPIRED");
     }
     let rotates = is_reconnect_route(request.uri().path());
+    let authenticated = cookie_device.is_some()
+        || token
+            .as_deref()
+            .is_some_and(|token| state.auth_manager.token_is_known(token));
     let mut response = match cookie_device {
         Some(device) => {
             request.extensions_mut().insert(device.clone());
@@ -14402,6 +14454,14 @@ async fn token_lifetime_middleware(
         }
         None => next.run(request).await,
     };
+    if authenticated
+        && !matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        )
+    {
+        state.activity_lease.touch();
+    }
     let Some(token) = token.filter(|token| {
         rotates && response.status().is_success() && state.auth_manager.token_near_expiry(token)
     }) else {

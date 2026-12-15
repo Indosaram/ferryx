@@ -48,6 +48,12 @@ impl SystemAwakeGuard {
         }
         Self(())
     }
+
+    /// Whether an OS assertion currently backs the live guards. False after a failed first
+    /// acquisition, which is retried only once every guard has dropped. Blocks like `acquire`.
+    pub fn is_effective(&self) -> bool {
+        holders().native.is_some()
+    }
 }
 
 impl Drop for SystemAwakeGuard {

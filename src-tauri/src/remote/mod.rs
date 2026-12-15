@@ -1,5 +1,6 @@
 pub mod account_grants;
 pub mod account_protocol;
+pub mod activity_lease;
 pub mod apns;
 pub mod approval_receipts;
 pub mod attach_client;

@@ -918,6 +918,8 @@ pub struct RemoteGatewayState {
         RwLock<Option<Arc<dyn ferryx_hub::supervisor::panel_contract::RuleStore>>>,
     /// The app-transcript requests running now, one flight per request id.
     pub(crate) supervisor_flights: ferryx_hub::supervisor::transcript::Flights,
+    /// Keeps the host out of system sleep while a remote client is active.
+    pub activity_lease: crate::remote::activity_lease::ActivityLease,
     /// The agent-stamp writer thread. It writes into the machine journal's directory, so the
     /// gateway ends and joins it when dropped rather than leaving it running past its owner.
     agent_stamp_writer: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -1230,6 +1232,7 @@ impl RemoteGatewayState {
             #[cfg(test)]
             supervisor_test_rules: RwLock::new(None),
             supervisor_flights: Default::default(),
+            activity_lease: crate::remote::activity_lease::ActivityLease::new(),
             agent_stamp_writer: parking_lot::Mutex::new(None),
             #[cfg(test)]
             supervisor_test_hub_dir: RwLock::new(None),
