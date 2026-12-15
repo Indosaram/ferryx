@@ -75,7 +75,8 @@ impl PrefilterRules {
                         "one-time code",
                         "login code",
                     ],
-                ) {
+                ) || contains_any(&text, LEAKED_CODE_KEYWORDS)
+                {
                     return Some("mail_otp");
                 }
                 // Security, billing and account notices come from no-reply senders in Gmail's
@@ -142,7 +143,8 @@ impl PrefilterRules {
                         "verification code",
                         "security code",
                     ],
-                ) {
+                ) || contains_any(&text, LEAKED_CODE_KEYWORDS)
+                {
                     return Some("imessage_otp");
                 }
                 None
@@ -243,6 +245,23 @@ fn is_application_in_progress(text: &str) -> bool {
         ],
     )
 }
+
+/// Sign-in code and temporary-password wordings that reached the owner's Slack before this
+/// list caught them (2026-12-14 audit: "Slack 확인 코드", "임시비밀번호", magic links). Such
+/// mail and iMessage are dropped before storage like the other code messages. Lowercase,
+/// matched against the lowercased sender, subject and snippet.
+const LEAKED_CODE_KEYWORDS: &[&str] = &[
+    "확인 코드",
+    "확인코드",
+    "임시비밀번호",
+    "임시 비밀번호",
+    "passcode",
+    "temporary password",
+    "보안코드",
+    "sign-in code",
+    "magic link",
+    "로그인 링크",
+];
 
 fn contains_any(text: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| text.contains(needle))
@@ -482,6 +501,55 @@ mod tests {
         assert_eq!(rules.drop_reason(&item("imessage", "+8210", "점심?")), None);
         assert_eq!(rules.drop_reason(&item("slack", "U1", "anything")), None);
         assert_eq!(rules.drop_reason(&item("mail", "a", "  ")), Some("empty"));
+    }
+
+    #[test]
+    fn leaked_code_wordings_are_dropped_and_url_numbers_are_not_codes() {
+        let rules = PrefilterRules::default();
+        let shop = "Shop <help@shop.example>";
+        for (author, title, snippet) in [
+            ("Slack <no-reply@slack.com>", "Slack 확인 코드: 169-399", "확인 코드 169399"),
+            (shop, "임시비밀번호 안내", "임시비밀번호 3786349 로 로그인하세요"),
+            (shop, "비밀번호 재발급", "임시 비밀번호: 3786349"),
+            (shop, "보안코드", "보안코드 482913"),
+            (shop, "Your passcode", "Passcode 482913"),
+            (shop, "Temporary password", "Your temporary password is Ab12cd"),
+            (shop, "Your sign-in code", "Sign-in code: 4829"),
+            (shop, "Your magic link", "Click https://x.example/?token=abc"),
+            (shop, "로그인 링크", "아래 로그인 링크를 누르세요"),
+            (shop, "확인코드", "확인코드는 4829입니다"),
+        ] {
+            let mut mail = item("mail", author, snippet);
+            mail.title = Some(title.into());
+            assert_eq!(rules.drop_reason(&mail), Some("mail_otp"), "{title}");
+        }
+        assert_eq!(
+            rules.drop_reason(&item("imessage", "+8210", "[Web발신] 확인코드 [169399]")),
+            Some("imessage_otp")
+        );
+        assert_eq!(
+            rules.drop_reason(&item("imessage", "+8210", "임시비밀번호 3786349")),
+            Some("imessage_otp")
+        );
+
+        // A ticket number in a URL is no code: the mail reaches triage, and the hub's only
+        // digit-as-code rule (outbound masking) leaves the number as it is.
+        let mut ticket = item(
+            "mail",
+            "Support <support@vendor.example>",
+            "Your request was updated: https://vendor.example/hc/requests/990392 (#990392)",
+        );
+        ticket.title = Some("[Vendor] Re: refund request".into());
+        assert_eq!(rules.drop_reason(&ticket), None);
+        assert_eq!(
+            crate::outbound_redact::redact_with(&ticket.snippet, ""),
+            ticket.snippet,
+            "no code is read out of a URL or ticket number"
+        );
+        assert_eq!(
+            rules.drop_reason(&item("mail", "Person <p@x.example>", "PR #3786 확인 부탁")),
+            None
+        );
     }
 
     #[test]
