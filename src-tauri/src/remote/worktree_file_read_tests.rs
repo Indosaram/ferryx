@@ -382,16 +382,27 @@ async fn a_managed_worktree_is_addressed_by_workspace_and_slug() {
 /// all answer like an unknown session, while a Control Mirror phone still reads the worktree.
 #[tokio::test]
 async fn a_mirror_view_phone_cannot_read_a_worktree_it_has_no_visible_session_in() {
+    // Every refusal carries its own `requestId`; everything else must match the unknown-session
+    // answer exactly.
+    fn refusal(body: &Value) -> Value {
+        let mut error = body["error"].clone();
+        if let Some(fields) = error.as_object_mut() {
+            fields.remove("requestId");
+        }
+        error
+    }
     let fixture = fixture_with_machine_services().await;
     let (_, unknown) = fixture
         .read(json!({ "sessionId": "gone", "path": "a.txt" }))
         .await;
+    let unknown = refusal(&unknown);
+    assert_eq!(unknown["code"], "SESSION_NOT_FOUND", "{unknown}");
     for worktree in ["ws1/bare", "ws1/missing"] {
         let (status, body) = fixture
             .read(json!({ "worktreeId": worktree, "path": "a.txt" }))
             .await;
         assert_eq!(status, 404, "{worktree} -> {body}");
-        assert_eq!(body["error"], unknown["error"], "{worktree} -> {body}");
+        assert_eq!(refusal(&body), unknown, "{worktree} -> {body}");
     }
     let (status, body) = fixture
         .read(json!({ "worktreeId": "ws1/feat", "path": "a.txt" }))
@@ -402,7 +413,7 @@ async fn a_mirror_view_phone_cannot_read_a_worktree_it_has_no_visible_session_in
         .read(json!({ "worktreeId": "ws1/feat", "path": "a.txt" }))
         .await;
     assert_eq!(status, 404, "{body}");
-    assert_eq!(body["error"], unknown["error"]);
+    assert_eq!(refusal(&body), unknown, "{body}");
     let control = fixture.control_phone();
     for worktree in ["ws1/feat", "ws1/bare"] {
         let (status, _, body) = fixture
