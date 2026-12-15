@@ -155,7 +155,9 @@ pub async fn tick(
     if settings.brief_enabled {
         morning(pool, home_session, settings, deps, now, tz).await?;
     }
-    project_windows(pool, home_session, settings, deps, now, tz).await?;
+    if let Err(error) = project_windows(pool, home_session, settings, deps, now, tz).await {
+        tracing::warn!(%error, "secretary project brief windows pass failed");
+    }
     if settings.away_enabled {
         away(pool, home_session, settings, deps, now, tz).await?;
     }

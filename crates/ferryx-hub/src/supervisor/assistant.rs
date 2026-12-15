@@ -2835,14 +2835,14 @@ mod brief_tests {
         let pool = &rig.pool;
         hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
         hold(pool, &rig.project, "dependency", "waits on the API change").await;
-        let deps = deps(pool, &rig.harness);
+        let first = deps(pool, &rig.harness);
         let settings = windows_only();
-        tick(pool, &deps, &settings, one_pm() - TimeDelta::seconds(1))
+        tick(pool, &first, &settings, one_pm() - TimeDelta::seconds(1))
             .await
             .unwrap();
         assert!(prompts(&rig.harness).is_empty(), "not before its time");
-        tick(pool, &deps, &settings, one_pm()).await.unwrap();
-        tick(pool, &deps, &settings, one_pm() + TimeDelta::seconds(30))
+        tick(pool, &first, &settings, one_pm()).await.unwrap();
+        tick(pool, &first, &settings, one_pm() + TimeDelta::seconds(30))
             .await
             .unwrap();
         let asked = prompts(&rig.harness);
@@ -3002,7 +3002,9 @@ mod brief_tests {
         let deps = deps(pool, &rig.harness);
         let settings = windows_only();
         refuse_app_lines(pool).await;
-        assert!(tick(pool, &deps, &settings, one_pm()).await.is_err());
+        // A failed window send is logged, not returned, so the rest of the pass still runs.
+        tick(pool, &deps, &settings, one_pm()).await.unwrap();
+        assert!(app_lines(pool).await.is_empty());
         assert_eq!(undelivered(pool).await, ["PR 7 could merge"]);
         // A retry inside the window sends the section it was given: no second prompt.
         allow_app_lines(pool).await;
@@ -3016,7 +3018,7 @@ mod brief_tests {
         // A send still failing when its window passes leaves the items for a later brief.
         hold(pool, &rig.project, "dependency", "waits on the API change").await;
         refuse_app_lines(pool).await;
-        assert!(tick(pool, &deps, &settings, five_pm()).await.is_err());
+        tick(pool, &deps, &settings, five_pm()).await.unwrap();
         allow_app_lines(pool).await;
         tick(pool, &deps, &settings, five_pm() + TimeDelta::minutes(2))
             .await
