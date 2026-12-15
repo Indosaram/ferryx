@@ -14139,8 +14139,7 @@ impl DaemonServer {
         &self,
         config: RemoteGatewayConfig,
     ) -> Result<(), String> {
-        self.configure_gateway_on_port(config, effective_gateway_port()?)
-            .await
+        self.configure_gateway_on_port(config, effective_gateway_port()?).await
     }
 
     async fn configure_gateway_on_port(
@@ -16274,7 +16273,12 @@ mod live_relay_apply_tests {
     /// the port that gateway binds, as a predecessor that has not exited yet does.
     async fn boot_with_held_port(
         root: &Path,
-    ) -> (StopOnDrop, tokio::net::TcpListener, std::net::TcpListener, u16) {
+    ) -> (
+        StopOnDrop,
+        tokio::net::TcpListener,
+        std::net::TcpListener,
+        u16,
+    ) {
         let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = holder.local_addr().unwrap().port();
