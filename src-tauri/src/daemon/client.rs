@@ -1120,6 +1120,7 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::ListSessions
             | DaemonRequest::ListSessionSummaries
             | DaemonRequest::DescribeLiveSessions
+            | DaemonRequest::DirectPathStatus
             | DaemonRequest::SpawnOperationStatus { .. }
             | DaemonRequest::ResourceUsage
             | DaemonRequest::TurnSources { .. }
@@ -1219,6 +1220,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::ListSessions => "listSessions",
         DaemonRequest::ListSessionSummaries => "listSessionSummaries",
         DaemonRequest::DescribeLiveSessions => "describeLiveSessions",
+        DaemonRequest::DirectPathStatus => "directPathStatus",
         DaemonRequest::DescribeSession { .. } => "describeSession",
         DaemonRequest::DiscoverAgentSession { .. } => "discoverAgentSession",
         DaemonRequest::ResetAgentState { .. } => "resetAgentState",
@@ -6507,6 +6509,25 @@ impl DaemonClient {
                 IpcErrorCode::InternalError,
                 "Unexpected daemon response",
             )),
+        }
+    }
+
+    /// This daemon's direct-path telemetry. An older daemon answers an untyped error, reported
+    /// as `DaemonUpgradeRequired` so callers can tell it from a failure.
+    pub async fn direct_path_status(
+        &self,
+    ) -> Result<crate::paired_host::direct_metrics::DirectPathStatusResponse, IpcError> {
+        match self.send_request(DaemonRequest::DirectPathStatus).await? {
+            DaemonResponse::DirectPathStatusOk { status } => Ok(status),
+            DaemonResponse::Error {
+                code: None,
+                message,
+                ..
+            } => Err(IpcError::new(IpcErrorCode::DaemonUpgradeRequired, message)),
+            DaemonResponse::Error { message, .. } => {
+                Err(IpcError::new(IpcErrorCode::InternalError, message))
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
         }
     }
 

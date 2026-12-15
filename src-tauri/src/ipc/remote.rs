@@ -180,6 +180,10 @@ pub struct RemoteGatewayStatusResponse {
     /// Origins a paired device may dial without the relay, as the gateway publishes them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route_hints: Vec<crate::paired_host::inventory::PublishedOrigin>,
+    /// Direct-path telemetry of the process that runs the direct paths (the daemon, or this
+    /// process when it owns the gateway). Empty against a daemon that predates it.
+    #[serde(default)]
+    pub direct_path: crate::paired_host::direct_metrics::DirectPathStatusResponse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +293,10 @@ pub async fn cmd_remote_status(
                 pairing_window: status.pairing_window.unwrap_or_default(),
                 machine_attach_pubkey,
                 route_hints: status.published_origins,
+                direct_path: client.direct_path_status().await.unwrap_or_else(|error| {
+                    tracing::debug!(error = %error.message, "direct-path status unavailable");
+                    Default::default()
+                }),
             })
         }
         RemoteGatewayManagerInner::State {
@@ -342,6 +350,7 @@ pub async fn cmd_remote_status(
                 insecure_modes: local_insecure,
                 machine_attach_pubkey,
                 route_hints: state.published_origins.read().clone(),
+                direct_path: crate::paired_host::direct_metrics::GLOBAL_DIRECT_METRICS.snapshot(),
             })
         }
     }

@@ -9368,6 +9368,9 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::Ping) => DaemonResponse::Pong,
+                Ok(DaemonRequest::DirectPathStatus) => DaemonResponse::DirectPathStatusOk {
+                    status: crate::paired_host::direct_metrics::GLOBAL_DIRECT_METRICS.snapshot(),
+                },
                 Ok(DaemonRequest::ResourceUsage) => {
                     let probes = self.resource_probes();
                     let sampler = Arc::clone(&self.resource_sampler);

@@ -10,6 +10,9 @@ usage() {
 usage: scripts/build-remote.sh <slug> -- <command...>
   <slug>    short name for this run, used in the log path (lowercase, - only)
   command   executed on the picked host, via that host's transport
+env (passed to scripts/pick-build-host.sh):
+  FERRYX_BUILD_OS=linux|darwin|windows   pick only a host running that OS
+  FERRYX_BUILD_NO_CLOUD=1                never fall back to a cloud sandbox
 exit: remote status; 2 usage, 3 no idle host, 4 no roster, 5 claim not ours, 1 untrusted status
 MSG
   exit 2
@@ -29,6 +32,7 @@ PICK=$HERE/pick-build-host.sh
 # moment the picker exits. The picker has always honoured this variable.
 owner=$$
 export FERRYX_BUILD_OWNER_PID=$owner
+# FERRYX_BUILD_OS / FERRYX_BUILD_NO_CLOUD reach the picker through the inherited environment.
 host=$("$PICK")
 rc=$?
 case "$rc" in

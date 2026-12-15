@@ -5,6 +5,7 @@ pub mod direct;
 pub mod direct_autotrust;
 pub mod direct_client;
 pub mod direct_connect;
+pub mod direct_metrics;
 pub mod direct_route;
 pub mod direct_trust;
 pub mod direct_wire;
