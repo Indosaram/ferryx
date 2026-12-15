@@ -79,7 +79,7 @@ export function SidebarWorktreeRow({
             : "bg-transparent hover:bg-chat-row-hover"
           : live.active
             ? "bg-worktree-sidebar-accent text-foreground"
-            : "bg-transparent hover:bg-white/[0.04]",
+            : "bg-transparent hover:bg-worktree-sidebar-accent/60",
       )}
     >
       {live.active ? (
@@ -123,7 +123,7 @@ export function SidebarWorktreeRow({
             data-testid="worktree-lifecycle-badge"
             className={cn(
               "shrink-0 rounded border border-border/60 px-1 py-0.25 uppercase tracking-wide text-muted-foreground",
-              touch ? "text-[10px]" : "text-[9px]",
+              touch ? "text-xs" : "text-[10px]",
             )}
           >
             {hiddenLifecycle}
@@ -246,7 +246,7 @@ export function SidebarWorktreesEmpty({
           onClick={onCreateWorktree}
           className={cn(
             "shrink-0 rounded text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-            touch ? "min-h-11 px-3 text-sm hover:bg-chat-row-hover" : "px-1.5 py-0.5 text-[11px] hover:bg-white/[0.06]",
+            touch ? "min-h-11 px-3 text-sm hover:bg-chat-row-hover" : "px-1.5 py-0.5 text-[11px] hover:bg-worktree-sidebar-accent/60",
           )}
         >
           Add worktree

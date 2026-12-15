@@ -182,7 +182,7 @@ export function SidebarView({
               {inboxCount > 0 ? (
                 <span
                   data-testid="inbox-badge"
-                  className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-status-warning px-1 text-[9px] font-semibold leading-none text-black"
+                  className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-status-warning px-1 text-[10px] font-semibold leading-none text-background"
                 >
                   {inboxCount > 9 ? "9+" : inboxCount}
                 </span>
@@ -192,7 +192,7 @@ export function SidebarView({
         </div>
       ) : null}
 
-      {supervisor && actions.onViewChange ? <SidebarViewTabs view={activeView} onViewChange={actions.onViewChange} /> : null}
+      {supervisor && actions.onViewChange ? <SidebarViewTabs view={activeView} onViewChange={actions.onViewChange} padTop={!showTitlebar} /> : null}
 
       {/* Kept mounted while Worktrees shows, so switching back is instant: no reload, no "Loading" flash. */}
       {supervisor ? (
