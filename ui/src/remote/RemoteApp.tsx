@@ -55,6 +55,7 @@ import { MobileSessionSwitcherSheet } from "./chat/MobileSessionSwitcherSheet";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
 import { MobileSheet } from "./chat/MobileSheet";
 import { RemoteWorktreeDeleteSheet, WORKTREES_ROUTE, type WorktreeDeleteTarget, type WorktreeResponse } from "./RemoteWorktreeDeleteSheet";
+import { RemoteFileViewerSheet, WORKTREE_FILE_READ_ROUTE, type FileViewerTarget } from "./RemoteFileViewerSheet";
 import type { RemoteSidebarTarget } from "./RemoteSidebar";
 import { PhoneAlertsSettings } from "../components/settings/NotificationsSection";
 import { useApplyAppearanceSettings } from "../lib/appearanceSettings";
@@ -7184,6 +7185,18 @@ export const RemoteHostConnection: React.FC<{
     }
   }, [accountDiscovery.machines, activeMachineId, isAccountMode, model.context.workspaceId, newWorktreeBusy, newWorktreeName, newWorktreeTarget, phoneHome, phoneNav, selectContext, token, worktreeRequest]);
 
+  /* Chat file links open the read-only viewer, read under the chat's own session root. */
+  const [fileViewerTarget, setFileViewerTarget] = useState<FileViewerTarget | null>(null);
+  const openChatFile = useCallback((path: string, line?: number) => {
+    if (!effectiveSessionId) return;
+    setFileViewerTarget({ sessionId: effectiveSessionId, path, ...(line ? { line } : {}) });
+  }, [effectiveSessionId]);
+  const closeFileViewer = useCallback(() => setFileViewerTarget(null), []);
+  const readWorktreeFile = useCallback(
+    (body: string) => worktreeRequest(activeMachineId, WORKTREE_FILE_READ_ROUTE, { method: "POST", body }),
+    [activeMachineId, worktreeRequest],
+  );
+
   /* Phone worktree delete: the row's Delete opens the confirm sheet; success refetches the list. */
   const [deleteWorktreeTarget, setDeleteWorktreeTarget] = useState<WorktreeDeleteTarget | null>(null);
   const openDeleteWorktree = useCallback(({ machineId, node }: RemoteSidebarTarget) => {
@@ -8608,6 +8621,7 @@ export const RemoteHostConnection: React.FC<{
                 onStopExecution={() => void stopChatExecution()}
                 onInterrupt={() => void stopChatExecution()}
                 onOpenTerminal={() => setViewMode("terminal")}
+                onOpenFile={openChatFile}
                 continuationOffers={continuationAffordance?.modes}
                 onContinueInNewPane={continuationAffordance ? continueInNewPane : undefined}
                 continuationHeld={
@@ -8944,6 +8958,13 @@ export const RemoteHostConnection: React.FC<{
         onClose={() => setDeleteWorktreeTarget(null)}
         onDeleted={onWorktreeDeleted}
         onListStale={() => setSidebarRefreshKey((key) => key + 1)}
+      />
+
+      <RemoteFileViewerSheet
+        target={fileViewerTarget}
+        send={readWorktreeFile}
+        onClose={closeFileViewer}
+        edgeSwipe={edgeSwipeHost}
       />
 
       {isAccountMode ? (
