@@ -1824,10 +1824,8 @@ mod tests {
     ) -> ferryx_hub::supervisor::panel_contract::FleetSession {
         let entry = ferryx_hub::fleet::InventoryEntry {
             host_id: "machine:mac-b".into(),
-            sessions: vec![
-                json!({"sessionId": id, "title": id, "cwd": cwd,
-                "agent": "claude", "state": "working", "branch": "feat/x"}),
-            ],
+            sessions: vec![json!({"sessionId": id, "title": id, "cwd": cwd,
+                "agent": "claude", "state": "working", "branch": "feat/x"})],
             error: None,
             stale,
         };
@@ -1875,7 +1873,9 @@ mod tests {
         ));
         let mut fleet = picture_fleet(&state).await;
         assert!(
-            fleet.iter().all(|session| session.host_id != "machine:mac-b"),
+            fleet
+                .iter()
+                .all(|session| session.host_id != "machine:mac-b"),
             "no watcher, no paired row: {fleet:?}"
         );
         fleet.extend([

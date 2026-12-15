@@ -372,8 +372,21 @@ const DONE_KO: [&str; 5] = ["해결됐", "해결 됐", "해결했", "해결 했"
 /// Words that negate a sentence, so it closes nothing (`R3 is not done`, `R3 무시하지 마`).
 /// English words match whole words; `not needed` is a dismiss phrase, not a negation.
 const NEGATION_EN: [&str; 15] = [
-    "not", "no", "never", "don't", "dont", "doesn't", "isn't", "isnt", "aren't", "wasn't",
-    "won't", "can't", "cannot", "shouldn't", "haven't",
+    "not",
+    "no",
+    "never",
+    "don't",
+    "dont",
+    "doesn't",
+    "isn't",
+    "isnt",
+    "aren't",
+    "wasn't",
+    "won't",
+    "can't",
+    "cannot",
+    "shouldn't",
+    "haven't",
 ];
 /// Korean negations matched anywhere in the sentence.
 const NEGATION_KO: [&str; 6] = ["않", "지 마", "지마", "지 말", "지말", "아니"];
@@ -383,15 +396,25 @@ const NEGATION_KO_WORDS: [&str; 7] = ["안", "못", "마", "마라", "마요", "
 const NEGATED_KO_VERBS: [&str; 5] = ["됐", "돼", "되", "끝", "해"];
 /// An English sentence that starts with one of these asks (`is R3 done`).
 const QUESTION_EN: [&str; 22] = [
-    "is", "are", "was", "were", "did", "does", "do", "has", "have", "had", "how", "what",
-    "why", "when", "where", "which", "who", "can", "could", "should", "will", "would",
+    "is", "are", "was", "were", "did", "does", "do", "has", "have", "had", "how", "what", "why",
+    "when", "where", "which", "who", "can", "could", "should", "will", "would",
 ];
 /// Korean question words matched anywhere (`R3 어떻게 됐어`).
 const QUESTION_KO: [&str; 10] = [
-    "어떻게", "어때", "왜", "언제", "어디", "뭐", "무슨", "누가", "얼마", "혹시",
+    "어떻게",
+    "어때",
+    "왜",
+    "언제",
+    "어디",
+    "뭐",
+    "무슨",
+    "누가",
+    "얼마",
+    "혹시",
 ];
 /// Korean interrogative endings of a sentence's last word (`R3 끝났나`, `해결됐니`).
-const QUESTION_KO_ENDINGS: [&str; 9] = ["나", "니", "냐", "까", "나요", "까요", "는지", "지요", "죠"];
+const QUESTION_KO_ENDINGS: [&str; 9] =
+    ["나", "니", "냐", "까", "나요", "까요", "는지", "지요", "죠"];
 
 /// Record changes a wake reply asked for, parsed and shape-checked; [`apply`] validates them
 /// against the store.
@@ -764,12 +787,17 @@ fn asks(lower: &str) -> bool {
         return true;
     }
     let mut words = sentence.split_whitespace().map(trim_word);
-    if words.next().is_some_and(|first| QUESTION_EN.contains(&first)) {
+    if words
+        .next()
+        .is_some_and(|first| QUESTION_EN.contains(&first))
+    {
         return true;
     }
     QUESTION_KO.iter().any(|word| sentence.contains(word))
         || words.next_back().is_some_and(|last| {
-            QUESTION_KO_ENDINGS.iter().any(|ending| last.ends_with(ending))
+            QUESTION_KO_ENDINGS
+                .iter()
+                .any(|ending| last.ends_with(ending))
         })
 }
 

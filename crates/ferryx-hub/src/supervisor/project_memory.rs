@@ -148,7 +148,10 @@ pub async fn session_project_picture(
         return Ok(None);
     }
     let mut lines = vec![
-        format!("{} {SESSION_PICTURE_SOURCE}", project_record::PICTURE_HEADER),
+        format!(
+            "{} {SESSION_PICTURE_SOURCE}",
+            project_record::PICTURE_HEADER
+        ),
         header.to_owned(),
     ];
     lines.extend(entries.into_iter().map(str::to_owned));

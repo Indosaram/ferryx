@@ -1703,7 +1703,12 @@ mod loop_tests {
         assert_eq!(wake_prompts(&rig.harness).len(), 1);
 
         rig.fleet.set(vec![session("waiting", "task", None)]);
-        let woken = rig.assistant.tick(at(1, 10)).await.unwrap().expect("a wake");
+        let woken = rig
+            .assistant
+            .tick(at(1, 10))
+            .await
+            .unwrap()
+            .expect("a wake");
         for minute in 11..=20 {
             assert_eq!(rig.assistant.tick(at(1, minute)).await.unwrap(), None);
         }
@@ -1772,7 +1777,11 @@ mod loop_tests {
         let rig = rig("assistant-paused").await;
         crate::control::set_paused(&rig.pool, true).await.unwrap();
         for minute in 0..5 {
-            let state = if minute % 2 == 0 { "blocked" } else { "working" };
+            let state = if minute % 2 == 0 {
+                "blocked"
+            } else {
+                "working"
+            };
             rig.fleet.set(vec![session(state, "task", None)]);
             assert_eq!(rig.assistant.tick(at(1, minute)).await.unwrap(), None);
         }
@@ -1845,19 +1854,38 @@ mod loop_tests {
             quiet
                 .fleet
                 .set(vec![session("working", "task", Some(at(14, 0)))]);
-            quiet.assistant.tick(at(15, 0)).await.unwrap().expect("a first wake");
+            quiet
+                .assistant
+                .tick(at(15, 0))
+                .await
+                .unwrap()
+                .expect("a first wake");
             // Hours of a session ageing in its state wake nothing, however long the wait.
             idle_ticks(&quiet, at(15, 0), at(18, 59)).await;
             quiet
                 .fleet
                 .set(vec![session("blocked", "task", Some(at(18, 59)))]);
-            quiet.assistant.tick(at(18, 59)).await.unwrap().expect("a change");
-            assert_eq!(last_cause(&quiet).await, Cause::Change, "239 minutes is no recheck");
+            quiet
+                .assistant
+                .tick(at(18, 59))
+                .await
+                .unwrap()
+                .expect("a change");
+            assert_eq!(
+                last_cause(&quiet).await,
+                Cause::Change,
+                "239 minutes is no recheck"
+            );
             idle_ticks(&quiet, at(18, 59), at(22, 59)).await;
             quiet
                 .fleet
                 .set(vec![session("working", "task", Some(at(22, 59)))]);
-            quiet.assistant.tick(at(22, 59)).await.unwrap().expect("a change");
+            quiet
+                .assistant
+                .tick(at(22, 59))
+                .await
+                .unwrap()
+                .expect("a change");
             assert_eq!(last_cause(&quiet).await, Cause::Recheck, "240 minutes is");
             assert_eq!(wake_prompts(&quiet.harness).len(), 3);
 
@@ -1866,18 +1894,33 @@ mod loop_tests {
             active
                 .fleet
                 .set(vec![session("working", "task", Some(at(0, 0)))]);
-            active.assistant.tick(at(1, 0)).await.unwrap().expect("a first wake");
+            active
+                .assistant
+                .tick(at(1, 0))
+                .await
+                .unwrap()
+                .expect("a first wake");
             idle_ticks(&active, at(1, 0), at(1, 59)).await;
             active
                 .fleet
                 .set(vec![session("blocked", "task", Some(at(1, 59)))]);
-            active.assistant.tick(at(1, 59)).await.unwrap().expect("a change");
+            active
+                .assistant
+                .tick(at(1, 59))
+                .await
+                .unwrap()
+                .expect("a change");
             assert_eq!(last_cause(&active).await, Cause::Change);
             idle_ticks(&active, at(1, 59), at(2, 59)).await;
             active
                 .fleet
                 .set(vec![session("working", "task", Some(at(2, 59)))]);
-            active.assistant.tick(at(2, 59)).await.unwrap().expect("a change");
+            active
+                .assistant
+                .tick(at(2, 59))
+                .await
+                .unwrap()
+                .expect("a change");
             assert_eq!(last_cause(&active).await, Cause::Recheck);
             assert_eq!(wake_prompts(&active.harness).len(), 3);
         })
@@ -1903,7 +1946,11 @@ mod loop_tests {
         )
         .await
         .unwrap();
-        rig.assistant.tick(at(1, 0)).await.unwrap().expect("a first wake");
+        rig.assistant
+            .tick(at(1, 0))
+            .await
+            .unwrap()
+            .expect("a first wake");
         assert_eq!(rig.assistant.tick(at(1, 29)).await.unwrap(), None);
         let due = rig.assistant.tick(at(1, 30)).await.unwrap();
         assert!(due.is_some());
@@ -1921,7 +1968,12 @@ mod loop_tests {
         assert_eq!((last.id, last.outcome), (first, Some(Outcome::Failed)));
         assert_eq!(last.next_retry_at, Some(at(1, 5)));
         assert_eq!(rig.assistant.tick(at(1, 4)).await.unwrap(), None);
-        let second = rig.assistant.tick(at(1, 5)).await.unwrap().expect("a retry");
+        let second = rig
+            .assistant
+            .tick(at(1, 5))
+            .await
+            .unwrap()
+            .expect("a retry");
         let last = last_wake(&rig.pool, &rig.project).await.unwrap().unwrap();
         assert_eq!((last.id, last.outcome), (second, Some(Outcome::Failed)));
         assert_eq!(last.next_retry_at, Some(at(1, 15)), "then 10 minutes");
@@ -1982,7 +2034,13 @@ mod loop_tests {
             .unwrap();
         let outcome = rig
             .assistant
-            .settle(first, &rig.project, None, &seen_with("first note"), at(1, 0))
+            .settle(
+                first,
+                &rig.project,
+                None,
+                &seen_with("first note"),
+                at(1, 0),
+            )
             .await
             .unwrap();
         assert_eq!(outcome, Outcome::Brief);
@@ -2002,7 +2060,11 @@ mod loop_tests {
             )
             .await
             .unwrap();
-        assert_eq!(outcome, Outcome::Silent, "the same text is not delivered again");
+        assert_eq!(
+            outcome,
+            Outcome::Silent,
+            "the same text is not delivered again"
+        );
         let notes: Vec<String> =
             sqlx::query_scalar("SELECT text FROM supervisor_project_record ORDER BY id")
                 .fetch_all(&rig.pool)
@@ -2049,9 +2111,17 @@ mod loop_tests {
         .execute(&rig.pool)
         .await
         .unwrap();
-        let second = rig.assistant.tick(at(1, 5)).await.unwrap().expect("a retry");
+        let second = rig
+            .assistant
+            .tick(at(1, 5))
+            .await
+            .unwrap()
+            .expect("a retry");
         let last = last_wake(&rig.pool, &rig.project).await.unwrap().unwrap();
-        assert_eq!((last.id, last.finished_at, last.next_retry_at), (second, None, None));
+        assert_eq!(
+            (last.id, last.finished_at, last.next_retry_at),
+            (second, None, None)
+        );
         for minute in 6..=9 {
             assert_eq!(rig.assistant.tick(at(1, minute)).await.unwrap(), None);
         }
@@ -2059,7 +2129,12 @@ mod loop_tests {
             .execute(&rig.pool)
             .await
             .unwrap();
-        let third = rig.assistant.tick(at(1, 10)).await.unwrap().expect("a retry");
+        let third = rig
+            .assistant
+            .tick(at(1, 10))
+            .await
+            .unwrap()
+            .expect("a retry");
         let last = last_wake(&rig.pool, &rig.project).await.unwrap().unwrap();
         assert_eq!(last.id, third);
         assert!(last.finished_at.is_some());
@@ -2128,15 +2203,14 @@ mod loop_tests {
     async fn an_assistant_turn_cannot_act_on_a_session() {
         let pool = owner_pool().await;
         let runtime = SupervisorRuntime::of_test_thread();
-        let request = |scope: ConversationScope, turn: Option<u64>, call: WorkToolCall| {
-            WorkToolRequest {
+        let request =
+            |scope: ConversationScope, turn: Option<u64>, call: WorkToolCall| WorkToolRequest {
                 request_id: "req".into(),
                 scope,
                 turn,
                 engine_corrects: false,
                 call,
-            }
-        };
+            };
         let session_ref = SessionRef::new("host-a", "s1");
         let acting = [
             WorkToolCall::SendToSession {
@@ -2199,7 +2273,11 @@ mod loop_tests {
         assert_eq!(changed_lines(Some("a\nb"), "a\nc"), "+ c\n- b");
         let long: Vec<String> = (0..2_000).map(|n| format!("line {n}")).collect();
         let changed = changed_lines(Some(""), &long.join("\n"));
-        assert!(changed.chars().count() <= MAX_CHANGE_CHARS, "{}", changed.len());
+        assert!(
+            changed.chars().count() <= MAX_CHANGE_CHARS,
+            "{}",
+            changed.len()
+        );
         assert!(changed.ends_with(" more lines)"), "{changed}");
         assert!(changed.starts_with("+ line 0\n+ line 1\n"));
     }
