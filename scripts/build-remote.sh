@@ -3,6 +3,7 @@ set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib/build-host-claims.sh" || { echo "build-remote: claim library missing: $HERE/lib/build-host-claims.sh" >&2; exit 2; }
+prune_target=$(cat "$HERE/lib/prune-shared-target.sh") || { echo "build-remote: target pruning missing: $HERE/lib/prune-shared-target.sh" >&2; exit 2; }
 
 usage() {
   cat >&2 <<'MSG'
@@ -118,6 +119,8 @@ fx_claim_owned_by "$claim" "$owner" || {
 
 quoted=$(fx_quote_argv "$@")
 echo "build-remote: $host ($transport) <- $quoted" >&2
+quoted="$prune_target
+$quoted"
 # What every shell transport runs on the host: the command under this claim's heartbeat.
 run=$(fx_remote_run_script "$claim" "$quoted")
 

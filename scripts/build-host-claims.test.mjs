@@ -521,6 +521,7 @@ function remoteSandbox(t, mode) {
   mkdirSync(join(scripts, "lib"), { recursive: true });
   mkdirSync(bin, { recursive: true });
   copyFileSync(LIB, join(scripts, "lib", "build-host-claims.sh"));
+  writeFileSync(join(scripts, "lib", "prune-shared-target.sh"), "");
   copyFileSync(join(SCRIPTS, "build-remote.sh"), join(scripts, "build-remote.sh"));
   chmodSync(join(scripts, "build-remote.sh"), 0o755);
   writeFileSync(join(scripts, "pick-build-host.sh"), [
@@ -627,6 +628,8 @@ function liveRemote(t) {
   const runs = join(root, "runs"), mark = join(root, "mark"), real = join(root, "real");
   for (const d of [join(scripts, "lib"), join(real, "lib"), bin, runs, mark, dir]) mkdirSync(d, { recursive: true });
   for (const d of [scripts, real]) copyFileSync(LIB, join(d, "lib", "build-host-claims.sh"));
+  // The stub ssh runs the command on this machine: a real prune would empty its shared target.
+  writeFileSync(join(scripts, "lib", "prune-shared-target.sh"), "");
   copyFileSync(join(SCRIPTS, "build-remote.sh"), join(scripts, "build-remote.sh"));
   copyFileSync(join(SCRIPTS, "pick-build-host.sh"), join(real, "pick-build-host.sh"));
   writeFileSync(join(scripts, "pick-build-host.sh"), [
