@@ -609,7 +609,9 @@ async fn recover_keeper_session(
         .await
         .unwrap()
         .expect("the keeper spawns the shell");
-    service.terminal_service.pump_keeper_output(&id, output, false);
+    service
+        .terminal_service
+        .pump_keeper_output(&id, output, false);
     let session = crate::remote::machine_protocol::Session {
         title: None,
         agent_type: None,
