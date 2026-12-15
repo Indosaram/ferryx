@@ -2,7 +2,8 @@
 
 > Status: the direct path with manual pins ships in v2026.10.11.1. Moving live relay
 > streams onto a direct route when it comes up, account-attested auto-trust, and the
-> Direct/Relay route chip in the machine list are on `main` and not released yet.
+> Direct/Relay route chip in the machine list ship in v2026.1107.2 and later (including
+> v2026.1213.1 and v2026.1216.1), as does pinning the account public key at enrollment.
 > Verification: unit and integration tests only (see the table below). An end-to-end
 > direct connection between two real machines has not been measured.
 > The QUIC offer v2 (LAN, NAT and IPv6 candidates), NAT classification, the WebRTC path for
@@ -267,7 +268,10 @@ failure.
 | `FERRYX_DIRECT_AUTO_TRUST` | either machine | `0`: no account-attested pinning (above) |
 | `ferryx.remote.directPath` | web client storage | `0`: the account connection stays on the relay |
 
-Each is read at use time. The capability changes reach a client at its next capabilities read.
+Each is read at use time. `FERRYX_DIRECT_OFFER_V2` and `FERRYX_DIRECT_WEBRTC` turn off on `0`
+after trimming whitespace; `FERRYX_DIRECT_AUTO_TRUST` on `0`, `false`, `off` or `no` (trimmed);
+`ferryx.remote.directPath` on exactly `"0"`. The capability changes reach a client at its next
+capabilities read.
 
 ## Network requirements and defaults
 

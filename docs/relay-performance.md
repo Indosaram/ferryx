@@ -30,13 +30,16 @@ status line and headers are complete, and passes the body on as it arrives.
 A response streams when all of these hold:
 
 - `FERRYX_RELAY_STREAM_HTTP` is not `0` on the relay (read per request, `stream_http_enabled`).
-- The request is not an outcome-unknown mutation (`outcome_unknown_mutation`). Those keep their
-  all-or-nothing answer, including the "outcome unknown" reply when the relay loses the host's
-  answer after forwarding. They are `POST`s to:
+- The request is not an outcome-unknown mutation. `outcome_unknown_mutation`
+  (`src-tauri/src/remote/relay_server.rs:328`) is the single source of truth for this set; the
+  list below mirrors it as of this writing. Those requests keep their all-or-nothing answer,
+  including the "outcome unknown" reply when the relay loses the host's answer after
+  forwarding. They are `POST`s to (query string ignored):
   - `/api/v1/reference-chat/<id>/{submit,stop,answer,control}` (`reference_chat_mutation`);
   - `/api/v1/agent-control/sessions/<id>/{send,answer,stop,scheduled-send}`,
-    `/api/v1/agent-control/inbox/<id>/answer` and `/api/v1/worktrees/{commit,push,land}`
-    (`agent_control_mutation`).
+    `/api/v1/agent-control/inbox/<id>/answer`, `/api/v1/worktrees/{commit,push,land}`,
+    `/api/v1/github/pr/{create,merge}`, `/api/v1/sessions/<id>/stop` and
+    `/api/v1/supervisor/decisions/<id>/answer` (`agent_control_mutation`).
 - The body is still arriving when the head is complete. A response that arrived whole with its
   head is returned buffered.
 - The body is framed by `Content-Length` above `STREAM_MIN_BODY` (64 KiB), by chunked transfer
@@ -184,8 +187,18 @@ it.
 
 ## Kill switches and settings
 
-All switches are read at use time; none needs a rebuild. A value of exactly `0` turns the
-feature off; any other value or no value leaves it on.
+All switches are read at use time; none needs a rebuild. Any other value, or no value, leaves
+the feature on. What turns it off differs:
+
+- `FERRYX_RELAY_STREAM_HTTP`, `FERRYX_RELAY_WS_SPLICE` (`src-tauri/src/remote/relay_server.rs`,
+  `stream_http_enabled`, `ws_splice_enabled`), `FERRYX_DIRECT_OFFER_V2`
+  (`src-tauri/src/paired_host/direct_wire.rs`, `offer_v2_enabled`) and `FERRYX_DIRECT_WEBRTC`
+  (`src-tauri/src/remote/webrtc_direct.rs`, `webrtc_direct_enabled`): `0` after trimming
+  surrounding whitespace, so ` 0 ` also counts.
+- `FERRYX_RELAY_WS_BRIDGE` (`src-tauri/src/remote/relay_client.rs`, `ws_bridge_enabled`): exactly
+  `0`, no trimming.
+- `ferryx.remote.directPath` (`ui/src/lib/directPathUpgrade.ts`, `isDirectPathEnabled`): exactly
+  the string `"0"`.
 
 | Name | Set on | Effect | Read |
 |---|---|---|---|
