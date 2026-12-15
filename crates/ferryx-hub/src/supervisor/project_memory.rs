@@ -165,7 +165,13 @@ pub async fn project_picture(
 
 fn picture_session_line(session: &FleetSession) -> String {
     let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let or_dash = |text: String| if text.is_empty() { "-".to_owned() } else { text };
+    let or_dash = |text: String| {
+        if text.is_empty() {
+            "-".to_owned()
+        } else {
+            text
+        }
+    };
     format!(
         "- {} | {} | {} | {} | branch {}",
         or_dash(one_line(&session.host_label)),

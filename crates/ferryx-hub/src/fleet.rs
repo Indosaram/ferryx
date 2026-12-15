@@ -678,10 +678,7 @@ mod tests {
             .iter()
             .map(|session| (session.host_id.as_str(), session.stale))
             .collect();
-        assert_eq!(
-            stale,
-            [("fresh", false), ("garbled", true), ("old", true)]
-        );
+        assert_eq!(stale, [("fresh", false), ("garbled", true), ("old", true)]);
     }
 
     #[tokio::test]

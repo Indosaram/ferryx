@@ -833,7 +833,11 @@ impl MhcSupervisor {
     /// Installs the fleet an owner message's Project picture reads its live sessions from.
     /// Without one the picture lists no sessions.
     pub fn set_fleet(&self, fleet: Arc<dyn FleetSource>) {
-        *self.inner.fleet.write().unwrap_or_else(PoisonError::into_inner) = Some(fleet);
+        *self
+            .inner
+            .fleet
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(fleet);
     }
 
     /// Why the lead must stay awake now, or `None` when nothing is outstanding. Reads only.
@@ -1026,7 +1030,8 @@ impl MhcSupervisor {
         else {
             return message.to_owned();
         };
-        let remembered = crate::supervisor::owner_memory::conversation_message(&pool, message).await;
+        let remembered =
+            crate::supervisor::owner_memory::conversation_message(&pool, message).await;
         let pictures = self.project_pictures(&pool, message).await;
         if pictures.is_empty() {
             return remembered;

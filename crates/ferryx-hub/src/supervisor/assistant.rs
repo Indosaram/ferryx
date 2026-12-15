@@ -779,9 +779,16 @@ mod tests {
     }
 
     /// One wake of `project` at `now` whose reply is `reply`, delivered without a home session.
-    async fn wake_with(pool: &SqlitePool, project: &str, reply: &str, now: DateTime<Utc>) -> Outcome {
+    async fn wake_with(
+        pool: &SqlitePool,
+        project: &str,
+        reply: &str,
+        now: DateTime<Utc>,
+    ) -> Outcome {
         let wake = begin(pool, project, now).await;
-        deliver(pool, wake, project, reply, now, None).await.unwrap()
+        deliver(pool, wake, project, reply, now, None)
+            .await
+            .unwrap()
     }
 
     #[test]
@@ -795,13 +802,22 @@ mod tests {
             found,
             [
                 ("note", "Looked at x.".to_owned()),
-                ("blocker", "session:mac/s1 waits for input\n  since 10:00".to_owned()),
+                (
+                    "blocker",
+                    "session:mac/s1 waits for input\n  since 10:00".to_owned()
+                ),
                 ("risk", "disk\n[fyi] joins the risk".to_owned()),
                 ("dependency", "needs pr:Ex/X#0012.".to_owned()),
             ]
         );
-        assert_eq!(evidence_in("needs pr:Ex/X#0012."), Some("pr:ex/x#12".into()));
-        assert_eq!(evidence_in("(session:Mac/s1)"), Some("session:mac/s1".into()));
+        assert_eq!(
+            evidence_in("needs pr:Ex/X#0012."),
+            Some("pr:ex/x#12".into())
+        );
+        assert_eq!(
+            evidence_in("(session:Mac/s1)"),
+            Some("session:mac/s1".into())
+        );
         assert_eq!(evidence_in("on branch:x/main only"), None);
         assert!(findings("  \n").is_empty());
     }
@@ -811,7 +827,10 @@ mod tests {
         let (pool, _, project) = fixture().await;
         let now = at(3, 0);
         let reply = "[blocker] session:mac/s1 is waiting for input\nsince 11:40\n[opportunity] PR 7 could merge";
-        assert_eq!(wake_with(&pool, &project, reply, now).await, Outcome::Interrupt);
+        assert_eq!(
+            wake_with(&pool, &project, reply, now).await,
+            Outcome::Interrupt
+        );
         let rows = transcript(&pool).await;
         assert_eq!(
             rows,
@@ -865,13 +884,16 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(queued, [reply], "the owner's reply is never dropped as foreign prose");
-        let claims: Vec<String> = sqlx::query_scalar(
-            "SELECT job_id FROM secretary_occurrences ORDER BY job_id",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
+        assert_eq!(
+            queued,
+            [reply],
+            "the owner's reply is never dropped as foreign prose"
+        );
+        let claims: Vec<String> =
+            sqlx::query_scalar("SELECT job_id FROM secretary_occurrences ORDER BY job_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
         assert_eq!(claims.len(), 2);
         assert!(claims.iter().all(|job| job.starts_with("assistant-")));
         assert!(brief_items(&pool).await.is_empty());
@@ -927,9 +949,15 @@ mod tests {
         )
         .await
         .unwrap();
-        project_record::close(&pool, &project, id, project_record::CloseReason::Declined, at(2, 0))
-            .await
-            .unwrap();
+        project_record::close(
+            &pool,
+            &project,
+            id,
+            project_record::CloseReason::Declined,
+            at(2, 0),
+        )
+        .await
+        .unwrap();
         let reply = "[blocker] Checks on pr:Example/X#12 still fail.";
         let outcome = wake_with(&pool, &project, reply, at(3, 0)).await;
         assert_eq!(outcome, Outcome::Silent);

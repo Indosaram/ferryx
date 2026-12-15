@@ -677,7 +677,8 @@ async fn run(
                 pool,
                 &owner.text,
                 &turn_message(&owner.text, mentions),
-                chrono::DateTime::from_timestamp_millis((ctx.now)()).unwrap_or_else(chrono::Utc::now),
+                chrono::DateTime::from_timestamp_millis((ctx.now)())
+                    .unwrap_or_else(chrono::Utc::now),
             )
             .await;
             let answer = ctx

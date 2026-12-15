@@ -788,8 +788,7 @@ async fn picture_fleet(
     pool: &ferryx_hub::goals::SqlitePool,
 ) -> Vec<ferryx_hub::supervisor::panel_contract::FleetSession> {
     let mut sessions = super::local_fleet_sessions(state).await;
-    match ferryx_hub::fleet::cached_sessions(pool, PICTURE_FLEET_FRESH_MS, super::unix_ms()).await
-    {
+    match ferryx_hub::fleet::cached_sessions(pool, PICTURE_FLEET_FRESH_MS, super::unix_ms()).await {
         Ok(cached) => sessions.extend(
             cached
                 .into_iter()
@@ -1782,15 +1781,22 @@ mod tests {
         pool
     }
 
-    fn picture_session(id: &str, cwd: &Path, stale: bool) -> ferryx_hub::supervisor::panel_contract::FleetSession {
+    fn picture_session(
+        id: &str,
+        cwd: &Path,
+        stale: bool,
+    ) -> ferryx_hub::supervisor::panel_contract::FleetSession {
         let entry = ferryx_hub::fleet::InventoryEntry {
             host_id: "machine:mac-b".into(),
-            sessions: vec![json!({"sessionId": id, "title": id, "cwd": cwd.to_string_lossy(),
-                "agent": "claude", "state": "working", "branch": "feat/x"})],
+            sessions: vec![
+                json!({"sessionId": id, "title": id, "cwd": cwd.to_string_lossy(),
+                "agent": "claude", "state": "working", "branch": "feat/x"}),
+            ],
             error: None,
             stale,
         };
-        let labels = std::collections::HashMap::from([("machine:mac-b".to_owned(), "mac-b".to_owned())]);
+        let labels =
+            std::collections::HashMap::from([("machine:mac-b".to_owned(), "mac-b".to_owned())]);
         ferryx_hub::fleet::merge_sessions(&labels, &[entry], 1).remove(0)
     }
 
@@ -1807,10 +1813,19 @@ mod tests {
         let parked = memory_block_on(&pool, dir.clone(), None)
             .await
             .expect("a record entry and no switch row serve the picture");
-        assert!(parked.starts_with(ferryx_hub::supervisor::project_memory::PICTURE_TITLE), "{parked}");
+        assert!(
+            parked.starts_with(ferryx_hub::supervisor::project_memory::PICTURE_TITLE),
+            "{parked}"
+        );
         assert!(parked.contains("] CI is red on main"), "{parked}");
-        assert!(!parked.contains("<owner-notes>"), "the owner-notes switch is off: {parked}");
-        assert!(!parked.contains("Other agent sessions"), "parked: record only: {parked}");
+        assert!(
+            !parked.contains("<owner-notes>"),
+            "the owner-notes switch is off: {parked}"
+        );
+        assert!(
+            !parked.contains("Other agent sessions"),
+            "parked: record only: {parked}"
+        );
 
         let state = std::sync::Arc::new(RemoteGatewayState::new(
             std::sync::Arc::new(crate::terminal::TerminalService::default()),
@@ -1835,7 +1850,10 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        let session_lines: Vec<&str> = picture.lines().filter(|line| line.starts_with("- ")).collect();
+        let session_lines: Vec<&str> = picture
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .collect();
         assert_eq!(
             session_lines,
             ["- mac-b | live-one | claude | working | branch feat/x"],
@@ -1854,12 +1872,22 @@ mod tests {
         let dir = repo.to_string_lossy().into_owned();
 
         let empty = picture_fixture(&repo, &[]).await;
-        assert_eq!(memory_block_on(&empty, dir.clone(), None).await, None, "nothing to give");
+        assert_eq!(
+            memory_block_on(&empty, dir.clone(), None).await,
+            None,
+            "nothing to give"
+        );
 
-        let entries: Vec<String> = (0..15).map(|n| format!("finding {n} {}", "x".repeat(400))).collect();
+        let entries: Vec<String> = (0..15)
+            .map(|n| format!("finding {n} {}", "x".repeat(400)))
+            .collect();
         let pool = picture_fixture(&repo, &entries).await;
         let picture = memory_block_on(&pool, dir.clone(), None).await.unwrap();
-        assert!(picture.chars().count() <= project_memory::PICTURE_MAX_CHARS, "{}", picture.len());
+        assert!(
+            picture.chars().count() <= project_memory::PICTURE_MAX_CHARS,
+            "{}",
+            picture.len()
+        );
         let short: Vec<String> = (0..15).map(|n| format!("short {n}")).collect();
         let many = picture_fixture(&repo, &short).await;
         let picture = memory_block_on(&many, dir.clone(), None).await.unwrap();
@@ -1869,9 +1897,20 @@ mod tests {
             "{picture}"
         );
 
-        project_memory::set_injection(&pool, PICTURE_REPO, false).await.unwrap();
-        assert_eq!(memory_block_on(&pool, dir.clone(), None).await, None, "switched off");
-        project_memory::set_injection(&pool, PICTURE_REPO, true).await.unwrap();
-        assert!(memory_block_on(&pool, dir, None).await.is_some(), "switched on again");
+        project_memory::set_injection(&pool, PICTURE_REPO, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            memory_block_on(&pool, dir.clone(), None).await,
+            None,
+            "switched off"
+        );
+        project_memory::set_injection(&pool, PICTURE_REPO, true)
+            .await
+            .unwrap();
+        assert!(
+            memory_block_on(&pool, dir, None).await.is_some(),
+            "switched on again"
+        );
     }
 }

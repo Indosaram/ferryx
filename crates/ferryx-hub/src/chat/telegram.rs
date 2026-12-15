@@ -3319,7 +3319,11 @@ pub(crate) mod stub_tests {
         // The forwarded turn said nothing, so the lead continued once with a notice quoting it.
         let seen = conversation.seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 2, "{seen:?}");
-        assert!(seen.iter().all(|(_, message, _)| message.contains(&dismiss)), "{seen:?}");
+        assert!(
+            seen.iter()
+                .all(|(_, message, _)| message.contains(&dismiss)),
+            "{seen:?}"
+        );
         assert_eq!(open().await.unwrap().len(), 1);
 
         with_test_api(base, TOKEN.into(), async {

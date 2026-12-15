@@ -526,7 +526,10 @@ pub fn take_directives(reply: &str) -> (String, Option<Directives>) {
             None
         }
         more => {
-            tracing::warn!(blocks = more.len(), "a reply with several record blocks applied none");
+            tracing::warn!(
+                blocks = more.len(),
+                "a reply with several record blocks applied none"
+            );
             None
         }
     };
@@ -534,7 +537,8 @@ pub fn take_directives(reply: &str) -> (String, Option<Directives>) {
 }
 
 fn parse_directives(body: &str) -> Result<Directives, String> {
-    let raw: RawDirectives = serde_json::from_str(body.trim()).map_err(|error| error.to_string())?;
+    let raw: RawDirectives =
+        serde_json::from_str(body.trim()).map_err(|error| error.to_string())?;
     let mut add = Vec::with_capacity(raw.add.len());
     for entry in raw.add {
         if entry.evidence.len() > MAX_DIRECTIVE_EVIDENCE {
@@ -563,7 +567,8 @@ fn parse_directives(body: &str) -> Result<Directives, String> {
     }
     let mut close = Vec::with_capacity(raw.close.len());
     for entry in raw.close {
-        let id = parse_record_id(&entry.id).ok_or_else(|| format!("bad record id {:?}", entry.id))?;
+        let id =
+            parse_record_id(&entry.id).ok_or_else(|| format!("bad record id {:?}", entry.id))?;
         close.push(Closing {
             id,
             reason: match entry.reason {
@@ -612,7 +617,9 @@ pub async fn apply(
         applied.closed.push(closing.id);
     }
     for entry in &valid {
-        applied.added.push(insert(&mut tx, project_id, entry, now).await?);
+        applied
+            .added
+            .push(insert(&mut tx, project_id, entry, now).await?);
     }
     tx.commit().await?;
     Ok(applied)
@@ -702,7 +709,8 @@ fn named_record_ids(text: &str) -> Vec<i64> {
 /// Whether `word` occurs in `lower` as a whole word (the secretary's names_proposal rule).
 fn has_word(lower: &str, word: &str) -> bool {
     lower.match_indices(word).any(|(at, _)| {
-        boundary(lower[..at].chars().next_back()) && boundary(lower[at + word.len()..].chars().next())
+        boundary(lower[..at].chars().next_back())
+            && boundary(lower[at + word.len()..].chars().next())
     })
 }
 
@@ -1320,7 +1328,7 @@ mod tests {
         }
         assert_eq!(normalize_text(" PR #12: fails! "), "pr 12 fails");
     }
-fn wake_reply(block: &str) -> String {
+    fn wake_reply(block: &str) -> String {
         format!("[risk] CI on PR 12 is red\n\n```ferryx-record\n{block}\n```\n")
     }
 
@@ -1347,11 +1355,17 @@ fn wake_reply(block: &str) -> String {
         assert_eq!(applied.added.len(), 1);
         let open = open_entries(&f.pool, &f.x).await.unwrap();
         assert_eq!(open.len(), 1);
-        assert_eq!((open[0].kind, open[0].source), (Kind::Risk, Source::Observed));
+        assert_eq!(
+            (open[0].kind, open[0].source),
+            (Kind::Risk, Source::Observed)
+        );
         assert_eq!(open[0].follow_up_at, Some(day(4)));
         assert_eq!(open[0].evidence_key.as_deref(), Some("pr:ex/x#12"));
 
-        let close = format!(r#"{{"close":[{{"id":"R{}","reason":"done"}}]}}"#, open[0].id);
+        let close = format!(
+            r#"{{"close":[{{"id":"R{}","reason":"done"}}]}}"#,
+            open[0].id
+        );
         let (_, directives) = take_directives(&wake_reply(&close));
         let applied = apply(&f.pool, &f.x, &directives.unwrap(), day(4))
             .await
@@ -1389,7 +1403,9 @@ fn wake_reply(block: &str) -> String {
         assert_eq!(strip_record_blocks(&replies[6]), "ok");
 
         // A block that parses but fails the store applies none of its parts.
-        let id = f.add(entry(&f.x, "risk", "Disk filling", &[]), day(1)).await;
+        let id = f
+            .add(entry(&f.x, "risk", "Disk filling", &[]), day(1))
+            .await;
         let mixed = format!(
             r#"{{"close":[{{"id":"R{id}","reason":"done"}}],"add":[{{"kind":"chore","text":"x","source":"observed"}}]}}"#
         );
@@ -1421,7 +1437,9 @@ fn wake_reply(block: &str) -> String {
     #[tokio::test]
     async fn the_owner_closes_an_item_by_naming_it() {
         let f = fixture().await;
-        let a = f.add(entry(&f.x, "risk", "Disk filling", &[]), day(1)).await;
+        let a = f
+            .add(entry(&f.x, "risk", "Disk filling", &[]), day(1))
+            .await;
         let b = f.add(entry(&f.y, "blocker", "Keys", &[]), day(1)).await;
         let c = f.add(entry(&f.x, "note", "Later", &[]), day(1)).await;
 
@@ -1433,25 +1451,41 @@ fn wake_reply(block: &str) -> String {
             "무시해".to_string(),
         ];
         for text in &nothing {
-            assert!(owner_close(&f.pool, text, day(2)).await.unwrap().is_empty(), "{text}");
+            assert!(
+                owner_close(&f.pool, text, day(2)).await.unwrap().is_empty(),
+                "{text}"
+            );
         }
         assert_eq!(open_ids(&f, &f.x).await.len(), 2);
 
-        let lines = owner_close(&f.pool, &format!("R{a} 무시해"), day(2)).await.unwrap();
+        let lines = owner_close(&f.pool, &format!("R{a} 무시해"), day(2))
+            .await
+            .unwrap();
         assert_eq!(lines, [format!("Owner closed R{a} (declined).")]);
         let lines = owner_close(&f.pool, &format!("r{b} and R{c} are done"), day(2))
             .await
             .unwrap();
         assert_eq!(
             lines,
-            [format!("Owner closed R{b} (done)."), format!("Owner closed R{c} (done).")]
+            [
+                format!("Owner closed R{b} (done)."),
+                format!("Owner closed R{c} (done).")
+            ]
         );
         let closed = recently_closed(&f.pool, &f.x, 7, day(2)).await.unwrap();
         let reasons: Vec<_> = closed.iter().map(|e| (e.id, e.close_reason)).collect();
-        assert!(reasons.contains(&(a, Some(CloseReason::Declined))), "{reasons:?}");
-        assert!(reasons.contains(&(c, Some(CloseReason::Done))), "{reasons:?}");
+        assert!(
+            reasons.contains(&(a, Some(CloseReason::Declined))),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons.contains(&(c, Some(CloseReason::Done))),
+            "{reasons:?}"
+        );
         // A replay of the same message closes nothing again.
-        let again = owner_close(&f.pool, &format!("R{a} 무시해"), day(3)).await.unwrap();
+        let again = owner_close(&f.pool, &format!("R{a} 무시해"), day(3))
+            .await
+            .unwrap();
         assert!(again.is_empty());
         let message = owner_turn_message(&f.pool, &format!("R{a} 무시해"), "hi", day(3)).await;
         assert_eq!(message, "hi");
@@ -1460,34 +1494,65 @@ fn wake_reply(block: &str) -> String {
     #[tokio::test]
     async fn an_owner_message_naming_a_project_gets_its_picture() {
         let f = fixture().await;
-        let open = f.add(entry(&f.x, "risk", "Disk filling", &[]), day(1)).await;
+        let open = f
+            .add(entry(&f.x, "risk", "Disk filling", &[]), day(1))
+            .await;
         let done = f.add(entry(&f.x, "goal", "Ship it", &[]), day(1)).await;
-        close(&f.pool, &f.x, done, CloseReason::Done, day(2)).await.unwrap();
+        close(&f.pool, &f.x, done, CloseReason::Done, day(2))
+            .await
+            .unwrap();
         let long = "z".repeat(MAX_TEXT_CHARS);
         for n in 0..3 {
-            f.add(entry(&f.x, "note", &format!("{n}{long}"), &[]), day(1)).await;
+            f.add(entry(&f.x, "note", &format!("{n}{long}"), &[]), day(1))
+                .await;
         }
 
-        assert_eq!(named_projects(&f.pool, "where is X at?").await.unwrap(), [f.x.clone()]);
+        assert_eq!(
+            named_projects(&f.pool, "where is X at?").await.unwrap(),
+            [f.x.clone()]
+        );
         assert_eq!(named_projects(&f.pool, "x and Y").await.unwrap().len(), 2);
         for text in ["x-ray", "xy", "nothing here"] {
-            assert!(named_projects(&f.pool, text).await.unwrap().is_empty(), "{text}");
+            assert!(
+                named_projects(&f.pool, text).await.unwrap().is_empty(),
+                "{text}"
+            );
         }
 
-        let picture = project_picture(&f.pool, &[], &f.x, day(2)).await.unwrap().unwrap();
-        assert!(picture.starts_with(&format!("{PICTURE_HEADER}: x")), "{picture}");
+        let picture = project_picture(&f.pool, &[], &f.x, day(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            picture.starts_with(&format!("{PICTURE_HEADER}: x")),
+            "{picture}"
+        );
         assert!(picture.contains(BLOCK_HEADER), "{picture}");
-        assert!(picture.contains(&format!("R{open} [risk|observed|2026-12-01]")), "{picture}");
+        assert!(
+            picture.contains(&format!("R{open} [risk|observed|2026-12-01]")),
+            "{picture}"
+        );
         assert_eq!(picture.chars().count(), MAX_PICTURE_CHARS);
         let short = {
             let f = fixture().await;
             let id = f.add(entry(&f.x, "goal", "Ship it", &[]), day(1)).await;
-            close(&f.pool, &f.x, id, CloseReason::Declined, day(2)).await.unwrap();
-            let picture = project_picture(&f.pool, &[], &f.x, day(3)).await.unwrap().unwrap();
-            assert!(picture.contains(&format!("R{id} [goal|declined|2026-12-02] Ship it")), "{picture}");
+            close(&f.pool, &f.x, id, CloseReason::Declined, day(2))
+                .await
+                .unwrap();
+            let picture = project_picture(&f.pool, &[], &f.x, day(3))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                picture.contains(&format!("R{id} [goal|declined|2026-12-02] Ship it")),
+                "{picture}"
+            );
             picture
         };
         assert!(short.chars().count() < MAX_PICTURE_CHARS);
-        assert!(project_picture(&f.pool, &[], "nope", day(2)).await.unwrap().is_none());
+        assert!(project_picture(&f.pool, &[], "nope", day(2))
+            .await
+            .unwrap()
+            .is_none());
     }
 }
