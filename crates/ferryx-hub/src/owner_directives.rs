@@ -1316,7 +1316,7 @@ pub fn default_project(text: &str) -> Option<String> {
 }
 
 /// A configuration change an owner directive makes, instead of a memory note.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirectiveEffect {
     /// Mute every report of these sources.
     MuteSource { sources: Vec<&'static str> },
@@ -1462,8 +1462,24 @@ impl DirectiveOutcome {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// The login config a test writes instead of the owner's real one.
+    static TEST_LOGIN_CONFIG: PathBuf;
+}
+
+/// Runs `future` with [`login_config_path`] answering `path`, never the real home directory.
+#[cfg(test)]
+pub(crate) async fn with_test_login_config<F: std::future::Future>(path: PathBuf, future: F) -> F::Output {
+    TEST_LOGIN_CONFIG.scope(path, future).await
+}
+
 /// `<HOME>/.config/outsourcing-autopilot/login.json` for the real hub.
 pub fn login_config_path() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Ok(path) = TEST_LOGIN_CONFIG.try_with(PathBuf::clone) {
+        return Ok(path);
+    }
     crate::hub_env::var("HOME")
         .ok()
         .map(PathBuf::from)
@@ -1561,6 +1577,42 @@ pub async fn apply_directive(
         None
     };
     apply_directive_with(pool, owner_words, effect, login_config.as_deref()).await
+}
+
+/// [`apply_directive`] for the supervisor engine's work action `apply_directive`: the result
+/// the model reports, or the refusal saying nothing changed.
+pub async fn apply_work_directive(
+    pool: &SqlitePool,
+    owner_words: &str,
+    effect: Option<DirectiveEffect>,
+) -> std::result::Result<serde_json::Value, crate::meta::mhc_supervisor::WorkToolRejection> {
+    apply_directive(pool, owner_words, effect)
+        .await
+        .map(|outcome| outcome.to_json())
+        .map_err(|error| {
+            crate::meta::mhc_supervisor::WorkToolRejection::new(
+                "DIRECTIVE_NOT_APPLIED",
+                &error.to_string(),
+            )
+        })
+}
+
+/// The owner's message before any engine turn: a directive whose words name a setting
+/// ([`DirectiveEffect::classify`]) is applied here, and the reply says what changed, or that
+/// nothing changed and why. `None` when the words name no setting; the engine then answers.
+pub async fn apply_owner_message(pool: &SqlitePool, owner_words: &str) -> Option<String> {
+    let effect = DirectiveEffect::classify(owner_words)?;
+    let kind = effect.kind();
+    match apply_directive(pool, owner_words, Some(effect)).await {
+        Ok(outcome) => Some(outcome.reply),
+        Err(error) => {
+            tracing::warn!(%error, kind, "owner directive was not applied");
+            Some(crate::locale::text(
+                &format!("설정을 바꾸지 못했습니다. 바뀐 것은 없습니다: {error}"),
+                &format!("I could not change that setting; nothing changed: {error}"),
+            ))
+        }
+    }
 }
 
 /// Applies an owner directive as a configuration change: `effect` when the caller typed one,

@@ -620,9 +620,11 @@ pub async fn handle_owner_message(
     };
     let task_only = report_rules::is_task_only(text);
     if !task_only {
-        // A whole-source stop directive ("모든 메일 알림 stop") mutes that source whatever alert it
-        // replies to, with no judge call; the reply quotes the rule.
-        if let Some(reply) = crate::owner_directives::apply_source_mutes(pool, text).await? {
+        // A directive whose words name a setting (a whole-source stop such as "모든 메일 알림
+        // stop", a digest policy, a collector's sign-in method, the default project) is applied
+        // here, whatever alert it replies to, with no judge call; the reply says what changed.
+        // Words that also ask for work never classify, so a task is never turned into a setting.
+        if let Some(reply) = crate::owner_directives::apply_owner_message(pool, text).await {
             return Ok(Some(reply));
         }
     }
@@ -833,6 +835,70 @@ mod tests {
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].effect, Effect::Send);
         assert_eq!(rule_count(&pool).await, 2);
+    }
+
+    /// Hub-slack-reliability todo 23: an owner DM naming a collector's sign-in method writes the
+    /// collectors' login.json before any engine turn, and the reply says what changed.
+    #[tokio::test]
+    async fn an_owner_dm_login_directive_writes_the_login_config() {
+        let pool = crate::storage::memory().await.unwrap();
+        let path = std::env::temp_dir()
+            .join(format!("feedback-login-{}", uuid::Uuid::new_v4().simple()))
+            .join("outsourcing-autopilot/login.json");
+        // No judge may be asked: the directive is decided without a model.
+        let judge = Judge::forced("not_an_option");
+        let reply = crate::owner_directives::with_test_login_config(
+            path.clone(),
+            handle_owner_message(&pool, &judge, "slack", DM, None, "크몽은 카카오로 로그인해"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        println!("reply: {reply}\nlogin.json: {written}");
+        assert!(reply.contains("크몽 로그인 방식을 카카오로 바꿨습니다"), "{reply}");
+        let config: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(config, serde_json::json!({"kmong": "kakao"}));
+        assert_eq!(rule_count(&pool).await, 0);
+        // A message that also asks for work is never turned into a setting.
+        let task = crate::owner_directives::with_test_login_config(
+            path.clone(),
+            handle_owner_message(&pool, &Judge::forced("not_feedback"), "slack", DM, None,
+                "크몽 카카오로 로그인해서 메시지 확인해줘"),
+        )
+        .await
+        .unwrap();
+        assert!(task.is_none(), "{task:?}");
+        std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
+    }
+
+    /// '메일 알림은 요약만 보내줘' in the owner DM sets a source-wide digest rule: the next mail
+    /// report goes only to the digest, and other sources are untouched.
+    #[tokio::test]
+    async fn an_owner_dm_digest_directive_sets_the_digest_policy() {
+        use crate::report_gate::{queue, Decision, Report, Salience};
+        let pool = crate::storage::memory().await.unwrap();
+        let reply = handle_owner_message(&pool, &Judge::forced("not_an_option"), "slack", DM, None,
+            "메일 알림은 요약만 보내줘")
+            .await
+            .unwrap()
+            .unwrap();
+        println!("reply: {reply}");
+        assert!(reply.contains("하루 요약에만"), "{reply}");
+        let rules = report_rules::active_rules(&pool).await.unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].effect, Effect::Digest);
+        assert_eq!(rules[0].scope.source, "mail");
+        assert_eq!(rules[0].scope.sender_key, None);
+        assert_eq!(rules[0].owner_words, "메일 알림은 요약만 보내줘");
+        let mail = Report::new("m1", "mail", "inbox:m1", Salience::Action, "확인이 필요한 메일입니다.")
+            .with_sender("a@b.test");
+        let decision = queue(&pool, "owner", &mail, false).await.unwrap().0;
+        println!("mail report m1: {decision:?}");
+        assert_ne!(decision, Decision::Sent);
+        let kakao = Report::new("k1", "kakao", "inbox:k1", Salience::Action, "답장이 필요한 카톡입니다.")
+            .with_sender("room-42");
+        assert_eq!(queue(&pool, "owner", &kakao, false).await.unwrap().0, Decision::Sent);
     }
 
     #[tokio::test]
