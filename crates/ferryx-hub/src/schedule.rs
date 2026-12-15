@@ -710,6 +710,12 @@ async fn breaker_tripped(pool: &SqlitePool, job_id: &str, signature: &str) -> Re
             .all(|(status, error)| status == "failed" && failure_signature(error.as_deref()) == signature))
 }
 
+/// The hub route that re-enables a paused job (`dashboard_api::resume_cron_job`). A paused job
+/// cannot be run by hand, so a pause alert names this as the one way back.
+pub fn cron_resume_route(job_id: &str) -> String {
+    format!("/api/cron/jobs/{job_id}/resume")
+}
+
 /// The owner item a pause opens: one per pause, so a later pause of the same job is news again.
 fn paused_owner_item_id(job_id: &str, paused_at: &str) -> String {
     format!("cron:paused:{job_id}:{paused_at}")
@@ -734,6 +740,7 @@ async fn notify_pause(
         .find(|line| !line.is_empty())
         .unwrap_or("");
     let excerpt: String = cause.chars().take(160).collect();
+    let route = cron_resume_route(job_id);
     let (why, resume) = if pending {
         (
             crate::locale::text(
@@ -741,8 +748,8 @@ async fn notify_pause(
                 &format!("it failed {CRON_BREAKER_THRESHOLD} times with the same cause; it pauses if it fails the same way again"),
             ),
             crate::locale::text(
-                "원인을 고친 뒤 한 번 직접 실행해 주세요. 성공하면 멈춤 예정이 취소됩니다",
-                "fix the cause, then run the job once by hand; a success cancels the pending pause",
+                "원인을 고쳐 주세요. 작업은 아직 예정대로 실행되며, 다음 실행이 성공하면 멈춤 예정이 취소됩니다",
+                "fix the cause; the job still runs on schedule, and its next successful run cancels the pending pause",
             ),
         )
     } else if reason == PAUSE_UNCERTAIN_PUBLISH {
@@ -752,8 +759,8 @@ async fn notify_pause(
                 "its publish outcome is uncertain and a rerun could publish twice, so it was paused",
             ),
             crate::locale::text(
-                "실제로 게시된 항목을 확인·정리한 뒤 작업을 다시 켜면(resume) 재개됩니다",
-                "reconcile what was actually published, then re-enable (resume) the job to run it again",
+                &format!("실제로 게시된 항목을 확인·정리한 뒤 대시보드에서 작업을 다시 켜면(resume, POST {route}) 재개됩니다"),
+                &format!("reconcile what was actually published, then resume the job from the dashboard (POST {route}) to run it again"),
             ),
         )
     } else {
@@ -763,8 +770,8 @@ async fn notify_pause(
                 &format!("it failed {CRON_BREAKER_THRESHOLD} times in a row with the same error, so it was paused"),
             ),
             crate::locale::text(
-                "원인을 고친 뒤 한 번 직접 실행해 주세요. 성공하면 자동으로 다시 켜집니다",
-                "fix the cause, then run the job once by hand; when it succeeds it is re-enabled",
+                &format!("원인을 고친 뒤 대시보드에서 작업을 다시 켜(resume, POST {route}) 주세요. 다시 켜면 실패 횟수가 초기화되고 일정이 재개됩니다"),
+                &format!("fix the cause, then resume the job from the dashboard (POST {route}); resuming restarts its failure count and its schedule"),
             ),
         )
     };
@@ -5041,16 +5048,7 @@ mod tests {
         assert!(paused_reason(&job_payload_of(&pool, "job").await).is_none());
         assert_eq!(paused_incidents(&pool, "job", "open").await, 0);
 
-        eprintln!(
-            "QA happy before run-3: (enabled, next_run_at) = {:?}",
-            job_row(&pool, "job").await
-        );
         fail_run(&pool, "job", "run-3", &same_failure(3)).await;
-        eprintln!(
-            "QA happy after run-3: (enabled, next_run_at) = {:?} paused_reason = {:?}",
-            job_row(&pool, "job").await,
-            paused_reason(&job_payload_of(&pool, "job").await).map(str::to_owned)
-        );
         assert_eq!(job_row(&pool, "job").await, (0, None));
         let payload = job_payload_of(&pool, "job").await;
         assert_eq!(payload[PAUSED_REASON_KEY], PAUSE_REPEATED_FAILURE);
@@ -5069,7 +5067,6 @@ mod tests {
         // The pause replaces the per-failure item: the alert sweep has exactly one line to post,
         // and it carries the failure's own first line, not its normalized signature.
         let alerts = job_alerts(&pool, "job").await;
-        eprintln!("QA happy owner alerts: {alerts:?}");
         assert_eq!(alerts.len(), 1, "{alerts:?}");
         assert!(
             alerts[0].item_id.starts_with("cron:paused:job:"),
@@ -5077,6 +5074,11 @@ mod tests {
         );
         assert!(
             alerts[0].snippet.contains("failed after 3.5s"),
+            "{alerts:?}"
+        );
+        // Its next action is the resume route, the one way a paused job comes back.
+        assert!(
+            alerts[0].snippet.contains(&cron_resume_route("job")),
             "{alerts:?}"
         );
         // A paused job opens no new remediation: only the first failure's problem was queued.
@@ -5119,7 +5121,12 @@ mod tests {
         assert_eq!(payload[PAUSED_REASON_KEY], PAUSE_UNCERTAIN_PUBLISH);
         assert_eq!(paused_incidents(&pool, "pub", "open").await, 1);
         assert_eq!(open_pause_items(&pool, "pub").await, 1);
-        assert_eq!(job_alerts(&pool, "pub").await.len(), 1, "one owner alert");
+        let alerts = job_alerts(&pool, "pub").await;
+        assert_eq!(alerts.len(), 1, "one owner alert");
+        assert!(
+            alerts[0].snippet.contains(&cron_resume_route("pub")),
+            "{alerts:?}"
+        );
         let problems: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cron_problems WHERE job_id = 'pub'")
             .fetch_one(&pool)
             .await
@@ -5212,10 +5219,6 @@ mod tests {
                 "disk full"
             };
             fail_run(&pool, "job", &format!("run-{n}"), cause).await;
-            eprintln!(
-                "QA failure run-{n} ({cause}): (enabled, next_run_at) = {:?}",
-                job_row(&pool, "job").await
-            );
             assert_eq!(
                 job_row(&pool, "job").await.0,
                 1,
@@ -5249,19 +5252,13 @@ mod tests {
         assert!(paused_reason(&payload).is_none());
         let pending = payload[PAUSE_PENDING_AT_KEY].as_str().unwrap().to_owned();
         let alerts = job_alerts(&pool, "pub").await;
-        eprintln!("QA pending alert: {alerts:?}");
         assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].item_id, paused_owner_item_id("pub", &pending));
+        // The job is still scheduled, so the pending notice does not send the owner to resume it.
         assert!(
-            alerts[0]
-                .snippet
-                .contains("다음에 또 같은 원인으로 실패하면 멈춥니다"),
+            !alerts[0].snippet.contains(&cron_resume_route("pub")),
             "{alerts:?}"
         );
-        assert!(
-            alerts[0].snippet.contains("멈춤 예정이 취소됩니다"),
-            "{alerts:?}"
-        );
-        assert!(!alerts[0].snippet.contains("멈췄습니다"), "{alerts:?}");
         assert_eq!(paused_incidents(&pool, "pub", "open").await, 0);
         // Another same-cause failure while the alert is undelivered neither pauses nor re-alerts.
         fail_run(&pool, "pub", "run-undelivered", &same_failure(7)).await;
