@@ -1517,13 +1517,13 @@ mod tests {
     async fn a_stop_records_the_job_count_the_next_start_compares_with() {
         let pool = crate::storage::memory().await.unwrap();
         mark_stopped(&pool).await.unwrap();
-        let none: Option<String> =
+        let empty: Option<String> =
             sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'last_job_count'")
                 .fetch_optional(&pool)
                 .await
                 .unwrap();
         // An empty table is recorded too: a start after it is not missing jobs.
-        assert_eq!(none.as_deref(), Some("0"));
+        assert_eq!(empty.as_deref(), Some("0"));
         sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled) VALUES('a','every 1m','{}',1),('b','every 1m','{}',0)")
             .execute(&pool).await.unwrap();
         mark_stopped(&pool).await.unwrap();
