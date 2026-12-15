@@ -77,11 +77,13 @@ impl SharedBuffer {
         let path = mapping::buffer_dir().join(name);
         let file = mapping::create_file(&path)?;
         let len = layout.total_len();
-        let map = file.set_len(len as u64).and_then(|()| mapping::Mapping::new(&file, len));
+        let map = match file.set_len(len as u64) {
+            Ok(()) => mapping::Mapping::new(file, len),
+            Err(error) => Err(error),
+        };
         match map {
             Ok(map) => Ok(Self { slots: SlotDamage::new(&layout), layout, generation, map, path }),
             Err(error) => {
-                drop(file);
                 let _ = std::fs::remove_file(&path);
                 Err(error)
             }
@@ -144,8 +146,9 @@ mod mapping {
     }
 
     impl Mapping {
-        /// Maps `len` bytes of `file`, which is at least that long.
-        pub fn new(file: &std::fs::File, len: usize) -> std::io::Result<Self> {
+        /// Maps `len` bytes of `file`, which is at least that long. The descriptor closes on
+        /// return; the mapping keeps the file.
+        pub fn new(file: std::fs::File, len: usize) -> std::io::Result<Self> {
             // SAFETY: maps `len` bytes of a file sized to `len`; the mapping is unmapped
             // exactly once (`unmap`) and outlives the file descriptor, which is fine.
             let map = unsafe {
@@ -180,8 +183,10 @@ mod mapping {
 
 #[cfg(windows)]
 mod mapping {
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
     };
@@ -191,21 +196,30 @@ mod mapping {
         std::env::temp_dir()
     }
 
-    /// Opened, like every std file, with read, write and delete sharing: Ferryx opens it while
-    /// the engine holds it, and deletes it.
+    /// Opened, like every std file, with read, write and delete sharing (Ferryx opens it while
+    /// the engine holds it, and deletes it), and deleted on close: Windows removes the file once
+    /// the last handle goes, so an engine that crashes leaves no `ferryx-osr-*` file behind.
     pub fn create_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-        std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(path)
     }
 
     pub struct Mapping {
         section: HANDLE,
         view: *mut u8,
+        /// Held while the buffer lives: closing the last handle of a delete-on-close file
+        /// deletes it, and a mapping alone holds no handle, so Ferryx could not open it.
+        _file: std::fs::File,
     }
 
     impl Mapping {
-        /// Maps `len` bytes of `file`, which is at least that long. The section keeps the file
-        /// open, so the caller may close its handle.
-        pub fn new(file: &std::fs::File, len: usize) -> std::io::Result<Self> {
+        /// Maps `len` bytes of `file`, which is at least that long, and keeps `file` open.
+        pub fn new(file: std::fs::File, len: usize) -> std::io::Result<Self> {
             let size = len as u64;
             // SAFETY: `file` is a live, writable file handle; the section and view are released
             // exactly once in `unmap`.
@@ -227,7 +241,7 @@ mod mapping {
                     CloseHandle(section);
                     return Err(error);
                 }
-                Ok(Self { section, view: view.Value.cast() })
+                Ok(Self { section, view: view.Value.cast(), _file: file })
             }
         }
 
