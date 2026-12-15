@@ -92,6 +92,7 @@ function projectToggle(workspaceId: string) {
 
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("ferryx.sidebar.showWorktrees", "true");
 });
 afterEach(() => { cleanup(); resetSessionStatusStoreForTests(); });
 

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
 import {
   GENERAL_SETTINGS_STORAGE_KEY,
   SIDEBAR_OPEN_STORAGE_KEY,
   SIDEBAR_REVEAL_ON_WORKTREE_CREATE_STORAGE_KEY,
+  SIDEBAR_SHOW_WORKTREES_STORAGE_KEY,
   getMigratedItem,
 } from "./storageKeys";
 
@@ -137,6 +138,44 @@ export function saveRevealOnWorktreeCreate(reveal: boolean, storage: Storage | n
     console.warn("Failed to persist worktree reveal preference", error);
   }
   return reveal;
+}
+
+const SIDEBAR_SHOW_WORKTREES_EVENT = "ferryx:sidebar-show-worktrees";
+
+/** Worktrees stay hidden in the sidebar until the owner turns this on. */
+export function loadSidebarShowWorktrees(storage: Storage | null = browserStorage()): boolean {
+  try {
+    return storage?.getItem(SIDEBAR_SHOW_WORKTREES_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+export function saveSidebarShowWorktrees(show: boolean, storage: Storage | null = browserStorage()): boolean {
+  try {
+    storage?.setItem(SIDEBAR_SHOW_WORKTREES_STORAGE_KEY, String(show));
+  } catch (error) {
+    console.warn("Failed to persist sidebar worktree visibility", error);
+  }
+  if (typeof window !== "undefined") window.dispatchEvent(new Event(SIDEBAR_SHOW_WORKTREES_EVENT));
+  return show;
+}
+
+function subscribeSidebarShowWorktrees(listener: () => void): () => void {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === SIDEBAR_SHOW_WORKTREES_STORAGE_KEY || event.key === null) listener();
+  };
+  window.addEventListener("storage", onStorage);
+  window.addEventListener(SIDEBAR_SHOW_WORKTREES_EVENT, listener);
+  return () => {
+    window.removeEventListener("storage", onStorage);
+    window.removeEventListener(SIDEBAR_SHOW_WORKTREES_EVENT, listener);
+  };
+}
+
+/** Live value: toggling it in Settings shows or hides worktrees without a reload. */
+export function useSidebarShowWorktrees(): boolean {
+  return useSyncExternalStore(subscribeSidebarShowWorktrees, () => loadSidebarShowWorktrees(), () => false);
 }
 
 export function useGeneralSettings() {
