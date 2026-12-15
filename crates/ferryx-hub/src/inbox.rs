@@ -705,18 +705,28 @@ fn dashboard_link() -> Option<String> {
     dashboard_url(&crate::hub_env::var("FERRYX_HUB_TRACKER_ADDR").ok()?)
 }
 
-/// The dashboard URL of tracker address `addr`, or None when the owner cannot open it from
-/// Slack: a loopback or unspecified bind address only works on the hub's own machine.
+/// The dashboard URL of tracker address `addr` (`host:port` or a full URL), or None when the
+/// owner cannot open it from Slack: a loopback or unspecified address only works on the hub's
+/// own machine.
 fn dashboard_url(addr: &str) -> Option<String> {
-    let addr = addr.trim();
-    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
-    let host = host.trim_matches(['[', ']']);
-    let ip = host.parse::<std::net::IpAddr>().ok();
-    let local = ip.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified());
-    if local || host.is_empty() || host.eq_ignore_ascii_case("localhost") {
-        return None;
-    }
-    Some(format!("http://{addr}/"))
+    let addr = addr.trim().trim_end_matches('/');
+    let (authority, url) = match addr.split_once("://") {
+        Some((_, rest)) => (rest, format!("{addr}/")),
+        None => (addr, format!("http://{addr}/")),
+    };
+    let authority = authority.split('/').next().unwrap_or_default();
+    let ip = authority
+        .parse::<std::net::SocketAddr>()
+        .map(|socket| socket.ip())
+        .or_else(|_| authority.trim_matches(['[', ']']).parse::<std::net::IpAddr>());
+    let local = match ip {
+        Ok(ip) => ip.is_loopback() || ip.is_unspecified(),
+        Err(_) => {
+            let host = authority.rsplit_once(':').map_or(authority, |(host, _)| host);
+            host.is_empty() || host.eq_ignore_ascii_case("localhost")
+        }
+    };
+    (!local).then_some(url)
 }
 
 /// Bytes `text` takes in Slack once converted to mrkdwn, where `&`, `<` and `>` are escaped.
@@ -1376,7 +1386,7 @@ mod tests {
             text.lines().filter(|line| line.starts_with("- [")).count(),
             DIGEST_OWNER_MAX_GROUPS
         );
-        assert!(text.contains("\n- 외 5건 — 전체 목록: "), "{text}");
+        assert!(text.ends_with(&format!("\n{}", overflow_line(5))), "{text}");
     }
 
     /// QA happy path: a day with forty open owner items, five bot items (one older than three
@@ -1607,12 +1617,19 @@ mod tests {
             "[::1]:9119",
             "localhost:9119",
             "",
+            "::1",
+            "::",
+            "http://127.0.0.1:9119/",
         ] {
             assert_eq!(dashboard_url(local), None, "{local}");
         }
         assert_eq!(
             dashboard_url("100.64.0.7:9119").as_deref(),
             Some("http://100.64.0.7:9119/")
+        );
+        assert_eq!(
+            dashboard_url("https://hub.example.com/").as_deref(),
+            Some("https://hub.example.com/")
         );
     }
 
