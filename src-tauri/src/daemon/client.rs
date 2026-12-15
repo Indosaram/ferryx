@@ -1437,6 +1437,7 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::SupervisorSettings { enabled: None }
             // A read either answered the stored revision or parked; either answer is repeatable.
             | DaemonRequest::LayoutGet { .. }
+            | DaemonRequest::ListCatalogProjects
             | DaemonRequest::ReferenceChatIdentity
             // Readiness never mutates and answers the same either side of a handover gap.
             | DaemonRequest::VaultStatusV1
@@ -1503,6 +1504,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::LayoutGet { .. } => "layoutGet",
         DaemonRequest::LayoutPut { .. } => "layoutPut",
         DaemonRequest::SyncDesktopLocalProjects { .. } => "syncDesktopLocalProjects",
+        DaemonRequest::ListCatalogProjects => "listCatalogProjects",
         DaemonRequest::SyncDesktopSidebar { .. } => "syncDesktopSidebar",
         DaemonRequest::UnregisterWorkspace { .. } => "unregisterWorkspace",
         DaemonRequest::Spawn { .. } => "spawn",
@@ -5703,6 +5705,19 @@ impl DaemonClient {
             .await?
         {
             DaemonResponse::RegisterWorkspaceOk => Ok(()),
+            DaemonResponse::Error { message, .. } => Err(IpcError::internal(message)),
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    pub async fn list_catalog_projects(
+        &self,
+    ) -> Result<Vec<crate::remote::workspace_catalog::CatalogProject>, IpcError> {
+        match self
+            .send_request(DaemonRequest::ListCatalogProjects)
+            .await?
+        {
+            DaemonResponse::CatalogProjectsOk { projects } => Ok(projects),
             DaemonResponse::Error { message, .. } => Err(IpcError::internal(message)),
             _ => Err(IpcError::internal("Unexpected daemon response")),
         }

@@ -144,8 +144,15 @@ function memberKind(project: RegisteredProject): SidebarMemberKind {
   return project.target?.kind === "pairedDaemon" ? "paired" : "local";
 }
 
-const sameRoot = (a: string, b: string) =>
+export const sameRoot = (a: string, b: string) =>
   a.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() === b.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+
+/** The paired host a project lives on: its own host, or the one its SSH host resolves to. */
+export function projectPairedHostId(project: RegisteredProject, sshToPaired: ReadonlyMap<string, string>): string | undefined {
+  const target = project.target;
+  if (!target || target.kind === "local") return undefined;
+  return target.kind === "pairedDaemon" ? target.hostId : sshToPaired.get(target.hostId);
+}
 
 /**
  * One key per machine whichever way it is reached: a paired host keys on its machine id, and an
@@ -154,7 +161,7 @@ const sameRoot = (a: string, b: string) =>
 function machineKey(project: RegisteredProject, input: SidebarModelInput, sshToPaired: ReadonlyMap<string, string>): string {
   const target = project.target;
   if (!target || target.kind === "local") return "local";
-  const pairedHostId = target.kind === "pairedDaemon" ? target.hostId : sshToPaired.get(target.hostId);
+  const pairedHostId = projectPairedHostId(project, sshToPaired);
   if (pairedHostId === undefined) return `ssh:${target.hostId}`;
   const machineId = input.remoteState.hosts[pairedHostId]?.machineId;
   return machineId ? `machine:${machineId}` : `paired:${pairedHostId}`;

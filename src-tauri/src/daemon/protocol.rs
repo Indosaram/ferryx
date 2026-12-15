@@ -1498,6 +1498,8 @@ pub enum DaemonRequest {
     SyncDesktopLocalProjects {
         projects: Vec<crate::remote::workspace_catalog::DesktopLocalProject>,
     },
+    /// Every workspace in this daemon's catalog with its root (read-only).
+    ListCatalogProjects,
     /// The desktop's rendered sidebar model (opaque JSON, schemaVersion 1).
     SyncDesktopSidebar {
         model: serde_json::Value,
@@ -2685,6 +2687,9 @@ pub enum DaemonResponse {
         received_version: u32,
     },
     RegisterWorkspaceOk,
+    CatalogProjectsOk {
+        projects: Vec<crate::remote::workspace_catalog::CatalogProject>,
+    },
     SyncDesktopSidebarOk {
         revision: u64,
     },

@@ -305,6 +305,16 @@ pub async fn cmd_sync_desktop_local_projects(
 }
 
 #[cfg(feature = "desktop")]
+/// Every workspace this machine's daemon catalog holds, with its root. Read-only; it finds a
+/// project registered here by a peer, which never lands in this desktop's own list.
+#[tauri::command]
+pub async fn cmd_project_catalog(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+) -> Result<Vec<crate::remote::workspace_catalog::CatalogProject>, IpcError> {
+    daemon_client.list_catalog_projects().await
+}
+
+#[cfg(feature = "desktop")]
 /// Publishes the desktop sidebar model; the daemon persists it off the async runtime.
 #[tauri::command]
 pub async fn cmd_sync_desktop_sidebar(

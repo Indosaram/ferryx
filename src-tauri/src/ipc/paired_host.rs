@@ -535,3 +535,27 @@ pub async fn paired_host_attach_session(
 ) -> Result<crate::remote::attach_client::AttachSession> {
     daemon.remote_allocate_attach_session().await
 }
+
+/// The `daemon:` id this desktop gives a paired host's workspace. Only Rust mints it, so the
+/// renderer asks here instead of re-implementing the hash.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn cmd_paired_desktop_workspace_id(host_id: String, remote_workspace_id: String) -> String {
+    crate::paired_host::projects::id(&host_id, &remote_workspace_id)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn paired_desktop_workspace_id_matches_the_inventory_mapping() {
+        let host = "https://relay.test/host/machine-b";
+        for remote in ["ferryx", "ferryx-2", "\u{d55c}\u{ae00}"] {
+            let id = super::cmd_paired_desktop_workspace_id(host.into(), remote.into());
+            assert_eq!(id, crate::paired_host::projects::id(host, remote));
+            assert!(id.starts_with("daemon:"), "{id}");
+        }
+        let other = "https://relay.test/host/machine-c";
+        let mine = super::cmd_paired_desktop_workspace_id(host.into(), "ferryx".into());
+        let theirs = super::cmd_paired_desktop_workspace_id(other.into(), "ferryx".into());
+        assert_ne!(mine, theirs);
+    }
+}

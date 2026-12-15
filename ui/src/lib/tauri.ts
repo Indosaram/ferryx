@@ -287,6 +287,16 @@ export async function syncDesktopLocalProjects(projects: readonly { workspaceId:
   return invokeCommand<void>("cmd_sync_desktop_local_projects", { projects });
 }
 
+/** Every workspace in this machine's daemon catalog with its root; an older daemon rejects it. */
+export async function listCatalogProjects(): Promise<{ workspaceId: string; repoRoot: string }[]> {
+  return invokeCommand<{ workspaceId: string; repoRoot: string }[]>("cmd_project_catalog");
+}
+
+/** The `daemon:` id this desktop gives a paired host's workspace; only Rust mints it. */
+export async function pairedDesktopWorkspaceId(hostId: string, remoteWorkspaceId: string): Promise<string> {
+  return invokeCommand<string>("cmd_paired_desktop_workspace_id", { hostId, remoteWorkspaceId });
+}
+
 /** Publishes the desktop sidebar model; resolves with the revision the daemon assigned. */
 export async function syncDesktopSidebar(model: SidebarModel): Promise<number> {
   return invokeCommand<number>("cmd_sync_desktop_sidebar", { model });
@@ -1767,6 +1777,8 @@ export type RemoteGatewayStatus = {
   boundAddress: string | null;
   localIp: string | null;
   relayUrl: string | null;
+  /** This machine's account machine id; absent until the machine identity exists. */
+  machineId?: string;
   // N5 (round 2): direct-gateway gate projection — lets the UI distinguish a
   // gated LAN listener from ordinary running status.
   gateStatus?: RemoteGatewayGateStatus | null;
