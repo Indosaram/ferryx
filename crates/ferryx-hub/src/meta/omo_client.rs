@@ -532,7 +532,8 @@ pub fn is_usage_limit(error: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn owner_failure_reason(error: &str) -> &'static str {
+/// The owner-facing cause of a failed turn, one clause in the owner's locale.
+pub fn owner_failure_reason(error: &str) -> &'static str {
     let locale = crate::locale::current();
     let lower = error.to_ascii_lowercase();
     if error.contains(REFLECTION_BUSY) {

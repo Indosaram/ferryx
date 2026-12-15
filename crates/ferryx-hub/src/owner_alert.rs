@@ -488,7 +488,11 @@ async fn coalesce(
     report: &crate::report_gate::Report,
     obligation: &str,
 ) -> Result<bool> {
-    let text = format!("{}\n{}", anchor.text, continuation_line(alert, anchor.first_sender.as_deref()));
+    let text = crate::outbound_redact::redact(&format!(
+        "{}\n{}",
+        anchor.text,
+        continuation_line(alert, anchor.first_sender.as_deref())
+    ));
     if crate::chat::slack::outbox_chunks(&text).len() != 1 {
         return Ok(false);
     }
@@ -752,7 +756,7 @@ pub async fn repair_orphaned_obligations(
             &format!("Cancelled {terminated} owner alerts after their retry window expired."),
         ).to_owned();
         sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, ?, ?, ?)")
-            .bind(owner_session).bind(platform).bind(text).bind(&stamp)
+            .bind(owner_session).bind(platform).bind(crate::outbound_redact::redact(&text)).bind(&stamp)
             .execute(&mut *tx).await?;
     }
     tx.commit().await?;
@@ -880,20 +884,40 @@ pub async fn repair_misrouted(
 
 /// Keeps the outbox moving for the life of the hub: re-addresses misrouted owner alerts once,
 /// then every minute retries stored replies a transport has not taken yet (a Slack outage, a
-/// token that arrived late) and marks owner alerts delivered once their line went out.
+/// token that arrived late) and marks owner alerts delivered once their line went out. A
+/// supervisor role entering failure ([`crate::supervisor::role_health::alert_wake`]) is told
+/// to the owner at once, between two ticks.
 pub async fn serve_delivery(pool: SqlitePool, owner_session: String) {
     match repair_misrouted(&pool, &owner_session, Utc::now()).await {
         Ok(0) => {}
         Ok(count) => tracing::info!(count, "owner alerts re-addressed to the owner session"),
         Err(error) => tracing::warn!(%error, "owner alert repair failed"),
     }
+    let wake = crate::supervisor::role_health::alert_wake();
     loop {
         delivery_tick(&pool, &owner_session).await;
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let next_tick = tokio::time::sleep(std::time::Duration::from_secs(60));
+        tokio::pin!(next_tick);
+        loop {
+            tokio::select! {
+                () = &mut next_tick => break,
+                () = wake.notified() => alert_roles(&pool, &owner_session).await,
+            }
+        }
+    }
+}
+
+/// A supervisor role or owner request entering or leaving failure is told to the owner once
+/// each way.
+async fn alert_roles(pool: &SqlitePool, owner_session: &str) {
+    if let Err(error) = crate::supervisor::role_health::alert_owner(pool, owner_session).await {
+        tracing::warn!(%error, "supervisor role health alerts were not sent");
     }
 }
 
 pub(crate) async fn delivery_tick(pool: &SqlitePool, owner_session: &str) {
+    // First, so no failing step below can hold back a role alert.
+    alert_roles(pool, owner_session).await;
     if let Err(error) = repair_orphaned_obligations(pool, owner_session, Utc::now()).await {
         tracing::warn!(%error, "orphaned owner alert repair failed");
         return;
@@ -928,10 +952,6 @@ pub(crate) async fn delivery_tick(pool: &SqlitePool, owner_session: &str) {
     // A goal report whose Slack post has no recorded receipt is settled by reading its thread.
     if let Err(error) = crate::supervisor::goal_report::reconcile_uncertain(pool).await {
         tracing::warn!(%error, "uncertain goal reports were not reconciled");
-    }
-    // A supervisor role entering or leaving model failure is told to the owner once each way.
-    if let Err(error) = crate::supervisor::role_health::alert_owner(pool, owner_session).await {
-        tracing::warn!(%error, "supervisor role health alerts were not sent");
     }
     // After the flush and reconcile: only notices still pending once delivery settled are
     // re-issued, so a line that was just sent is never replaced behind the owner's back.
