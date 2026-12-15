@@ -30,6 +30,7 @@ pub mod discord_surface;
 #[cfg(feature = "hub-discord")]
 pub mod discord_voice;
 pub mod effect;
+pub mod engine_children;
 pub mod error;
 pub mod fleet;
 pub mod goals;
