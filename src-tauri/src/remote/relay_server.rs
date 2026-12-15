@@ -8340,8 +8340,9 @@ mod tests {
                 }
             }
         });
-        tokio::time::pause();
-        let closed = timeout(TRANSFER_TIMEOUT * 3, async {
+        // Real time on purpose: under a paused clock the runtime can jump past the bound before
+        // it delivers the hang-up the pump's timeout caused.
+        let closed = timeout(TRANSFER_TIMEOUT + Duration::from_secs(15), async {
             loop {
                 match hangup.next().await {
                     None | Some(Err(_)) | Some(Ok(TMessage::Close(_))) => break,
@@ -8350,7 +8351,6 @@ mod tests {
             }
         })
         .await;
-        tokio::time::resume();
         assert!(
             closed.is_ok(),
             "a client that stops reading must not pin the channel"
