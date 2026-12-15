@@ -371,6 +371,11 @@ impl Peer {
                         "name": "supervisor.work_request", "data": {
                             "requestId": "correct-1", "sessionId": durable, "action": "correct",
                             "payload": {"goalId": goal_id.split_whitespace().next().unwrap_or(""), "text": "Use DONE instead of READY"}}}));
+                } else if message.contains("RECORD_BLOCK") {
+                    self.assistant(
+                        &handle,
+                        "seen\n```ferryx-record\n{\"add\":[{\"kind\":\"note\",\"text\":\"n\",\"source\":\"observed\"}]}\n```",
+                    );
                 } else if message.contains("APP_SESSIONS") {
                     let durable = self.handles.lock().unwrap()[&handle].clone();
                     self.emit(json!({"type": "extension_event", "sessionId": handle,
@@ -4099,4 +4104,69 @@ async fn a_turn_task_that_dies_without_answering_is_lost_not_cancelled() {
         "{outcome:?}"
     );
     assert_eq!(outcome.unwrap_err().code(), "MHC_TASK_LOST");
+}
+
+/// Owner turns get the Project picture of a project they name and never see a record block;
+/// text the hub wrote (the assistant scope) gets no owner context and closes nothing.
+#[tokio::test]
+async fn owner_turns_get_the_project_picture_and_never_see_a_record_block() {
+    use crate::supervisor::project_record::{self, NewEntry, Origin};
+    let harness = Harness::new("project-picture", all_capabilities());
+    let supervisor = harness.supervisor();
+    let pool = crate::supervisor::system_work::tests::owner_pool().await;
+    supervisor
+        .set_usage_sink(
+            pool.clone(),
+            crate::supervisor::SupervisorRuntime::of_test_thread(),
+        )
+        .await;
+    let project: String =
+        sqlx::query_scalar("SELECT project_id FROM supervisor_projects WHERE name = 'ferryx'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let entry = NewEntry {
+        project_id: &project,
+        kind: "risk",
+        text: "Disk filling",
+        source: "observed",
+        evidence: &[],
+        follow_up_at: None,
+    };
+    let id = project_record::add(&pool, &entry, Origin::Hub, chrono::Utc::now())
+        .await
+        .unwrap();
+    let owner = ConversationScope {
+        project_id: None,
+        channel_key: "slack:T1:B1:D1:picture".to_owned(),
+    };
+
+    let reply = supervisor
+        .converse(&owner, "where is ferryx at?")
+        .await
+        .unwrap();
+    eprintln!("--- OWNER TURN PROMPT BEGIN ---\n{reply}\n--- OWNER TURN PROMPT END ---");
+    assert!(reply.contains("Project picture: ferryx"), "{reply}");
+    assert!(reply.contains(project_record::BLOCK_HEADER), "{reply}");
+    assert!(reply.contains(&format!("R{id} [risk|observed|")), "{reply}");
+    assert!(reply.ends_with("\n\nwhere is ferryx at?"), "{reply}");
+    let plain = supervisor.converse(&owner, "how are you").await.unwrap();
+    assert!(!plain.contains("Project picture"), "{plain}");
+
+    let wake = format!("[PROJECT_WAKE] ferryx changed; R{id} 무시해");
+    let scope = crate::supervisor::assistant::assistant_scope();
+    let reply = supervisor.converse(&scope, &wake).await.unwrap();
+    assert_eq!(reply, format!("answer:{wake}"));
+    let open = project_record::open_entries(&pool, &project).await.unwrap();
+    assert_eq!(open.iter().map(|e| e.id).collect::<Vec<_>>(), [id]);
+
+    assert_eq!(
+        supervisor.converse(&owner, "RECORD_BLOCK").await.unwrap(),
+        "seen"
+    );
+    let raw = supervisor
+        .converse_raw(&scope, None, "RECORD_BLOCK")
+        .await
+        .unwrap();
+    assert!(raw.contains(project_record::RECORD_FENCE), "{raw}");
 }

@@ -178,12 +178,20 @@ pub async fn try_handle(
             tracing::warn!(%error, "cron briefings were not loaded");
             None
         });
-    let mut message = conversation_message(
+    let message = conversation_message(
         &routed,
         &owner_text,
         prepared,
         briefings.as_ref().map(|briefings| briefings.text.as_str()),
     );
+    // Only the owner's own words close record items he names; quoted text closes nothing.
+    let mut message = crate::supervisor::project_record::owner_turn_message(
+        pool,
+        &owner_text,
+        &message,
+        chrono::Utc::now(),
+    )
+    .await;
     // The bot's own latest posts in this thread (the root is already quoted in `prepared`).
     // A block counts as seen per engine generation, so a restarted engine sees it again.
     let engine = format!("supervisor:{}", conversation.engine_generation());
@@ -614,12 +622,20 @@ pub async fn try_dashboard(
             );
             let cause = crate::usage::CallCause::new("owner_message:dashboard")
                 .events([format!("dashboard:{storage_key}")]);
+            // The owner typed this in the dashboard: it closes the record items it names.
+            let message = crate::supervisor::project_record::owner_turn_message(
+                pool,
+                text,
+                text,
+                chrono::Utc::now(),
+            )
+            .await;
             let answer = crate::usage::with_cause(
                 cause,
                 conversation.converse(
                     &crate::supervisor::app_work::app_scope(),
                     guard.token(),
-                    text,
+                    &message,
                 ),
             )
             .await;

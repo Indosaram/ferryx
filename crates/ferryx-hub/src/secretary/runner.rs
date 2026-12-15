@@ -512,7 +512,7 @@ async fn run_watch(
 }
 
 /// The targets of a brief: (occurrence job id, target).
-fn brief_targets(
+pub(crate) fn brief_targets(
     job: &str,
     settings: &Settings,
     home_session: Option<&str>,

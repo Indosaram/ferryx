@@ -10244,8 +10244,8 @@ impl DaemonServer {
                 Ok(DaemonRequest::ReferenceChatIdentity) => DaemonResponse::ReferenceChatIdentityOk {
                     identity: crate::remote::server::desktop_reference_chat_identity(&self.remote_state),
                 },
-                Ok(DaemonRequest::AgentMemoryBlock { cwd }) => DaemonResponse::AgentMemoryBlockOk {
-                    block: crate::hub_runtime::agent_memory_block(&self.remote_state, cwd).await,
+                Ok(DaemonRequest::AgentMemoryBlock { cwd, session_id }) => DaemonResponse::AgentMemoryBlockOk {
+                    block: crate::hub_runtime::agent_memory_block(&self.remote_state, cwd, session_id).await,
                 },
                 Ok(DaemonRequest::ReferenceChat { request }) => {
                     let session_id = request.target.target.backend_session_id.as_str();
