@@ -618,7 +618,9 @@ pub(super) async fn spawn_generation(
     // and kills it after a short grace; the next generation's supervise call re-enables it.
     // Upgrade path: an installation that resolves no mhc installs the pinned runtime once in
     // the background; then mhc's resolved models are recorded for the setup status.
-    tasks.push(tokio::spawn(setup::ensure_runtime_on_start(launch.hub.pool.clone())));
+    tasks.push(tokio::spawn(setup::ensure_runtime_on_start(
+        launch.hub.pool.clone(),
+    )));
     // from_env reads the hub env file: off the async runtime threads.
     let mhc_config = match tokio::task::spawn_blocking(
         ferryx_hub::meta::mhc_profile::MhcProfileConfig::from_env,

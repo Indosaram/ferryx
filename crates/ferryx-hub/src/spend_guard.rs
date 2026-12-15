@@ -777,7 +777,6 @@ mod tests {
         assert_eq!(Refusal::OverageEnable.code(), "SPEND_OVERAGE_REFUSED");
     }
 
-
     #[test]
     fn a_spend_offer_dialog_is_detected_and_cancelled() {
         for (message, expected) in [

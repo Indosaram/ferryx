@@ -117,7 +117,10 @@ pub fn parse_brief(reply: &str) -> Option<Brief> {
     Some(Brief {
         summary: field("summary")?,
         action: field("action").filter(|action| {
-            !matches!(action.trim_end_matches('.').to_ascii_lowercase().as_str(), "none" | "null")
+            !matches!(
+                action.trim_end_matches('.').to_ascii_lowercase().as_str(),
+                "none" | "null"
+            )
         }),
     })
 }
@@ -266,7 +269,11 @@ mod tests {
         let fenced = fenced_email(&hostile, &a);
         assert!(fenced.starts_with(&format!("<{a}>\n")));
         assert!(fenced.ends_with(&format!("\n</{a}>")));
-        assert_eq!(fenced.matches(&format!("</{a}>")).count(), 1, "only the real closing tag");
+        assert_eq!(
+            fenced.matches(&format!("</{a}>")).count(),
+            1,
+            "only the real closing tag"
+        );
         assert!(!fenced.contains("</email>"));
     }
 

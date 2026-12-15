@@ -519,9 +519,23 @@ mod status {
         assert_eq!(
             keys,
             [
-                "adoptable", "autoCutover", "engineEnabled", "engineFault", "engineInstalled",
-                "engineState", "intake", "memoryImport", "mhcInstall", "mhcModels", "missingCapabilities",
-                "nextAction", "owner", "projects", "restartRequired", "retiredModelKeys", "supervisorHealthy",
+                "adoptable",
+                "autoCutover",
+                "engineEnabled",
+                "engineFault",
+                "engineInstalled",
+                "engineState",
+                "intake",
+                "memoryImport",
+                "mhcInstall",
+                "mhcModels",
+                "missingCapabilities",
+                "nextAction",
+                "owner",
+                "projects",
+                "restartRequired",
+                "retiredModelKeys",
+                "supervisorHealthy",
             ]
         );
         assert!(value["mhcInstall"].is_null());
@@ -568,12 +582,20 @@ mod status {
         };
         record(&pool, &Ok(models.clone())).await.unwrap();
         let status = setup_status(&pool, EngineView::default()).await.unwrap();
-        assert_eq!(status.mhc_models.and_then(|probe| probe.models), Some(models));
+        assert_eq!(
+            status.mhc_models.and_then(|probe| probe.models),
+            Some(models)
+        );
         assert!(status.engine_fault.is_none());
-        record(&pool, &Err("mhc resolved no default model".into())).await.unwrap();
+        record(&pool, &Err("mhc resolved no default model".into()))
+            .await
+            .unwrap();
         let status = setup_status(&pool, EngineView::default()).await.unwrap();
         let fault = status.engine_fault.expect("unresolved model fault");
-        assert_eq!((fault.code.as_str(), fault.message.as_str()), (MHC_MODEL_UNRESOLVED, "mhc resolved no default model"));
+        assert_eq!(
+            (fault.code.as_str(), fault.message.as_str()),
+            (MHC_MODEL_UNRESOLVED, "mhc resolved no default model")
+        );
     }
 
     #[tokio::test]

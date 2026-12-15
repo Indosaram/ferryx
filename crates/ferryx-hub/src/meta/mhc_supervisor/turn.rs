@@ -17,7 +17,9 @@ impl TurnCollector {
     pub(super) fn observe(&mut self, event: &Value) -> Step {
         self.events += 1;
         if self.events > MAX_TURN_EVENTS {
-            return Step::Refuse(SupervisorFault::protocol("the turn exceeded the event limit"));
+            return Step::Refuse(SupervisorFault::protocol(
+                "the turn exceeded the event limit",
+            ));
         }
         match event.get("type").and_then(Value::as_str) {
             Some("message_end") => {
@@ -44,15 +46,18 @@ impl TurnCollector {
                     self.model = Some(model);
                 }
                 if let Some(pinned) = &self.pinned {
-                    let reported = self.model.as_deref().map(|model| {
-                        match self.provider.as_deref() {
-                            Some(provider) if !provider.is_empty() => format!("{provider}/{model}"),
-                            _ => model.to_owned(),
-                        }
-                    });
-                    if let Err(error) = crate::spend_guard::check_model_pin(
-                        Some(pinned), reported.as_deref(),
-                    ) {
+                    let reported =
+                        self.model
+                            .as_deref()
+                            .map(|model| match self.provider.as_deref() {
+                                Some(provider) if !provider.is_empty() => {
+                                    format!("{provider}/{model}")
+                                }
+                                _ => model.to_owned(),
+                            });
+                    if let Err(error) =
+                        crate::spend_guard::check_model_pin(Some(pinned), reported.as_deref())
+                    {
                         return Step::Refuse(SupervisorFault::provider(&error.to_string()));
                     }
                 }

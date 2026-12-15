@@ -80,7 +80,10 @@ pub struct ModelProbe {
 /// Reads mhc's `get_state` answer (`state`) and its agent settings (`settings`).
 pub fn models_from(state: &Value, settings: &Value) -> Result<MhcModels, String> {
     let text = |value: &Value| value.as_str().map(str::trim).unwrap_or("").to_owned();
-    let (provider, id) = (text(&state["model"]["provider"]), text(&state["model"]["id"]));
+    let (provider, id) = (
+        text(&state["model"]["provider"]),
+        text(&state["model"]["id"]),
+    );
     if provider.is_empty() || id.is_empty() {
         return Err(
             "mhc resolved no default model; set defaultProvider and defaultModel in its settings"
@@ -91,7 +94,13 @@ pub fn models_from(state: &Value, settings: &Value) -> Result<MhcModels, String>
     let retry = &settings["retry"];
     let fallback_chain = retry["fallbackChains"][default_model.as_str()]
         .as_array()
-        .map(|chain| chain.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .map(|chain| {
+            chain
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
     Ok(MhcModels {
         model_fallback: retry["modelFallback"].as_bool().unwrap_or(true),
@@ -114,7 +123,12 @@ pub async fn probe() -> Result<MhcModels, String> {
     .map_err(|error| format!("mhc probe preparation failed: {error}"))?;
     let state = tokio::time::timeout(PROBE_TIMEOUT, get_state(&binary))
         .await
-        .map_err(|_| format!("{binary} did not answer get_state within {}s", PROBE_TIMEOUT.as_secs()))??;
+        .map_err(|_| {
+            format!(
+                "{binary} did not answer get_state within {}s",
+                PROBE_TIMEOUT.as_secs()
+            )
+        })??;
     models_from(&state, &settings)
 }
 
@@ -142,7 +156,10 @@ async fn get_state(binary: &str) -> Result<Value, String> {
         .write_all(request.as_bytes())
         .await
         .map_err(|error| format!("write get_state: {error}"))?;
-    stdin.flush().await.map_err(|error| format!("write get_state: {error}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|error| format!("write get_state: {error}"))?;
     let stdout = child.stdout.take().ok_or("mhc stdout was not piped")?;
     let mut lines = BufReader::new(stdout).lines();
     while let Some(line) = lines
@@ -202,7 +219,11 @@ pub async fn recorded(pool: &SqlitePool) -> sqlx::Result<Option<ModelProbe>> {
 pub async fn default_model() -> Option<String> {
     static CACHE: OnceLock<Mutex<CachedModel>> = OnceLock::new();
     let cache = CACHE.get_or_init(Mutex::default);
-    let lock = || cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = || {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
     if let Some((at, model)) = lock().as_ref() {
         if at.elapsed() < DEFAULT_MODEL_TTL {
             return model.clone();
@@ -249,7 +270,11 @@ mod tests {
     #[test]
     fn a_state_without_a_model_is_unresolved() {
         assert!(models_from(&json!({"model": null}), &Value::Null).is_err());
-        assert!(models_from(&json!({"model": {"provider": "hms", "id": " "}}), &Value::Null).is_err());
+        assert!(models_from(
+            &json!({"model": {"provider": "hms", "id": " "}}),
+            &Value::Null
+        )
+        .is_err());
     }
 
     #[test]
@@ -263,7 +288,10 @@ mod tests {
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect();
-        assert_eq!(retired_keys_in(&env), ["FERRYX_HUB_MHC_MODEL", "OMON_BACKGROUND_MODEL"]);
+        assert_eq!(
+            retired_keys_in(&env),
+            ["FERRYX_HUB_MHC_MODEL", "OMON_BACKGROUND_MODEL"]
+        );
     }
 
     #[tokio::test]
@@ -278,8 +306,13 @@ mod tests {
         record(&pool, &Ok(models.clone())).await.unwrap();
         let probe = recorded(&pool).await.unwrap().unwrap();
         assert_eq!((probe.models, probe.error), (Some(models), None));
-        record(&pool, &Err("spawn mhc: not found".into())).await.unwrap();
+        record(&pool, &Err("spawn mhc: not found".into()))
+            .await
+            .unwrap();
         let probe = recorded(&pool).await.unwrap().unwrap();
-        assert_eq!((probe.models, probe.error.as_deref()), (None, Some("spawn mhc: not found")));
+        assert_eq!(
+            (probe.models, probe.error.as_deref()),
+            (None, Some("spawn mhc: not found"))
+        );
     }
 }

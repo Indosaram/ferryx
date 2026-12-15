@@ -2057,8 +2057,14 @@ mod tests {
     #[tokio::test]
     async fn session_ws_poll_widens_when_idle_and_wakes_on_message_notify() {
         assert_eq!(session_ws_poll_interval(false, false), SESSION_WS_IDLE_POLL);
-        assert_eq!(session_ws_poll_interval(true, false), SESSION_WS_ACTIVE_POLL);
-        assert_eq!(session_ws_poll_interval(false, true), SESSION_WS_ACTIVE_POLL);
+        assert_eq!(
+            session_ws_poll_interval(true, false),
+            SESSION_WS_ACTIVE_POLL
+        );
+        assert_eq!(
+            session_ws_poll_interval(false, true),
+            SESSION_WS_ACTIVE_POLL
+        );
 
         let notified = messages_changed().notified();
         tokio::pin!(notified);

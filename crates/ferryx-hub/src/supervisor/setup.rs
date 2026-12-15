@@ -535,7 +535,9 @@ pub async fn setup_status(
     let retired_model_keys = match crate::hub_env::env_file_path() {
         Some(path) => tokio::fs::read_to_string(path)
             .await
-            .map(|text| crate::model_policy::retired_keys_in(&crate::hub_env::parse_env_file(&text)))
+            .map(|text| {
+                crate::model_policy::retired_keys_in(&crate::hub_env::parse_env_file(&text))
+            })
             .unwrap_or_default(),
         None => Vec::new(),
     };

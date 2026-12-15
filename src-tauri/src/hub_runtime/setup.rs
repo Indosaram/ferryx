@@ -987,17 +987,51 @@ fn print_human(value: &Value) {
     }
     match value["mhcModels"]["models"].as_object() {
         Some(models) => {
-            let chain: Vec<&str> = models["fallbackChain"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            println!("mhc model        {} (from mhc's configuration)", models["defaultModel"].as_str().unwrap_or("-"));
-            println!("mhc fallback     {} {}", if models["modelFallback"] == true { "on" } else { "off" },
-                if chain.is_empty() { "(mhc's built-in chain)".to_owned() } else { chain.join(" -> ") });
+            let chain: Vec<&str> = models["fallbackChain"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            println!(
+                "mhc model        {} (from mhc's configuration)",
+                models["defaultModel"].as_str().unwrap_or("-")
+            );
+            println!(
+                "mhc fallback     {} {}",
+                if models["modelFallback"] == true {
+                    "on"
+                } else {
+                    "off"
+                },
+                if chain.is_empty() {
+                    "(mhc's built-in chain)".to_owned()
+                } else {
+                    chain.join(" -> ")
+                }
+            );
         }
-        None => println!("mhc model        {}", value["mhcModels"]["error"].as_str().unwrap_or("not probed yet")),
+        None => println!(
+            "mhc model        {}",
+            value["mhcModels"]["error"]
+                .as_str()
+                .unwrap_or("not probed yet")
+        ),
     }
-    for key in value["retiredModelKeys"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+    for key in value["retiredModelKeys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
         println!("retired env key  {key}: ignored, models come from mhc; delete it from the hub env file");
     }
-    println!("owner            {}", value["owner"]["ownerPrincipal"].as_str().unwrap_or("(none)"));
+    println!(
+        "owner            {}",
+        value["owner"]["ownerPrincipal"]
+            .as_str()
+            .unwrap_or("(none)")
+    );
     println!("projects         {}", value["projects"]);
     println!(
         "intake           unified={} legacy={}",

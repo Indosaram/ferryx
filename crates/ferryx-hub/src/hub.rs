@@ -255,7 +255,10 @@ impl Hub {
                 return;
             }
             // Only an enabled pass asks mhc for its default model.
-            let config = SummaryConfig { model: crate::model_policy::default_model().await, ..config };
+            let config = SummaryConfig {
+                model: crate::model_policy::default_model().await,
+                ..config
+            };
             let now_ms = Utc::now().timestamp_millis();
             match hub
                 .summaries

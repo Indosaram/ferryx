@@ -2755,7 +2755,11 @@ mod tests {
         assert_eq!(prompts.len(), 2);
         // No route names a model: mhc's default model runs, the hub passes none.
         assert!(launches.iter().all(|launch| {
-            !launch["args"].as_array().unwrap().iter().any(|arg| arg == "--model")
+            !launch["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|arg| arg == "--model")
         }));
         assert!(!frames.iter().any(|f| matches!(
             f["type"].as_str(),
