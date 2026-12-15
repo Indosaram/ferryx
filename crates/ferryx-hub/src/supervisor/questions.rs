@@ -261,7 +261,9 @@ pub async fn answer_question(
     // it of at least 8 characters) is not part of the answer.
     let answer = answer_text
         .split_whitespace()
-        .filter(|token| !(token.len() >= 8 && question_id.starts_with(token.trim_end_matches([':', ','])))
+        .filter(|token| {
+            !(token.len() >= 8 && question_id.starts_with(token.trim_end_matches([':', ','])))
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let answer = answer.trim();
