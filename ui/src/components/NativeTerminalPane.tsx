@@ -3797,7 +3797,7 @@ export function NativeTerminalPane({
     let streamRegistration: Promise<void> | null = null;
     ensureStreamListenerRef.current = () => {
       if (streamRegistration) return streamRegistration;
-      streamRegistration = listen<{ sessionId: string }>("native_terminal_stream_ended", (event) => {
+      streamRegistration = listen<{ sessionId: string; cause: "exited" | "daemonDisconnected" }>("native_terminal_stream_ended", (event) => {
       if (!isSubscribed || event.payload.sessionId !== targetSessionId) return;
       streamRecoveryRequested = true;
       if (streamRecoveryPending) return;
