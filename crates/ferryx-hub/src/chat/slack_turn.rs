@@ -2520,6 +2520,12 @@ pub async fn intercept(config: &'static SlackTurnConfig, pool: &SqlitePool, fram
     let Some(admitted) = admit_for_hub(pool, config, payload).await else {
         return false;
     };
+    crate::outbound_rate::note_owner_message(
+        PLATFORM,
+        &admitted.channel,
+        admitted.reply_thread.as_deref(),
+        &admitted.message_ts,
+    );
     let pool = pool.clone();
     super::slack::spawn_carrying_test_api(async move {
         handle(config, &pool, admitted).await;

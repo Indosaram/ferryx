@@ -908,6 +908,8 @@ pub(super) async fn spawn_generation(
     )));
     // The judge records its calls and breakers in the hub store; breakers never message the owner.
     ferryx_hub::judge::install_pool(launch.hub.pool.clone());
+    // Caps plain bot posts per owner conversation and posts the collapse line of held ones.
+    tasks.push(tokio::spawn(ferryx_hub::outbound_rate::serve(launch.hub.pool.clone())));
     // omo's Full Disk Access owner DM, once per hub binary.
     {
         let pool = launch.hub.pool.clone();

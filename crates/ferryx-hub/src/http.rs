@@ -59,6 +59,10 @@ pub fn router(pool: SqlitePool, web_root: PathBuf) -> Router {
         .route("/api/approvals/{id}/resolve", post(resolve_approval))
         .route("/api/approvals/allowlist", get(api::allowlist))
         .route("/api/autonomy/precedents", get(api::precedents))
+        .route(
+            crate::outbound_rate::DASHBOARD_ROUTE,
+            get(api::outbound_overflow),
+        )
         .route("/api/bots", get(api::list_bots).post(api::create_bot))
         .route(
             "/api/bots/{id}",

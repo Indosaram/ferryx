@@ -44,6 +44,9 @@ pub async fn post_json(method: &str, body: &Value) -> Result<Value> {
     let mut body = body.clone();
     crate::outbound_redact::redact_slack_body(method, &mut body);
     let token = token()?;
+    if crate::outbound_rate::hold_slack_post(method, &body).await {
+        return Ok(crate::outbound_rate::held_response(&body));
+    }
     let base = super::slack::api_base();
     super::slack::refuse_live_endpoint(&base)?;
     let value: Value = client(&base)?
@@ -77,12 +80,13 @@ pub async fn post_form(method: &str, fields: &[(&str, &str)]) -> Result<Value> {
     checked(method, value)
 }
 
-/// Posts a top-level message and returns its `ts`.
+/// Posts a top-level message and returns its `ts`. The caller needs that `ts`, so the post is
+/// never held by the outbound rate cap (it still counts toward it).
 pub async fn post_message(channel: &str, text: &str) -> Result<String> {
-    let value = post_json(
+    let value = crate::outbound_rate::keep(post_json(
         "chat.postMessage",
         &serde_json::json!({"channel": channel, "text": text}),
-    )
+    ))
     .await?;
     value
         .get("ts")
@@ -91,13 +95,14 @@ pub async fn post_message(channel: &str, text: &str) -> Result<String> {
         .ok_or_else(|| HubError::message("slack chat.postMessage returned no ts"))
 }
 
-/// Posts a threaded supervisor reply and returns Slack's message timestamp when available.
+/// Posts a threaded supervisor reply and returns Slack's message timestamp when available. It
+/// answers the owner, so the outbound rate cap never holds it.
 pub async fn post_returning_ts(channel: &str, thread: Option<&str>, text: &str) -> Result<Option<String>> {
     let mut body = serde_json::json!({"channel": channel, "text": text});
     if let Some(thread) = thread {
         body["thread_ts"] = Value::String(thread.to_owned());
     }
-    let value = post_json("chat.postMessage", &body).await?;
+    let value = crate::outbound_rate::keep(post_json("chat.postMessage", &body)).await?;
     Ok(value.get("ts").and_then(Value::as_str).map(str::to_owned))
 }
 
