@@ -329,6 +329,13 @@ async fn open_ids(rig: &Rig) -> Vec<i64> {
         .collect()
 }
 
+/// The wake reply of [`wake_on_waiting`]: [`BLOCKER`] with a record block adding it.
+fn blocker_with_record() -> String {
+    let record = json!({"add": [{"kind": "blocker", "text": "session:host-a/s1 입력 대기 중",
+        "source": "observed", "evidence": ["session:host-a/s1"]}]});
+    format!("{BLOCKER}\n{}\n{record}\n```", project_record::RECORD_FENCE)
+}
+
 /// A first, silent look at 01:00, then s1 turns waiting for input at 01:10 and the wake reports
 /// [`BLOCKER`] with a record block adding it. Returns the second wake's id.
 async fn wake_on_waiting(rig: &Rig) -> i64 {
@@ -337,12 +344,7 @@ async fn wake_on_waiting(rig: &Rig) -> i64 {
     for minute in 1..=5 {
         assert_eq!(rig.tick(at(1, minute)).await, None, "no change");
     }
-    let record = json!({"add": [{"kind": "blocker", "text": "session:host-a/s1 입력 대기 중",
-        "source": "observed", "evidence": ["session:host-a/s1"]}]});
-    rig.wake_reply(&format!(
-        "{BLOCKER}\n{}\n{record}\n```",
-        project_record::RECORD_FENCE
-    ));
+    rig.wake_reply(&blocker_with_record());
     rig.fleet.set(vec![session("s1", "waiting", "main")]);
     let woken = rig
         .tick(at(1, 10))
@@ -444,7 +446,8 @@ async fn s2_a_session_waiting_for_input_interrupts_once_and_records_a_blocker() 
 
 /// S3: the same "R1 무시해" closes nothing when forwarded through Telegram or quoted on Slack,
 /// closes R1 as declined when the owner writes it on Slack, and the same finding on a later
-/// wake reaches the owner no more.
+/// wake, record block and all, reaches the owner no more and does not come back as an open
+/// entry for the next brief. The owner's own Telegram words close an item too.
 #[cfg(feature = "hub-slack")]
 #[tokio::test]
 async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again() {
@@ -514,11 +517,11 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
     );
 
     // A silent wake in between, so the finding is not the baseline's reply and only the close
-    // can keep it back; then the same finding again.
+    // can keep it back; then the same finding again, with the same record block as S2.
     rig.wake_reply("NO_REPLY");
     rig.fleet.set(vec![session("s1", "working", "main")]);
     rig.tick(at(2, 0)).await.expect("a change wakes");
-    rig.wake_reply(BLOCKER);
+    rig.wake_reply(&blocker_with_record());
     rig.fleet.set(vec![session("s1", "waiting", "main")]);
     let again = rig.tick(at(2, 10)).await.expect("the same finding's wake");
     let wakes = tagged(&rig.harness, WAKE_TAG);
@@ -540,6 +543,44 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
             .unwrap(),
         1
     );
+    assert!(open_ids(&rig).await.is_empty(), "the declined blocker is not recorded again");
+    assert_eq!(count(pool, "SELECT COUNT(*) FROM supervisor_project_record").await, 1);
+    // So the 13:00 window has nothing to raise: no Projects prompt, nothing sent.
+    rig.brief_tick(&windows_only(), one_pm()).await;
+    assert!(tagged(&rig.harness, BRIEF_TAG).is_empty());
+    assert_eq!(app_lines(&rig.pool).await, [BLOCKER]);
+
+    // Positive control for the Telegram gate: the owner's own Telegram words close an item.
+    let s2 = vec!["session:host-a/s2".to_owned()];
+    let entry = project_record::NewEntry {
+        project_id: &rig.project,
+        kind: "risk",
+        text: "session:host-a/s2 may lose its work",
+        source: "observed",
+        evidence: &s2,
+        follow_up_at: None,
+    };
+    let risk = project_record::add(pool, &entry, project_record::Origin::Hub, at(5, 0))
+        .await
+        .unwrap();
+    let own_words = format!("R{risk} 무시해");
+    let update = parse_update(&private(CHAT, 2, &own_words)).unwrap();
+    as_standby(telegram.handle_update(update)).await.unwrap();
+    let told = format!("Owner closed R{risk} (declined).");
+    assert!(
+        prompts(&rig.harness)
+            .iter()
+            .any(|prompt| prompt.contains(&told) && prompt.ends_with(&own_words)),
+        "the owner's Telegram turn is told what closed"
+    );
+    assert!(open_ids(&rig).await.is_empty());
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT close_reason FROM supervisor_project_record WHERE id = ?")
+            .bind(risk)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(reason.as_deref(), Some("declined"));
 }
 
 /// S4: a second session on the same branch is a fact line of the wake, and the risk the

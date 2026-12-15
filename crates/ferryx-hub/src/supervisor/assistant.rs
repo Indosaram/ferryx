@@ -483,69 +483,13 @@ fn evidence_in(text: &str) -> Vec<String> {
     keys
 }
 
-/// Whether `finding` of `project_id` was already closed in the
-/// [`project_record::CLOSED_LIKE_DAYS`] before `now`: an entry of any kind the owner declined
-/// cites one of its evidence refs, or an entry of its own kind has its text or, closed as done
-/// or superseded, one of its refs ([`project_record::is_closed_like`]).
-async fn is_closed(
-    pool: &SqlitePool,
-    project_id: &str,
-    finding: &Finding,
-    now: DateTime<Utc>,
-) -> Result<bool, SupervisorError> {
-    let keys = evidence_in(&finding.text);
-    if cites_declined(pool, project_id, &keys, now).await? {
-        return Ok(true);
-    }
-    let kind = finding.record_kind();
-    if keys.is_empty() {
-        return project_record::is_closed_like(pool, project_id, kind, &finding.text, None, now)
-            .await;
-    }
-    for key in &keys {
-        let closed =
-            project_record::is_closed_like(pool, project_id, kind, &finding.text, Some(key), now)
-                .await?;
-        if closed {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether an entry of `project_id`, of any kind, that the owner declined in the
-/// [`project_record::CLOSED_LIKE_DAYS`] before `now` has one of `keys` as its evidence key.
-async fn cites_declined(
-    pool: &SqlitePool,
-    project_id: &str,
-    keys: &[String],
-    now: DateTime<Utc>,
-) -> Result<bool, SupervisorError> {
-    let since = stamp(now - TimeDelta::days(project_record::CLOSED_LIKE_DAYS));
-    for key in keys {
-        let closed: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM supervisor_project_record
-                 WHERE project_id = ? AND evidence_key = ? AND closed_at >= ?
-                   AND close_reason = 'declined')",
-        )
-        .bind(project_id)
-        .bind(key)
-        .bind(&since)
-        .fetch_one(pool)
-        .await?;
-        if closed {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Applies the speak policy to the (record-block-free) `reply` of the in-flight wake `wake_id`
 /// of `project_id` and ends the wake with the outcome.
 ///
 /// An explicit silence or an empty reply says nothing. A finding is dropped when the record
-/// recently closed it (`is_closed`): an entry of any kind the owner declined cites one of its
-/// evidence refs, or an entry of its own kind has its text or one of its refs. Blockers and risks are sent at once,
+/// recently closed it ([`project_record::is_closed_finding`] over the session, PR and goal refs
+/// its text names), the same rule [`project_record::apply`] keeps it out of the record by.
+/// Blockers and risks are sent at once,
 /// as one message, through the secretary delivery to the brief targets (`home_session` is the
 /// owner's home chat session) under occurrence `assistant-<wake id>`, unless it is quiet hours
 /// or the day's interrupts are spent. Every other finding becomes a brief item.
@@ -575,7 +519,16 @@ pub async fn deliver(
     let mut held = Vec::new();
     if !reply.is_empty() && !is_explicit_silence(reply) {
         for finding in findings(reply) {
-            if is_closed(pool, project_id, &finding, now).await? {
+            let closed = project_record::is_closed_finding(
+                &mut *pool.acquire().await?,
+                project_id,
+                finding.record_kind(),
+                &finding.text,
+                &evidence_in(&finding.text),
+                now,
+            )
+            .await?;
+            if closed {
                 continue;
             }
             if finding.is_urgent() {

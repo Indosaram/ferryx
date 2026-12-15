@@ -293,6 +293,51 @@ pub async fn is_closed_like(
     evidence_key: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<bool, SupervisorError> {
+    let keys: Vec<String> = evidence_key.map(str::to_owned).into_iter().collect();
+    closed_like(&mut *pool.acquire().await?, project_id, kind, text, &keys, now).await
+}
+
+/// Whether a finding of `kind` with `text`, citing the evidence keys `keys` (each from
+/// [`evidence_key`]), is closed for `project_id` in the [`CLOSED_LIKE_DAYS`] before `now`, so it
+/// is neither said nor recorded again: an entry of any kind the owner declined has one of `keys`
+/// as its evidence key, or a closed entry of `kind` has one of `keys` or the same text after
+/// [`normalize_text`] ([`is_closed_like`]). Wake delivery and [`apply`] both judge by it.
+pub async fn is_closed_finding(
+    conn: &mut SqliteConnection,
+    project_id: &str,
+    kind: Kind,
+    text: &str,
+    keys: &[String],
+    now: DateTime<Utc>,
+) -> Result<bool, SupervisorError> {
+    let since = stamp(now - Duration::days(CLOSED_LIKE_DAYS));
+    for key in keys {
+        let declined: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_project_record
+                 WHERE project_id = ? AND evidence_key = ? AND closed_at >= ?
+                   AND close_reason = 'declined')",
+        )
+        .bind(project_id)
+        .bind(key)
+        .bind(&since)
+        .fetch_one(&mut *conn)
+        .await?;
+        if declined {
+            return Ok(true);
+        }
+    }
+    closed_like(conn, project_id, kind, text, keys, now).await
+}
+
+/// The [`is_closed_like`] rule for any of `keys` (text only when `keys` is empty).
+async fn closed_like(
+    conn: &mut SqliteConnection,
+    project_id: &str,
+    kind: Kind,
+    text: &str,
+    keys: &[String],
+    now: DateTime<Utc>,
+) -> Result<bool, SupervisorError> {
     let closed: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT text, evidence_key FROM supervisor_project_record
           WHERE project_id = ? AND kind = ? AND closed_at >= ?",
@@ -300,11 +345,13 @@ pub async fn is_closed_like(
     .bind(project_id)
     .bind(kind.as_str())
     .bind(stamp(now - Duration::days(CLOSED_LIKE_DAYS)))
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     let text = normalize_text(text);
     Ok(closed.iter().any(|(closed_text, closed_key)| {
-        (evidence_key.is_some() && closed_key.as_deref() == evidence_key)
+        closed_key
+            .as_ref()
+            .is_some_and(|closed_key| keys.contains(closed_key))
             || normalize_text(closed_text) == text
     }))
 }
@@ -651,8 +698,12 @@ fn parse_record_id(id: &str) -> Option<i64> {
 
 /// Writes `directives` for `project_id` at `now`, all or nothing: every closed id must be an
 /// open entry of that project and every added entry must validate, or nothing is written. An
-/// added entry whose kind and text equal an open entry of the project (one a repeated reply
-/// already added) is skipped.
+/// added entry is skipped when its kind and text equal an open entry of the project (one a
+/// repeated reply already added), or when the record already closed it ([`is_closed_finding`]
+/// over the keys of all its evidence refs, judged before this reply's own closes, so a
+/// replacement for an entry it closes is still added): a finding the owner declined or that was
+/// closed in the last [`CLOSED_LIKE_DAYS`] never comes back as an open entry through a wake.
+/// An owner-authored [`add`] is not judged this way.
 pub async fn apply(
     pool: &SqlitePool,
     project_id: &str,
@@ -673,12 +724,26 @@ pub async fn apply(
     }
     let mut applied = Applied::default();
     let mut tx = pool.begin_write().await?;
+    let mut closed = Vec::with_capacity(valid.len());
+    for entry in &valid {
+        let keys: Vec<String> = entry
+            .evidence
+            .iter()
+            .filter_map(|reference| evidence_key(reference))
+            .collect();
+        let was_closed =
+            is_closed_finding(&mut tx, project_id, entry.kind, &entry.text, &keys, now).await?;
+        closed.push(was_closed);
+    }
     for closing in &directives.close {
         require_open(&mut tx, project_id, closing.id).await?;
         mark_closed(&mut tx, closing.id, closing.reason, None, now).await?;
         applied.closed.push(closing.id);
     }
-    for entry in &valid {
+    for (entry, closed) in valid.iter().zip(closed) {
+        if closed {
+            continue;
+        }
         let repeated: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM supervisor_project_record
                  WHERE project_id = ? AND kind = ? AND text = ? AND closed_at IS NULL)",
@@ -1657,6 +1722,65 @@ mod tests {
         assert_eq!(not_found(error), "record entry");
         assert_eq!(open_ids(&f, &f.y).await, [theirs]);
         assert_eq!(rows(&f.pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_wake_cannot_bring_back_what_the_record_closed() {
+        let f = fixture().await;
+        let now = day(1) + Duration::days(CLOSED_LIKE_DAYS + 1);
+        let s1 = vec!["session:host-a/s1".to_string()];
+        let s2 = vec!["session:host-a/s2".to_string()];
+        let declined = f
+            .add(entry(&f.x, "blocker", "s1 waits for input", &s1), day(1))
+            .await;
+        let yesterday = now - Duration::days(1);
+        close(&f.pool, &f.x, declined, CloseReason::Declined, yesterday)
+            .await
+            .unwrap();
+        let old = f
+            .add(entry(&f.x, "risk", "Disk filling", &[]), day(1))
+            .await;
+        close(&f.pool, &f.x, old, CloseReason::Done, day(1))
+            .await
+            .unwrap();
+        let note = f
+            .add(entry(&f.x, "note", "Release on Friday", &s2), day(1))
+            .await;
+
+        // The owner declined s1: a reworded blocker on it, or a finding of another kind citing
+        // it among its refs, writes nothing.
+        let repeat = r#"{"add":[{"kind":"blocker","text":"s1 still waits for the owner","source":"observed","evidence":["Session: Host-A/s1"]},{"kind":"risk","text":"s1 may lose its work","source":"inferred","evidence":["pr:ex/x#9","session:host-a/s1"]}]}"#;
+        let (_, directives) = take_directives(&wake_reply(repeat));
+        let applied = apply(&f.pool, &f.x, &directives.unwrap(), now)
+            .await
+            .unwrap();
+        assert_eq!(applied, Applied::default());
+        assert_eq!(rows(&f.pool).await, 3);
+        assert_eq!(open_ids(&f, &f.x).await, [note]);
+
+        // An entry closed longer ago than CLOSED_LIKE_DAYS no longer holds its finding back, and a
+        // replacement for an entry the same reply supersedes is added on the same evidence.
+        let block = format!(
+            r#"{{"close":[{{"id":"R{note}","reason":"superseded"}}],"add":[{{"kind":"risk","text":"Disk filling","source":"observed"}},{{"kind":"note","text":"Release on Monday","source":"observed","evidence":["session:host-a/s2"]}}]}}"#
+        );
+        let (_, directives) = take_directives(&wake_reply(&block));
+        let applied = apply(&f.pool, &f.x, &directives.unwrap(), now)
+            .await
+            .unwrap();
+        assert_eq!(applied.closed, [note]);
+        assert_eq!(applied.added.len(), 2);
+        let mut open = open_ids(&f, &f.x).await;
+        open.sort_unstable();
+        assert_eq!(open, applied.added);
+
+        // The entry it superseded is now closed-like: its reworded text is not added again.
+        let again = r#"{"add":[{"kind":"note","text":"release on FRIDAY!","source":"observed"}]}"#;
+        let (_, directives) = take_directives(&wake_reply(again));
+        let applied = apply(&f.pool, &f.x, &directives.unwrap(), now)
+            .await
+            .unwrap();
+        assert!(applied.added.is_empty());
+        assert_eq!(rows(&f.pool).await, 5);
     }
 
     #[tokio::test]
