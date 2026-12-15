@@ -420,8 +420,11 @@ const VETO_EN: [&str; 14] = [
     "unless", "after", "before",
 ];
 /// Korean conditional, wish and question endings: a sentence with a word ending in one closes
-/// nothing (`R3 끝났으면`, `무시하거든`, `해결됐기를`, `끝났나요`, `해결됐니`).
-const VETO_KO_ENDINGS: [&str; 5] = ["면", "거든", "기를", "나요", "니"];
+/// nothing (`R3 끝났으면`, `무시하거든`, `해결됐기를`, `끝났나요`, `해결됐니`, `끝났나`, `됐냐`,
+/// `끝났을까`, `됐는지`, `끝났지요`, `됐죠`). A phone question often has no `?`.
+const VETO_KO_ENDINGS: [&str; 12] = [
+    "면", "거든", "기를", "나요", "니", "나", "냐", "까", "까요", "는지", "지요", "죠",
+];
 
 /// Record changes a wake reply asked for, parsed and shape-checked; [`apply`] validates them
 /// against the store.
@@ -1669,6 +1672,12 @@ mod tests {
         // a conditional, a lowercase id or a close word aimed at something else closes nothing.
         let nothing = [
             format!("R{a} 어떻게 됐나"),
+            format!("R{a} 끝났나"),
+            format!("R{a} 해결됐냐"),
+            format!("R{a} 끝났을까"),
+            format!("R{a} 끝났는지"),
+            format!("R{a} 끝났죠"),
+            format!("R{a} 됐지요"),
             format!("R{a} 어떻게 됐어?"),
             format!("R{a} 어떻게 됐어"),
             format!("R{a} 해결됐어?"),
