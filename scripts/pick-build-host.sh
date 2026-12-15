@@ -10,6 +10,12 @@
 # wrote; `--release <host> --lease <epoch>` still ends one of those.
 # A roster line with `slots=<n>` takes up to n claims at once; stdout is still the host
 # name alone, stderr names the slot, and --release finds the caller's own slot.
+# Two optional filters narrow the roster before any claim or idle check:
+#   FERRYX_BUILD_OS=linux|darwin|windows   only lines running that OS: a line's `os=` field,
+#     else its transport (ssh-darwin, ssh-win32, ssh-unix/instabox/cloud = linux), else for a
+#     relay line `uname -s` asked through `ferryx-cli exec`. A line whose OS stays unknown
+#     (unknown transport, failed probe) is skipped. Unset, every line is a candidate.
+#   FERRYX_BUILD_NO_CLOUD=1   cloud lines are skipped (boxes are small and Linux only).
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib/build-host-claims.sh" || { echo "picker: claim library missing: $HERE/lib/build-host-claims.sh" >&2; exit 2; }
@@ -42,6 +48,18 @@ case "$OWNER" in ''|*[!0-9]*) OWNER="" ;; esac
 fx_pid_alive "$OWNER" || {
   echo "picker: a claim needs a live owner process; run the build with scripts/build-remote.sh <slug> -- <command...>, or set FERRYX_BUILD_OWNER_PID to the live pid that drives it and holds the host until it exits" >&2
   exit 2
+}
+WANT_OS=${FERRYX_BUILD_OS:-}
+case "$WANT_OS" in
+  ''|linux|darwin|windows) ;;
+  *) echo "picker: FERRYX_BUILD_OS must be linux, darwin or windows (got '$WANT_OS')" >&2; exit 2 ;;
+esac
+NO_CLOUD=${FERRYX_BUILD_NO_CLOUD:-}
+
+# relay_os <host>: the OS of a relay host, asked through the same `ferryx-cli exec` channel
+# build-remote.sh runs commands on. Prints nothing when the host cannot be asked.
+relay_os() {
+  fx_uname_os "$(tmo 30 ferryx-cli exec --host "$1" -n -- /bin/sh -c 'uname -s' </dev/null 2>/dev/null | tr -d '\r' | tail -1)"
 }
 
 PROBE_UNIX='c=$(nproc 2>/dev/null || sysctl -n hw.ncpu); l=$(uptime | sed "s/.*load average[s]*: *//; s/[ ,].*//"); 
@@ -192,6 +210,24 @@ while read -r h transport target f4 f5 _rest; do
   fx_roster_fields ${f4:-} ${f5:-} ${_rest:-}
   md=$MD; mr=$MR; prio=$PRIO; nslots=$SLOTS
 
+  if [ "$NO_CLOUD" = 1 ] && [ "$transport" = cloud ]; then
+    echo "$h: cloud line skipped (FERRYX_BUILD_NO_CLOUD=1)" >&2
+    continue
+  fi
+  # The OS filter: the cheap answers (os= field, transport) here, a relay probe only
+  # once the host is known to have a free slot.
+  los=$OS; [ -n "$los" ] || los=$(fx_transport_os "$transport")
+  if [ -n "$WANT_OS" ]; then
+    if [ -n "$los" ] && [ "$los" != "$WANT_OS" ]; then
+      echo "$h: os $los, not $WANT_OS" >&2
+      continue
+    fi
+    case "$los:$transport" in
+      :relay|:ferryx-relay) ;;
+      :*) echo "$h: OS of transport $transport is unknown; skipped (FERRYX_BUILD_OS=$WANT_OS)" >&2; continue ;;
+    esac
+  fi
+
   # A live or unreadable claim holds its slot; the host is a candidate while any
   # slot is free. `shared` records a live claim on a sibling slot: its build is what
   # the probe will see running, so it must not make the host look busy.
@@ -217,6 +253,17 @@ while read -r h transport target f4 f5 _rest; do
     done
     cloud_hosts+=("$h $target $nslots ${FERRYX_CLI:-$ccli}")
     continue
+  fi
+  if [ -n "$WANT_OS" ] && [ -z "$los" ]; then
+    los=$(relay_os "$h")
+    if [ -z "$los" ]; then
+      echo "$h: OS probe (uname -s via ferryx-cli exec) failed; skipped (FERRYX_BUILD_OS=$WANT_OS)" >&2
+      continue
+    fi
+    if [ "$los" != "$WANT_OS" ]; then
+      echo "$h: os $los, not $WANT_OS" >&2
+      continue
+    fi
   fi
   read -r cores load ram disk busy runs extra < <(probe "$transport" "$target" "$h" "$nslots") || true
   if [ -z "${cores:-}" ]; then echo "$h: unreachable" >&2; continue; fi
@@ -288,6 +335,7 @@ fi
 #   1. Docker Cloud Sandboxes ($250 credit, Medium 4 vCPU/8 GiB $0.280/h, expires 2027-05-06)
 #   2. XenoCI macOS runners (prepaid credits)
 if [ -z "$best" ]; then
+  [ -z "$WANT_OS" ] || echo "no idle host with os $WANT_OS (FERRYX_BUILD_OS=$WANT_OS); wait and retry, never another OS" >&2
   cat >&2 <<'MSG'
 no idle free host and no free cloud sandbox slot (roster lines `<name> cloud <provider> slots=<n>`).
 Paid fallbacks, in this order:

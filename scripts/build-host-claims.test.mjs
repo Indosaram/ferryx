@@ -1040,3 +1040,93 @@ test("a ferryx-cli that reads `cloud exec` as a host is refused rather than give
   assert.equal(r.code, 3, r.err);
   assert.match(r.err, /sbx: ferryx-cli cannot run `cloud exec`/);
 });
+
+// --- host filters: FERRYX_BUILD_OS and FERRYX_BUILD_NO_CLOUD ---
+
+// A relay line's OS comes from `uname -s` through ferryx-cli exec; the stub answers with
+// `uname` (or fails when it is empty). FERRYX_RUNTIME_DIR points nowhere, so a relay line
+// that passes the filter reaches the load probe and reports itself unreachable.
+function osPicker(t, rosterText, probes, uname = "") {
+  const sb = pickerSandbox(t, rosterText, probes);
+  const bin = join(sb.dir, "..", "bin");
+  writeFileSync(join(bin, "ferryx-cli"), [
+    "#!/usr/bin/env bash",
+    `[ "$1" = exec ] && [ -n ${sq(uname)} ] && { printf '%s\\r\\n' ${sq(uname)}; exit 0; }`,
+    "exit 1",
+  ].join("\n"));
+  chmodSync(join(bin, "ferryx-cli"), 0o755);
+  const runtime = join(sb.dir, "..", "no-daemon");
+  const pickOs = (os, extra = {}) => sb.pick([], { FERRYX_BUILD_OS: os, FERRYX_RUNTIME_DIR: runtime, ...extra });
+  return { ...sb, runtime, pickOs };
+}
+
+test("os filter derives from transport", async t => {
+  const { dir, pickOs } = osPicker(t, "lin ssh-unix lin\nwin ssh-win32 win\nmac ssh-darwin mac\n",
+    { lin: IDLE, win: IDLE, mac: IDLE });
+  for (const [os, host] of [["windows", "win"], ["darwin", "mac"], ["linux", "lin"]]) {
+    const r = await pickOs(os);
+    assert.equal(r.code, 0, r.err);
+    assert.equal(r.out, `${host}\n`, `FERRYX_BUILD_OS=${os}`);
+    assert.equal(claimText(dir, host), ownClaim);
+  }
+  const bad = await pickOs("freebsd");
+  assert.equal(bad.code, 2, "an unknown OS name is a usage error");
+  assert.equal(bad.out, "");
+});
+
+test("os filter honours os= field", async t => {
+  const { pickOs } = osPicker(t, "box ssh-unix box 20 os=darwin priority=5\nlin ssh-unix lin\nwin ssh-win32 win os=bogus\n",
+    { box: IDLE, lin: IDLE, win: IDLE });
+  const mac = await pickOs("darwin");
+  assert.equal(mac.code, 0, mac.err);
+  assert.equal(mac.out, "box\n", "os= overrides the transport's linux");
+  assert.match(mac.err, /box: .*freeDisk=200G\/min=20G .*prio=5 /, "os= does not shift floors or priority");
+  const lin = await pickOs("linux");
+  assert.equal(lin.code, 0, lin.err);
+  assert.equal(lin.out, "lin\n");
+  assert.match(lin.err, /box: os darwin, not linux/);
+  const win = await pickOs("windows");
+  assert.equal(win.code, 0, win.err);
+  assert.equal(win.out, "win\n", "an invalid os= value falls back to the transport");
+});
+
+test("os filter skips unknown transport", async t => {
+  const { pickOs, pick, runtime } = osPicker(t, "sal salad org1\nodd sbx box1\nrmac relay rmac\n", {}, "Darwin");
+  const lin = await pickOs("linux");
+  assert.equal(lin.code, 3, lin.err);
+  assert.equal(lin.out, "");
+  assert.match(lin.err, /sal: OS of transport salad is unknown; skipped \(FERRYX_BUILD_OS=linux\)/);
+  assert.match(lin.err, /odd: OS of transport sbx is unknown; skipped/);
+  assert.match(lin.err, /rmac: os darwin, not linux/, "a relay line is asked its OS");
+  assert.match(lin.err, /no idle host with os linux/, "exit 3 names the OS");
+  const mac = await pickOs("darwin");
+  assert.equal(mac.code, 3, mac.err);
+  assert.match(mac.err, /rmac: unreachable/, "the darwin relay line passes the filter to the load probe");
+  const unset = await pick([], { FERRYX_RUNTIME_DIR: runtime, HOME: runtime });
+  assert.equal(unset.code, 3, unset.err);
+  assert.doesNotMatch(unset.err, /skipped|, not /, "no filter keeps today's behaviour");
+  assert.match(unset.err, /odd: unreachable/, "an unknown transport is still listed as before");
+  assert.match(unset.err, /rmac: unreachable/);
+});
+
+test("os filter skips a relay line whose OS probe fails", async t => {
+  const { pickOs } = osPicker(t, "rmac relay rmac\nlin ssh-unix lin\n", { lin: IDLE }, "");
+  const mac = await pickOs("darwin");
+  assert.equal(mac.code, 3, mac.err);
+  assert.match(mac.err, /rmac: OS probe \(uname -s via ferryx-cli exec\) failed; skipped \(FERRYX_BUILD_OS=darwin\)/);
+  assert.match(mac.err, /lin: os linux, not darwin/);
+  assert.match(mac.err, /no idle host with os darwin/);
+});
+
+test("no-cloud filter skips cloud lines", async t => {
+  const { pick } = cloudPicker(t, "busy ssh-unix busy\nsbx cloud daytona slots=2\n", { busy: "32 64.00 60 180 3" }, ["daytona"]);
+  const none = await pick([], { FERRYX_BUILD_NO_CLOUD: "1" });
+  assert.equal(none.code, 3, none.err);
+  assert.match(none.err, /sbx: cloud line skipped \(FERRYX_BUILD_NO_CLOUD=1\)/);
+  const windows = await pick([], { FERRYX_BUILD_OS: "windows" });
+  assert.equal(windows.code, 3, "a cloud box is linux, never a windows fallback: " + windows.err);
+  assert.match(windows.err, /sbx: os linux, not windows/);
+  const cloud = await pick();
+  assert.equal(cloud.code, 0, cloud.err);
+  assert.equal(cloud.out, "sbx\n", "without the filter the cloud fallback is unchanged");
+});
