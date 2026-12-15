@@ -1510,7 +1510,7 @@ pub async fn pending_approvals(State(state): State<HttpState>) -> ApiResult<Json
 
 pub async fn allowlist(State(state): State<HttpState>) -> ApiResult<Json<Value>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT pattern_key, created_at FROM approval_allowlist
+        "SELECT pattern_key, created_at FROM approval_allowlist WHERE disabled_at IS NULL
          UNION SELECT signature, created_at FROM action_precedents WHERE decision = 'allow' AND revoked_at IS NULL
          ORDER BY 2 DESC, 1",
     )

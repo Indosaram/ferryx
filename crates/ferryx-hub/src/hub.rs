@@ -44,6 +44,8 @@ impl Hub {
         // A checkpoint import staged `hub.sqlite.incoming`: swap it in before the pool exists.
         let pool =
             crate::checkpoint_import::open_with_staged_swap(&path, Utc::now().timestamp()).await?;
+        // Engines a crashed or killed previous hub left running are terminated in the background.
+        crate::engine_children::start(&pool).await;
         // Admission stays closed until this generation has looked at every open lane.
         let startup = crate::lanes::reconcile::install_startup_latch();
         // T7: recompute the last two UTC days of supervisor measurements before anything is
