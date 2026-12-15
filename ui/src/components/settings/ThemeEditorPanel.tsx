@@ -19,6 +19,7 @@ import {
 } from "../../lib/themePalettes";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
+import { AlertText, MicroButton } from "./primitives";
 import { ThemeColorField } from "./ThemeColorPicker";
 import { ThemeCssEditor } from "./ThemeCssEditor";
 import {
@@ -38,6 +39,16 @@ export type ThemeEditorPanelProps = {
 };
 
 type EditorTab = "quick" | "advanced" | "css";
+
+const DEFAULT_CANVAS: Record<ThemeAppearance, string> = {
+  dark: "#161821",
+  light: "#faf8fb",
+};
+
+const DEFAULT_ACCENT: Record<ThemeAppearance, string> = {
+  dark: "#7aa2f7",
+  light: "#2563eb",
+};
 
 function buildDraftDocument(params: {
   id: string;
@@ -85,8 +96,8 @@ export function ThemeEditorPanel({
         ? resolveDocumentRoles(initialTheme, initialBase)
         : createVividThemeColors(
             initialBase,
-            initialBase === "dark" ? "#161821" : "#faf8fb",
-            initialBase === "dark" ? "#7aa2f7" : "#4f46e5",
+            DEFAULT_CANVAS[initialBase],
+            DEFAULT_ACCENT[initialBase],
           ),
     [initialTheme, initialBase],
   );
@@ -138,8 +149,8 @@ export function ThemeEditorPanel({
         primaryColors,
         oppositeColors,
         seed: {
-          canvas: themeColorToHex(primaryColors.canvas) ?? "#161821",
-          accent: themeColorToHex(primaryColors.accent) ?? "#7aa2f7",
+          canvas: themeColorToHex(primaryColors.canvas) ?? DEFAULT_CANVAS[base],
+          accent: themeColorToHex(primaryColors.accent) ?? DEFAULT_ACCENT[base],
         },
         css,
       }),
@@ -371,13 +382,17 @@ export function ThemeEditorPanel({
                   variant="outline"
                   onClick={() => {
                     const nextBase: ThemeAppearance = base === "dark" ? "light" : "dark";
+                    const nextAccent =
+                      themeColorToHex(primaryColors.accent) === DEFAULT_ACCENT[base]
+                        ? DEFAULT_ACCENT[nextBase]
+                        : primaryColors.accent;
                     setBase(nextBase);
                     setEditingMode(nextBase);
                     setPrimaryColors(
                       createVividThemeColors(
                         nextBase,
-                        nextBase === "dark" ? "#161821" : "#faf8fb",
-                        primaryColors.accent,
+                        DEFAULT_CANVAS[nextBase],
+                        nextAccent,
                       ),
                     );
                   }}
@@ -390,11 +405,15 @@ export function ThemeEditorPanel({
                   size="sm"
                   variant="outline"
                   onClick={() => {
+                    const nextAccent =
+                      themeColorToHex(activeColors.accent) === DEFAULT_ACCENT[editingMode]
+                        ? DEFAULT_ACCENT[otherMode]
+                        : activeColors.accent;
                     setOppositeColors(
                       createVividThemeColors(
                         otherMode,
-                        otherMode === "light" ? "#faf8fb" : "#161821",
-                        activeColors.accent,
+                        DEFAULT_CANVAS[otherMode],
+                        nextAccent,
                       ),
                     );
                     setEditingMode(otherMode);
@@ -499,16 +518,14 @@ export function ThemeEditorPanel({
         <div className="space-y-3">
           <div className="flex flex-wrap gap-1">
             {THEME_ROLE_GROUPS.map((group) => (
-              <Button
+              <MicroButton
                 key={group.id}
                 type="button"
-                size="sm"
                 variant={activeGroup === group.id ? "secondary" : "ghost"}
                 onClick={() => setActiveGroup(group.id)}
-                className="h-7 px-2 text-[11px]"
               >
                 {group.label}
-              </Button>
+              </MicroButton>
             ))}
           </div>
           <div className="grid gap-2 sm:grid-cols-2">
@@ -531,9 +548,9 @@ export function ThemeEditorPanel({
       {tab === "css" ? <ThemeCssEditor value={css} onChange={setCss} /> : null}
 
       {error ? (
-        <p role="alert" className="text-[12px] text-destructive">
+        <AlertText>
           {error}
-        </p>
+        </AlertText>
       ) : null}
     </div>
   );

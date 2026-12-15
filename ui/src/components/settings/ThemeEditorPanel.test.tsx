@@ -8,6 +8,7 @@ import {
   loadAppearanceSettings,
 } from "../../lib/appearanceSettings";
 import { AppearanceSection } from "./AppearanceSection";
+import { ThemeEditorPanel } from "./ThemeEditorPanel";
 import { inspectThemeRoleAtElement } from "./themeInspector";
 import { CommandPalette } from "../CommandPalette";
 
@@ -59,6 +60,35 @@ describe("T3 Code visual theme editor, inspector, import dialog, and palette pic
     expect(saved?.cssScope).toBe("app");
     expect(saved?.variants?.light).toBeDefined();
     expect(stored.activeCustomThemeId).toBe(saved?.id);
+  });
+
+  it("defaults light theme editor accent to blue #2563eb and keeps dark default #7aa2f7", () => {
+    const { unmount } = render(
+      <ThemeEditorPanel
+        defaultAppearance="light"
+        existingIds={new Set()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    expect(screen.getByLabelText("Accent")).toHaveValue("#2563eb");
+
+    fireEvent.click(screen.getByRole("button", { name: /Switch base to dark/i }));
+    expect(screen.getByLabelText("Accent")).toHaveValue("#7aa2f7");
+
+    fireEvent.click(screen.getByRole("button", { name: /Add light variant/i }));
+    expect(screen.getByLabelText("Accent")).toHaveValue("#2563eb");
+
+    unmount();
+    render(
+      <ThemeEditorPanel
+        defaultAppearance="dark"
+        existingIds={new Set()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    expect(screen.getByLabelText("Accent")).toHaveValue("#7aa2f7");
   });
 
   it("maps app elements to exact theme roles in the live element inspector", () => {

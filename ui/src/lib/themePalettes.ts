@@ -1690,14 +1690,14 @@ export function previewColorsOf(
     return {
       canvas: themeColorToHex(c.canvas) ?? (appearance === "light" ? "#fcfcfc" : "#0a0a0a"),
       accent: themeColorToHex(c.accent) ?? (appearance === "light" ? "#f4f4f5" : "#1c1c1f"),
-      messageAction: themeColorToHex(c.messageAction) ?? (appearance === "light" ? "#4f46e5" : "#8b9cff"),
+      messageAction: themeColorToHex(c.messageAction) ?? (appearance === "light" ? "#2563eb" : "#8b9cff"),
     };
   }
   const t = colors as Record<string, string>;
   return {
     canvas: themeColorToHex(t["--background"] ?? t["--chat-screen"] ?? "") ?? (appearance === "light" ? "#fcfcfc" : "#0a0a0a"),
     accent: themeColorToHex(t["--primary"] ?? t["--chat-primary"] ?? "") ?? (appearance === "light" ? "#2563eb" : "#346bf1"),
-    messageAction: themeColorToHex(t["--chat-link"] ?? t["--ring"] ?? t["--primary"] ?? "") ?? (appearance === "light" ? "#4f46e5" : "#8b9cff"),
+    messageAction: themeColorToHex(t["--chat-link"] ?? t["--ring"] ?? t["--primary"] ?? "") ?? (appearance === "light" ? "#2563eb" : "#8b9cff"),
   };
 }
 
