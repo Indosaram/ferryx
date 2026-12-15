@@ -2007,7 +2007,7 @@ mod tests {
 
         let picture = memory_block_on(
             &pool,
-            dir,
+            dir.clone(),
             None,
             Some(Box::pin(std::future::ready(fleet()))),
             PICTURE_FLEET_TIMEOUT,
