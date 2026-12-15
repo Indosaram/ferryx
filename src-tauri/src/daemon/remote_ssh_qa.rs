@@ -4,9 +4,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-type TestWsStream = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type TestWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn read_next_ws_json(ws: &mut TestWsStream) -> serde_json::Value {
     loop {
@@ -171,7 +170,13 @@ async fn exercise(config: &QaConfig) {
             .handle_spawn(
                 request,
                 &response.workspace_id,
-                crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None },
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
                 Some(TerminalStartup::RemoteSsh {
                     host_store_path: host_store.clone(),
                 }),
@@ -197,7 +202,10 @@ async fn exercise(config: &QaConfig) {
 
         // Grid resize verification (Step 1-9): verifies the browser SSH grid resize fix
         // reaches the remote PTY and mirror.
-        assert!(result.is_ok(), "exact remote CWD through SSH PTY must succeed before grid test");
+        assert!(
+            result.is_ok(),
+            "exact remote CWD through SSH PTY must succeed before grid test"
+        );
 
         // 1. Start gateway router on an ephemeral port and admit SSH session.
         let remote_state = Arc::clone(daemon.remote_state());
@@ -211,11 +219,7 @@ async fn exercise(config: &QaConfig) {
         let addr = listener.local_addr().expect("resolve ephemeral port");
         let router_state = Arc::clone(&remote_state);
         let server_handle = tokio::spawn(async move {
-            let _ = axum::serve(
-                listener,
-                crate::remote::create_remote_router(router_state),
-            )
-            .await;
+            let _ = axum::serve(listener, crate::remote::create_remote_router(router_state)).await;
         });
 
         // 2. Mint Control-permission pairing code and exchange for device token.

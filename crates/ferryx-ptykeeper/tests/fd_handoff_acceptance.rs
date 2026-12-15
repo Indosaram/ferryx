@@ -51,16 +51,33 @@ impl Keeper {
             match UnixStream::connect(&socket) {
                 Ok(stream) => break stream,
                 Err(error) => {
-                    assert!(Instant::now() < deadline, "keeper never bound {}: {error}", socket.display());
+                    assert!(
+                        Instant::now() < deadline,
+                        "keeper never bound {}: {error}",
+                        socket.display()
+                    );
                     std::thread::yield_now();
                 }
             }
         };
         control.set_read_timeout(Some(WAIT)).unwrap();
-        let mut keeper = Self { _runtime: dir, runtime, child, control, next_seq: 1, epoch: 2 };
-        let hello = keeper.call(Kind::Hello, json!({ "protocolMajor": ferryx_ptykeeper::PROTOCOL_MAJOR }));
+        let mut keeper = Self {
+            _runtime: dir,
+            runtime,
+            child,
+            control,
+            next_seq: 1,
+            epoch: 2,
+        };
+        let hello = keeper.call(
+            Kind::Hello,
+            json!({ "protocolMajor": ferryx_ptykeeper::PROTOCOL_MAJOR }),
+        );
         let capabilities = hello.payload["capabilities"].to_string();
-        assert!(capabilities.contains(ferryx_ptykeeper::CAPABILITY_FD_HANDOFF), "{capabilities}");
+        assert!(
+            capabilities.contains(ferryx_ptykeeper::CAPABILITY_FD_HANDOFF),
+            "{capabilities}"
+        );
         keeper
     }
 
@@ -73,8 +90,11 @@ impl Keeper {
         let seq = self.next_seq;
         self.next_seq += 1;
         let request_id = format!("{seq:0>36}");
-        protocol::send_frame(self.control.as_raw_fd(), &Frame::new(kind, request_id.clone(), seq, payload))
-            .expect("send");
+        protocol::send_frame(
+            self.control.as_raw_fd(),
+            &Frame::new(kind, request_id.clone(), seq, payload),
+        )
+        .expect("send");
         request_id
     }
 
@@ -86,41 +106,60 @@ impl Keeper {
     }
 
     fn spawn(&mut self, session_id: &str, argv: Vec<String>, env: Value) {
-        let ack = self.call(Kind::Spawn, json!({
-            "sessionId": session_id,
-            "requestId": format!("{session_id}-spawn"),
-            "argv": argv,
-            "env": env,
-            "cols": 120,
-            "rows": 40,
-            "epoch": 1,
-        }));
+        let ack = self.call(
+            Kind::Spawn,
+            json!({
+                "sessionId": session_id,
+                "requestId": format!("{session_id}-spawn"),
+                "argv": argv,
+                "env": env,
+                "cols": 120,
+                "rows": 40,
+                "epoch": 1,
+            }),
+        );
         assert_eq!(ack.kind, Kind::SpawnAck, "{ack:?}");
-        let attach = self.call(Kind::Attach, json!({ "sessionId": session_id, "epoch": 2, "afterSequence": 0 }));
+        let attach = self.call(
+            Kind::Attach,
+            json!({ "sessionId": session_id, "epoch": 2, "afterSequence": 0 }),
+        );
         assert_eq!(attach.kind, Kind::AttachAck, "{attach:?}");
     }
 
     fn head(&mut self, session_id: &str) -> u64 {
-        let ack = self.call(Kind::Head, json!({ "sessionId": session_id, "epoch": self.epoch }));
+        let ack = self.call(
+            Kind::Head,
+            json!({ "sessionId": session_id, "epoch": self.epoch }),
+        );
         ack.payload["sequenceOffset"].as_u64().expect("head")
     }
 
     fn write(&mut self, session_id: &str, bytes: &[u8]) {
-        let ack = self.call(Kind::Write, json!({ "sessionId": session_id, "epoch": self.epoch, "data": base64_encode(bytes) }));
+        let ack = self.call(
+            Kind::Write,
+            json!({ "sessionId": session_id, "epoch": self.epoch, "data": base64_encode(bytes) }),
+        );
         assert_eq!(ack.kind, Kind::Write, "{ack:?}");
     }
 
     /// Every byte the keeper serves from `from` (one `REPLAY` run), or the gap it answers.
     fn replay(&mut self, session_id: &str, from: u64) -> Result<Vec<u8>, u64> {
-        let request_id = self.send(Kind::Replay, json!({ "sessionId": session_id, "epoch": self.epoch, "fromSequence": from }));
+        let request_id = self.send(
+            Kind::Replay,
+            json!({ "sessionId": session_id, "epoch": self.epoch, "fromSequence": from }),
+        );
         let mut data = Vec::new();
         loop {
             let frame = protocol::recv_frame(self.control.as_raw_fd()).expect("replay frame");
             assert_eq!(frame.request_id, request_id, "{frame:?}");
             match frame.kind {
-                Kind::ReplayChunk => data.extend(decode(frame.payload["data"].as_str().unwrap_or_default())),
+                Kind::ReplayChunk => {
+                    data.extend(decode(frame.payload["data"].as_str().unwrap_or_default()))
+                }
                 Kind::ReplayEnd => return Ok(data),
-                Kind::ReplayGapEvent => return Err(frame.payload["offset"].as_u64().expect("gap offset")),
+                Kind::ReplayGapEvent => {
+                    return Err(frame.payload["offset"].as_u64().expect("gap offset"))
+                }
                 other => panic!("REPLAY answered {other:?}: {frame:?}"),
             }
         }
@@ -135,7 +174,11 @@ impl Keeper {
                     return;
                 }
             }
-            assert!(Instant::now() < deadline, "{:?} never reached the keeper's log", String::from_utf8_lossy(needle));
+            assert!(
+                Instant::now() < deadline,
+                "{:?} never reached the keeper's log",
+                String::from_utf8_lossy(needle)
+            );
             std::thread::yield_now();
         }
     }
@@ -152,7 +195,9 @@ fn decode(text: &str) -> Vec<u8> {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0u32);
     for byte in text.bytes() {
-        let Some(value) = ALPHABET.iter().position(|entry| *entry == byte) else { continue };
+        let Some(value) = ALPHABET.iter().position(|entry| *entry == byte) else {
+            continue;
+        };
         acc = (acc << 6) | value as u32;
         bits += 6;
         if bits >= 8 {
@@ -167,8 +212,15 @@ fn read_until(pty: &mut DirectPty, needle: &[u8]) -> Vec<u8> {
     let deadline = Instant::now() + WAIT;
     let mut seen = Vec::new();
     while !seen.windows(needle.len()).any(|window| window == needle) {
-        assert!(Instant::now() < deadline, "the direct reader never saw {:?}", String::from_utf8_lossy(needle));
-        match pty.read_once(&[], Some(Duration::from_millis(200))).expect("read") {
+        assert!(
+            Instant::now() < deadline,
+            "the direct reader never saw {:?}",
+            String::from_utf8_lossy(needle)
+        );
+        match pty
+            .read_once(&[], Some(Duration::from_millis(200)))
+            .expect("read")
+        {
             DirectRead::Data { bytes, .. } => seen.extend(bytes),
             DirectRead::Idle => {}
             other => panic!("direct reader ended: {other:?}"),
@@ -185,7 +237,9 @@ fn acquire_with_retry(socket: &Path, session_id: &str) -> (HandoffClient, Direct
         match client.acquire(session_id, 2) {
             Ok(pty) => return (client, pty),
             // The previous holder's connection is still being torn down by the keeper.
-            Err(error) if error.code() == Some("PTY_HANDOFF_REFUSED") && Instant::now() < deadline => {
+            Err(error)
+                if error.code() == Some("PTY_HANDOFF_REFUSED") && Instant::now() < deadline =>
+            {
                 std::thread::yield_now();
             }
             Err(error) => panic!("acquire failed: {error}"),
@@ -196,31 +250,54 @@ fn acquire_with_retry(socket: &Path, session_id: &str) -> (HandoffClient, Direct
 #[test]
 fn acquire_release_and_eof_move_the_pty_between_keeper_and_daemon() {
     let mut keeper = Keeper::start();
-    keeper.spawn("s1", vec!["/bin/sh".into(), "-c".into(), "printf BEFORE; exec cat".into()], json!({}));
+    keeper.spawn(
+        "s1",
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf BEFORE; exec cat".into(),
+        ],
+        json!({}),
+    );
     keeper.await_output("s1", 0, b"BEFORE");
 
     let socket = keeper.socket();
     let mut daemon = HandoffClient::connect(&socket).expect("connect");
     let mut pty = daemon.acquire("s1", 2).expect("acquire");
     let logged = pty.log().read(0, 1024).expect("the log is readable");
-    assert!(logged.data.starts_with(b"BEFORE"), "output the keeper wrote is visible to the acquirer");
+    assert!(
+        logged.data.starts_with(b"BEFORE"),
+        "output the keeper wrote is visible to the acquirer"
+    );
 
     let mut rival = HandoffClient::connect(&socket).expect("connect");
-    let refused = rival.acquire("s1", 2).expect_err("a second acquire is refused");
+    let refused = rival
+        .acquire("s1", 2)
+        .expect_err("a second acquire is refused");
     assert_eq!(refused.code(), Some("PTY_HANDOFF_REFUSED"));
     assert_eq!(
-        HandoffClient::connect(&socket).unwrap().acquire("s1", 1).expect_err("stale epoch").code(),
+        HandoffClient::connect(&socket)
+            .unwrap()
+            .acquire("s1", 1)
+            .expect_err("stale epoch")
+            .code(),
         Some("EPOCH_MISMATCH")
     );
 
     let head_before = keeper.head("s1");
     keeper.write("s1", b"ping\n");
     read_until(&mut pty, b"ping");
-    assert!(keeper.head("s1") > head_before, "the daemon's reads land in the keeper's log");
+    assert!(
+        keeper.head("s1") > head_before,
+        "the daemon's reads land in the keeper's log"
+    );
     keeper.await_output("s1", head_before, b"ping");
 
     pty.stop_writing();
-    assert!(!daemon.release("s1").expect("release"), "a clean release writes no gap");
+    assert!(
+        !daemon.release("s1").expect("release"),
+        "a clean release writes no gap"
+    );
     let head = keeper.head("s1");
     keeper.write("s1", b"pong\n");
     keeper.await_output("s1", head, b"pong");
@@ -237,15 +314,24 @@ fn acquire_release_and_eof_move_the_pty_between_keeper_and_daemon() {
     read_until(&mut again, b"reacquired");
 
     // A newer attach supersedes the holder: its writer is fenced and the keeper reads again.
-    let attach = keeper.call(Kind::Attach, json!({ "sessionId": "s1", "epoch": 3, "afterSequence": 0 }));
+    let attach = keeper.call(
+        Kind::Attach,
+        json!({ "sessionId": "s1", "epoch": 3, "afterSequence": 0 }),
+    );
     assert_eq!(attach.kind, Kind::AttachAck, "{attach:?}");
     keeper.epoch = 3;
     let head = keeper.head("s1");
     keeper.write("s1", b"superseded\n");
     let deadline = Instant::now() + WAIT;
     loop {
-        assert!(Instant::now() < deadline, "the superseded reader was never fenced");
-        match again.read_once(&[], Some(Duration::from_millis(200))).expect("read") {
+        assert!(
+            Instant::now() < deadline,
+            "the superseded reader was never fenced"
+        );
+        match again
+            .read_once(&[], Some(Duration::from_millis(200)))
+            .expect("read")
+        {
             DirectRead::Fenced => break,
             DirectRead::Data { bytes, .. } => panic!("a superseded reader published {bytes:?}"),
             DirectRead::Idle => {}
@@ -323,7 +409,10 @@ fn killing_the_acquiring_reader_at_random_points_never_duplicates_and_gaps_at_mo
         "chaos: {KILLS} kills, {gaps} gaps, {expected} bytes ({:.1} MiB/s), {numbers} sequence lines in {elapsed:?}",
         expected as f64 / 1048576.0 / elapsed.as_secs_f64()
     );
-    assert!(numbers > 1000, "the burst produced too little to judge: {numbers} lines");
+    assert!(
+        numbers > 1000,
+        "the burst produced too little to judge: {numbers} lines"
+    );
 }
 
 /// The GUI-visible stream: every published byte delivered once, in order, or covered by an explicit
@@ -336,12 +425,18 @@ fn audit(stream: &[Record], max_gaps: usize) -> (u64, usize, u64) {
     for record in stream {
         match record {
             Record::Data { offset, bytes } => {
-                assert_eq!(*offset, expected, "bytes delivered twice or skipped silently at {offset}");
+                assert_eq!(
+                    *offset, expected,
+                    "bytes delivered twice or skipped silently at {offset}"
+                );
                 expected += bytes.len() as u64;
                 segments.last_mut().unwrap().extend_from_slice(bytes);
             }
             Record::Gap { requested, resumed } => {
-                assert_eq!(*requested, expected, "a gap must start where the delivered stream ended");
+                assert_eq!(
+                    *requested, expected,
+                    "a gap must start where the delivered stream ended"
+                );
                 assert!(*resumed > *requested);
                 expected = *resumed;
                 gaps += 1;
@@ -349,7 +444,10 @@ fn audit(stream: &[Record], max_gaps: usize) -> (u64, usize, u64) {
             }
         }
     }
-    assert!(gaps <= max_gaps, "{gaps} gaps for {max_gaps} reader changes");
+    assert!(
+        gaps <= max_gaps,
+        "{gaps} gaps for {max_gaps} reader changes"
+    );
     let mut last_number: Option<u64> = None;
     let mut numbers = 0u64;
     for (index, segment) in segments.iter().enumerate() {
@@ -362,12 +460,22 @@ fn audit(stream: &[Record], max_gaps: usize) -> (u64, usize, u64) {
             if index > 0 && line_index == 0 {
                 continue;
             }
-            let Some(number) = line.trim_end_matches('\r').strip_prefix("N:").and_then(|n| n.parse::<u64>().ok()) else {
+            let Some(number) = line
+                .trim_end_matches('\r')
+                .strip_prefix("N:")
+                .and_then(|n| n.parse::<u64>().ok())
+            else {
                 continue;
             };
             match (previous_in_segment, last_number) {
-                (Some(previous), _) => assert_eq!(number, previous + 1, "segment {index}: sequence broken without a gap"),
-                (None, Some(last)) => assert!(number > last, "{number} repeated after {last} across a gap"),
+                (Some(previous), _) => assert_eq!(
+                    number,
+                    previous + 1,
+                    "segment {index}: sequence broken without a gap"
+                ),
+                (None, Some(last)) => {
+                    assert!(number > last, "{number} repeated after {last} across a gap")
+                }
                 (None, None) => {}
             }
             previous_in_segment = Some(number);
@@ -432,7 +540,11 @@ fn a_forced_handover_mid_burst_loses_and_duplicates_nothing() {
         // Closing its stdin is the handover request; the generation answers by releasing and exiting.
         drop(reader.stdin.take());
         let output = reader.wait_with_output().expect("reap the reader");
-        assert!(output.status.success(), "generation {generation} did not hand over cleanly: {:?}", output.status);
+        assert!(
+            output.status.success(),
+            "generation {generation} did not hand over cleanly: {:?}",
+            output.status
+        );
         if String::from_utf8_lossy(&output.stdout).contains("RELEASED gap=true") {
             released_with_gap += 1;
         }
@@ -448,7 +560,10 @@ fn a_forced_handover_mid_burst_loses_and_duplicates_nothing() {
         "handover: {HANDOVERS} handovers, {gaps} gaps ({released_with_gap} releases wrote a gap), {expected} bytes ({:.1} MiB/s), {numbers} sequence lines in {elapsed:?}",
         expected as f64 / 1048576.0 / elapsed.as_secs_f64()
     );
-    assert!(numbers > 1000, "the burst produced too little to judge: {numbers} lines");
+    assert!(
+        numbers > 1000,
+        "the burst produced too little to judge: {numbers} lines"
+    );
 }
 
 #[derive(Debug)]
@@ -496,11 +611,17 @@ fn parse_records(bytes: &[u8]) -> Vec<Record> {
                 if at + 13 + len > bytes.len() {
                     break;
                 }
-                records.push(Record::Data { offset: word(at + 1), bytes: bytes[at + 13..at + 13 + len].to_vec() });
+                records.push(Record::Data {
+                    offset: word(at + 1),
+                    bytes: bytes[at + 13..at + 13 + len].to_vec(),
+                });
                 at += 13 + len;
             }
             1 if at + 17 <= bytes.len() => {
-                records.push(Record::Gap { requested: word(at + 1), resumed: word(at + 9) });
+                records.push(Record::Gap {
+                    requested: word(at + 1),
+                    resumed: word(at + 9),
+                });
                 at += 17;
             }
             _ => break,
@@ -579,19 +700,31 @@ fn run_reader() -> ! {
         match pty.log().read(from, 256 * 1024) {
             Ok(page) => {
                 let len = page.data.len() as u64;
-                emit(Record::Data { offset: from, bytes: page.data });
+                emit(Record::Data {
+                    offset: from,
+                    bytes: page.data,
+                });
                 from += len;
             }
             Err(gap) => {
-                emit(Record::Gap { requested: from, resumed: gap.resumed_at_offset });
+                emit(Record::Gap {
+                    requested: from,
+                    resumed: gap.resumed_at_offset,
+                });
                 from = gap.resumed_at_offset;
             }
         }
     }
     loop {
-        match pty.read_once(stop.as_slice(), Some(Duration::from_millis(500))).unwrap() {
+        match pty
+            .read_once(stop.as_slice(), Some(Duration::from_millis(500)))
+            .unwrap()
+        {
             DirectRead::Data { offset, bytes } => {
-                assert_eq!(offset, from, "the direct reader continues the recovered stream");
+                assert_eq!(
+                    offset, from,
+                    "the direct reader continues the recovered stream"
+                );
                 from += bytes.len() as u64;
                 emit(Record::Data { offset, bytes });
             }

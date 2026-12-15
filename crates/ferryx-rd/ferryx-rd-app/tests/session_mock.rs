@@ -692,9 +692,12 @@ fn udp_client_sends_authenticated_registration_and_preserves_nonce() {
         let (reg_len, _client_udp_addr) = udp.recv_from(&mut reg_buf).unwrap();
 
         // Must open cleanly with ClientToHost cipher (consuming nonce counter 1)
-        let mut c2h_cipher =
-            ferryx_rd_net::DatagramCipher::derive(&key, &salt, ferryx_rd_net::Direction::ClientToHost)
-                .unwrap();
+        let mut c2h_cipher = ferryx_rd_net::DatagramCipher::derive(
+            &key,
+            &salt,
+            ferryx_rd_net::Direction::ClientToHost,
+        )
+        .unwrap();
         let (reg_header, reg_payload) = c2h_cipher.open_datagram(&reg_buf[..reg_len]).unwrap();
         assert_eq!(
             reg_header.packet_type,

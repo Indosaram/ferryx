@@ -57,7 +57,9 @@ pub fn set_agent_registration(
             supported: true,
             state: RegistrationState::Enabled,
             config_path: outcome.config_path.to_string_lossy().into_owned(),
-            backup_path: outcome.backup_path.map(|path| path.to_string_lossy().into_owned()),
+            backup_path: outcome
+                .backup_path
+                .map(|path| path.to_string_lossy().into_owned()),
             method: Some(outcome.method),
             preserved_user_entry: false,
         })
@@ -75,7 +77,9 @@ pub fn set_agent_registration(
             supported: true,
             state,
             config_path: outcome.config_path.to_string_lossy().into_owned(),
-            backup_path: outcome.backup_path.map(|path| path.to_string_lossy().into_owned()),
+            backup_path: outcome
+                .backup_path
+                .map(|path| path.to_string_lossy().into_owned()),
             method: None,
             preserved_user_entry: outcome.preserved_user_entry,
         })
@@ -86,10 +90,8 @@ pub fn set_agent_registration(
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_vault_mcp_list() -> Result<Vec<AgentRegistrationStatus>, IpcError> {
-    crate::ipc::run_blocking(|| {
-        mcp_register::list_registrations(None).map_err(mcp_error_to_ipc)
-    })
-    .await
+    crate::ipc::run_blocking(|| mcp_register::list_registrations(None).map_err(mcp_error_to_ipc))
+        .await
 }
 
 /// Enables or disables `ferryx-vault` MCP registration for a single agent.
@@ -100,7 +102,11 @@ pub async fn cmd_vault_mcp_set(
     enabled: bool,
 ) -> Result<VaultMcpSetResult, IpcError> {
     crate::ipc::run_blocking(move || {
-        let request = SetMcpRequest { agent: &agent, enabled, home_override: None };
+        let request = SetMcpRequest {
+            agent: &agent,
+            enabled,
+            home_override: None,
+        };
         set_agent_registration(&request, &mcp_register::SystemCliRunner::default())
     })
     .await
@@ -114,7 +120,11 @@ mod tests {
 
     #[test]
     fn unsupported_agent_serializes_structured_ipc_error() {
-        let req = SetMcpRequest { agent: "cursor", enabled: true, home_override: None };
+        let req = SetMcpRequest {
+            agent: "cursor",
+            enabled: true,
+            home_override: None,
+        };
         let err = set_agent_registration(&req, &NoCliRunner).unwrap_err();
         let json = serde_json::to_value(&err).expect("serialize IpcError");
         assert_eq!(json["code"], "AGENT_UNSUPPORTED");
@@ -134,7 +144,10 @@ mod tests {
         let err = set_agent_registration(&req, &NoCliRunner).unwrap_err();
         let json = serde_json::to_value(&err).expect("serialize IpcError");
         assert_eq!(json["code"], "CONFIG_UNPARSABLE");
-        assert!(json["details"]["path"].as_str().unwrap().ends_with(".claude.json"));
+        assert!(json["details"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with(".claude.json"));
     }
 
     #[test]

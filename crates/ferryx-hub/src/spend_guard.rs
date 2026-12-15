@@ -83,7 +83,10 @@ pub struct RefusalError {
 
 impl RefusalError {
     pub fn of(refusal: Refusal) -> Self {
-        Self { code: refusal.code(), message: refusal.message() }
+        Self {
+            code: refusal.code(),
+            message: refusal.message(),
+        }
     }
 }
 
@@ -163,12 +166,59 @@ pub fn classify(value: &serde_json::Value) -> Option<Refusal> {
 fn classify_text(text: &str) -> Option<Refusal> {
     let lower = text.to_ascii_lowercase();
     const KINDS: [(Refusal, &[&str]); 6] = [
-        (Refusal::QuotaReset, &["reset quota", "quota reset", "reset your quota", "reset usage limit", "increase quota"]),
-        (Refusal::CreditPurchase, &["buy credit", "credit purchase", "purchase credit", "add credit", "top up", "top-up"]),
-        (Refusal::OverageEnable, &["enable overage", "overage billing", "pay as you go", "allow overage", "enable billing"]),
-        (Refusal::AccountSwitch, &["switch account", "change account", "choose account", "sign in with another account"]),
-        (Refusal::ProviderSwitch, &["switch provider", "change provider", "choose provider"]),
-        (Refusal::ModelSwitch, &["switch model", "change model", "choose model", "select model"]),
+        (
+            Refusal::QuotaReset,
+            &[
+                "reset quota",
+                "quota reset",
+                "reset your quota",
+                "reset usage limit",
+                "increase quota",
+            ],
+        ),
+        (
+            Refusal::CreditPurchase,
+            &[
+                "buy credit",
+                "credit purchase",
+                "purchase credit",
+                "add credit",
+                "top up",
+                "top-up",
+            ],
+        ),
+        (
+            Refusal::OverageEnable,
+            &[
+                "enable overage",
+                "overage billing",
+                "pay as you go",
+                "allow overage",
+                "enable billing",
+            ],
+        ),
+        (
+            Refusal::AccountSwitch,
+            &[
+                "switch account",
+                "change account",
+                "choose account",
+                "sign in with another account",
+            ],
+        ),
+        (
+            Refusal::ProviderSwitch,
+            &["switch provider", "change provider", "choose provider"],
+        ),
+        (
+            Refusal::ModelSwitch,
+            &[
+                "switch model",
+                "change model",
+                "choose model",
+                "select model",
+            ],
+        ),
     ];
     for (kind, needles) in KINDS {
         if needles.iter().any(|needle| lower.contains(needle)) {
@@ -181,11 +231,17 @@ fn classify_text(text: &str) -> Option<Refusal> {
 /// True when the provider signalled that the account is in overage billing. Only an explicit
 /// signal fences: a merely low balance or a rate limit is not overage.
 pub fn is_overage_signal(value: &serde_json::Value) -> bool {
-    let kind = value.get("type").and_then(serde_json::Value::as_str).unwrap_or_default();
+    let kind = value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
     if kind != "overage" && kind != "billing_overage" && kind != "provider_overage" {
         return false;
     }
-    let text = value.get("message").and_then(serde_json::Value::as_str).unwrap_or_default();
+    let text = value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
     let lower = text.to_ascii_lowercase();
     lower.contains("overage") || lower.contains("extra usage") || lower.contains("pay as you go")
 }
@@ -194,7 +250,10 @@ pub fn is_overage_signal(value: &serde_json::Value) -> bool {
 /// epoch milliseconds; `None` is an unbounded clock for tests that only care about order.
 pub fn fence_after(offers: &[i64], now: Option<i64>) -> bool {
     let count = match now {
-        Some(now) => offers.iter().filter(|at| **at <= now && now - **at < FENCE_WINDOW_MS).count(),
+        Some(now) => offers
+            .iter()
+            .filter(|at| **at <= now && now - **at < FENCE_WINDOW_MS)
+            .count(),
         None => offers.len(),
     };
     count >= FENCE_THRESHOLD as usize
@@ -203,7 +262,10 @@ pub fn fence_after(offers: &[i64], now: Option<i64>) -> bool {
 /// Whether a reported provider/model is allowed for a lane. `pinned` is `provider/model`; a
 /// `None` pin leaves the engine default alone. A `None` report cannot be checked, so it is
 /// refused when a pin exists.
-pub fn check_model_pin(pinned: Option<&str>, reported: Option<&str>) -> std::result::Result<(), ModelPinMismatch> {
+pub fn check_model_pin(
+    pinned: Option<&str>,
+    reported: Option<&str>,
+) -> std::result::Result<(), ModelPinMismatch> {
     let Some(pinned) = pinned else { return Ok(()) };
     let reported = reported.unwrap_or("");
     if reported == pinned {
@@ -218,7 +280,11 @@ pub fn check_model_pin(pinned: Option<&str>, reported: Option<&str>) -> std::res
 }
 
 /// The same check for one lane, with the lane key on the typed error.
-pub fn check_lane_pin(lane: &str, pinned: Option<&str>, reported: Option<&str>) -> std::result::Result<(), ModelPinMismatch> {
+pub fn check_lane_pin(
+    lane: &str,
+    pinned: Option<&str>,
+    reported: Option<&str>,
+) -> std::result::Result<(), ModelPinMismatch> {
     check_model_pin(pinned, reported).map_err(|mut error| {
         error.lane = lane.to_owned();
         error
@@ -258,11 +324,12 @@ pub fn refuse_model_switch(model: &str) -> std::result::Result<(), RefusalError>
 /// A spend offer's stable identity: the same dialog replayed is one offer, not another chance to
 /// reach the threshold.
 pub fn offer_id(value: &serde_json::Value) -> Option<String> {
-    let root = if value.get("type").and_then(serde_json::Value::as_str) == Some("extension_ui_request") {
-        value.get("data").unwrap_or(value)
-    } else {
-        value
-    };
+    let root =
+        if value.get("type").and_then(serde_json::Value::as_str) == Some("extension_ui_request") {
+            value.get("data").unwrap_or(value)
+        } else {
+            value
+        };
     root.get("id")
         .or_else(|| root.get("requestId"))
         .and_then(serde_json::Value::as_str)
@@ -271,19 +338,32 @@ pub fn offer_id(value: &serde_json::Value) -> Option<String> {
 }
 
 pub fn account_fallback_chain(provider: &str, daemon_chain: &[String]) -> Vec<String> {
-    let provider: String = provider.chars().map(|c| {
-        if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }
-    }).collect();
+    let provider: String = provider
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
     match crate::hub_env::var(&format!("FERRYX_HUB_ACCOUNT_CHAIN_{provider}")) {
-        Ok(raw) => raw.split(',').map(str::trim).filter(|id| !id.is_empty())
-            .map(str::to_owned).collect(),
+        Ok(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect(),
         Err(_) => daemon_chain.to_vec(),
     }
 }
 
 pub fn in_account_chain(provider: &str, candidate_account: &str, daemon_chain: &[String]) -> bool {
     !candidate_account.is_empty()
-        && account_fallback_chain(provider, daemon_chain).iter().any(|id| id == candidate_account)
+        && account_fallback_chain(provider, daemon_chain)
+            .iter()
+            .any(|id| id == candidate_account)
 }
 
 /// Human authority applies only to account selection, never billing or model policy.
@@ -319,7 +399,8 @@ pub enum SummaryBudgetError {
 }
 
 pub fn summary_daily_cap_microusd() -> i64 {
-    crate::hub_env::var("FERRYX_SUMMARY_DAILY_CAP_MICROUSD").ok()
+    crate::hub_env::var("FERRYX_SUMMARY_DAILY_CAP_MICROUSD")
+        .ok()
         .map(|raw| raw.parse::<i64>().ok().filter(|cap| *cap >= 0).unwrap_or(0))
         .unwrap_or(DEFAULT_SUMMARY_DAILY_CAP_MICROUSD)
 }
@@ -358,23 +439,37 @@ pub async fn reserve_summary_budget(
                    WHEN 'settled' THEN settled_microusd ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_microusd ELSE 0 END), 0)
          FROM summary_spend_ledger WHERE utc_day = ?",
-    ).bind(utc_day).fetch_one(&mut *tx).await?;
-    if spent.checked_add(estimated_microusd)
-        .is_none_or(|total| total > summary_daily_cap_microusd()) {
+    )
+    .bind(utc_day)
+    .fetch_one(&mut *tx)
+    .await?;
+    if spent
+        .checked_add(estimated_microusd)
+        .is_none_or(|total| total > summary_daily_cap_microusd())
+    {
         tx.rollback().await?;
         return Err(SummaryBudgetError::DailyCapExceeded);
     }
     if judge_remaining_microusd.is_some_and(|remaining| {
-        outstanding.checked_add(estimated_microusd).is_none_or(|total| total > remaining)
+        outstanding
+            .checked_add(estimated_microusd)
+            .is_none_or(|total| total > remaining)
     }) {
         tx.rollback().await?;
         return Err(SummaryBudgetError::JudgeCapExceeded);
     }
-    sqlx::query("INSERT INTO summary_spend_ledger
+    sqlx::query(
+        "INSERT INTO summary_spend_ledger
         (reservation_id, utc_day, session_id, reserved_microusd, status, created_at_ms)
-        VALUES (?, ?, ?, ?, 'reserved', ?)")
-        .bind(reservation_id).bind(utc_day).bind(session_id).bind(estimated_microusd).bind(now_ms)
-        .execute(&mut *tx).await?;
+        VALUES (?, ?, ?, ?, 'reserved', ?)",
+    )
+    .bind(reservation_id)
+    .bind(utc_day)
+    .bind(session_id)
+    .bind(estimated_microusd)
+    .bind(now_ms)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -388,11 +483,17 @@ pub async fn settle_summary_budget(
     if actual_microusd < 0 {
         return Err(SummaryBudgetError::InvalidCost);
     }
-    let changed = sqlx::query("UPDATE summary_spend_ledger
+    let changed = sqlx::query(
+        "UPDATE summary_spend_ledger
         SET settled_microusd = ?, status = 'settled'
-        WHERE reservation_id = ? AND status = 'reserved' AND reserved_microusd >= ?")
-        .bind(actual_microusd).bind(reservation_id).bind(actual_microusd)
-        .execute(pool).await?.rows_affected();
+        WHERE reservation_id = ? AND status = 'reserved' AND reserved_microusd >= ?",
+    )
+    .bind(actual_microusd)
+    .bind(reservation_id)
+    .bind(actual_microusd)
+    .execute(pool)
+    .await?
+    .rows_affected();
     if changed != 1 {
         return Err(SummaryBudgetError::InvalidReservation);
     }
@@ -403,9 +504,13 @@ pub async fn release_summary_budget(
     pool: &SqlitePool,
     reservation_id: &str,
 ) -> std::result::Result<(), SummaryBudgetError> {
-    sqlx::query("UPDATE summary_spend_ledger SET status = 'released'
-        WHERE reservation_id = ? AND status = 'reserved'")
-        .bind(reservation_id).execute(pool).await?;
+    sqlx::query(
+        "UPDATE summary_spend_ledger SET status = 'released'
+        WHERE reservation_id = ? AND status = 'reserved'",
+    )
+    .bind(reservation_id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -421,23 +526,28 @@ pub async fn record_offer(
     now_ms: i64,
 ) -> Result<bool> {
     let mut tx = pool.begin_write().await?;
-    let inserted = if let Some(id) = id {
-        sqlx::query(
+    let inserted =
+        if let Some(id) = id {
+            sqlx::query(
             "INSERT INTO spend_guard_offers(session_key, kind, detail, observed_at_ms, offer_id)
              VALUES(?,?,?,?,?) ON CONFLICT(session_key, offer_id) DO NOTHING",
         )
         .bind(session).bind(refusal.as_str()).bind(detail).bind(now_ms).bind(id)
         .execute(&mut *tx).await?
         .rows_affected()
-    } else {
-        sqlx::query(
-            "INSERT INTO spend_guard_offers(session_key, kind, detail, observed_at_ms)
+        } else {
+            sqlx::query(
+                "INSERT INTO spend_guard_offers(session_key, kind, detail, observed_at_ms)
              VALUES(?,?,?,?)",
-        )
-        .bind(session).bind(refusal.as_str()).bind(detail).bind(now_ms)
-        .execute(&mut *tx).await?
-        .rows_affected()
-    };
+            )
+            .bind(session)
+            .bind(refusal.as_str())
+            .bind(detail)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        };
     if inserted == 0 {
         tx.commit().await?;
         return Ok(false);
@@ -446,8 +556,11 @@ pub async fn record_offer(
         "SELECT observed_at_ms FROM spend_guard_offers WHERE session_key = ?
           AND observed_at_ms <= ? AND observed_at_ms > ? ORDER BY observed_at_ms, id",
     )
-    .bind(session).bind(now_ms).bind(now_ms - FENCE_WINDOW_MS)
-    .fetch_all(&mut *tx).await?;
+    .bind(session)
+    .bind(now_ms)
+    .bind(now_ms - FENCE_WINDOW_MS)
+    .fetch_all(&mut *tx)
+    .await?;
     let fenced = fence_after(&times, Some(now_ms));
     let reason = if fenced { refusal.as_str() } else { "" };
     sqlx::query(
@@ -466,7 +579,12 @@ pub async fn record_offer(
 
 /// Fences a session before the next provider request. Idempotent: a second overage signal keeps
 /// the first reason and does not raise a second notice.
-pub async fn fence_overage(pool: &SqlitePool, session: &str, reason: &str, now_ms: i64) -> Result<()> {
+pub async fn fence_overage(
+    pool: &SqlitePool,
+    session: &str,
+    reason: &str,
+    now_ms: i64,
+) -> Result<()> {
     sqlx::query(
         "INSERT INTO spend_guard_sessions(session_key, fenced, reason, overage, updated_at_ms)
          VALUES(?,1,?,1,?) ON CONFLICT(session_key) DO UPDATE SET fenced = 1, overage = 1,
@@ -482,15 +600,16 @@ pub async fn fence_overage(pool: &SqlitePool, session: &str, reason: &str, now_m
 /// Checks a session before a provider request. Both an overage fence and an offer fence stop the
 /// request; error while reading counts as fenced, so a store failure never buys spend.
 pub async fn guard_request(pool: &SqlitePool, session: &str) -> Guard {
-    let row: Option<(i64, String)> = sqlx::query_as(
-        "SELECT fenced, reason FROM spend_guard_sessions WHERE session_key = ?",
-    )
-    .bind(session)
-    .fetch_optional(pool)
-    .await
-    .unwrap_or(Some((1, "unreadable".to_owned())));
+    let row: Option<(i64, String)> =
+        sqlx::query_as("SELECT fenced, reason FROM spend_guard_sessions WHERE session_key = ?")
+            .bind(session)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(Some((1, "unreadable".to_owned())));
     match row {
-        Some((1, reason)) => Guard::Fenced { reason: leak(&reason) },
+        Some((1, reason)) => Guard::Fenced {
+            reason: leak(&reason),
+        },
         _ => Guard::Allow,
     }
 }
@@ -512,20 +631,32 @@ fn leak(reason: &str) -> &'static str {
 
 /// True when the provider says the quota is fully exhausted, not merely rate-limited.
 pub fn is_quota_exhausted(value: &serde_json::Value) -> bool {
-    let text = value.get("message").and_then(serde_json::Value::as_str).unwrap_or_default();
+    let text = value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
     let lower = text.to_ascii_lowercase();
     lower.contains("quota") || lower.contains("usage limit") || lower.contains("429")
 }
 
 /// Marks a lane's quota block idempotently. The first call counts one notice for the lane; later
 /// calls do not. Returns `true` only when the notice is due.
-pub async fn mark_quota_blocked(pool: &SqlitePool, lane: &str, detail: &str, now_ms: i64) -> Result<bool> {
+pub async fn mark_quota_blocked(
+    pool: &SqlitePool,
+    lane: &str,
+    detail: &str,
+    now_ms: i64,
+) -> Result<bool> {
     let mut tx = pool.begin_write().await?;
     sqlx::query("UPDATE lanes SET quota_blocked = 1 WHERE key = ?")
-        .bind(lane).execute(&mut *tx).await?;
-    let session: Option<String> = sqlx::query_scalar(
-        "SELECT lead_session_key FROM lanes WHERE key = ?",
-    ).bind(lane).fetch_optional(&mut *tx).await?;
+        .bind(lane)
+        .execute(&mut *tx)
+        .await?;
+    let session: Option<String> =
+        sqlx::query_scalar("SELECT lead_session_key FROM lanes WHERE key = ?")
+            .bind(lane)
+            .fetch_optional(&mut *tx)
+            .await?;
     let Some(session) = session else {
         tx.commit().await?;
         return Ok(false);
@@ -535,12 +666,17 @@ pub async fn mark_quota_blocked(pool: &SqlitePool, lane: &str, detail: &str, now
          VALUES(?,1,?) ON CONFLICT(session_key) DO UPDATE SET quota_blocked = 1,
            updated_at_ms = excluded.updated_at_ms",
     )
-    .bind(&session).bind(now_ms).execute(&mut *tx).await?;
+    .bind(&session)
+    .bind(now_ms)
+    .execute(&mut *tx)
+    .await?;
     let changed = sqlx::query(
         "UPDATE spend_guard_sessions SET notice_count = notice_count + 1
           WHERE session_key = ? AND notice_count = 0",
     )
-    .bind(&session).execute(&mut *tx).await?
+    .bind(&session)
+    .execute(&mut *tx)
+    .await?
     .rows_affected();
     if changed == 1 {
         sqlx::query(
@@ -559,35 +695,55 @@ pub async fn mark_quota_blocked(pool: &SqlitePool, lane: &str, detail: &str, now
 /// True when a lane's quota is blocked (a missing row is unblocked).
 pub async fn lane_quota_blocked(pool: &SqlitePool, lane: &str) -> bool {
     sqlx::query_scalar::<_, i64>("SELECT quota_blocked FROM lanes WHERE key = ?")
-        .bind(lane).fetch_optional(pool).await.unwrap_or(Some(0)).unwrap_or(0) != 0
+        .bind(lane)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or(Some(0))
+        .unwrap_or(0)
+        != 0
 }
 
 /// True when a session's quota is blocked (a missing row is unblocked).
 pub async fn session_quota_blocked(pool: &SqlitePool, session: &str) -> bool {
-    sqlx::query_scalar::<_, i64>("SELECT quota_blocked FROM spend_guard_sessions WHERE session_key = ?")
-        .bind(session).fetch_optional(pool).await.unwrap_or(Some(0)).unwrap_or(0) != 0
+    sqlx::query_scalar::<_, i64>(
+        "SELECT quota_blocked FROM spend_guard_sessions WHERE session_key = ?",
+    )
+    .bind(session)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(Some(0))
+    .unwrap_or(0)
+        != 0
 }
 
 /// The lane that owns a supervisor goal, if one was attributed to this turn.
 pub async fn lane_of_goal(pool: &SqlitePool, goal: &str) -> Result<Option<String>> {
-    let row: Option<String> = sqlx::query_scalar(
-        "SELECT lane_key FROM supervisor_goals WHERE goal_id = ?",
-    ).bind(goal).fetch_optional(pool).await?;
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+            .bind(goal)
+            .fetch_optional(pool)
+            .await?;
     Ok(row)
 }
 
 /// The lane's pinned model, if the owner set one.
 pub async fn pinned_model(pool: &SqlitePool, lane: &str) -> Result<Option<String>> {
-    let row: Option<Option<String>> = sqlx::query_scalar("SELECT pinned_model FROM lanes WHERE key = ?")
-        .bind(lane).fetch_optional(pool).await?;
+    let row: Option<Option<String>> =
+        sqlx::query_scalar("SELECT pinned_model FROM lanes WHERE key = ?")
+            .bind(lane)
+            .fetch_optional(pool)
+            .await?;
     Ok(row.flatten().filter(|model| !model.is_empty()))
 }
 
 /// Sets or clears a lane's pin. Only callers that have verified owner authority may use this.
 pub async fn set_pinned_model(pool: &SqlitePool, lane: &str, model: Option<&str>) -> Result<()> {
     sqlx::query("UPDATE lanes SET pinned_model = ?, updated_at = ? WHERE key = ?")
-        .bind(model).bind(crate::storage::now_rfc3339()).bind(lane)
-        .execute(pool).await?;
+        .bind(model)
+        .bind(crate::storage::now_rfc3339())
+        .bind(lane)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -595,7 +751,9 @@ pub async fn set_pinned_model(pool: &SqlitePool, lane: &str, model: Option<&str>
 /// here: that needs a real quota restoration, never an automatic retry.
 pub async fn release_fence(pool: &SqlitePool, session: &str) -> Result<()> {
     sqlx::query("UPDATE spend_guard_sessions SET fenced = 0, reason = '' WHERE session_key = ?")
-        .bind(session).execute(pool).await?;
+        .bind(session)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -626,8 +784,12 @@ mod tests {
     #[test]
     fn every_refusal_has_a_distinct_typed_error() {
         let kinds = [
-            Refusal::QuotaReset, Refusal::CreditPurchase, Refusal::OverageEnable,
-            Refusal::AccountSwitch, Refusal::ProviderSwitch, Refusal::ModelSwitch,
+            Refusal::QuotaReset,
+            Refusal::CreditPurchase,
+            Refusal::OverageEnable,
+            Refusal::AccountSwitch,
+            Refusal::ProviderSwitch,
+            Refusal::ModelSwitch,
         ];
         let mut codes = std::collections::HashSet::new();
         for kind in kinds {
@@ -663,7 +825,10 @@ mod tests {
             assert_eq!(reply["cancelled"], true);
             assert_eq!(reply["id"], "d-1");
         }
-        assert_eq!(classify(&serde_json::json!({"type": "message_end", "message": "hello"})), None);
+        assert_eq!(
+            classify(&serde_json::json!({"type": "message_end", "message": "hello"})),
+            None
+        );
     }
 
     #[test]
@@ -682,7 +847,10 @@ mod tests {
         assert!(!fence_after(&[t, t + 1000], Some(t + 2000)));
         assert!(fence_after(&[t, t + 1000, t + 2000], Some(t + 2000)));
         // Outside the ten-minute window the oldest offer no longer counts.
-        assert!(!fence_after(&[t, t + 1000, t + FENCE_WINDOW_MS], Some(t + FENCE_WINDOW_MS)));
+        assert!(!fence_after(
+            &[t, t + 1000, t + FENCE_WINDOW_MS],
+            Some(t + FENCE_WINDOW_MS)
+        ));
         assert!(fence_after(&[t, t + 1000, t + 2000], None));
     }
 
@@ -708,19 +876,36 @@ mod tests {
             let event = dialog(id);
             let identity = offer_id(&event);
             let fenced = record_offer(
-                &pool, "session-1", Refusal::CreditPurchase, identity.as_deref(),
-                "credit", t + id.parse::<i64>().unwrap(),
-            ).await.unwrap();
+                &pool,
+                "session-1",
+                Refusal::CreditPurchase,
+                identity.as_deref(),
+                "credit",
+                t + id.parse::<i64>().unwrap(),
+            )
+            .await
+            .unwrap();
             assert_eq!(fenced, expected, "offer {id}");
         }
-        assert_eq!(guard_request(&pool, "session-1").await, Guard::Fenced {
-            reason: "credit purchase offer fence"
-        });
+        assert_eq!(
+            guard_request(&pool, "session-1").await,
+            Guard::Fenced {
+                reason: "credit purchase offer fence"
+            }
+        );
         // A replay of the third offer is not a fourth.
         let replay = dialog("3");
         let identity = offer_id(&replay);
-        assert!(!record_offer(&pool, "session-1", Refusal::CreditPurchase,
-            identity.as_deref(), "credit", t + 4).await.unwrap());
+        assert!(!record_offer(
+            &pool,
+            "session-1",
+            Refusal::CreditPurchase,
+            identity.as_deref(),
+            "credit",
+            t + 4
+        )
+        .await
+        .unwrap());
         assert!(guard_request(&pool, "other-session").await.allow());
     }
 
@@ -730,9 +915,12 @@ mod tests {
         assert!(guard_request(&pool, "s").await.allow());
         fence_overage(&pool, "s", "overage", 10).await.unwrap();
         fence_overage(&pool, "s", "overage", 20).await.unwrap();
-        assert_eq!(guard_request(&pool, "s").await, Guard::Fenced {
-            reason: "provider overage fence"
-        });
+        assert_eq!(
+            guard_request(&pool, "s").await,
+            Guard::Fenced {
+                reason: "provider overage fence"
+            }
+        );
         release_fence(&pool, "s").await.unwrap();
         assert!(guard_request(&pool, "s").await.allow());
     }
@@ -741,14 +929,21 @@ mod tests {
     async fn quota_block_emits_one_lead_notice_and_marks_the_lane() {
         let pool = crate::storage::memory().await.unwrap();
         crate::lanes::state::insert_lane(&pool, "ledger", "ledger", "lead", "/tmp", "done")
-            .await.unwrap();
-        assert!(mark_quota_blocked(&pool, "ledger", "429", 10).await.unwrap());
-        assert!(!mark_quota_blocked(&pool, "ledger", "429", 20).await.unwrap());
+            .await
+            .unwrap();
+        assert!(mark_quota_blocked(&pool, "ledger", "429", 10)
+            .await
+            .unwrap());
+        assert!(!mark_quota_blocked(&pool, "ledger", "429", 20)
+            .await
+            .unwrap());
         assert!(lane_quota_blocked(&pool, "ledger").await);
         assert!(session_quota_blocked(&pool, "lead").await);
-        let kind: Vec<String> = sqlx::query_scalar(
-            "SELECT kind FROM lane_events WHERE lane_key = 'ledger'",
-        ).fetch_all(&pool).await.unwrap();
+        let kind: Vec<String> =
+            sqlx::query_scalar("SELECT kind FROM lane_events WHERE lane_key = 'ledger'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
         assert_eq!(kind, vec![QUOTA_NOTICE_EVENT.to_owned()]);
     }
 
@@ -756,11 +951,16 @@ mod tests {
     async fn a_lane_pin_is_persisted_and_read_back() {
         let pool = crate::storage::memory().await.unwrap();
         crate::lanes::state::insert_lane(&pool, "ledger", "ledger", "lead", "/tmp", "done")
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_eq!(pinned_model(&pool, "ledger").await.unwrap(), None);
-        set_pinned_model(&pool, "ledger", Some("mahoquot/gpt-6-astra")).await.unwrap();
-        assert_eq!(pinned_model(&pool, "ledger").await.unwrap().as_deref(),
-            Some("mahoquot/gpt-6-astra"));
+        set_pinned_model(&pool, "ledger", Some("mahoquot/gpt-6-astra"))
+            .await
+            .unwrap();
+        assert_eq!(
+            pinned_model(&pool, "ledger").await.unwrap().as_deref(),
+            Some("mahoquot/gpt-6-astra")
+        );
         let reported = pinned_model(&pool, "ledger").await.unwrap();
         let error = check_lane_pin("ledger", reported.as_deref(), Some("other/model")).unwrap_err();
         assert_eq!(error.code(), "MODEL_PIN_MISMATCH");
@@ -778,13 +978,23 @@ mod tests {
     #[test]
     fn account_switch_requires_owner_chain_or_manual_launch() {
         let chain = vec!["primary".to_owned(), "secondary".to_owned()];
-        assert_eq!(authorize_account_switch("unit-test-provider", "secondary", &[], false),
-            Err(Refusal::AccountSwitch));
+        assert_eq!(
+            authorize_account_switch("unit-test-provider", "secondary", &[], false),
+            Err(Refusal::AccountSwitch)
+        );
         assert_eq!(account_fallback_chain("unit-test-provider", &chain), chain);
-        assert_eq!(authorize_account_switch("unit-test-provider", "secondary", &chain, false), Ok(()));
-        assert_eq!(authorize_account_switch("unit-test-provider", "other", &chain, false),
-            Err(Refusal::AccountSwitch));
-        assert_eq!(authorize_account_switch("unit-test-provider", "other", &[], true), Ok(()));
+        assert_eq!(
+            authorize_account_switch("unit-test-provider", "secondary", &chain, false),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_account_switch("unit-test-provider", "other", &chain, false),
+            Err(Refusal::AccountSwitch)
+        );
+        assert_eq!(
+            authorize_account_switch("unit-test-provider", "other", &[], true),
+            Ok(())
+        );
         assert!(refuse(Refusal::CreditPurchase).is_err());
         assert!(refuse(Refusal::QuotaReset).is_err());
         assert!(refuse(Refusal::OverageEnable).is_err());
@@ -793,24 +1003,46 @@ mod tests {
     #[tokio::test]
     async fn summary_and_account_migrations_upgrade_from_0074() {
         let pool = crate::storage::memory().await.unwrap();
-        for table in ["session_summaries", "summary_spend_ledger", "account_routing_state", "account_routing_events"] {
-            sqlx::query(&format!("DROP TABLE {table}")).execute(&pool).await.unwrap();
+        for table in [
+            "session_summaries",
+            "summary_spend_ledger",
+            "account_routing_state",
+            "account_routing_events",
+        ] {
+            sqlx::query(&format!("DROP TABLE {table}"))
+                .execute(&pool)
+                .await
+                .unwrap();
         }
         // A database migrated by a build without 0075/0076 already ran every later migration
         // (0077+ ship on both lines): only these two are missing, and sqlx applies them out of
         // order without re-running the later ones.
         sqlx::query("DELETE FROM _sqlx_migrations WHERE version IN (75, 76)")
-            .execute(&pool).await.unwrap();
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version IN (75,76)")
-            .fetch_one(&pool).await.unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version IN (75,76)")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(count, 2);
-        assert!(sqlx::query("INSERT INTO summary_spend_ledger VALUES ('bad','2026-12-10','s',1,NULL,'invalid',0)")
-            .execute(&pool).await.is_err());
+        assert!(sqlx::query(
+            "INSERT INTO summary_spend_ledger VALUES ('bad','2026-12-10','s',1,NULL,'invalid',0)"
+        )
+        .execute(&pool)
+        .await
+        .is_err());
         sqlx::query("INSERT INTO account_routing_state(provider, updated_at_ms) VALUES ('test',0)")
-            .execute(&pool).await.unwrap();
-        let cursor: i64 = sqlx::query_scalar("SELECT round_robin_cursor FROM account_routing_state")
-            .fetch_one(&pool).await.unwrap();
+            .execute(&pool)
+            .await
+            .unwrap();
+        let cursor: i64 =
+            sqlx::query_scalar("SELECT round_robin_cursor FROM account_routing_state")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(cursor, 0);
     }
 
@@ -822,32 +1054,52 @@ mod tests {
             reserve_summary_budget(&pool, "b", "2026-12-10", "s", 600_000, 0, None),
         );
         assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
-        assert!(matches!(a, Err(SummaryBudgetError::DailyCapExceeded))
-            || matches!(b, Err(SummaryBudgetError::DailyCapExceeded)));
-        let total: i64 = sqlx::query_scalar("SELECT SUM(reserved_microusd) FROM summary_spend_ledger")
-            .fetch_one(&pool).await.unwrap();
+        assert!(
+            matches!(a, Err(SummaryBudgetError::DailyCapExceeded))
+                || matches!(b, Err(SummaryBudgetError::DailyCapExceeded))
+        );
+        let total: i64 =
+            sqlx::query_scalar("SELECT SUM(reserved_microusd) FROM summary_spend_ledger")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(total, 600_000);
     }
 
     #[tokio::test]
     async fn summary_judge_cap_counts_outstanding_reservations() {
         let pool = crate::storage::memory().await.unwrap();
-        reserve_summary_budget(&pool, "a", "day", "s", 300_000, 0, Some(500_000)).await.unwrap();
-        assert!(matches!(reserve_summary_budget(&pool, "b", "day", "s", 300_000, 0, Some(500_000)).await,
-            Err(SummaryBudgetError::JudgeCapExceeded)));
+        reserve_summary_budget(&pool, "a", "day", "s", 300_000, 0, Some(500_000))
+            .await
+            .unwrap();
+        assert!(matches!(
+            reserve_summary_budget(&pool, "b", "day", "s", 300_000, 0, Some(500_000)).await,
+            Err(SummaryBudgetError::JudgeCapExceeded)
+        ));
         release_summary_budget(&pool, "a").await.unwrap();
-        reserve_summary_budget(&pool, "b", "day", "s", 300_000, 0, Some(500_000)).await.unwrap();
-        assert!(matches!(settle_summary_budget(&pool, "b", 300_001).await,
-            Err(SummaryBudgetError::InvalidReservation)));
+        reserve_summary_budget(&pool, "b", "day", "s", 300_000, 0, Some(500_000))
+            .await
+            .unwrap();
+        assert!(matches!(
+            settle_summary_budget(&pool, "b", 300_001).await,
+            Err(SummaryBudgetError::InvalidReservation)
+        ));
         settle_summary_budget(&pool, "b", 200_000).await.unwrap();
         release_summary_budget(&pool, "b").await.unwrap();
         let row: (String, i64) = sqlx::query_as(
-            "SELECT status, settled_microusd FROM summary_spend_ledger WHERE reservation_id = 'b'"
-        ).fetch_one(&pool).await.unwrap();
+            "SELECT status, settled_microusd FROM summary_spend_ledger WHERE reservation_id = 'b'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(row, ("settled".to_owned(), 200_000));
-        assert!(matches!(reserve_summary_budget(&pool, "c", "day", "s", 800_001, 0, None).await,
-            Err(SummaryBudgetError::DailyCapExceeded)));
-        reserve_summary_budget(&pool, "c", "tomorrow", "s", 800_001, 0, None).await.unwrap();
+        assert!(matches!(
+            reserve_summary_budget(&pool, "c", "day", "s", 800_001, 0, None).await,
+            Err(SummaryBudgetError::DailyCapExceeded)
+        ));
+        reserve_summary_budget(&pool, "c", "tomorrow", "s", 800_001, 0, None)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -856,29 +1108,52 @@ mod tests {
         let dispatch = async {
             let estimate = estimate_summary_cost_microusd("unknown/model", 10, 10)?;
             reserve_summary_budget(&pool, "unknown", "day", "s", estimate, 0, None).await
-        }.await;
-        assert!(matches!(dispatch,
-            Err(SummaryBudgetError::UnknownModelPricing)));
-        assert_eq!(estimate_summary_cost_microusd("openai/gpt-4o-mini", 1_000_000, 1_000_000).unwrap(), 750_000);
-        assert_eq!(estimate_summary_cost_microusd("openai/gpt-4o-mini", 1, 0).unwrap(), 1);
-        assert!(matches!(estimate_summary_cost_microusd("openai/gpt-4o-mini", u64::MAX, u64::MAX),
-            Err(SummaryBudgetError::InvalidCost)));
+        }
+        .await;
+        assert!(matches!(
+            dispatch,
+            Err(SummaryBudgetError::UnknownModelPricing)
+        ));
+        assert_eq!(
+            estimate_summary_cost_microusd("openai/gpt-4o-mini", 1_000_000, 1_000_000).unwrap(),
+            750_000
+        );
+        assert_eq!(
+            estimate_summary_cost_microusd("openai/gpt-4o-mini", 1, 0).unwrap(),
+            1
+        );
+        assert!(matches!(
+            estimate_summary_cost_microusd("openai/gpt-4o-mini", u64::MAX, u64::MAX),
+            Err(SummaryBudgetError::InvalidCost)
+        ));
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM summary_spend_ledger")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(count, 0);
     }
 
     #[tokio::test]
     async fn failed_reservation_rolls_back_and_releases_connection() {
         let pool = crate::storage::memory().await.unwrap();
-        reserve_summary_budget(&pool, "a", "day", "s", 1, 0, None).await.unwrap();
-        assert!(matches!(reserve_summary_budget(&pool, "a", "day", "s", 1, 0, None).await,
-            Err(SummaryBudgetError::Database(_))));
-        assert!(matches!(reserve_summary_budget(&pool, "negative", "day", "s", -1, 0, None).await,
-            Err(SummaryBudgetError::InvalidCost)));
-        reserve_summary_budget(&pool, "b", "day", "s", 1, 0, None).await.unwrap();
+        reserve_summary_budget(&pool, "a", "day", "s", 1, 0, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            reserve_summary_budget(&pool, "a", "day", "s", 1, 0, None).await,
+            Err(SummaryBudgetError::Database(_))
+        ));
+        assert!(matches!(
+            reserve_summary_budget(&pool, "negative", "day", "s", -1, 0, None).await,
+            Err(SummaryBudgetError::InvalidCost)
+        ));
+        reserve_summary_budget(&pool, "b", "day", "s", 1, 0, None)
+            .await
+            .unwrap();
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM summary_spend_ledger")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(count, 2);
     }
 }

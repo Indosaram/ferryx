@@ -95,11 +95,19 @@ pub enum MhcInstallError {
     #[error("{asset}: download failed: {detail}")]
     Download { asset: String, detail: String },
     #[error("{asset}: sha256 {actual} does not match the pinned {expected}")]
-    Checksum { asset: String, actual: String, expected: String },
+    Checksum {
+        asset: String,
+        actual: String,
+        expected: String,
+    },
     #[error("{asset}: minisign signature is not valid: {detail}")]
     Signature { asset: String, detail: String },
     #[error("{asset}: signed trusted comment \"{comment}\" does not name mhc {version}")]
-    TrustedComment { asset: String, comment: String, version: String },
+    TrustedComment {
+        asset: String,
+        comment: String,
+        version: String,
+    },
     #[error("{asset}: {detail}")]
     Shasums { asset: String, detail: String },
     #[error("archive: {0}")]
@@ -145,8 +153,16 @@ pub fn installed_binary(root: &Path, triple: &str) -> PathBuf {
 fn expected_stamp(pin: &Pin, triple: &str) -> Option<Stamp> {
     let (mhc, bun) = (pin.mhc.assets.get(triple)?, pin.bun.assets.get(triple)?);
     Some(Stamp {
-        mhc: StampPart { tag: pin.mhc.tag.clone(), asset: mhc.name.clone(), sha256: mhc.sha256.clone() },
-        bun: StampPart { tag: pin.bun.tag.clone(), asset: bun.name.clone(), sha256: bun.sha256.clone() },
+        mhc: StampPart {
+            tag: pin.mhc.tag.clone(),
+            asset: mhc.name.clone(),
+            sha256: mhc.sha256.clone(),
+        },
+        bun: StampPart {
+            tag: pin.bun.tag.clone(),
+            asset: bun.name.clone(),
+            sha256: bun.sha256.clone(),
+        },
     })
 }
 
@@ -187,11 +203,19 @@ pub async fn ensure() -> Result<Ensured, MhcInstallError> {
     if present {
         return Ok(Ensured::Present);
     }
-    let root = ferryx_hub::meta::supervisor::installed_mhc_dir()
-        .ok_or_else(|| MhcInstallError::Io("neither HOME nor USERPROFILE names a home directory".into()))?;
+    let root = ferryx_hub::meta::supervisor::installed_mhc_dir().ok_or_else(|| {
+        MhcInstallError::Io("neither HOME nor USERPROFILE names a home directory".into())
+    })?;
     let client = crate::browser::engine_install::http_client(CONNECT_TIMEOUT, READ_TIMEOUT)
         .map_err(|error| MhcInstallError::Io(format!("http client: {error}")))?;
-    ensure_in(&client, &root, &pin(), ferryx_hub::meta::supervisor::host_triple(), GITHUB).await
+    ensure_in(
+        &client,
+        &root,
+        &pin(),
+        ferryx_hub::meta::supervisor::host_triple(),
+        GITHUB,
+    )
+    .await
 }
 
 async fn blocking<T: Send + 'static>(
@@ -203,7 +227,10 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn release_url(base: &str, repo: &str, tag: &str, name: &str) -> String {
-    format!("{}/{repo}/releases/download/{tag}/{name}", base.trim_end_matches('/'))
+    format!(
+        "{}/{repo}/releases/download/{tag}/{name}",
+        base.trim_end_matches('/')
+    )
 }
 
 /// Takes the cross-process install lock `<root>/.install.lock` (an OS file lock: `flock` on
@@ -296,7 +323,11 @@ fn remove_staging(dir: &Path) {
 
 /// `<prefix><triple>-<pid>-<32 hex>`: the dir names this module creates in `<root>`.
 fn owned_name(prefix: &str, triple: &str) -> String {
-    format!("{prefix}{triple}-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple())
+    format!(
+        "{prefix}{triple}-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 /// The owner pid in a name [`owned_name`] made. `None` for any other name, such as the
@@ -337,7 +368,8 @@ fn reap_leftovers(root: &Path, now: std::time::SystemTime, alive: impl Fn(u32) -
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age > STALE_AFTER);
-        let owner_gone = owner_pid(&name, STAGING_PREFIX).is_some_and(|pid| pid == me || !alive(pid));
+        let owner_gone =
+            owner_pid(&name, STAGING_PREFIX).is_some_and(|pid| pid == me || !alive(pid));
         if owner_gone || old {
             if let Err(error) = std::fs::remove_dir_all(entry.path()) {
                 tracing::debug!(dir = %entry.path().display(), %error, "stale mhc staging dir was not removed");
@@ -354,7 +386,10 @@ pub async fn ensure_in(
     triple: &str,
     base: &str,
 ) -> Result<Ensured, MhcInstallError> {
-    let (Some(mhc), Some(bun)) = (pin.mhc.assets.get(triple).cloned(), pin.bun.assets.get(triple).cloned()) else {
+    let (Some(mhc), Some(bun)) = (
+        pin.mhc.assets.get(triple).cloned(),
+        pin.bun.assets.get(triple).cloned(),
+    ) else {
         return Err(MhcInstallError::Unsupported(triple.to_owned()));
     };
     let check = || {
@@ -376,24 +411,59 @@ pub async fn ensure_in(
     let staging = {
         let (root, triple) = (root.to_path_buf(), triple.to_owned());
         let dir = blocking(move || {
-            reap_leftovers(&root, std::time::SystemTime::now(), ferryx_hub::schedule::process_alive);
+            reap_leftovers(
+                &root,
+                std::time::SystemTime::now(),
+                ferryx_hub::schedule::process_alive,
+            );
             let staging = root.join(owned_name(STAGING_PREFIX, &triple));
             std::fs::create_dir(&staging)?;
             Ok(staging)
         })
         .await?;
-        std::sync::Arc::new(Staging { dir, lock: Some(lock), armed: true })
+        std::sync::Arc::new(Staging {
+            dir,
+            lock: Some(lock),
+            armed: true,
+        })
     };
     let result = async {
         let dir = staging.dir.clone();
         let mhc_archive = dir.join(&mhc.name);
-        download_to(client, &release_url(base, &pin.mhc.repo, &pin.mhc.tag, &mhc.name), &mhc_archive, &mhc.name).await?;
+        download_to(
+            client,
+            &release_url(base, &pin.mhc.repo, &pin.mhc.tag, &mhc.name),
+            &mhc_archive,
+            &mhc.name,
+        )
+        .await?;
         let signature_name = format!("{}.minisig", mhc.name);
-        let signature = download_text(client, &release_url(base, &pin.mhc.repo, &pin.mhc.tag, &signature_name), &signature_name).await?;
+        let signature = download_text(
+            client,
+            &release_url(base, &pin.mhc.repo, &pin.mhc.tag, &signature_name),
+            &signature_name,
+        )
+        .await?;
         let bun_archive = dir.join(&bun.name);
-        download_to(client, &release_url(base, &pin.bun.repo, &pin.bun.tag, &bun.name), &bun_archive, &bun.name).await?;
-        let shasums = download_text(client, &release_url(base, &pin.bun.repo, &pin.bun.tag, "SHASUMS256.txt"), "SHASUMS256.txt").await?;
-        let (root, held, pin, triple) = (root.to_path_buf(), std::sync::Arc::clone(&staging), pin.clone(), triple.to_owned());
+        download_to(
+            client,
+            &release_url(base, &pin.bun.repo, &pin.bun.tag, &bun.name),
+            &bun_archive,
+            &bun.name,
+        )
+        .await?;
+        let shasums = download_text(
+            client,
+            &release_url(base, &pin.bun.repo, &pin.bun.tag, "SHASUMS256.txt"),
+            "SHASUMS256.txt",
+        )
+        .await?;
+        let (root, held, pin, triple) = (
+            root.to_path_buf(),
+            std::sync::Arc::clone(&staging),
+            pin.clone(),
+            triple.to_owned(),
+        );
         blocking(move || {
             verify_mhc_archive(&std::fs::read(&mhc_archive)?, &signature, &pin, &triple)?;
             verify_bun_archive(&file_sha256(&bun_archive)?, &shasums, &pin, &triple)?;
@@ -408,8 +478,16 @@ pub async fn ensure_in(
     Ok(Ensured::Installed(installed))
 }
 
-async fn download_to(client: &reqwest::Client, url: &str, path: &Path, asset: &str) -> Result<(), MhcInstallError> {
-    let failed = |detail: String| MhcInstallError::Download { asset: asset.to_owned(), detail };
+async fn download_to(
+    client: &reqwest::Client,
+    url: &str,
+    path: &Path,
+    asset: &str,
+) -> Result<(), MhcInstallError> {
+    let failed = |detail: String| MhcInstallError::Download {
+        asset: asset.to_owned(),
+        detail,
+    };
     let response = client
         .get(url)
         .send()
@@ -432,8 +510,15 @@ async fn download_to(client: &reqwest::Client, url: &str, path: &Path, asset: &s
     Ok(())
 }
 
-async fn download_text(client: &reqwest::Client, url: &str, asset: &str) -> Result<String, MhcInstallError> {
-    let failed = |error: reqwest::Error| MhcInstallError::Download { asset: asset.to_owned(), detail: error.to_string() };
+async fn download_text(
+    client: &reqwest::Client,
+    url: &str,
+    asset: &str,
+) -> Result<String, MhcInstallError> {
+    let failed = |error: reqwest::Error| MhcInstallError::Download {
+        asset: asset.to_owned(),
+        detail: error.to_string(),
+    };
     client
         .get(url)
         .send()
@@ -465,17 +550,36 @@ fn file_sha256(path: &Path) -> Result<String, MhcInstallError> {
 
 /// The pinned sha256, then minisign with the pinned key, then a trusted comment naming the
 /// pinned version (`verifyMhcArchive` in `fetch-mhc.mjs`).
-pub fn verify_mhc_archive(archive: &[u8], signature: &str, pin: &Pin, triple: &str) -> Result<(), MhcInstallError> {
-    let asset = pin.mhc.assets.get(triple).ok_or_else(|| MhcInstallError::Unsupported(triple.to_owned()))?;
+pub fn verify_mhc_archive(
+    archive: &[u8],
+    signature: &str,
+    pin: &Pin,
+    triple: &str,
+) -> Result<(), MhcInstallError> {
+    let asset = pin
+        .mhc
+        .assets
+        .get(triple)
+        .ok_or_else(|| MhcInstallError::Unsupported(triple.to_owned()))?;
     let actual = hex(&Sha256::digest(archive));
     if actual != asset.sha256 {
-        return Err(MhcInstallError::Checksum { asset: asset.name.clone(), actual, expected: asset.sha256.clone() });
+        return Err(MhcInstallError::Checksum {
+            asset: asset.name.clone(),
+            actual,
+            expected: asset.sha256.clone(),
+        });
     }
-    let bad = |detail: String| MhcInstallError::Signature { asset: asset.name.clone(), detail };
-    let key = minisign_verify::PublicKey::decode(pin.mhc.public_key.trim()).map_err(|error| bad(format!("pinned public key: {error}")))?;
-    let signature = minisign_verify::Signature::decode(signature.trim()).map_err(|error| bad(error.to_string()))?;
+    let bad = |detail: String| MhcInstallError::Signature {
+        asset: asset.name.clone(),
+        detail,
+    };
+    let key = minisign_verify::PublicKey::decode(pin.mhc.public_key.trim())
+        .map_err(|error| bad(format!("pinned public key: {error}")))?;
+    let signature = minisign_verify::Signature::decode(signature.trim())
+        .map_err(|error| bad(error.to_string()))?;
     // Legacy (non-prehashed) signatures are accepted as the build-time verifier accepts them.
-    key.verify(archive, &signature, true).map_err(|error| bad(error.to_string()))?;
+    key.verify(archive, &signature, true)
+        .map_err(|error| bad(error.to_string()))?;
     let version = pin.mhc.tag.trim_start_matches('v');
     let comment = signature.trusted_comment();
     if !comment.split_whitespace().any(|word| word == version) {
@@ -489,20 +593,42 @@ pub fn verify_mhc_archive(archive: &[u8], signature: &str, pin: &Pin, triple: &s
 }
 
 /// The pinned sha256 and the release's `SHASUMS256.txt` line (`verifyBunArchive`).
-pub fn verify_bun_archive(actual: &str, shasums: &str, pin: &Pin, triple: &str) -> Result<(), MhcInstallError> {
-    let asset = pin.bun.assets.get(triple).ok_or_else(|| MhcInstallError::Unsupported(triple.to_owned()))?;
+pub fn verify_bun_archive(
+    actual: &str,
+    shasums: &str,
+    pin: &Pin,
+    triple: &str,
+) -> Result<(), MhcInstallError> {
+    let asset = pin
+        .bun
+        .assets
+        .get(triple)
+        .ok_or_else(|| MhcInstallError::Unsupported(triple.to_owned()))?;
     if actual != asset.sha256 {
-        return Err(MhcInstallError::Checksum { asset: asset.name.clone(), actual: actual.to_owned(), expected: asset.sha256.clone() });
+        return Err(MhcInstallError::Checksum {
+            asset: asset.name.clone(),
+            actual: actual.to_owned(),
+            expected: asset.sha256.clone(),
+        });
     }
     let listed = shasums.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
         let sum = fields.next()?;
         (fields.next()?.trim_start_matches('*') == asset.name).then(|| sum.to_ascii_lowercase())
     });
-    let shasums_error = |detail: String| MhcInstallError::Shasums { asset: asset.name.clone(), detail };
+    let shasums_error = |detail: String| MhcInstallError::Shasums {
+        asset: asset.name.clone(),
+        detail,
+    };
     match listed {
-        None => Err(shasums_error(format!("missing from {} SHASUMS256.txt", pin.bun.tag))),
-        Some(sum) if sum != asset.sha256 => Err(shasums_error(format!("SHASUMS256.txt lists {sum}, pinned {}", asset.sha256))),
+        None => Err(shasums_error(format!(
+            "missing from {} SHASUMS256.txt",
+            pin.bun.tag
+        ))),
+        Some(sum) if sum != asset.sha256 => Err(shasums_error(format!(
+            "SHASUMS256.txt lists {sum}, pinned {}",
+            asset.sha256
+        ))),
         Some(_) => Ok(()),
     }
 }
@@ -528,11 +654,14 @@ fn install_from(
     verify_mhc_manifest(&out.join("mhc"), triple)?;
     let bun_name = exe_name(triple, "bun");
     let bun = out.join("bun").join(&bun_name);
-    std::fs::rename(single_top_dir(&bun_extract)?.join(&bun_name), &bun)
-        .map_err(|error| MhcInstallError::Archive(format!("{}: no {bun_name}: {error}", pin.bun.tag)))?;
+    std::fs::rename(single_top_dir(&bun_extract)?.join(&bun_name), &bun).map_err(|error| {
+        MhcInstallError::Archive(format!("{}: no {bun_name}: {error}", pin.bun.tag))
+    })?;
     make_executable(&bun)?;
-    let stamp = expected_stamp(pin, triple).ok_or_else(|| MhcInstallError::Unsupported(triple.to_owned()))?;
-    let text = serde_json::to_string_pretty(&stamp).map_err(|error| MhcInstallError::Io(error.to_string()))?;
+    let stamp = expected_stamp(pin, triple)
+        .ok_or_else(|| MhcInstallError::Unsupported(triple.to_owned()))?;
+    let text = serde_json::to_string_pretty(&stamp)
+        .map_err(|error| MhcInstallError::Io(error.to_string()))?;
     std::fs::write(out.join(STAMP), format!("{text}\n"))?;
 
     swap_into_place(&out, root, triple)?;
@@ -567,7 +696,10 @@ fn swap_into_place(out: &Path, root: &Path, triple: &str) -> Result<(), MhcInsta
                 tracing::warn!(aside = %aside.display(), %back, "the previous mhc runtime was not restored");
             }
         }
-        return Err(MhcInstallError::Io(format!("{}: {error}", target.display())));
+        return Err(MhcInstallError::Io(format!(
+            "{}: {error}",
+            target.display()
+        )));
     }
     if let Some(aside) = aside {
         if let Err(error) = std::fs::remove_dir_all(&aside) {
@@ -605,7 +737,10 @@ fn single_top_dir(dir: &Path) -> Result<PathBuf, MhcInstallError> {
         [only] if only.is_dir() => Ok(only.clone()),
         _ => Err(MhcInstallError::Archive(format!(
             "expected one top-level folder in the archive, found {:?}",
-            entries.iter().filter_map(|path| path.file_name()).collect::<Vec<_>>()
+            entries
+                .iter()
+                .filter_map(|path| path.file_name())
+                .collect::<Vec<_>>()
         ))),
     }
 }
@@ -632,22 +767,31 @@ struct ManifestExecutable {
 /// (`verifyMhcManifest`), and the release's binary is this platform's.
 fn verify_mhc_manifest(mhc_dir: &Path, triple: &str) -> Result<(), MhcInstallError> {
     let bad = |detail: String| MhcInstallError::Archive(format!("mhc manifest: {detail}"));
-    let text = std::fs::read_to_string(mhc_dir.join("manifest.json")).map_err(|error| bad(error.to_string()))?;
+    let text = std::fs::read_to_string(mhc_dir.join("manifest.json"))
+        .map_err(|error| bad(error.to_string()))?;
     let manifest: Manifest = serde_json::from_str(&text).map_err(|error| bad(error.to_string()))?;
     let expected = exe_name(triple, "mhc");
     let binary = manifest.layout.and_then(|layout| layout.binary);
     if binary.as_deref() != Some(expected.as_str()) {
-        return Err(bad(format!("layout.binary is {binary:?}, expected {expected:?}")));
+        return Err(bad(format!(
+            "layout.binary is {binary:?}, expected {expected:?}"
+        )));
     }
     for executable in &manifest.executables {
         let relative = Path::new(&executable.path);
-        if !relative.components().all(|part| matches!(part, Component::Normal(_))) {
+        if !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
             return Err(bad(format!("unsafe executable path {}", executable.path)));
         }
         let file = mhc_dir.join(relative);
         let actual = file_sha256(&file)?;
         if actual != executable.sha256 {
-            return Err(bad(format!("{} sha256 {actual} != {}", executable.path, executable.sha256)));
+            return Err(bad(format!(
+                "{} sha256 {actual} != {}",
+                executable.path, executable.sha256
+            )));
         }
         make_executable(&file)?;
     }
@@ -690,7 +834,10 @@ mod tests {
         let mut bytes = b"Ed".to_vec();
         bytes.extend(KEY_ID);
         bytes.extend(key.verifying_key().to_bytes());
-        format!("untrusted comment: minisign public key 0807060504030201\n{}\n", b64(&bytes))
+        format!(
+            "untrusted comment: minisign public key 0807060504030201\n{}\n",
+            b64(&bytes)
+        )
     }
 
     /// A prehashed (`ED`) minisign signature, as `minisign -S` makes by default.
@@ -719,7 +866,10 @@ mod tests {
             r#"{{"layout":{{"binary":"mhc"}},"executables":[{{"path":"mhc","sha256":"{}"}}]}}"#,
             sha(binary)
         );
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
         for (path, body, mode) in [
             ("mhc-test/mhc", binary.as_slice(), 0o755),
             ("mhc-test/manifest.json", manifest.as_bytes(), 0o644),
@@ -738,7 +888,10 @@ mod tests {
         let mut out = std::io::Cursor::new(Vec::new());
         let mut writer = zip::ZipWriter::new(&mut out);
         writer
-            .start_file("bun-test/bun", zip::write::SimpleFileOptions::default().unix_permissions(0o755))
+            .start_file(
+                "bun-test/bun",
+                zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+            )
             .unwrap();
         writer.write_all(b"bun").unwrap();
         writer.finish().unwrap();
@@ -753,11 +906,23 @@ mod tests {
 
     impl Release {
         fn new() -> Self {
-            Self { key: SigningKey::from_bytes(&[7; 32]), mhc: mhc_tarball(), bun: bun_zip() }
+            Self {
+                key: SigningKey::from_bytes(&[7; 32]),
+                mhc: mhc_tarball(),
+                bun: bun_zip(),
+            }
         }
 
         fn pin(&self) -> Pin {
-            let asset = |name: &str, bytes: &[u8]| BTreeMap::from([(TRIPLE.to_owned(), Asset { name: name.to_owned(), sha256: sha(bytes) })]);
+            let asset = |name: &str, bytes: &[u8]| {
+                BTreeMap::from([(
+                    TRIPLE.to_owned(),
+                    Asset {
+                        name: name.to_owned(),
+                        sha256: sha(bytes),
+                    },
+                )])
+            };
             Pin {
                 schema_version: 1,
                 mhc: MhcPin {
@@ -766,28 +931,48 @@ mod tests {
                     public_key: public_key(&self.key),
                     assets: asset("mhc-test.tar.gz", &self.mhc),
                 },
-                bun: BunPin { repo: "o/bun".into(), tag: "bun-v1.4.4".into(), assets: asset("bun-test.zip", &self.bun) },
+                bun: BunPin {
+                    repo: "o/bun".into(),
+                    tag: "bun-v1.4.4".into(),
+                    assets: asset("bun-test.zip", &self.bun),
+                },
             }
         }
 
         /// The routes of a release whose mhc is signed by `key` with `comment`.
         fn routes(&self, key: &SigningKey, comment: &str) -> HashMap<String, Route> {
             HashMap::from([
-                ("/o/mhc/releases/download/v2026.11.01/mhc-test.tar.gz".to_owned(), Route::Body(self.mhc.clone())),
+                (
+                    "/o/mhc/releases/download/v2026.11.01/mhc-test.tar.gz".to_owned(),
+                    Route::Body(self.mhc.clone()),
+                ),
                 (
                     "/o/mhc/releases/download/v2026.11.01/mhc-test.tar.gz.minisig".to_owned(),
                     Route::Body(minisig(key, &self.mhc, comment).into_bytes()),
                 ),
-                ("/o/bun/releases/download/bun-v1.4.4/bun-test.zip".to_owned(), Route::Body(self.bun.clone())),
+                (
+                    "/o/bun/releases/download/bun-v1.4.4/bun-test.zip".to_owned(),
+                    Route::Body(self.bun.clone()),
+                ),
                 (
                     "/o/bun/releases/download/bun-v1.4.4/SHASUMS256.txt".to_owned(),
-                    Route::Body(format!("{}  other.zip\n{}  bun-test.zip\n", sha(b"x"), sha(&self.bun)).into_bytes()),
+                    Route::Body(
+                        format!(
+                            "{}  other.zip\n{}  bun-test.zip\n",
+                            sha(b"x"),
+                            sha(&self.bun)
+                        )
+                        .into_bytes(),
+                    ),
                 ),
             ])
         }
 
         fn good_routes(&self) -> HashMap<String, Route> {
-            self.routes(&self.key, "timestamp:1700000000\tfile:mhc-test.tar.gz\tmhc 2026.11.01")
+            self.routes(
+                &self.key,
+                "timestamp:1700000000\tfile:mhc-test.tar.gz\tmhc 2026.11.01",
+            )
         }
     }
 
@@ -795,9 +980,15 @@ mod tests {
     enum Route {
         Body(Vec<u8>),
         /// Announces `declared` bytes, sends `sent` and closes the connection.
-        CutOff { declared: usize, sent: Vec<u8> },
+        CutOff {
+            declared: usize,
+            sent: Vec<u8>,
+        },
         /// Announces `declared` bytes, sends `sent` and then never sends more.
-        Stall { declared: usize, sent: Vec<u8> },
+        Stall {
+            declared: usize,
+            sent: Vec<u8>,
+        },
     }
 
     struct Fixture {
@@ -821,7 +1012,9 @@ mod tests {
         let (routes, counter) = (Arc::new(routes), Arc::clone(&hits));
         let server = tokio::spawn(async move {
             loop {
-                let Ok((socket, _)) = listener.accept().await else { return };
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
                 let (routes, counter) = (Arc::clone(&routes), Arc::clone(&counter));
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(socket);
@@ -838,13 +1031,19 @@ mod tests {
                         }
                     }
                     counter.fetch_add(1, Ordering::SeqCst);
-                    let path = request_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let path = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_owned();
                     let mut socket = reader.into_inner();
                     let route = routes.get(&path).cloned();
                     let stall = matches!(route, Some(Route::Stall { .. }));
                     let (status, declared, body) = match route {
                         Some(Route::Body(body)) => ("200 OK", body.len(), body),
-                        Some(Route::CutOff { declared, sent } | Route::Stall { declared, sent }) => ("200 OK", declared, sent),
+                        Some(
+                            Route::CutOff { declared, sent } | Route::Stall { declared, sent },
+                        ) => ("200 OK", declared, sent),
                         None => ("404 Not Found", 0, Vec::new()),
                     };
                     let head = format!("HTTP/1.1 {status}\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n");
@@ -862,12 +1061,17 @@ mod tests {
     }
 
     fn client() -> reqwest::Client {
-        crate::browser::engine_install::http_client(Duration::from_secs(5), Duration::from_secs(5)).unwrap()
+        crate::browser::engine_install::http_client(Duration::from_secs(5), Duration::from_secs(5))
+            .unwrap()
     }
 
     fn entries(root: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(root)
-            .map(|dir| dir.filter_map(Result::ok).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect())
+            .map(|dir| {
+                dir.filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
             .unwrap_or_default();
         names.sort();
         names
@@ -875,12 +1079,21 @@ mod tests {
 
     /// [`entries`] without the install lock file, which stays once created.
     fn leftovers(root: &Path) -> Vec<String> {
-        entries(root).into_iter().filter(|name| name != LOCK_FILE).collect()
+        entries(root)
+            .into_iter()
+            .filter(|name| name != LOCK_FILE)
+            .collect()
     }
 
     /// True once no one holds the install lock of `root`.
     fn lock_is_free(root: &Path) -> bool {
-        let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(root.join(LOCK_FILE)).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join(LOCK_FILE))
+            .unwrap();
         file.try_lock().is_ok()
     }
 
@@ -892,36 +1105,68 @@ mod tests {
         let root = temp.path().join("runtime/mhc");
         let pin = release.pin();
 
-        let installed = ensure_in(&client(), &root, &pin, TRIPLE, &fixture.base).await.unwrap();
+        let installed = ensure_in(&client(), &root, &pin, TRIPLE, &fixture.base)
+            .await
+            .unwrap();
         let binary = installed_binary(&root, TRIPLE);
         assert_eq!(installed, Ensured::Installed(binary.clone()));
         assert!(binary.is_file());
-        assert!(root.join(TRIPLE).join("mhc/skills/SKILL.md").is_file(), "release siblings stay next to mhc");
+        assert!(
+            root.join(TRIPLE).join("mhc/skills/SKILL.md").is_file(),
+            "release siblings stay next to mhc"
+        );
         assert!(root.join(TRIPLE).join("bun/bun").is_file());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             for file in [&binary, &root.join(TRIPLE).join("bun/bun")] {
-                assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o111, 0o111, "{}", file.display());
+                assert_eq!(
+                    std::fs::metadata(file).unwrap().permissions().mode() & 0o111,
+                    0o111,
+                    "{}",
+                    file.display()
+                );
             }
         }
         // The same stamp fetch-mhc.mjs writes, and the layout the hub resolves.
-        let stamp: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join(TRIPLE).join(STAMP)).unwrap()).unwrap();
+        let stamp: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(TRIPLE).join(STAMP)).unwrap())
+                .unwrap();
         assert_eq!(stamp["mhc"]["tag"], "v2026.11.01");
         assert_eq!(stamp["mhc"]["asset"], "mhc-test.tar.gz");
         assert_eq!(stamp["bun"]["sha256"], sha(&release.bun));
-        assert_eq!(leftovers(&root), vec![TRIPLE.to_owned()], "no staging dir is left");
+        assert_eq!(
+            leftovers(&root),
+            vec![TRIPLE.to_owned()],
+            "no staging dir is left"
+        );
         if ferryx_hub::meta::supervisor::host_triple() == TRIPLE {
-            assert_eq!(ferryx_hub::meta::supervisor::bundled_mhc_in(&root), Some(binary.clone()));
-            assert_eq!(ferryx_hub::meta::supervisor::installed_mhc_in(&root), Some(binary.clone()), "the stamp makes it resolvable");
-            assert_eq!(ferryx_hub::meta::supervisor::bundled_bun_dir(&binary), Some(root.join(TRIPLE).join("bun")));
+            assert_eq!(
+                ferryx_hub::meta::supervisor::bundled_mhc_in(&root),
+                Some(binary.clone())
+            );
+            assert_eq!(
+                ferryx_hub::meta::supervisor::installed_mhc_in(&root),
+                Some(binary.clone()),
+                "the stamp makes it resolvable"
+            );
+            assert_eq!(
+                ferryx_hub::meta::supervisor::bundled_bun_dir(&binary),
+                Some(root.join(TRIPLE).join("bun"))
+            );
         }
 
         let hits = fixture.hits.load(Ordering::SeqCst);
         assert_eq!(hits, 4);
-        let again = ensure_in(&client(), &root, &pin, TRIPLE, &fixture.base).await.unwrap();
+        let again = ensure_in(&client(), &root, &pin, TRIPLE, &fixture.base)
+            .await
+            .unwrap();
         assert_eq!(again, Ensured::Current(binary));
-        assert_eq!(fixture.hits.load(Ordering::SeqCst), hits, "a current stamp downloads nothing");
+        assert_eq!(
+            fixture.hits.load(Ordering::SeqCst),
+            hits,
+            "a current stamp downloads nothing"
+        );
     }
 
     #[tokio::test]
@@ -933,14 +1178,28 @@ mod tests {
         let mut pin = release.pin();
         pin.mhc.assets.get_mut(TRIPLE).unwrap().sha256 = "0".repeat(64);
 
-        let error = ensure_in(&client(), &root, &pin, TRIPLE, &fixture.base).await.unwrap_err();
-        assert!(matches!(error, MhcInstallError::Checksum { ref asset, .. } if asset == "mhc-test.tar.gz"), "{error}");
-        assert_eq!(leftovers(&root), Vec::<String>::new(), "nothing is left but the lock file");
+        let error = ensure_in(&client(), &root, &pin, TRIPLE, &fixture.base)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, MhcInstallError::Checksum { ref asset, .. } if asset == "mhc-test.tar.gz"),
+            "{error}"
+        );
+        assert_eq!(
+            leftovers(&root),
+            Vec::<String>::new(),
+            "nothing is left but the lock file"
+        );
 
         let mut pin = release.pin();
         pin.bun.assets.get_mut(TRIPLE).unwrap().sha256 = "0".repeat(64);
-        let error = ensure_in(&client(), &root, &pin, TRIPLE, &fixture.base).await.unwrap_err();
-        assert!(matches!(error, MhcInstallError::Checksum { ref asset, .. } if asset == "bun-test.zip"), "{error}");
+        let error = ensure_in(&client(), &root, &pin, TRIPLE, &fixture.base)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, MhcInstallError::Checksum { ref asset, .. } if asset == "bun-test.zip"),
+            "{error}"
+        );
         assert_eq!(leftovers(&root), Vec::<String>::new());
     }
 
@@ -948,24 +1207,40 @@ mod tests {
     async fn a_signature_from_another_key_is_refused() {
         let release = Release::new();
         let other = SigningKey::from_bytes(&[9; 32]);
-        let fixture = serve(release.routes(&other, "timestamp:1\tfile:mhc-test.tar.gz\tmhc 2026.11.01")).await;
+        let fixture =
+            serve(release.routes(&other, "timestamp:1\tfile:mhc-test.tar.gz\tmhc 2026.11.01"))
+                .await;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime/mhc");
 
-        let error = ensure_in(&client(), &root, &release.pin(), TRIPLE, &fixture.base).await.unwrap_err();
-        assert!(matches!(error, MhcInstallError::Signature { .. }), "{error}");
+        let error = ensure_in(&client(), &root, &release.pin(), TRIPLE, &fixture.base)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, MhcInstallError::Signature { .. }),
+            "{error}"
+        );
         assert_eq!(leftovers(&root), Vec::<String>::new());
     }
 
     #[tokio::test]
     async fn a_trusted_comment_naming_another_version_is_refused() {
         let release = Release::new();
-        let fixture = serve(release.routes(&release.key, "timestamp:1\tfile:mhc-test.tar.gz\tmhc 2026.10.01")).await;
+        let fixture = serve(release.routes(
+            &release.key,
+            "timestamp:1\tfile:mhc-test.tar.gz\tmhc 2026.10.01",
+        ))
+        .await;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime/mhc");
 
-        let error = ensure_in(&client(), &root, &release.pin(), TRIPLE, &fixture.base).await.unwrap_err();
-        assert!(matches!(error, MhcInstallError::TrustedComment { ref version, .. } if version == "2026.11.01"), "{error}");
+        let error = ensure_in(&client(), &root, &release.pin(), TRIPLE, &fixture.base)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, MhcInstallError::TrustedComment { ref version, .. } if version == "2026.11.01"),
+            "{error}"
+        );
         assert_eq!(leftovers(&root), Vec::<String>::new());
     }
 
@@ -981,7 +1256,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime/mhc");
 
-        let error = ensure_in(&client(), &root, &release.pin(), TRIPLE, &fixture.base).await.unwrap_err();
+        let error = ensure_in(&client(), &root, &release.pin(), TRIPLE, &fixture.base)
+            .await
+            .unwrap_err();
         assert!(matches!(error, MhcInstallError::Shasums { .. }), "{error}");
         assert_eq!(leftovers(&root), Vec::<String>::new());
     }
@@ -991,16 +1268,31 @@ mod tests {
         let release = Release::new();
         let mut routes = release.good_routes();
         let path = "/o/bun/releases/download/bun-v1.4.4/bun-test.zip".to_owned();
-        routes.insert(path, Route::CutOff { declared: release.bun.len(), sent: release.bun[..release.bun.len() / 2].to_vec() });
+        routes.insert(
+            path,
+            Route::CutOff {
+                declared: release.bun.len(),
+                sent: release.bun[..release.bun.len() / 2].to_vec(),
+            },
+        );
         let fixture = serve(routes).await;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime/mhc");
         // An earlier good install stays untouched by a failed upgrade attempt.
         std::fs::create_dir_all(root.join("keep")).unwrap();
 
-        let error = ensure_in(&client(), &root, &release.pin(), TRIPLE, &fixture.base).await.unwrap_err();
-        assert!(matches!(error, MhcInstallError::Download { ref asset, .. } if asset == "bun-test.zip"), "{error}");
-        assert_eq!(leftovers(&root), vec!["keep".to_owned()], "no staging dir and no partial triple");
+        let error = ensure_in(&client(), &root, &release.pin(), TRIPLE, &fixture.base)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, MhcInstallError::Download { ref asset, .. } if asset == "bun-test.zip"),
+            "{error}"
+        );
+        assert_eq!(
+            leftovers(&root),
+            vec!["keep".to_owned()],
+            "no staging dir and no partial triple"
+        );
     }
 
     /// Two installs racing on one root (as the CLI's `hub setup` and the daemon do, each in its
@@ -1022,8 +1314,15 @@ mod tests {
         let binary = installed_binary(&root, TRIPLE);
         let mut outcomes = vec![a.unwrap(), b.unwrap()];
         outcomes.sort_by_key(|outcome| matches!(outcome, Ensured::Installed(_)));
-        assert_eq!(outcomes, vec![Ensured::Current(binary.clone()), Ensured::Installed(binary)]);
-        assert_eq!(fixture.hits.load(Ordering::SeqCst), 4, "the release was downloaded once");
+        assert_eq!(
+            outcomes,
+            vec![Ensured::Current(binary.clone()), Ensured::Installed(binary)]
+        );
+        assert_eq!(
+            fixture.hits.load(Ordering::SeqCst),
+            4,
+            "the release was downloaded once"
+        );
         assert_eq!(leftovers(&root), vec![TRIPLE.to_owned()]);
         assert!(is_current(&root, TRIPLE, &pin));
         assert!(lock_is_free(&root));
@@ -1038,18 +1337,39 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime/mhc");
         std::fs::create_dir_all(&root).unwrap();
-        let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(LOCK_FILE)).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join(LOCK_FILE))
+            .unwrap();
         held.lock().unwrap();
         let pin = release.pin();
         let (client, task_root, base) = (client(), root.clone(), fixture.base.clone());
-        let task = tokio::spawn(async move { ensure_in(&client, &task_root, &pin, TRIPLE, &base).await });
+        let task =
+            tokio::spawn(async move { ensure_in(&client, &task_root, &pin, TRIPLE, &base).await });
 
         tokio::time::sleep(Duration::from_millis(800)).await;
-        assert_eq!(fixture.hits.load(Ordering::SeqCst), 0, "nothing is downloaded while the lock is held");
-        assert!(leftovers(&root).is_empty(), "no staging dir is made: {:?}", leftovers(&root));
+        assert_eq!(
+            fixture.hits.load(Ordering::SeqCst),
+            0,
+            "nothing is downloaded while the lock is held"
+        );
+        assert!(
+            leftovers(&root).is_empty(),
+            "no staging dir is made: {:?}",
+            leftovers(&root)
+        );
         drop(held);
-        let installed = tokio::time::timeout(Duration::from_secs(20), task).await.unwrap().unwrap().unwrap();
-        assert_eq!(installed, Ensured::Installed(installed_binary(&root, TRIPLE)));
+        let installed = tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            installed,
+            Ensured::Installed(installed_binary(&root, TRIPLE))
+        );
     }
 
     /// Hub stop or a handover aborts the generation's tasks mid-download: the staging dir goes
@@ -1059,21 +1379,35 @@ mod tests {
         let release = Release::new();
         let mut routes = release.good_routes();
         let path = "/o/bun/releases/download/bun-v1.4.4/bun-test.zip".to_owned();
-        routes.insert(path, Route::Stall { declared: release.bun.len(), sent: release.bun[..release.bun.len() / 2].to_vec() });
+        routes.insert(
+            path,
+            Route::Stall {
+                declared: release.bun.len(),
+                sent: release.bun[..release.bun.len() / 2].to_vec(),
+            },
+        );
         let fixture = serve(routes).await;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime/mhc");
-        let (client, task_root, pin, base) = (client(), root.clone(), release.pin(), fixture.base.clone());
-        let task = tokio::spawn(async move { ensure_in(&client, &task_root, &pin, TRIPLE, &base).await });
+        let (client, task_root, pin, base) =
+            (client(), root.clone(), release.pin(), fixture.base.clone());
+        let task =
+            tokio::spawn(async move { ensure_in(&client, &task_root, &pin, TRIPLE, &base).await });
 
         // Wait until the stalled bun download is under way inside the staging dir.
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while fixture.hits.load(Ordering::SeqCst) < 3 {
-            assert!(std::time::Instant::now() < deadline, "the install never reached the bun download");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the install never reached the bun download"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let staging: Vec<String> = leftovers(&root).into_iter().filter(|name| name.starts_with(STAGING_PREFIX)).collect();
+        let staging: Vec<String> = leftovers(&root)
+            .into_iter()
+            .filter(|name| name.starts_with(STAGING_PREFIX))
+            .collect();
         assert_eq!(staging.len(), 1, "{:?}", leftovers(&root));
         assert!(!lock_is_free(&root), "the install holds the lock");
 
@@ -1081,7 +1415,11 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !leftovers(&root).is_empty() || !lock_is_free(&root) {
-            assert!(std::time::Instant::now() < deadline, "left behind: {:?}", leftovers(&root));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "left behind: {:?}",
+                leftovers(&root)
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -1107,13 +1445,28 @@ mod tests {
         let root = temp.path().join("runtime/mhc");
         write_install(&root.join(TRIPLE), "old", None);
         let pin = release.pin();
-        assert!(!is_current(&root, TRIPLE, &pin), "an install without a stamp is not current");
+        assert!(
+            !is_current(&root, TRIPLE, &pin),
+            "an install without a stamp is not current"
+        );
 
-        let installed = ensure_in(&client(), &root, &pin, TRIPLE, &fixture.base).await.unwrap();
-        assert_eq!(installed, Ensured::Installed(installed_binary(&root, TRIPLE)));
+        let installed = ensure_in(&client(), &root, &pin, TRIPLE, &fixture.base)
+            .await
+            .unwrap();
+        assert_eq!(
+            installed,
+            Ensured::Installed(installed_binary(&root, TRIPLE))
+        );
         assert!(is_current(&root, TRIPLE, &pin));
-        assert_ne!(std::fs::read(installed_binary(&root, TRIPLE)).unwrap(), b"old");
-        assert_eq!(leftovers(&root), vec![TRIPLE.to_owned()], "the set-aside install was deleted");
+        assert_ne!(
+            std::fs::read(installed_binary(&root, TRIPLE)).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            leftovers(&root),
+            vec![TRIPLE.to_owned()],
+            "the set-aside install was deleted"
+        );
     }
 
     /// When the new install cannot be renamed in, the old one is renamed back, whole.
@@ -1125,9 +1478,19 @@ mod tests {
 
         let error = swap_into_place(&root.join("missing-out"), root, TRIPLE).unwrap_err();
         assert!(matches!(error, MhcInstallError::Io(_)), "{error}");
-        assert_eq!(std::fs::read(installed_binary(root, TRIPLE)).unwrap(), b"old");
-        assert_eq!(std::fs::read_to_string(root.join(TRIPLE).join(STAMP)).unwrap(), "{}");
-        assert_eq!(entries(root), vec![TRIPLE.to_owned()], "nothing set aside is left");
+        assert_eq!(
+            std::fs::read(installed_binary(root, TRIPLE)).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(TRIPLE).join(STAMP)).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            entries(root),
+            vec![TRIPLE.to_owned()],
+            "nothing set aside is left"
+        );
     }
 
     /// Windows: an open file inside the installed runtime (a running mhc.exe holds its image the
@@ -1150,19 +1513,37 @@ mod tests {
             .unwrap();
 
         let outcome = swap_into_place(&out, root, TRIPLE);
-        println!("swap with an open mhc.exe: {outcome:?}; entries {:?}", entries(root));
+        println!(
+            "swap with an open mhc.exe: {outcome:?}; entries {:?}",
+            entries(root)
+        );
         let stamp = std::fs::read_to_string(root.join(TRIPLE).join(STAMP)).unwrap();
         let binary = std::fs::read(installed_binary(root, TRIPLE)).unwrap();
         match outcome {
-            Ok(()) => assert_eq!((stamp.as_str(), binary.as_slice()), ("new-stamp", b"new".as_slice())),
+            Ok(()) => assert_eq!(
+                (stamp.as_str(), binary.as_slice()),
+                ("new-stamp", b"new".as_slice())
+            ),
             Err(_) => {
-                assert_eq!((stamp.as_str(), binary.as_slice()), ("old-stamp", b"old".as_slice()));
-                assert!(out.join(STAMP).is_file(), "the new install is untouched for the caller to discard");
+                assert_eq!(
+                    (stamp.as_str(), binary.as_slice()),
+                    ("old-stamp", b"old".as_slice())
+                );
+                assert!(
+                    out.join(STAMP).is_file(),
+                    "the new install is untouched for the caller to discard"
+                );
             }
         }
         drop(busy);
         reap_leftovers(root, std::time::SystemTime::now(), |_| true);
-        assert!(entries(root).iter().all(|name| !name.starts_with(OLD_PREFIX)), "{:?}", entries(root));
+        assert!(
+            entries(root)
+                .iter()
+                .all(|name| !name.starts_with(OLD_PREFIX)),
+            "{:?}",
+            entries(root)
+        );
     }
 
     #[test]
@@ -1172,11 +1553,11 @@ mod tests {
         let id = "0123456789abcdef0123456789abcdef";
         let me = std::process::id();
         let names = [
-            format!("{STAGING_PREFIX}{TRIPLE}-4242-{id}"),         // live other process
-            format!("{STAGING_PREFIX}{TRIPLE}-4343-{id}"),         // dead process
-            format!("{STAGING_PREFIX}{TRIPLE}-{me}-{id}"),         // this process, which holds the lock
+            format!("{STAGING_PREFIX}{TRIPLE}-4242-{id}"), // live other process
+            format!("{STAGING_PREFIX}{TRIPLE}-4343-{id}"), // dead process
+            format!("{STAGING_PREFIX}{TRIPLE}-{me}-{id}"), // this process, which holds the lock
             format!("{STAGING_PREFIX}{TRIPLE}-0b1c-4d5e-8f90-123456789abc"), // first release: no pid
-            format!("{OLD_PREFIX}{TRIPLE}-4242-{id}"),             // a replaced install
+            format!("{OLD_PREFIX}{TRIPLE}-4242-{id}"),                       // a replaced install
             TRIPLE.to_owned(),
         ];
         for name in &names {
@@ -1192,7 +1573,11 @@ mod tests {
         assert_eq!(entries(root), kept);
 
         // Past the bound even a live pid's dir is reaped (pids are reused); the install stays.
-        reap_leftovers(root, std::time::SystemTime::now() + STALE_AFTER + Duration::from_secs(60), alive);
+        reap_leftovers(
+            root,
+            std::time::SystemTime::now() + STALE_AFTER + Duration::from_secs(60),
+            alive,
+        );
         assert_eq!(entries(root), vec![TRIPLE.to_owned()]);
     }
 
@@ -1202,7 +1587,11 @@ mod tests {
         assert_eq!(pin.schema_version, 1);
         // mhc stopped publishing linux-aarch64 (and macos-x86_64) in v2026.12.03, so the pin
         // covers exactly the triples mhc still releases.
-        for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+        for triple in [
+            "aarch64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "x86_64-pc-windows-msvc",
+        ] {
             assert!(expected_stamp(&pin, triple).is_some(), "{triple}");
         }
         assert!(minisign_verify::PublicKey::decode(pin.mhc.public_key.trim()).is_ok());
@@ -1218,19 +1607,35 @@ mod live {
     #[tokio::test]
     #[ignore = "downloads the pinned mhc and bun releases from GitHub"]
     async fn installs_the_pinned_runtime_from_github() {
-        assert!(std::env::var_os("FERRYX_HUB_MHC_BIN").is_none(), "unset FERRYX_HUB_MHC_BIN");
+        assert!(
+            std::env::var_os("FERRYX_HUB_MHC_BIN").is_none(),
+            "unset FERRYX_HUB_MHC_BIN"
+        );
         let root = ferryx_hub::meta::supervisor::installed_mhc_dir().expect("HOME");
-        assert!(!root.exists(), "HOME must be a fresh temp dir: {}", root.display());
+        assert!(
+            !root.exists(),
+            "HOME must be a fresh temp dir: {}",
+            root.display()
+        );
         let triple = ferryx_hub::meta::supervisor::host_triple();
         let binary = installed_binary(&root, triple);
 
         assert_eq!(ensure().await.unwrap(), Ensured::Installed(binary.clone()));
-        assert_eq!(ferryx_hub::meta::supervisor::mhc_bin(), binary.to_string_lossy());
-        let output = std::process::Command::new(&binary).arg("--version").output().unwrap();
+        assert_eq!(
+            ferryx_hub::meta::supervisor::mhc_bin(),
+            binary.to_string_lossy()
+        );
+        let output = std::process::Command::new(&binary)
+            .arg("--version")
+            .output()
+            .unwrap();
         let version = String::from_utf8_lossy(&output.stdout);
         println!("installed {} -> {}", binary.display(), version.trim());
         assert!(output.status.success());
-        assert!(version.contains(pin().mhc.tag.trim_start_matches('v')), "{version}");
+        assert!(
+            version.contains(pin().mhc.tag.trim_start_matches('v')),
+            "{version}"
+        );
         assert_eq!(ensure().await.unwrap(), Ensured::Current(binary));
     }
 
@@ -1242,12 +1647,23 @@ mod live {
         let triple = ferryx_hub::meta::supervisor::host_triple();
         let mut pin = pin();
         pin.mhc.assets.get_mut(triple).unwrap().sha256 = "0".repeat(64);
-        let client = crate::browser::engine_install::http_client(CONNECT_TIMEOUT, READ_TIMEOUT).unwrap();
+        let client =
+            crate::browser::engine_install::http_client(CONNECT_TIMEOUT, READ_TIMEOUT).unwrap();
 
-        let error = ensure_in(&client, &root, &pin, triple, GITHUB).await.unwrap_err();
+        let error = ensure_in(&client, &root, &pin, triple, GITHUB)
+            .await
+            .unwrap_err();
         println!("refused: {error}");
         assert!(matches!(error, MhcInstallError::Checksum { .. }), "{error}");
-        let left: Vec<_> = std::fs::read_dir(&root).unwrap().filter_map(Result::ok).map(|entry| entry.file_name()).collect();
-        assert_eq!(left, vec![std::ffi::OsString::from(LOCK_FILE)], "nothing but the lock file is left");
+        let left: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(
+            left,
+            vec![std::ffi::OsString::from(LOCK_FILE)],
+            "nothing but the lock file is left"
+        );
     }
 }

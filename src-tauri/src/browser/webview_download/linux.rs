@@ -37,7 +37,10 @@ impl DownloadControl for Control {
 }
 
 fn content_length(download: &Download) -> Option<u64> {
-    download.response().map(|response| response.content_length()).filter(|&length| length > 0)
+    download
+        .response()
+        .map(|response| response.content_length())
+        .filter(|&length| length > 0)
 }
 
 /// Takes over a download once wry gave it a destination (wry answers `decide-destination`
@@ -46,16 +49,32 @@ fn watch(download: &Download) {
     let id: Rc<RefCell<Option<String>>> = Rc::default();
     let adopted = Rc::clone(&id);
     download.connect_created_destination(move |download, _destination| {
-        let Some(url) = download.request().and_then(|request| request.uri()) else { return };
-        let control = |_: &str| -> Arc<dyn DownloadControl> { Arc::new(Control { download: download.downgrade().into() }) };
+        let Some(url) = download.request().and_then(|request| request.uri()) else {
+            return;
+        };
+        let control = |_: &str| -> Arc<dyn DownloadControl> {
+            Arc::new(Control {
+                download: download.downgrade().into(),
+            })
+        };
         if let Some(attached) = super::attach(&url, false, control) {
-            registry().update_native(&attached, download.received_data_length(), content_length(download), None);
+            registry().update_native(
+                &attached,
+                download.received_data_length(),
+                content_length(download),
+                None,
+            );
             *adopted.borrow_mut() = Some(attached);
         }
     });
     download.connect_received_data(move |download, _length| {
         if let Some(id) = id.borrow().as_deref() {
-            registry().update_native(id, download.received_data_length(), content_length(download), None);
+            registry().update_native(
+                id,
+                download.received_data_length(),
+                content_length(download),
+                None,
+            );
         }
     });
 }

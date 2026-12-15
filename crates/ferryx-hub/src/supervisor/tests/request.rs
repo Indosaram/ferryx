@@ -93,11 +93,15 @@ async fn admit(fixture: &Fixture, message_id: &str) -> String {
         &fixture.supervisor_id,
         &fixture.project_id,
     );
-    admit_request(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request)
-        .await
-        .unwrap()
-        .receipt
-        .goal_id
+    admit_request(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request,
+    )
+    .await
+    .unwrap()
+    .receipt
+    .goal_id
 }
 
 fn context(principal: &str) -> RequestContext {
@@ -172,24 +176,47 @@ async fn start_run_on(pool: &SqlitePool, goal_id: &str, session: &str) -> String
     .await
     .unwrap();
     attach_session(pool, goal_id, 1, session).await.unwrap();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, revision, 1)
-        .await
-        .unwrap();
-    confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id)
-        .await
-        .unwrap();
-    record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &Receipt::Accepted)
-        .await
-        .unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        revision,
+        1,
+    )
+    .await
+    .unwrap();
+    confirm_claim_before_transmit(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+    )
+    .await
+    .unwrap();
+    record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        1,
+        &Receipt::Accepted,
+    )
+    .await
+    .unwrap();
     let started = Receipt::Started {
         run_id: "run-1".into(),
         provider_session_id: session.into(),
     };
-    record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &started)
-        .await
-        .unwrap();
+    record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        1,
+        &started,
+    )
+    .await
+    .unwrap();
     transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         revision,
         RunState::Dispatching,
@@ -342,12 +369,31 @@ async fn a_hold_is_reported_only_after_readback() {
 #[tokio::test]
 async fn an_unsupported_backend_reports_hold_unconfirmed() {
     let fixture = fixture().await;
-    let mut native_request = request(&fixture, "hold-native", OWNER, &fixture.supervisor_id, &fixture.project_id);
+    let mut native_request = request(
+        &fixture,
+        "hold-native",
+        OWNER,
+        &fixture.supervisor_id,
+        &fixture.project_id,
+    );
     native_request.target.kind = ExecutionKind::Mhc;
-    let goal_id = admit_request(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &native_request).await.unwrap().receipt.goal_id;
+    let goal_id = admit_request(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &native_request,
+    )
+    .await
+    .unwrap()
+    .receipt
+    .goal_id;
     let before = fingerprint(&fixture.pool).await;
-    let failure = handle(&fixture.pool, &context(OWNER), goal_call("pause", &goal_id, 1, json!({})))
-        .await.unwrap_err();
+    let failure = handle(
+        &fixture.pool,
+        &context(OWNER),
+        goal_call("pause", &goal_id, 1, json!({})),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(failure.code, super::super::hold::HOLD_UNCONFIRMED);
     assert!(failure.message.contains("not held"));
     assert_eq!(fingerprint(&fixture.pool).await, before);
@@ -369,7 +415,10 @@ async fn continue_restarts_the_quiet_clock() {
     )
     .await
     .unwrap();
-    assert!(matches!(control.ops().as_slice(), [(_, AgentOp::Stop { .. })]));
+    assert!(matches!(
+        control.ops().as_slice(),
+        [(_, AgentOp::Stop { .. })]
+    ));
     let resumed = handle(
         &fixture.pool,
         &ctx,
@@ -420,8 +469,12 @@ async fn cancel_stops_the_live_run_and_fails_the_parents_wait() {
 
     // The parent's wait fails through the wake scheduler: failure, never success.
     let scheduler = WakeScheduler::new(
-        fixture.pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
-        Arc::new(StateHandler::new(fixture.pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread())),
+        fixture.pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        Arc::new(StateHandler::new(
+            fixture.pool.clone(),
+            crate::supervisor::SupervisorRuntime::of_test_thread(),
+        )),
     );
     scheduler.tick(chrono::Utc::now()).await.unwrap();
     let waits = waits_of(&fixture.pool, &parent).await.unwrap();
@@ -524,7 +577,8 @@ async fn approve_releases_an_owner_hold_without_widening_the_grant() {
         ..AdmitTerms::default()
     };
     let goal_id = admit_request_with(
-        &fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &AdmitRequest {
             mode: GoalMode::Supervised,
             ..held
@@ -577,7 +631,8 @@ async fn approve_cannot_restore_a_revoked_grant_or_raise_the_budget() {
     let fixture = fixture().await;
     let goal_id = admit(&fixture, "a2").await;
     transition_goal(
-        &fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal_id,
         1,
         RunState::Ready,
@@ -731,11 +786,15 @@ async fn depend_refuses_self_cycles_and_cross_owner_links_with_400() {
         &other.supervisor_id,
         &project.project_id,
     );
-    let foreign = admit_request(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &foreign)
-        .await
-        .unwrap()
-        .receipt
-        .goal_id;
+    let foreign = admit_request(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &foreign,
+    )
+    .await
+    .unwrap()
+    .receipt
+    .goal_id;
     let cross = handle(
         &fixture.pool,
         &context(OWNER),
@@ -874,9 +933,15 @@ async fn claim(pool: &SqlitePool, goal_id: &str) -> String {
     .await
     .unwrap();
     attach_session(pool, goal_id, 1, "pane-1").await.unwrap();
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, revision, 1)
-        .await
-        .unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        revision,
+        1,
+    )
+    .await
+    .unwrap();
     request_id
 }
 
@@ -885,7 +950,15 @@ async fn settle(pool: &SqlitePool, request_id: &str) {
         run_id: "run-1".into(),
         provider_session_id: "pane-1".into(),
     };
-    record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), request_id, 1, &settled).await.unwrap();
+    record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        request_id,
+        1,
+        &settled,
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -974,9 +1047,13 @@ async fn resume_requeues_an_intent_whose_claim_was_released_by_the_pause() {
     .await
     .unwrap();
     // The dispatcher's pre-transmit check sees the moved revision and releases the claim.
-    assert!(confirm_claim_before_transmit(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id)
-        .await
-        .is_err());
+    assert!(confirm_claim_before_transmit(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id
+    )
+    .await
+    .is_err());
     let released: String =
         sqlx::query_scalar("SELECT state FROM supervisor_dispatches WHERE request_id = ?")
             .bind(&request_id)
@@ -1009,7 +1086,8 @@ async fn approve_requeues_a_released_send_refused_intent_and_a_stale_approve_cha
         &fixture.project_id,
     );
     let goal_id = admit_request(
-        &fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &AdmitRequest {
             mode: GoalMode::Supervised,
             ..held
@@ -1021,7 +1099,8 @@ async fn approve_requeues_a_released_send_refused_intent_and_a_stale_approve_cha
     .goal_id;
     let request_id = claim(&fixture.pool, &goal_id).await;
     transition_goal(
-        &fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal_id,
         1,
         RunState::Dispatching,
@@ -1030,9 +1109,13 @@ async fn approve_requeues_a_released_send_refused_intent_and_a_stale_approve_cha
     )
     .await
     .unwrap();
-    assert!(confirm_claim_before_transmit(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id)
-        .await
-        .is_err());
+    assert!(confirm_claim_before_transmit(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id
+    )
+    .await
+    .is_err());
 
     let before = fingerprint(&fixture.pool).await;
     let stale = handle(
@@ -1123,7 +1206,8 @@ async fn a_stale_depend_writes_no_wait() {
     );
     // The compare-and-set inside the wait's own transaction refuses the same way.
     let inner = crate::supervisor::wakes::add_dependency_at(
-        &fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &parent,
         &crate::supervisor::WaitTarget::ChildGoal(child.clone()),
         Some(7),
@@ -1138,9 +1222,14 @@ async fn a_stale_depend_writes_no_wait() {
 async fn the_snapshot_names_the_owner_projects_and_each_goal_budget_and_grant() {
     let fixture = fixture().await;
     let goal_id = admit(&fixture, "s1").await;
-    let snapshot = crate::supervisor::request::snapshot(&fixture.pool).await.unwrap();
+    let snapshot = crate::supervisor::request::snapshot(&fixture.pool)
+        .await
+        .unwrap();
     assert_eq!(snapshot["identity"]["ownerPrincipal"], OWNER);
-    assert_eq!(snapshot["projects"], json!([{"projectId": fixture.project_id, "name": "ferryx"}]));
+    assert_eq!(
+        snapshot["projects"],
+        json!([{"projectId": fixture.project_id, "name": "ferryx"}])
+    );
     let goal = &snapshot["goals"][0];
     assert_eq!(goal["goalId"], goal_id.as_str());
     assert_eq!(goal["title"], "Goal s1");
@@ -1169,7 +1258,9 @@ fn announced(changes: &mut tokio::sync::broadcast::Receiver<String>, goal_id: &s
 #[tokio::test]
 async fn every_autonomous_goal_write_announces_the_goal_after_commit() {
     let fixture = fixture().await;
-    let mut changes = crate::supervisor::SupervisorRuntime::of_test_thread().changes().subscribe();
+    let mut changes = crate::supervisor::SupervisorRuntime::of_test_thread()
+        .changes()
+        .subscribe();
     let goal_id = admit(&fixture, "n1").await;
     assert!(announced(&mut changes, &goal_id), "admission");
     let request_id: String = sqlx::query_scalar(
@@ -1179,24 +1270,75 @@ async fn every_autonomous_goal_write_announces_the_goal_after_commit() {
     .fetch_one(&fixture.pool)
     .await
     .unwrap();
-    attach_session(&fixture.pool, &goal_id, 1, "pane-1").await.unwrap();
-    let _ = announced(&mut changes, &goal_id);
-    claim_dispatch(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, 1).await.unwrap();
-    assert!(announced(&mut changes, &goal_id), "claim");
-    confirm_claim_before_transmit(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id).await.unwrap();
-    record_receipt(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &Receipt::Accepted).await.unwrap();
-    assert!(announced(&mut changes, &goal_id), "accepted receipt");
-    let started = Receipt::Started { run_id: "run-1".into(), provider_session_id: "pane-1".into() };
-    record_receipt(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &started).await.unwrap();
-    assert!(announced(&mut changes, &goal_id), "started receipt");
-    transition_goal(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, 1, RunState::Dispatching, RunState::Running, None)
+    attach_session(&fixture.pool, &goal_id, 1, "pane-1")
         .await
         .unwrap();
+    let _ = announced(&mut changes, &goal_id);
+    claim_dispatch(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        1,
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(announced(&mut changes, &goal_id), "claim");
+    confirm_claim_before_transmit(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+    )
+    .await
+    .unwrap();
+    record_receipt(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        1,
+        &Receipt::Accepted,
+    )
+    .await
+    .unwrap();
+    assert!(announced(&mut changes, &goal_id), "accepted receipt");
+    let started = Receipt::Started {
+        run_id: "run-1".into(),
+        provider_session_id: "pane-1".into(),
+    };
+    record_receipt(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        1,
+        &started,
+    )
+    .await
+    .unwrap();
+    assert!(announced(&mut changes, &goal_id), "started receipt");
+    transition_goal(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &goal_id,
+        1,
+        RunState::Dispatching,
+        RunState::Running,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(announced(&mut changes, &goal_id), "transition");
     // A refused write commits nothing and announces nothing.
-    transition_goal(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, 1, RunState::Ready, RunState::Paused, None)
-        .await
-        .unwrap_err();
+    transition_goal(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &goal_id,
+        1,
+        RunState::Ready,
+        RunState::Paused,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(!announced(&mut changes, &goal_id), "refused transition");
 }
 
@@ -1218,9 +1360,13 @@ async fn a_correction_fences_a_claimed_send_and_the_claim_is_released_untransmit
         "a claimed send may be typed already; it is not carried"
     );
     // The dispatcher's pre-transmit check sees the moved revision: the claim is released, never typed.
-    assert!(confirm_claim_before_transmit(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id)
-        .await
-        .is_err());
+    assert!(confirm_claim_before_transmit(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id
+    )
+    .await
+    .is_err());
     let state: String =
         sqlx::query_scalar("SELECT state FROM supervisor_dispatches WHERE request_id = ?")
             .bind(&request_id)
@@ -1242,7 +1388,8 @@ async fn approve_of_a_hold_placed_after_a_settled_run_goes_to_verifying() {
     let (_, revision) = state(&fixture.pool, &goal_id).await;
     // A verify-time hold (T10's OWNER_APPROVAL_REQUIRED / model stop): no unsent intent exists.
     transition_goal(
-        &fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal_id,
         revision,
         RunState::Running,
@@ -1281,7 +1428,8 @@ async fn approve_with_nothing_to_release_is_refused_and_resume_holds_instead_of_
     .await
     .unwrap();
     transition_goal(
-        &fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &goal_id,
         revision,
         RunState::Running,
@@ -1347,9 +1495,14 @@ async fn resume_clears_a_legacy_lane_pause_row_so_the_dispatcher_does_not_hold_i
             .await
             .unwrap();
     // A row written by the pre-T13 legacy pause path on a supervisor lane.
-    crate::lanes::pause::pause(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &lane, "desktop")
-        .await
-        .unwrap();
+    crate::lanes::pause::pause(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &lane,
+        "desktop",
+    )
+    .await
+    .unwrap();
     handle(
         &fixture.pool,
         &context(OWNER),
@@ -1381,9 +1534,14 @@ async fn resume_clears_a_legacy_lane_pause_row_so_the_dispatcher_does_not_hold_i
             .fetch_one(&fixture.pool)
             .await
             .unwrap();
-    crate::lanes::pause::pause(&fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &other_lane, "desktop")
-        .await
-        .unwrap();
+    crate::lanes::pause::pause(
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &other_lane,
+        "desktop",
+    )
+    .await
+    .unwrap();
     let changed =
         crate::supervisor::request::lane_pause(&fixture.pool, &context(OWNER), &other_lane, false)
             .await
@@ -1430,18 +1588,29 @@ async fn cancel_clears_the_pre_pause_state() {
 /// `delivery_uncertain` exactly as the dispatcher leaves it. Returns the uncertain request id.
 async fn make_uncertain(pool: &SqlitePool, goal_id: &str) -> String {
     let request_id = claim(pool, goal_id).await;
-    confirm_claim_before_transmit(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id)
-        .await
-        .unwrap();
+    confirm_claim_before_transmit(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+    )
+    .await
+    .unwrap();
     let uncertain = Receipt::Uncertain {
         code: "SEND_TIMEOUT".into(),
     };
-    record_receipt(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &uncertain)
-        .await
-        .unwrap();
+    record_receipt(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        1,
+        &uncertain,
+    )
+    .await
+    .unwrap();
     let (_, revision) = state(pool, goal_id).await;
     transition_goal(
-        pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
         revision,
         RunState::Dispatching,
@@ -1509,7 +1678,15 @@ async fn resolve_not_delivered_queues_a_new_dispatch_and_never_resends_the_uncer
     let (old_state, resolved, _, _) = dispatch_row(pool, &uncertain).await;
     assert_eq!(old_state, "uncertain");
     assert!(resolved.is_some());
-    let refused = claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &uncertain, 2, 1).await.unwrap_err();
+    let refused = claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &uncertain,
+        2,
+        1,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code(), "NOT_CLAIMABLE", "{refused}");
 
     // The new intent carries the same instruction at the new revision and is what goes out.
@@ -1522,7 +1699,15 @@ async fn resolve_not_delivered_queues_a_new_dispatch_and_never_resends_the_uncer
         (ready[0].request_id.as_str(), ready[0].goal_revision),
         (resend.as_str(), 2)
     );
-    claim_dispatch(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &resend, 2, 1).await.unwrap();
+    claim_dispatch(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &resend,
+        2,
+        1,
+    )
+    .await
+    .unwrap();
     assert_eq!(state(pool, &goal_id).await, (RunState::Dispatching, 2));
 
     // A replayed answer at the old revision is a conflict and changes nothing.
@@ -1746,34 +1931,50 @@ async fn a_correction_answering_a_blocked_worker_resumes_the_goal_and_other_hold
     let fixture = fixture().await;
     let blocked = admit(&fixture, "blk1").await;
     let held = transition_goal(
-        &fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &blocked,
         1,
         RunState::Ready,
         RunState::AwaitingOwner,
-        Some(&format!("{WORKER_BLOCKED}: Which staging token should the verifier use?")),
+        Some(&format!(
+            "{WORKER_BLOCKED}: Which staging token should the verifier use?"
+        )),
     )
     .await
     .unwrap();
     let answered = handle(
         &fixture.pool,
         &context(OWNER),
-        goal_call("correct", &blocked, held.revision, json!({"text": "Use the token in .env.staging"})),
+        goal_call(
+            "correct",
+            &blocked,
+            held.revision,
+            json!({"text": "Use the token in .env.staging"}),
+        ),
     )
     .await
     .unwrap();
     let goal = goal_of(&fixture.pool, &blocked).await.unwrap().unwrap();
     assert_eq!(goal.run_state, RunState::Ready, "{answered}");
     assert_eq!(goal.revision, held.revision + 1);
-    assert!(goal.state_detail.as_deref().unwrap_or("").starts_with(OWNER_ANSWERED));
+    assert!(goal
+        .state_detail
+        .as_deref()
+        .unwrap_or("")
+        .starts_with(OWNER_ANSWERED));
     let ready = ready_dispatches(&fixture.pool, 10).await.unwrap();
-    let next = ready.iter().find(|dispatch| dispatch.goal_id == blocked).expect("the answer is dispatched");
+    let next = ready
+        .iter()
+        .find(|dispatch| dispatch.goal_id == blocked)
+        .expect("the answer is dispatched");
     assert_eq!(next.goal_revision, goal.revision);
     assert_eq!(answered["dispatchRequestId"], json!(next.request_id));
 
     let other = admit(&fixture, "hold1").await;
     let held = transition_goal(
-        &fixture.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &fixture.pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &other,
         1,
         RunState::Ready,
@@ -1785,11 +1986,24 @@ async fn a_correction_answering_a_blocked_worker_resumes_the_goal_and_other_hold
     handle(
         &fixture.pool,
         &context(OWNER),
-        goal_call("correct", &other, held.revision, json!({"text": "Do not push yet"})),
+        goal_call(
+            "correct",
+            &other,
+            held.revision,
+            json!({"text": "Do not push yet"}),
+        ),
     )
     .await
     .unwrap();
     let goal = goal_of(&fixture.pool, &other).await.unwrap().unwrap();
-    assert_eq!(goal.run_state, RunState::AwaitingOwner, "other holds stay the owner's");
-    assert!(ready_dispatches(&fixture.pool, 10).await.unwrap().iter().all(|dispatch| dispatch.goal_id != other));
+    assert_eq!(
+        goal.run_state,
+        RunState::AwaitingOwner,
+        "other holds stay the owner's"
+    );
+    assert!(ready_dispatches(&fixture.pool, 10)
+        .await
+        .unwrap()
+        .iter()
+        .all(|dispatch| dispatch.goal_id != other));
 }

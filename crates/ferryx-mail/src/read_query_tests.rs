@@ -292,19 +292,28 @@ fn all_inboxes_merges_accounts_newest_first_and_honors_after() {
     .unwrap();
 
     let all = list_all_inboxes(&ctx, None, false, 10, 0).unwrap();
-    assert_eq!(all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["em2", "em9", "em1"]);
+    assert_eq!(
+        all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["em2", "em9", "em1"]
+    );
     assert_eq!(all[1].account_email, "other@example.com");
     assert_eq!(all[1].smart_category.as_deref(), Some("promotion"));
 
     let later = list_all_inboxes(&ctx, Some("2024-01-15T10:00:00Z"), true, 10, 0).unwrap();
-    assert_eq!(later.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["em9", "em2"]);
+    assert_eq!(
+        later.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["em9", "em2"]
+    );
 }
 
 #[test]
 fn an_account_kept_from_the_assistant_is_left_out_of_its_inbox_and_bodies() {
     let ctx = fixture();
     ctx.with_db(|conn| {
-        conn.execute("UPDATE emails SET body_text = 'private' WHERE id = 'em1'", [])?;
+        conn.execute(
+            "UPDATE emails SET body_text = 'private' WHERE id = 'em1'",
+            [],
+        )?;
         conn.execute(
             "INSERT INTO app_settings (key, value) VALUES (?1, '[\"acc1\"]')",
             [crate::read::AI_EXCLUDED_KEY],
@@ -312,15 +321,27 @@ fn an_account_kept_from_the_assistant_is_left_out_of_its_inbox_and_bodies() {
         Ok(())
     })
     .unwrap();
-    assert!(list_all_inboxes(&ctx, None, false, 10, 0).unwrap().iter().all(|m| m.account_id != "acc1"));
+    assert!(list_all_inboxes(&ctx, None, false, 10, 0)
+        .unwrap()
+        .iter()
+        .all(|m| m.account_id != "acc1"));
     assert_eq!(body_text(&ctx, "em1").unwrap(), None);
 }
 
 #[test]
 fn body_text_reads_a_stored_body_or_none() {
     let ctx = fixture();
-    ctx.with_db(|conn| Ok(conn.execute("UPDATE emails SET body_text = 'hello body' WHERE id = 'em1'", [])?)).unwrap();
-    assert_eq!(body_text(&ctx, "em1").unwrap().as_deref(), Some("hello body"));
+    ctx.with_db(|conn| {
+        Ok(conn.execute(
+            "UPDATE emails SET body_text = 'hello body' WHERE id = 'em1'",
+            [],
+        )?)
+    })
+    .unwrap();
+    assert_eq!(
+        body_text(&ctx, "em1").unwrap().as_deref(),
+        Some("hello body")
+    );
     assert_eq!(body_text(&ctx, "em2").unwrap(), None);
     assert_eq!(body_text(&ctx, "missing").unwrap(), None);
 }
@@ -371,10 +392,18 @@ fn assistant_may_read_follows_the_exclusion_setting_and_fails_closed() {
     exclude(&ctx, "[\"acc1\"]");
     assert!(!assistant_may_read(&ctx, "acc1").unwrap());
     assert!(assistant_may_read(&ctx, "acc2").unwrap());
-    let refused = ctx.with_db(|c| require_assistant_may_read(c, "acc1")).unwrap_err();
-    assert!(refused.to_string().contains(ASSISTANT_EXCLUDED), "{refused}");
+    let refused = ctx
+        .with_db(|c| require_assistant_may_read(c, "acc1"))
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains(ASSISTANT_EXCLUDED),
+        "{refused}"
+    );
     exclude(&ctx, "not json");
-    assert!(assistant_may_read(&ctx, "acc2").is_err(), "a malformed setting never reads as 'nothing excluded'");
+    assert!(
+        assistant_may_read(&ctx, "acc2").is_err(),
+        "a malformed setting never reads as 'nothing excluded'"
+    );
     exclude(&ctx, "");
     assert!(assistant_may_read(&ctx, "acc1").unwrap());
 }
@@ -383,9 +412,16 @@ fn assistant_may_read_follows_the_exclusion_setting_and_fails_closed() {
 fn assistant_search_refuses_or_drops_excluded_accounts() {
     let ctx = fixture();
     exclude(&ctx, "[\"acc1\"]");
-    let explicit = SearchParams { query: "Hello".into(), account_id: Some("acc1".into()), ..Default::default() };
+    let explicit = SearchParams {
+        query: "Hello".into(),
+        account_id: Some("acc1".into()),
+        ..Default::default()
+    };
     assert!(search_emails_for_assistant(&ctx, &explicit).is_err());
-    let all = SearchParams { query: "Hello".into(), ..Default::default() };
+    let all = SearchParams {
+        query: "Hello".into(),
+        ..Default::default()
+    };
     let result = search_emails_for_assistant(&ctx, &all).unwrap();
     assert!(result.emails.is_empty());
     assert_eq!(result.total_count, 0);
@@ -398,9 +434,13 @@ fn assistant_get_email_is_refused_for_an_excluded_account() {
     let ctx = std::sync::Arc::new(fixture());
     exclude(&ctx, "[\"acc1\"]");
     let rt = crate::runtime::runtime().unwrap();
-    let error = rt.block_on(get_email_for_assistant(ctx.clone(), "em1")).unwrap_err();
+    let error = rt
+        .block_on(get_email_for_assistant(ctx.clone(), "em1"))
+        .unwrap_err();
     assert!(error.to_string().contains(ASSISTANT_EXCLUDED), "{error}");
-    assert!(rt.block_on(get_email_for_assistant(ctx, "missing")).is_err());
+    assert!(rt
+        .block_on(get_email_for_assistant(ctx, "missing"))
+        .is_err());
 }
 
 #[test]
@@ -432,11 +472,17 @@ fn hub_cursor_walks_insert_order_without_losing_ties_or_late_mail() {
     .unwrap();
 
     let first = inbox_after_seq(&ctx, 0, None, 1).unwrap();
-    assert_eq!(first.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["em1"]);
+    assert_eq!(
+        first.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["em1"]
+    );
     let rest = inbox_after_seq(&ctx, first[0].seq, None, 10).unwrap();
     // The tie partner, the future-dated message (which no longer freezes the cursor) and the
     // late message all follow in insert order; the old backfill does not.
-    assert_eq!(rest.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["em2", "emF", "emL"]);
+    assert_eq!(
+        rest.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["em2", "emF", "emL"]
+    );
     assert!(rest.windows(2).all(|w| w[0].seq < w[1].seq));
     assert!(!rest[1].inserted_at.is_empty());
     let last = rest.last().unwrap().seq;
@@ -445,7 +491,11 @@ fn hub_cursor_walks_insert_order_without_losing_ties_or_late_mail() {
     // Excluded accounts are never collected.
     exclude(&ctx, "[\"acc2\"]");
     assert_eq!(
-        inbox_after_seq(&ctx, 0, None, 10).unwrap().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        inbox_after_seq(&ctx, 0, None, 10)
+            .unwrap()
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
         ["em1", "em2"]
     );
 }
@@ -454,7 +504,10 @@ fn hub_cursor_walks_insert_order_without_losing_ties_or_late_mail() {
 fn hydrate_remote_search_envelopes_inserts_without_advancing_last_synced_uid() {
     let ctx = fixture();
     ctx.with_db(|conn| {
-        conn.execute("UPDATE folders SET last_synced_uid = 10 WHERE id = 'fold1'", [])?;
+        conn.execute(
+            "UPDATE folders SET last_synced_uid = 10 WHERE id = 'fold1'",
+            [],
+        )?;
         let env = ferryx_mail_core::imap_client::ImapEnvelope {
             uid: 500,
             message_id: "<remote-500@example.com>".to_string(),
@@ -478,7 +531,10 @@ fn hydrate_remote_search_envelopes_inserts_without_advancing_last_synced_uid() {
             [],
             |row| row.get(0),
         )?;
-        assert_eq!(last_uid, 10, "remote search hydration must not advance last_synced_uid");
+        assert_eq!(
+            last_uid, 10,
+            "remote search hydration must not advance last_synced_uid"
+        );
 
         let smart_cat: Option<String> = conn.query_row(
             "SELECT smart_category FROM emails WHERE uid = 500",

@@ -17,15 +17,27 @@ pub fn default_endpoint(instance: &Uuid) -> io::Result<String> {
     #[cfg(unix)]
     {
         let base = unix::runtime_dir()?;
-        Ok(base.join(format!("host-{}.sock", uuid_hex(instance))).to_string_lossy().into_owned())
+        Ok(base
+            .join(format!("host-{}.sock", uuid_hex(instance)))
+            .to_string_lossy()
+            .into_owned())
     }
     #[cfg(windows)]
     {
-        Ok(format!(r"\\.\pipe\ferryx-host-{}-{}", windows::user_sid()?, uuid_hex(instance)))
+        Ok(format!(
+            r"\\.\pipe\ferryx-host-{}-{}",
+            windows::user_sid()?,
+            uuid_hex(instance)
+        ))
     }
 }
 
-pub async fn serve(host: Arc<HostShared>, info: Arc<HostInfo>, endpoint: &str, ready: impl FnOnce()) -> io::Result<()> {
+pub async fn serve(
+    host: Arc<HostShared>,
+    info: Arc<HostInfo>,
+    endpoint: &str,
+    ready: impl FnOnce(),
+) -> io::Result<()> {
     #[cfg(unix)]
     {
         unix::serve(host, info, Path::new(endpoint), ready).await
@@ -69,24 +81,47 @@ pub mod unix {
         }
         let meta = std::fs::symlink_metadata(dir)?;
         let uid = unsafe { libc::geteuid() };
-        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o777 != 0o700 {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} must be a real directory owned by the current user with mode 0700", dir.display())));
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || meta.uid() != uid
+            || meta.mode() & 0o777 != 0o700
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} must be a real directory owned by the current user with mode 0700",
+                    dir.display()
+                ),
+            ));
         }
         Ok(())
     }
 
     fn peer_is_current_user(stream: &tokio::net::UnixStream) -> bool {
-        stream.peer_cred().map(|c| c.uid() == unsafe { libc::geteuid() }).unwrap_or(false)
+        stream
+            .peer_cred()
+            .map(|c| c.uid() == unsafe { libc::geteuid() })
+            .unwrap_or(false)
     }
 
-    pub async fn serve(host: Arc<HostShared>, info: Arc<HostInfo>, path: &Path, ready: impl FnOnce()) -> io::Result<()> {
-        let dir = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "endpoint has no directory"))?;
+    pub async fn serve(
+        host: Arc<HostShared>,
+        info: Arc<HostInfo>,
+        path: &Path,
+        ready: impl FnOnce(),
+    ) -> io::Result<()> {
+        let dir = path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "endpoint has no directory")
+        })?;
         prepare_dir(dir)?;
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if meta.file_type().is_socket() {
                 std::fs::remove_file(path)?;
             } else {
-                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "endpoint path exists and is not a socket"));
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "endpoint path exists and is not a socket",
+                ));
             }
         }
         let listener = UnixListener::bind(path)?;
@@ -109,16 +144,32 @@ pub mod windows {
     use std::ffi::c_void;
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, HANDLE};
-    use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    };
     use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
 
     fn sid_of_token(token: HANDLE) -> io::Result<(Vec<u8>, String)> {
         let mut len = 0u32;
         unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len) };
         let mut buf = vec![0u8; len as usize];
-        if unsafe { GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut c_void, len, &mut len) } == 0 {
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut c_void,
+                len,
+                &mut len,
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
@@ -173,10 +224,24 @@ pub mod windows {
     impl PipeSecurity {
         fn from_sddl(sddl: &[u16]) -> io::Result<Self> {
             let mut descriptor: *mut c_void = std::ptr::null_mut();
-            if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, std::ptr::null_mut()) } == 0 {
-                return Err(io::Error::from_raw_os_error(unsafe { GetLastError() } as i32));
+            if unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(io::Error::from_raw_os_error(
+                    unsafe { GetLastError() } as i32
+                ));
             }
-            Ok(PipeSecurity(SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor, bInheritHandle: 0 }))
+            Ok(PipeSecurity(SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor,
+                bInheritHandle: 0,
+            }))
         }
 
         fn as_ptr(&mut self) -> *mut c_void {
@@ -184,11 +249,21 @@ pub mod windows {
         }
     }
 
-    pub async fn serve(host: Arc<HostShared>, info: Arc<HostInfo>, name: &str, ready: impl FnOnce()) -> io::Result<()> {
+    pub async fn serve(
+        host: Arc<HostShared>,
+        info: Arc<HostInfo>,
+        name: &str,
+        ready: impl FnOnce(),
+    ) -> io::Result<()> {
         let sid = user_sid()?;
         let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid})\0").encode_utf16().collect();
         let mut attrs = PipeSecurity::from_sddl(&sddl)?;
-        let mut make = |first: bool| unsafe { ServerOptions::new().first_pipe_instance(first).reject_remote_clients(true).create_with_security_attributes_raw(name, attrs.as_ptr()) };
+        let mut make = |first: bool| unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(name, attrs.as_ptr())
+        };
         let mut server = make(true)?;
         ready();
         loop {

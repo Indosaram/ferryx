@@ -1,10 +1,9 @@
 #[cfg(test)]
 mod tests {
     use crate::daemon::protocol::{
-        clip_stage_budget, DaemonResponse, DaemonSessionDetails,
-        LocalSplitEnvelope, PaneAttachTuple, PanePresentationReceipt, PreparedLocalSplit,
-        SplitDelivery, SplitErrorDetails, SplitIdentity, SplitNoChild,
-        SplitOperationResult, SplitOwnership,
+        clip_stage_budget, DaemonResponse, DaemonSessionDetails, LocalSplitEnvelope,
+        PaneAttachTuple, PanePresentationReceipt, PreparedLocalSplit, SplitDelivery,
+        SplitErrorDetails, SplitIdentity, SplitNoChild, SplitOperationResult, SplitOwnership,
         SplitUnknownReason, ATTEMPT_TOTAL_BUDGET_MS, CANCEL_ACK_MAX_MS,
         DAEMON_CANCEL_CLEANUP_MAX_MS, LOCAL_SPLIT_LIFECYCLE_CAPABILITY, LOCAL_SPLIT_VALIDITY_MS,
         STAGE_ATTACH_OR_LISTENER_MAX_MS, STAGE_CREATE_OR_STATUS_MAX_MS, STAGE_CWD_PROBE_MAX_MS,
@@ -25,12 +24,24 @@ mod tests {
         assert_eq!(LOCAL_SPLIT_VALIDITY_MS, 600_000);
         assert_eq!(LOCAL_SPLIT_LIFECYCLE_CAPABILITY, "localSplitLifecycleV1");
 
-        assert_eq!(clip_stage_budget(15_000, STAGE_CREATE_OR_STATUS_MAX_MS), 9_000);
-        assert_eq!(clip_stage_budget(15_000, STAGE_ATTACH_OR_LISTENER_MAX_MS), 4_000);
+        assert_eq!(
+            clip_stage_budget(15_000, STAGE_CREATE_OR_STATUS_MAX_MS),
+            9_000
+        );
+        assert_eq!(
+            clip_stage_budget(15_000, STAGE_ATTACH_OR_LISTENER_MAX_MS),
+            4_000
+        );
         assert_eq!(clip_stage_budget(15_000, STAGE_PRESENTATION_MAX_MS), 2_000);
 
-        assert_eq!(clip_stage_budget(5_000, STAGE_CREATE_OR_STATUS_MAX_MS), 5_000);
-        assert_eq!(clip_stage_budget(2_500, STAGE_ATTACH_OR_LISTENER_MAX_MS), 2_500);
+        assert_eq!(
+            clip_stage_budget(5_000, STAGE_CREATE_OR_STATUS_MAX_MS),
+            5_000
+        );
+        assert_eq!(
+            clip_stage_budget(2_500, STAGE_ATTACH_OR_LISTENER_MAX_MS),
+            2_500
+        );
         assert_eq!(clip_stage_budget(800, STAGE_PRESENTATION_MAX_MS), 800);
         assert_eq!(clip_stage_budget(0, STAGE_PRESENTATION_MAX_MS), 0);
     }
@@ -59,7 +70,8 @@ mod tests {
         let prep_val = serde_json::to_value(&prepared).expect("serialize prepared");
         assert!(prep_val.get("remainingMs").is_none());
         assert!(prep_val["identity"].get("remainingMs").is_none());
-        let decoded: PreparedLocalSplit = serde_json::from_value(prep_val).expect("decode prepared");
+        let decoded: PreparedLocalSplit =
+            serde_json::from_value(prep_val).expect("decode prepared");
         assert_eq!(decoded, prepared);
     }
 
@@ -105,7 +117,9 @@ mod tests {
 
         let cases: Vec<SplitOperationResult<String>> = vec![
             SplitOperationResult::Absent { can_create: true },
-            SplitOperationResult::Pending { cancel_requested: false },
+            SplitOperationResult::Pending {
+                cancel_requested: false,
+            },
             SplitOperationResult::Created {
                 session_id: "pty-1".to_string(),
                 daemon_epoch: "42".to_string(),
@@ -218,7 +232,10 @@ mod tests {
         };
         let receipt_val = serde_json::to_value(&receipt).expect("serialize receipt");
         assert_eq!(receipt_val["presented"], true);
-        assert_eq!(receipt_val["attachTuple"]["backendSessionId"], "backend-uuid-1");
+        assert_eq!(
+            receipt_val["attachTuple"]["backendSessionId"],
+            "backend-uuid-1"
+        );
     }
 
     #[test]
@@ -265,7 +282,8 @@ mod tests {
             "pid": 1234,
             "epoch": 100
         });
-        let decoded: DaemonResponse = serde_json::from_value(legacy_hs).expect("decode legacy handshake");
+        let decoded: DaemonResponse =
+            serde_json::from_value(legacy_hs).expect("decode legacy handshake");
         match decoded {
             DaemonResponse::HandshakeOk { capabilities, .. } => {
                 assert!(capabilities.is_empty());
@@ -282,9 +300,14 @@ mod tests {
             "capabilities": [LOCAL_SPLIT_LIFECYCLE_CAPABILITY],
             "admissionTimeUnixMs": 1_700_000_000_000_u64
         });
-        let decoded: DaemonResponse = serde_json::from_value(modern_hs).expect("decode modern handshake");
+        let decoded: DaemonResponse =
+            serde_json::from_value(modern_hs).expect("decode modern handshake");
         match decoded {
-            DaemonResponse::HandshakeOk { capabilities, admission_time_unix_ms, .. } => {
+            DaemonResponse::HandshakeOk {
+                capabilities,
+                admission_time_unix_ms,
+                ..
+            } => {
                 assert_eq!(capabilities, vec![LOCAL_SPLIT_LIFECYCLE_CAPABILITY]);
                 assert_eq!(admission_time_unix_ms, Some(1_700_000_000_000));
             }
@@ -295,7 +318,10 @@ mod tests {
     #[test]
     fn pane_liveness_contract_typed_ipc_error_codes_roundtrip() {
         let codes = [
-            (IpcErrorCode::UnsupportedCapability, "UNSUPPORTED_CAPABILITY"),
+            (
+                IpcErrorCode::UnsupportedCapability,
+                "UNSUPPORTED_CAPABILITY",
+            ),
             (IpcErrorCode::SpawnRequestConflict, "SPAWN_REQUEST_CONFLICT"),
             (IpcErrorCode::SpawnRequestExpired, "SPAWN_REQUEST_EXPIRED"),
             (IpcErrorCode::SpawnEpochChanged, "SPAWN_EPOCH_CHANGED"),
@@ -306,7 +332,8 @@ mod tests {
         for (code, wire) in codes {
             let val = serde_json::to_value(&code).expect("serialize error code");
             assert_eq!(val, json!(wire));
-            let decoded: IpcErrorCode = serde_json::from_value(val).expect("deserialize error code");
+            let decoded: IpcErrorCode =
+                serde_json::from_value(val).expect("deserialize error code");
             assert_eq!(decoded, code);
             assert_eq!(IpcErrorCode::from_code_str(wire), code);
         }

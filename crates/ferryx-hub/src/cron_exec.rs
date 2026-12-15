@@ -87,7 +87,12 @@ pub enum MissingKind {
 }
 
 impl MissingKind {
-    const ALL: [Self; 4] = [Self::WorkingDirectory, Self::Directory, Self::Script, Self::Program];
+    const ALL: [Self; 4] = [
+        Self::WorkingDirectory,
+        Self::Directory,
+        Self::Script,
+        Self::Program,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -101,7 +106,9 @@ impl MissingKind {
     /// The owner-facing name of what is missing, in the owner's language.
     pub fn owner_label(self) -> String {
         match self {
-            Self::WorkingDirectory => crate::locale::text("크론 작업 폴더", "cron working directory"),
+            Self::WorkingDirectory => {
+                crate::locale::text("크론 작업 폴더", "cron working directory")
+            }
             Self::Directory => crate::locale::text("폴더", "directory"),
             Self::Script => crate::locale::text("스크립트", "script"),
             Self::Program => crate::locale::text("실행 프로그램", "program"),
@@ -121,7 +128,11 @@ pub struct EnvironmentFault {
 impl EnvironmentFault {
     /// The run error recorded for the fault; [`EnvironmentFault::parse`] reads it back.
     pub fn message(&self) -> String {
-        format!("{ENVIRONMENT_FAULT}{}: {}", self.missing.as_str(), self.path)
+        format!(
+            "{ENVIRONMENT_FAULT}{}: {}",
+            self.missing.as_str(),
+            self.path
+        )
     }
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -129,7 +140,10 @@ impl EnvironmentFault {
         MissingKind::ALL.into_iter().find_map(|missing| {
             let path = rest.strip_prefix(missing.as_str())?.strip_prefix(": ")?;
             let path = path.lines().next()?.trim();
-            (!path.is_empty()).then(|| Self { missing, path: path.to_owned() })
+            (!path.is_empty()).then(|| Self {
+                missing,
+                path: path.to_owned(),
+            })
         })
     }
 
@@ -157,9 +171,10 @@ impl EnvironmentFault {
 /// directory share that directory as their fault.
 fn missing_root(path: &Path) -> PathBuf {
     let mut root = path;
-    while let Some(parent) = root.parent().filter(|parent| {
-        !parent.as_os_str().is_empty() && !parent.exists()
-    }) {
+    while let Some(parent) = root
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty() && !parent.exists())
+    {
         root = parent;
     }
     root.to_path_buf()
@@ -168,8 +183,15 @@ fn missing_root(path: &Path) -> PathBuf {
 fn missing_path(missing: MissingKind, path: &Path) -> EnvironmentFault {
     let root = missing_root(path);
     // A script whose directory is gone is a missing directory; a working directory stays one.
-    let missing = if missing == MissingKind::Script && root != path { MissingKind::Directory } else { missing };
-    EnvironmentFault { missing, path: root.to_string_lossy().into_owned() }
+    let missing = if missing == MissingKind::Script && root != path {
+        MissingKind::Directory
+    } else {
+        missing
+    };
+    EnvironmentFault {
+        missing,
+        path: root.to_string_lossy().into_owned(),
+    }
 }
 
 /// The environment fault behind a failed script run, if its working directory is gone or its
@@ -179,9 +201,14 @@ fn failed_run_fault(script: &str, stderr: &str, cwd: Option<&Path>) -> Option<En
         return Some(missing_path(MissingKind::WorkingDirectory, cwd));
     }
     let lower = stderr.to_ascii_lowercase();
-    let missing_file = ["no such file or directory", "not found", "can't open", "cannot open"]
-        .iter()
-        .any(|marker| lower.contains(marker));
+    let missing_file = [
+        "no such file or directory",
+        "not found",
+        "can't open",
+        "cannot open",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
     if !missing_file {
         return None;
     }
@@ -239,7 +266,9 @@ fn healthy_fallback_models(primary: &str) -> Vec<String> {
         let candidate = candidate.trim().to_owned();
         if !candidate.is_empty()
             && !same_model(&candidate, primary)
-            && !chain.iter().any(|existing: &String| same_model(existing, &candidate))
+            && !chain
+                .iter()
+                .any(|existing: &String| same_model(existing, &candidate))
             && crate::model_health::is_available(&candidate)
         {
             chain.push(candidate);
@@ -363,7 +392,9 @@ pub async fn set_model_override(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(Some(job_model(&payload).unwrap_or_else(|| DEFAULT_MODEL_LABEL.into())))
+    Ok(Some(
+        job_model(&payload).unwrap_or_else(|| DEFAULT_MODEL_LABEL.into()),
+    ))
 }
 pub const CRON_HINT: &str = "[IMPORTANT: You are running as a scheduled cron job. DELIVERY: Your final response will be automatically delivered to the user — do NOT use send_message or try to deliver the output yourself. Just produce your report/output as your final response and the system handles the rest. SILENT: If there is genuinely nothing new to report, respond with exactly \"[SILENT]\" (nothing else) to suppress delivery. Never combine [SILENT] with content — either report your findings normally, or say [SILENT] and nothing more.]\n\n";
 
@@ -570,17 +601,18 @@ pub async fn run_payload(
             monitor_hash: None,
         });
     }
-    let monitor_hash = match monitor_hash(pool, job_id, payload, cwd.as_deref(), model_id.as_deref()).await? {
-        Monitor::Same => {
-            return Ok(Executed {
-                output: String::new(),
-                deliver: false,
-                monitor_hash: None,
-            });
-        }
-        Monitor::Changed(hash) => Some(hash),
-        Monitor::Absent => None,
-    };
+    let monitor_hash =
+        match monitor_hash(pool, job_id, payload, cwd.as_deref(), model_id.as_deref()).await? {
+            Monitor::Same => {
+                return Ok(Executed {
+                    output: String::new(),
+                    deliver: false,
+                    monitor_hash: None,
+                });
+            }
+            Monitor::Changed(hash) => Some(hash),
+            Monitor::Absent => None,
+        };
     let prompt = read_prompt(payload).await?;
     let names = skill_names(payload);
     let skills = match skills_root {
@@ -853,7 +885,10 @@ async fn job_script(
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_else(|| "1".to_owned());
     // The exec stream runs a program without a shell, so `env` carries what `run_script` sets.
-    let mut argv = vec!["env".to_owned(), format!("{CRON_ASIDE_LOGIN_ENV}={aside_login}")];
+    let mut argv = vec![
+        "env".to_owned(),
+        format!("{CRON_ASIDE_LOGIN_ENV}={aside_login}"),
+    ];
     if let Some(model) = model {
         argv.push(format!("{CRON_MODEL_ENV}={model}"));
     }
@@ -862,7 +897,12 @@ async fn job_script(
     }
     argv.extend(["sh".to_owned(), "-c".to_owned(), script.to_owned()]);
     let run = transport
-        .run_command(&host, run_cwd, &argv, std::time::Duration::from_secs(timeout))
+        .run_command(
+            &host,
+            run_cwd,
+            &argv,
+            std::time::Duration::from_secs(timeout),
+        )
         .await
         .map_err(|refusal| {
             if refusal.code == "TIMED_OUT" {
@@ -877,7 +917,9 @@ async fn job_script(
             script_failure(run.exit_code, &run.stderr, &run.stdout)
         )));
     }
-    if let Some(line) = missing_command_line(&run.stdout).or_else(|| missing_command_line(&run.stderr)) {
+    if let Some(line) =
+        missing_command_line(&run.stdout).or_else(|| missing_command_line(&run.stderr))
+    {
         return Err(HubError::message(format!(
             "cron script reported a missing command on {name}: {line}"
         )));
@@ -929,7 +971,8 @@ async fn run_script(
         command.env(CRON_RUN_ENV, run);
     }
     if crate::hub_env::var_os(CRON_LLM_BIN_ENV).is_none() {
-        if let Some(bin) = crate::child_env::which("mhc").or_else(|| crate::child_env::which("omo")) {
+        if let Some(bin) = crate::child_env::which("mhc").or_else(|| crate::child_env::which("omo"))
+        {
             command.env(CRON_LLM_BIN_ENV, bin);
         }
     }
@@ -965,7 +1008,11 @@ async fn run_script(
         }
         match cwd.filter(|cwd| !cwd.is_dir()) {
             Some(cwd) => missing_path(MissingKind::WorkingDirectory, cwd).error(),
-            None => EnvironmentFault { missing: MissingKind::Program, path: "sh".into() }.error(),
+            None => EnvironmentFault {
+                missing: MissingKind::Program,
+                path: "sh".into(),
+            }
+            .error(),
         }
     })?;
     let mut tree = ScriptTree::arm(&child);
@@ -1098,12 +1145,19 @@ mod tests {
     #[tokio::test]
     async fn a_script_learns_the_cron_run_it_belongs_to() {
         let pool = crate::storage::memory().await.unwrap();
-        let script = serde_json::json!({"no_agent": true, "script": "printf %s \"$FERRYX_CRON_RUN_ID\""});
+        let script =
+            serde_json::json!({"no_agent": true, "script": "printf %s \"$FERRYX_CRON_RUN_ID\""});
         // A scheduled or rerun job names its run to the scripts it starts; outside a run it is unset.
-        let named = with_run("run-7", run_payload(&pool, "named", &script, &StaticModel(String::new()), None))
-            .await.unwrap();
+        let named = with_run(
+            "run-7",
+            run_payload(&pool, "named", &script, &StaticModel(String::new()), None),
+        )
+        .await
+        .unwrap();
         assert_eq!(named.output, "run-7");
-        let unnamed = run_payload(&pool, "unnamed", &script, &StaticModel(String::new()), None).await.unwrap();
+        let unnamed = run_payload(&pool, "unnamed", &script, &StaticModel(String::new()), None)
+            .await
+            .unwrap();
         assert_eq!(unnamed.output, "");
     }
 
@@ -1170,7 +1224,10 @@ mod tests {
             .is_err());
         assert_eq!(
             set_model_override(&pool, "j", None).await.unwrap(),
-            Some(crate::model_policy::background_model().unwrap_or_else(|| DEFAULT_MODEL_LABEL.into()))
+            Some(
+                crate::model_policy::background_model()
+                    .unwrap_or_else(|| DEFAULT_MODEL_LABEL.into())
+            )
         );
         assert!(stored(pool.clone()).await.get("model_override").is_none());
         assert_eq!(
@@ -1190,9 +1247,13 @@ mod tests {
     /// problem. The run error now names the missing path as an environment fault.
     #[tokio::test]
     async fn a_deleted_working_directory_is_an_environment_fault_naming_the_path() {
-        let root = std::env::temp_dir().join(format!("fx-cron-env-{}", uuid::Uuid::new_v4().simple()));
+        let root =
+            std::env::temp_dir().join(format!("fx-cron-env-{}", uuid::Uuid::new_v4().simple()));
         let gone = root.join("gateway");
-        let error = run_script("printf hi", 10, Some(&gone), None).await.unwrap_err().to_string();
+        let error = run_script("printf hi", 10, Some(&gone), None)
+            .await
+            .unwrap_err()
+            .to_string();
         let fault = EnvironmentFault::parse(&error).expect("environment fault");
         // The top-most missing ancestor is the fault, so jobs under it share one incident.
         assert_eq!(fault.missing, MissingKind::WorkingDirectory);
@@ -1201,13 +1262,19 @@ mod tests {
         assert!(!fault.resolved());
         std::fs::create_dir_all(&gone).unwrap();
         assert!(fault.resolved());
-        assert_eq!(run_script("printf hi", 10, Some(&gone), None).await.unwrap(), "hi");
+        assert_eq!(
+            run_script("printf hi", 10, Some(&gone), None)
+                .await
+                .unwrap(),
+            "hi"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
     async fn a_missing_script_path_is_an_environment_fault_and_a_script_bug_is_not() {
-        let root = std::env::temp_dir().join(format!("fx-cron-env-{}", uuid::Uuid::new_v4().simple()));
+        let root =
+            std::env::temp_dir().join(format!("fx-cron-env-{}", uuid::Uuid::new_v4().simple()));
         let script = root.join("jobs/collect.sh");
         let error = run_script(&format!("sh {}", script.display()), 10, None, None)
             .await
@@ -1223,18 +1290,26 @@ mod tests {
         assert!(EnvironmentFault::parse(&bug).is_none(), "{bug}");
         assert_eq!(
             EnvironmentFault::parse("cron environment fault: missing script: /a/b.sh"),
-            Some(EnvironmentFault { missing: MissingKind::Script, path: "/a/b.sh".into() })
+            Some(EnvironmentFault {
+                missing: MissingKind::Script,
+                path: "/a/b.sh".into()
+            })
         );
     }
 
     #[tokio::test]
     async fn a_rerun_exports_the_failing_run_as_its_incident() {
         let script = "printf %s \"$FERRYX_CRON_RUN_ID\"";
-        let rerun = with_incident("run-failed", with_run("run-rerun", run_script(script, 10, None, None)))
+        let rerun = with_incident(
+            "run-failed",
+            with_run("run-rerun", run_script(script, 10, None, None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rerun, "run-failed");
+        let plain = with_run("run-1", run_script(script, 10, None, None))
             .await
             .unwrap();
-        assert_eq!(rerun, "run-failed");
-        let plain = with_run("run-1", run_script(script, 10, None, None)).await.unwrap();
         assert_eq!(plain, "run-1");
     }
 
@@ -1437,10 +1512,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_timed_out_script_leaves_no_child_process_behind() {
-        let dir = std::env::temp_dir().join(format!(
-            "fx-cron-tree-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("fx-cron-tree-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("grandchild.pid");
         // `sh` starts the real program as its child, and that child sleeps. Only the leaf writes
@@ -1559,7 +1632,10 @@ mod tests {
         .unwrap();
         assert_eq!(agent.output, "report");
         let (model_id, toolsets) = routed.0.lock().unwrap().clone();
-        assert_eq!(model_id, crate::model_policy::background_model().unwrap_or_default());
+        assert_eq!(
+            model_id,
+            crate::model_policy::background_model().unwrap_or_default()
+        );
         assert_ne!(model_id, "mahoquot/gemini-3.8-flash-high");
         assert_eq!(toolsets, vec!["terminal", "browser", "file"]);
         let chosen = run_payload(
@@ -1661,26 +1737,54 @@ mod tests {
             "no_agent": true, "script": "printf remote", "run_on": "maho-mac", "run_cwd": "/srv/jobs"
         });
         host.answer(&remote_argv(&payload, "printf remote"), 0, "from maho-mac");
-        let ran = scoped(host.clone(), run_payload(&pool, "remote", &payload, &StaticModel(String::new()), None))
-            .await
-            .unwrap();
+        let ran = scoped(
+            host.clone(),
+            run_payload(&pool, "remote", &payload, &StaticModel(String::new()), None),
+        )
+        .await
+        .unwrap();
         assert_eq!(ran.output, "from maho-mac");
         let calls = host.calls();
         assert_eq!(calls.len(), 1, "{calls:?}");
-        assert!(calls[0].starts_with("run maho-mac /srv/jobs env "), "{calls:?}");
-        assert!(calls[0].ends_with(&format!("sh -c printf remote {DEFAULT_SCRIPT_TIMEOUT_SECS}s")), "{calls:?}");
+        assert!(
+            calls[0].starts_with("run maho-mac /srv/jobs env "),
+            "{calls:?}"
+        );
+        assert!(
+            calls[0].ends_with(&format!(
+                "sh -c printf remote {DEFAULT_SCRIPT_TIMEOUT_SECS}s"
+            )),
+            "{calls:?}"
+        );
 
         // A script that fails there fails the run with the host's stderr.
-        let failing = serde_json::json!({"no_agent": true, "script": "exit 3", "run_on": "maho-mac"});
+        let failing =
+            serde_json::json!({"no_agent": true, "script": "exit 3", "run_on": "maho-mac"});
         host.commands.lock().unwrap().insert(
             remote_argv(&failing, "exit 3"),
-            CommandRun { exit_code: Some(3), stdout: String::new(), stderr: "no token\n".to_owned() },
+            CommandRun {
+                exit_code: Some(3),
+                stdout: String::new(),
+                stderr: "no token\n".to_owned(),
+            },
         );
-        let error = scoped(host.clone(), run_payload(&pool, "failing", &failing, &StaticModel(String::new()), None))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("cron script failed on maho-mac with exit code 3: no token"), "{error}");
+        let error = scoped(
+            host.clone(),
+            run_payload(
+                &pool,
+                "failing",
+                &failing,
+                &StaticModel(String::new()),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("cron script failed on maho-mac with exit code 3: no token"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -1690,16 +1794,33 @@ mod tests {
         let host = std::sync::Arc::new(FakeHost::default());
         host.set_offline("maho-mac", Some("it is offline"));
         // The script would succeed here; an unreachable host must not fall back to this machine.
-        let offline = serde_json::json!({"no_agent": true, "script": "printf here", "run_on": "maho-mac"});
-        let error = scoped(host.clone(), run_payload(&pool, "offline", &offline, &StaticModel(String::new()), None))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("cron run_on maho-mac") && error.contains("it is offline"), "{error}");
-        let local = serde_json::json!({"no_agent": true, "script": "printf here", "run_on": "local"});
-        let ran = scoped(host.clone(), run_payload(&pool, "local", &local, &StaticModel(String::new()), None))
-            .await
-            .unwrap();
+        let offline =
+            serde_json::json!({"no_agent": true, "script": "printf here", "run_on": "maho-mac"});
+        let error = scoped(
+            host.clone(),
+            run_payload(
+                &pool,
+                "offline",
+                &offline,
+                &StaticModel(String::new()),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("cron run_on maho-mac") && error.contains("it is offline"),
+            "{error}"
+        );
+        let local =
+            serde_json::json!({"no_agent": true, "script": "printf here", "run_on": "local"});
+        let ran = scoped(
+            host.clone(),
+            run_payload(&pool, "local", &local, &StaticModel(String::new()), None),
+        )
+        .await
+        .unwrap();
         assert_eq!(ran.output, "here");
         assert!(host.calls().is_empty(), "{:?}", host.calls());
     }
@@ -1711,9 +1832,15 @@ mod tests {
             "no_agent": true,
             "script": "printf %s \"$FERRYX_CRON_ASIDE_LOGIN\""
         });
-        let result = run_payload(&pool, "aside-env-job", &payload, &StaticModel("".into()), None)
-            .await
-            .unwrap();
+        let result = run_payload(
+            &pool,
+            "aside-env-job",
+            &payload,
+            &StaticModel("".into()),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(result.output.trim(), "1");
     }
 
@@ -1734,9 +1861,18 @@ mod tests {
             .unwrap();
 
         let prompt = model.0.lock().unwrap().clone();
-        assert!(prompt.contains("[Script output]"), "script output must be passed to model: {prompt}");
-        assert!(prompt.contains("RAW_DISCORD_DUMP"), "raw collector output must be in prompt: {prompt}");
-        assert!(prompt.contains("요약해라"), "digest prompt must be in prompt: {prompt}");
+        assert!(
+            prompt.contains("[Script output]"),
+            "script output must be passed to model: {prompt}"
+        );
+        assert!(
+            prompt.contains("RAW_DISCORD_DUMP"),
+            "raw collector output must be in prompt: {prompt}"
+        );
+        assert!(
+            prompt.contains("요약해라"),
+            "digest prompt must be in prompt: {prompt}"
+        );
 
         assert!(executed.deliver, "model summary should be deliverable");
         assert_eq!(executed.output, "shipped");
@@ -1752,9 +1888,15 @@ mod tests {
             "prompt": "요약해라",
             "timeout_secs": 30
         });
-        let executed = run_payload(&pool, "combined-digest-silent", &payload, &StaticModel("SILENT".into()), None)
-            .await
-            .unwrap();
+        let executed = run_payload(
+            &pool,
+            "combined-digest-silent",
+            &payload,
+            &StaticModel("SILENT".into()),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(!executed.deliver);
         assert_eq!(executed.output, "SILENT");
     }

@@ -4,7 +4,9 @@
 //! `cmd_browser_answer_challenge`).
 
 use super::{answer_challenge, Event};
-use crate::browser::load_error::{challenge_id, BrowserChallengeClosed, BROWSER_CHALLENGE_CLOSED_EVENT};
+use crate::browser::load_error::{
+    challenge_id, BrowserChallengeClosed, BROWSER_CHALLENGE_CLOSED_EVENT,
+};
 use crate::browser::model::{BrowserChallenge, BrowserChallengeKind, BROWSER_CHALLENGE_EVENT};
 use crate::browser::BrowserManager;
 use ferryx_browser_engine_protocol::ChallengeKind;
@@ -19,7 +21,8 @@ pub type Emit = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 /// request). An entry leaves when the challenge is answered or the engine dropped it; only an
 /// answer whose own entry is still here is sent to the engine. Request ids start again at 1 in
 /// a restarted engine, so a key can come back with a new id.
-static OPEN: LazyLock<Mutex<HashMap<(String, u64), (String, String)>>> = LazyLock::new(Default::default);
+static OPEN: LazyLock<Mutex<HashMap<(String, u64), (String, String)>>> =
+    LazyLock::new(Default::default);
 
 /// Removes and returns the ids of `profile`'s open challenges on the tabs `on_tab` picks.
 fn take_open(profile: &str, on_tab: impl Fn(&str) -> bool) -> Vec<String> {
@@ -29,19 +32,43 @@ fn take_open(profile: &str, on_tab: impl Fn(&str) -> bool) -> Vec<String> {
         .filter(|((owner, _), (tab, _))| owner == profile && on_tab(tab.as_str()))
         .map(|(key, _)| key.clone())
         .collect();
-    keys.iter().filter_map(|key| open.remove(key)).map(|(_, id)| id).collect()
+    keys.iter()
+        .filter_map(|key| open.remove(key))
+        .map(|(_, id)| id)
+        .collect()
 }
 
 /// Handles the challenge events of `profile`'s engine and returns every other event for the
 /// caller. A crash ends the engine's held challenges and is still returned.
-pub fn handle_event(manager: &BrowserManager, profile: &str, event: Event, emit: &Emit) -> Option<Event> {
+pub fn handle_event(
+    manager: &BrowserManager,
+    profile: &str,
+    event: Event,
+    emit: &Emit,
+) -> Option<Event> {
     match event {
-        Event::Challenge { tab, request, kind, host, realm, detail } => {
+        Event::Challenge {
+            tab,
+            request,
+            kind,
+            host,
+            realm,
+            detail,
+        } => {
             let kind = match kind {
                 ChallengeKind::Certificate => BrowserChallengeKind::Certificate,
-                ChallengeKind::Credentials | ChallengeKind::Proxy => BrowserChallengeKind::Credentials,
+                ChallengeKind::Credentials | ChallengeKind::Proxy => {
+                    BrowserChallengeKind::Credentials
+                }
             };
-            let ask = BrowserChallenge { browser_id: tab, challenge_id: String::new(), kind, host, realm, detail };
+            let ask = BrowserChallenge {
+                browser_id: tab,
+                challenge_id: String::new(),
+                kind,
+                host,
+                realm,
+                detail,
+            };
             ask_user(manager, profile, request, ask, emit);
             None
         }
@@ -72,17 +99,28 @@ pub fn handle_event(manager: &BrowserManager, profile: &str, event: Event, emit:
 
 /// Asks the pane. The answer, a navigation start, or a cancel after the challenge timeout
 /// goes back to the engine, unless the engine dropped the request first.
-fn ask_user(manager: &BrowserManager, profile: &str, request: u64, mut ask: BrowserChallenge, emit: &Emit) {
+fn ask_user(
+    manager: &BrowserManager,
+    profile: &str,
+    request: u64,
+    mut ask: BrowserChallenge,
+    emit: &Emit,
+) {
     let id = challenge_id(&ask.browser_id);
     ask.challenge_id = id.clone();
     let key = (profile.to_string(), request);
     // A key still open belongs to an engine that is gone (ids restart with the engine): its
     // prompt goes, and its waiter finds the key taken and sends nothing.
-    let replaced = OPEN.lock().insert(key.clone(), (ask.browser_id.clone(), id.clone()));
+    let replaced = OPEN
+        .lock()
+        .insert(key.clone(), (ask.browser_id.clone(), id.clone()));
     if let Some((_, stale)) = replaced {
         manager.cancel_challenge(&stale);
     }
-    let closed = BrowserChallengeClosed { browser_id: ask.browser_id.clone(), challenge_id: id.clone() };
+    let closed = BrowserChallengeClosed {
+        browser_id: ask.browser_id.clone(),
+        challenge_id: id.clone(),
+    };
     manager.mark_load_answered(&ask.browser_id);
     let answer_emit = Arc::clone(emit);
     let waiter_id = id.clone();
@@ -166,13 +204,19 @@ mod tests {
         assert_eq!(handle_event(manager, profile, event, emit), None);
         let (name, payload) = events.recv_timeout(WAIT).expect("challenge emitted");
         assert_eq!(name, BROWSER_CHALLENGE_EVENT);
-        payload["challengeId"].as_str().expect("challenge id").to_string()
+        payload["challengeId"]
+            .as_str()
+            .expect("challenge id")
+            .to_string()
     }
 
     fn expect_closed(events: &Receiver<(String, serde_json::Value)>, tab: &str, id: &str) {
         let (name, payload) = events.recv_timeout(WAIT).expect("challenge closed");
         assert_eq!(name, BROWSER_CHALLENGE_CLOSED_EVENT);
-        assert_eq!(payload, serde_json::json!({ "browserId": tab, "challengeId": id }));
+        assert_eq!(
+            payload,
+            serde_json::json!({ "browserId": tab, "challengeId": id })
+        );
     }
 
     #[test]
@@ -181,11 +225,24 @@ mod tests {
         let lines = engine(profile, &["cert-tab"]);
         let manager = BrowserManager::new();
         let (emit, events) = recorder();
-        assert_eq!(handle_event(&manager, profile, challenge("cert-tab", 7, ChallengeKind::Certificate), &emit), None);
+        assert_eq!(
+            handle_event(
+                &manager,
+                profile,
+                challenge("cert-tab", 7, ChallengeKind::Certificate),
+                &emit
+            ),
+            None
+        );
         let (name, payload) = events.recv_timeout(WAIT).expect("challenge emitted");
         assert_eq!(name, BROWSER_CHALLENGE_EVENT);
-        let id = payload["challengeId"].as_str().expect("challenge id").to_string();
-        assert!(crate::browser::load_error::challenge_belongs_to(&id, "cert-tab"));
+        let id = payload["challengeId"]
+            .as_str()
+            .expect("challenge id")
+            .to_string();
+        assert!(crate::browser::load_error::challenge_belongs_to(
+            &id, "cert-tab"
+        ));
         assert_eq!(
             payload,
             serde_json::json!({
@@ -198,7 +255,11 @@ mod tests {
             })
         );
         // What `cmd_browser_answer_challenge` does with the pane's answer.
-        manager.take_challenge(&id).expect("registered").send(BrowserChallengeAnswer::Proceed).unwrap();
+        manager
+            .take_challenge(&id)
+            .expect("registered")
+            .send(BrowserChallengeAnswer::Proceed)
+            .unwrap();
         assert_eq!(lines.recv_timeout(WAIT).unwrap(), "challenge 7 proceed");
         expect_closed(&events, "cert-tab", &id);
         fake::remove(profile);
@@ -211,7 +272,15 @@ mod tests {
         let manager = BrowserManager::new();
         let (emit, events) = recorder();
         for (request, kind) in [(9, ChallengeKind::Credentials), (10, ChallengeKind::Proxy)] {
-            assert_eq!(handle_event(&manager, profile, challenge("creds-tab", request, kind), &emit), None);
+            assert_eq!(
+                handle_event(
+                    &manager,
+                    profile,
+                    challenge("creds-tab", request, kind),
+                    &emit
+                ),
+                None
+            );
             let (_, payload) = events.recv_timeout(WAIT).expect("challenge emitted");
             assert_eq!(payload["kind"], "credentials");
             let id = payload["challengeId"].as_str().unwrap().to_string();
@@ -219,7 +288,11 @@ mod tests {
                 username: "DOMAIN\\me you".into(),
                 password: "100% sure".into(),
             };
-            manager.take_challenge(&id).expect("registered").send(answer).unwrap();
+            manager
+                .take_challenge(&id)
+                .expect("registered")
+                .send(answer)
+                .unwrap();
             assert_eq!(
                 lines.recv_timeout(WAIT).unwrap(),
                 format!("challenge {request} creds DOMAIN\\me%20you 100%25%20sure")
@@ -235,8 +308,17 @@ mod tests {
         let lines = engine(profile, &["closed-tab"]);
         let manager = BrowserManager::new();
         let (emit, events) = recorder();
-        let id = raise(&manager, profile, challenge("closed-tab", 3, ChallengeKind::Credentials), &emit, &events);
-        let closed = Event::ChallengeClosed { tab: "closed-tab".into(), request: 3 };
+        let id = raise(
+            &manager,
+            profile,
+            challenge("closed-tab", 3, ChallengeKind::Credentials),
+            &emit,
+            &events,
+        );
+        let closed = Event::ChallengeClosed {
+            tab: "closed-tab".into(),
+            request: 3,
+        };
         assert_eq!(handle_event(&manager, profile, closed, &emit), None);
         expect_closed(&events, "closed-tab", &id);
         assert!(manager.take_challenge(&id).is_none());
@@ -253,12 +335,37 @@ mod tests {
         let other_lines = engine(other_profile, &["crash-other-tab"]);
         let manager = BrowserManager::new();
         let (emit, events) = recorder();
-        let first = raise(&manager, profile, challenge("crash-tab", 1, ChallengeKind::Certificate), &emit, &events);
-        let second = raise(&manager, profile, challenge("crash-tab", 2, ChallengeKind::Credentials), &emit, &events);
-        let other =
-            raise(&manager, other_profile, challenge("crash-other-tab", 1, ChallengeKind::Certificate), &emit, &events);
-        let crashed = Event::Crashed { tabs: vec![CrashedTab { tab: "crash-tab".into(), url: "https://a.test/".into() }] };
-        assert_eq!(handle_event(&manager, profile, crashed.clone(), &emit), Some(crashed));
+        let first = raise(
+            &manager,
+            profile,
+            challenge("crash-tab", 1, ChallengeKind::Certificate),
+            &emit,
+            &events,
+        );
+        let second = raise(
+            &manager,
+            profile,
+            challenge("crash-tab", 2, ChallengeKind::Credentials),
+            &emit,
+            &events,
+        );
+        let other = raise(
+            &manager,
+            other_profile,
+            challenge("crash-other-tab", 1, ChallengeKind::Certificate),
+            &emit,
+            &events,
+        );
+        let crashed = Event::Crashed {
+            tabs: vec![CrashedTab {
+                tab: "crash-tab".into(),
+                url: "https://a.test/".into(),
+            }],
+        };
+        assert_eq!(
+            handle_event(&manager, profile, crashed.clone(), &emit),
+            Some(crashed)
+        );
         let mut closed: Vec<String> = (0..2)
             .map(|_| {
                 let (name, payload) = events.recv_timeout(WAIT).expect("challenge closed");
@@ -271,10 +378,21 @@ mod tests {
         let mut expected = vec![first, second];
         expected.sort();
         assert_eq!(closed, expected);
-        assert_eq!(lines.try_recv(), Err(mpsc::TryRecvError::Empty), "a dead engine gets no answers");
+        assert_eq!(
+            lines.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "a dead engine gets no answers"
+        );
         // Another profile's engine keeps its challenge.
-        manager.take_challenge(&other).expect("still waiting").send(BrowserChallengeAnswer::Cancel).unwrap();
-        assert_eq!(other_lines.recv_timeout(WAIT).unwrap(), "challenge 1 cancel");
+        manager
+            .take_challenge(&other)
+            .expect("still waiting")
+            .send(BrowserChallengeAnswer::Cancel)
+            .unwrap();
+        assert_eq!(
+            other_lines.recv_timeout(WAIT).unwrap(),
+            "challenge 1 cancel"
+        );
         expect_closed(&events, "crash-other-tab", &other);
         fake::remove(profile);
         fake::remove(other_profile);
@@ -288,9 +406,23 @@ mod tests {
         let lines = engine(profile, &["reuse-tab"]);
         let manager = BrowserManager::new();
         let (emit, events) = recorder();
-        let old = raise(&manager, profile, challenge("reuse-tab", 1, ChallengeKind::Certificate), &emit, &events);
+        let old = raise(
+            &manager,
+            profile,
+            challenge("reuse-tab", 1, ChallengeKind::Certificate),
+            &emit,
+            &events,
+        );
         // The old engine exited without closing request 1; the new one asks again as request 1.
-        assert_eq!(handle_event(&manager, profile, challenge("reuse-tab", 1, ChallengeKind::Credentials), &emit), None);
+        assert_eq!(
+            handle_event(
+                &manager,
+                profile,
+                challenge("reuse-tab", 1, ChallengeKind::Credentials),
+                &emit
+            ),
+            None
+        );
         // The new prompt and the old prompt's close; the old waiter thread emits in its own time.
         let mut new = None;
         let mut old_closed = false;
@@ -300,7 +432,10 @@ mod tests {
                 new = payload["challengeId"].as_str().map(str::to_string);
             } else {
                 assert_eq!(name, BROWSER_CHALLENGE_CLOSED_EVENT);
-                assert_eq!(payload, serde_json::json!({ "browserId": "reuse-tab", "challengeId": old }));
+                assert_eq!(
+                    payload,
+                    serde_json::json!({ "browserId": "reuse-tab", "challengeId": old })
+                );
                 old_closed = true;
             }
         }
@@ -311,7 +446,11 @@ mod tests {
         assert!(manager.take_challenge(&old).is_none());
         assert_eq!(lines.try_recv(), Err(mpsc::TryRecvError::Empty));
         // The new challenge is still open and its answer reaches the engine.
-        manager.take_challenge(&new).expect("still waiting").send(BrowserChallengeAnswer::Proceed).unwrap();
+        manager
+            .take_challenge(&new)
+            .expect("still waiting")
+            .send(BrowserChallengeAnswer::Proceed)
+            .unwrap();
         assert_eq!(lines.recv_timeout(WAIT).unwrap(), "challenge 1 proceed");
         expect_closed(&events, "reuse-tab", &new);
         fake::remove(profile);
@@ -324,14 +463,41 @@ mod tests {
         let lines = engine(profile, &["failed-tab", "reopened-tab"]);
         let manager = BrowserManager::new();
         let (emit, events) = recorder();
-        let failed = raise(&manager, profile, challenge("failed-tab", 4, ChallengeKind::Certificate), &emit, &events);
-        let kept = raise(&manager, profile, challenge("reopened-tab", 5, ChallengeKind::Certificate), &emit, &events);
-        let crashed =
-            Event::Crashed { tabs: vec![CrashedTab { tab: "failed-tab".into(), url: "https://a.test/".into() }] };
-        assert_eq!(handle_event(&manager, profile, crashed.clone(), &emit), Some(crashed));
+        let failed = raise(
+            &manager,
+            profile,
+            challenge("failed-tab", 4, ChallengeKind::Certificate),
+            &emit,
+            &events,
+        );
+        let kept = raise(
+            &manager,
+            profile,
+            challenge("reopened-tab", 5, ChallengeKind::Certificate),
+            &emit,
+            &events,
+        );
+        let crashed = Event::Crashed {
+            tabs: vec![CrashedTab {
+                tab: "failed-tab".into(),
+                url: "https://a.test/".into(),
+            }],
+        };
+        assert_eq!(
+            handle_event(&manager, profile, crashed.clone(), &emit),
+            Some(crashed)
+        );
         expect_closed(&events, "failed-tab", &failed);
-        assert_eq!(lines.try_recv(), Err(mpsc::TryRecvError::Empty), "a dead engine gets no answers");
-        manager.take_challenge(&kept).expect("still waiting").send(BrowserChallengeAnswer::Cancel).unwrap();
+        assert_eq!(
+            lines.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "a dead engine gets no answers"
+        );
+        manager
+            .take_challenge(&kept)
+            .expect("still waiting")
+            .send(BrowserChallengeAnswer::Cancel)
+            .unwrap();
         assert_eq!(lines.recv_timeout(WAIT).unwrap(), "challenge 5 cancel");
         expect_closed(&events, "reopened-tab", &kept);
         fake::remove(profile);
@@ -343,13 +509,35 @@ mod tests {
         let lines = engine(profile, &["gone-tab", "open-tab"]);
         let manager = BrowserManager::new();
         let (emit, events) = recorder();
-        let gone = raise(&manager, profile, challenge("gone-tab", 6, ChallengeKind::Certificate), &emit, &events);
-        let open = raise(&manager, profile, challenge("open-tab", 7, ChallengeKind::Certificate), &emit, &events);
-        let closed = Event::Closed { tab: "gone-tab".into(), reason: ClosedReason::Page };
-        assert_eq!(handle_event(&manager, profile, closed.clone(), &emit), Some(closed));
+        let gone = raise(
+            &manager,
+            profile,
+            challenge("gone-tab", 6, ChallengeKind::Certificate),
+            &emit,
+            &events,
+        );
+        let open = raise(
+            &manager,
+            profile,
+            challenge("open-tab", 7, ChallengeKind::Certificate),
+            &emit,
+            &events,
+        );
+        let closed = Event::Closed {
+            tab: "gone-tab".into(),
+            reason: ClosedReason::Page,
+        };
+        assert_eq!(
+            handle_event(&manager, profile, closed.clone(), &emit),
+            Some(closed)
+        );
         expect_closed(&events, "gone-tab", &gone);
         assert_eq!(lines.try_recv(), Err(mpsc::TryRecvError::Empty));
-        manager.take_challenge(&open).expect("still waiting").send(BrowserChallengeAnswer::Proceed).unwrap();
+        manager
+            .take_challenge(&open)
+            .expect("still waiting")
+            .send(BrowserChallengeAnswer::Proceed)
+            .unwrap();
         assert_eq!(lines.recv_timeout(WAIT).unwrap(), "challenge 7 proceed");
         expect_closed(&events, "open-tab", &open);
         fake::remove(profile);
@@ -363,7 +551,13 @@ mod tests {
         let lines = engine(profile, &["nav-tab"]);
         let manager = BrowserManager::new();
         let (emit, events) = recorder();
-        let id = raise(&manager, profile, challenge("nav-tab", 5, ChallengeKind::Certificate), &emit, &events);
+        let id = raise(
+            &manager,
+            profile,
+            challenge("nav-tab", 5, ChallengeKind::Certificate),
+            &emit,
+            &events,
+        );
         manager.cancel_tab_challenges("nav-tab");
         assert_eq!(lines.recv_timeout(WAIT).unwrap(), "challenge 5 cancel");
         expect_closed(&events, "nav-tab", &id);

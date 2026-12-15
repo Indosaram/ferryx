@@ -19,16 +19,34 @@ pub enum RemoteInputError {
     /// Point input refused because the target sits on an input class v1 cannot drive
     /// (iframe / canvas / dialog). Typed so no caller has to infer the class from the message.
     RefusedInput(RefusedInputToken),
-    OutOfBounds { u: f64, v: f64 },
+    OutOfBounds {
+        u: f64,
+        v: f64,
+    },
     NonFiniteCoordinate,
     InvalidReference(&'static str),
-    FillTooLarge { actual: usize, max: usize },
-    EvalScriptTooLarge { actual: usize, max: usize },
+    FillTooLarge {
+        actual: usize,
+        max: usize,
+    },
+    EvalScriptTooLarge {
+        actual: usize,
+        max: usize,
+    },
     EvalApprovalRequired,
     KeyNotAllowed(String),
-    StaleViewport { expected: u64, actual: u64 },
-    StaleFrameAge { age_ms: u64, max_ms: u64 },
-    StaleDocumentGeneration { expected: u64, actual: u64 },
+    StaleViewport {
+        expected: u64,
+        actual: u64,
+    },
+    StaleFrameAge {
+        age_ms: u64,
+        max_ms: u64,
+    },
+    StaleDocumentGeneration {
+        expected: u64,
+        actual: u64,
+    },
 }
 
 impl std::fmt::Display for RemoteInputError {
@@ -576,12 +594,10 @@ pub fn decode_action_result(raw: &str) -> Result<(), ActionDecodeError> {
             .get("error")
             .and_then(|v| v.as_str())
             .unwrap_or("target element not found");
-        return Err(
-            match obj.get("code").and_then(|v| v.as_str()) {
-                Some(ACTION_CODE_NOT_FOUND) => ActionDecodeError::NotFound(err_msg.to_string()),
-                _ => ActionDecodeError::Failed(err_msg.to_string()),
-            },
-        );
+        return Err(match obj.get("code").and_then(|v| v.as_str()) {
+            Some(ACTION_CODE_NOT_FOUND) => ActionDecodeError::NotFound(err_msg.to_string()),
+            _ => ActionDecodeError::Failed(err_msg.to_string()),
+        });
     }
     Ok(())
 }
@@ -667,9 +683,10 @@ pub fn decode_point_click_result(raw: &str) -> Result<(), ActionDecodeError> {
     }
 
     if let Some(token_value) = map.get("refused") {
-        let token: RefusedInputToken = serde_json::from_value(token_value.clone()).map_err(|_| {
-            ActionDecodeError::Malformed(format!("unrecognized refused token: {token_value}"))
-        })?;
+        let token: RefusedInputToken =
+            serde_json::from_value(token_value.clone()).map_err(|_| {
+                ActionDecodeError::Malformed(format!("unrecognized refused token: {token_value}"))
+            })?;
         return Err(ActionDecodeError::Refused(token.to_input_error()));
     }
 
@@ -879,7 +896,10 @@ mod tests {
     fn validate_page_key_rejects_control_characters() {
         for key in ["\u{0}", "\u{7}", "\u{1b}", "\u{7f}", "\u{85}"] {
             assert!(
-                matches!(validate_page_key(key), Err(RemoteInputError::KeyNotAllowed(_))),
+                matches!(
+                    validate_page_key(key),
+                    Err(RemoteInputError::KeyNotAllowed(_))
+                ),
                 "control character {key:?} must be rejected"
             );
         }
@@ -964,7 +984,10 @@ mod tests {
         let err2 =
             decode_action_result(r#""{\"ok\":false,\"error\":\"no element at coordinates\"}""#)
                 .unwrap_err();
-        assert_eq!(err2, ActionDecodeError::Failed("no element at coordinates".into()));
+        assert_eq!(
+            err2,
+            ActionDecodeError::Failed("no element at coordinates".into())
+        );
 
         // Missing ok or ok != true
         assert!(decode_action_result(r#"{"error":"failed"}"#).is_err());
@@ -983,7 +1006,9 @@ mod tests {
         );
         assert_eq!(
             decode_action_result(r#""{\"ok\":false,\"code\":\"not_found\"}""#),
-            Err(ActionDecodeError::NotFound("target element not found".into()))
+            Err(ActionDecodeError::NotFound(
+                "target element not found".into()
+            ))
         );
         assert_eq!(
             decode_action_result(r#"{"ok":false,"code":"other","error":"x"}"#),
@@ -1038,11 +1063,21 @@ mod tests {
         assert_eq!(decode_point_click_result(r#""{\"ok\":true}""#), Ok(()));
 
         for (payload, token) in [
-            (r#"{"ok":false,"refused":"iframe"}"#, RefusedInputToken::Iframe),
-            (r#"{"ok":false,"refused":"canvas"}"#, RefusedInputToken::Canvas),
-            (r#"{"ok":false,"refused":"dialog"}"#, RefusedInputToken::Dialog),
+            (
+                r#"{"ok":false,"refused":"iframe"}"#,
+                RefusedInputToken::Iframe,
+            ),
+            (
+                r#"{"ok":false,"refused":"canvas"}"#,
+                RefusedInputToken::Canvas,
+            ),
+            (
+                r#"{"ok":false,"refused":"dialog"}"#,
+                RefusedInputToken::Dialog,
+            ),
         ] {
-            let decoded = decode_point_click_result(payload).expect_err("refusal must not decode as ok");
+            let decoded =
+                decode_point_click_result(payload).expect_err("refusal must not decode as ok");
             match &decoded {
                 ActionDecodeError::Refused(err) => {
                     assert_eq!(err, &token.to_input_error());
@@ -1059,7 +1094,9 @@ mod tests {
         }
 
         assert_eq!(
-            decode_point_click_result(r#"{"ok":false,"code":"not_found","error":"element not found"}"#),
+            decode_point_click_result(
+                r#"{"ok":false,"code":"not_found","error":"element not found"}"#
+            ),
             Err(ActionDecodeError::NotFound("element not found".to_string()))
         );
         assert_eq!(
@@ -1087,12 +1124,16 @@ mod tests {
         );
 
         assert_eq!(
-            decode_point_click_result(r#"{"ok":false,"code":"not_found","error":"element not found"}"#),
+            decode_point_click_result(
+                r#"{"ok":false,"code":"not_found","error":"element not found"}"#
+            ),
             Err(ActionDecodeError::NotFound("element not found".into()))
         );
         assert_eq!(
             decode_point_click_result(r#""{\"ok\":false,\"code\":\"not_found\"}""#),
-            Err(ActionDecodeError::NotFound("target element not found".into()))
+            Err(ActionDecodeError::NotFound(
+                "target element not found".into()
+            ))
         );
         assert_eq!(
             decode_point_click_result(r#"{"ok":false,"error":"element not found"}"#),
@@ -1150,9 +1191,12 @@ mod tests {
             RefusedInputToken::Dialog,
         ] {
             let refusal = format!("refused: \"{}\"", token.as_token());
-            let refusal_at = script
-                .find(&refusal)
-                .unwrap_or_else(|| panic!("the script must refuse '{}' without clicking", token.as_token()));
+            let refusal_at = script.find(&refusal).unwrap_or_else(|| {
+                panic!(
+                    "the script must refuse '{}' without clicking",
+                    token.as_token()
+                )
+            });
             assert!(
                 refusal_at < click_at,
                 "the '{}' refusal must be returned before any click",

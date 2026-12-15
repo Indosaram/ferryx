@@ -43,12 +43,18 @@ fn parse_why(args: &[String]) -> Result<WhyArgs, String> {
         match arg.as_str() {
             "--json" => json = true,
             "--repo" => repo = Some(PathBuf::from(rest.next().ok_or(WHY_USAGE)?)),
-            other if other.starts_with('-') => return Err(format!("unknown option {other}\n{WHY_USAGE}")),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option {other}\n{WHY_USAGE}"))
+            }
             other if sha.is_none() => sha = Some(other.to_string()),
             _ => return Err(WHY_USAGE.into()),
         }
     }
-    Ok(WhyArgs { sha: sha.ok_or(WHY_USAGE)?, repo, json })
+    Ok(WhyArgs {
+        sha: sha.ok_or(WHY_USAGE)?,
+        repo,
+        json,
+    })
 }
 
 fn failure(code: &str, message: &str) -> Value {
@@ -57,11 +63,18 @@ fn failure(code: &str, message: &str) -> Value {
 
 /// The git executable: the pane's real git when the shim advertised one, else `git` on `PATH`.
 fn git_program(env: impl Fn(&str) -> Option<OsString>) -> OsString {
-    env("FERRYX_REAL_GIT").filter(|git| !git.is_empty()).unwrap_or_else(|| OsString::from("git"))
+    env("FERRYX_REAL_GIT")
+        .filter(|git| !git.is_empty())
+        .unwrap_or_else(|| OsString::from("git"))
 }
 
 /// The report, or the typed failure to print and the exit code to return.
-fn why_outcome(git: &OsStr, repo: &Path, sha: &str, state_path: &Path) -> Result<WhyReport, (Value, i32)> {
+fn why_outcome(
+    git: &OsStr,
+    repo: &Path,
+    sha: &str,
+    state_path: &Path,
+) -> Result<WhyReport, (Value, i32)> {
     why(git, repo, sha, state_path, DEFAULT_WINDOW_MS).map_err(|error| {
         let code = match error {
             WhyError::NotFound(_) => EXIT_NOT_FOUND,
@@ -78,7 +91,10 @@ fn render_report(report: &WhyReport) -> String {
         text.push_str("no Ferryx session matches this commit\n");
     }
     for candidate in &report.candidates {
-        let source = serde_json::to_value(candidate.source).ok().and_then(|value| value.as_str().map(str::to_string)).unwrap_or_default();
+        let source = serde_json::to_value(candidate.source)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default();
         text.push_str(&format!(
             "{:.2} {source} session={} agent={}",
             candidate.confidence,
@@ -86,7 +102,10 @@ fn render_report(report: &WhyReport) -> String {
             candidate.agent.as_deref().unwrap_or("-"),
         ));
         if !candidate.evidence.matched_files.is_empty() {
-            text.push_str(&format!(" files={}", candidate.evidence.matched_files.join(",")));
+            text.push_str(&format!(
+                " files={}",
+                candidate.evidence.matched_files.join(",")
+            ));
         }
         text.push('\n');
     }
@@ -104,7 +123,12 @@ pub fn run_why_cli(args: &[String]) -> i32 {
         }
     };
     let env = |key: &str| std::env::var_os(key);
-    let repo = match parsed.repo.clone().map(Ok).unwrap_or_else(std::env::current_dir) {
+    let repo = match parsed
+        .repo
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(std::env::current_dir)
+    {
         Ok(repo) => repo,
         Err(error) => {
             println!("{}", failure("INTERNAL", &error.to_string()));
@@ -112,10 +136,18 @@ pub fn run_why_cli(args: &[String]) -> i32 {
         }
     };
     let Some(data) = crate::worktree::naming::data_dir_with_env(env) else {
-        println!("{}", failure("INTERNAL", "Ferryx data directory unavailable"));
+        println!(
+            "{}",
+            failure("INTERNAL", "Ferryx data directory unavailable")
+        );
         return EXIT_FAILURE;
     };
-    match why_outcome(&git_program(env), &repo, &parsed.sha, &companion_state_path(&data)) {
+    match why_outcome(
+        &git_program(env),
+        &repo,
+        &parsed.sha,
+        &companion_state_path(&data),
+    ) {
         Ok(report) if parsed.json => println!("{}", json!({ "ok": true, "report": report })),
         Ok(report) => print!("{}", render_report(&report)),
         Err((value, code)) => {
@@ -130,7 +162,11 @@ pub fn run_why_cli(args: &[String]) -> i32 {
 /// without naming it.
 fn workspace_hash(workspace_id: &OsStr) -> String {
     let digest = Sha256::digest(workspace_id.to_string_lossy().as_bytes());
-    digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect()
+    digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// The `_commit-owner` answer for the pane described by `env`: its output line and exit code.
@@ -141,29 +177,50 @@ fn commit_owner_outcome(
     now_ms: u64,
 ) -> (String, i32) {
     if args.get(1).map(String::as_str) != Some(COMMIT_OWNER_SUBCOMMAND) {
-        return (failure("INVALID_REQUEST", COMMIT_OWNER_USAGE).to_string(), EXIT_INVALID);
+        return (
+            failure("INVALID_REQUEST", COMMIT_OWNER_USAGE).to_string(),
+            EXIT_INVALID,
+        );
     }
     let mut json = false;
     for arg in args.iter().skip(2) {
         match arg.as_str() {
             "--json" => json = true,
-            _ => return (failure("INVALID_REQUEST", COMMIT_OWNER_USAGE).to_string(), EXIT_INVALID),
+            _ => {
+                return (
+                    failure("INVALID_REQUEST", COMMIT_OWNER_USAGE).to_string(),
+                    EXIT_INVALID,
+                )
+            }
         }
     }
-    let Some(session) = env("FERRYX_SESSION_ID").map(|id| id.to_string_lossy().into_owned()).filter(|id| !id.trim().is_empty()) else {
-        return (failure("NOT_IN_PANE", "FERRYX_SESSION_ID is not set").to_string(), EXIT_REFUSED);
+    let Some(session) = env("FERRYX_SESSION_ID")
+        .map(|id| id.to_string_lossy().into_owned())
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return (
+            failure("NOT_IN_PANE", "FERRYX_SESSION_ID is not set").to_string(),
+            EXIT_REFUSED,
+        );
     };
     let Some(data) = crate::worktree::naming::data_dir_with_env(&env) else {
-        return (failure("INTERNAL", "Ferryx data directory unavailable").to_string(), EXIT_FAILURE);
+        return (
+            failure("INTERNAL", "Ferryx data directory unavailable").to_string(),
+            EXIT_FAILURE,
+        );
     };
-    let owner = match lookup(&companion_state_path(&data)).and_then(|lookup| lookup.commit_owner(&session, now_ms)) {
+    let owner = match lookup(&companion_state_path(&data))
+        .and_then(|lookup| lookup.commit_owner(&session, now_ms))
+    {
         Ok(owner) => owner,
         Err(message) => return (failure("INTERNAL", &message).to_string(), EXIT_FAILURE),
     };
     if !json {
         return (owner.token, EXIT_OK);
     }
-    let workspace = env("FERRYX_WORKSPACE_ID").filter(|id| !id.is_empty()).map(|id| workspace_hash(&id));
+    let workspace = env("FERRYX_WORKSPACE_ID")
+        .filter(|id| !id.is_empty())
+        .map(|id| workspace_hash(&id));
     let value = json!({
         "token": owner.token,
         "public_model": owner.public_model,
@@ -183,7 +240,10 @@ pub fn run_commit_owner_cli(args: &[String]) -> i32 {
     let (line, code) = commit_owner_outcome(
         args,
         |key| std::env::var_os(key),
-        |path| CompanionCommitOwnerLookup::open(path.to_path_buf()).map(|lookup| Box::new(lookup) as Box<dyn CommitOwnerLookup>),
+        |path| {
+            CompanionCommitOwnerLookup::open(path.to_path_buf())
+                .map(|lookup| Box::new(lookup) as Box<dyn CommitOwnerLookup>)
+        },
         now_ms,
     );
     println!("{line}");
@@ -218,7 +278,11 @@ mod tests {
             .env_remove("GIT_INDEX_FILE")
             .output()
             .unwrap();
-        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
@@ -241,9 +305,20 @@ mod tests {
     fn why_arguments_parse_with_and_without_options() {
         assert_eq!(
             parse_why(&argv(&["ferryx", "why", "abc", "--repo", "/r", "--json"])).unwrap(),
-            WhyArgs { sha: "abc".into(), repo: Some("/r".into()), json: true }
+            WhyArgs {
+                sha: "abc".into(),
+                repo: Some("/r".into()),
+                json: true
+            }
         );
-        assert_eq!(parse_why(&argv(&["ferryx", "why", "abc"])).unwrap(), WhyArgs { sha: "abc".into(), repo: None, json: false });
+        assert_eq!(
+            parse_why(&argv(&["ferryx", "why", "abc"])).unwrap(),
+            WhyArgs {
+                sha: "abc".into(),
+                repo: None,
+                json: false
+            }
+        );
         assert!(parse_why(&argv(&["ferryx", "why"])).is_err());
         assert!(parse_why(&argv(&["ferryx", "why", "a", "b"])).is_err());
         assert!(parse_why(&argv(&["ferryx", "why", "a", "--repo"])).is_err());
@@ -257,7 +332,13 @@ mod tests {
         let dir = repo();
         commit(dir.path(), &["a.rs"], "init");
         // When `why` asks for a commit that does not exist.
-        let (value, code) = why_outcome(OsStr::new("git"), dir.path(), "deadbeef", &dir.path().join("state.json")).unwrap_err();
+        let (value, code) = why_outcome(
+            OsStr::new("git"),
+            dir.path(),
+            "deadbeef",
+            &dir.path().join("state.json"),
+        )
+        .unwrap_err();
         // Then it is a typed NOT_FOUND with exit code 3.
         assert_eq!(code, EXIT_NOT_FOUND);
         assert_eq!(value["code"], "NOT_FOUND");
@@ -267,11 +348,29 @@ mod tests {
     #[test]
     fn outside_a_repository_and_option_shaped_names_are_invalid() {
         let dir = tempfile::tempdir().unwrap();
-        let (value, code) = why_outcome(OsStr::new("git"), dir.path(), "HEAD", &dir.path().join("state.json")).unwrap_err();
-        assert_eq!((value["code"].as_str(), code), (Some("NOT_A_GIT_REPOSITORY"), EXIT_INVALID));
+        let (value, code) = why_outcome(
+            OsStr::new("git"),
+            dir.path(),
+            "HEAD",
+            &dir.path().join("state.json"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (value["code"].as_str(), code),
+            (Some("NOT_A_GIT_REPOSITORY"), EXIT_INVALID)
+        );
         let repo = repo();
-        let (value, code) = why_outcome(OsStr::new("git"), repo.path(), "--all", &repo.path().join("state.json")).unwrap_err();
-        assert_eq!((value["code"].as_str(), code), (Some("INVALID_REQUEST"), EXIT_INVALID));
+        let (value, code) = why_outcome(
+            OsStr::new("git"),
+            repo.path(),
+            "--all",
+            &repo.path().join("state.json"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (value["code"].as_str(), code),
+            (Some("INVALID_REQUEST"), EXIT_INVALID)
+        );
     }
 
     #[test]
@@ -279,23 +378,49 @@ mod tests {
         // Given a stored token for an exited session and file edits for another one.
         let dir = repo();
         let state_path = dir.path().join("state").join("team-machine-state.v1.json");
-        let trailer_sha = commit(dir.path(), &["a.rs"], &format!("feat: a\n\nFerryx-Attribution: {TOKEN}"));
+        let trailer_sha = commit(
+            dir.path(),
+            &["a.rs"],
+            &format!("feat: a\n\nFerryx-Attribution: {TOKEN}"),
+        );
         let overlap_sha = commit(dir.path(), &["b.rs", "c.rs"], "feat: b and c");
-        let committed_ms = git(dir.path(), &["show", "-s", "--format=%ct", &overlap_sha]).parse::<u64>().unwrap() * 1000;
+        let committed_ms = git(dir.path(), &["show", "-s", "--format=%ct", &overlap_sha])
+            .parse::<u64>()
+            .unwrap()
+            * 1000;
         let store = CompanionStateStore::open(state_path.clone()).unwrap();
         store
             .update(0, |state| {
-                state.attribution_tokens.insert(TOKEN.into(), AttributionRecord { session_id: "exited-session".into(), actor_id: "codex".into(), issued_at_ms: 0, expires_at_ms: None });
+                state.attribution_tokens.insert(
+                    TOKEN.into(),
+                    AttributionRecord {
+                        session_id: "exited-session".into(),
+                        actor_id: "codex".into(),
+                        issued_at_ms: 0,
+                        expires_at_ms: None,
+                    },
+                );
                 state.session_file_edits.insert(
                     "other-session".into(),
-                    vec![FileEditStamp { path: dir.path().join("b.rs").to_string_lossy().into_owned(), attribution_token: String::new(), edited_at_ms: committed_ms - 5_000 }],
+                    vec![FileEditStamp {
+                        path: dir.path().join("b.rs").to_string_lossy().into_owned(),
+                        attribution_token: String::new(),
+                        edited_at_ms: committed_ms - 5_000,
+                    }],
                 );
                 Ok(())
             })
             .unwrap();
         // When `why` runs for each commit.
-        let trailer_report = why_outcome(OsStr::new("git"), dir.path(), &trailer_sha[..12], &state_path).unwrap();
-        let overlap_report = why_outcome(OsStr::new("git"), dir.path(), &overlap_sha, &state_path).unwrap();
+        let trailer_report = why_outcome(
+            OsStr::new("git"),
+            dir.path(),
+            &trailer_sha[..12],
+            &state_path,
+        )
+        .unwrap();
+        let overlap_report =
+            why_outcome(OsStr::new("git"), dir.path(), &overlap_sha, &state_path).unwrap();
         // Then the trailer is certain and the overlap is 0.8 * 0.5 + 0.15.
         let trailer = json!({ "report": &trailer_report });
         let overlap = json!({ "report": &overlap_report });
@@ -305,12 +430,18 @@ mod tests {
         assert_eq!(first["source"], "trailer");
         assert_eq!(first["session_id"], "exited-session");
         let scored = &overlap["report"]["candidates"][0];
-        assert!((scored["confidence"].as_f64().unwrap() - 0.55).abs() < 1e-9, "{scored}");
+        assert!(
+            (scored["confidence"].as_f64().unwrap() - 0.55).abs() < 1e-9,
+            "{scored}"
+        );
         assert_eq!(scored["source"], "file_overlap");
         assert_eq!(scored["evidence"]["matched_files"], json!(["b.rs"]));
         assert_eq!(overlap["report"]["candidates"].as_array().unwrap().len(), 1);
         let text = render_report(&trailer_report);
-        assert!(text.contains("1.00 trailer session=exited-session agent=codex"), "{text}");
+        assert!(
+            text.contains("1.00 trailer session=exited-session agent=codex"),
+            "{text}"
+        );
     }
 
     struct FixedOwner;
@@ -318,7 +449,11 @@ mod tests {
     impl CommitOwnerLookup for FixedOwner {
         fn commit_owner(&self, session_id: &str, _now_ms: u64) -> Result<CommitOwner, String> {
             assert_eq!(session_id, "backend-secret-session");
-            Ok(CommitOwner { token: TOKEN.into(), public_model: None, agent: Some("claude".into()) })
+            Ok(CommitOwner {
+                token: TOKEN.into(),
+                public_model: None,
+                agent: Some("claude".into()),
+            })
         }
     }
 
@@ -333,10 +468,17 @@ mod tests {
 
     #[test]
     fn commit_owner_prints_only_the_opaque_token() {
-        let fixed = |_: &Path| -> Result<Box<dyn CommitOwnerLookup>, String> { Ok(Box::new(FixedOwner)) };
-        let (plain, code) = commit_owner_outcome(&argv(&["ferryx", "_commit-owner"]), pane_env, fixed, 1);
+        let fixed =
+            |_: &Path| -> Result<Box<dyn CommitOwnerLookup>, String> { Ok(Box::new(FixedOwner)) };
+        let (plain, code) =
+            commit_owner_outcome(&argv(&["ferryx", "_commit-owner"]), pane_env, fixed, 1);
         assert_eq!((plain.as_str(), code), (TOKEN, EXIT_OK));
-        let (line, code) = commit_owner_outcome(&argv(&["ferryx", "_commit-owner", "--json"]), pane_env, fixed, 1);
+        let (line, code) = commit_owner_outcome(
+            &argv(&["ferryx", "_commit-owner", "--json"]),
+            pane_env,
+            fixed,
+            1,
+        );
         assert_eq!(code, EXIT_OK);
         assert!(!line.contains("backend-secret-session"), "{line}");
         let value: Value = serde_json::from_str(&line).unwrap();
@@ -350,19 +492,44 @@ mod tests {
 
     #[test]
     fn commit_owner_refuses_outside_a_pane_and_rejects_unknown_arguments() {
-        let unused = |_: &Path| -> Result<Box<dyn CommitOwnerLookup>, String> { panic!("no lookup outside a pane") };
-        let outside = |key: &str| (key == "FERRYX_DATA_DIR").then(|| OsString::from("/ferryx-data"));
-        let (line, code) = commit_owner_outcome(&argv(&["ferryx", "_commit-owner", "--json"]), outside, unused, 1);
+        let unused = |_: &Path| -> Result<Box<dyn CommitOwnerLookup>, String> {
+            panic!("no lookup outside a pane")
+        };
+        let outside =
+            |key: &str| (key == "FERRYX_DATA_DIR").then(|| OsString::from("/ferryx-data"));
+        let (line, code) = commit_owner_outcome(
+            &argv(&["ferryx", "_commit-owner", "--json"]),
+            outside,
+            unused,
+            1,
+        );
         assert_eq!(code, EXIT_REFUSED);
         assert!(line.contains("NOT_IN_PANE"));
-        let unused = |_: &Path| -> Result<Box<dyn CommitOwnerLookup>, String> { panic!("no lookup for bad arguments") };
-        assert_eq!(commit_owner_outcome(&argv(&["ferryx", "_commit-owner", "--model"]), pane_env, unused, 1).1, EXIT_INVALID);
+        let unused = |_: &Path| -> Result<Box<dyn CommitOwnerLookup>, String> {
+            panic!("no lookup for bad arguments")
+        };
+        assert_eq!(
+            commit_owner_outcome(
+                &argv(&["ferryx", "_commit-owner", "--model"]),
+                pane_env,
+                unused,
+                1
+            )
+            .1,
+            EXIT_INVALID
+        );
     }
 
     #[test]
     fn real_git_from_the_pane_is_preferred() {
         assert_eq!(git_program(|_| None), OsString::from("git"));
-        assert_eq!(git_program(|key| (key == "FERRYX_REAL_GIT").then(|| OsString::from("/usr/bin/git"))), OsString::from("/usr/bin/git"));
-        assert_eq!(git_program(|_| Some(OsString::new())), OsString::from("git"));
+        assert_eq!(
+            git_program(|key| (key == "FERRYX_REAL_GIT").then(|| OsString::from("/usr/bin/git"))),
+            OsString::from("/usr/bin/git")
+        );
+        assert_eq!(
+            git_program(|_| Some(OsString::new())),
+            OsString::from("git")
+        );
     }
 }

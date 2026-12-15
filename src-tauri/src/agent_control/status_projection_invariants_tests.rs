@@ -136,10 +136,8 @@ fn gateway_with_clock(
         ack_error,
     });
     let (bus, clock) = clocked_bus(initial_ms);
-    let mut state = RemoteGatewayState::new_with_backend(
-        backend,
-        crate::worktree::WorkspaceRegistry::new(),
-    );
+    let mut state =
+        RemoteGatewayState::new_with_backend(backend, crate::worktree::WorkspaceRegistry::new());
     state.agent_events = bus;
     (Arc::new(state), clock)
 }
@@ -164,32 +162,54 @@ fn draft(session_id: &str, state: AgentControlState, source: AgentStateSource) -
 fn invariant_1_working_to_idle_and_working_blocked_idle_open_completion_episodes() {
     let (bus, clock) = clocked_bus(1_000);
     let direct_id = "inv1-working-idle";
-    bus.publish(draft(direct_id, AgentControlState::Working, AgentStateSource::Provider));
+    bus.publish(draft(
+        direct_id,
+        AgentControlState::Working,
+        AgentStateSource::Provider,
+    ));
     assert_eq!(bus.completed_at_ms(direct_id), None);
     assert_eq!(bus.episode_id(direct_id), None);
 
     clock.store(2_000, Ordering::SeqCst);
-    let direct_done = bus.publish(draft(direct_id, AgentControlState::Idle, AgentStateSource::Provider));
+    let direct_done = bus.publish(draft(
+        direct_id,
+        AgentControlState::Idle,
+        AgentStateSource::Provider,
+    ));
     assert_eq!(direct_done.completed_at_ms, Some(2_000));
     assert_eq!(bus.completed_at_ms(direct_id), Some(2_000));
-    let direct_ep = bus.episode_id(direct_id).expect("Working -> Idle must open an episode");
+    let direct_ep = bus
+        .episode_id(direct_id)
+        .expect("Working -> Idle must open an episode");
     assert!(!direct_ep.is_empty());
     assert_eq!(bus.completion(direct_id), Some(Some(2_000)));
     assert!(!bus.read_state(direct_id));
 
     let blocked_id = "inv1-working-blocked-idle";
     clock.store(3_000, Ordering::SeqCst);
-    bus.publish(draft(blocked_id, AgentControlState::Working, AgentStateSource::Provider));
+    bus.publish(draft(
+        blocked_id,
+        AgentControlState::Working,
+        AgentStateSource::Provider,
+    ));
     clock.store(4_000, Ordering::SeqCst);
     bus.publish(ObservationDraft {
         prompt_id: Some("p-1".into()),
         kind: Some("approval".into()),
-        ..draft(blocked_id, AgentControlState::Blocked, AgentStateSource::Screen)
+        ..draft(
+            blocked_id,
+            AgentControlState::Blocked,
+            AgentStateSource::Screen,
+        )
     });
     assert_eq!(bus.episode_id(blocked_id).as_deref(), Some("prompt:p-1"));
 
     clock.store(5_000, Ordering::SeqCst);
-    let blocked_done = bus.publish(draft(blocked_id, AgentControlState::Idle, AgentStateSource::Provider));
+    let blocked_done = bus.publish(draft(
+        blocked_id,
+        AgentControlState::Idle,
+        AgentStateSource::Provider,
+    ));
     assert_eq!(blocked_done.completed_at_ms, Some(5_000));
     assert_eq!(bus.completed_at_ms(blocked_id), Some(5_000));
     let blocked_ep = bus
@@ -212,7 +232,9 @@ async fn invariant_1_outcome_done_and_error_open_episodes_and_error_projects_fai
         });
         assert_eq!(published.completed_at_ms, Some(at_ms));
         assert_eq!(bus.completed_at_ms(id), Some(at_ms));
-        let ep = bus.episode_id(id).expect("explicit outcome must open an episode");
+        let ep = bus
+            .episode_id(id)
+            .expect("explicit outcome must open an episode");
         assert!(!ep.is_empty());
         assert!(!bus.read_state(id));
     }
@@ -239,24 +261,26 @@ async fn invariant_1_outcome_done_and_error_open_episodes_and_error_projects_fai
         ack_error: None,
     });
     let (bus, clock) = clocked_bus(7_000);
-    let mut state = RemoteGatewayState::new_with_backend(
-        backend,
-        crate::worktree::WorkspaceRegistry::new(),
-    );
+    let mut state =
+        RemoteGatewayState::new_with_backend(backend, crate::worktree::WorkspaceRegistry::new());
     state.agent_events = bus;
     state.machine_services = Some(Arc::clone(&services));
     let state = Arc::new(state);
 
-    state
-        .agent_events
-        .publish(draft(id, AgentControlState::Working, AgentStateSource::Provider));
+    state.agent_events.publish(draft(
+        id,
+        AgentControlState::Working,
+        AgentStateSource::Provider,
+    ));
     clock.store(8_000, Ordering::SeqCst);
     state.agent_events.publish(ObservationDraft {
         outcome: Some(AgentOutcome::Error),
         ..draft(id, AgentControlState::Idle, AgentStateSource::Provider)
     });
-    services.sessions.agent_state_hub().publish_canonical(
-        crate::daemon::agent_state::AgentState {
+    services
+        .sessions
+        .agent_state_hub()
+        .publish_canonical(crate::daemon::agent_state::AgentState {
             session_id: id.into(),
             state: "idle".into(),
             agent: Some("omo".into()),
@@ -265,8 +289,7 @@ async fn invariant_1_outcome_done_and_error_open_episodes_and_error_projects_fai
             origin: AgentStateOrigin::ProcessReleased,
             outcome: Some(AgentOutcome::Error),
             kind: None,
-        },
-    );
+        });
 
     let read = handle(
         &state,
@@ -311,13 +334,17 @@ async fn invariant_2_episode_ack_advances_last_seen_for_local_ssh_and_paired_ses
 
     for (session_id, ack_error) in cases {
         let (state, clock) = gateway_with_clock(session_id, ack_error, 1_000);
-        state
-            .agent_events
-            .publish(draft(session_id, AgentControlState::Working, AgentStateSource::Provider));
+        state.agent_events.publish(draft(
+            session_id,
+            AgentControlState::Working,
+            AgentStateSource::Provider,
+        ));
         clock.store(2_000, Ordering::SeqCst);
-        state
-            .agent_events
-            .publish(draft(session_id, AgentControlState::Idle, AgentStateSource::Provider));
+        state.agent_events.publish(draft(
+            session_id,
+            AgentControlState::Idle,
+            AgentStateSource::Provider,
+        ));
 
         let episode = state
             .agent_events
@@ -371,9 +398,17 @@ fn invariant_2_episode_ack_survives_journal_restart_via_seed_stamps() {
         }
     }));
 
-    bus.publish(draft(session_id, AgentControlState::Working, AgentStateSource::Provider));
+    bus.publish(draft(
+        session_id,
+        AgentControlState::Working,
+        AgentStateSource::Provider,
+    ));
     clock.store(3_000, Ordering::SeqCst);
-    bus.publish(draft(session_id, AgentControlState::Idle, AgentStateSource::Provider));
+    bus.publish(draft(
+        session_id,
+        AgentControlState::Idle,
+        AgentStateSource::Provider,
+    ));
     let episode = bus.episode_id(session_id).expect("completion episode");
 
     clock.store(3_750, Ordering::SeqCst);
@@ -398,7 +433,10 @@ fn invariant_2_episode_ack_survives_journal_restart_via_seed_stamps() {
     let restarted = AgentEventBus::new(AGENT_EVENT_RETAIN);
     restarted.seed_stamps(persisted);
 
-    assert_eq!(restarted.episode_id(session_id).as_deref(), Some(episode.as_str()));
+    assert_eq!(
+        restarted.episode_id(session_id).as_deref(),
+        Some(episode.as_str())
+    );
     let completed = restarted
         .completed_at_ms(session_id)
         .expect("completed_at_ms survives restart");
@@ -428,7 +466,11 @@ async fn invariant_2_stale_expected_episode_never_swallows_newer_episode() {
     state.agent_events.publish(ObservationDraft {
         prompt_id: Some("prompt-old".into()),
         kind: Some("question".into()),
-        ..draft(session_id, AgentControlState::Blocked, AgentStateSource::Screen)
+        ..draft(
+            session_id,
+            AgentControlState::Blocked,
+            AgentStateSource::Screen,
+        )
     });
     let old_episode = state
         .agent_events
@@ -436,13 +478,17 @@ async fn invariant_2_stale_expected_episode_never_swallows_newer_episode() {
         .expect("old prompt episode");
 
     clock.store(2_000, Ordering::SeqCst);
-    state
-        .agent_events
-        .publish(draft(session_id, AgentControlState::Working, AgentStateSource::Provider));
+    state.agent_events.publish(draft(
+        session_id,
+        AgentControlState::Working,
+        AgentStateSource::Provider,
+    ));
     clock.store(3_000, Ordering::SeqCst);
-    state
-        .agent_events
-        .publish(draft(session_id, AgentControlState::Idle, AgentStateSource::Provider));
+    state.agent_events.publish(draft(
+        session_id,
+        AgentControlState::Idle,
+        AgentStateSource::Provider,
+    ));
     let new_episode = state
         .agent_events
         .episode_id(session_id)
@@ -486,10 +532,22 @@ fn invariant_3_remove_session_leaves_zero_trace_in_latest_reads_completion_and_s
     let target = "inv3-removed";
     let survivor = "inv3-survivor";
 
-    bus.publish(draft(target, AgentControlState::Working, AgentStateSource::Provider));
-    bus.publish(draft(survivor, AgentControlState::Working, AgentStateSource::Provider));
+    bus.publish(draft(
+        target,
+        AgentControlState::Working,
+        AgentStateSource::Provider,
+    ));
+    bus.publish(draft(
+        survivor,
+        AgentControlState::Working,
+        AgentStateSource::Provider,
+    ));
     clock.store(2_000, Ordering::SeqCst);
-    bus.publish(draft(target, AgentControlState::Idle, AgentStateSource::Provider));
+    bus.publish(draft(
+        target,
+        AgentControlState::Idle,
+        AgentStateSource::Provider,
+    ));
     bus.acknowledge_episode(target, Some("done:2000"));
     bus.note_input(target, Some("req-1"));
 
@@ -503,13 +561,27 @@ fn invariant_3_remove_session_leaves_zero_trace_in_latest_reads_completion_and_s
 
     assert!(bus.latest(target).is_none(), "latest must be empty");
     assert!(!bus.read_state(target), "reads must be empty");
-    assert!(bus.episode_id(target).is_none(), "episode_id must be cleared");
-    assert!(bus.completed_at_ms(target).is_none(), "completed_at_ms must be cleared");
-    assert!(bus.last_seen_at_ms(target).is_none(), "last_seen_at_ms must be cleared");
-    assert!(bus.completion(target).is_none(), "completion must be cleared");
+    assert!(
+        bus.episode_id(target).is_none(),
+        "episode_id must be cleared"
+    );
+    assert!(
+        bus.completed_at_ms(target).is_none(),
+        "completed_at_ms must be cleared"
+    );
+    assert!(
+        bus.last_seen_at_ms(target).is_none(),
+        "last_seen_at_ms must be cleared"
+    );
+    assert!(
+        bus.completion(target).is_none(),
+        "completion must be cleared"
+    );
     assert!(bus.stamps(target).is_none(), "stamps must be cleared");
     assert!(!bus.foreign_input_since(target, 0, "other"));
-    assert!(bus.input_settles_at(target, Duration::from_secs(1)).is_none());
+    assert!(bus
+        .input_settles_at(target, Duration::from_secs(1))
+        .is_none());
 
     let snapshot = bus.snapshot();
     assert_eq!(snapshot.len(), 1);
@@ -520,7 +592,10 @@ fn invariant_3_remove_session_leaves_zero_trace_in_latest_reads_completion_and_s
 async fn invariant_3_panel_session_removed_cancels_held_pushes_in_push_policy_and_gateway() {
     let gate = DecisionGate::default();
     let now = Instant::now();
-    assert_eq!(gate.admit("mac:first", "p1", false, false, now), Admission::Send);
+    assert_eq!(
+        gate.admit("mac:first", "p1", false, false, now),
+        Admission::Send
+    );
     assert!(matches!(
         gate.admit("mac:removed", "p2", false, false, now),
         Admission::Held { .. }
@@ -552,7 +627,9 @@ async fn invariant_3_panel_session_removed_cancels_held_pushes_in_push_policy_an
 
     let (state, _) = gateway_with_clock("mac:removed", None, 1_000);
     assert_eq!(
-        state.decision_gate.admit("mac:first", "p1", false, false, now),
+        state
+            .decision_gate
+            .admit("mac:first", "p1", false, false, now),
         Admission::Send
     );
     assert!(matches!(

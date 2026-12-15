@@ -31,7 +31,11 @@ pub fn default_model() -> Option<String> {
 
 /// `OMON_OMO_FALLBACK_MODEL`: comma-separated `provider/model` values, blanks dropped.
 pub fn configured_fallback_models() -> Vec<String> {
-    configured_fallback_models_from(crate::hub_env::var("OMON_OMO_FALLBACK_MODEL").ok().as_deref())
+    configured_fallback_models_from(
+        crate::hub_env::var("OMON_OMO_FALLBACK_MODEL")
+            .ok()
+            .as_deref(),
+    )
 }
 
 fn configured_fallback_models_from(raw: Option<&str>) -> Vec<String> {
@@ -62,7 +66,8 @@ fn fallback_is_degenerate_from(
     background: Option<&str>,
     configured: &[String],
 ) -> bool {
-    let same = |a: &str, b: Option<&str>| b.is_some_and(|b| a.trim().eq_ignore_ascii_case(b.trim()));
+    let same =
+        |a: &str, b: Option<&str>| b.is_some_and(|b| a.trim().eq_ignore_ascii_case(b.trim()));
     !configured.is_empty()
         && configured
             .iter()
@@ -103,16 +108,26 @@ mod tests {
         assert!(fallback_is_degenerate_from(
             Some("mahoquot/claude-opus-5-5"),
             None,
-            &["mahoquot/claude-opus-5-5".to_owned(), " MAHOQUOT/claude-opus-5-5".to_owned()],
+            &[
+                "mahoquot/claude-opus-5-5".to_owned(),
+                " MAHOQUOT/claude-opus-5-5".to_owned()
+            ],
         ));
         // One fallback on another pool is enough.
         assert!(!fallback_is_degenerate_from(
             Some("mahoquot/claude-opus-5-5"),
             Some("mahoquot/gpt-6-luna"),
-            &["mahoquot/gpt-6-luna".to_owned(), "other/gemini-4-neon-xhigh".to_owned()],
+            &[
+                "mahoquot/gpt-6-luna".to_owned(),
+                "other/gemini-4-neon-xhigh".to_owned()
+            ],
         ));
         // Nothing configured is not "the same as the primary".
         assert!(!fallback_is_degenerate_from(Some("a/x"), Some("a/y"), &[]));
-        assert!(!fallback_is_degenerate_from(None, None, &["a/x".to_owned()]));
+        assert!(!fallback_is_degenerate_from(
+            None,
+            None,
+            &["a/x".to_owned()]
+        ));
     }
 }

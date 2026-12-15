@@ -13,9 +13,7 @@
 //! - The ingester (`super::ingest`) wipes and deletes a file once it has read it, stored or
 //!   not. Password files hold plaintext secrets: they are created owner-only (0600) on Unix.
 
-use super::{
-    ImportDataType, ImportedBookmark, ImportedHistoryEntry, ImportedPassword, SinkError,
-};
+use super::{ImportDataType, ImportedBookmark, ImportedHistoryEntry, ImportedPassword, SinkError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -30,7 +28,10 @@ static RUN_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 /// `<data>/browser-import/<profile>/pending`.
 pub fn pending_dir(data_dir: &Path, profile: &str) -> PathBuf {
-    data_dir.join("browser-import").join(profile).join(PENDING_DIR)
+    data_dir
+        .join("browser-import")
+        .join(profile)
+        .join(PENDING_DIR)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,12 +89,16 @@ impl StagingWriter {
     }
 
     fn final_path(&self, data_type: ImportDataType) -> PathBuf {
-        self.dir.join(format!("{}-{}.jsonl", data_type.as_str(), self.run_tag))
+        self.dir
+            .join(format!("{}-{}.jsonl", data_type.as_str(), self.run_tag))
     }
 
     fn write<T: Serialize>(&self, data_type: ImportDataType, record: T) -> Result<(), SinkError> {
-        let line = serde_json::to_string(&StagedRecord { source: self.source.clone(), record })
-            .map_err(|error| SinkError::Failed(error.to_string()))?;
+        let line = serde_json::to_string(&StagedRecord {
+            source: self.source.clone(),
+            record,
+        })
+        .map_err(|error| SinkError::Failed(error.to_string()))?;
         let mut files = self.files.lock();
         if !files.iter().any(|(kind, _)| *kind == data_type) {
             std::fs::create_dir_all(&self.dir).map_err(|error| failed(&self.dir, error))?;
@@ -103,7 +108,14 @@ impl StagingWriter {
             ));
             let file = create_file(&partial, data_type == ImportDataType::Passwords)
                 .map_err(|error| failed(&partial, error))?;
-            files.push((data_type, OpenFile { partial, writer: BufWriter::new(file), count: 0 }));
+            files.push((
+                data_type,
+                OpenFile {
+                    partial,
+                    writer: BufWriter::new(file),
+                    count: 0,
+                },
+            ));
         }
         let (_, open) = files
             .iter_mut()
@@ -135,8 +147,14 @@ impl StagingWriter {
                 None => return Ok(0),
             }
         };
-        let OpenFile { partial, writer, count } = open;
-        let file = writer.into_inner().map_err(|error| failed(&partial, error.error()))?;
+        let OpenFile {
+            partial,
+            writer,
+            count,
+        } = open;
+        let file = writer
+            .into_inner()
+            .map_err(|error| failed(&partial, error.error()))?;
         file.sync_all().map_err(|error| failed(&partial, error))?;
         drop(file);
         let target = self.final_path(data_type);
@@ -200,7 +218,9 @@ mod tests {
                 folder_path: vec![],
             })
             .unwrap();
-        assert!(files_in(&dir).iter().all(|name| name.ends_with(PARTIAL_SUFFIX)));
+        assert!(files_in(&dir)
+            .iter()
+            .all(|name| name.ends_with(PARTIAL_SUFFIX)));
 
         assert_eq!(writer.finish(ImportDataType::Bookmarks).unwrap(), 2);
         let names = files_in(&dir);
@@ -208,11 +228,16 @@ mod tests {
         assert!(names[0].starts_with("bookmarks-") && names[0].ends_with(".jsonl"));
 
         let text = std::fs::read_to_string(dir.join(&names[0])).unwrap();
-        let records: Vec<StagedRecord<ImportedBookmark>> =
-            text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let records: Vec<StagedRecord<ImportedBookmark>> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].source, "Chrome");
-        assert_eq!(records[0].record.folder_path, vec!["Bookmarks bar".to_string()]);
+        assert_eq!(
+            records[0].record.folder_path,
+            vec!["Bookmarks bar".to_string()]
+        );
         let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
         assert_eq!(first["folderPath"][0], "Bookmarks bar");
         assert_eq!(first["url"], "https://rust-lang.org/");
@@ -253,7 +278,10 @@ mod tests {
             .unwrap();
         writer.finish(ImportDataType::Passwords).unwrap();
         let name = files_in(&dir).pop().unwrap();
-        let mode = std::fs::metadata(dir.join(name)).unwrap().permissions().mode();
+        let mode = std::fs::metadata(dir.join(name))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
 }

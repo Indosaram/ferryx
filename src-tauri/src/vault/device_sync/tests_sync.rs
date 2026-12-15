@@ -289,7 +289,11 @@ fn deleted_item_tombstone_propagates_and_blocks_stale_resurrection() {
 
     let item_id = ItemId::new();
     store_a
-        .add(&new_item_with_id(item_id.clone(), "canary", "secret-canary"))
+        .add(&new_item_with_id(
+            item_id.clone(),
+            "canary",
+            "secret-canary",
+        ))
         .unwrap();
     // A snapshot while the item is live is what makes its id durable in the tracked index:
     // `Store::delete` erases the blob and `Store::list` filters tombstones, so this is the only
@@ -333,7 +337,10 @@ fn deleted_item_tombstone_propagates_and_blocks_stale_resurrection() {
             );
             apply_sync_batch(&home, &mut replica, &device_b.device_id(), &tombstone[0]).unwrap();
         }
-        assert!(replica.get(&item_id).is_err(), "stale update resurrected the item");
+        assert!(
+            replica.get(&item_id).is_err(),
+            "stale update resurrected the item"
+        );
         let (version, _, deleted, writer, blob) = replica.sync_blob(&item_id).unwrap().unwrap();
         assert_eq!(version, delete_version.value());
         assert!(deleted);
@@ -343,7 +350,10 @@ fn deleted_item_tombstone_propagates_and_blocks_stale_resurrection() {
         // A late-arriving stale live record must lose to the higher-versioned tombstone.
         let stale = signed_batch(&device_a, 0, 1, vec![live_record.clone()]);
         apply_sync_batch(&home, &mut replica, &device_b.device_id(), &stale).unwrap();
-        assert!(replica.get(&item_id).is_err(), "stale update resurrected the item");
+        assert!(
+            replica.get(&item_id).is_err(),
+            "stale update resurrected the item"
+        );
         let (version, _, deleted, writer, blob) = replica.sync_blob(&item_id).unwrap().unwrap();
         assert_eq!(version, delete_version.value());
         assert!(deleted);

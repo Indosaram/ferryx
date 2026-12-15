@@ -22,8 +22,8 @@ use crate::vault::browser_sync_keys::SealedSyncKey;
 use super::crypto::{open_record, seal_record, SyncKey};
 use super::merge::{bookmark_records, merge_bookmarks, merge_history_url, merge_setting};
 use super::model::{
-    BookmarkRecord, HistoryRecord, SettingRecord, TabsRecord, BOOKMARKS, HISTORY, HISTORY_RETENTION_MS,
-    HISTORY_UPLOAD_LIMIT, KEYS, SETTINGS, SYNCED_SETTING_KEYS, TABS,
+    BookmarkRecord, HistoryRecord, SettingRecord, TabsRecord, BOOKMARKS, HISTORY,
+    HISTORY_RETENTION_MS, HISTORY_UPLOAD_LIMIT, KEYS, SETTINGS, SYNCED_SETTING_KEYS, TABS,
 };
 use super::state::{SyncConfig, SyncState};
 use super::transport::WriteFailure;
@@ -35,7 +35,10 @@ const MAX_ATTEMPTS: usize = 4;
 const MAX_BATCH_BYTES: usize = 1_500_000;
 
 fn hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// The canonical plaintext of a record: what is encrypted and hashed.
@@ -50,11 +53,19 @@ fn sealed_hash(sealed: &SealedSyncKey) -> String {
 }
 
 fn fill(device_id: &str, local: &str) -> String {
-    if device_id.is_empty() { local.to_string() } else { device_id.to_string() }
+    if device_id.is_empty() {
+        local.to_string()
+    } else {
+        device_id.to_string()
+    }
 }
 
 fn unfill(device_id: &str, local: &str) -> String {
-    if device_id == local { String::new() } else { device_id.to_string() }
+    if device_id == local {
+        String::new()
+    } else {
+        device_id.to_string()
+    }
 }
 
 #[derive(Default)]
@@ -72,7 +83,10 @@ fn prepare(ctx: &SyncContext, state: &SyncState) -> Result<(SyncConfig, SyncKey)
     if !config.enabled {
         return Err(SyncError::Disabled);
     }
-    let key = ctx.key_slot.load(&config.account_id)?.ok_or(SyncError::NeedsKey)?;
+    let key = ctx
+        .key_slot
+        .load(&config.account_id)?
+        .ok_or(SyncError::NeedsKey)?;
     if key.key_id() != config.key_id {
         return Err(SyncError::NeedsKey);
     }
@@ -93,7 +107,8 @@ fn prepare(ctx: &SyncContext, state: &SyncState) -> Result<(SyncConfig, SyncKey)
 pub fn sync_once(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
     let state = ctx.state()?;
     let (config, key) = prepare(ctx, &state)?;
-    ctx.server.put_device(&config.device_id, &config.device_name)?;
+    ctx.server
+        .put_device(&config.device_id, &config.device_name)?;
     let mut report = SyncReport::default();
     let mut attempt = 0;
     loop {
@@ -115,7 +130,10 @@ pub fn sync_once(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
     share_key(ctx, &state, &config, &key, &mut report);
     // History markers past the upload window can no longer reach another device.
     let horizon = now_ms().saturating_sub(HISTORY_RETENTION_MS);
-    if let Err(error) = ctx.library.with_history(|history| history.prune_sync_markers(horizon)) {
+    if let Err(error) = ctx
+        .library
+        .with_history(|history| history.prune_sync_markers(horizon))
+    {
         tracing::warn!(%error, "could not prune old history sync markers");
     }
     let mut config = state.config()?;
@@ -125,7 +143,12 @@ pub fn sync_once(ctx: &SyncContext) -> Result<SyncReport, SyncError> {
     Ok(report)
 }
 
-fn pull(ctx: &SyncContext, state: &SyncState, key: &SyncKey, report: &mut SyncReport) -> Result<Pulled, SyncError> {
+fn pull(
+    ctx: &SyncContext,
+    state: &SyncState,
+    key: &SyncKey,
+    report: &mut SyncReport,
+) -> Result<Pulled, SyncError> {
     let mut pulled = Pulled::default();
     let mut config = state.config()?;
     loop {
@@ -154,22 +177,27 @@ fn take(
     change: &SyncChange,
     pulled: &mut Pulled,
 ) -> Result<(), SyncError> {
-    let blob = BASE64.decode(change.ciphertext.as_bytes()).map_err(SyncError::local)?;
+    let blob = BASE64
+        .decode(change.ciphertext.as_bytes())
+        .map_err(SyncError::local)?;
     if change.collection == KEYS {
         let sealed: SealedSyncKey = serde_json::from_slice(&blob).map_err(SyncError::local)?;
         return state.set_mirror(KEYS, &change.id, change.version, &sealed_hash(&sealed));
     }
-    let plaintext = open_record(key, &change.collection, &change.id, change.version, &blob).map_err(SyncError::local)?;
+    let plaintext = open_record(key, &change.collection, &change.id, change.version, &blob)
+        .map_err(SyncError::local)?;
     let canonical = match change.collection.as_str() {
         BOOKMARKS => {
-            let record: BookmarkRecord = serde_json::from_slice(&plaintext).map_err(SyncError::local)?;
+            let record: BookmarkRecord =
+                serde_json::from_slice(&plaintext).map_err(SyncError::local)?;
             check_id(&record.id, change)?;
             let canonical = encode(&record)?;
             pulled.bookmarks.push(record);
             canonical
         }
         HISTORY => {
-            let record: HistoryRecord = serde_json::from_slice(&plaintext).map_err(SyncError::local)?;
+            let record: HistoryRecord =
+                serde_json::from_slice(&plaintext).map_err(SyncError::local)?;
             check_id(record.id(), change)?;
             let canonical = encode(&record)?;
             match record {
@@ -179,7 +207,8 @@ fn take(
             canonical
         }
         SETTINGS => {
-            let record: SettingRecord = serde_json::from_slice(&plaintext).map_err(SyncError::local)?;
+            let record: SettingRecord =
+                serde_json::from_slice(&plaintext).map_err(SyncError::local)?;
             check_id(&record.key, change)?;
             let canonical = encode(&record)?;
             if SYNCED_SETTING_KEYS.contains(&record.key.as_str()) {
@@ -188,7 +217,8 @@ fn take(
             canonical
         }
         TABS => {
-            let record: TabsRecord = serde_json::from_slice(&plaintext).map_err(SyncError::local)?;
+            let record: TabsRecord =
+                serde_json::from_slice(&plaintext).map_err(SyncError::local)?;
             check_id(&record.device_id, change)?;
             let canonical = encode(&record)?;
             if record.device_id != config.device_id {
@@ -198,7 +228,12 @@ fn take(
         }
         other => return Err(SyncError::Local(format!("unknown collection {other}"))),
     };
-    state.set_mirror(&change.collection, &change.id, change.version, &hash(&canonical))
+    state.set_mirror(
+        &change.collection,
+        &change.id,
+        change.version,
+        &hash(&canonical),
+    )
 }
 
 /// The plaintext must name the record it is stored as; the AEAD binding covers the server's
@@ -207,7 +242,10 @@ fn check_id(id: &str, change: &SyncChange) -> Result<(), SyncError> {
     if id == change.id {
         Ok(())
     } else {
-        Err(SyncError::Local(format!("record {} names itself {id}", change.id)))
+        Err(SyncError::Local(format!(
+            "record {} names itself {id}",
+            change.id
+        )))
     }
 }
 
@@ -256,7 +294,10 @@ fn apply(
                 let new_ranges: Vec<ClearedRange> = pulled
                     .ranges
                     .iter()
-                    .map(|range| ClearedRange { device_id: unfill(&range.device_id, me), ..range.clone() })
+                    .map(|range| ClearedRange {
+                        device_id: unfill(&range.device_id, me),
+                        ..range.clone()
+                    })
                     .collect();
                 let changed = !merged.is_empty() || !new_ranges.is_empty();
                 if changed {
@@ -268,10 +309,16 @@ fn apply(
         report.history_changed |= changed;
     }
     for remote in &pulled.settings {
-        let local = state.setting(&remote.key)?.map(|record| SettingRecord { device_id: fill(&record.device_id, me), ..record });
+        let local = state.setting(&remote.key)?.map(|record| SettingRecord {
+            device_id: fill(&record.device_id, me),
+            ..record
+        });
         let merged = merge_setting(local.as_ref(), remote);
         if local.as_ref() != Some(&merged) {
-            state.put_setting(&SettingRecord { device_id: unfill(&merged.device_id, me), ..merged })?;
+            state.put_setting(&SettingRecord {
+                device_id: unfill(&merged.device_id, me),
+                ..merged
+            })?;
             report.settings_changed = true;
         }
     }
@@ -282,36 +329,68 @@ fn apply(
 }
 
 /// Every local record as `(collection, id, canonical plaintext)`.
-fn local_records(ctx: &SyncContext, state: &SyncState, config: &SyncConfig) -> Result<Vec<(String, String, Vec<u8>)>, SyncError> {
+fn local_records(
+    ctx: &SyncContext,
+    state: &SyncState,
+    config: &SyncConfig,
+) -> Result<Vec<(String, String, Vec<u8>)>, SyncError> {
     let me = config.device_id.as_str();
     let mut out = Vec::new();
-    let tree = ctx.library.with_bookmarks(|store| Ok(store.tree().clone())).map_err(SyncError::local)?;
+    let tree = ctx
+        .library
+        .with_bookmarks(|store| Ok(store.tree().clone()))
+        .map_err(SyncError::local)?;
     for (id, record) in bookmark_records(&tree, me) {
         out.push((BOOKMARKS.to_string(), id, encode(&record)?));
     }
     let since = now_ms().saturating_sub(HISTORY_RETENTION_MS);
     let (urls, ranges) = ctx
         .library
-        .with_history(|history| Ok((history.sync_export(since, HISTORY_UPLOAD_LIMIT)?, history.cleared_ranges(since)?)))
+        .with_history(|history| {
+            Ok((
+                history.sync_export(since, HISTORY_UPLOAD_LIMIT)?,
+                history.cleared_ranges(since)?,
+            ))
+        })
         .map_err(SyncError::local)?;
     for url in urls {
-        let record = HistoryRecord::Url(HistoryUrlState { device_id: fill(&url.device_id, me), ..url });
-        out.push((HISTORY.to_string(), record.id().to_string(), encode(&record)?));
+        let record = HistoryRecord::Url(HistoryUrlState {
+            device_id: fill(&url.device_id, me),
+            ..url
+        });
+        out.push((
+            HISTORY.to_string(),
+            record.id().to_string(),
+            encode(&record)?,
+        ));
     }
     for range in ranges {
-        let record = HistoryRecord::ClearedRange(ClearedRange { device_id: fill(&range.device_id, me), ..range });
-        out.push((HISTORY.to_string(), record.id().to_string(), encode(&record)?));
+        let record = HistoryRecord::ClearedRange(ClearedRange {
+            device_id: fill(&range.device_id, me),
+            ..range
+        });
+        out.push((
+            HISTORY.to_string(),
+            record.id().to_string(),
+            encode(&record)?,
+        ));
     }
     for setting in state.settings()? {
         // A setting never changed from its default on this device has clock 0: nothing to say.
         if setting.updated_at == 0 {
             continue;
         }
-        let record = SettingRecord { device_id: fill(&setting.device_id, me), ..setting };
+        let record = SettingRecord {
+            device_id: fill(&setting.device_id, me),
+            ..setting
+        };
         out.push((SETTINGS.to_string(), record.key.clone(), encode(&record)?));
     }
     if let Some(tabs) = state.own_tabs()? {
-        let record = TabsRecord { device_id: me.to_string(), ..tabs };
+        let record = TabsRecord {
+            device_id: me.to_string(),
+            ..tabs
+        };
         out.push((TABS.to_string(), me.to_string(), encode(&record)?));
     }
     Ok(out)
@@ -327,13 +406,20 @@ fn push(
     let mut pending: Vec<(SyncWrite, String)> = Vec::new();
     for (collection, id, plaintext) in local_records(ctx, state, config)? {
         let digest = hash(&plaintext);
-        let (version, known) = state.mirror(&collection, &id)?.unwrap_or((0, String::new()));
+        let (version, known) = state
+            .mirror(&collection, &id)?
+            .unwrap_or((0, String::new()));
         if known == digest {
             continue;
         }
         let ciphertext = seal_record(key, &collection, &id, version + 1, &plaintext);
         pending.push((
-            SyncWrite { collection, id, expected_version: version, ciphertext: BASE64.encode(ciphertext) },
+            SyncWrite {
+                collection,
+                id,
+                expected_version: version,
+                ciphertext: BASE64.encode(ciphertext),
+            },
             digest,
         ));
     }
@@ -352,7 +438,8 @@ fn write_all(
     let mut chunks = Vec::new();
     for item in pending {
         let size = item.0.ciphertext.len();
-        if !batch.is_empty() && (batch.len() >= MAX_BATCH_RECORDS || bytes + size > MAX_BATCH_BYTES) {
+        if !batch.is_empty() && (batch.len() >= MAX_BATCH_RECORDS || bytes + size > MAX_BATCH_BYTES)
+        {
             chunks.push(std::mem::take(&mut batch));
             bytes = 0;
         }
@@ -363,12 +450,19 @@ fn write_all(
         chunks.push(batch);
     }
     for chunk in chunks {
-        let digests: BTreeMap<(String, String), String> =
-            chunk.iter().map(|(write, digest)| ((write.collection.clone(), write.id.clone()), digest.clone())).collect();
-        let request = SyncWriteBatch { records: chunk.into_iter().map(|(write, _)| write).collect() };
+        let digests: BTreeMap<(String, String), String> = chunk
+            .iter()
+            .map(|(write, digest)| ((write.collection.clone(), write.id.clone()), digest.clone()))
+            .collect();
+        let request = SyncWriteBatch {
+            records: chunk.into_iter().map(|(write, _)| write).collect(),
+        };
         let result = ctx.server.write(key_id, &request)?;
         for written in result.written {
-            let digest = digests.get(&(written.collection.clone(), written.id.clone())).cloned().unwrap_or_default();
+            let digest = digests
+                .get(&(written.collection.clone(), written.id.clone()))
+                .cloned()
+                .unwrap_or_default();
             state.set_mirror(&written.collection, &written.id, written.version, &digest)?;
             report.uploaded += 1;
         }
@@ -378,7 +472,13 @@ fn write_all(
 
 /// Seals the key to vault devices that do not have a copy yet. Best effort: a missing daemon
 /// or vault only delays sharing, it never fails the cycle.
-fn share_key(ctx: &SyncContext, state: &SyncState, config: &SyncConfig, key: &SyncKey, report: &mut SyncReport) {
+fn share_key(
+    ctx: &SyncContext,
+    state: &SyncState,
+    config: &SyncConfig,
+    key: &SyncKey,
+    report: &mut SyncReport,
+) {
     let sealed = match ctx.broker.seal(&config.account_id, key) {
         Ok(sealed) => sealed,
         Err(error) => {
@@ -400,9 +500,16 @@ fn share_key(ctx: &SyncContext, state: &SyncState, config: &SyncConfig, key: &Sy
         if known == digest {
             continue;
         }
-        let Ok(blob) = serde_json::to_vec(&copy) else { continue };
+        let Ok(blob) = serde_json::to_vec(&copy) else {
+            continue;
+        };
         pending.push((
-            SyncWrite { collection: KEYS.to_string(), id, expected_version: version, ciphertext: BASE64.encode(blob) },
+            SyncWrite {
+                collection: KEYS.to_string(),
+                id,
+                expected_version: version,
+                ciphertext: BASE64.encode(blob),
+            },
             digest,
         ));
     }
@@ -413,7 +520,8 @@ fn share_key(ctx: &SyncContext, state: &SyncState, config: &SyncConfig, key: &Sy
             for (collection, id, version) in conflicts {
                 let _ = state.set_mirror(&collection, &id, version, "");
             }
-            report.key_share_error = Some("a sealed key changed on the server; retrying next cycle".into());
+            report.key_share_error =
+                Some("a sealed key changed on the server; retrying next cycle".into());
         }
         Err(WriteFailure::Other(error)) => report.key_share_error = Some(error.to_string()),
     }

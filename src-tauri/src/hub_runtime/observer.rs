@@ -21,7 +21,8 @@ impl KeystrokeBursts {
     }
 }
 
-pub(super) static KEYSTROKE_BURSTS: std::sync::LazyLock<KeystrokeBursts> = std::sync::LazyLock::new(KeystrokeBursts::default);
+pub(super) static KEYSTROKE_BURSTS: std::sync::LazyLock<KeystrokeBursts> =
+    std::sync::LazyLock::new(KeystrokeBursts::default);
 
 /// One human_correction turn, with no text, for the first note of a typing burst on a lane's
 /// pane. Returns whether a turn was recorded.
@@ -34,7 +35,11 @@ pub(super) async fn record_human_keystrokes(
     if !bursts.admit(session_id, now_ms) {
         return Ok(false);
     }
-    Ok(ferryx_hub::goals::turns::record_keystroke_turn(pool, session_id).await?.is_some())
+    Ok(
+        ferryx_hub::goals::turns::record_keystroke_turn(pool, session_id)
+            .await?
+            .is_some(),
+    )
 }
 
 /// The live lane whose pane is `session_id` on the paired host `host_id`. A pane id is only
@@ -49,7 +54,11 @@ pub(super) async fn lane_of_host_session(
         if lane.session_id.as_deref() != Some(session_id) {
             continue;
         }
-        if ferryx_hub::lanes::state::lane_host(pool, &lane.key).await?.as_deref() == Some(host_id) {
+        if ferryx_hub::lanes::state::lane_host(pool, &lane.key)
+            .await?
+            .as_deref()
+            == Some(host_id)
+        {
             return Ok(Some(lane.key));
         }
     }
@@ -71,21 +80,32 @@ pub(super) async fn record_forwarded_keystrokes(
     let Some(lane_key) = lane_of_host_session(pool, host_id, session_id).await? else {
         return Ok(false);
     };
-    ferryx_hub::goals::turns::record_turn(pool, &lane_key, ferryx_hub::goals::TurnOrigin::HumanCorrection, None, None)
-        .await?;
+    ferryx_hub::goals::turns::record_turn(
+        pool,
+        &lane_key,
+        ferryx_hub::goals::TurnOrigin::HumanCorrection,
+        None,
+        None,
+    )
+    .await?;
     Ok(true)
 }
 
 /// A person typed raw keys into `session_id`. When the pane belongs to a lane, the hub records
 /// one human_correction turn per typing burst. The keys themselves are never stored.
 pub(crate) fn note_lane_keystrokes(session_id: &str, now_ms: u64) {
-    if drop_observation_on_standby("keystrokes", || {
-        json!({ "kind": "keystrokes", "sessionId": session_id, "nowMs": now_ms })
-    }) {
+    if drop_observation_on_standby(
+        "keystrokes",
+        || json!({ "kind": "keystrokes", "sessionId": session_id, "nowMs": now_ms }),
+    ) {
         return;
     }
-    let Some((hub, _)) = supervisor_view() else { return };
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    let Some((hub, _)) = supervisor_view() else {
+        return;
+    };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
     let pool = hub.pool.clone();
     let session_id = session_id.to_owned();
     runtime.spawn(async move {
@@ -98,9 +118,16 @@ pub(crate) fn note_lane_keystrokes(session_id: &str, now_ms: u64) {
 /// The pane, request id and raw words of a send or answer; `None` for any other op.
 pub(super) fn control_turn(op: &AgentControlOp) -> Option<(&str, Option<&str>, String)> {
     let (session_id, request_id) = match op {
-        AgentControlOp::Send { session_id, request_id, .. } | AgentControlOp::Answer { session_id, request_id, .. } => {
-            (session_id.as_str(), request_id.as_deref())
+        AgentControlOp::Send {
+            session_id,
+            request_id,
+            ..
         }
+        | AgentControlOp::Answer {
+            session_id,
+            request_id,
+            ..
+        } => (session_id.as_str(), request_id.as_deref()),
         _ => return None,
     };
     // The raw words: `turns::excerpt` redacts secrets before it caps the length. The audit
@@ -119,11 +146,18 @@ pub(super) fn control_turn(op: &AgentControlOp) -> Option<(&str, Option<&str>, S
 /// The turn an accepted agent-control send drove on a lane's pane: a person's relayed words
 /// (chat, lane-thread reply, Slack approval) as human_correction, a `hub-goal-*` supervisor
 /// send as supervisor_proposal. Other request ids record nothing.
-pub(super) async fn record_control_turn(pool: &ferryx_hub::goals::SqlitePool, op: &AgentControlOp) -> Result<bool, HubError> {
+pub(super) async fn record_control_turn(
+    pool: &ferryx_hub::goals::SqlitePool,
+    op: &AgentControlOp,
+) -> Result<bool, HubError> {
     let Some((session_id, request_id, text)) = control_turn(op) else {
         return Ok(false);
     };
-    Ok(ferryx_hub::goals::turns::record_send_turn(pool, session_id, request_id, &text).await?.is_some())
+    Ok(
+        ferryx_hub::goals::turns::record_send_turn(pool, session_id, request_id, &text)
+            .await?
+            .is_some(),
+    )
 }
 
 /// [`record_control_turn`] for a standby's pane: the lane of `session_id` on the paired host
@@ -157,13 +191,18 @@ pub(crate) fn note_agent_control_input(op: &AgentControlOp) {
     if ferryx_hub::goals::turns::records_own_turn(request_id.as_deref()) {
         return;
     }
-    if drop_observation_on_standby("agent control input", || {
-        json!({ "kind": "agentControlInput", "op": op })
-    }) {
+    if drop_observation_on_standby(
+        "agent control input",
+        || json!({ "kind": "agentControlInput", "op": op }),
+    ) {
         return;
     }
-    let Some((hub, _)) = supervisor_view() else { return };
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    let Some((hub, _)) = supervisor_view() else {
+        return;
+    };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
     let pool = hub.pool.clone();
     let op = op.clone();
     runtime.spawn(async move {
@@ -225,8 +264,12 @@ pub(super) fn settles_of(
     worked: &mut std::collections::HashSet<String>,
     observation: &crate::agent_control::events::AgentObservation,
 ) -> Settles {
-    let idle = matches!(observation.state, AgentControlState::Idle) && observation.prompt_id.is_none();
-    if matches!(observation.state, AgentControlState::Working | AgentControlState::Blocked) {
+    let idle =
+        matches!(observation.state, AgentControlState::Idle) && observation.prompt_id.is_none();
+    if matches!(
+        observation.state,
+        AgentControlState::Working | AgentControlState::Blocked
+    ) {
         worked.insert(observation.session_id.clone());
     }
     Settles {
@@ -248,7 +291,9 @@ pub(super) fn settle_legacy_turn(
     }
     let pool = pool.clone();
     tokio::spawn(async move {
-        if let Err(error) = ferryx_hub::supervisor::cutover::settle_legacy_turn(&pool, &session_id).await {
+        if let Err(error) =
+            ferryx_hub::supervisor::cutover::settle_legacy_turn(&pool, &session_id).await
+        {
             tracing::warn!(%error, session_id = %session_id, "a settled legacy turn was not cleared");
         }
     });
@@ -269,7 +314,10 @@ pub(super) async fn sweep_latest(
     mut settle_run: impl FnMut(&crate::agent_control::events::AgentObservation),
 ) {
     for latest in readings {
-        if matches!(latest.state, AgentControlState::Working | AgentControlState::Blocked) {
+        if matches!(
+            latest.state,
+            AgentControlState::Working | AgentControlState::Blocked
+        ) {
             worked.insert(latest.session_id.clone());
             continue;
         }
@@ -281,7 +329,9 @@ pub(super) async fn sweep_latest(
         if *converted.borrow() {
             continue;
         }
-        if let Err(error) = ferryx_hub::supervisor::cutover::settle_legacy_turn(pool, &latest.session_id).await {
+        if let Err(error) =
+            ferryx_hub::supervisor::cutover::settle_legacy_turn(pool, &latest.session_id).await
+        {
             tracing::warn!(%error, session_id = %latest.session_id, "a settled legacy turn was not cleared");
         }
     }
@@ -294,7 +344,11 @@ pub(super) fn state_run(
     runs: &mut std::collections::HashMap<String, (AgentControlState, Option<String>, u64)>,
     observation: &crate::agent_control::events::AgentObservation,
 ) -> u64 {
-    let current = (observation.state, observation.prompt_id.clone(), observation.sequence);
+    let current = (
+        observation.state,
+        observation.prompt_id.clone(),
+        observation.sequence,
+    );
     let entry = runs
         .entry(observation.session_id.clone())
         .or_insert_with(|| current.clone());
@@ -305,19 +359,36 @@ pub(super) fn state_run(
 }
 
 /// The pending prompt of an `agents.read` result as a card the owner notice can carry.
-pub(super) fn approval_card(session_id: &str, read: &Value) -> Option<ferryx_hub::sessions::watch::ApprovalCard> {
+pub(super) fn approval_card(
+    session_id: &str,
+    read: &Value,
+) -> Option<ferryx_hub::sessions::watch::ApprovalCard> {
     let pending = read.pointer("/session/pending")?;
     let prompt_id = pending.get("id").and_then(Value::as_str)?.to_owned();
-    let screen_revision = read.pointer("/session/screenRevision").and_then(Value::as_str)?.to_owned();
+    let screen_revision = read
+        .pointer("/session/screenRevision")
+        .and_then(Value::as_str)?
+        .to_owned();
     let options: Vec<String> = pending
         .get("options")
         .and_then(Value::as_array)?
         .iter()
-        .map(|option| option.get("label").and_then(Value::as_str).unwrap_or("").to_owned())
+        .map(|option| {
+            option
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        })
         .collect();
-    (!options.is_empty() && pending.get("multiSelect").and_then(Value::as_bool) != Some(true)).then(|| {
-        ferryx_hub::sessions::watch::ApprovalCard { session_id: session_id.to_owned(), prompt_id, screen_revision, options }
-    })
+    (!options.is_empty() && pending.get("multiSelect").and_then(Value::as_bool) != Some(true)).then(
+        || ferryx_hub::sessions::watch::ApprovalCard {
+            session_id: session_id.to_owned(),
+            prompt_id,
+            screen_revision,
+            options,
+        },
+    )
 }
 
 pub(super) fn last_screen_context(text: &str) -> Option<String> {
@@ -353,9 +424,18 @@ pub(super) async fn on_agent_event(
     let mut blocked_context = None;
     let mut approval = None;
     let mut name = None;
-    let wants_owner = observation.prompt_id.is_some() || matches!(observation.state, AgentControlState::Blocked);
+    let wants_owner =
+        observation.prompt_id.is_some() || matches!(observation.state, AgentControlState::Blocked);
     if wants_owner {
-        if let Ok(value) = control.execute(None, AgentOp::Read { session_id: session_id.clone() }).await {
+        if let Ok(value) = control
+            .execute(
+                None,
+                AgentOp::Read {
+                    session_id: session_id.clone(),
+                },
+            )
+            .await
+        {
             if let Some(agent) = value.pointer("/session/agent").and_then(Value::as_str) {
                 agents.insert(session_id.clone(), agent.to_owned());
             }

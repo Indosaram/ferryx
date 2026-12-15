@@ -125,7 +125,10 @@ pub fn run_tunnel_cli(args: &[String]) -> i32 {
 
 fn report_err(json_mode: bool, code: &str, message: &str, exit_code: i32) -> i32 {
     if json_mode {
-        println!("{}", json!({ "ok": false, "code": code, "message": message }));
+        println!(
+            "{}",
+            json!({ "ok": false, "code": code, "message": message })
+        );
     } else {
         eprintln!("ferryx-cli tunnel ({code}): {message}");
     }
@@ -137,8 +140,14 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
     let stream = match connect_daemon().await {
         Ok(s) => s,
         Err((val, code)) => {
-            let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or("daemon unavailable");
-            let err_code = val.get("code").and_then(|v| v.as_str()).unwrap_or("NOT_FOUND");
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("daemon unavailable");
+            let err_code = val
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("NOT_FOUND");
             return report_err(json_mode, err_code, msg, code);
         }
     };
@@ -151,7 +160,10 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
         Ok(DaemonResponse::PairedHostListOk { hosts }) => hosts,
         Ok(DaemonResponse::PairedHostError { error }) => {
             let (val, code) = map_service(&error);
-            let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or("host list failed");
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("host list failed");
             return report_err(json_mode, &error.code, msg, code);
         }
         Ok(other) => {
@@ -264,7 +276,10 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
     }
 
     if json_mode {
-        println!("{}", json!({ "ok": true, "hostId": host.host_id, "forwards": ready_rows }));
+        println!(
+            "{}",
+            json!({ "ok": true, "hostId": host.host_id, "forwards": ready_rows })
+        );
     } else {
         for row in &ready_rows {
             println!(
@@ -314,7 +329,8 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
                         return;
                     }
                     let mut daemon_stream = tokio::io::join(reader.into_inner(), write_half);
-                    let _ = tokio::io::copy_bidirectional(&mut client_tcp, &mut daemon_stream).await;
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut client_tcp, &mut daemon_stream).await;
                 });
             }
         }));

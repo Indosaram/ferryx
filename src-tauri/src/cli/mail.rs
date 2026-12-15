@@ -40,7 +40,11 @@ pub struct MailCliError {
 
 impl MailCliError {
     fn new(code: &str, message: impl Into<String>) -> Self {
-        Self { code: code.to_string(), message: message.into(), details: None }
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            details: None,
+        }
     }
 
     fn with_details(mut self, details: Value) -> Self {
@@ -69,10 +73,18 @@ impl MailCliError {
 /// The exit code for a structured error code.
 pub fn exit_code_for(code: &str) -> i32 {
     match code {
-        "INVALID_REQUEST" | "MAIL_INVALID_ARGUMENT" | "MAIL_UNKNOWN_METHOD" | "PARSE_ERROR" => EXIT_INVALID,
+        "INVALID_REQUEST" | "MAIL_INVALID_ARGUMENT" | "MAIL_UNKNOWN_METHOD" | "PARSE_ERROR" => {
+            EXIT_INVALID
+        }
         "NOT_FOUND" | "HOST_UNAVAILABLE" => EXIT_NOT_FOUND,
-        "ASSISTANT_EXCLUDED" | "MAIL_OWNER_ONLY" | "MAIL_LOCAL_ONLY" | "MAIL_REJECTED" | "UNSUPPORTED"
-        | "UNAUTHORIZED" | "FORBIDDEN" | "DAEMON_UPGRADE_REQUIRED" => EXIT_REFUSED,
+        "ASSISTANT_EXCLUDED"
+        | "MAIL_OWNER_ONLY"
+        | "MAIL_LOCAL_ONLY"
+        | "MAIL_REJECTED"
+        | "UNSUPPORTED"
+        | "UNAUTHORIZED"
+        | "FORBIDDEN"
+        | "DAEMON_UPGRADE_REQUIRED" => EXIT_REFUSED,
         _ => EXIT_OTHER,
     }
 }
@@ -92,7 +104,8 @@ pub fn sqlcipher_install_hint() -> &'static str {
 fn default_maho_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support/app.mahomail.mail"))
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Library/Application Support/app.mahomail.mail"))
     }
     #[cfg(target_os = "windows")]
     {
@@ -102,7 +115,9 @@ fn default_maho_dir() -> Option<PathBuf> {
     {
         std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+            })
             .map(|dir| dir.join("app.mahomail.mail"))
     }
 }
@@ -117,8 +132,10 @@ fn export_plain_copy(maho_dir: &Path) -> Result<PathBuf, MailCliError> {
     })?;
     let key = key.trim();
     if !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(MailCliError::new("INVALID_REQUEST", "maho_mail.db.key is not a hex key")
-            .with_details(json!({ "path": key_path.display().to_string() })));
+        return Err(
+            MailCliError::new("INVALID_REQUEST", "maho_mail.db.key is not a hex key")
+                .with_details(json!({ "path": key_path.display().to_string() })),
+        );
     }
     let staging = tempfile::Builder::new()
         .prefix("ferryx-maho-import-")
@@ -139,7 +156,11 @@ fn export_plain_copy(maho_dir: &Path) -> Result<PathBuf, MailCliError> {
             .stderr(std::process::Stdio::piped())
             .spawn()?;
         use std::io::Write;
-        child.stdin.take().expect("piped stdin").write_all(script.as_bytes())?;
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(script.as_bytes())?;
         child.wait_with_output()
     };
     let outcome = match run() {
@@ -169,19 +190,30 @@ fn daemon_call(request: DaemonRequest) -> Result<Value, MailCliError> {
     let reply = runtime.block_on(crate::daemon::DaemonClient::new().send_request(request));
     match reply {
         Ok(DaemonResponse::MailOk { value }) => Ok(value),
-        Ok(DaemonResponse::Error { message, code, details }) => Err(MailCliError {
+        Ok(DaemonResponse::Error {
+            message,
+            code,
+            details,
+        }) => Err(MailCliError {
             code: code.unwrap_or_else(|| "INTERNAL".to_string()),
             message,
             details,
         }),
         Ok(other) => Err(MailCliError::new("INTERNAL", "unexpected daemon response")
             .with_details(json!({ "response": format!("{other:?}") }))),
-        Err(error) => Err(MailCliError { code: error.code.to_string(), message: error.message, details: error.details }),
+        Err(error) => Err(MailCliError {
+            code: error.code.to_string(),
+            message: error.message,
+            details: error.details,
+        }),
     }
 }
 
 fn mail_call(method: &str, args: Value) -> Result<Value, MailCliError> {
-    daemon_call(DaemonRequest::Mail { method: method.to_string(), args })
+    daemon_call(DaemonRequest::Mail {
+        method: method.to_string(),
+        args,
+    })
 }
 
 fn run_import(maho_dir: &Path) -> Result<Value, MailCliError> {
@@ -191,7 +223,10 @@ fn run_import(maho_dir: &Path) -> Result<Value, MailCliError> {
     })?;
     let plain = export_plain_copy(maho_dir)?;
     let staging = plain.parent().map(Path::to_path_buf);
-    let reply = daemon_call(DaemonRequest::MailImportLegacy { plain_copy: plain.clone(), legacy_key });
+    let reply = daemon_call(DaemonRequest::MailImportLegacy {
+        plain_copy: plain.clone(),
+        legacy_key,
+    });
     // The daemon removes the copy; this removes the private directory around it either way.
     if let Some(dir) = staging {
         let _ = std::fs::remove_dir_all(dir);
@@ -219,32 +254,55 @@ fn take_number(args: &mut Vec<String>, name: &str) -> Result<Option<i64>, MailCl
                 .parse::<i64>()
                 .ok()
                 .filter(|n| *n >= 0)
-                .ok_or_else(|| MailCliError::usage(format!("{name} must be a non-negative integer")))
+                .ok_or_else(|| {
+                    MailCliError::usage(format!("{name} must be a non-negative integer"))
+                })
         })
         .transpose()
 }
 
 fn addresses(raw: &str) -> Vec<String> {
-    raw.split(',').map(str::trim).filter(|a| !a.is_empty()).map(str::to_owned).collect()
+    raw.split(',')
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn no_leftovers(args: &[String]) -> Result<(), MailCliError> {
     match args.first() {
         None => Ok(()),
-        Some(extra) => Err(MailCliError::usage(format!("unexpected argument `{extra}`"))),
+        Some(extra) => Err(MailCliError::usage(format!(
+            "unexpected argument `{extra}`"
+        ))),
     }
 }
 
 /// A parsed `ferryx-cli mail` command.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MailCommand {
-    List { limit: i64, offset: i64 },
-    Search { query: String, account: Option<String>, limit: i64 },
-    Read { email_id: String },
-    Send { request: Value },
+    List {
+        limit: i64,
+        offset: i64,
+    },
+    Search {
+        query: String,
+        account: Option<String>,
+        limit: i64,
+    },
+    Read {
+        email_id: String,
+    },
+    Send {
+        request: Value,
+    },
     Queue,
-    Cancel { id: String },
-    ImportMaho { from: Option<PathBuf> },
+    Cancel {
+        id: String,
+    },
+    ImportMaho {
+        from: Option<PathBuf>,
+    },
 }
 
 /// Parses `args` (the full argv). `read_body_file` reads `--body-file` (`-` is stdin).
@@ -262,41 +320,68 @@ pub fn parse_mail_cli(
             let limit = take_number(&mut rest, "--limit")?.unwrap_or(50);
             let offset = take_number(&mut rest, "--offset")?.unwrap_or(0);
             no_leftovers(&rest)?;
-            Ok(MailCommand::List { limit: limit.clamp(1, 200), offset })
+            Ok(MailCommand::List {
+                limit: limit.clamp(1, 200),
+                offset,
+            })
         }
         "search" => {
             let account = take_flag(&mut rest, "--account")?;
-            let limit = take_number(&mut rest, "--limit")?.unwrap_or(20).clamp(1, 200);
+            let limit = take_number(&mut rest, "--limit")?
+                .unwrap_or(20)
+                .clamp(1, 200);
             if rest.is_empty() {
                 return Err(MailCliError::usage("search needs a query"));
             }
-            Ok(MailCommand::Search { query: rest.join(" "), account, limit })
+            Ok(MailCommand::Search {
+                query: rest.join(" "),
+                account,
+                limit,
+            })
         }
         "read" => {
             if rest.len() != 1 || rest[0].starts_with('-') {
                 return Err(MailCliError::usage("read needs exactly one email id"));
             }
-            Ok(MailCommand::Read { email_id: rest.remove(0) })
+            Ok(MailCommand::Read {
+                email_id: rest.remove(0),
+            })
         }
         "send" => {
-            let account = take_flag(&mut rest, "--account")?.ok_or_else(|| MailCliError::usage("send needs --account"))?;
-            let to = addresses(&take_flag(&mut rest, "--to")?.ok_or_else(|| MailCliError::usage("send needs --to"))?);
+            let account = take_flag(&mut rest, "--account")?
+                .ok_or_else(|| MailCliError::usage("send needs --account"))?;
+            let to = addresses(
+                &take_flag(&mut rest, "--to")?
+                    .ok_or_else(|| MailCliError::usage("send needs --to"))?,
+            );
             if to.is_empty() {
                 return Err(MailCliError::usage("--to names no address"));
             }
-            let subject = take_flag(&mut rest, "--subject")?.ok_or_else(|| MailCliError::usage("send needs --subject"))?;
-            let cc = take_flag(&mut rest, "--cc")?.map(|raw| addresses(&raw)).filter(|list| !list.is_empty());
-            let bcc = take_flag(&mut rest, "--bcc")?.map(|raw| addresses(&raw)).filter(|list| !list.is_empty());
+            let subject = take_flag(&mut rest, "--subject")?
+                .ok_or_else(|| MailCliError::usage("send needs --subject"))?;
+            let cc = take_flag(&mut rest, "--cc")?
+                .map(|raw| addresses(&raw))
+                .filter(|list| !list.is_empty());
+            let bcc = take_flag(&mut rest, "--bcc")?
+                .map(|raw| addresses(&raw))
+                .filter(|list| !list.is_empty());
             let in_reply_to = take_flag(&mut rest, "--in-reply-to")?;
             let delay = take_number(&mut rest, "--delay")?;
-            let body = match (take_flag(&mut rest, "--body")?, take_flag(&mut rest, "--body-file")?) {
-                (Some(_), Some(_)) => return Err(MailCliError::usage("give --body or --body-file, not both")),
+            let body = match (
+                take_flag(&mut rest, "--body")?,
+                take_flag(&mut rest, "--body-file")?,
+            ) {
+                (Some(_), Some(_)) => {
+                    return Err(MailCliError::usage("give --body or --body-file, not both"))
+                }
                 (Some(body), None) => body,
                 (None, Some(path)) => read_body_file(&path).map_err(|error| {
                     MailCliError::new("INVALID_REQUEST", format!("--body-file {path}: {error}"))
                         .with_details(json!({ "path": path }))
                 })?,
-                (None, None) => return Err(MailCliError::usage("send needs --body or --body-file")),
+                (None, None) => {
+                    return Err(MailCliError::usage("send needs --body or --body-file"))
+                }
             };
             no_leftovers(&rest)?;
             let mut request = json!({
@@ -324,7 +409,9 @@ pub fn parse_mail_cli(
         }
         "cancel" => {
             if rest.len() != 1 || rest[0].starts_with('-') {
-                return Err(MailCliError::usage("cancel needs exactly one queued send id"));
+                return Err(MailCliError::usage(
+                    "cancel needs exactly one queued send id",
+                ));
             }
             Ok(MailCommand::Cancel { id: rest.remove(0) })
         }
@@ -333,7 +420,9 @@ pub fn parse_mail_cli(
             no_leftovers(&rest)?;
             Ok(MailCommand::ImportMaho { from })
         }
-        other => Err(MailCliError::usage(format!("unknown mail command `{other}`"))),
+        other => Err(MailCliError::usage(format!(
+            "unknown mail command `{other}`"
+        ))),
     }
 }
 
@@ -355,8 +444,13 @@ fn backend(command: &str, body: &Value) -> Result<Value, MailCliError> {
 fn run(command: MailCommand) -> Result<Value, MailCliError> {
     match command {
         MailCommand::List { limit, offset } => mail_call("AgentListInbox", json!([limit, offset])),
-        MailCommand::Search { query, account, limit } => {
-            let params = json!({ "query": query, "account_id": account, "limit": limit, "offset": 0 });
+        MailCommand::Search {
+            query,
+            account,
+            limit,
+        } => {
+            let params =
+                json!({ "query": query, "account_id": account, "limit": limit, "offset": 0 });
             mail_call("AgentSearchEmails", json!([params.to_string()]))
         }
         MailCommand::Read { email_id } => mail_call("AgentGetEmail", json!([email_id])),
@@ -400,23 +494,70 @@ mod tests {
 
     #[test]
     fn reads_parse_with_defaults_and_bounds() {
-        assert_eq!(parse(&["ferryx-cli", "mail", "list"]).unwrap(), MailCommand::List { limit: 50, offset: 0 });
         assert_eq!(
-            parse(&["ferryx-cli", "mail", "list", "--limit", "9999", "--offset", "5"]).unwrap(),
-            MailCommand::List { limit: 200, offset: 5 }
+            parse(&["ferryx-cli", "mail", "list"]).unwrap(),
+            MailCommand::List {
+                limit: 50,
+                offset: 0
+            }
         );
         assert_eq!(
-            parse(&["ferryx-cli", "mail", "search", "from:bob", "invoice", "--account", "a1"]).unwrap(),
-            MailCommand::Search { query: "from:bob invoice".into(), account: Some("a1".into()), limit: 20 }
+            parse(&[
+                "ferryx-cli",
+                "mail",
+                "list",
+                "--limit",
+                "9999",
+                "--offset",
+                "5"
+            ])
+            .unwrap(),
+            MailCommand::List {
+                limit: 200,
+                offset: 5
+            }
         );
-        assert_eq!(parse(&["ferryx-cli", "mail", "read", "e1"]).unwrap(), MailCommand::Read { email_id: "e1".into() });
+        assert_eq!(
+            parse(&[
+                "ferryx-cli",
+                "mail",
+                "search",
+                "from:bob",
+                "invoice",
+                "--account",
+                "a1"
+            ])
+            .unwrap(),
+            MailCommand::Search {
+                query: "from:bob invoice".into(),
+                account: Some("a1".into()),
+                limit: 20
+            }
+        );
+        assert_eq!(
+            parse(&["ferryx-cli", "mail", "read", "e1"]).unwrap(),
+            MailCommand::Read {
+                email_id: "e1".into()
+            }
+        );
     }
 
     #[test]
     fn send_builds_an_agent_request_and_never_shortens_the_window() {
         let MailCommand::Send { request } = parse(&[
-            "ferryx-cli", "mail", "send", "--account", "a1", "--to", "x@example.com, y@example.com",
-            "--subject", "Hi", "--body-file", "-", "--delay", "60",
+            "ferryx-cli",
+            "mail",
+            "send",
+            "--account",
+            "a1",
+            "--to",
+            "x@example.com, y@example.com",
+            "--subject",
+            "Hi",
+            "--body-file",
+            "-",
+            "--delay",
+            "60",
         ])
         .unwrap() else {
             panic!("not a send");
@@ -436,8 +577,32 @@ mod tests {
             &["ferryx-cli", "mail", "read"],
             &["ferryx-cli", "mail", "search"],
             &["ferryx-cli", "mail", "list", "--limit", "-1"],
-            &["ferryx-cli", "mail", "send", "--account", "a1", "--to", "x@y", "--subject", "s"],
-            &["ferryx-cli", "mail", "send", "--account", "a1", "--to", "x@y", "--subject", "s", "--body", "b", "--body-file", "f"],
+            &[
+                "ferryx-cli",
+                "mail",
+                "send",
+                "--account",
+                "a1",
+                "--to",
+                "x@y",
+                "--subject",
+                "s",
+            ],
+            &[
+                "ferryx-cli",
+                "mail",
+                "send",
+                "--account",
+                "a1",
+                "--to",
+                "x@y",
+                "--subject",
+                "s",
+                "--body",
+                "b",
+                "--body-file",
+                "f",
+            ],
         ];
         for words in cases {
             let error = parse(words).unwrap_err();
@@ -458,7 +623,13 @@ mod tests {
         assert_eq!(exit_code_for("MAIL_OWNER_ONLY"), EXIT_REFUSED);
         assert_eq!(exit_code_for("UNSUPPORTED"), EXIT_REFUSED);
         assert_eq!(exit_code_for("MAIL_FAILED"), EXIT_OTHER);
-        let codes = [EXIT_OK, EXIT_INVALID, EXIT_NOT_FOUND, EXIT_REFUSED, EXIT_OTHER];
+        let codes = [
+            EXIT_OK,
+            EXIT_INVALID,
+            EXIT_NOT_FOUND,
+            EXIT_REFUSED,
+            EXIT_OTHER,
+        ];
         assert!(codes.windows(2).all(|pair| pair[0] < pair[1]));
     }
 

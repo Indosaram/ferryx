@@ -27,8 +27,9 @@ pub struct SecuritySettings {
 fn settings_path(dir: Option<&Path>) -> Option<PathBuf> {
     match dir {
         Some(dir) => Some(dir.join(SECURITY_SETTINGS_FILE)),
-        None => crate::remote::auth::canonical_remote_dir()
-            .map(|dir| dir.join(SECURITY_SETTINGS_FILE)),
+        None => {
+            crate::remote::auth::canonical_remote_dir().map(|dir| dir.join(SECURITY_SETTINGS_FILE))
+        }
     }
 }
 

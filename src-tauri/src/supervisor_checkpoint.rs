@@ -70,7 +70,8 @@ pub fn supervisor_conversation_provider() -> Option<ferryx_hub::checkpoint::Prov
     let adapter = crate::agent_detect::provider_adapter(SUPERVISOR_CONVERSATION_PROVIDER)?;
     Some(ferryx_hub::checkpoint::ProviderCoordinates {
         id: adapter.id.clone(),
-        rollback_conversation: adapter.supports(crate::agent_detect::ProviderCapability::RollbackConversation),
+        rollback_conversation: adapter
+            .supports(crate::agent_detect::ProviderCapability::RollbackConversation),
     })
 }
 
@@ -81,11 +82,17 @@ pub fn checkpoint_dir() -> Option<PathBuf> {
 
 /// The checkpoint id of an archive: lowercase sha256 hex of its bytes.
 pub fn checkpoint_id_of(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn valid_id(id: &str) -> bool {
-    id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// One stored checkpoint; `at` is when this machine stored it (unix seconds). `pulled` marks
@@ -167,16 +174,26 @@ impl CheckpointStore {
     }
 
     pub fn newest(&self) -> Option<StoredCheckpoint> {
-        self.index().into_iter().find(|entry| self.path_of(&entry.id).exists())
+        self.index()
+            .into_iter()
+            .find(|entry| self.path_of(&entry.id).exists())
     }
 
     pub fn find(&self, id: &str) -> Option<StoredCheckpoint> {
-        self.index().into_iter().find(|entry| entry.id == id && self.path_of(id).exists())
+        self.index()
+            .into_iter()
+            .find(|entry| entry.id == id && self.path_of(id).exists())
     }
 
     /// Stores `bytes` as checkpoint `id` (refused unless `id` is their sha256), records it as
     /// the newest at `at` and deletes all but the newest [`KEEP_NEWEST`].
-    pub fn save(&self, id: &str, bytes: &[u8], at: u64, pulled: bool) -> std::io::Result<StoredCheckpoint> {
+    pub fn save(
+        &self,
+        id: &str,
+        bytes: &[u8],
+        at: u64,
+        pulled: bool,
+    ) -> std::io::Result<StoredCheckpoint> {
         if !valid_id(id) || checkpoint_id_of(bytes) != id {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -191,7 +208,9 @@ impl CheckpointStore {
         }
         let path = self.path_of(id);
         if !path.exists() {
-            let tmp = self.dir.join(format!(".{id}.{}.partial", uuid::Uuid::new_v4().simple()));
+            let tmp = self
+                .dir
+                .join(format!(".{id}.{}.partial", uuid::Uuid::new_v4().simple()));
             ferryx_hub::checkpoint_import::write_private_file(&tmp, bytes)?;
             if let Err(error) = std::fs::rename(&tmp, &path) {
                 if let Err(remove) = std::fs::remove_file(&tmp) {
@@ -200,10 +219,18 @@ impl CheckpointStore {
                 return Err(error);
             }
         }
-        let entry = StoredCheckpoint { id: id.to_owned(), at, pulled };
+        let entry = StoredCheckpoint {
+            id: id.to_owned(),
+            at,
+            pulled,
+        };
         let read = self.read_index();
         let corrupt = read.is_none();
-        let mut index: Vec<StoredCheckpoint> = read.unwrap_or_default().into_iter().filter(|e| e.id != id).collect();
+        let mut index: Vec<StoredCheckpoint> = read
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.id != id)
+            .collect();
         index.insert(0, entry.clone());
         for old in index.split_off(KEEP_NEWEST.min(index.len())) {
             self.remove_archive(&old.id);
@@ -235,12 +262,21 @@ pub enum PromotionBlock {
     /// `hub_stopped` is set here: the owner stopped the hub, so it never promotes itself.
     HubStopped,
     /// The lease records a checkpoint and this machine has none.
-    CheckpointMissing { expected: Option<String> },
+    CheckpointMissing {
+        expected: Option<String>,
+    },
     /// This machine's newest checkpoint is not the one the lease records.
-    CheckpointStale { have: String, expected: Option<String> },
+    CheckpointStale {
+        have: String,
+        expected: Option<String>,
+    },
     /// The holder's lease is still live (or in grace).
-    HolderLive { holder: Option<String> },
-    Refused { code: String },
+    HolderLive {
+        holder: Option<String>,
+    },
+    Refused {
+        code: String,
+    },
 }
 
 impl PromotionBlock {
@@ -259,7 +295,9 @@ impl std::fmt::Display for PromotionBlock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let none = || "none".to_owned();
         match self {
-            Self::HubStopped => f.write_str("the hub is stopped on this machine, so it does not take over"),
+            Self::HubStopped => {
+                f.write_str("the hub is stopped on this machine, so it does not take over")
+            }
             Self::CheckpointMissing { expected } => write!(
                 f,
                 "this machine has no checkpoint; the lease records {}",
@@ -271,7 +309,11 @@ impl std::fmt::Display for PromotionBlock {
                 expected.clone().unwrap_or_else(none)
             ),
             Self::HolderLive { holder } => {
-                write!(f, "{} still holds the supervisor lease", holder.clone().unwrap_or_else(|| "another machine".into()))
+                write!(
+                    f,
+                    "{} still holds the supervisor lease",
+                    holder.clone().unwrap_or_else(|| "another machine".into())
+                )
             }
             Self::Refused { code } => write!(f, "the relay refused the takeover ({code})"),
         }
@@ -279,7 +321,11 @@ impl std::fmt::Display for PromotionBlock {
 }
 
 /// The block reason for the given inputs; `None` when nothing blocks a promotion.
-pub fn block_reason_for(hub_stopped: bool, local: Option<&str>, refusal: Option<&LeaseRefusal>) -> Option<PromotionBlock> {
+pub fn block_reason_for(
+    hub_stopped: bool,
+    local: Option<&str>,
+    refusal: Option<&LeaseRefusal>,
+) -> Option<PromotionBlock> {
     if hub_stopped {
         return Some(PromotionBlock::HubStopped);
     }
@@ -288,12 +334,20 @@ pub fn block_reason_for(hub_stopped: bool, local: Option<&str>, refusal: Option<
     Some(match refusal.code.as_str() {
         LEASE_CHECKPOINT_MISMATCH => match local {
             None => PromotionBlock::CheckpointMissing { expected },
-            Some(have) => PromotionBlock::CheckpointStale { have: have.to_owned(), expected },
+            Some(have) => PromotionBlock::CheckpointStale {
+                have: have.to_owned(),
+                expected,
+            },
         },
         "LEASE_HELD" => PromotionBlock::HolderLive {
-            holder: refusal.holder_label.clone().or_else(|| refusal.holder_machine_id.clone()),
+            holder: refusal
+                .holder_label
+                .clone()
+                .or_else(|| refusal.holder_machine_id.clone()),
         },
-        code => PromotionBlock::Refused { code: code.to_owned() },
+        code => PromotionBlock::Refused {
+            code: code.to_owned(),
+        },
     })
 }
 
@@ -376,7 +430,10 @@ impl CheckpointState {
     /// The published checkpoint the relay has not acknowledged yet (sent with a renew).
     pub fn unreported(&self) -> Option<String> {
         let inner = self.inner.lock();
-        inner.published.clone().filter(|id| inner.reported.as_deref() != Some(id.as_str()))
+        inner
+            .published
+            .clone()
+            .filter(|id| inner.reported.as_deref() != Some(id.as_str()))
     }
 
     /// The newest checkpoint this holder published (sent with its release).
@@ -406,15 +463,23 @@ impl CheckpointState {
         let local = inner.local.as_ref().map(|local| local.id.clone());
         let refusal = match (ack.outcome, Reservation::from_wire(ack)) {
             (SupervisorLeaseOutcome::Refused, _) => refusal_of(ack),
-            (SupervisorLeaseOutcome::Released, Reservation::Live { target, target_label }) if target != machine_id => {
-                Some(LeaseRefusal {
-                    code: LEASE_RESERVED.to_owned(),
-                    expected_checkpoint: ack.checkpoint_id.clone(),
-                    holder_machine_id: Some(target),
-                    holder_label: target_label,
-                })
+            (
+                SupervisorLeaseOutcome::Released,
+                Reservation::Live {
+                    target,
+                    target_label,
+                },
+            ) if target != machine_id => Some(LeaseRefusal {
+                code: LEASE_RESERVED.to_owned(),
+                expected_checkpoint: ack.checkpoint_id.clone(),
+                holder_machine_id: Some(target),
+                holder_label: target_label,
+            }),
+            (SupervisorLeaseOutcome::Released, _)
+                if ack.holder_machine_id.as_deref() == Some(machine_id) =>
+            {
+                None
             }
-            (SupervisorLeaseOutcome::Released, _) if ack.holder_machine_id.as_deref() == Some(machine_id) => None,
             (SupervisorLeaseOutcome::Released, _) => match ack.checkpoint_id.as_deref() {
                 Some(expected) if Some(expected) != local.as_deref() => Some(LeaseRefusal {
                     code: LEASE_CHECKPOINT_MISMATCH.to_owned(),
@@ -444,7 +509,10 @@ impl CheckpointState {
         let mut inner = self.inner.lock();
         inner.refusal = None;
         let Some(checkpoint) = checkpoint else { return };
-        let have = inner.local.as_ref().is_some_and(|local| local.id == checkpoint && local.pulled);
+        let have = inner
+            .local
+            .as_ref()
+            .is_some_and(|local| local.id == checkpoint && local.pulled);
         if !was_holder && have && inner.staged.as_deref() != Some(checkpoint) {
             inner.pending_import = Some(checkpoint.to_owned());
         }
@@ -484,7 +552,10 @@ impl CheckpointState {
 /// The refusal an acquire ack carries, `None` for any other outcome.
 pub fn refusal_of(ack: &SupervisorLeaseAck) -> Option<LeaseRefusal> {
     (ack.outcome == SupervisorLeaseOutcome::Refused).then(|| LeaseRefusal {
-        code: ack.reason_code.clone().unwrap_or_else(|| "LEASE_REFUSED".to_owned()),
+        code: ack
+            .reason_code
+            .clone()
+            .unwrap_or_else(|| "LEASE_REFUSED".to_owned()),
         expected_checkpoint: ack.checkpoint_id.clone(),
         holder_machine_id: ack.holder_machine_id.clone(),
         holder_label: ack.holder_label.clone(),
@@ -508,17 +579,35 @@ pub const HOLDER_UNREACHABLE: &str = "HOLDER_UNREACHABLE";
 
 impl MoveError {
     pub fn new(status: u16, code: &str, message: impl Into<String>) -> Self {
-        Self { status, code: code.to_owned(), message: message.into(), details: Box::default() }
+        Self {
+            status,
+            code: code.to_owned(),
+            message: message.into(),
+            details: Box::default(),
+        }
     }
 
     fn standby(holder_machine_id: Option<String>, holder_label: Option<String>) -> Self {
-        let mut error = Self::new(409, SUPERVISOR_STANDBY, "another machine runs the supervisor");
-        error.details.insert("holderMachineId".into(), serde_json::json!(holder_machine_id));
-        error.details.insert("holderLabel".into(), serde_json::json!(holder_label));
+        let mut error = Self::new(
+            409,
+            SUPERVISOR_STANDBY,
+            "another machine runs the supervisor",
+        );
+        error.details.insert(
+            "holderMachineId".into(),
+            serde_json::json!(holder_machine_id),
+        );
+        error
+            .details
+            .insert("holderLabel".into(), serde_json::json!(holder_label));
         error
     }
 
-    fn force_required(holder_label: Option<String>, holder: &str, checkpoint_at: Option<u64>) -> Self {
+    fn force_required(
+        holder_label: Option<String>,
+        holder: &str,
+        checkpoint_at: Option<u64>,
+    ) -> Self {
         let since = checkpoint_at.map_or_else(|| "the last sync".to_owned(), |at| at.to_string());
         let mut error = Self::new(
             409,
@@ -528,8 +617,12 @@ impl MoveError {
                 holder_label.as_deref().unwrap_or(holder)
             ),
         );
-        error.details.insert("holderLabel".into(), serde_json::json!(holder_label));
-        error.details.insert("checkpointAt".into(), serde_json::json!(checkpoint_at));
+        error
+            .details
+            .insert("holderLabel".into(), serde_json::json!(holder_label));
+        error
+            .details
+            .insert("checkpointAt".into(), serde_json::json!(checkpoint_at));
         error
     }
 }
@@ -607,7 +700,11 @@ async fn acquire_or_discard(
     let refusal = state.inner.lock().refusal.clone();
     Err(match refusal {
         Some(refusal) => MoveError::standby(refusal.holder_machine_id, refusal.holder_label),
-        None => MoveError::new(503, "SUPERVISOR_UNAVAILABLE", "the relay did not grant the supervisor lease"),
+        None => MoveError::new(
+            503,
+            "SUPERVISOR_UNAVAILABLE",
+            "the relay did not grant the supervisor lease",
+        ),
     })
 }
 
@@ -641,7 +738,11 @@ pub async fn move_here(
 ) -> Result<bool, MoveError> {
     let me = lease.machine_id();
     let Some(ack) = lease.query().await else {
-        return Err(MoveError::new(503, "SUPERVISOR_UNAVAILABLE", "the relay cannot be asked for the supervisor lease"));
+        return Err(MoveError::new(
+            503,
+            "SUPERVISOR_UNAVAILABLE",
+            "the relay cannot be asked for the supervisor lease",
+        ));
     };
     let holder = ack.holder_machine_id.clone().unwrap_or_default();
     match ack.outcome {
@@ -655,14 +756,32 @@ pub async fn move_here(
                     error
                 }
             };
-            let current = holder_checkpoint(peer, store, state, &holder, ack.checkpoint_id.as_deref(), now)
-                .await
-                .map_err(unreachable)?;
+            let current = holder_checkpoint(
+                peer,
+                store,
+                state,
+                &holder,
+                ack.checkpoint_id.as_deref(),
+                now,
+            )
+            .await
+            .map_err(unreachable)?;
             if let Some(current) = current {
                 importer.preflight(&store.path_of(&current)).await?;
             }
             let final_checkpoint = peer.release_to(&holder, &me).await.map_err(unreachable)?;
-            match take_released(lease, peer, importer, store, state, &holder, final_checkpoint.as_deref(), now).await {
+            match take_released(
+                lease,
+                peer,
+                importer,
+                store,
+                state,
+                &holder,
+                final_checkpoint.as_deref(),
+                now,
+            )
+            .await
+            {
                 Ok(moved) => Ok(moved),
                 Err(mut error) => {
                     let handed_back = lease.hand_back(&holder, final_checkpoint.as_deref()).await;
@@ -671,7 +790,9 @@ pub async fn move_here(
                     } else {
                         tracing::error!(code = %error.code, "supervisor move failed after the release and the lease could not be handed back to {holder}");
                     }
-                    error.details.insert("handedBack".into(), serde_json::json!(handed_back));
+                    error
+                        .details
+                        .insert("handedBack".into(), serde_json::json!(handed_back));
                     Err(error)
                 }
             }
@@ -680,7 +801,9 @@ pub async fn move_here(
             let mut local = state.local();
             if let Some(recorded) = ack.checkpoint_id.as_deref() {
                 if local.as_ref().is_none_or(|local| local.id != recorded) {
-                    if let Some(pulled) = pull_recorded(peer, store, &holder, &me, recorded, now).await {
+                    if let Some(pulled) =
+                        pull_recorded(peer, store, &holder, &me, recorded, now).await
+                    {
                         state.set_local(Some(pulled.clone()));
                         local = Some(pulled);
                     }
@@ -693,21 +816,33 @@ pub async fn move_here(
             };
             if !matching {
                 if !force {
-                    return Err(MoveError::force_required(ack.holder_label, &holder, local.map(|l| l.at)));
+                    return Err(MoveError::force_required(
+                        ack.holder_label,
+                        &holder,
+                        local.map(|l| l.at),
+                    ));
                 }
                 // The forced takeover continues from this machine's newest pulled checkpoint
                 // (what the confirm said is kept). Its import runs todo 7's identity check, so
                 // a hub holding its own different supervisor is refused before the lease moves.
                 let mut imported = false;
                 if let Some(local) = local.as_ref().filter(|local| local.pulled) {
-                    imported = import_local(importer, store, state, &local.id, ImportKind::Restore).await?;
+                    imported = import_local(importer, store, state, &local.id, ImportKind::Restore)
+                        .await?;
                 }
                 return acquire_or_discard(lease, importer, state, imported, true).await;
             }
             // A move's release recorded the holder's newest state: a hand-off. Any other free
             // lease may be a lapsed holder's last report, older than what it ran on: a restore.
-            let moved = ack.released.as_ref().is_some_and(|released| released.reserved_for.is_some());
-            let kind = if moved { ImportKind::Handoff } else { ImportKind::Restore };
+            let moved = ack
+                .released
+                .as_ref()
+                .is_some_and(|released| released.reserved_for.is_some());
+            let kind = if moved {
+                ImportKind::Handoff
+            } else {
+                ImportKind::Restore
+            };
             let mut imported = false;
             if let (Some(id), Some(local)) = (&ack.checkpoint_id, &local) {
                 if local.pulled {
@@ -732,7 +867,10 @@ async fn holder_checkpoint(
 ) -> Result<Option<String>, MoveError> {
     if let Some(recorded) = recorded {
         let (lookup, wanted) = (store.clone(), recorded.to_owned());
-        if tokio::task::spawn_blocking(move || lookup.find(&wanted).is_some()).await.unwrap_or(false) {
+        if tokio::task::spawn_blocking(move || lookup.find(&wanted).is_some())
+            .await
+            .unwrap_or(false)
+        {
             return Ok(Some(recorded.to_owned()));
         }
     }
@@ -762,10 +900,17 @@ async fn take_released(
     let mut imported = false;
     if let Some(id) = final_checkpoint {
         let (lookup, wanted) = (store.clone(), id.to_owned());
-        if tokio::task::spawn_blocking(move || lookup.find(&wanted).is_none()).await.unwrap_or(true) {
+        if tokio::task::spawn_blocking(move || lookup.find(&wanted).is_none())
+            .await
+            .unwrap_or(true)
+        {
             let (served, bytes) = peer.fetch(holder).await?;
             if served != id {
-                return Err(MoveError::new(502, "CHECKPOINT_MISMATCH", "the holder served another checkpoint"));
+                return Err(MoveError::new(
+                    502,
+                    "CHECKPOINT_MISMATCH",
+                    "the holder served another checkpoint",
+                ));
             }
             let saved = save_blocking(store, id, bytes, now).await?;
             state.set_local(Some(saved));

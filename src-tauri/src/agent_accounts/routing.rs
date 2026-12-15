@@ -75,7 +75,11 @@ fn pct_weight(remaining_pct: f64) -> u32 {
 /// Every other state weighs [`NEUTRAL_WEIGHT`], capped by its last good numbers but never 0:
 /// an old or missing reading is not evidence of exhaustion.
 pub fn account_weight(profile: &AgentAccountProfile, now_ms: u64) -> u32 {
-    let Some(snapshot) = profile.last_quota.as_ref().map(|snapshot| snapshot.effective(now_ms, profile.provider.probe_cadence_ms())) else {
+    let Some(snapshot) = profile
+        .last_quota
+        .as_ref()
+        .map(|snapshot| snapshot.effective(now_ms, profile.provider.probe_cadence_ms()))
+    else {
         return NEUTRAL_WEIGHT;
     };
     let headroom = snapshot.five_hour_remaining_pct.map(pct_weight);
@@ -131,28 +135,48 @@ pub fn select_automatic_account(
         if !seen.insert(id.as_str()) {
             continue;
         }
-        let Some(profile) = profiles.iter().find(|profile| profile.id == *id && profile.provider == provider && profile.enabled) else {
+        let Some(profile) = profiles
+            .iter()
+            .find(|profile| profile.id == *id && profile.provider == provider && profile.enabled)
+        else {
             continue;
         };
-        authorize_account_switch(provider.as_str(), &profile.id, owner_chain, false).map_err(AccountRouteError::Refused)?;
+        authorize_account_switch(provider.as_str(), &profile.id, owner_chain, false)
+            .map_err(AccountRouteError::Refused)?;
         candidates.push(profile);
     }
     if candidates.is_empty() {
         return Ok(None);
     }
-    let open: Vec<_> = candidates.into_iter().filter(|profile| !profile.is_quota_blocked(now_ms)).collect();
+    let open: Vec<_> = candidates
+        .into_iter()
+        .filter(|profile| !profile.is_quota_blocked(now_ms))
+        .collect();
     if open.is_empty() {
         return Err(AccountRouteError::AllChainAccountsBlocked);
     }
-    let mut weighted: Vec<(&AgentAccountProfile, u32)> = open.iter().map(|profile| (*profile, account_weight(profile, now_ms))).collect();
+    let mut weighted: Vec<(&AgentAccountProfile, u32)> = open
+        .iter()
+        .map(|profile| (*profile, account_weight(profile, now_ms)))
+        .collect();
     if weighted.iter().all(|(_, weight)| *weight == 0) {
         weighted.iter_mut().for_each(|(_, weight)| *weight = 1);
     } else {
         weighted.retain(|(_, weight)| *weight > 0);
     }
-    let rounds = weighted.iter().map(|(_, weight)| *weight).max().unwrap_or(1);
+    let rounds = weighted
+        .iter()
+        .map(|(_, weight)| *weight)
+        .max()
+        .unwrap_or(1);
     let schedule: Vec<usize> = (0..rounds)
-        .flat_map(|round| weighted.iter().enumerate().filter(move |(_, (_, weight))| *weight > round).map(|(index, _)| index))
+        .flat_map(|round| {
+            weighted
+                .iter()
+                .enumerate()
+                .filter(move |(_, (_, weight))| *weight > round)
+                .map(|(index, _)| index)
+        })
         .collect();
     let position = usize::try_from(cursor % schedule.len() as u64).unwrap_or(0);
     let (profile, weight) = weighted[schedule[position]];
@@ -175,11 +199,20 @@ pub fn authorize_account_selection(
     account_id: &str,
     is_manual_human_launch: bool,
 ) -> Result<(), AccountRouteError> {
-    let profile = profiles.iter().find(|profile| profile.id == account_id).ok_or(AccountRouteError::UnknownAccount)?;
+    let profile = profiles
+        .iter()
+        .find(|profile| profile.id == account_id)
+        .ok_or(AccountRouteError::UnknownAccount)?;
     if profile.provider != provider {
         return Err(AccountRouteError::ProviderMismatch);
     }
-    authorize_account_switch(provider.as_str(), account_id, owner_chain, is_manual_human_launch).map_err(AccountRouteError::Refused)
+    authorize_account_switch(
+        provider.as_str(),
+        account_id,
+        owner_chain,
+        is_manual_human_launch,
+    )
+    .map_err(AccountRouteError::Refused)
 }
 
 #[cfg(test)]
@@ -203,7 +236,12 @@ mod tests {
         }
     }
 
-    fn fresh(id: &str, five_hour: f64, weekly: Option<f64>, weekly_reset: Option<u64>) -> AgentAccountProfile {
+    fn fresh(
+        id: &str,
+        five_hour: f64,
+        weekly: Option<f64>,
+        weekly_reset: Option<u64>,
+    ) -> AgentAccountProfile {
         AgentAccountProfile {
             last_quota: Some(QuotaSnapshot {
                 five_hour_remaining_pct: Some(five_hour),
@@ -225,7 +263,15 @@ mod tests {
         let mut cursor = 0;
         (0..count)
             .map(|_| {
-                let selected = select_automatic_account(AccountProvider::Codex, profiles, owner_chain, cursor, NOW).unwrap().unwrap();
+                let selected = select_automatic_account(
+                    AccountProvider::Codex,
+                    profiles,
+                    owner_chain,
+                    cursor,
+                    NOW,
+                )
+                .unwrap()
+                .unwrap();
                 assert_eq!(selected.next_cursor, cursor + 1);
                 cursor = selected.next_cursor;
                 selected.account_id
@@ -236,35 +282,80 @@ mod tests {
     #[test]
     fn an_empty_chain_selects_nothing() {
         let profiles = vec![fresh("a", 100.0, None, None)];
-        assert_eq!(select_automatic_account(AccountProvider::Codex, &profiles, &[], 0, NOW), Ok(None));
+        assert_eq!(
+            select_automatic_account(AccountProvider::Codex, &profiles, &[], 0, NOW),
+            Ok(None)
+        );
     }
 
     #[test]
     fn a_chain_without_usable_profiles_selects_nothing() {
-        let disabled = AgentAccountProfile { enabled: false, ..fresh("a", 100.0, None, None) };
+        let disabled = AgentAccountProfile {
+            enabled: false,
+            ..fresh("a", 100.0, None, None)
+        };
         let claude = profile("c", AccountProvider::Claude);
-        assert_eq!(select_automatic_account(AccountProvider::Codex, &[disabled, claude], &chain(&["a", "c", "missing"]), 0, NOW), Ok(None));
+        assert_eq!(
+            select_automatic_account(
+                AccountProvider::Codex,
+                &[disabled, claude],
+                &chain(&["a", "c", "missing"]),
+                0,
+                NOW
+            ),
+            Ok(None)
+        );
     }
 
     #[test]
     fn an_out_of_chain_automatic_request_is_refused_and_manual_is_not() {
-        let blocked = AgentAccountProfile { quota_blocked_until_ms: Some(NOW + 1), ..fresh("b", 0.0, None, None) };
+        let blocked = AgentAccountProfile {
+            quota_blocked_until_ms: Some(NOW + 1),
+            ..fresh("b", 0.0, None, None)
+        };
         let profiles = vec![fresh("a", 100.0, None, None), blocked];
         let owner_chain = chain(&["a"]);
         assert_eq!(
-            authorize_account_selection(AccountProvider::Codex, &profiles, &owner_chain, "b", false),
+            authorize_account_selection(
+                AccountProvider::Codex,
+                &profiles,
+                &owner_chain,
+                "b",
+                false
+            ),
             Err(AccountRouteError::Refused(Refusal::AccountSwitch))
         );
         assert_eq!(
             authorize_account_selection(AccountProvider::Codex, &profiles, &[], "b", false),
             Err(AccountRouteError::Refused(Refusal::AccountSwitch))
         );
-        assert_eq!(authorize_account_selection(AccountProvider::Codex, &profiles, &owner_chain, "a", false), Ok(()));
-        // Manual launches are never refused, even outside the chain and while quota-blocked.
-        assert_eq!(authorize_account_selection(AccountProvider::Codex, &profiles, &owner_chain, "b", true), Ok(()));
-        assert_eq!(authorize_account_selection(AccountProvider::Codex, &profiles, &[], "b", true), Ok(()));
         assert_eq!(
-            authorize_account_selection(AccountProvider::Claude, &profiles, &owner_chain, "a", true),
+            authorize_account_selection(
+                AccountProvider::Codex,
+                &profiles,
+                &owner_chain,
+                "a",
+                false
+            ),
+            Ok(())
+        );
+        // Manual launches are never refused, even outside the chain and while quota-blocked.
+        assert_eq!(
+            authorize_account_selection(AccountProvider::Codex, &profiles, &owner_chain, "b", true),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_account_selection(AccountProvider::Codex, &profiles, &[], "b", true),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_account_selection(
+                AccountProvider::Claude,
+                &profiles,
+                &owner_chain,
+                "a",
+                true
+            ),
             Err(AccountRouteError::ProviderMismatch)
         );
     }
@@ -285,7 +376,12 @@ mod tests {
         let soon = NOW + WEEKLY_URGENCY_WINDOW_MS / 2;
         let boosted = fresh("a", 30.0, Some(60.0), Some(soon));
         assert_eq!(account_weight(&boosted, NOW), 3 + WEEKLY_URGENCY_BOOST);
-        let later = fresh("a", 30.0, Some(60.0), Some(NOW + 3 * WEEKLY_URGENCY_WINDOW_MS));
+        let later = fresh(
+            "a",
+            30.0,
+            Some(60.0),
+            Some(NOW + 3 * WEEKLY_URGENCY_WINDOW_MS),
+        );
         assert_eq!(account_weight(&later, NOW), 3);
         let reserve = fresh("a", 90.0, Some(5.0), None);
         assert_eq!(account_weight(&reserve, NOW), 1);
@@ -302,18 +398,27 @@ mod tests {
         let zero = fresh("z", 0.0, None, None);
         assert_eq!(account_weight(&zero, NOW), 0);
         let stale_zero = AgentAccountProfile {
-            last_quota: zero.last_quota.clone().map(|snapshot| QuotaSnapshot { sampled_at_ms: NOW - 4 * 300_000, ..snapshot }),
+            last_quota: zero.last_quota.clone().map(|snapshot| QuotaSnapshot {
+                sampled_at_ms: NOW - 4 * 300_000,
+                ..snapshot
+            }),
             ..zero.clone()
         };
         assert_eq!(account_weight(&stale_zero, NOW), 1);
         let stale_full = fresh("s", 100.0, None, None);
         let stale_full = AgentAccountProfile {
-            last_quota: stale_full.last_quota.map(|snapshot| QuotaSnapshot { sampled_at_ms: NOW - 4 * 300_000, ..snapshot }),
+            last_quota: stale_full.last_quota.map(|snapshot| QuotaSnapshot {
+                sampled_at_ms: NOW - 4 * 300_000,
+                ..snapshot
+            }),
             ..stale_full
         };
         assert_eq!(account_weight(&stale_full, NOW), NEUTRAL_WEIGHT);
         let disabled = AgentAccountProfile {
-            last_quota: Some(QuotaSnapshot::without_numbers(QuotaStatus::ProbeDisabled, NOW)),
+            last_quota: Some(QuotaSnapshot::without_numbers(
+                QuotaStatus::ProbeDisabled,
+                NOW,
+            )),
             ..profile("d", AccountProvider::Codex)
         };
         assert_eq!(account_weight(&disabled, NOW), NEUTRAL_WEIGHT);
@@ -325,21 +430,46 @@ mod tests {
 
     #[test]
     fn quota_blocked_accounts_are_skipped_until_all_are_blocked() {
-        let blocked = |id: &str| AgentAccountProfile { quota_blocked_until_ms: Some(NOW + 1), ..fresh(id, 100.0, None, None) };
+        let blocked = |id: &str| AgentAccountProfile {
+            quota_blocked_until_ms: Some(NOW + 1),
+            ..fresh(id, 100.0, None, None)
+        };
         let profiles = vec![blocked("a"), fresh("b", 10.0, None, None)];
-        assert!(picks(&profiles, &chain(&["a", "b"]), 3).iter().all(|id| id == "b"));
+        assert!(picks(&profiles, &chain(&["a", "b"]), 3)
+            .iter()
+            .all(|id| id == "b"));
         assert_eq!(
-            select_automatic_account(AccountProvider::Codex, &[blocked("a"), blocked("b")], &chain(&["a", "b"]), 0, NOW),
+            select_automatic_account(
+                AccountProvider::Codex,
+                &[blocked("a"), blocked("b")],
+                &chain(&["a", "b"]),
+                0,
+                NOW
+            ),
             Err(AccountRouteError::AllChainAccountsBlocked)
         );
         // An expired block no longer counts.
-        let expired = AgentAccountProfile { quota_blocked_until_ms: Some(NOW), ..fresh("a", 100.0, None, None) };
-        assert!(select_automatic_account(AccountProvider::Codex, &[expired], &chain(&["a"]), 0, NOW).unwrap().is_some());
+        let expired = AgentAccountProfile {
+            quota_blocked_until_ms: Some(NOW),
+            ..fresh("a", 100.0, None, None)
+        };
+        assert!(select_automatic_account(
+            AccountProvider::Codex,
+            &[expired],
+            &chain(&["a"]),
+            0,
+            NOW
+        )
+        .unwrap()
+        .is_some());
     }
 
     #[test]
     fn all_exhausted_accounts_share_the_lowest_weight() {
         let profiles = vec![fresh("a", 0.0, None, None), fresh("b", 0.0, None, None)];
-        assert_eq!(picks(&profiles, &chain(&["a", "b"]), 4), chain(&["a", "b", "a", "b"]));
+        assert_eq!(
+            picks(&profiles, &chain(&["a", "b"]), 4),
+            chain(&["a", "b", "a", "b"])
+        );
     }
 }

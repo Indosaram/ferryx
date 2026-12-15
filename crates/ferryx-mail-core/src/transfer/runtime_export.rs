@@ -180,14 +180,22 @@ fn decrypt_credential(
 ) -> Result<String, AppError> {
     use aes_gcm::aead::Payload;
     if nonce.len() != 12 {
-        return Err(AppError::Keyring("Credential nonce has the wrong length".to_string()));
+        return Err(AppError::Keyring(
+            "Credential nonce has the wrong length".to_string(),
+        ));
     }
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| AppError::Keyring(format!("Failed to create credential cipher: {e}")))?;
     let nonce = Nonce::from_slice(nonce);
     // Bound rows first; a legacy row (no associated data) is the fallback.
     let plaintext = cipher
-        .decrypt(nonce, Payload { msg: ciphertext, aad })
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
         .or_else(|_| cipher.decrypt(nonce, ciphertext))
         .map_err(|e| AppError::Keyring(format!("Credential decryption failed: {e}")))?;
     String::from_utf8(plaintext)

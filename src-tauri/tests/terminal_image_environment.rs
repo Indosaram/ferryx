@@ -31,10 +31,11 @@ async fn environment_from_child(overrides: &[(&str, &str)]) -> String {
     }
     let manager = PtyManager::new();
     let spawn_manager = manager.clone();
-    let (id, mut output) = tokio::task::spawn_blocking(move || spawn_manager.spawn(command, 80, 24))
-        .await
-        .expect("spawn task")
-        .expect("isolated PTY");
+    let (id, mut output) =
+        tokio::task::spawn_blocking(move || spawn_manager.spawn(command, 80, 24))
+            .await
+            .expect("spawn task")
+            .expect("isolated PTY");
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         let mut bytes = Vec::new();
         while let Some(chunk) = output.recv().await {

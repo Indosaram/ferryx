@@ -90,7 +90,9 @@ pub fn resolve_host_path(
                 }
                 c.to_path_buf()
             }
-            None => session_base.ok_or(HostReadError::InvalidPath)?.to_path_buf(),
+            None => session_base
+                .ok_or(HostReadError::InvalidPath)?
+                .to_path_buf(),
         };
         base.join(input)
     };
@@ -125,7 +127,12 @@ pub fn serve_host_read(
     }
     let path = resolve_host_path(&request.path, request.cwd.as_deref(), home, session_base)?;
     let resolved_path = path.to_str().ok_or(HostReadError::InvalidPath)?.to_string();
-    if request.copy && std::fs::symlink_metadata(&path).map_err(io_error)?.file_type().is_symlink() {
+    if request.copy
+        && std::fs::symlink_metadata(&path)
+            .map_err(io_error)?
+            .file_type()
+            .is_symlink()
+    {
         return Err(HostReadError::NotRegularFile);
     }
     // Refuse FIFOs, devices and directories before open(): opening a FIFO for read blocks
@@ -168,7 +175,8 @@ pub fn serve_host_read(
     if request.offset > total_bytes {
         return Err(HostReadError::InvalidRequest);
     }
-    file.seek(SeekFrom::Start(request.offset)).map_err(io_error)?;
+    file.seek(SeekFrom::Start(request.offset))
+        .map_err(io_error)?;
     let want = (total_bytes - request.offset).min(u64::from(request.length));
     let mut data = Vec::with_capacity(want as usize);
     file.take(want).read_to_end(&mut data).map_err(io_error)?;
@@ -221,7 +229,10 @@ pub(crate) fn admit_paired_cwd(
         Path::new(p).is_absolute()
             || p.starts_with('/')
             || p.starts_with("\\\\")
-            || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+            || (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'\\' | b'/'))
     };
     let cwd = cwd.filter(|c| any_absolute(c));
     if cwd.is_none() && session_id.is_none() && !is_home_or_absolute(path) && !any_absolute(path) {
@@ -255,14 +266,20 @@ where
         match &identity {
             None => {
                 crate::ipc::remote_file::ensure_within_limit(page.total_bytes as usize, max_bytes)?;
-                identity = Some((page.resolved_path.clone(), page.total_bytes, page.version.clone()));
+                identity = Some((
+                    page.resolved_path.clone(),
+                    page.total_bytes,
+                    page.version.clone(),
+                ));
             }
             Some((path, total, version))
                 if *path != page.resolved_path
                     || *total != page.total_bytes
                     || *version != page.version =>
             {
-                return Err(invalid_response("paired file changed while it was being read"));
+                return Err(invalid_response(
+                    "paired file changed while it was being read",
+                ));
             }
             Some(_) => {}
         }
@@ -275,7 +292,9 @@ where
         bytes.extend_from_slice(&chunk);
         let total = identity.as_ref().map_or(0, |(_, t, _)| *t);
         if bytes.len() as u64 > total {
-            return Err(invalid_response("paired host sent more bytes than the file holds"));
+            return Err(invalid_response(
+                "paired host sent more bytes than the file holds",
+            ));
         }
         if page.eof {
             if bytes.len() as u64 != total {
@@ -315,8 +334,11 @@ fn client_error(error: ClientError) -> IpcError {
         "REMOTE_CWD_UNKNOWN" => "remoteCwdUnknown",
         _ => "pairedFileReadFailed",
     };
-    IpcError::new(code, format!("Paired host file read failed: {}", error.code))
-        .with_details(serde_json::json!({ "reason": reason, "pairedCode": error.code }))
+    IpcError::new(
+        code,
+        format!("Paired host file read failed: {}", error.code),
+    )
+    .with_details(serde_json::json!({ "reason": reason, "pairedCode": error.code }))
 }
 
 /// Refuses before paging when the running daemon predates the FileRead proxy operation.
@@ -326,9 +348,14 @@ async fn ensure_daemon_proxies_file_read(daemon: &DaemonClient) -> Result<(), Ip
             IpcErrorCode::from_code_str(&error.code),
             format!("Paired daemon capability query failed: {}", error.code),
         )
-        .with_details(serde_json::json!({ "reason": "pairedFileReadFailed", "pairedCode": error.code }))
+        .with_details(
+            serde_json::json!({ "reason": "pairedFileReadFailed", "pairedCode": error.code }),
+        )
     })?;
-    if capabilities.iter().any(|c| c == PAIRED_FILE_READ_PROXY_CAPABILITY) {
+    if capabilities
+        .iter()
+        .any(|c| c == PAIRED_FILE_READ_PROXY_CAPABILITY)
+    {
         return Ok(());
     }
     Err(IpcError::new(
@@ -337,7 +364,6 @@ async fn ensure_daemon_proxies_file_read(daemon: &DaemonClient) -> Result<(), Ip
     )
     .with_details(serde_json::json!({ "reason": "daemonNeedsRestart" })))
 }
-
 
 /// Fetches `path` from the paired host behind `workspace_id` into the remote-files cache.
 /// `session_id` must already be the HOST-side session id. Returns (local, remote, length).
@@ -351,7 +377,8 @@ pub async fn fetch_paired_file(
     path: String,
 ) -> Result<(PathBuf, String, u64), IpcError> {
     let cwd = admit_paired_cwd(&path, cwd, session_id.as_deref())?;
-    let host = crate::paired_host::upload::resolve_paired_host(daemon, data_dir, workspace_id).await?;
+    let host =
+        crate::paired_host::upload::resolve_paired_host(daemon, data_dir, workspace_id).await?;
     ensure_daemon_proxies_file_read(daemon).await?;
     let caps = daemon
         .paired_host_operation(OperationRequest {
@@ -387,9 +414,16 @@ pub async fn fetch_paired_file(
                 operation: Operation::FileRead { request },
             };
             async move {
-                match daemon.paired_host_operation(operation).await.map_err(client_error)?.result {
+                match daemon
+                    .paired_host_operation(operation)
+                    .await
+                    .map_err(client_error)?
+                    .result
+                {
                     OperationResult::FileRead(page) => Ok(page),
-                    _ => Err(invalid_response("paired host answered a different operation")),
+                    _ => Err(invalid_response(
+                        "paired host answered a different operation",
+                    )),
                 }
             }
         },
@@ -448,7 +482,9 @@ pub async fn read_paired_file_bytes_by_host(
                     .result
                 {
                     OperationResult::FileRead(page) => Ok(page),
-                    _ => Err(invalid_response("paired host answered a different operation")),
+                    _ => Err(invalid_response(
+                        "paired host answered a different operation",
+                    )),
                 }
             }
         },
@@ -483,7 +519,6 @@ where
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,20 +532,34 @@ mod tests {
 
     #[tokio::test]
     async fn relayed_session_ids_fail_closed_instead_of_dropping_the_session() {
-        let ok = |host: Option<&'static str>| move |_id: String| async move { Ok(host.map(str::to_owned)) };
+        let ok = |host: Option<&'static str>| {
+            move |_id: String| async move { Ok(host.map(str::to_owned)) }
+        };
         assert_eq!(
-            resolve_host_session_id(Some("daemon-session:abc".into()), ok(Some("host-s1"))).await.unwrap(),
+            resolve_host_session_id(Some("daemon-session:abc".into()), ok(Some("host-s1")))
+                .await
+                .unwrap(),
             Some("host-s1".to_string())
         );
         // Lookup found nothing or failed: refuse, never forward None.
-        assert!(resolve_host_session_id(Some("daemon-session:abc".into()), ok(None)).await.is_err());
+        assert!(
+            resolve_host_session_id(Some("daemon-session:abc".into()), ok(None))
+                .await
+                .is_err()
+        );
         let failed = |_id: String| async move {
             Err::<Option<String>, _>(ClientError::local("HOST_UNAVAILABLE"))
         };
-        assert!(resolve_host_session_id(Some("daemon-session:abc".into()), failed).await.is_err());
+        assert!(
+            resolve_host_session_id(Some("daemon-session:abc".into()), failed)
+                .await
+                .is_err()
+        );
         // Non-relayed ids and no id pass through unchanged.
         assert_eq!(
-            resolve_host_session_id(Some("local-1".into()), ok(None)).await.unwrap(),
+            resolve_host_session_id(Some("local-1".into()), ok(None))
+                .await
+                .unwrap(),
             Some("local-1".to_string())
         );
         assert_eq!(resolve_host_session_id(None, ok(None)).await.unwrap(), None);
@@ -539,16 +588,22 @@ mod tests {
     fn bodyless_403_maps_to_needs_update_not_permission_denied() {
         let error = client_error(bodyless(403));
         assert_eq!(error.code, IpcErrorCode::Unsupported);
-        assert_eq!(error.details.as_ref().unwrap()["reason"], "pairedHostNeedsUpdate");
+        assert_eq!(
+            error.details.as_ref().unwrap()["reason"],
+            "pairedHostNeedsUpdate"
+        );
         // A typed host refusal (the file itself is unreadable) stays a permission error.
         let mut typed = bodyless(403);
         typed.machine_error.as_mut().unwrap().details.clear();
-        typed.machine_error.as_mut().unwrap().request_id = "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into();
+        typed.machine_error.as_mut().unwrap().request_id =
+            "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into();
         assert_eq!(client_error(typed).code, IpcErrorCode::PermissionDenied);
     }
 
     #[cfg(unix)]
-    async fn fake_daemon(capabilities: Vec<&'static str>) -> (tempfile::TempDir, DaemonClient, tokio::task::JoinHandle<()>) {
+    async fn fake_daemon(
+        capabilities: Vec<&'static str>,
+    ) -> (tempfile::TempDir, DaemonClient, tokio::task::JoinHandle<()>) {
         use crate::daemon::protocol::{DaemonRequest, DAEMON_PROTOCOL_VERSION};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let root = tempfile::tempdir().unwrap();
@@ -590,16 +645,24 @@ mod tests {
         let (_root, client, task) = fake_daemon(vec!["pairedHostInventoryV1"]).await;
         let error = ensure_daemon_proxies_file_read(&client).await.unwrap_err();
         assert_eq!(error.code, IpcErrorCode::Unsupported);
-        assert_eq!(error.details.as_ref().unwrap()["reason"], "daemonNeedsRestart");
+        assert_eq!(
+            error.details.as_ref().unwrap()["reason"],
+            "daemonNeedsRestart"
+        );
         task.abort();
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_advertising_file_read_proxy_is_admitted() {
-        let (_root, client, task) =
-            fake_daemon(vec!["pairedHostInventoryV1", PAIRED_FILE_READ_PROXY_CAPABILITY]).await;
-        ensure_daemon_proxies_file_read(&client).await.expect("capable daemon admitted");
+        let (_root, client, task) = fake_daemon(vec![
+            "pairedHostInventoryV1",
+            PAIRED_FILE_READ_PROXY_CAPABILITY,
+        ])
+        .await;
+        ensure_daemon_proxies_file_read(&client)
+            .await
+            .expect("capable daemon admitted");
         task.abort();
     }
 
@@ -625,12 +688,22 @@ mod tests {
         for cwd in [None, Some("relative/dir".to_string())] {
             let err = admit_paired_cwd("src/main.rs", cwd.clone(), None).unwrap_err();
             assert_eq!(err.code, IpcErrorCode::InvalidRequest, "{cwd:?}");
-            assert_eq!(err.details.as_ref().unwrap()["reason"], "remoteCwdUnknown", "{cwd:?}");
+            assert_eq!(
+                err.details.as_ref().unwrap()["reason"],
+                "remoteCwdUnknown",
+                "{cwd:?}"
+            );
         }
         // A host session lets the host anchor on its live cwd or worktree.
-        assert_eq!(admit_paired_cwd("src/main.rs", None, Some("host-s1")).unwrap(), None);
+        assert_eq!(
+            admit_paired_cwd("src/main.rs", None, Some("host-s1")).unwrap(),
+            None
+        );
         // An invalid cwd is dropped, never forwarded.
-        assert_eq!(admit_paired_cwd("src/main.rs", Some("rel".into()), Some("host-s1")).unwrap(), None);
+        assert_eq!(
+            admit_paired_cwd("src/main.rs", Some("rel".into()), Some("host-s1")).unwrap(),
+            None
+        );
         assert_eq!(
             admit_paired_cwd("src/main.rs", Some("/repo".into()), None).unwrap(),
             Some("/repo".to_string())
@@ -651,7 +724,11 @@ mod tests {
     /// An absolute directory on the host OS: `resolve_host_path` resolves host-native paths, and
     /// a POSIX "/repo" has no drive, so it is not absolute on Windows.
     fn host_abs(parts: &[&str]) -> PathBuf {
-        let mut path = if cfg!(windows) { PathBuf::from(r"C:\") } else { PathBuf::from("/") };
+        let mut path = if cfg!(windows) {
+            PathBuf::from(r"C:\")
+        } else {
+            PathBuf::from("/")
+        };
         for part in parts {
             path.push(part);
         }
@@ -665,7 +742,10 @@ mod tests {
     #[test]
     fn resolve_host_path_expands_home() {
         let home = host_abs(&["home", "u"]);
-        assert_eq!(resolve_host_path("~", None, Some(&home), None).unwrap(), home);
+        assert_eq!(
+            resolve_host_path("~", None, Some(&home), None).unwrap(),
+            home
+        );
         assert_eq!(
             resolve_host_path("~/shots/a.png", None, Some(&home), None).unwrap(),
             home.join("shots").join("a.png")
@@ -689,7 +769,10 @@ mod tests {
             resolve_host_path("shot.png", None, None, Some(&wt)).unwrap(),
             wt.join("shot.png")
         );
-        assert_eq!(resolve_host_path("shot.png", None, None, None).unwrap_err(), HostReadError::InvalidPath);
+        assert_eq!(
+            resolve_host_path("shot.png", None, None, None).unwrap_err(),
+            HostReadError::InvalidPath
+        );
         assert_eq!(
             resolve_host_path("shot.png", Some("rel"), None, None).unwrap_err(),
             HostReadError::InvalidPath
@@ -700,14 +783,23 @@ mod tests {
     fn resolve_host_path_keeps_absolute_and_normalizes_dot_dot() {
         let repo = host_abs(&["repo"]);
         let hosts = host_abs(&["etc", "hosts"]);
-        assert_eq!(resolve_host_path(text(&hosts), Some(text(&repo)), None, None).unwrap(), hosts);
+        assert_eq!(
+            resolve_host_path(text(&hosts), Some(text(&repo)), None, None).unwrap(),
+            hosts
+        );
         assert_eq!(
             resolve_host_path("src/../docs/./a.md", Some(text(&repo)), None, None).unwrap(),
             repo.join("docs").join("a.md")
         );
         let climb = format!("{}..{}etc", text(&host_abs(&[])), std::path::MAIN_SEPARATOR);
-        assert_eq!(resolve_host_path(&climb, None, None, None).unwrap_err(), HostReadError::InvalidPath);
-        assert_eq!(resolve_host_path("a\nb", Some(text(&repo)), None, None).unwrap_err(), HostReadError::InvalidPath);
+        assert_eq!(
+            resolve_host_path(&climb, None, None, None).unwrap_err(),
+            HostReadError::InvalidPath
+        );
+        assert_eq!(
+            resolve_host_path("a\nb", Some(text(&repo)), None, None).unwrap_err(),
+            HostReadError::InvalidPath
+        );
     }
 
     #[test]
@@ -719,27 +811,58 @@ mod tests {
 
         let first = serve_host_read(&req("f.bin", Some(root), 0, 4), None, None).unwrap();
         assert_eq!((first.total_bytes, first.offset, first.eof), (10, 0, false));
-        assert_eq!(base64::engine::general_purpose::STANDARD.decode(first.data).unwrap(), b"0123");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(first.data)
+                .unwrap(),
+            b"0123"
+        );
         let last = serve_host_read(&req("f.bin", Some(root), 8, 4), None, None).unwrap();
         assert!(last.eof);
-        assert_eq!(base64::engine::general_purpose::STANDARD.decode(last.data).unwrap(), b"89");
-
-        assert_eq!(serve_host_read(&req("nope", Some(root), 0, 4), None, None).unwrap_err(), HostReadError::NotFound);
-        assert_eq!(serve_host_read(&req("d", Some(root), 0, 4), None, None).unwrap_err(), HostReadError::NotRegularFile);
-        assert_eq!(serve_host_read(&req("f.bin", Some(root), 11, 4), None, None).unwrap_err(), HostReadError::InvalidRequest);
         assert_eq!(
-            serve_host_read(&req("f.bin", Some(root), 0, m::FILE_READ_CHUNK_MAX_BYTES + 1), None, None).unwrap_err(),
+            base64::engine::general_purpose::STANDARD
+                .decode(last.data)
+                .unwrap(),
+            b"89"
+        );
+
+        assert_eq!(
+            serve_host_read(&req("nope", Some(root), 0, 4), None, None).unwrap_err(),
+            HostReadError::NotFound
+        );
+        assert_eq!(
+            serve_host_read(&req("d", Some(root), 0, 4), None, None).unwrap_err(),
+            HostReadError::NotRegularFile
+        );
+        assert_eq!(
+            serve_host_read(&req("f.bin", Some(root), 11, 4), None, None).unwrap_err(),
+            HostReadError::InvalidRequest
+        );
+        assert_eq!(
+            serve_host_read(
+                &req("f.bin", Some(root), 0, m::FILE_READ_CHUNK_MAX_BYTES + 1),
+                None,
+                None
+            )
+            .unwrap_err(),
             HostReadError::InvalidRequest
         );
 
         let big = std::fs::File::create(dir.path().join("big")).unwrap();
-        big.set_len(crate::ipc::remote_file::REMOTE_FILE_MAX_BYTES as u64 + 1).unwrap();
+        big.set_len(crate::ipc::remote_file::REMOTE_FILE_MAX_BYTES as u64 + 1)
+            .unwrap();
         let err = serve_host_read(&req("big", Some(root), 0, 4), None, None).unwrap_err();
-        assert_eq!((err, err.code(), err.status()), (HostReadError::TooLarge, "PAYLOAD_TOO_LARGE", 413));
+        assert_eq!(
+            (err, err.code(), err.status()),
+            (HostReadError::TooLarge, "PAYLOAD_TOO_LARGE", 413)
+        );
         let mut whole = req("big", Some(root), 0, 4);
         whole.copy = true;
         let page = serve_host_read(&whole, None, None).unwrap();
-        assert_eq!(page.total_bytes, crate::ipc::remote_file::REMOTE_FILE_MAX_BYTES as u64 + 1);
+        assert_eq!(
+            page.total_bytes,
+            crate::ipc::remote_file::REMOTE_FILE_MAX_BYTES as u64 + 1
+        );
     }
 
     #[cfg(unix)]
@@ -752,7 +875,10 @@ mod tests {
         assert!(serve_host_read(&req("link", Some(root), 0, 4), None, None).is_ok());
         let mut copy = req("link", Some(root), 0, 4);
         copy.copy = true;
-        assert_eq!(serve_host_read(&copy, None, None).unwrap_err(), HostReadError::NotRegularFile);
+        assert_eq!(
+            serve_host_read(&copy, None, None).unwrap_err(),
+            HostReadError::NotRegularFile
+        );
     }
 
     #[cfg(unix)]
@@ -761,7 +887,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("pipe");
         let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo failed");
+        assert_eq!(
+            unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) },
+            0,
+            "mkfifo failed"
+        );
         let root = dir.path().to_str().unwrap().to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -789,16 +919,27 @@ mod tests {
         let first = serve_host_read(&req("v.txt", Some(&root), 0, 4), None, None).unwrap();
         assert!(!first.version.is_empty(), "host must stamp a version");
         let again = serve_host_read(&req("v.txt", Some(&root), 0, 4), None, None).unwrap();
-        assert_eq!(first.version, again.version, "unchanged file keeps its version");
+        assert_eq!(
+            first.version, again.version,
+            "unchanged file keeps its version"
+        );
         // Same-size atomic replacement: a new inode and mtime must change the stamp.
         let staged = dir.path().join("v.tmp");
         std::fs::write(&staged, b"bbbb").unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
-        std::fs::File::options().write(true).open(&staged).unwrap().set_modified(later).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&staged)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
         std::fs::rename(&staged, &file).unwrap();
         let after = serve_host_read(&req("v.txt", Some(&root), 0, 4), None, None).unwrap();
         assert_eq!(after.total_bytes, first.total_bytes);
-        assert_ne!(after.version, first.version, "same-size rewrite must change the version");
+        assert_ne!(
+            after.version, first.version,
+            "same-size rewrite must change the version"
+        );
     }
 
     fn page(path: &str, total: u64, offset: u64, data: &[u8], eof: bool) -> m::FileReadResult {
@@ -812,12 +953,22 @@ mod tests {
         }
     }
 
-    async fn assemble(file: &'static [u8], chunk: usize, max: usize) -> Result<(String, Vec<u8>), IpcError> {
+    async fn assemble(
+        file: &'static [u8],
+        chunk: usize,
+        max: usize,
+    ) -> Result<(String, Vec<u8>), IpcError> {
         read_all_chunks(
             |offset| async move {
                 let start = offset as usize;
                 let end = (start + chunk).min(file.len());
-                Ok(page("/h/f", file.len() as u64, offset, &file[start..end], end == file.len()))
+                Ok(page(
+                    "/h/f",
+                    file.len() as u64,
+                    offset,
+                    &file[start..end],
+                    end == file.len(),
+                ))
             },
             max,
         )
@@ -827,7 +978,10 @@ mod tests {
     #[tokio::test]
     async fn read_all_chunks_assembles_pages_in_order() {
         let (path, bytes) = assemble(b"abcdefghij", 3, 100).await.unwrap();
-        assert_eq!((path.as_str(), bytes.as_slice()), ("/h/f", b"abcdefghij".as_slice()));
+        assert_eq!(
+            (path.as_str(), bytes.as_slice()),
+            ("/h/f", b"abcdefghij".as_slice())
+        );
         let (_, empty) = assemble(b"", 3, 100).await.unwrap();
         assert!(empty.is_empty());
     }
@@ -837,8 +991,15 @@ mod tests {
         let err = assemble(b"abcdefghij", 3, 5).await.unwrap_err();
         assert_eq!(err.code, IpcErrorCode::PayloadTooLarge);
 
-        let short = read_all_chunks(|o| async move { Ok(page("/h/f", 10, o, b"abc", true)) }, 100).await;
-        assert_eq!(short.unwrap_err().code, IpcErrorCode::PairedHostInvalidResponse);
+        let short = read_all_chunks(
+            |o| async move { Ok(page("/h/f", 10, o, b"abc", true)) },
+            100,
+        )
+        .await;
+        assert_eq!(
+            short.unwrap_err().code,
+            IpcErrorCode::PairedHostInvalidResponse
+        );
 
         let shifted = read_all_chunks(
             |o| async move {
@@ -848,10 +1009,20 @@ mod tests {
             100,
         )
         .await;
-        assert_eq!(shifted.unwrap_err().code, IpcErrorCode::PairedHostInvalidResponse);
+        assert_eq!(
+            shifted.unwrap_err().code,
+            IpcErrorCode::PairedHostInvalidResponse
+        );
 
-        let wrong_offset = read_all_chunks(|_| async move { Ok(page("/h/f", 6, 3, b"abc", false)) }, 100).await;
-        assert_eq!(wrong_offset.unwrap_err().code, IpcErrorCode::PairedHostInvalidResponse);
+        let wrong_offset = read_all_chunks(
+            |_| async move { Ok(page("/h/f", 6, 3, b"abc", false)) },
+            100,
+        )
+        .await;
+        assert_eq!(
+            wrong_offset.unwrap_err().code,
+            IpcErrorCode::PairedHostInvalidResponse
+        );
     }
 
     #[tokio::test]
@@ -869,7 +1040,10 @@ mod tests {
         .await;
         let err = rewritten.unwrap_err();
         assert_eq!(err.code, IpcErrorCode::PairedHostInvalidResponse);
-        assert!(err.message.contains("changed while it was being read"), "{}", err.message);
+        assert!(
+            err.message.contains("changed while it was being read"),
+            "{}",
+            err.message
+        );
     }
 }
-

@@ -83,11 +83,20 @@ struct RecordedRuntime {
 
 #[async_trait::async_trait]
 impl ferryx_hub::cron_remediate::Runtime for RecordedRuntime {
-    async fn open_lane(&self, _request: ferryx_hub::cron_remediate::LaneRequest) -> ferryx_hub::Result<()> {
+    async fn open_lane(
+        &self,
+        _request: ferryx_hub::cron_remediate::LaneRequest,
+    ) -> ferryx_hub::Result<()> {
         Ok(())
     }
-    async fn rerun(&self, job: &str, _approved: bool) -> ferryx_hub::Result<ferryx_hub::schedule::RunReceipt> {
-        self.rerun.clone().ok_or_else(|| ferryx_hub::HubError::message(format!("no recorded rerun of {job}")))
+    async fn rerun(
+        &self,
+        job: &str,
+        _approved: bool,
+    ) -> ferryx_hub::Result<ferryx_hub::schedule::RunReceipt> {
+        self.rerun
+            .clone()
+            .ok_or_else(|| ferryx_hub::HubError::message(format!("no recorded rerun of {job}")))
     }
     async fn quota_check(&self) -> ferryx_hub::Result<Value> {
         Err(ferryx_hub::HubError::message("quota is not recorded"))
@@ -95,26 +104,53 @@ impl ferryx_hub::cron_remediate::Runtime for RecordedRuntime {
     async fn log_excerpt(&self, _job: &str) -> ferryx_hub::Result<String> {
         Ok("(replay: no gateway log)".into())
     }
-    async fn outcome(&self, problem: &ferryx_hub::cron_remediate::Problem, message: &str) -> ferryx_hub::Result<()> {
+    async fn outcome(
+        &self,
+        problem: &ferryx_hub::cron_remediate::Problem,
+        message: &str,
+    ) -> ferryx_hub::Result<()> {
         self.hub.outcome(problem, message).await
     }
-    async fn owner_notice(&self, problem: &ferryx_hub::cron_remediate::Problem, message: &str) -> ferryx_hub::Result<()> {
+    async fn owner_notice(
+        &self,
+        problem: &ferryx_hub::cron_remediate::Problem,
+        message: &str,
+    ) -> ferryx_hub::Result<()> {
         self.hub.owner_notice(problem, message).await
     }
     fn records_obligations(&self) -> bool {
         true
     }
-    async fn owner_notice_obligated(&self, problem: &ferryx_hub::cron_remediate::Problem, message: &str, obligation: &str) -> ferryx_hub::Result<()> {
-        self.hub.owner_notice_obligated(problem, message, obligation).await
+    async fn owner_notice_obligated(
+        &self,
+        problem: &ferryx_hub::cron_remediate::Problem,
+        message: &str,
+        obligation: &str,
+    ) -> ferryx_hub::Result<()> {
+        self.hub
+            .owner_notice_obligated(problem, message, obligation)
+            .await
     }
 }
 
 /// Runs one recorded cron failure through today's remediation and reports the gate decision of
 /// the notice it produced, or `withheld` when it told the owner nothing.
-async fn remediate(pool: &sqlx::SqlitePool, judge: &Judge, recorded: RecordedProblem)
-    -> Result<(String, Option<i64>), BoxError> {
+async fn remediate(
+    pool: &sqlx::SqlitePool,
+    judge: &Judge,
+    recorded: RecordedProblem,
+) -> Result<(String, Option<i64>), BoxError> {
     use ferryx_hub::cron_remediate::{HubRuntime, Remediator};
-    let RecordedProblem { owner, home, problem_id, job_id, run_id, cause, payload, rerun } = recorded;
+    let RecordedProblem {
+        owner,
+        home,
+        problem_id,
+        job_id,
+        run_id,
+        cause,
+        payload,
+        rerun,
+    } = recorded;
     let job_id = job_id.as_str();
     sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled) VALUES(?, 'every 20m', ?, 1)
                  ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json")
@@ -134,17 +170,31 @@ async fn remediate(pool: &sqlx::SqlitePool, judge: &Judge, recorded: RecordedPro
     let runtime = RecordedRuntime {
         hub,
         rerun: rerun.map(|run| ferryx_hub::schedule::RunReceipt {
-            job_id: job_id.to_owned(), run_id: run.run_id, status: run.status,
-            output: run.output, last_delivery_error: None, error: run.error,
+            job_id: job_id.to_owned(),
+            run_id: run.run_id,
+            status: run.status,
+            output: run.output,
+            last_delivery_error: None,
+            error: run.error,
         }),
     };
     let cursor: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM report_suppressions")
-        .fetch_one(pool).await?;
-    let remediator = Remediator { pool: pool.clone(), judge: judge.clone(), runtime: std::sync::Arc::new(runtime) };
-    remediator.on_problem(problem_id, &owner.storage_key()).await?;
+        .fetch_one(pool)
+        .await?;
+    let remediator = Remediator {
+        pool: pool.clone(),
+        judge: judge.clone(),
+        runtime: std::sync::Arc::new(runtime),
+    };
+    remediator
+        .on_problem(problem_id, &owner.storage_key())
+        .await?;
     let decisions: Vec<(String, String)> = sqlx::query_as(
-        "SELECT decision, report_id FROM report_suppressions WHERE id > ? ORDER BY id")
-        .bind(cursor).fetch_all(pool).await?;
+        "SELECT decision, report_id FROM report_suppressions WHERE id > ? ORDER BY id",
+    )
+    .bind(cursor)
+    .fetch_all(pool)
+    .await?;
     match decisions.as_slice() {
         [] => Ok(("withheld".to_owned(), None)),
         [(decision, report)] => {
@@ -164,9 +214,14 @@ mod tests {
     fn recorded_problem() -> RecordedProblem {
         let owner = SessionKey::new("slack", None::<String>, "owner-dm", None::<String>, "owner");
         RecordedProblem {
-            home: owner.clone(), owner, problem_id: 1, job_id: "collect".into(),
-            run_id: "r0".into(), cause: "HTTP 401 invalid_grant".into(),
-            payload: json!({"command":"collect-projects"}), rerun: None,
+            home: owner.clone(),
+            owner,
+            problem_id: 1,
+            job_id: "collect".into(),
+            run_id: "r0".into(),
+            cause: "HTTP 401 invalid_grant".into(),
+            payload: json!({"command":"collect-projects"}),
+            rerun: None,
         }
     }
 
@@ -194,15 +249,21 @@ mod tests {
         // Recreate the original sequence: the gate knows the notice, but the obligation
         // was committed without its report link before the duplicate was attempted.
         sqlx::query("UPDATE delivery_obligations SET report_id = NULL, state = 'pending'")
-            .execute(&pool).await.unwrap();
+            .execute(&pool)
+            .await
+            .unwrap();
         let (decision, outbox) = remediate(&pool, &judge, recorded_problem()).await.unwrap();
         assert_eq!(decision, "duplicate");
         assert!(outbox.is_none());
         let states: Vec<String> = sqlx::query_scalar("SELECT state FROM delivery_obligations")
-            .fetch_all(&pool).await.unwrap();
+            .fetch_all(&pool)
+            .await
+            .unwrap();
         assert_eq!(states, vec!["suppressed".to_owned()]);
         let parts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_delivery_parts")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(parts, 1);
     }
 }
@@ -291,47 +352,127 @@ fn outcome(decision: &str) -> &'static str {
 }
 
 /// Builds the report and its gate session the way each runtime producer does, then admits it.
-async fn admit(pool: &sqlx::SqlitePool, judge: &Judge, producer: Producer, text: &str, at: chrono::DateTime<chrono::Utc>) -> Result<(String, Option<i64>), BoxError> {
+async fn admit(
+    pool: &sqlx::SqlitePool,
+    judge: &Judge,
+    producer: Producer,
+    text: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) -> Result<(String, Option<i64>), BoxError> {
     let (session, report): (String, Report) = match producer {
         Producer::CronProblem(problem) => return remediate(pool, judge, problem).await,
-        Producer::ContentAttachment { .. } => return Err("attachments require an audited parent result".into()),
-        Producer::External { session, request } => {
-            let reply = ferryx_hub::control::report_reply(pool, &session.storage_key(), &request).await;
-            return Ok((reply.get("decision").and_then(Value::as_str)
-                .ok_or_else(|| format!("control admission failed: {reply}"))?.to_owned(),
-                reply.get("outbox_id").and_then(Value::as_i64)));
+        Producer::ContentAttachment { .. } => {
+            return Err("attachments require an audited parent result".into())
         }
-        Producer::OwnerAlert { session, item_id, source, author, title, snippet, link, received_at, thread_ref, room_type, earlier } => {
+        Producer::External { session, request } => {
+            let reply =
+                ferryx_hub::control::report_reply(pool, &session.storage_key(), &request).await;
+            return Ok((
+                reply
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("control admission failed: {reply}"))?
+                    .to_owned(),
+                reply.get("outbox_id").and_then(Value::as_i64),
+            ));
+        }
+        Producer::OwnerAlert {
+            session,
+            item_id,
+            source,
+            author,
+            title,
+            snippet,
+            link,
+            received_at,
+            thread_ref,
+            room_type,
+            earlier,
+        } => {
             let inbox = ferryx_hub::storage::memory().await?;
             for previous in earlier {
-                ferryx_hub::inbox::ingest(&inbox, &previous.id, &source, &previous.id, &previous.snippet, &previous.received_at).await?;
+                ferryx_hub::inbox::ingest(
+                    &inbox,
+                    &previous.id,
+                    &source,
+                    &previous.id,
+                    &previous.snippet,
+                    &previous.received_at,
+                )
+                .await?;
                 sqlx::query("UPDATE inbox_items SET author=?,thread_ref=? WHERE id=?")
-                    .bind(&previous.author).bind(&thread_ref).bind(&previous.id).execute(&inbox).await?;
+                    .bind(&previous.author)
+                    .bind(&thread_ref)
+                    .bind(&previous.id)
+                    .execute(&inbox)
+                    .await?;
                 // Context rows are not candidate alerts in this replay.
-                ferryx_hub::inbox::decide(&inbox, &previous.id, ferryx_hub::inbox::Class::Ignore, "context only", None).await?;
+                ferryx_hub::inbox::decide(
+                    &inbox,
+                    &previous.id,
+                    ferryx_hub::inbox::Class::Ignore,
+                    "context only",
+                    None,
+                )
+                .await?;
             }
-            ferryx_hub::inbox::ingest(&inbox, &item_id, &source, &item_id, &snippet, &received_at).await?;
+            ferryx_hub::inbox::ingest(&inbox, &item_id, &source, &item_id, &snippet, &received_at)
+                .await?;
             sqlx::query("UPDATE inbox_items SET author=?,title=?,thread_ref=?,link=? WHERE id=?")
-                .bind(&author).bind(&title).bind(&thread_ref).bind(&link).bind(&item_id).execute(&inbox).await?;
-            ferryx_hub::inbox::classify_pending(&inbox, judge, at, &session.storage_key(), |_, _| async { Ok(None) }).await?;
-            let class: String = sqlx::query_scalar("SELECT class FROM inbox_decisions WHERE item_id=?")
-                .bind(&item_id).fetch_one(&inbox).await?;
+                .bind(&author)
+                .bind(&title)
+                .bind(&thread_ref)
+                .bind(&link)
+                .bind(&item_id)
+                .execute(&inbox)
+                .await?;
+            ferryx_hub::inbox::classify_pending(
+                &inbox,
+                judge,
+                at,
+                &session.storage_key(),
+                |_, _| async { Ok(None) },
+            )
+            .await?;
+            let class: String =
+                sqlx::query_scalar("SELECT class FROM inbox_decisions WHERE item_id=?")
+                    .bind(&item_id)
+                    .fetch_one(&inbox)
+                    .await?;
             match class.as_str() {
                 "fyi" => return Ok(("digest".to_owned(), None)),
                 "ignore" | "bot" => return Ok(("internal".to_owned(), None)),
-                "owner" => {},
+                "owner" => {}
                 _ => return Err(format!("unexpected inbox class: {class}").into()),
             }
-            (session.storage_key(), ferryx_hub::owner_alert::alert_report(&ferryx_hub::owner_alert::PendingAlert {
-                source_ref: item_id.clone(), item_id, source, author, title, snippet, link, room_type,
-                last_read_log_id: None,
-            }, None, &ferryx_hub::inbox_prefilter::PrefilterRules::from_home()))
+            (
+                session.storage_key(),
+                ferryx_hub::owner_alert::alert_report(
+                    &ferryx_hub::owner_alert::PendingAlert {
+                        source_ref: item_id.clone(),
+                        item_id,
+                        source,
+                        author,
+                        title,
+                        snippet,
+                        link,
+                        room_type,
+                        last_read_log_id: None,
+                    },
+                    None,
+                    &ferryx_hub::inbox_prefilter::PrefilterRules::from_home(),
+                ),
+            )
         }
         // schedule::deliver_run_output
         Producer::Cron { job_id, payload } => {
             let targets = ferryx_hub::schedule::delivery_targets(&payload);
             let [target] = targets.as_slice() else {
-                return Err(format!("cron {job_id}: expected one delivery target, got {}", targets.len()).into());
+                return Err(format!(
+                    "cron {job_id}: expected one delivery target, got {}",
+                    targets.len()
+                )
+                .into());
             };
             if target.platform != "slack" {
                 return Err(format!("cron {job_id}: non-slack target {}", target.platform).into());
@@ -343,37 +484,82 @@ async fn admit(pool: &sqlx::SqlitePool, judge: &Judge, producer: Producer, text:
             {
                 report.salience = report_gate::classify_salience(&report);
             }
-            report.topic_key = format!("{}:{}:{}:{}", report.topic_key, target.platform,
-                target.chat_id, target.thread_id.as_deref().unwrap_or(""));
-            let session = SessionKey::new("slack", None::<String>, &target.chat_id, target.thread_id.clone(), "cron");
+            report.topic_key = format!(
+                "{}:{}:{}:{}",
+                report.topic_key,
+                target.platform,
+                target.chat_id,
+                target.thread_id.as_deref().unwrap_or("")
+            );
+            let session = SessionKey::new(
+                "slack",
+                None::<String>,
+                &target.chat_id,
+                target.thread_id.clone(),
+                "cron",
+            );
             (session.storage_key(), report)
         }
         // slack_turn::emit_result
-        Producer::SlackTurn { session, trigger, status_ts, background, final_answer, inbox_item } => {
+        Producer::SlackTurn {
+            session,
+            trigger,
+            status_ts,
+            background,
+            final_answer,
+            inbox_item,
+        } => {
             #[cfg(feature = "hub-slack")]
             {
                 if let Some(item) = inbox_item {
-                    ferryx_hub::inbox::ingest(pool, &item.item_id, &item.source, &item.item_id, "", &at.to_rfc3339()).await?;
+                    ferryx_hub::inbox::ingest(
+                        pool,
+                        &item.item_id,
+                        &item.source,
+                        &item.item_id,
+                        "",
+                        &at.to_rfc3339(),
+                    )
+                    .await?;
                     sqlx::query("UPDATE inbox_items SET author=? WHERE id=?")
-                        .bind(&item.author).bind(&item.item_id).execute(pool).await?;
+                        .bind(&item.author)
+                        .bind(&item.item_id)
+                        .execute(pool)
+                        .await?;
                 }
-                let gate_session = SessionKey::new("slack", None::<String>, session.channel_id.clone(),
-                    session.thread_id.clone(), "owner").storage_key();
+                let gate_session = SessionKey::new(
+                    "slack",
+                    None::<String>,
+                    session.channel_id.clone(),
+                    session.thread_id.clone(),
+                    "owner",
+                )
+                .storage_key();
                 let turn = ferryx_hub::chat::slack_turn::SessionTurn {
                     reply_channel: Some(session.channel_id.clone()),
                     reply_thread: session.thread_id.clone(),
-                    key: session, text: trigger, status_ts, background,
+                    key: session,
+                    text: trigger,
+                    status_ts,
+                    background,
                 };
                 let owner = turn.key.user_id.clone();
                 // Production tracks commitments only on final replies, before the gate.
                 let commitments = if final_answer {
-                    ferryx_hub::chat::slack_turn::track_reply_commitments(pool, judge, &owner, &turn, text, at).await?
+                    ferryx_hub::chat::slack_turn::track_reply_commitments(
+                        pool, judge, &owner, &turn, text, at,
+                    )
+                    .await?
                 } else {
                     ferryx_hub::chat::slack_turn::Commitments::default()
                 };
-                let mut report = ferryx_hub::chat::slack_turn::delivery_report(pool, &turn, text, final_answer).await?;
+                let mut report =
+                    ferryx_hub::chat::slack_turn::delivery_report(pool, &turn, text, final_answer)
+                        .await?;
                 ferryx_hub::chat::slack_turn::apply_commitments(&mut report, commitments);
-                if let Err(error) = report_gate::consolidate_turn_report(pool, &gate_session, &mut report).await {
+                if let Err(error) =
+                    report_gate::consolidate_turn_report(pool, &gate_session, &mut report).await
+                {
                     eprintln!("turn report comparison unavailable; preserving new report: {error}");
                 }
                 (gate_session, report)
@@ -381,7 +567,12 @@ async fn admit(pool: &sqlx::SqlitePool, judge: &Judge, producer: Producer, text:
             #[cfg(not(feature = "hub-slack"))]
             {
                 let _ = (session, trigger, status_ts, background, final_answer);
-                if let Some(InboxSource { item_id, source, author }) = inbox_item {
+                if let Some(InboxSource {
+                    item_id,
+                    source,
+                    author,
+                }) = inbox_item
+                {
                     let _ = (item_id, source, author);
                 }
                 return Err("Slack turn replay requires --features hub-slack".into());
@@ -402,19 +593,54 @@ async fn admit(pool: &sqlx::SqlitePool, judge: &Judge, producer: Producer, text:
             }
         }
         // cron_remediate::HubRuntime::post
-        Producer::CronRemediation { session, problem_id, job_id, problem_kind, detail, problem_status, lane_key, recovered, message, run_id } => {
+        Producer::CronRemediation {
+            session,
+            problem_id,
+            job_id,
+            problem_kind,
+            detail,
+            problem_status,
+            lane_key,
+            recovered,
+            message,
+            run_id,
+        } => {
             let problem = ferryx_hub::cron_remediate::Problem {
-                id: problem_id, job_id, kind: problem_kind, detail, status: problem_status, lane_key, run_id,
+                id: problem_id,
+                job_id,
+                kind: problem_kind,
+                detail,
+                status: problem_status,
+                lane_key,
+                run_id,
             };
-            let message = ferryx_hub::cron_remediate::redact_token(&ferryx_hub::judge::scrub_for_external(&message));
-            (session.storage_key(), ferryx_hub::cron_remediate::remediation_report(&problem, &message, recovered))
+            let message = ferryx_hub::cron_remediate::redact_token(
+                &ferryx_hub::judge::scrub_for_external(&message),
+            );
+            (
+                session.storage_key(),
+                ferryx_hub::cron_remediate::remediation_report(&problem, &message, recovered),
+            )
         }
         // hub::Hub::post_notice
-        Producer::SessionWatch { session, dedupe_key, target, notice_kind, notice_text } => {
+        Producer::SessionWatch {
+            session,
+            dedupe_key,
+            target,
+            notice_kind,
+            notice_text,
+        } => {
             let notice = ferryx_hub::sessions::watch::Notice {
-                dedupe_key, target, kind: notice_kind, text: notice_text, approval: None,
+                dedupe_key,
+                target,
+                kind: notice_kind,
+                text: notice_text,
+                approval: None,
             };
-            (session.storage_key(), ferryx_hub::hub::notice_report(&notice))
+            (
+                session.storage_key(),
+                ferryx_hub::hub::notice_report(&notice),
+            )
         }
     };
     let (decision, outbox) = report_gate::queue(pool, &session, &report, false).await?;
@@ -424,14 +650,20 @@ async fn admit(pool: &sqlx::SqlitePool, judge: &Judge, producer: Producer, text:
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
     let mut args = std::env::args().skip(1);
-    let path = args.next().ok_or("usage: report_replay <rows.jsonl> [provenance.jsonl] [prehistory.jsonl]")?;
+    let path = args
+        .next()
+        .ok_or("usage: report_replay <rows.jsonl> [provenance.jsonl] [prehistory.jsonl]")?;
     let mut provenance = HashMap::new();
     if let Some(path) = args.next() {
         for line in BufReader::new(std::fs::File::open(path)?).lines() {
             let line = line?;
-            if line.trim().is_empty() { continue; }
+            if line.trim().is_empty() {
+                continue;
+            }
             let entry: Provenance = serde_json::from_str(&line)?;
-            if entry.evidence.trim().is_empty() { return Err("producer evidence is required".into()); }
+            if entry.evidence.trim().is_empty() {
+                return Err("producer evidence is required".into());
+            }
             if provenance.insert(entry.ts.clone(), entry).is_some() {
                 return Err("duplicate producer timestamp".into());
             }
@@ -443,17 +675,28 @@ async fn main() -> Result<(), BoxError> {
     if let Some(path) = args.next() {
         for line in BufReader::new(std::fs::File::open(path)?).lines() {
             let line = line?;
-            if line.trim().is_empty() { continue; }
+            if line.trim().is_empty() {
+                continue;
+            }
             let seed: Prehistory = serde_json::from_str(&line)?;
             let entry = seed.provenance;
-            if entry.evidence.trim().is_empty() { return Err("prehistory evidence is required".into()); }
-            let (seconds, _) = entry.ts.split_once('.').ok_or("invalid prehistory timestamp")?;
-            let at = chrono::DateTime::from_timestamp(seconds.parse()?, 0).ok_or("invalid prehistory time")?;
+            if entry.evidence.trim().is_empty() {
+                return Err("prehistory evidence is required".into());
+            }
+            let (seconds, _) = entry
+                .ts
+                .split_once('.')
+                .ok_or("invalid prehistory timestamp")?;
+            let at = chrono::DateTime::from_timestamp(seconds.parse()?, 0)
+                .ok_or("invalid prehistory time")?;
             if seeded_until.is_some_and(|previous| at <= previous) {
                 return Err("prehistory must be chronological".into());
             }
             let (decision, _) = admit(&pool, &judge, entry.producer, &seed.text, at).await?;
-            eprintln!("seeded_report={}", json!({"ts":entry.ts,"decision":decision,"evidence":entry.evidence}));
+            eprintln!(
+                "seeded_report={}",
+                json!({"ts":entry.ts,"decision":decision,"evidence":entry.evidence})
+            );
             seeded_until = Some(at);
         }
     }
@@ -462,13 +705,22 @@ async fn main() -> Result<(), BoxError> {
     let mut content_parents: HashMap<String, (Option<String>, String)> = HashMap::new();
     for line in BufReader::new(std::fs::File::open(path)?).lines() {
         let line = line?;
-        if line.trim().is_empty() { continue; }
+        if line.trim().is_empty() {
+            continue;
+        }
         let row: Value = serde_json::from_str(&line)?;
         let i = row.get("i").ok_or("audit row has no index")?;
-        let ts = row.get("ts").and_then(Value::as_str).ok_or("audit row has no timestamp")?;
-        let text = row.get("text").and_then(Value::as_str).ok_or("audit row has no text")?;
+        let ts = row
+            .get("ts")
+            .and_then(Value::as_str)
+            .ok_or("audit row has no timestamp")?;
+        let text = row
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or("audit row has no text")?;
         let (seconds, _) = ts.split_once('.').ok_or("invalid Slack timestamp")?;
-        let at = chrono::DateTime::from_timestamp(seconds.parse()?, 0).ok_or("invalid audit time")?;
+        let at =
+            chrono::DateTime::from_timestamp(seconds.parse()?, 0).ok_or("invalid audit time")?;
         if seeded_until.is_some_and(|last| at <= last) {
             return Err("prehistory must precede every audit row".into());
         }
@@ -476,33 +728,56 @@ async fn main() -> Result<(), BoxError> {
             writeln!(out, "{}", json!({"i":i,"outcome":"owner"}))?;
             continue;
         }
-        if let Some(sender @ ("GeekNews" | "Instinct")) = row.get("sender").and_then(Value::as_str) {
-            writeln!(out, "{}", json!({"i":i,"outcome":"external_bot","sender":sender}))?;
+        if let Some(sender @ ("GeekNews" | "Instinct")) = row.get("sender").and_then(Value::as_str)
+        {
+            writeln!(
+                out,
+                "{}",
+                json!({"i":i,"outcome":"external_bot","sender":sender})
+            )?;
             continue;
         }
         let Some(entry) = provenance.remove(ts) else {
             missing += 1;
-            writeln!(out, "{}", json!({"i":i,"outcome":"unclassified","reason":"missing producer evidence"}))?;
+            writeln!(
+                out,
+                "{}",
+                json!({"i":i,"outcome":"unclassified","reason":"missing producer evidence"})
+            )?;
             continue;
         };
-        let judge_cursor: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(rowid), 0) FROM judge_calls")
-            .fetch_one(&pool).await?;
+        let judge_cursor: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(rowid), 0) FROM judge_calls")
+                .fetch_one(&pool)
+                .await?;
         if let Producer::ContentAttachment { parent_ts } = &entry.producer {
             let channel = row.get("channel").and_then(Value::as_str);
             let parent = content_parents.get(parent_ts);
             let suppressed = parent.filter(|(parent_channel, decision)| {
-                channel.is_some() && parent_channel.as_deref() == channel
+                channel.is_some()
+                    && parent_channel.as_deref() == channel
                     && row.get("thread_ts").and_then(Value::as_str) == Some(parent_ts.as_str())
-                    && matches!(decision.as_str(), "duplicate" | "muted" | "internal" | "empty" | "stale")
+                    && matches!(
+                        decision.as_str(),
+                        "duplicate" | "muted" | "internal" | "empty" | "stale"
+                    )
             });
             if let Some((_, decision)) = suppressed {
-                writeln!(out, "{}", json!({"i":i,"outcome":"parent_suppressed",
-                    "parent_ts":parent_ts,"parent_decision":decision,"evidence":entry.evidence}))?;
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"i":i,"outcome":"parent_suppressed",
+                    "parent_ts":parent_ts,"parent_decision":decision,"evidence":entry.evidence})
+                )?;
             } else {
                 missing += 1;
-                writeln!(out, "{}", json!({"i":i,"outcome":"unclassified",
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"i":i,"outcome":"unclassified",
                     "reason":"attachment requires a suppressed content parent in the same channel and thread",
-                    "evidence":entry.evidence}))?;
+                    "evidence":entry.evidence})
+                )?;
             }
             continue;
         }
@@ -513,41 +788,80 @@ async fn main() -> Result<(), BoxError> {
             "SELECT purpose, outcome, used_fallback FROM judge_calls WHERE rowid > ? ORDER BY rowid",
         ).bind(judge_cursor).fetch_all(&pool).await?;
         for (purpose, outcome, used_fallback) in calls {
-            eprintln!("row_judge_call={}", json!({"i":i,"ts":ts,"purpose":purpose,
-                "outcome":outcome,"used_fallback":used_fallback}));
+            eprintln!(
+                "row_judge_call={}",
+                json!({"i":i,"ts":ts,"purpose":purpose,
+                "outcome":outcome,"used_fallback":used_fallback})
+            );
         }
         let (decision, outbox) = match admission {
             Ok(decision) => decision,
             Err(error) => {
                 missing += 1;
-                writeln!(out, "{}", json!({"i":i,"outcome":"unclassified","reason":error.to_string(),"evidence":entry.evidence}))?;
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"i":i,"outcome":"unclassified","reason":error.to_string(),"evidence":entry.evidence})
+                )?;
                 continue;
             }
         };
         if content_parent {
-            content_parents.insert(ts.to_owned(), (row.get("channel").and_then(Value::as_str).map(str::to_owned), decision.clone()));
+            content_parents.insert(
+                ts.to_owned(),
+                (
+                    row.get("channel")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    decision.clone(),
+                ),
+            );
         }
         let delivery_policy = if let Some(id) = outbox {
-            if report_gate::prepare_delivery_at(&pool, id, at).await?.is_some() {
+            if report_gate::prepare_delivery_at(&pool, id, at)
+                .await?
+                .is_some()
+            {
                 "ready"
             } else {
-                let cancelled: Option<String> = sqlx::query_scalar("SELECT cancelled_at FROM chat_outbox WHERE id=?")
-                    .bind(id).fetch_one(&pool).await?;
-                if cancelled.is_some() { "cancelled" } else { "deferred" }
+                let cancelled: Option<String> =
+                    sqlx::query_scalar("SELECT cancelled_at FROM chat_outbox WHERE id=?")
+                        .bind(id)
+                        .fetch_one(&pool)
+                        .await?;
+                if cancelled.is_some() {
+                    "cancelled"
+                } else {
+                    "deferred"
+                }
             }
-        } else { "not_queued" };
-        writeln!(out, "{}", json!({"i":i,"outcome":outcome(&decision),"decision":decision,
+        } else {
+            "not_queued"
+        };
+        writeln!(
+            out,
+            "{}",
+            json!({"i":i,"outcome":outcome(&decision),"decision":decision,
             "stage":"delivery_policy","delivery_policy":delivery_policy,
-            "delivery_checked":outbox.is_some(),"transport_executed":false,"evidence":entry.evidence}))?;
+            "delivery_checked":outbox.is_some(),"transport_executed":false,"evidence":entry.evidence})
+        )?;
     }
-    let decisions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_suppressions").fetch_one(&pool).await?;
+    let decisions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_suppressions")
+        .fetch_one(&pool)
+        .await?;
     let judge_calls: Vec<(String, String, String, bool, i64)> = sqlx::query_as(
         "SELECT purpose, kind, outcome, used_fallback, COUNT(*) FROM judge_calls GROUP BY purpose, kind, outcome, used_fallback ORDER BY purpose, kind, outcome",
     ).fetch_all(&pool).await?;
     for (purpose, kind, outcome, used_fallback, count) in judge_calls {
-        eprintln!("judge_call={}", json!({"purpose":purpose,"kind":kind,"outcome":outcome,"used_fallback":used_fallback,"count":count}));
+        eprintln!(
+            "judge_call={}",
+            json!({"purpose":purpose,"kind":kind,"outcome":outcome,"used_fallback":used_fallback,"count":count})
+        );
     }
-    eprintln!("persisted_decisions={decisions} missing_provenance={missing} unused_provenance={}", provenance.len());
+    eprintln!(
+        "persisted_decisions={decisions} missing_provenance={missing} unused_provenance={}",
+        provenance.len()
+    );
     if missing != 0 || !provenance.is_empty() {
         return Err("replay coverage incomplete".into());
     }

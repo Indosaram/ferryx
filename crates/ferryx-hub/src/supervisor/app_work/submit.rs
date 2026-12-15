@@ -146,8 +146,7 @@ pub(super) async fn resolve_for_turn(
         },
         None => {
             let mentions = turns.mentions(turn);
-            let asked = channel.owner_authored
-                && project_question(pool, owner).await?.is_some();
+            let asked = channel.owner_authored && project_question(pool, owner).await?.is_some();
             let Some(resolved) = resolve_project(
                 pool,
                 &identity.supervisor_id,

@@ -30,9 +30,17 @@ pub async fn cmd_agent_control_get(
     manager: State<'_, Arc<RemoteGatewayManager>>,
 ) -> Result<AgentControlSettings, IpcError> {
     if let Some(client) = manager.daemon_client() {
-        return settings_from(client.send_request(DaemonRequest::AgentControlSettingsGet).await?);
+        return settings_from(
+            client
+                .send_request(DaemonRequest::AgentControlSettingsGet)
+                .await?,
+        );
     }
-    let state = Arc::clone(manager.state().expect("a manager wraps a daemon or a state"));
+    let state = Arc::clone(
+        manager
+            .state()
+            .expect("a manager wraps a daemon or a state"),
+    );
     Ok(state.agent_control_settings())
 }
 
@@ -45,18 +53,27 @@ pub async fn cmd_agent_control_set(
     if let Some(client) = manager.daemon_client() {
         return settings_from(
             client
-                .send_request(DaemonRequest::AgentControlSettingsSet { enabled, excluded_device_ids })
+                .send_request(DaemonRequest::AgentControlSettingsSet {
+                    enabled,
+                    excluded_device_ids,
+                })
                 .await?,
         );
     }
-    let state = Arc::clone(manager.state().expect("a manager wraps a daemon or a state"));
+    let state = Arc::clone(
+        manager
+            .state()
+            .expect("a manager wraps a daemon or a state"),
+    );
     super::run_blocking(move || {
-        state.set_agent_control(enabled, excluded_device_ids).map_err(|error| {
-            IpcError::new(
-                IpcErrorCode::IoError,
-                format!("Failed to save the agent control setting: {error}"),
-            )
-        })
+        state
+            .set_agent_control(enabled, excluded_device_ids)
+            .map_err(|error| {
+                IpcError::new(
+                    IpcErrorCode::IoError,
+                    format!("Failed to save the agent control setting: {error}"),
+                )
+            })
     })
     .await
 }
@@ -68,9 +85,17 @@ pub async fn cmd_agent_control_enable_owner(
     manager: State<'_, Arc<RemoteGatewayManager>>,
 ) -> Result<AgentControlSettings, IpcError> {
     if let Some(client) = manager.daemon_client() {
-        return settings_from(client.send_request(DaemonRequest::AgentControlEnableOwner).await?);
+        return settings_from(
+            client
+                .send_request(DaemonRequest::AgentControlEnableOwner)
+                .await?,
+        );
     }
-    let state = Arc::clone(manager.state().expect("a manager wraps a daemon or a state"));
+    let state = Arc::clone(
+        manager
+            .state()
+            .expect("a manager wraps a daemon or a state"),
+    );
     super::run_blocking(move || {
         state.enable_agent_control_for_owner().map_err(|error| {
             IpcError::new(
@@ -89,10 +114,24 @@ mod tests {
 
     #[test]
     fn an_untyped_daemon_error_means_the_daemon_is_older() {
-        let old = DaemonResponse::Error { message: "Malformed request".into(), code: None, details: None };
-        assert_eq!(settings_from(old).unwrap_err().code, IpcErrorCode::DaemonUpgradeRequired);
-        let typed = DaemonResponse::Error { message: "disk full".into(), code: Some("IO_ERROR".into()), details: None };
-        assert_eq!(settings_from(typed).unwrap_err().code, IpcErrorCode::IoError);
+        let old = DaemonResponse::Error {
+            message: "Malformed request".into(),
+            code: None,
+            details: None,
+        };
+        assert_eq!(
+            settings_from(old).unwrap_err().code,
+            IpcErrorCode::DaemonUpgradeRequired
+        );
+        let typed = DaemonResponse::Error {
+            message: "disk full".into(),
+            code: Some("IO_ERROR".into()),
+            details: None,
+        };
+        assert_eq!(
+            settings_from(typed).unwrap_err().code,
+            IpcErrorCode::IoError
+        );
     }
 
     #[tokio::test]
@@ -106,9 +145,20 @@ mod tests {
             Some(dir.path().join("auth.json")),
         ));
         let pair = |permission, scope| {
-            let pin = state.auth_manager.create_scoped_pairing_code(permission, scope).expect("pin");
-            let token = state.auth_manager.exchange_pairing_code(&pin, "fixture").expect("token").0;
-            state.auth_manager.validate_token(&token).expect("device").id
+            let pin = state
+                .auth_manager
+                .create_scoped_pairing_code(permission, scope)
+                .expect("pin");
+            let token = state
+                .auth_manager
+                .exchange_pairing_code(&pin, "fixture")
+                .expect("token")
+                .0;
+            state
+                .auth_manager
+                .validate_token(&token)
+                .expect("device")
+                .id
         };
         let owner_device = pair(DevicePermission::Control, DeviceAccessScope::Machine);
         let mirror_device = pair(DevicePermission::Control, DeviceAccessScope::Mirror);
@@ -116,17 +166,31 @@ mod tests {
             .manage(Arc::new(RemoteGatewayManager::new(Arc::clone(&state))))
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("mock app");
-        assert!(!state.agent_control_policy.permits(&owner_device), "off until the owner enables it");
+        assert!(
+            !state.agent_control_policy.permits(&owner_device),
+            "off until the owner enables it"
+        );
 
-        let saved = cmd_agent_control_enable_owner(app.state()).await.expect("enable");
+        let saved = cmd_agent_control_enable_owner(app.state())
+            .await
+            .expect("enable");
 
         assert!(saved.enabled);
         assert!(state.agent_control_policy.permits(&owner_device));
-        assert!(!state.agent_control_policy.permits(&mirror_device), "a mirror device is not an owner device");
+        assert!(
+            !state.agent_control_policy.permits(&mirror_device),
+            "a mirror device is not an owner device"
+        );
         // A device paired after enablement is not admitted by it.
         let later = pair(DevicePermission::Control, DeviceAccessScope::Machine);
-        assert!(!state.agent_control_policy.permits(&later), "a later device needs its own enablement");
-        assert!(dir.path().join(crate::agent_control::policy::AGENT_CONTROL_FILE).exists());
+        assert!(
+            !state.agent_control_policy.permits(&later),
+            "a later device needs its own enablement"
+        );
+        assert!(dir
+            .path()
+            .join(crate::agent_control::policy::AGENT_CONTROL_FILE)
+            .exists());
     }
 
     #[tokio::test]
@@ -143,12 +207,22 @@ mod tests {
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("mock app");
 
-        assert!(!cmd_agent_control_get(app.state()).await.expect("get").enabled);
-        let saved = cmd_agent_control_set(app.state(), true, vec!["dev-1".into()]).await.expect("set");
+        assert!(
+            !cmd_agent_control_get(app.state())
+                .await
+                .expect("get")
+                .enabled
+        );
+        let saved = cmd_agent_control_set(app.state(), true, vec!["dev-1".into()])
+            .await
+            .expect("set");
         assert!(saved.enabled);
         assert_eq!(saved.excluded_device_ids, vec!["dev-1".to_string()]);
         assert!(state.agent_control_policy.permits("dev-2"));
         assert!(!state.agent_control_policy.permits("dev-1"));
-        assert!(dir.path().join(crate::agent_control::policy::AGENT_CONTROL_FILE).exists());
+        assert!(dir
+            .path()
+            .join(crate::agent_control::policy::AGENT_CONTROL_FILE)
+            .exists());
     }
 }

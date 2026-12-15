@@ -70,7 +70,10 @@ pub async fn convert_at_startup(
     drain: Duration,
 ) -> Result<Conversion, SupervisorError> {
     convert_with(pool, drain, |lanes| {
-        tracing::info!(?lanes, "waiting for running legacy turns before recording the supervisor conversion");
+        tracing::info!(
+            ?lanes,
+            "waiting for running legacy turns before recording the supervisor conversion"
+        );
     })
     .await
 }
@@ -115,7 +118,10 @@ pub(crate) async fn convert_with(
         }
     }
     if conversion != Conversion::default() {
-        tracing::info!(?conversion, "the legacy supervision intake was converted at startup");
+        tracing::info!(
+            ?conversion,
+            "the legacy supervision intake was converted at startup"
+        );
     }
     Ok(conversion)
 }
@@ -169,7 +175,8 @@ async fn mark_uncertain(pool: &SqlitePool, state: &str) -> Result<Vec<String>, s
 }
 
 const STOPPED_DETAIL: &str = "startup conversion: legacy owner turns, the legacy goal loop and the kibitzer lead wake no longer exist";
-const ENABLED_DETAIL: &str = "startup conversion: the unified supervisor admits, dispatches and wakes";
+const ENABLED_DETAIL: &str =
+    "startup conversion: the unified supervisor admits, dispatches and wakes";
 
 /// The identities of an installation with legacy history, oldest first; none without history.
 async fn identities_to_convert(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
@@ -206,7 +213,14 @@ async fn record_stop(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
         .rows_affected()
             == 1;
         if stopped {
-            log_step(&mut tx, &supervisor_id, "legacy_intake_stopped", STOPPED_DETAIL, &now).await?;
+            log_step(
+                &mut tx,
+                &supervisor_id,
+                "legacy_intake_stopped",
+                STOPPED_DETAIL,
+                &now,
+            )
+            .await?;
         }
         tx.commit().await?;
         if stopped {
@@ -234,7 +248,14 @@ async fn record_open(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
         .rows_affected()
             == 1;
         if enabled {
-            log_step(&mut tx, &supervisor_id, "unified_intake_enabled", ENABLED_DETAIL, &now).await?;
+            log_step(
+                &mut tx,
+                &supervisor_id,
+                "unified_intake_enabled",
+                ENABLED_DETAIL,
+                &now,
+            )
+            .await?;
         }
         tx.commit().await?;
         if enabled {
@@ -354,7 +375,10 @@ pub fn require_engine(health: Option<&SupervisorHealth>) -> Result<(), Superviso
     if !missing.is_empty() {
         return Err(SupervisorError::EngineUnavailable {
             code: "MHC_CAPABILITY_MISSING",
-            detail: format!("the mhc supervisor engine does not advertise {}", missing.join(", ")),
+            detail: format!(
+                "the mhc supervisor engine does not advertise {}",
+                missing.join(", ")
+            ),
         });
     }
     Ok(())

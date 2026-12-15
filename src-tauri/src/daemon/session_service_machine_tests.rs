@@ -197,10 +197,7 @@ async fn path_bearing_report_child() {
         return;
     };
     let root = PathBuf::from(root);
-    let owner = DaemonServer::new_with_paths(
-        Some(root.join("config")),
-        Some(root.join("auth")),
-    );
+    let owner = DaemonServer::new_with_paths(Some(root.join("config")), Some(root.join("auth")));
     let service = owner.session_service.clone();
     let workspace = service
         .workspace_service
@@ -253,7 +250,10 @@ async fn path_bearing_report_child() {
     assert_eq!(admitted.agent_type.as_deref(), Some("omo"));
     let provider = admitted.provider_session.expect("the provider is kept");
     assert_eq!(provider.id, PATH_PROBE_ID);
-    assert_eq!(provider.launcher, Some(crate::daemon::protocol::AgentLauncher::Mhc));
+    assert_eq!(
+        provider.launcher,
+        Some(crate::daemon::protocol::AgentLauncher::Mhc)
+    );
     assert!(
         provider.transcript_path.is_none(),
         "the reported path must not survive admission on an mhc-owned pane"
@@ -325,11 +325,7 @@ async fn path_bearing_report_on_a_non_mhc_owner_is_refused() {
         "AGENT_RESUME_INVALID",
         "a path on a pane no `mhc` owns is refused, never stripped and admitted"
     );
-    service
-        .terminal_service
-        .close_session(&id)
-        .await
-        .unwrap();
+    service.terminal_service.close_session(&id).await.unwrap();
     service.wait_machine_lifecycle(&id).await.unwrap();
 }
 
@@ -370,7 +366,10 @@ fn fork_create_row_omits_source_provider_session_and_resume_keeps_it() {
         mode: crate::daemon::protocol::ContinueMode::Resume,
     };
     // This is the provider_session written onto the machine createSession journal row.
-    assert_eq!(super::published_create_provider_session_for_startup(&fork), None);
+    assert_eq!(
+        super::published_create_provider_session_for_startup(&fork),
+        None
+    );
     assert_eq!(
         super::published_create_provider_session_for_startup(&resume),
         Some(source.clone())
@@ -486,23 +485,37 @@ async fn a_close_names_its_target_by_the_issued_epoch_and_never_by_the_serving_o
     let issued = target();
     let successor = Epoch(issued.daemon_epoch.0 + 1);
     let id = service
-        .spawn_machine(request, "device".into(), "digest".into(), issued.clone(), Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(())))
+        .spawn_machine(
+            request,
+            "device".into(),
+            "digest".into(),
+            issued.clone(),
+            Instant::now() + Duration::from_secs(10),
+            Arc::new(|| Ok(())),
+        )
         .await
         .unwrap();
     let pty = service.terminal_service.get_session(&id).unwrap();
-    let close = |request: &'static str, expected_epoch: Epoch| crate::daemon::session_service::MachineClose {
-        device: "device",
-        request,
-        digest: request,
-        id: &id,
-        expected_epoch,
-        check: Arc::new(|| Ok(())),
+    let close = |request: &'static str, expected_epoch: Epoch| {
+        crate::daemon::session_service::MachineClose {
+            device: "device",
+            request,
+            digest: request,
+            id: &id,
+            expected_epoch,
+            check: Arc::new(|| Ok(())),
+        }
     };
 
     // A successor generation's epoch is stale for the target, and refused before any intent.
     let stale = service.close_machine(close("close-stale", successor)).await;
     assert_eq!(stale.unwrap_err(), "STALE_EPOCH");
-    assert!(service.workspace_service.journal.reconcile("device", "close-stale").unwrap().is_none());
+    assert!(service
+        .workspace_service
+        .journal
+        .reconcile("device", "close-stale")
+        .unwrap()
+        .is_none());
     assert!(matches!(pty.state(), PtySessionState::Running));
 
     service
@@ -511,14 +524,31 @@ async fn a_close_names_its_target_by_the_issued_epoch_and_never_by_the_serving_o
         .expect("a close with the issued epoch ends the session");
     assert!(pty.is_reaped(), "the close ended the process");
     assert!(!service.terminal_service.list_sessions().contains(&id));
-    let record = service.workspace_service.journal.session(&id).unwrap().unwrap();
-    assert!(!record.session.running && record.exit.is_some(), "the journal records the exit");
-    let Operation::Completed { .. } = service.workspace_service.journal.reconcile("device", "close-issued").unwrap().unwrap().operation else {
+    let record = service
+        .workspace_service
+        .journal
+        .session(&id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !record.session.running && record.exit.is_some(),
+        "the journal records the exit"
+    );
+    let Operation::Completed { .. } = service
+        .workspace_service
+        .journal
+        .reconcile("device", "close-issued")
+        .unwrap()
+        .unwrap()
+        .operation
+    else {
         panic!("the close is journaled as completed, not left pending or unknown");
     };
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
 }
 
 /// Serves a real keeper from a private runtime directory and installs it on `service` with new
@@ -527,7 +557,10 @@ async fn a_close_names_its_target_by_the_issued_epoch_and_never_by_the_serving_o
 fn install_real_keeper(
     service: &DaemonSessionService,
     name: &str,
-) -> (tempfile::TempDir, Arc<crate::daemon::keeper_session::KeeperRuntime>) {
+) -> (
+    tempfile::TempDir,
+    Arc<crate::daemon::keeper_session::KeeperRuntime>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let uid = unsafe { libc::getuid() };
     let endpoint = ferryx_ptykeeper::endpoint::Endpoint::new(dir.path(), uid).expect("endpoint");
@@ -536,7 +569,9 @@ fn install_real_keeper(
     let state = Arc::new(ferryx_ptykeeper::server::ServerState::new(server, uid));
     std::thread::spawn(move || ferryx_ptykeeper::server::serve(listener, state, endpoint));
     let store = crate::daemon::keeper_session::OwnershipStore::in_runtime_dir(dir.path());
-    store.set_keeper_enabled(true).expect("route new sessions to the keeper");
+    store
+        .set_keeper_enabled(true)
+        .expect("route new sessions to the keeper");
     let keeper = Arc::new(crate::daemon::keeper_session::KeeperRuntime::new(
         crate::daemon::keeper_session::KeeperSessionHost::new(dir.path()),
         Arc::new(crate::daemon::keeper_session::KeeperOwnership::new(
@@ -561,15 +596,28 @@ async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
 
     let issued = target();
     let id = service
-        .spawn_machine(request, "device".into(), "digest".into(), issued.clone(), Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(())))
+        .spawn_machine(
+            request,
+            "device".into(),
+            "digest".into(),
+            issued.clone(),
+            Instant::now() + Duration::from_secs(10),
+            Arc::new(|| Ok(())),
+        )
         .await
         .expect("the keeper spawns the shell");
     assert!(
         service.terminal_service.keeper_serves(&id),
         "the spawn must be keeper-routed for this case to mean anything"
     );
-    assert!(service.terminal_service.get_session(&id).is_none(), "no direct PtySession backs it");
-    let pid = keeper.status(&id).expect("the keeper reports the session").pid;
+    assert!(
+        service.terminal_service.get_session(&id).is_none(),
+        "no direct PtySession backs it"
+    );
+    let pid = keeper
+        .status(&id)
+        .expect("the keeper reports the session")
+        .pid;
 
     tokio::time::timeout(
         Duration::from_secs(30),
@@ -586,7 +634,10 @@ async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
     .expect("close_machine settles")
     .expect("a paired close of a keeper session succeeds");
 
-    assert!(!service.terminal_service.keeper_serves(&id), "the keeper no longer serves it");
+    assert!(
+        !service.terminal_service.keeper_serves(&id),
+        "the keeper no longer serves it"
+    );
     assert!(keeper.status(&id).is_none());
     let probe = unsafe { libc::kill(pid as libc::pid_t, 0) };
     assert_eq!(
@@ -594,14 +645,31 @@ async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
         (-1, Some(libc::ESRCH)),
         "the shell (pid {pid}) is gone"
     );
-    let record = service.workspace_service.journal.session(&id).unwrap().unwrap();
-    assert!(!record.session.running && record.exit.is_some(), "the journal records the exit");
-    let Operation::Completed { .. } = service.workspace_service.journal.reconcile("device", "close-keeper").unwrap().unwrap().operation else {
+    let record = service
+        .workspace_service
+        .journal
+        .session(&id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !record.session.running && record.exit.is_some(),
+        "the journal records the exit"
+    );
+    let Operation::Completed { .. } = service
+        .workspace_service
+        .journal
+        .reconcile("device", "close-keeper")
+        .unwrap()
+        .unwrap()
+        .operation
+    else {
         panic!("the close is journaled as completed, not left pending or unknown");
     };
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
 }
 
 #[cfg(unix)]
@@ -615,20 +683,34 @@ async fn a_keeper_held_session_details_as_running_and_admits_attach() {
     let (_keeper_dir, keeper) = install_real_keeper(&service, "keeper-detail-test");
     let issued = target();
     let id = service
-        .spawn_machine(request, "device".into(), "digest".into(), issued.clone(), Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(())))
+        .spawn_machine(
+            request,
+            "device".into(),
+            "digest".into(),
+            issued.clone(),
+            Instant::now() + Duration::from_secs(10),
+            Arc::new(|| Ok(())),
+        )
         .await
         .expect("the keeper spawns the shell");
     assert!(
         service.terminal_service.keeper_serves(&id),
         "the spawn must be keeper-routed for this case to mean anything"
     );
-    assert!(service.terminal_service.get_session(&id).is_none(), "no direct PtySession backs it");
+    assert!(
+        service.terminal_service.get_session(&id).is_none(),
+        "no direct PtySession backs it"
+    );
 
     match service.machine_detail(&id, issued.daemon_epoch).unwrap() {
         SessionDetail::Running { session } => {
             assert_eq!(session.target, issued);
             assert!(session.running);
-            assert_eq!((session.cols, session.rows), (80, 24), "geometry from the keeper's record");
+            assert_eq!(
+                (session.cols, session.rows),
+                (80, 24),
+                "geometry from the keeper's record"
+            );
         }
         other => panic!("a keeper-held session must detail as running, got {other:?}"),
     }
@@ -654,12 +736,17 @@ async fn a_keeper_held_session_details_as_running_and_admits_attach() {
     .expect("the session detail reported as running is closable");
     assert!(keeper.status(&id).is_none());
     assert!(
-        matches!(service.machine_detail(&id, issued.daemon_epoch).unwrap(), SessionDetail::Exited { .. }),
+        matches!(
+            service.machine_detail(&id, issued.daemon_epoch).unwrap(),
+            SessionDetail::Exited { .. }
+        ),
         "a closed keeper session details as exited"
     );
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
 }
 
 #[cfg(unix)]
@@ -672,19 +759,28 @@ async fn a_session_adopted_across_a_rolling_handover_details_as_running() {
     let issued = target();
     let id = owner
         .session_service
-        .spawn_machine(request, "device".into(), "digest".into(), issued.clone(), Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(())))
+        .spawn_machine(
+            request,
+            "device".into(),
+            "digest".into(),
+            issued.clone(),
+            Instant::now() + Duration::from_secs(10),
+            Arc::new(|| Ok(())),
+        )
         .await
         .unwrap();
     let (config, auth) = (root.path().join("config"), root.path().join("auth"));
-    let successor = tokio::task::spawn_blocking(move || {
-        DaemonServer::new_with_paths(Some(config), Some(auth))
-    })
-    .await
-    .unwrap();
+    let successor =
+        tokio::task::spawn_blocking(move || DaemonServer::new_with_paths(Some(config), Some(auth)))
+            .await
+            .unwrap();
     let serving = Epoch(issued.daemon_epoch.0 + 1);
     assert!(
         matches!(
-            successor.session_service.machine_detail(&id, serving).unwrap(),
+            successor
+                .session_service
+                .machine_detail(&id, serving)
+                .unwrap(),
             SessionDetail::Expired { .. }
         ),
         "before the PTY moves, the successor runs nothing for it"
@@ -707,16 +803,25 @@ async fn a_session_adopted_across_a_rolling_handover_details_as_running() {
         .adopt_transferred_session(master, snapshot)
         .expect("the successor adopts the PTY");
 
-    match successor.session_service.machine_detail(&id, serving).unwrap() {
+    match successor
+        .session_service
+        .machine_detail(&id, serving)
+        .unwrap()
+    {
         SessionDetail::Running { session } => {
-            assert_eq!(session.target, issued, "the target keeps the epoch it was issued under");
+            assert_eq!(
+                session.target, issued,
+                "the target keeps the epoch it was issued under"
+            );
             assert_eq!((session.cols, session.rows), (80, 24));
         }
         other => panic!("an adopted live session must detail as running, got {other:?}"),
     }
     drop(successor);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1182,7 +1287,10 @@ async fn a_session_has_exactly_one_daemon_engine_after_attach() {
     let hub = terminals.output_hub();
     hub.register_session(&session_id);
     hub.record_initial_size(&session_id, 120, 40);
-    hub.publish(&session_id, "\x1b]2;⠋ Claude Code\x07working\r\n".as_bytes().to_vec());
+    hub.publish(
+        &session_id,
+        "\x1b]2;⠋ Claude Code\x07working\r\n".as_bytes().to_vec(),
+    );
     let metadata_task = super::session_metadata_events::MetadataOwner {
         workspaces: service.workspace_service.clone(),
         terminals: Arc::clone(&terminals),
@@ -1271,7 +1379,9 @@ async fn an_osc_title_reaches_the_metadata_event_within_100ms() {
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("session closed"),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        panic!("session closed")
+                    }
                 }
             }
         })
@@ -1343,7 +1453,9 @@ async fn an_osc_title_reaches_the_metadata_event_within_100ms() {
         .iter()
         .zip(&reported)
         .map(|(published, reported)| {
-            reported.unwrap().saturating_duration_since(published.expect("the title bytes were published"))
+            reported
+                .unwrap()
+                .saturating_duration_since(published.expect("the title bytes were published"))
         })
         .collect();
     eprintln!(
@@ -1354,9 +1466,16 @@ async fn an_osc_title_reaches_the_metadata_event_within_100ms() {
     // The median, so one slow journal write under a loaded test host does not decide it.
     latencies.sort();
     let median = latencies[TITLES / 2];
-    assert!(median < Duration::from_millis(100), "median title event latency {median:?}");
+    assert!(
+        median < Duration::from_millis(100),
+        "median title event latency {median:?}"
+    );
 
-    service.terminal_service.close_session(&session_id).await.unwrap();
+    service
+        .terminal_service
+        .close_session(&session_id)
+        .await
+        .unwrap();
     service.wait_machine_lifecycle(&session_id).await.unwrap();
     drop(service);
     drop(owner);
@@ -1452,7 +1571,6 @@ fn projector_child_last_stage(combined: &str) -> String {
         .lines()
         .filter_map(|line| {
             line.split_once("PROJECTOR-STAGE ")
-
                 .map(|(_, stage)| stage.trim().to_owned())
         })
         .next_back()
@@ -1649,7 +1767,9 @@ async fn projector_child_case(name: &str) {
     // of being flattened into a timeout that never happened.
     let reaped = match waited {
         Ok(status) => Some(status),
-        Err(_) => tokio::time::timeout(PROJECTOR_CLEANUP_BOUND, child.wait()).await.ok(),
+        Err(_) => tokio::time::timeout(PROJECTOR_CLEANUP_BOUND, child.wait())
+            .await
+            .ok(),
     };
     let drained = tokio::time::timeout(PROJECTOR_DRAIN_BOUND, async {
         let _ = (&mut stdout_task).await;
@@ -1679,8 +1799,7 @@ async fn projector_child_case(name: &str) {
     // Distinguish a scenario stall from a shutdown stall: the child prints its scenario sentinel
     // only after its assertions, so a sentinel plus a timeout means the body finished and the
     // process did not exit - the stage the earlier revision could not name.
-    let body = if combined.contains("F1-PROJECTOR") && !combined.contains("F1-PROJECTOR-SKIPPED")
-    {
+    let body = if combined.contains("F1-PROJECTOR") && !combined.contains("F1-PROJECTOR-SKIPPED") {
         "body completed, the process did not exit"
     } else {
         "body did not complete"
@@ -1728,7 +1847,6 @@ async fn projector_child_case(name: &str) {
     );
 }
 
-
 /// Child-mode sentinel: a child body runs only when the parent armed this root, so selecting the
 /// child directly or running the full suite is a no-op instead of a failure - the standalone
 /// handling `provider_resume_child` already uses. An unarmed child never reaches the fixture, so
@@ -1743,7 +1861,8 @@ fn projector_child_standalone_return() {
 
 /// Private fixture: a registered plain workspace plus a daemon whose durable identity, catalog and
 /// session metadata all live inside the child's own root.
-async fn projector_child_fixture() -> Option<(PathBuf, DaemonServer, Arc<DaemonSessionService>, PathBuf)> {
+async fn projector_child_fixture(
+) -> Option<(PathBuf, DaemonServer, Arc<DaemonSessionService>, PathBuf)> {
     let root = projector_child_root_if_armed()?;
     projector_child_stage("fixture");
     // Armed means the parent aimed the whole identity surface at a private fixture, so refuse a
@@ -1759,10 +1878,8 @@ async fn projector_child_fixture() -> Option<(PathBuf, DaemonServer, Arc<DaemonS
     );
     let project = root.join("project");
     std::fs::create_dir_all(project.join("sub")).unwrap();
-    let owner = DaemonServer::new_with_paths(
-        Some(root.join("data/config")),
-        Some(root.join("data/auth")),
-    );
+    let owner =
+        DaemonServer::new_with_paths(Some(root.join("data/config")), Some(root.join("data/auth")));
     let service = owner.session_service.clone();
     service
         .workspace_service
@@ -1781,7 +1898,19 @@ async fn projector_child_spawn(
 ) -> String {
     projector_child_stage("spawn");
     service
-        .handle_spawn(request_id, "projector-ws", crate::daemon::session_service::SpawnOptions { worktree: None, cwd, cols, rows, shell: None }, None, None)
+        .handle_spawn(
+            request_id,
+            "projector-ws",
+            crate::daemon::session_service::SpawnOptions {
+                worktree: None,
+                cwd,
+                cols,
+                rows,
+                shell: None,
+            },
+            None,
+            None,
+        )
         .await
         .unwrap()
 }
@@ -1865,7 +1994,9 @@ async fn projector_desktop_gui_child_canonical_local_target() {
         other => panic!("desktop GUI session detail was not running: {other:?}"),
     }
     assert_eq!(
-        service.machine_detail("no-such-session", epoch).unwrap_err(),
+        service
+            .machine_detail("no-such-session", epoch)
+            .unwrap_err(),
         "SESSION_NOT_FOUND"
     );
     assert!(uuid::Uuid::parse_str(&projected.target.machine_id).is_ok());
@@ -1873,7 +2004,10 @@ async fn projector_desktop_gui_child_canonical_local_target() {
     // The served identity is this machine's durable one, persisted inside the fixture, not
     // derived from the session id or a journal record.
     let identity_dir = owner.remote_state().identity_dir.as_deref().unwrap();
-    assert_ne!(identity_dir, crate::remote::auth::canonical_identity_dir().unwrap());
+    assert_ne!(
+        identity_dir,
+        crate::remote::auth::canonical_identity_dir().unwrap()
+    );
     let identity_path = identity_dir.join("identity.json");
     assert!(
         identity_path.starts_with(&root),
@@ -2115,13 +2249,7 @@ async fn spawn_machine_supports_verified_external_git_worktree_and_refuses_unreg
     crate::worktree::run_git(&repo_root, &["commit", "-m", "init"]).unwrap();
     crate::worktree::run_git(
         &repo_root,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "lane/a",
-            ext_wt.to_str().unwrap(),
-        ],
+        &["worktree", "add", "-b", "lane/a", ext_wt.to_str().unwrap()],
     )
     .unwrap();
 

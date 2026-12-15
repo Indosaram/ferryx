@@ -275,7 +275,10 @@ const DIRECT_TAB_STEP_IDS: [(&str, &str, &str); 2] = [
 /// A chord that opens the tab switcher: bare Ctrl (no Cmd/Meta, no Alt) on Tab, PageUp or
 /// PageDown. Only these get the Control key-up that commits the switcher.
 fn is_switcher_chord(chord: &Chord) -> bool {
-    chord.ctrl && !chord.meta && !chord.alt && matches!(chord.key, KeyId::Tab | KeyId::PageUp | KeyId::PageDown)
+    chord.ctrl
+        && !chord.meta
+        && !chord.alt
+        && matches!(chord.key, KeyId::Tab | KeyId::PageUp | KeyId::PageDown)
 }
 
 /// The (guest id, monitor event) for a matched `ts` action unless the chord is a switcher chord.
@@ -299,11 +302,23 @@ enum NativeConsumer {
 
 fn primary_chord(platform: KeyPlatform, key: KeyId, shift: bool) -> Chord {
     let mac = platform == KeyPlatform::Mac;
-    Chord { key, ctrl: !mac, meta: mac, alt: false, shift }
+    Chord {
+        key,
+        ctrl: !mac,
+        meta: mac,
+        alt: false,
+        shift,
+    }
 }
 
 fn ctrl_chord(key: KeyId, shift: bool) -> Chord {
-    Chord { key, ctrl: true, meta: false, alt: false, shift }
+    Chord {
+        key,
+        ctrl: true,
+        meta: false,
+        alt: false,
+        shift,
+    }
 }
 
 fn select_digit(id: &str, prefix: &str) -> Option<u8> {
@@ -315,12 +330,20 @@ fn select_digit(id: &str, prefix: &str) -> Option<u8> {
 
 /// The chords each consumer intercepted before user bindings existed.
 fn default_chords(consumer: NativeConsumer, id: &str, platform: KeyPlatform) -> Vec<Chord> {
-    use KeyId::{BracketLeft, BracketRight, Comma, Digit, Equal, Letter, Minus, PageDown, PageUp, Tab};
+    use KeyId::{
+        BracketLeft, BracketRight, Comma, Digit, Equal, Letter, Minus, PageDown, PageUp, Tab,
+    };
     let p = |key, shift| primary_chord(platform, key, shift);
     let browser = consumer == NativeConsumer::BrowserGuest;
     if let Some(digit) = select_digit(id, "workspace.select") {
         let mac = platform == KeyPlatform::Mac;
-        return vec![Chord { key: Digit(digit), ctrl: false, meta: mac, alt: !mac, shift: false }];
+        return vec![Chord {
+            key: Digit(digit),
+            ctrl: false,
+            meta: mac,
+            alt: !mac,
+            shift: false,
+        }];
     }
     if let Some(digit) = select_digit(id, "tab.select") {
         return vec![ctrl_chord(Digit(digit), false)];
@@ -406,9 +429,21 @@ fn binding_key(key: &str) -> Option<KeyId> {
 fn binding_chord(binding: &NativeBinding, platform: KeyPlatform) -> Option<Chord> {
     let key = binding_key(&binding.key)?;
     Some(if platform == KeyPlatform::Mac {
-        Chord { key, ctrl: binding.control, meta: binding.primary, alt: binding.alt, shift: binding.shift }
+        Chord {
+            key,
+            ctrl: binding.control,
+            meta: binding.primary,
+            alt: binding.alt,
+            shift: binding.shift,
+        }
     } else {
-        Chord { key, ctrl: binding.primary || binding.control, meta: false, alt: binding.alt, shift: binding.shift }
+        Chord {
+            key,
+            ctrl: binding.primary || binding.control,
+            meta: false,
+            alt: binding.alt,
+            shift: binding.shift,
+        }
     })
 }
 
@@ -453,7 +488,13 @@ pub fn chord_to_action_in(
     platform: KeyPlatform,
 ) -> Option<&'static str> {
     let ids = BROWSER_ACTION_IDS.iter().map(|(ts, _)| *ts);
-    let ts = lookup(ids, NativeConsumer::BrowserGuest, overrides, &[chord], platform)?;
+    let ts = lookup(
+        ids,
+        NativeConsumer::BrowserGuest,
+        overrides,
+        &[chord],
+        platform,
+    )?;
     if let Some((guest, _)) = direct_tab_step(ts, &[chord]) {
         return Some(guest);
     }
@@ -474,7 +515,13 @@ pub fn monitor_action_in(
     candidates: &[Chord],
 ) -> Option<(&'static str, Option<u8>)> {
     let ids = MONITOR_ACTION_IDS.iter().map(|(ts, ..)| *ts);
-    let ts = lookup(ids, NativeConsumer::MacMonitor, overrides, candidates, KeyPlatform::Mac)?;
+    let ts = lookup(
+        ids,
+        NativeConsumer::MacMonitor,
+        overrides,
+        candidates,
+        KeyPlatform::Mac,
+    )?;
     if let Some((_, event)) = direct_tab_step(ts, candidates) {
         return Some((event, None));
     }
@@ -619,10 +666,32 @@ fn legacy_chord_to_action(chord: Chord, platform: KeyPlatform) -> Option<&'stati
 /// [`KeyId`]. Pure data so it is testable on every OS; used by the macOS key monitor.
 pub fn mac_key_id(key_code: u16) -> KeyId {
     const LETTERS: [(u16, char); 26] = [
-        (0, 'a'), (11, 'b'), (8, 'c'), (2, 'd'), (14, 'e'), (3, 'f'), (5, 'g'), (4, 'h'),
-        (34, 'i'), (38, 'j'), (40, 'k'), (37, 'l'), (46, 'm'), (45, 'n'), (31, 'o'),
-        (35, 'p'), (12, 'q'), (15, 'r'), (1, 's'), (17, 't'), (32, 'u'), (9, 'v'),
-        (13, 'w'), (7, 'x'), (16, 'y'), (6, 'z'),
+        (0, 'a'),
+        (11, 'b'),
+        (8, 'c'),
+        (2, 'd'),
+        (14, 'e'),
+        (3, 'f'),
+        (5, 'g'),
+        (4, 'h'),
+        (34, 'i'),
+        (38, 'j'),
+        (40, 'k'),
+        (37, 'l'),
+        (46, 'm'),
+        (45, 'n'),
+        (31, 'o'),
+        (35, 'p'),
+        (12, 'q'),
+        (15, 'r'),
+        (1, 's'),
+        (17, 't'),
+        (32, 'u'),
+        (9, 'v'),
+        (13, 'w'),
+        (7, 'x'),
+        (16, 'y'),
+        (6, 'z'),
     ];
     const DIGITS: [u16; 10] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25];
     if let Some((_, letter)) = LETTERS.iter().find(|(code, _)| *code == key_code) {
@@ -648,11 +717,18 @@ pub fn mac_key_id(key_code: u16) -> KeyId {
 mod tests {
     use super::*;
 
-    const PLATFORMS: [KeyPlatform; 3] = [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux];
+    const PLATFORMS: [KeyPlatform; 3] =
+        [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux];
     const SELF_SCOPED: [&str; 4] = ["back", "forward", "reload", "reload-hard"];
 
     fn chord(key: KeyId, ctrl: bool, meta: bool, alt: bool, shift: bool) -> Chord {
-        Chord { key, ctrl, meta, alt, shift }
+        Chord {
+            key,
+            ctrl,
+            meta,
+            alt,
+            shift,
+        }
     }
 
     /// The platform's primary modifier: Cmd on macOS, Ctrl elsewhere.
@@ -699,44 +775,101 @@ mod tests {
             let key = KeyId::Digit(digit);
             let ws = format!("workspace-select-{digit}");
             let tab = format!("tab-select-{digit}");
-            assert_eq!(chord_to_action(chord(key, false, true, false, false), KeyPlatform::Mac), Some(ws.as_str()));
+            assert_eq!(
+                chord_to_action(chord(key, false, true, false, false), KeyPlatform::Mac),
+                Some(ws.as_str())
+            );
             for platform in [KeyPlatform::Windows, KeyPlatform::Linux] {
-                assert_eq!(chord_to_action(chord(key, false, false, true, false), platform), Some(ws.as_str()));
+                assert_eq!(
+                    chord_to_action(chord(key, false, false, true, false), platform),
+                    Some(ws.as_str())
+                );
                 // Cmd/Meta+digit is not a workspace chord off macOS.
-                assert_eq!(chord_to_action(chord(key, false, true, false, false), platform), None);
+                assert_eq!(
+                    chord_to_action(chord(key, false, true, false, false), platform),
+                    None
+                );
             }
             for platform in PLATFORMS {
-                assert_eq!(chord_to_action(chord(key, true, false, false, false), platform), Some(tab.as_str()));
+                assert_eq!(
+                    chord_to_action(chord(key, true, false, false, false), platform),
+                    Some(tab.as_str())
+                );
             }
         }
         // Alt+digit is not a workspace chord on macOS (it types characters there).
-        assert_eq!(chord_to_action(chord(KeyId::Digit(1), false, false, true, false), KeyPlatform::Mac), None);
+        assert_eq!(
+            chord_to_action(
+                chord(KeyId::Digit(1), false, false, true, false),
+                KeyPlatform::Mac
+            ),
+            None
+        );
     }
 
     #[test]
     fn ctrl_tab_and_page_keys_cycle_tabs_everywhere() {
         for platform in PLATFORMS {
-            assert_eq!(chord_to_action(chord(KeyId::Tab, true, false, false, false), platform), Some("tab-next"));
-            assert_eq!(chord_to_action(chord(KeyId::Tab, true, false, false, true), platform), Some("tab-previous"));
-            assert_eq!(chord_to_action(chord(KeyId::PageDown, true, false, false, false), platform), Some("tab-next"));
-            assert_eq!(chord_to_action(chord(KeyId::PageUp, true, false, false, false), platform), Some("tab-previous"));
+            assert_eq!(
+                chord_to_action(chord(KeyId::Tab, true, false, false, false), platform),
+                Some("tab-next")
+            );
+            assert_eq!(
+                chord_to_action(chord(KeyId::Tab, true, false, false, true), platform),
+                Some("tab-previous")
+            );
+            assert_eq!(
+                chord_to_action(chord(KeyId::PageDown, true, false, false, false), platform),
+                Some("tab-next")
+            );
+            assert_eq!(
+                chord_to_action(chord(KeyId::PageUp, true, false, false, false), platform),
+                Some("tab-previous")
+            );
         }
     }
 
     #[test]
     fn bracket_chords_step_tabs_directly_while_ctrl_tab_keeps_the_switcher() {
         for platform in PLATFORMS {
-            assert_eq!(chord_to_action(primary(platform, KeyId::BracketRight, true), platform), Some("tab-cycle-next"));
-            assert_eq!(chord_to_action(primary(platform, KeyId::BracketLeft, true), platform), Some("tab-cycle-previous"));
-            assert_eq!(chord_to_action(chord(KeyId::Tab, true, false, false, false), platform), Some("tab-next"));
+            assert_eq!(
+                chord_to_action(primary(platform, KeyId::BracketRight, true), platform),
+                Some("tab-cycle-next")
+            );
+            assert_eq!(
+                chord_to_action(primary(platform, KeyId::BracketLeft, true), platform),
+                Some("tab-cycle-previous")
+            );
+            assert_eq!(
+                chord_to_action(chord(KeyId::Tab, true, false, false, false), platform),
+                Some("tab-next")
+            );
         }
         let mac = |key, shift| chord(key, false, true, false, shift);
-        assert_eq!(monitor_action_in(None, &[mac(KeyId::BracketRight, true)]), Some(("menu_cycle_next_tab", None)));
-        assert_eq!(monitor_action_in(None, &[mac(KeyId::BracketLeft, true)]), Some(("menu_cycle_prev_tab", None)));
-        assert_eq!(monitor_action_in(None, &[chord(KeyId::Tab, true, false, false, false)]), Some(("menu_next_tab", None)));
-        assert_eq!(monitor_action_in(None, &[chord(KeyId::Tab, true, false, false, true)]), Some(("menu_prev_tab", None)));
+        assert_eq!(
+            monitor_action_in(None, &[mac(KeyId::BracketRight, true)]),
+            Some(("menu_cycle_next_tab", None))
+        );
+        assert_eq!(
+            monitor_action_in(None, &[mac(KeyId::BracketLeft, true)]),
+            Some(("menu_cycle_prev_tab", None))
+        );
+        assert_eq!(
+            monitor_action_in(None, &[chord(KeyId::Tab, true, false, false, false)]),
+            Some(("menu_next_tab", None))
+        );
+        assert_eq!(
+            monitor_action_in(None, &[chord(KeyId::Tab, true, false, false, true)]),
+            Some(("menu_prev_tab", None))
+        );
         // Ctrl+PageUp/PageDown stay switcher chords too.
-        assert_eq!(chord_to_action(chord(KeyId::PageDown, true, false, false, false), KeyPlatform::Linux), Some("tab-next"));
+        assert_eq!(
+            chord_to_action(
+                chord(KeyId::PageDown, true, false, false, false),
+                KeyPlatform::Linux
+            ),
+            Some("tab-next")
+        );
     }
 
     #[test]
@@ -745,7 +878,10 @@ mod tests {
         // commits on Control key-up, which a Cmd/Alt chord never sends.
         let table = overrides(&[
             ("tab.next", Some(binding("n", true, false, true, false))),
-            ("tab.previous", Some(binding("PageUp", false, true, false, false))),
+            (
+                "tab.previous",
+                Some(binding("PageUp", false, true, false, false)),
+            ),
         ]);
         let rebound = |platform| {
             let mut c = primary(platform, KeyId::Letter('n'), false);
@@ -753,9 +889,16 @@ mod tests {
             c
         };
         for platform in PLATFORMS {
-            assert_eq!(chord_to_action_in(Some(&table), rebound(platform), platform), Some("tab-cycle-next"));
             assert_eq!(
-                chord_to_action_in(Some(&table), chord(KeyId::PageUp, true, false, false, false), platform),
+                chord_to_action_in(Some(&table), rebound(platform), platform),
+                Some("tab-cycle-next")
+            );
+            assert_eq!(
+                chord_to_action_in(
+                    Some(&table),
+                    chord(KeyId::PageUp, true, false, false, false),
+                    platform
+                ),
                 Some("tab-previous")
             );
         }
@@ -764,7 +907,10 @@ mod tests {
             Some(("menu_cycle_next_tab", None))
         );
         assert_eq!(
-            monitor_action_in(Some(&table), &[chord(KeyId::PageUp, true, false, false, false)]),
+            monitor_action_in(
+                Some(&table),
+                &[chord(KeyId::PageUp, true, false, false, false)]
+            ),
             Some(("menu_prev_tab", None))
         );
     }
@@ -774,23 +920,44 @@ mod tests {
         // The terminal-first preset (Windows/Linux) pushes Alt+PageDown/PageUp as the tab.next/
         // previous primary bindings. Alt sends no Control key-up, so they must not open the switcher.
         let table = overrides(&[
-            ("tab.next", Some(binding("PageDown", false, false, true, false))),
-            ("tab.previous", Some(binding("PageUp", false, false, true, false))),
+            (
+                "tab.next",
+                Some(binding("PageDown", false, false, true, false)),
+            ),
+            (
+                "tab.previous",
+                Some(binding("PageUp", false, false, true, false)),
+            ),
         ]);
         for platform in [KeyPlatform::Windows, KeyPlatform::Linux] {
             assert_eq!(
-                chord_to_action_in(Some(&table), chord(KeyId::PageDown, false, false, true, false), platform),
+                chord_to_action_in(
+                    Some(&table),
+                    chord(KeyId::PageDown, false, false, true, false),
+                    platform
+                ),
                 Some("tab-cycle-next")
             );
             assert_eq!(
-                chord_to_action_in(Some(&table), chord(KeyId::PageUp, false, false, true, false), platform),
+                chord_to_action_in(
+                    Some(&table),
+                    chord(KeyId::PageUp, false, false, true, false),
+                    platform
+                ),
                 Some("tab-cycle-previous")
             );
         }
         // Ctrl+Alt+PageDown bound by a user is not bare Ctrl either.
-        let ctrl_alt = overrides(&[("tab.next", Some(binding("PageDown", false, true, true, false)))]);
+        let ctrl_alt = overrides(&[(
+            "tab.next",
+            Some(binding("PageDown", false, true, true, false)),
+        )]);
         assert_eq!(
-            chord_to_action_in(Some(&ctrl_alt), chord(KeyId::PageDown, true, false, true, false), KeyPlatform::Linux),
+            chord_to_action_in(
+                Some(&ctrl_alt),
+                chord(KeyId::PageDown, true, false, true, false),
+                KeyPlatform::Linux
+            ),
             Some("tab-cycle-next")
         );
     }
@@ -798,9 +965,21 @@ mod tests {
     #[test]
     fn non_primary_and_unmodified_keys_map_to_nothing() {
         for platform in PLATFORMS {
-            for key in [KeyId::Letter('t'), KeyId::Letter('w'), KeyId::Tab, KeyId::Digit(1), KeyId::Other] {
-                assert_eq!(chord_to_action(chord(key, false, false, false, false), platform), None);
-                assert_eq!(chord_to_action(chord(key, false, false, false, true), platform), None);
+            for key in [
+                KeyId::Letter('t'),
+                KeyId::Letter('w'),
+                KeyId::Tab,
+                KeyId::Digit(1),
+                KeyId::Other,
+            ] {
+                assert_eq!(
+                    chord_to_action(chord(key, false, false, false, false), platform),
+                    None
+                );
+                assert_eq!(
+                    chord_to_action(chord(key, false, false, false, true), platform),
+                    None
+                );
             }
             // Primary + Alt is a different chord.
             let mut alt = primary(platform, KeyId::Letter('w'), false);
@@ -808,19 +987,40 @@ mod tests {
             assert_eq!(chord_to_action(alt, platform), None);
         }
         // The other platform's primary modifier does not count.
-        assert_eq!(chord_to_action(chord(KeyId::Letter('w'), true, false, false, false), KeyPlatform::Mac), None);
-        assert_eq!(chord_to_action(chord(KeyId::Letter('w'), false, true, false, false), KeyPlatform::Linux), None);
+        assert_eq!(
+            chord_to_action(
+                chord(KeyId::Letter('w'), true, false, false, false),
+                KeyPlatform::Mac
+            ),
+            None
+        );
+        assert_eq!(
+            chord_to_action(
+                chord(KeyId::Letter('w'), false, true, false, false),
+                KeyPlatform::Linux
+            ),
+            None
+        );
     }
 
     #[test]
     fn self_scoped_actions_are_never_returned() {
         let keys = [
-            KeyId::Letter('r'), KeyId::BracketLeft, KeyId::BracketRight, KeyId::Other,
+            KeyId::Letter('r'),
+            KeyId::BracketLeft,
+            KeyId::BracketRight,
+            KeyId::Other,
         ];
         for platform in PLATFORMS {
             for key in keys {
                 for bits in 0u8..16 {
-                    let c = chord(key, bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+                    let c = chord(
+                        key,
+                        bits & 1 != 0,
+                        bits & 2 != 0,
+                        bits & 4 != 0,
+                        bits & 8 != 0,
+                    );
                     if let Some(action) = chord_to_action(c, platform) {
                         assert!(!SELF_SCOPED.contains(&action), "{c:?} -> {action}");
                     }
@@ -848,15 +1048,33 @@ mod tests {
         assert_eq!(mac_key_id(121), KeyId::PageDown);
         assert_eq!(mac_key_id(53), KeyId::Other);
         // Cmd+L on a guest becomes focus-address through the single table.
-        let chord = Chord { key: mac_key_id(37), ctrl: false, meta: true, alt: false, shift: false };
-        assert_eq!(chord_to_action(chord, KeyPlatform::Mac), Some("focus-address"));
+        let chord = Chord {
+            key: mac_key_id(37),
+            ctrl: false,
+            meta: true,
+            alt: false,
+            shift: false,
+        };
+        assert_eq!(
+            chord_to_action(chord, KeyPlatform::Mac),
+            Some("focus-address")
+        );
     }
     fn binding(key: &str, primary: bool, control: bool, alt: bool, shift: bool) -> NativeBinding {
-        NativeBinding { key: key.to_string(), primary, control, alt, shift }
+        NativeBinding {
+            key: key.to_string(),
+            primary,
+            control,
+            alt,
+            shift,
+        }
     }
 
     fn overrides(entries: &[(&str, Option<NativeBinding>)]) -> NativeOverrides {
-        entries.iter().map(|(id, b)| (id.to_string(), b.clone().map(NativeBindings::from))).collect()
+        entries
+            .iter()
+            .map(|(id, b)| (id.to_string(), b.clone().map(NativeBindings::from)))
+            .collect()
     }
 
     #[test]
@@ -871,26 +1089,70 @@ mod tests {
         .expect("a binding list and a single binding both parse");
         for platform in [KeyPlatform::Windows, KeyPlatform::Linux] {
             let at = |c| chord_to_action_in(Some(&table), c, platform);
-            assert_eq!(at(chord(KeyId::PageDown, false, false, true, false)), Some("tab-cycle-next"));
-            assert_eq!(at(chord(KeyId::BracketRight, true, false, false, true)), Some("tab-cycle-next"));
-            assert_eq!(at(chord(KeyId::PageDown, true, false, false, false)), Some("tab-next"));
-            assert_eq!(at(chord(KeyId::Tab, true, false, false, false)), Some("tab-next"));
-            assert_eq!(at(chord(KeyId::Letter('w'), true, false, false, false)), Some("tab-close"));
+            assert_eq!(
+                at(chord(KeyId::PageDown, false, false, true, false)),
+                Some("tab-cycle-next")
+            );
+            assert_eq!(
+                at(chord(KeyId::BracketRight, true, false, false, true)),
+                Some("tab-cycle-next")
+            );
+            assert_eq!(
+                at(chord(KeyId::PageDown, true, false, false, false)),
+                Some("tab-next")
+            );
+            assert_eq!(
+                at(chord(KeyId::Tab, true, false, false, false)),
+                Some("tab-next")
+            );
+            assert_eq!(
+                at(chord(KeyId::Letter('w'), true, false, false, false)),
+                Some("tab-close")
+            );
         }
-        assert_eq!(menu_accelerator_in(Some(&table), "tab.next", "Ctrl+Tab").as_deref(), Some("Alt+PageDown"));
+        assert_eq!(
+            menu_accelerator_in(Some(&table), "tab.next", "Ctrl+Tab").as_deref(),
+            Some("Alt+PageDown")
+        );
     }
 
     const ALL_KEYS: [KeyId; 23] = [
-        KeyId::Letter('t'), KeyId::Letter('w'), KeyId::Letter('k'), KeyId::Letter('b'),
-        KeyId::Letter('d'), KeyId::Letter('l'), KeyId::Letter('f'), KeyId::Letter('r'),
-        KeyId::Letter('x'), KeyId::Letter('p'), KeyId::Digit(0), KeyId::Digit(1), KeyId::Digit(5), KeyId::Digit(9),
-        KeyId::Comma, KeyId::Equal, KeyId::Minus, KeyId::BracketLeft, KeyId::BracketRight,
-        KeyId::Tab, KeyId::PageUp, KeyId::PageDown, KeyId::Other,
+        KeyId::Letter('t'),
+        KeyId::Letter('w'),
+        KeyId::Letter('k'),
+        KeyId::Letter('b'),
+        KeyId::Letter('d'),
+        KeyId::Letter('l'),
+        KeyId::Letter('f'),
+        KeyId::Letter('r'),
+        KeyId::Letter('x'),
+        KeyId::Letter('p'),
+        KeyId::Digit(0),
+        KeyId::Digit(1),
+        KeyId::Digit(5),
+        KeyId::Digit(9),
+        KeyId::Comma,
+        KeyId::Equal,
+        KeyId::Minus,
+        KeyId::BracketLeft,
+        KeyId::BracketRight,
+        KeyId::Tab,
+        KeyId::PageUp,
+        KeyId::PageDown,
+        KeyId::Other,
     ];
 
     fn every_chord() -> impl Iterator<Item = Chord> {
         ALL_KEYS.into_iter().flat_map(|key| {
-            (0u8..16).map(move |bits| chord(key, bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0))
+            (0u8..16).map(move |bits| {
+                chord(
+                    key,
+                    bits & 1 != 0,
+                    bits & 2 != 0,
+                    bits & 4 != 0,
+                    bits & 8 != 0,
+                )
+            })
         })
     }
 
@@ -912,7 +1174,10 @@ mod tests {
             }
         }
         // The menu keeps its legacy accelerators when nothing is overridden.
-        assert_eq!(menu_accelerator_in(None, "tab.close", "CmdOrCtrl+W").as_deref(), Some("CmdOrCtrl+W"));
+        assert_eq!(
+            menu_accelerator_in(None, "tab.close", "CmdOrCtrl+W").as_deref(),
+            Some("CmdOrCtrl+W")
+        );
     }
 
     #[test]
@@ -920,78 +1185,179 @@ mod tests {
         let table = overrides(&[("tab.close", Some(binding("q", true, false, false, true)))]);
         let mac = |key, shift| chord(key, false, true, false, shift);
         // macOS main-window monitor.
-        assert_eq!(monitor_action_in(None, &[mac(KeyId::Letter('w'), false)]), Some(("menu_close_tab", None)));
-        assert_eq!(monitor_action_in(Some(&table), &[mac(KeyId::Letter('w'), false)]), None);
-        assert_eq!(monitor_action_in(Some(&table), &[mac(KeyId::Letter('q'), true)]), Some(("menu_close_tab", None)));
-        assert_eq!(monitor_action_in(Some(&table), &[mac(KeyId::Letter('q'), false)]), None);
+        assert_eq!(
+            monitor_action_in(None, &[mac(KeyId::Letter('w'), false)]),
+            Some(("menu_close_tab", None))
+        );
+        assert_eq!(
+            monitor_action_in(Some(&table), &[mac(KeyId::Letter('w'), false)]),
+            None
+        );
+        assert_eq!(
+            monitor_action_in(Some(&table), &[mac(KeyId::Letter('q'), true)]),
+            Some(("menu_close_tab", None))
+        );
+        assert_eq!(
+            monitor_action_in(Some(&table), &[mac(KeyId::Letter('q'), false)]),
+            None
+        );
         // Guest browser sources: mod is Cmd on macOS and Ctrl elsewhere.
         for platform in PLATFORMS {
-            assert_eq!(chord_to_action_in(Some(&table), primary(platform, KeyId::Letter('w'), false), platform), None);
             assert_eq!(
-                chord_to_action_in(Some(&table), primary(platform, KeyId::Letter('q'), true), platform),
+                chord_to_action_in(
+                    Some(&table),
+                    primary(platform, KeyId::Letter('w'), false),
+                    platform
+                ),
+                None
+            );
+            assert_eq!(
+                chord_to_action_in(
+                    Some(&table),
+                    primary(platform, KeyId::Letter('q'), true),
+                    platform
+                ),
                 Some("tab-close")
             );
         }
         // Other actions keep their defaults.
-        assert_eq!(monitor_action_in(Some(&table), &[mac(KeyId::Letter('t'), false)]), Some(("menu_new_terminal_tab", None)));
+        assert_eq!(
+            monitor_action_in(Some(&table), &[mac(KeyId::Letter('t'), false)]),
+            Some(("menu_new_terminal_tab", None))
+        );
         // The menu accelerator follows the new chord.
-        assert_eq!(menu_accelerator_in(Some(&table), "tab.close", "CmdOrCtrl+W").as_deref(), Some("CmdOrCtrl+Shift+Q"));
-        assert_eq!(menu_accelerator_in(Some(&table), "tab.newTerminal", "CmdOrCtrl+T").as_deref(), Some("CmdOrCtrl+T"));
+        assert_eq!(
+            menu_accelerator_in(Some(&table), "tab.close", "CmdOrCtrl+W").as_deref(),
+            Some("CmdOrCtrl+Shift+Q")
+        );
+        assert_eq!(
+            menu_accelerator_in(Some(&table), "tab.newTerminal", "CmdOrCtrl+T").as_deref(),
+            Some("CmdOrCtrl+T")
+        );
     }
 
     #[test]
     fn unbound_action_is_not_intercepted() {
-        let table = overrides(&[("tab.close", None), ("tab.next", None), ("workspace.select1", None)]);
+        let table = overrides(&[
+            ("tab.close", None),
+            ("tab.next", None),
+            ("workspace.select1", None),
+        ]);
         let mac = |key, shift| chord(key, false, true, false, shift);
-        assert_eq!(monitor_action_in(Some(&table), &[mac(KeyId::Letter('w'), false)]), None);
-        assert_eq!(monitor_action_in(Some(&table), &[mac(KeyId::Digit(1), false)]), None);
-        assert_eq!(monitor_action_in(Some(&table), &[mac(KeyId::Digit(2), false)]), Some(("menu_select_worktree", Some(2))));
+        assert_eq!(
+            monitor_action_in(Some(&table), &[mac(KeyId::Letter('w'), false)]),
+            None
+        );
+        assert_eq!(
+            monitor_action_in(Some(&table), &[mac(KeyId::Digit(1), false)]),
+            None
+        );
+        assert_eq!(
+            monitor_action_in(Some(&table), &[mac(KeyId::Digit(2), false)]),
+            Some(("menu_select_worktree", Some(2)))
+        );
         // Unbinding drops every alias of a multi-chord action.
-        assert_eq!(monitor_action_in(Some(&table), &[chord(KeyId::Tab, true, false, false, false)]), None);
-        assert_eq!(monitor_action_in(Some(&table), &[mac(KeyId::BracketRight, true)]), None);
+        assert_eq!(
+            monitor_action_in(
+                Some(&table),
+                &[chord(KeyId::Tab, true, false, false, false)]
+            ),
+            None
+        );
+        assert_eq!(
+            monitor_action_in(Some(&table), &[mac(KeyId::BracketRight, true)]),
+            None
+        );
         assert_eq!(
             monitor_action_in(Some(&table), &[chord(KeyId::Tab, true, false, false, true)]),
             Some(("menu_prev_tab", None))
         );
         for platform in PLATFORMS {
-            assert_eq!(chord_to_action_in(Some(&table), primary(platform, KeyId::Letter('w'), false), platform), None);
-            assert_eq!(chord_to_action_in(Some(&table), chord(KeyId::PageDown, true, false, false, false), platform), None);
+            assert_eq!(
+                chord_to_action_in(
+                    Some(&table),
+                    primary(platform, KeyId::Letter('w'), false),
+                    platform
+                ),
+                None
+            );
+            assert_eq!(
+                chord_to_action_in(
+                    Some(&table),
+                    chord(KeyId::PageDown, true, false, false, false),
+                    platform
+                ),
+                None
+            );
         }
-        assert_eq!(menu_accelerator_in(Some(&table), "tab.close", "CmdOrCtrl+W"), None);
+        assert_eq!(
+            menu_accelerator_in(Some(&table), "tab.close", "CmdOrCtrl+W"),
+            None
+        );
     }
 
     #[test]
     fn browser_chord_lookup_uses_the_table() {
         let mac_l = chord(KeyId::Letter('l'), false, true, false, false);
-        assert_eq!(chord_to_action(mac_l, KeyPlatform::Mac), Some("focus-address"));
+        assert_eq!(
+            chord_to_action(mac_l, KeyPlatform::Mac),
+            Some("focus-address")
+        );
         set_native_overrides(Some(overrides(&[
-            ("browser.focusAddress", Some(binding("g", true, false, false, false))),
-            ("browser.zoomIn", Some(binding("=", false, true, false, false))),
+            (
+                "browser.focusAddress",
+                Some(binding("g", true, false, false, false)),
+            ),
+            (
+                "browser.zoomIn",
+                Some(binding("=", false, true, false, false)),
+            ),
         ])));
         assert_eq!(chord_to_action(mac_l, KeyPlatform::Mac), None);
         assert_eq!(
-            chord_to_action(chord(KeyId::Letter('g'), false, true, false, false), KeyPlatform::Mac),
+            chord_to_action(
+                chord(KeyId::Letter('g'), false, true, false, false),
+                KeyPlatform::Mac
+            ),
             Some("focus-address")
         );
         assert_eq!(
-            chord_to_action(chord(KeyId::Letter('g'), true, false, false, false), KeyPlatform::Linux),
+            chord_to_action(
+                chord(KeyId::Letter('g'), true, false, false, false),
+                KeyPlatform::Linux
+            ),
             Some("focus-address")
         );
         // An overridden multi-chord action loses both default chords.
         for shift in [false, true] {
-            assert_eq!(chord_to_action(primary(KeyPlatform::Mac, KeyId::Equal, shift), KeyPlatform::Mac), None);
+            assert_eq!(
+                chord_to_action(
+                    primary(KeyPlatform::Mac, KeyId::Equal, shift),
+                    KeyPlatform::Mac
+                ),
+                None
+            );
         }
         assert_eq!(
-            chord_to_action(chord(KeyId::Equal, true, false, false, false), KeyPlatform::Mac),
+            chord_to_action(
+                chord(KeyId::Equal, true, false, false, false),
+                KeyPlatform::Mac
+            ),
             Some("zoom-in")
         );
         // Untouched multi-chord actions keep their aliases.
         assert_eq!(
-            chord_to_action(chord(KeyId::Tab, true, false, false, false), KeyPlatform::Windows),
+            chord_to_action(
+                chord(KeyId::Tab, true, false, false, false),
+                KeyPlatform::Windows
+            ),
             Some("tab-next")
         );
         set_native_overrides(None);
-        assert_eq!(chord_to_action(mac_l, KeyPlatform::Mac), Some("focus-address"));
+        assert_eq!(
+            chord_to_action(mac_l, KeyPlatform::Mac),
+            Some("focus-address")
+        );
     }
 
     #[test]
@@ -1004,7 +1370,10 @@ mod tests {
         ];
         for platform in PLATFORMS {
             for (key, shift, action) in defaults {
-                assert_eq!(chord_to_action_in(None, primary(platform, key, shift), platform), Some(action));
+                assert_eq!(
+                    chord_to_action_in(None, primary(platform, key, shift), platform),
+                    Some(action)
+                );
             }
         }
         // Rebinding or unbinding the terminal font zoom leaves the page zoom chords alone.
@@ -1014,7 +1383,10 @@ mod tests {
         ]);
         for platform in PLATFORMS {
             for (key, shift, action) in defaults {
-                assert_eq!(chord_to_action_in(Some(&terminal), primary(platform, key, shift), platform), Some(action));
+                assert_eq!(
+                    chord_to_action_in(Some(&terminal), primary(platform, key, shift), platform),
+                    Some(action)
+                );
             }
             let mut alt_i = primary(platform, KeyId::Letter('i'), false);
             alt_i.alt = true;
@@ -1023,11 +1395,16 @@ mod tests {
         // The browser bindings follow the user's overrides: a rebind drops both default
         // zoom-in chords, and an unbound reset is no longer intercepted.
         let browser = overrides(&[
-            ("browser.zoomIn", Some(binding("+", true, false, false, true))),
+            (
+                "browser.zoomIn",
+                Some(binding("+", true, false, false, true)),
+            ),
             ("browser.zoomReset", None),
         ]);
         for platform in PLATFORMS {
-            let at = |key, shift| chord_to_action_in(Some(&browser), primary(platform, key, shift), platform);
+            let at = |key, shift| {
+                chord_to_action_in(Some(&browser), primary(platform, key, shift), platform)
+            };
             assert_eq!(at(KeyId::Equal, false), None);
             assert_eq!(at(KeyId::Equal, true), Some("zoom-in"));
             assert_eq!(at(KeyId::Digit(0), false), None);
@@ -1044,17 +1421,25 @@ mod tests {
                 if let Some(native) = legacy_chord_to_action(c, platform) {
                     assert!(
                         BROWSER_ACTION_IDS.iter().any(|(_, n)| *n == native)
-                            || DIRECT_TAB_STEP_IDS.iter().any(|(_, guest, _)| *guest == native),
+                            || DIRECT_TAB_STEP_IDS
+                                .iter()
+                                .any(|(_, guest, _)| *guest == native),
                         "{native} has no TS counterpart"
                     );
                 }
             }
         }
         for (ts, native) in BROWSER_ACTION_IDS {
-            assert!(ts_declared(ts), "{ts} (for {native}) is not a TS ShortcutActionId");
+            assert!(
+                ts_declared(ts),
+                "{ts} (for {native}) is not a TS ShortcutActionId"
+            );
         }
         for (ts, event, _) in MONITOR_ACTION_IDS {
-            assert!(ts_declared(ts), "{ts} (for {event}) is not a TS ShortcutActionId");
+            assert!(
+                ts_declared(ts),
+                "{ts} (for {event}) is not a TS ShortcutActionId"
+            );
         }
     }
 
@@ -1082,14 +1467,23 @@ mod tests {
         // Rebinding and unbinding an activity mode updates both browser guest and macOS monitor.
         let custom = overrides(&[
             ("activity.mode1", None),
-            ("activity.mode2", Some(binding("2", true, false, true, false))),
+            (
+                "activity.mode2",
+                Some(binding("2", true, false, true, false)),
+            ),
         ]);
         let mac_mode1 = chord(KeyId::Digit(1), true, true, false, false);
         let mac_mode2_old = chord(KeyId::Digit(2), true, true, false, false);
         let mac_mode2_new = chord(KeyId::Digit(2), false, true, true, false);
-        assert_eq!(chord_to_action_in(Some(&custom), mac_mode1, KeyPlatform::Mac), None);
+        assert_eq!(
+            chord_to_action_in(Some(&custom), mac_mode1, KeyPlatform::Mac),
+            None
+        );
         assert_eq!(monitor_action_in(Some(&custom), &[mac_mode1]), None);
-        assert_eq!(chord_to_action_in(Some(&custom), mac_mode2_old, KeyPlatform::Mac), None);
+        assert_eq!(
+            chord_to_action_in(Some(&custom), mac_mode2_old, KeyPlatform::Mac),
+            None
+        );
         assert_eq!(monitor_action_in(Some(&custom), &[mac_mode2_old]), None);
         assert_eq!(
             chord_to_action_in(Some(&custom), mac_mode2_new, KeyPlatform::Mac),

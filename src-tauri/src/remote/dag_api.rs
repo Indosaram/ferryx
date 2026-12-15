@@ -109,7 +109,8 @@ pub(super) async fn ws_dag_handler(
         query.ticket.as_deref(),
         None,
         DAG_SOCKET_TARGET,
-    ).await?;
+    )
+    .await?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
@@ -232,7 +233,9 @@ pub(super) async fn serve(
         // Authority check: query canonical workspace service worktree manager
         let manager = workspaces_for_scan
             .worktree_manager(&workspace_id_for_scan, false)
-            .map_err(|e| crate::ipc::IpcError::internal(format!("Worktree authority unavailable: {e}")))?;
+            .map_err(|e| {
+                crate::ipc::IpcError::internal(format!("Worktree authority unavailable: {e}"))
+            })?;
         let worktrees = manager
             .list_worktrees()
             .map_err(|e| crate::ipc::IpcError::internal(format!("Worktree listing failed: {e}")))?;

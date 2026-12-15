@@ -19,7 +19,10 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn count(haystack: &[u8], needle: &[u8]) -> usize {
-    haystack.windows(needle.len()).filter(|w| *w == needle).count()
+    haystack
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
 }
 
 /// One Kitty RGB transmission split into `m=1` continuation chunks terminated by `m=0`.
@@ -111,7 +114,10 @@ fn large_image_payload_does_not_evict_older_text_history() {
     stream.extend_from_slice(b"\r\n");
     stream.extend_from_slice(NEWEST_TEXT);
     stream.extend_from_slice(b"\r\n");
-    assert!(stream.len() > 512 * 1024, "image must outgrow the 512 KiB ring");
+    assert!(
+        stream.len() > 512 * 1024,
+        "image must outgrow the 512 KiB ring"
+    );
 
     // When: a freshly started GUI reconstructs the pane from the surviving daemon.
     publish_stream(&hub, "image-flood", &stream);
@@ -242,7 +248,10 @@ fn full_replay_segments_still_reconstruct_the_flat_history() {
         .iter()
         .flat_map(|segment| segment.bytes.clone())
         .collect();
-    assert_eq!(concatenated, snapshot.history, "segments must partition history");
+    assert_eq!(
+        concatenated, snapshot.history,
+        "segments must partition history"
+    );
     let last = snapshot
         .history_segments
         .last()

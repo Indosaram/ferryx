@@ -225,8 +225,8 @@ impl Fixture {
     /// to the children it spawns, not to itself.
     fn activate_keeper_ownership(&self) -> ActivationOutcome {
         let store = OwnershipStore::at(self.ownership_table());
-        let probe = KeeperSocketProbe::new(self.runtime())
-            .with_ownership_table(self.ownership_table());
+        let probe =
+            KeeperSocketProbe::new(self.runtime()).with_ownership_table(self.ownership_table());
         let outcome =
             activate_ownership(&store, &probe).expect("the case ownership table is writable");
         assert_eq!(
@@ -403,12 +403,13 @@ struct DirWatch {
 impl DirWatch {
     fn new(dir: &Path) -> Self {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if event.is_ok() {
-                let _ = tx.send(());
-            }
-        })
-        .expect("a directory watcher");
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if event.is_ok() {
+                    let _ = tx.send(());
+                }
+            })
+            .expect("a directory watcher");
         watcher
             .watch(dir, notify::RecursiveMode::NonRecursive)
             .expect("watch the case directory");
@@ -601,9 +602,8 @@ impl DataClient {
             return Err("EOF during handshake".to_string());
         }
         match serde_json::from_str::<DaemonResponse>(line.trim()).map_err(|e| e.to_string())? {
-            DaemonResponse::HandshakeOk {
-                pid, version, ..
-            } if pid == expected_pid && version == DAEMON_PROTOCOL_VERSION => {}
+            DaemonResponse::HandshakeOk { pid, version, .. }
+                if pid == expected_pid && version == DAEMON_PROTOCOL_VERSION => {}
             other => {
                 return Err(format!(
                     "expected HandshakeOk for pid {expected_pid}, got {other:?}"
@@ -652,11 +652,12 @@ struct Case {
 impl Case {
     fn new(label: &str, with_keeper: bool) -> Self {
         let fixture = Fixture::new(label);
-        let keeper = with_keeper.then(|| {
-            let keeper = Keeper::start(&fixture.runtime());
-            // Both halves of the gate's requirement, in the order the plan's intra-release
-            // activation names them: the keeper is live, and then it owns new sessions.
-            assert!(
+        let keeper =
+            with_keeper.then(|| {
+                let keeper = Keeper::start(&fixture.runtime());
+                // Both halves of the gate's requirement, in the order the plan's intra-release
+                // activation names them: the keeper is live, and then it owns new sessions.
+                assert!(
                 matches!(
                     fixture.activate_keeper_ownership(),
                     ActivationOutcome::Activated { keeper_pid: Some(_) }
@@ -664,8 +665,8 @@ impl Case {
                 "a case with a keeper must enter the plan's \"keeper owns new sessions\" state; a \
                  bound socket alone is the gate's `no_keeper_ownership` refusal"
             );
-            keeper
-        });
+                keeper
+            });
         let logs = DirWatch::new(&fixture.path("data/logs"));
         let runtime_events = DirWatch::new(&fixture.runtime());
         Self {

@@ -26,7 +26,8 @@ fn create_attachment(
         epoch: 1,
         start_sequence: None,
         end_sequence: None,
-        gap: None, remote_generation: None,
+        gap: None,
+        remote_generation: None,
         history: bytes::Bytes::new(),
         history_segments: Vec::new(),
         pty_cols: None,
@@ -734,9 +735,11 @@ async fn production_input_boundary_encodes_ctrl_v_image_paste_shortcut_to_pty_by
 #[tokio::test]
 async fn test_double_click_selection_via_surface_host_boundary() {
     use ferryx_lib::ipc::native_terminal::{
-        select_attached_native_terminal_with_mouse, copy_attached_native_selection,
+        copy_attached_native_selection, select_attached_native_terminal_with_mouse,
     };
-    use ferryx_lib::native_terminal::{MouseRendererSize, MousePosition, MouseEvent, MouseAction, MouseButton};
+    use ferryx_lib::native_terminal::{
+        MouseAction, MouseButton, MouseEvent, MousePosition, MouseRendererSize,
+    };
 
     let state = NativeTerminalSurfaceHostState::default();
     let session_id = "test-double-click-session";
@@ -748,9 +751,7 @@ async fn test_double_click_selection_via_surface_host_boundary() {
 
     // Feed text into session terminal
     state
-        .with_session_terminal(session_id, |term| {
-            term.feed(b"hello world ferryx\r\n")
-        })
+        .with_session_terminal(session_id, |term| term.feed(b"hello world ferryx\r\n"))
         .expect("feed text");
 
     let size = MouseRendererSize {
@@ -774,15 +775,35 @@ async fn test_double_click_selection_via_surface_host_boundary() {
     };
 
     // Click 1
-    select_attached_native_terminal_with_mouse(&state, session_id, &event(MouseAction::Press, 1_000_000_000)).expect("press 1");
-    select_attached_native_terminal_with_mouse(&state, session_id, &event(MouseAction::Release, 1_050_000_000)).expect("release 1");
+    select_attached_native_terminal_with_mouse(
+        &state,
+        session_id,
+        &event(MouseAction::Press, 1_000_000_000),
+    )
+    .expect("press 1");
+    select_attached_native_terminal_with_mouse(
+        &state,
+        session_id,
+        &event(MouseAction::Release, 1_050_000_000),
+    )
+    .expect("release 1");
 
     let sel1 = copy_attached_native_selection(&state, session_id).expect("copy sel 1");
     println!("AFTER CLICK 1: {:?}", sel1);
 
     // Click 2
-    select_attached_native_terminal_with_mouse(&state, session_id, &event(MouseAction::Press, 1_200_000_000)).expect("press 2");
-    select_attached_native_terminal_with_mouse(&state, session_id, &event(MouseAction::Release, 1_250_000_000)).expect("release 2");
+    select_attached_native_terminal_with_mouse(
+        &state,
+        session_id,
+        &event(MouseAction::Press, 1_200_000_000),
+    )
+    .expect("press 2");
+    select_attached_native_terminal_with_mouse(
+        &state,
+        session_id,
+        &event(MouseAction::Release, 1_250_000_000),
+    )
+    .expect("release 2");
 
     let sel2 = copy_attached_native_selection(&state, session_id).expect("copy sel 2");
     println!("AFTER CLICK 2: {:?}", sel2);
@@ -871,15 +892,33 @@ fn command_wheel_preserves_noncentral_cell_and_ctrl() {
     use ferryx_lib::native_terminal::TerminalWheelOutcome;
     let mut term = NativeTerminal::new(80, 24).expect("terminal");
     term.feed(b"\x1b[?1000h\x1b[?1006h").expect("tracking");
-    let bounds = LogicalBounds { x: 100.0, y: 50.0, width: 800.0, height: 480.0, scale_factor: 1.5 };
-    let cells = CellMetrics { width_px: 15, height_px: 30 };
+    let bounds = LogicalBounds {
+        x: 100.0,
+        y: 50.0,
+        width: 800.0,
+        height: 480.0,
+        scale_factor: 1.5,
+    };
+    let cells = CellMetrics {
+        width_px: 15,
+        height_px: 30,
+    };
     let wheel: NativeTerminalWheelContext = serde_json::from_value(serde_json::json!({
         "position": {"x": 25.0, "y": 70.0},
         "modifiers": {"shift": false, "ctrl": true, "alt": false, "superKey": false, "capsLock": false, "numLock": false}
     })).expect("actual wire context");
-    let outcome = native_scroll_outcome(&term, Some(&bounds), Some(&cells),
-        &NativeTerminalScrollBehavior::Delta { rows: -1 }, Some(&wheel)).expect("command policy");
-    assert_eq!(outcome, TerminalWheelOutcome::WritePty(b"\x1b[<80;3;4M".to_vec()));
+    let outcome = native_scroll_outcome(
+        &term,
+        Some(&bounds),
+        Some(&cells),
+        &NativeTerminalScrollBehavior::Delta { rows: -1 },
+        Some(&wheel),
+    )
+    .expect("command policy");
+    assert_eq!(
+        outcome,
+        TerminalWheelOutcome::WritePty(b"\x1b[<80;3;4M".to_vec())
+    );
 }
 
 #[test]
@@ -888,23 +927,43 @@ fn command_shift_wheel_moves_only_primary_viewport() {
     use ferryx_lib::native_terminal::TerminalWheelOutcome;
     let mut term = NativeTerminal::new(80, 24).expect("terminal");
     let mut sibling = NativeTerminal::new(80, 24).expect("sibling");
-    let history = (0..200).map(|row| format!("row-{row:03}\r\n")).collect::<String>();
+    let history = (0..200)
+        .map(|row| format!("row-{row:03}\r\n"))
+        .collect::<String>();
     term.feed(history.as_bytes()).expect("history");
     sibling.feed(history.as_bytes()).expect("sibling history");
     term.feed(b"\x1b[?1000h\x1b[?1006h").expect("tracking");
     let before = term.scrollbar().expect("before").offset;
     let sibling_before = sibling.scrollbar().expect("sibling before").offset;
-    let wheel = NativeTerminalWheelContext { position: MousePosition { x: 25.0, y: 70.0 },
-        modifiers: KeyModifiers { shift: true, ..Default::default() } };
-    let outcome = native_scroll_outcome(&term, None, None,
-        &NativeTerminalScrollBehavior::Delta { rows: -3 }, Some(&wheel)).expect("command policy");
+    let wheel = NativeTerminalWheelContext {
+        position: MousePosition { x: 25.0, y: 70.0 },
+        modifiers: KeyModifiers {
+            shift: true,
+            ..Default::default()
+        },
+    };
+    let outcome = native_scroll_outcome(
+        &term,
+        None,
+        None,
+        &NativeTerminalScrollBehavior::Delta { rows: -3 },
+        Some(&wheel),
+    )
+    .expect("command policy");
     // This variant is the command's zero-PTY-write branch.
-    assert_eq!(outcome, TerminalWheelOutcome::ScrollViewport(ScrollViewport::Delta(-3)));
+    assert_eq!(
+        outcome,
+        TerminalWheelOutcome::ScrollViewport(ScrollViewport::Delta(-3))
+    );
     if let TerminalWheelOutcome::ScrollViewport(scroll) = outcome {
-        term.scroll_viewport(scroll).expect("command viewport dispatch");
+        term.scroll_viewport(scroll)
+            .expect("command viewport dispatch");
     }
     assert_eq!(term.scrollbar().expect("after").offset, before - 3);
-    assert_eq!(sibling.scrollbar().expect("sibling after").offset, sibling_before);
+    assert_eq!(
+        sibling.scrollbar().expect("sibling after").offset,
+        sibling_before
+    );
 }
 
 #[test]
@@ -913,13 +972,31 @@ fn command_wheel_rows_never_wrap_i16() {
     use ferryx_lib::native_terminal::TerminalWheelOutcome;
     let term = NativeTerminal::new(80, 24).expect("terminal");
     for rows in [65536, -65536] {
-        let outcome = native_scroll_outcome(&term, None, None,
-            &NativeTerminalScrollBehavior::Delta { rows }, None).expect("command policy");
+        let outcome = native_scroll_outcome(
+            &term,
+            None,
+            None,
+            &NativeTerminalScrollBehavior::Delta { rows },
+            None,
+        )
+        .expect("command policy");
         let expected = rows.clamp(i16::MIN as isize, i16::MAX as isize);
-        assert_eq!(outcome, TerminalWheelOutcome::ScrollViewport(ScrollViewport::Delta(expected)));
+        assert_eq!(
+            outcome,
+            TerminalWheelOutcome::ScrollViewport(ScrollViewport::Delta(expected))
+        );
     }
-    assert_eq!(native_scroll_outcome(&term, None, None,
-        &NativeTerminalScrollBehavior::Delta { rows: 0 }, None).expect("zero"), TerminalWheelOutcome::None);
+    assert_eq!(
+        native_scroll_outcome(
+            &term,
+            None,
+            None,
+            &NativeTerminalScrollBehavior::Delta { rows: 0 },
+            None
+        )
+        .expect("zero"),
+        TerminalWheelOutcome::None
+    );
 }
 
 /// A tracking pane must keep its PTY mouse reports (TUI hit-testing) while a plain left
@@ -941,28 +1018,66 @@ fn command_mouse_tracking_reports_buttons_and_selects_on_plain_left_drag() {
     use ferryx_lib::native_terminal::MouseRendererSize;
     for (action, button, expected) in [
         (MouseAction::Press, Some(MouseButton::Left), "\x1b[<0;3;4M"),
-        (MouseAction::Press, Some(MouseButton::Middle), "\x1b[<1;3;4M"),
+        (
+            MouseAction::Press,
+            Some(MouseButton::Middle),
+            "\x1b[<1;3;4M",
+        ),
         (MouseAction::Press, Some(MouseButton::Right), "\x1b[<2;3;4M"),
-        (MouseAction::Motion, Some(MouseButton::Left), "\x1b[<32;3;4M"),
+        (
+            MouseAction::Motion,
+            Some(MouseButton::Left),
+            "\x1b[<32;3;4M",
+        ),
         (MouseAction::Motion, None, "\x1b[<35;3;4M"),
-        (MouseAction::Release, Some(MouseButton::Right), "\x1b[<2;3;4m"),
+        (
+            MouseAction::Release,
+            Some(MouseButton::Right),
+            "\x1b[<2;3;4m",
+        ),
     ] {
         let mut term = NativeTerminal::new(80, 24).expect("terminal");
-        term.feed(b"\x1b[?1003h\x1b[?1006h").expect("all motion tracking");
-        let event = MouseEvent { action, button,
-            position: MousePosition { x: 25.0, y: 70.0 }, modifiers: Default::default(),
-            timestamp_ns: None, size: Some(MouseRendererSize {
-                screen_width: 800, screen_height: 480, cell_width: 10, cell_height: 20,
-                padding_top: 0, padding_bottom: 0, padding_left: 0, padding_right: 0,
-            }) };
+        term.feed(b"\x1b[?1003h\x1b[?1006h")
+            .expect("all motion tracking");
+        let event = MouseEvent {
+            action,
+            button,
+            position: MousePosition { x: 25.0, y: 70.0 },
+            modifiers: Default::default(),
+            timestamp_ns: None,
+            size: Some(MouseRendererSize {
+                screen_width: 800,
+                screen_height: 480,
+                cell_width: 10,
+                cell_height: 20,
+                padding_top: 0,
+                padding_bottom: 0,
+                padding_left: 0,
+                padding_right: 0,
+            }),
+        };
         let tracking = term.mouse_tracking_enabled().expect("mode");
         let (select, report) = native_mouse_routes(tracking, &event);
-        assert_eq!((select, report), expected_mouse_routes(action, button), "{action:?} {button:?}");
+        assert_eq!(
+            (select, report),
+            expected_mouse_routes(action, button),
+            "{action:?} {button:?}"
+        );
         // Tracking panes still receive the bytes for the same event that selects.
-        let bytes = if report { term.encode_mouse(&event).expect("actual Ghostty encoder") } else { Vec::new() };
+        let bytes = if report {
+            term.encode_mouse(&event).expect("actual Ghostty encoder")
+        } else {
+            Vec::new()
+        };
         assert_eq!(bytes, expected.as_bytes(), "{action:?} {button:?}");
         // Shift is the escape hatch: selection only, no PTY write.
-        let shifted = MouseEvent { modifiers: KeyModifiers { shift: true, ..Default::default() }, ..event };
+        let shifted = MouseEvent {
+            modifiers: KeyModifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..event
+        };
         assert_eq!(native_mouse_routes(true, &shifted), (true, false));
         // An untracked term owns the pointer: every button event is a selection.
         let untracked = NativeTerminal::new(80, 24).expect("terminal");
@@ -990,7 +1105,8 @@ fn command_plain_left_drag_selects_text_while_tracking_tui_still_sees_the_drag()
         padding_right: 0,
     };
     let mut term = NativeTerminal::new(80, 24).expect("terminal");
-    term.feed(b"hello selectable world\r\n").expect("row 0 text");
+    term.feed(b"hello selectable world\r\n")
+        .expect("row 0 text");
     term.feed(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h")
         .expect("mouse tracking on, exactly as Claude Code enables it");
     assert!(term.mouse_tracking_enabled().expect("mode"));
@@ -998,9 +1114,24 @@ fn command_plain_left_drag_selects_text_while_tracking_tui_still_sees_the_drag()
     // Press on column 0, drag past the end of the text, release there.
     let mut reported = Vec::new();
     for (action, button, x, expected) in [
-        (MouseAction::Press, Some(MouseButton::Left), 5.0, "\x1b[<0;1;1M"),
-        (MouseAction::Motion, Some(MouseButton::Left), 225.0, "\x1b[<32;23;1M"),
-        (MouseAction::Release, Some(MouseButton::Left), 225.0, "\x1b[<0;23;1m"),
+        (
+            MouseAction::Press,
+            Some(MouseButton::Left),
+            5.0,
+            "\x1b[<0;1;1M",
+        ),
+        (
+            MouseAction::Motion,
+            Some(MouseButton::Left),
+            225.0,
+            "\x1b[<32;23;1M",
+        ),
+        (
+            MouseAction::Release,
+            Some(MouseButton::Left),
+            225.0,
+            "\x1b[<0;23;1m",
+        ),
     ] {
         let event = MouseEvent {
             action,
@@ -1016,7 +1147,8 @@ fn command_plain_left_drag_selects_text_while_tracking_tui_still_sees_the_drag()
         let bytes = term.encode_mouse(&event).expect("encoder");
         assert_eq!(bytes, expected.as_bytes(), "{action:?}");
         reported.extend(bytes);
-        term.handle_mouse_gesture(&event).expect("selection gesture");
+        term.handle_mouse_gesture(&event)
+            .expect("selection gesture");
     }
 
     let selected = term
@@ -1055,9 +1187,15 @@ fn command_plain_left_drag_selects_text_while_tracking_tui_still_sees_the_drag()
         b"\x1b[<0;3;1m",
         "a named left release must reach the program"
     );
-    let unnamed = MouseEvent { button: None, ..release };
+    let unnamed = MouseEvent {
+        button: None,
+        ..release
+    };
     assert!(
-        button_mode.encode_mouse(&unnamed).expect("encoder").is_empty(),
+        button_mode
+            .encode_mouse(&unnamed)
+            .expect("encoder")
+            .is_empty(),
         "a release with no button is not reported under 1002"
     );
 }

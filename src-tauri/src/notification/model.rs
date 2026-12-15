@@ -533,7 +533,10 @@ pub fn format_notification(request: &DispatchNotificationRequest) -> Notificatio
                 _ => "New email",
             };
             match preview {
-                "none" => (prefix.to_string(), "You have a message in Ferryx Mail".to_string()),
+                "none" => (
+                    prefix.to_string(),
+                    "You have a message in Ferryx Mail".to_string(),
+                ),
                 "sender_only" => (
                     sender.unwrap_or_else(|| prefix.to_string()),
                     match request.source {

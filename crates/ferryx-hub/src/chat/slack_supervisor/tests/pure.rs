@@ -142,8 +142,13 @@ async fn natural_hold_prose_and_unbound_threads_still_reach_the_supervisor() {
     let (base, _calls) = serve_scripted("UBOT", Vec::new()).await;
 
     // 1. Top-level DM with standalone "멈춰" must stay supervised (never drop to legacy None).
-    let top_dm = admit(&config, &dm("UOWNER", "DOWNER", "8100.000001", "멈춰"), "UBOT", false)
-        .expect("owner DM admitted");
+    let top_dm = admit(
+        &config,
+        &dm("UOWNER", "DOWNER", "8100.000001", "멈춰"),
+        "UBOT",
+        false,
+    )
+    .expect("owner DM admitted");
     let reply = with_test_api(base.clone(), "xoxb-test".into(), async {
         TEST_CONVERSATION
             .scope(conversation.clone(), async {
@@ -185,13 +190,23 @@ async fn natural_hold_prose_and_unbound_threads_still_reach_the_supervisor() {
     let reply = with_test_api(base, "xoxb-test".into(), async {
         TEST_CONVERSATION
             .scope(conversation, async {
-                try_handle(&config, &pool, &prose, "빌드가 왜 멈춰 있어?", None, fake.as_ref()).await
+                try_handle(
+                    &config,
+                    &pool,
+                    &prose,
+                    "빌드가 왜 멈춰 있어?",
+                    None,
+                    fake.as_ref(),
+                )
+                .await
             })
             .await
     })
     .await;
     assert_eq!(reply.as_deref(), Some("supervisor answered"));
-    assert!(!crate::lanes::pause::is_paused(&pool, "lane-prose").await.unwrap());
+    assert!(!crate::lanes::pause::is_paused(&pool, "lane-prose")
+        .await
+        .unwrap());
 }
 
 #[test]
@@ -225,7 +240,10 @@ fn owner_text_excludes_forwarded_and_quoted_content() {
 #[tokio::test]
 async fn only_a_status_read_of_an_owned_goal_counts_as_a_status_answer() {
     let (pool, _, _) = owner_pool().await;
-    let tools = SlackWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread());
+    let tools = SlackWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
     let scope = ConversationScope {
         project_id: None,
         channel_key: "slack:T1:UBOT:D10:".into(),
@@ -272,7 +290,9 @@ async fn only_a_status_read_of_an_owned_goal_counts_as_a_status_answer() {
             turn: Some(guard.generation),
             call: WorkToolCall::Submit {
                 title: "Write result.txt".into(),
-                requirements: vec!["result.txt contains READY | check: command [\"cargo\",\"test\"]".into()],
+                requirements: vec![
+                    "result.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+                ],
                 worker: WorkerPreference::Any,
                 project: None,
                 cwd: None,

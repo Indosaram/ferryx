@@ -365,7 +365,10 @@ type Result<T> = std::result::Result<T, ClientError>;
 
 /// `^[A-Z0-9_]{1,64}$`: the shape of every wire error code.
 fn is_wire_code(code: &str) -> bool {
-    (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// Remote prose and arbitrary detail keys never cross the native boundary.
@@ -681,13 +684,15 @@ impl Operation {
             }
             Self::SupervisorRead { .. } => {
                 path = "supervisor/peer/read";
-                r.capability = Some(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
+                r.capability =
+                    Some(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
                 r.e2e_only = true;
                 r.response_limit = m::SUPERVISOR_READ_JSON_MAX_BYTES;
             }
             Self::SupervisorConverse { .. } => {
                 path = "supervisor/peer/converse";
-                r.capability = Some(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
+                r.capability =
+                    Some(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
                 r.e2e_only = true;
                 // The holder answers once the supervisor's turn ends, as the desktop's own
                 // converse does.
@@ -695,7 +700,8 @@ impl Operation {
             }
             Self::SupervisorControl { .. } => {
                 path = "supervisor/peer/control";
-                r.capability = Some(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
+                r.capability =
+                    Some(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
                 r.e2e_only = true;
             }
             Self::Directories {
@@ -870,7 +876,8 @@ impl Operation {
                     // which every host with `resourceUsageV1` serves.
                     crate::agent_control::AgentControlOp::HostResources(_) => {
                         path = "resources";
-                        r.capability = Some(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
+                        r.capability =
+                            Some(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
                     }
                     crate::agent_control::AgentControlOp::Read { session_id }
                     | crate::agent_control::AgentControlOp::Send { session_id, .. }
@@ -1110,7 +1117,8 @@ impl Operation {
             Self::SupervisorRead { request } => {
                 r.method = Method::POST;
                 r.body = Some(
-                    serde_json::to_vec(request).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                    serde_json::to_vec(request)
+                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
             }
             Self::LaneLifecycle { operation, body } => {
@@ -1123,12 +1131,24 @@ impl Operation {
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
             }
-            Self::AgentControl { op: crate::agent_control::AgentControlOp::Acknowledge { expected_episode: Some(episode), .. }, .. } => {
-                r.body = Some(serde_json::to_vec(&serde_json::json!({ "expectedEpisode": episode }))
-                    .map_err(|_| ClientError::local("INVALID_REQUEST"))?);
+            Self::AgentControl {
+                op:
+                    crate::agent_control::AgentControlOp::Acknowledge {
+                        expected_episode: Some(episode),
+                        ..
+                    },
+                ..
+            } => {
+                r.body = Some(
+                    serde_json::to_vec(&serde_json::json!({ "expectedEpisode": episode }))
+                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
             }
             // A plain read of `GET /api/v1/resources`: no body, no journal.
-            Self::AgentControl { op: crate::agent_control::AgentControlOp::HostResources(_), .. } => {}
+            Self::AgentControl {
+                op: crate::agent_control::AgentControlOp::HostResources(_),
+                ..
+            } => {}
             Self::AgentControl { op, fence }
                 if op.is_input_mutation() || op.team_machine_op().is_some() =>
             {
@@ -2419,11 +2439,9 @@ impl MachineClient {
         if status.is_success() {
             let mut bytes = Vec::new();
             let mut response = response;
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|e| ClientError::transport_unavailable(format!("response body read failed: {e}")))?
-            {
+            while let Some(chunk) = response.chunk().await.map_err(|e| {
+                ClientError::transport_unavailable(format!("response body read failed: {e}"))
+            })? {
                 if bytes.len() + chunk.len() > 64 * 1024 {
                     return Err(ClientError::local("PAYLOAD_TOO_LARGE"));
                 }
@@ -2756,7 +2774,9 @@ impl MachineClient {
                     && caps.permission == m::Permission::Control =>
             {
                 store_cached_capabilities(capabilities_cache_key(&host), caps.clone());
-                service.record_platform(host.host_id.clone(), host.generation, caps.platform).await;
+                service
+                    .record_platform(host.host_id.clone(), host.generation, caps.platform)
+                    .await;
             }
             _ => evict_capabilities_for_host(&host.host_id, host.generation),
         }
@@ -3131,7 +3151,11 @@ pub async fn run_probe_loop(
     let mut due = watched();
     loop {
         if !due {
-            let interval = if watched() { cadence.watched } else { cadence.idle };
+            let interval = if watched() {
+                cadence.watched
+            } else {
+                cadence.idle
+            };
             let since = last_pass.unwrap_or_else(tokio::time::Instant::now);
             let woken = tokio::select! {
                 _ = tokio::time::sleep_until(since + interval) => false,
@@ -3171,7 +3195,10 @@ async fn next_route_change(
         };
         match receiver.recv().await {
             Ok(event)
-                if matches!(event.state, RouteState::Direct { .. } | RouteState::Disconnected) =>
+                if matches!(
+                    event.state,
+                    RouteState::Direct { .. } | RouteState::Disconnected
+                ) =>
             {
                 return
             }
@@ -3656,20 +3683,63 @@ mod browser_command_refusal_tests {
     #[test]
     fn a_browser_command_plain_text_refusal_keeps_its_code() {
         for (status, body, code) in [
-            (reqwest::StatusCode::CONFLICT, "BROWSER_DRIVER_BUSY: held", "BROWSER_DRIVER_BUSY"),
-            (reqwest::StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED: slow down", "RATE_LIMITED"),
-            (reqwest::StatusCode::FORBIDDEN, "BROWSER_FORBIDDEN: stale lease", "BROWSER_FORBIDDEN"),
-            (reqwest::StatusCode::NOT_FOUND, "BROWSER_NOT_FOUND: gone", "BROWSER_NOT_FOUND"),
-            (reqwest::StatusCode::CONFLICT, "BROWSER_STALE_IDENTITY: recreated", "BROWSER_STALE_IDENTITY"),
-            (reqwest::StatusCode::CONFLICT, "BROWSER_STALE_GENERATION: navigated", "BROWSER_STALE_GENERATION"),
-            (reqwest::StatusCode::CONFLICT, "BROWSER_STALE_REF: changed", "BROWSER_STALE_REF"),
-            (reqwest::StatusCode::FORBIDDEN, "BROWSER_URL_SCHEME_DENIED: file", "BROWSER_URL_SCHEME_DENIED"),
-            (reqwest::StatusCode::CONFLICT, "BROWSER_DIALOG_BLOCKING: confirm: held", "BROWSER_DIALOG_BLOCKING"),
-            (reqwest::StatusCode::CONFLICT, "SOMETHING_ELSE: x", "PAIRED_HOST_REMOTE_ERROR"),
+            (
+                reqwest::StatusCode::CONFLICT,
+                "BROWSER_DRIVER_BUSY: held",
+                "BROWSER_DRIVER_BUSY",
+            ),
+            (
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED: slow down",
+                "RATE_LIMITED",
+            ),
+            (
+                reqwest::StatusCode::FORBIDDEN,
+                "BROWSER_FORBIDDEN: stale lease",
+                "BROWSER_FORBIDDEN",
+            ),
+            (
+                reqwest::StatusCode::NOT_FOUND,
+                "BROWSER_NOT_FOUND: gone",
+                "BROWSER_NOT_FOUND",
+            ),
+            (
+                reqwest::StatusCode::CONFLICT,
+                "BROWSER_STALE_IDENTITY: recreated",
+                "BROWSER_STALE_IDENTITY",
+            ),
+            (
+                reqwest::StatusCode::CONFLICT,
+                "BROWSER_STALE_GENERATION: navigated",
+                "BROWSER_STALE_GENERATION",
+            ),
+            (
+                reqwest::StatusCode::CONFLICT,
+                "BROWSER_STALE_REF: changed",
+                "BROWSER_STALE_REF",
+            ),
+            (
+                reqwest::StatusCode::FORBIDDEN,
+                "BROWSER_URL_SCHEME_DENIED: file",
+                "BROWSER_URL_SCHEME_DENIED",
+            ),
+            (
+                reqwest::StatusCode::CONFLICT,
+                "BROWSER_DIALOG_BLOCKING: confirm: held",
+                "BROWSER_DIALOG_BLOCKING",
+            ),
+            (
+                reqwest::StatusCode::CONFLICT,
+                "SOMETHING_ELSE: x",
+                "PAIRED_HOST_REMOTE_ERROR",
+            ),
         ] {
             let error = map_operation_http_error(status, None, None, body.as_bytes());
             assert_eq!(error.code, code, "{body}");
-            assert!(!format!("{error:?}").contains("held"), "no remote prose is carried");
+            assert!(
+                !format!("{error:?}").contains("held"),
+                "no remote prose is carried"
+            );
         }
         // A blocking dialog keeps its type (a closed set), never the page's text.
         let error = map_operation_http_error(
@@ -3679,14 +3749,22 @@ mod browser_command_refusal_tests {
             b"BROWSER_DIALOG_BLOCKING: confirm: held",
         );
         let machine = error.machine_error.expect("machine error");
-        assert_eq!(machine.details.get("type"), Some(&serde_json::json!("confirm")));
+        assert_eq!(
+            machine.details.get("type"),
+            Some(&serde_json::json!("confirm"))
+        );
         let spoofed = map_operation_http_error(
             reqwest::StatusCode::CONFLICT,
             None,
             None,
             b"BROWSER_DIALOG_BLOCKING: <script>: x",
         );
-        assert!(spoofed.machine_error.expect("machine error").details.get("type").is_none());
+        assert!(spoofed
+            .machine_error
+            .expect("machine error")
+            .details
+            .get("type")
+            .is_none());
     }
 }
 
@@ -3731,7 +3809,12 @@ mod capabilities_cache_tests {
     fn capabilities_carry_the_hosts_reference_host_id_when_it_names_one() {
         let mut wire = serde_json::to_value(sample_caps("m-1")).unwrap();
         assert!(wire.get("referenceHostId").is_none());
-        assert_eq!(serde_json::from_value::<m::Capabilities>(wire.clone()).unwrap().reference_host_id, None);
+        assert_eq!(
+            serde_json::from_value::<m::Capabilities>(wire.clone())
+                .unwrap()
+                .reference_host_id,
+            None
+        );
         wire["referenceHostId"] = serde_json::json!("peer-own");
         let decoded: m::Capabilities = serde_json::from_value(wire).unwrap();
         assert_eq!(decoded.reference_host_id.as_deref(), Some("peer-own"));

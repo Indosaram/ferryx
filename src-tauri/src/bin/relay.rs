@@ -40,14 +40,14 @@
 
 use axum::serve::ListenerExt as _;
 use base64::Engine as _;
+use ferryx_lib::account::origin::{
+    deployment_mode_with, missing_lemon_squeezy_env_vars, DeploymentMode,
+};
 use ferryx_lib::remote::relay_server::{
     bump_supervisor_lease_epoch, relay_router_with_account, spawn_session_reaper,
     spawn_suspension_sweeper, RelayState,
 };
 use ferryx_lib::remote::relay_tls::{self, AcmeSettings, TlsAcceptorMode};
-use ferryx_lib::account::origin::{
-    deployment_mode_with, missing_lemon_squeezy_env_vars, DeploymentMode,
-};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -288,14 +288,15 @@ async fn prepare_tls(tls: TlsConfig) -> Result<Option<TlsAcceptorMode>, String> 
             cache_dir,
             staging,
         } => {
-            let cache_dir = match cache_dir.or_else(|| ferryx_home_dir().map(|d| d.join("relay-tls"))) {
-                Some(dir) => dir,
-                None => {
-                    return Err("cannot resolve the TLS cache directory; set \
+            let cache_dir =
+                match cache_dir.or_else(|| ferryx_home_dir().map(|d| d.join("relay-tls"))) {
+                    Some(dir) => dir,
+                    None => {
+                        return Err("cannot resolve the TLS cache directory; set \
                                 FERRYX_RELAY_TLS_CACHE_DIR or pass --tls-cache-dir"
-                        .into())
-                }
-            };
+                            .into())
+                    }
+                };
             let probe_dir = cache_dir.clone();
             tokio::task::spawn_blocking(move || relay_tls::prepare_cache_dir(&probe_dir))
                 .await
@@ -352,7 +353,9 @@ async fn main() {
                     missing.join(", ")
                 );
             } else {
-                tracing::info!("ferryx-relay running in commercial mode with Lemon Squeezy configured");
+                tracing::info!(
+                    "ferryx-relay running in commercial mode with Lemon Squeezy configured"
+                );
             }
         }
     }
@@ -376,9 +379,10 @@ async fn main() {
     );
 
     let account_public_key = config.account_public_key.or_else(|| {
-        account_state.signing_key().ok().map(|k| {
-            base64::engine::general_purpose::STANDARD.encode(k.verifying_key().as_bytes())
-        })
+        account_state
+            .signing_key()
+            .ok()
+            .map(|k| base64::engine::general_purpose::STANDARD.encode(k.verifying_key().as_bytes()))
     });
     let router = relay_router_with_account(
         state.clone(),
@@ -390,7 +394,9 @@ async fn main() {
     // after a promotion, which removes the marker and restarts the unit.
     let standby = account_state.is_read_only();
     if standby {
-        tracing::info!("ferryx-relay running as a read-only warm standby: account writes are refused");
+        tracing::info!(
+            "ferryx-relay running as a read-only warm standby: account writes are refused"
+        );
     }
     if matches!(config.deployment_mode, DeploymentMode::Commercial) && !standby {
         // Only a commercial relay enforces suspension. The task is detached on purpose: it
@@ -523,7 +529,10 @@ mod tests {
         let config = parse(
             &[],
             &[
-                ("FERRYX_RELAY_TLS_DOMAIN", "relay.example.com,alt.example.com"),
+                (
+                    "FERRYX_RELAY_TLS_DOMAIN",
+                    "relay.example.com,alt.example.com",
+                ),
                 ("FERRYX_RELAY_TLS_CONTACT", "ops@example.com"),
                 ("FERRYX_RELAY_TLS_STAGING", "1"),
             ],
@@ -540,18 +549,27 @@ mod tests {
             }
         );
         // An explicit port still wins over the TLS default.
-        let config = parse(&["--port", "8443"], &[("FERRYX_RELAY_TLS_DOMAIN", "relay.example.com")])
-            .unwrap();
-        assert_eq!(config.port, 8443);
         let config = parse(
-            &[],
-            &[("FERRYX_RELAY_TLS_DOMAIN", "relay.example.com"), ("FERRYX_RELAY_PORT", "8443")],
+            &["--port", "8443"],
+            &[("FERRYX_RELAY_TLS_DOMAIN", "relay.example.com")],
         )
         .unwrap();
         assert_eq!(config.port, 8443);
         let config = parse(
             &[],
-            &[("FERRYX_RELAY_TLS_DOMAIN", "relay.example.com"), ("FERRYX_RELAY_TLS_STAGING", "0")],
+            &[
+                ("FERRYX_RELAY_TLS_DOMAIN", "relay.example.com"),
+                ("FERRYX_RELAY_PORT", "8443"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(config.port, 8443);
+        let config = parse(
+            &[],
+            &[
+                ("FERRYX_RELAY_TLS_DOMAIN", "relay.example.com"),
+                ("FERRYX_RELAY_TLS_STAGING", "0"),
+            ],
         )
         .unwrap();
         assert!(matches!(config.tls, TlsConfig::Acme { staging: false, .. }));
@@ -559,8 +577,11 @@ mod tests {
 
     #[test]
     fn manual_certificate_mode_uses_443() {
-        let config = parse(&["--tls-cert", "/etc/cert.pem", "--tls-key", "/etc/key.pem"], &[])
-            .unwrap();
+        let config = parse(
+            &["--tls-cert", "/etc/cert.pem", "--tls-key", "/etc/key.pem"],
+            &[],
+        )
+        .unwrap();
         assert_eq!(config.port, 443);
         assert_eq!(
             config.tls,
@@ -576,7 +597,14 @@ mod tests {
         for args in [
             &["--tls-cert", "c.pem"][..],
             &["--tls-key", "k.pem"][..],
-            &["--tls-cert", "c.pem", "--tls-key", "k.pem", "--tls-domain", "a.example"][..],
+            &[
+                "--tls-cert",
+                "c.pem",
+                "--tls-key",
+                "k.pem",
+                "--tls-domain",
+                "a.example",
+            ][..],
             &["--tls-staging"][..],
             &["--tls-contact", "ops@example.com"][..],
             &["--tls-domain"][..],
@@ -585,4 +613,3 @@ mod tests {
         }
     }
 }
-

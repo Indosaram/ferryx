@@ -246,7 +246,11 @@ impl From<SplitNoChild> for bool {
 
 /// Daemon uses u64; Tauri uses SplitOperationResult<String>, preserving descriptor fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SplitOperationResult<Epoch = u64> {
     Absent {
         can_create: bool,
@@ -272,7 +276,11 @@ pub enum SplitOperationResult<Epoch = u64> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SplitOperationRequest {
     Prepare {
         request_id: String,
@@ -290,7 +298,11 @@ pub enum SplitOperationRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SplitOperationResponse {
     Prepare {
         prepared: PreparedLocalSplit,
@@ -676,7 +688,17 @@ impl DaemonSessionDetails {
 
     pub fn new(params: DaemonSessionDetailsParams) -> Self {
         let DaemonSessionDetailsParams {
-            session_id, workspace_id, worktree, cwd, cols, rows, running, start_sequence, end_sequence, last_output_age_ms, suspended
+            session_id,
+            workspace_id,
+            worktree,
+            cwd,
+            cols,
+            rows,
+            running,
+            start_sequence,
+            end_sequence,
+            last_output_age_ms,
+            suspended,
         } = params;
         Self {
             session_id,
@@ -743,7 +765,11 @@ pub struct DaemonRemoteStatus {
 /// One action on a lane's goal contract, as the desktop (`cmd_supervisor_goal`), the CLI
 /// (`ferryx-cli supervisor goal`) and the daemon wire carry it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SupervisorGoalAction {
     /// Create or replace the lane's contract. Mode and turn limit keep their current values
     /// (or the defaults for a new contract) when omitted.
@@ -801,7 +827,11 @@ impl SupervisorGoalAction {
 /// `supervisorDispatchV1`; carried only on the local daemon socket, so any same-uid local
 /// process can send it. `status` writes nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SupervisorDispatchAction {
     /// Admit `work` on behalf of the installation owner (adapter `cli`, dedupe id `message_id`). With
     /// `session_id` the goal is bound at admission to that existing pane on `host_id`.
@@ -825,7 +855,11 @@ impl SupervisorDispatchAction {
 /// Read the retained mhc supervisor engine, or ask it for one structured judgment. Gated by
 /// `supervisorEngineV1`. Neither action writes goals or dispatches, nor types into a pane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SupervisorEngineAction {
     /// Engine health, persisted role bindings and the supervisor's recent pane input.
     Status,
@@ -840,7 +874,11 @@ pub enum SupervisorEngineAction {
 /// Automatic supervisor setup: read the shared SetupStatus, run setup, or adopt every adoptable
 /// legacy lane as the owner. Gated by `supervisorSetupV1`; only `status` writes nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SupervisorSetupAction {
     Status,
     Run {
@@ -864,7 +902,11 @@ pub enum SupervisorSetupAction {
 /// owner-message conversation after a cursor, or the memory receipts. Gated by
 /// `supervisorReadV1`. Nothing is written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "view", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "view",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SupervisorReadAction {
     Conversation {
         project_id: String,
@@ -986,7 +1028,8 @@ mod tunnel_wire_tests {
         match decoded {
             DaemonRequest::SshTunnelStart { request } => {
                 assert_eq!(request.spec.as_ref().unwrap().id.0, "");
-                let encoded = serde_json::to_value(DaemonRequest::SshTunnelStart { request }).unwrap();
+                let encoded =
+                    serde_json::to_value(DaemonRequest::SshTunnelStart { request }).unwrap();
                 assert_eq!(encoded["spec"]["id"], "");
                 round_trip::<DaemonRequest>(encoded);
             }
@@ -1015,7 +1058,10 @@ mod tunnel_wire_tests {
         let error = round_trip::<DaemonResponse>(json!({
             "type": "error", "message": "Host changed", "code": "INVALID_ARGUMENT", "details": details
         }));
-        assert_eq!(serde_json::to_vec(&error["details"]).unwrap(), serde_json::to_vec(&details).unwrap());
+        assert_eq!(
+            serde_json::to_vec(&error["details"]).unwrap(),
+            serde_json::to_vec(&details).unwrap()
+        );
     }
 
     #[test]
@@ -1028,9 +1074,21 @@ mod tunnel_wire_tests {
         assert_eq!(start["spec"]["remotePort"], 5432);
         let invalidate = round_trip::<DaemonRequest>(requests().remove(3));
         assert_eq!(invalidate["identity"], identity());
-        let keys: Vec<_> = invalidate["identity"].as_object().unwrap().keys().map(String::as_str).collect();
+        let keys: Vec<_> = invalidate["identity"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         assert_eq!(keys.len(), 6);
-        for key in ["hostname", "username", "port", "identityFile", "jumpHost", "disabled"] {
+        for key in [
+            "hostname",
+            "username",
+            "port",
+            "identityFile",
+            "jumpHost",
+            "disabled",
+        ] {
             assert!(invalidate["identity"].get(key).is_some(), "missing {key}");
         }
         let save = round_trip::<DaemonRequest>(requests().remove(4));
@@ -1041,7 +1099,12 @@ mod tunnel_wire_tests {
         let encoded = serde_json::to_value(list).unwrap();
         assert_eq!(encoded["hostRevisions"][0]["hostId"], "host-1");
         assert_eq!(encoded["definitionsRevision"], 3);
-        for forbidden in ["host_id", "host_revision", "expected_revision", "discard_invalid"] {
+        for forbidden in [
+            "host_id",
+            "host_revision",
+            "expected_revision",
+            "discard_invalid",
+        ] {
             assert!(save.get(forbidden).is_none());
         }
     }
@@ -1050,18 +1113,28 @@ mod tunnel_wire_tests {
     fn failure_code_values_are_snake_case() {
         use TunnelFailureCode::*;
         for (code, expected) in [
-            (PortInUse, "port_in_use"), (HostUnreachable, "host_unreachable"),
-            (AuthFailed, "auth_failed"), (HostKeyRejected, "host_key_rejected"),
-            (ChannelFailed, "channel_failed"), (UnsupportedPlatform, "unsupported_platform"),
-            (UnsupportedConfig, "unsupported_config"), (DaemonUnavailable, "daemon_unavailable"),
-            (CredentialUnavailable, "credential_unavailable"), (HostChanged, "host_changed"),
+            (PortInUse, "port_in_use"),
+            (HostUnreachable, "host_unreachable"),
+            (AuthFailed, "auth_failed"),
+            (HostKeyRejected, "host_key_rejected"),
+            (ChannelFailed, "channel_failed"),
+            (UnsupportedPlatform, "unsupported_platform"),
+            (UnsupportedConfig, "unsupported_config"),
+            (DaemonUnavailable, "daemon_unavailable"),
+            (CredentialUnavailable, "credential_unavailable"),
+            (HostChanged, "host_changed"),
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), json!(expected));
-            assert_eq!(serde_json::from_value::<TunnelFailureCode>(json!(expected)).unwrap(), code);
+            assert_eq!(
+                serde_json::from_value::<TunnelFailureCode>(json!(expected)).unwrap(),
+                code
+            );
         }
         for (state, expected) in [
-            (TunnelState::Stopped, "stopped"), (TunnelState::Listening, "listening"),
-            (TunnelState::Reconnecting, "reconnecting"), (TunnelState::Failed, "failed"),
+            (TunnelState::Stopped, "stopped"),
+            (TunnelState::Listening, "listening"),
+            (TunnelState::Reconnecting, "reconnecting"),
+            (TunnelState::Failed, "failed"),
         ] {
             assert_eq!(serde_json::to_value(state).unwrap(), json!(expected));
         }
@@ -1071,7 +1144,10 @@ mod tunnel_wire_tests {
     fn capability_constant_and_protocol_version_pinned() {
         assert_eq!(SSH_TUNNEL_CAPABILITY, "sshTunnelV1");
         assert_eq!(BINARY_STREAM_CAPABILITY, "binaryStreamV1");
-        assert_eq!(HANDSHAKE_FULL_CAPABILITIES_V1, "handshakeFullCapabilitiesV1");
+        assert_eq!(
+            HANDSHAKE_FULL_CAPABILITIES_V1,
+            "handshakeFullCapabilitiesV1"
+        );
         // This base already advanced to v6 (QA v7); tunnels must NOT bump it.
         #[cfg(not(feature = "qa-protocol-bump"))]
         assert_eq!(DAEMON_PROTOCOL_VERSION, 6);
@@ -1089,12 +1165,15 @@ mod tunnel_wire_tests {
             assert!(error.is_data());
             let mut request = payload;
             request["type"] = json!("sshTunnelStart");
-            assert!(serde_json::from_value::<DaemonRequest>(request).unwrap_err().is_data());
+            assert!(serde_json::from_value::<DaemonRequest>(request)
+                .unwrap_err()
+                .is_data());
         }
         // Revision absence is decoded for compatibility, then refused by dispatch.
         let request: TunnelStartRequest = serde_json::from_value(json!({
             "hostId": "host-1", "specId": "saved-1"
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(request.host_revision, None);
     }
 
@@ -1102,7 +1181,8 @@ mod tunnel_wire_tests {
     fn specs_save_optional_revision_is_omitted_not_null() {
         let request: DaemonRequest = serde_json::from_value(json!({
             "type": "sshTunnelSpecsSave", "hostId": "host-1", "specs": []
-        })).unwrap();
+        }))
+        .unwrap();
         match &request {
             DaemonRequest::SshTunnelSpecsSave { request } => {
                 assert_eq!(request.expected_revision, None);
@@ -1120,26 +1200,40 @@ mod tunnel_wire_tests {
         assert!(!defaults.discard_invalid);
         let invalidate: DaemonRequest = serde_json::from_value(json!({
             "type": "sshTunnelInvalidateHost", "hostId": "host-1", "hostRevision": 3
-        })).unwrap();
+        }))
+        .unwrap();
         match &invalidate {
-            DaemonRequest::SshTunnelInvalidateHost { request } => assert_eq!(request.identity, None),
+            DaemonRequest::SshTunnelInvalidateHost { request } => {
+                assert_eq!(request.identity, None)
+            }
             other => panic!("expected invalidate host, got {other:?}"),
         }
-        assert!(serde_json::to_value(invalidate).unwrap().get("identity").is_none());
+        assert!(serde_json::to_value(invalidate)
+            .unwrap()
+            .get("identity")
+            .is_none());
     }
 
     #[test]
     fn store_status_keys_serialise_as_camel_case() {
         for (kind, expected) in [
-            (StoreStatusKind::Ok, "ok"), (StoreStatusKind::Corrupt, "corrupt"),
-            (StoreStatusKind::Partial, "partial"), (StoreStatusKind::UnsupportedVersion, "unsupported_version"),
+            (StoreStatusKind::Ok, "ok"),
+            (StoreStatusKind::Corrupt, "corrupt"),
+            (StoreStatusKind::Partial, "partial"),
+            (StoreStatusKind::UnsupportedVersion, "unsupported_version"),
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), json!(expected));
-            assert_eq!(serde_json::from_value::<StoreStatusKind>(json!(expected)).unwrap(), kind);
+            assert_eq!(
+                serde_json::from_value::<StoreStatusKind>(json!(expected)).unwrap(),
+                kind
+            );
         }
         let response: TunnelListResponse = serde_json::from_value(list()).unwrap();
         let encoded = serde_json::to_value(response).unwrap();
-        assert_eq!(encoded["storeStatus"]["invalidHosts"], json!(["broken-host"]));
+        assert_eq!(
+            encoded["storeStatus"]["invalidHosts"],
+            json!(["broken-host"])
+        );
         assert_eq!(encoded["storeStatus"]["quarantinedPath"], Value::Null);
         assert!(encoded.get("store_status").is_none());
         assert!(encoded["storeStatus"].get("invalid_hosts").is_none());
@@ -1489,7 +1583,9 @@ pub enum DaemonRequest {
         data: Vec<u8>,
     },
     #[serde(rename_all = "camelCase")]
-    BeginPaste { session_id: String },
+    BeginPaste {
+        session_id: String,
+    },
     /// One chunk of an identified paste. Every chunk of one paste carries the same `paste_id`,
     /// so `CancelPaste` stops the chunk in flight and refuses every later one. Ordinary `Write`
     /// input never consults the paste registry.
@@ -1571,10 +1667,15 @@ pub enum DaemonRequest {
     },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
-    QaRemoteOwnerWaitRefusals { session_id: String, count: u32 },
+    QaRemoteOwnerWaitRefusals {
+        session_id: String,
+        count: u32,
+    },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
-    QaRemoteOwnerReleaseFaultRoute { session_id: String },
+    QaRemoteOwnerReleaseFaultRoute {
+        session_id: String,
+    },
     #[serde(rename_all = "camelCase")]
     DetectManualSsh {
         session_id: String,
@@ -1710,7 +1811,10 @@ pub enum DaemonRequest {
     },
     /// Desktop lane lifecycle surface, using the hub's shared wire contract.
     #[serde(rename_all = "camelCase")]
-    LaneLifecycle { operation: String, body: serde_json::Value },
+    LaneLifecycle {
+        operation: String,
+        body: serde_json::Value,
+    },
     /// A read-only unified supervisor view (conversation page or memory receipts), served by
     /// the same hub service as the remote `GET /api/v1/supervisor/*` routes.
     #[serde(rename = "supervisorReadV1", rename_all = "camelCase")]
@@ -1795,31 +1899,52 @@ pub enum DaemonRequest {
         daemon_epoch: String,
         incarnation: String,
     },
-    PairedRecoveryOutcome { backend_session_id: String },
+    PairedRecoveryOutcome {
+        backend_session_id: String,
+    },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
-    QaPairedOwnerAudit { backend_session_id: String },
+    QaPairedOwnerAudit {
+        backend_session_id: String,
+    },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
-    QaPairedOwnerWaitState { backend_session_id: String, state: String },
+    QaPairedOwnerWaitState {
+        backend_session_id: String,
+        state: String,
+    },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
-    QaPairedOwnerRetry { backend_session_id: String, daemon_epoch: String, incarnation: String },
+    QaPairedOwnerRetry {
+        backend_session_id: String,
+        daemon_epoch: String,
+        incarnation: String,
+    },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
-    QaPairedDropLoopbackTransport { backend_session_id: String },
+    QaPairedDropLoopbackTransport {
+        backend_session_id: String,
+    },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
-    QaPairedCancelPendingDial { backend_session_id: String },
+    QaPairedCancelPendingDial {
+        backend_session_id: String,
+    },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
-    QaPairedRouteReceipt { backend_session_id: String },
+    QaPairedRouteReceipt {
+        backend_session_id: String,
+    },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
-    QaPairedColdDescriptor { backend_session_id: String },
+    QaPairedColdDescriptor {
+        backend_session_id: String,
+    },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
-    QaPairedDialAudit { backend_session_id: String },
+    QaPairedDialAudit {
+        backend_session_id: String,
+    },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
     QaPairedMutation {
@@ -1984,14 +2109,21 @@ pub enum DaemonRequest {
     /// (`mail_service::owner_only_reason`). An identical send retried while the first is
     /// running, or within 10 minutes of its delivery, gets the first send's answer.
     #[serde(rename_all = "camelCase")]
-    Mail { method: String, args: serde_json::Value },
+    Mail {
+        method: String,
+        args: serde_json::Value,
+    },
     /// Streams the mail backend's events (new mail, accounts changed, re-authentication
     /// required, scheduler, sync, dead-lettered mutations) as `DaemonStreamMessage::Mail` frames
     /// until the client disconnects. A client skips a frame whose event kind it does not know.
     /// Local owner socket only. Gated by `mailV1`.
     SubscribeMail,
     #[serde(rename_all = "camelCase")]
-    SubscribeGrid { session_id: String, cols: u16, rows: u16 },
+    SubscribeGrid {
+        session_id: String,
+        cols: u16,
+        rows: u16,
+    },
     /// Reports whether the local mail store exists on disk and whether it is currently open,
     /// without creating `mail.db` or prompting the OS keystore. Local owner socket only.
     MailStatus,
@@ -2081,7 +2213,9 @@ pub enum DaemonRequest {
     /// This is how a caller learns what a host can actually do before asking it, so an
     /// unsupported resource is refused with `TARGET_UNSUPPORTED` instead of failing remotely.
     #[serde(rename_all = "camelCase")]
-    HostCapabilities { host_id: String },
+    HostCapabilities {
+        host_id: String,
+    },
     /// Save the agent-control switch and excluded devices to `agent-control.json`.
     #[serde(rename_all = "camelCase")]
     AgentControlSettingsSet {
@@ -2142,34 +2276,56 @@ pub enum DaemonRequest {
     },
     /// The agent guard rules in effect. Gated by [`AGENT_GUARD_V1`].
     #[serde(rename_all = "camelCase")]
-    AgentGuardRulesGet { request: AgentGuardRulesGetReq },
+    AgentGuardRulesGet {
+        request: AgentGuardRulesGetReq,
+    },
     /// Replaces the host-wide agent guard rules (compare-and-set on the revision).
     #[serde(rename_all = "camelCase")]
-    AgentGuardRulesSet { request: AgentGuardRulesSetReq },
+    AgentGuardRulesSet {
+        request: AgentGuardRulesSetReq,
+    },
     /// Names the session that wrote a commit. Gated by [`COMMIT_ATTRIBUTION_V1`].
     #[serde(rename_all = "camelCase")]
-    CommitOwnerResolve { request: CommitOwnerResolveReq },
+    CommitOwnerResolve {
+        request: CommitOwnerResolveReq,
+    },
     /// Searches the indexed agent history of every provider. Gated by [`HISTORY_SEARCH_V1`].
     #[serde(rename_all = "camelCase")]
-    HistorySearchCrossProvider { request: HistorySearchCrossProviderReq },
+    HistorySearchCrossProvider {
+        request: HistorySearchCrossProviderReq,
+    },
     /// Takes or renews a workload window lease. Gated by [`RESOURCE_PRESSURE_V1`].
     #[serde(rename_all = "camelCase")]
-    WorkloadWindowAcquire { request: WorkloadWindowAcquireReq },
+    WorkloadWindowAcquire {
+        request: WorkloadWindowAcquireReq,
+    },
     /// Gives a workload window lease back.
     #[serde(rename_all = "camelCase")]
-    WorkloadWindowRelease { request: WorkloadWindowReleaseReq },
+    WorkloadWindowRelease {
+        request: WorkloadWindowReleaseReq,
+    },
     /// Lists provider account profiles. Gated by [`ACCOUNT_PROFILES_V1`].
     #[serde(rename_all = "camelCase")]
-    AccountProfilesList { request: AccountProfilesListReq },
+    AccountProfilesList {
+        request: AccountProfilesListReq,
+    },
     #[serde(rename_all = "camelCase")]
-    AccountProfilesUpsert { request: AccountProfilesUpsertReq },
+    AccountProfilesUpsert {
+        request: AccountProfilesUpsertReq,
+    },
     #[serde(rename_all = "camelCase")]
-    AccountProfilesDelete { request: AccountProfilesDeleteReq },
+    AccountProfilesDelete {
+        request: AccountProfilesDeleteReq,
+    },
     #[serde(rename_all = "camelCase")]
-    AccountProfilesSetChain { request: AccountProfilesSetChainReq },
+    AccountProfilesSetChain {
+        request: AccountProfilesSetChainReq,
+    },
     /// The input fence the host holds for one sequenced input stream. Gated by [`INPUT_ACK_V1`].
     #[serde(rename_all = "camelCase")]
-    TerminalInputAckSnapshot { key: crate::remote::input_ack::InputStreamKey },
+    TerminalInputAckSnapshot {
+        key: crate::remote::input_ack::InputStreamKey,
+    },
 }
 
 /// The allowlist: files, control, screen and payload kinds do not deserialize.
@@ -2221,9 +2377,10 @@ fn deserialize_desktop_reference_target<'de, D: serde::Deserializer<'de>>(
         Flat(ReferenceTargetRef),
     }
     Ok(match Wire::deserialize(deserializer)? {
-        Wire::Nested(Nested { target, provider_session_id: Some(provider) })
-            if !provider.trim().is_empty() =>
-        {
+        Wire::Nested(Nested {
+            target,
+            provider_session_id: Some(provider),
+        }) if !provider.trim().is_empty() => {
             ReferenceTargetRef::with_provider_session(target, provider)
         }
         Wire::Nested(Nested { target, .. }) => ReferenceTargetRef::without_provider_session(target),
@@ -2407,7 +2564,9 @@ pub enum DaemonResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         blocked_code: Option<String>,
     },
-    PairedRecoveryOutcomeResult { outcome: Option<crate::terminal::paired_runtime::PairedRecoveryOutcome> },
+    PairedRecoveryOutcomeResult {
+        outcome: Option<crate::terminal::paired_runtime::PairedRecoveryOutcome>,
+    },
     #[serde(rename_all = "camelCase")]
     PairedTerminalDescriptorOk {
         descriptor: Option<crate::terminal::paired_daemon::Descriptor>,
@@ -2595,7 +2754,9 @@ pub enum DaemonResponse {
         details: crate::terminal::remote::RemoteSessionDetails,
     },
     #[cfg(feature = "local-split-qa")]
-    QaRemoteOwnerReleaseFaultRouteOk { details: crate::terminal::remote::RemoteSessionDetails },
+    QaRemoteOwnerReleaseFaultRouteOk {
+        details: crate::terminal::remote::RemoteSessionDetails,
+    },
     #[serde(rename_all = "camelCase")]
     RemoteSessionError {
         failure: crate::terminal::remote::RemoteFailure,
@@ -2612,26 +2773,43 @@ pub enum DaemonResponse {
     },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
-    QaPairedOwnerWaitStateOk { outcome: String, generation: Option<u64> },
+    QaPairedOwnerWaitStateOk {
+        outcome: String,
+        generation: Option<u64>,
+    },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
-    QaPairedOwnerRetryOk { result: crate::terminal::paired_runtime::RetryOwnedResult },
+    QaPairedOwnerRetryOk {
+        result: crate::terminal::paired_runtime::RetryOwnedResult,
+    },
     #[cfg(feature = "local-split-qa")]
-    QaPairedRouteReceiptOk { receipt: crate::terminal::paired_daemon::PairedRouteReceipt },
+    QaPairedRouteReceiptOk {
+        receipt: crate::terminal::paired_daemon::PairedRouteReceipt,
+    },
     #[cfg(feature = "local-split-qa")]
-    QaPairedDialAuditOk { audit: crate::terminal::paired_runtime::PairedDialAudit },
-    #[cfg(feature = "local-split-qa")]
-    #[serde(rename_all = "camelCase")]
-    QaPairedMutationOk { intent_id: String },
-    #[cfg(feature = "local-split-qa")]
-    #[serde(rename_all = "camelCase")]
-    QaPairedHostDeliveryArmFenceOk { fence_id: String },
-    #[cfg(feature = "local-split-qa")]
-    #[serde(rename_all = "camelCase")]
-    QaPairedHostDeliverySealFenceOk { fence: serde_json::Value },
+    QaPairedDialAuditOk {
+        audit: crate::terminal::paired_runtime::PairedDialAudit,
+    },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
-    QaPairedHostDeliveryAuditOk { audit: serde_json::Value },
+    QaPairedMutationOk {
+        intent_id: String,
+    },
+    #[cfg(feature = "local-split-qa")]
+    #[serde(rename_all = "camelCase")]
+    QaPairedHostDeliveryArmFenceOk {
+        fence_id: String,
+    },
+    #[cfg(feature = "local-split-qa")]
+    #[serde(rename_all = "camelCase")]
+    QaPairedHostDeliverySealFenceOk {
+        fence: serde_json::Value,
+    },
+    #[cfg(feature = "local-split-qa")]
+    #[serde(rename_all = "camelCase")]
+    QaPairedHostDeliveryAuditOk {
+        audit: serde_json::Value,
+    },
     #[serde(rename_all = "camelCase")]
     MachineSessionDetailOk {
         detail: crate::remote::machine_protocol::SessionDetail,
@@ -2639,7 +2817,9 @@ pub enum DaemonResponse {
     MachineGatewayOk,
     WriteOk,
     #[serde(rename_all = "camelCase")]
-    BeginPasteOk { paste_id: String },
+    BeginPasteOk {
+        paste_id: String,
+    },
     /// `found` is false when no chunk of the paste had reached the daemon; the paste is then
     /// refused from its first chunk. `settled` is false only if the chunk in flight did not
     /// stop within the daemon's bound, in which case `bytes_written` is a lower bound.
@@ -2757,7 +2937,10 @@ pub enum DaemonResponse {
     },
     /// Status and JSON body of the hub lifecycle handler.
     #[serde(rename_all = "camelCase")]
-    LaneLifecycleOk { status: u16, value: serde_json::Value },
+    LaneLifecycleOk {
+        status: u16,
+        value: serde_json::Value,
+    },
     /// The view a `SupervisorReadV1` asked for.
     #[serde(rename = "supervisorReadV1Ok", rename_all = "camelCase")]
     SupervisorReadV1Ok {
@@ -2857,11 +3040,16 @@ pub enum DaemonResponse {
     UnsubscribeDagOk,
     /// The JSON result of a `Mail` method.
     #[serde(rename_all = "camelCase")]
-    MailOk { value: serde_json::Value },
+    MailOk {
+        value: serde_json::Value,
+    },
     SubscribeMailOk,
     SubscribeGridOk,
     #[serde(rename_all = "camelCase")]
-    MailStatusOk { configured: bool, opened: bool },
+    MailStatusOk {
+        configured: bool,
+        opened: bool,
+    },
     /// Read-only broker readiness of this daemon generation.
     #[serde(rename_all = "camelCase")]
     VaultStatusV1Ok {
@@ -2898,16 +3086,26 @@ pub enum DaemonResponse {
         reply: DesktopReferenceChatReply,
     },
     #[serde(rename_all = "camelCase")]
-    AgentGuardRulesOk { response: AgentGuardRulesResp },
+    AgentGuardRulesOk {
+        response: AgentGuardRulesResp,
+    },
     #[serde(rename_all = "camelCase")]
-    CommitOwnerResolveOk { response: CommitOwnerResolveResp },
+    CommitOwnerResolveOk {
+        response: CommitOwnerResolveResp,
+    },
     #[serde(rename_all = "camelCase")]
-    HistorySearchCrossProviderOk { response: HistorySearchCrossProviderResp },
+    HistorySearchCrossProviderOk {
+        response: HistorySearchCrossProviderResp,
+    },
     #[serde(rename_all = "camelCase")]
-    WorkloadWindowOk { response: WorkloadWindowResp },
+    WorkloadWindowOk {
+        response: WorkloadWindowResp,
+    },
     /// Answers every `AccountProfiles*` request with the profiles and chains after it.
     #[serde(rename_all = "camelCase")]
-    AccountProfilesOk { response: AccountProfilesListResp },
+    AccountProfilesOk {
+        response: AccountProfilesListResp,
+    },
     /// `snapshot` is absent when the host holds no stream under that key.
     #[serde(rename_all = "camelCase")]
     TerminalInputAckSnapshotOk {
@@ -3240,9 +3438,12 @@ impl AgentStateReport {
                 truncate_chars(file, AGENT_STATE_REPORT_MAX_FILE_CHARS);
             }
         }
-        for text in [self.last_action.as_mut(), self.degraded_policy_reason.as_mut()]
-            .into_iter()
-            .flatten()
+        for text in [
+            self.last_action.as_mut(),
+            self.degraded_policy_reason.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
         {
             truncate_chars(text, AGENT_STATE_REPORT_MAX_TEXT_CHARS);
         }
@@ -3559,7 +3760,11 @@ pub fn encode_binary_output_prefix(
     data_len: usize,
 ) -> serde_json::Result<()> {
     let len = u32::try_from(data_len).map_err(|_| frame_too_large())?;
-    let flags = if metrics_read_unix_micros.is_some() { BINARY_STREAM_FLAG_READ_MICROS } else { 0 };
+    let flags = if metrics_read_unix_micros.is_some() {
+        BINARY_STREAM_FLAG_READ_MICROS
+    } else {
+        0
+    };
     push_binary_stream_header(buf, BINARY_STREAM_KIND_OUTPUT, flags, sequence, len);
     if let Some(micros) = metrics_read_unix_micros {
         buf.extend_from_slice(&micros.to_le_bytes());
@@ -3579,7 +3784,13 @@ pub fn encode_daemon_stream_message(
         buf.push(b'\n');
         return Ok(());
     }
-    if let DaemonStreamMessage::Output { sequence, data, metrics_read_unix_micros, .. } = message {
+    if let DaemonStreamMessage::Output {
+        sequence,
+        data,
+        metrics_read_unix_micros,
+        ..
+    } = message
+    {
         encode_binary_output_prefix(buf, *sequence, *metrics_read_unix_micros, data.len())?;
         buf.extend_from_slice(data);
         return Ok(());
@@ -3587,7 +3798,8 @@ pub fn encode_daemon_stream_message(
     let start = buf.len();
     push_binary_stream_header(buf, BINARY_STREAM_KIND_JSON, 0, 0, 0);
     serde_json::to_writer(&mut *buf, message)?;
-    let len = u32::try_from(buf.len() - start - BINARY_STREAM_HEADER_BYTES).map_err(|_| frame_too_large())?;
+    let len = u32::try_from(buf.len() - start - BINARY_STREAM_HEADER_BYTES)
+        .map_err(|_| frame_too_large())?;
     buf[start + 12..start + 16].copy_from_slice(&len.to_le_bytes());
     Ok(())
 }
@@ -3641,7 +3853,10 @@ fn binary_stream_message(
 /// frame names no session: an attach stream carries exactly one) and removes it from `frames`.
 /// The output payload is split off `frames` without a copy. Returns `None` while the frame is
 /// incomplete, leaving `frames` untouched.
-pub fn decode_binary_stream_frame(frames: &mut BytesMut, session_id: &str) -> Option<DaemonStreamRead> {
+pub fn decode_binary_stream_frame(
+    frames: &mut BytesMut,
+    session_id: &str,
+) -> Option<DaemonStreamRead> {
     let header: &[u8; BINARY_STREAM_HEADER_BYTES] =
         frames.get(..BINARY_STREAM_HEADER_BYTES)?.try_into().ok()?;
     let header = parse_binary_stream_header(header);
@@ -3658,7 +3873,12 @@ pub fn decode_binary_stream_frame(frames: &mut BytesMut, session_id: &str) -> Op
     });
     bytes::Buf::advance(frames, prefix);
     let payload = frames.split_to(header.len).freeze();
-    Some(binary_stream_message(&header, read_micros, payload, session_id))
+    Some(binary_stream_message(
+        &header,
+        read_micros,
+        payload,
+        session_id,
+    ))
 }
 
 /// Reads an attach stream in the framing its `AttachOk` negotiated. Binary frames are decoded out
@@ -3674,7 +3894,12 @@ pub struct DaemonStreamDecoder {
 
 impl DaemonStreamDecoder {
     pub fn new(binary: bool, session_id: impl Into<String>) -> Self {
-        Self { binary, session_id: session_id.into(), line: String::new(), frames: BytesMut::new() }
+        Self {
+            binary,
+            session_id: session_id.into(),
+            line: String::new(),
+            frames: BytesMut::new(),
+        }
     }
 
     pub async fn read<R>(&mut self, reader: &mut R) -> std::io::Result<DaemonStreamRead>
@@ -3788,16 +4013,25 @@ mod tests {
             r#"{"type":"turnSources","worktreePath":"/repo/wt"}"#,
         ] {
             let request: DaemonRequest = serde_json::from_str(line).unwrap();
-            assert!(matches!(request, DaemonRequest::TurnSources { .. }), "{line}");
+            assert!(
+                matches!(request, DaemonRequest::TurnSources { .. }),
+                "{line}"
+            );
         }
         // An older daemon's reply still carries recorded sources; it decodes without a schema.
         let reply: DaemonResponse = serde_json::from_str(
             r#"{"type":"turnSourcesOk","sources":[{"label":"Terminal","availability":{"state":"unavailable","reason":"NO_TURN_BOUNDARY_SIGNAL"}}]}"#,
         )
         .unwrap();
-        assert!(matches!(reply, DaemonResponse::TurnSourcesOk { ref sources } if sources.len() == 1), "{reply:?}");
+        assert!(
+            matches!(reply, DaemonResponse::TurnSourcesOk { ref sources } if sources.len() == 1),
+            "{reply:?}"
+        );
         assert_eq!(
-            serde_json::to_value(DaemonResponse::TurnSourcesOk { sources: Vec::new() }).unwrap(),
+            serde_json::to_value(DaemonResponse::TurnSourcesOk {
+                sources: Vec::new()
+            })
+            .unwrap(),
             serde_json::json!({ "type": "turnSourcesOk", "sources": [] })
         );
     }
@@ -3825,7 +4059,10 @@ mod tests {
         assert!(line.contains("\"browserId\":\"b1\""), "{line}");
         assert!(line.contains("\"command\":\"navigate\""), "{line}");
         let back: DaemonRequest = serde_json::from_str(&line).unwrap();
-        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&local).unwrap());
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&local).unwrap()
+        );
 
         // The same request naming a host keeps every other field and adds only the host.
         let remote = DaemonRequest::Browser {
@@ -3843,7 +4080,10 @@ mod tests {
         let line = serde_json::to_string(&remote).unwrap();
         assert!(line.contains("\"hostId\":\"air\""), "{line}");
         let back: DaemonRequest = serde_json::from_str(&line).unwrap();
-        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&remote).unwrap());
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&remote).unwrap()
+        );
     }
 
     // Re-explore-4 G2: a discovered provider session names the conversation only. If it claimed
@@ -3881,7 +4121,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn list_session_summaries_request_and_response_roundtrip() {
         let request = serde_json::to_string(&DaemonRequest::ListSessionSummaries).unwrap();
@@ -3892,21 +4131,32 @@ mod tests {
         ));
         let sessions = vec![
             SessionSummaryEntry {
-                session_id: "local".into(), cwd: Some("/workspace".into()), running: true,
-                daemon_epoch: Some("7".into()), incarnation: Some("inc-1".into()),
+                session_id: "local".into(),
+                cwd: Some("/workspace".into()),
+                running: true,
+                daemon_epoch: Some("7".into()),
+                incarnation: Some("inc-1".into()),
             },
             SessionSummaryEntry {
-                session_id: "legacy".into(), cwd: None, running: false,
-                daemon_epoch: None, incarnation: None,
+                session_id: "legacy".into(),
+                cwd: None,
+                running: false,
+                daemon_epoch: None,
+                incarnation: None,
             },
         ];
         let response = serde_json::to_string(&DaemonResponse::ListSessionSummariesOk {
-            epoch: 9, sessions: sessions.clone(),
-        }).unwrap();
+            epoch: 9,
+            sessions: sessions.clone(),
+        })
+        .unwrap();
         assert!(response.contains("\"daemonEpoch\":\"7\""));
         assert!(response.contains("\"sessionId\":\"local\""));
         match serde_json::from_str::<DaemonResponse>(&response).unwrap() {
-            DaemonResponse::ListSessionSummariesOk { epoch, sessions: decoded } => {
+            DaemonResponse::ListSessionSummariesOk {
+                epoch,
+                sessions: decoded,
+            } => {
                 assert_eq!(epoch, 9);
                 assert_eq!(decoded, sessions);
             }
@@ -3965,7 +4215,10 @@ mod tests {
         assert_eq!(json, r#"{"type":"describeLiveSessions"}"#);
         let back: DaemonRequest = serde_json::from_str(&json).unwrap();
         assert!(matches!(back, DaemonRequest::DescribeLiveSessions));
-        assert_eq!(serde_json::to_string(&DaemonRequest::ListSessions).unwrap(), r#"{"type":"listSessions"}"#);
+        assert_eq!(
+            serde_json::to_string(&DaemonRequest::ListSessions).unwrap(),
+            r#"{"type":"listSessions"}"#
+        );
     }
 
     #[test]
@@ -3974,14 +4227,23 @@ mod tests {
             epoch: 7,
             sessions: vec![
                 LiveSessionInfo::local("local-1".into(), Some(4242), Some(1_700_000_000_000), true),
-                LiveSessionInfo::remote(LiveSessionKind::Ssh, "ssh-1".into(), Some(crate::ssh::bridge::RemotePid(99)), true, false),
+                LiveSessionInfo::remote(
+                    LiveSessionKind::Ssh,
+                    "ssh-1".into(),
+                    Some(crate::ssh::bridge::RemotePid(99)),
+                    true,
+                    false,
+                ),
             ],
         };
         let value = serde_json::to_value(&resp).unwrap();
         assert_eq!(value["type"], "describeLiveSessionsOk");
         assert_eq!(value["sessions"][0]["kind"], "local");
         assert_eq!(value["sessions"][0]["localChildPid"], 4242);
-        assert_eq!(value["sessions"][0]["localChildStartTime"], 1_700_000_000_000u64);
+        assert_eq!(
+            value["sessions"][0]["localChildStartTime"],
+            1_700_000_000_000u64
+        );
         assert!(value["sessions"][0]["remotePid"].is_null());
         assert_eq!(value["sessions"][1]["kind"], "ssh");
         assert_eq!(value["sessions"][1]["remotePid"], 99);
@@ -3998,8 +4260,18 @@ mod tests {
 
     #[test]
     fn remote_pid_is_never_placed_in_local_child_pid() {
-        for kind in [LiveSessionKind::Ssh, LiveSessionKind::Paired, LiveSessionKind::Local] {
-            let info = LiveSessionInfo::remote(kind, "r".into(), Some(crate::ssh::bridge::RemotePid(1234)), true, true);
+        for kind in [
+            LiveSessionKind::Ssh,
+            LiveSessionKind::Paired,
+            LiveSessionKind::Local,
+        ] {
+            let info = LiveSessionInfo::remote(
+                kind,
+                "r".into(),
+                Some(crate::ssh::bridge::RemotePid(1234)),
+                true,
+                true,
+            );
             assert_eq!(info.local_child_pid, None);
             assert_eq!(info.local_child_start_time, None);
             assert_eq!(info.remote_pid, Some(1234));
@@ -4014,24 +4286,51 @@ mod tests {
     fn spawn_session_id_roundtrips_and_defaults_to_none() {
         let id = "0b8f5a3e-3c1d-4f6a-9b2e-7d4c1a2b3c4d";
         let with_id = DaemonRequest::Spawn {
-            client_request_id: "req-sid".into(), workspace_id: "ws".into(), worktree: None,
-            cwd: None, cols: 80, rows: 24, shell: None, startup: None, local_split: None,
+            client_request_id: "req-sid".into(),
+            workspace_id: "ws".into(),
+            worktree: None,
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+            startup: None,
+            local_split: None,
             session_id: Some(id.into()),
         };
         let encoded = serde_json::to_value(&with_id).expect("encode spawn with sessionId");
         assert_eq!(encoded["sessionId"], id);
-        let decoded: DaemonRequest = serde_json::from_value(encoded).expect("decode spawn with sessionId");
-        assert!(matches!(decoded, DaemonRequest::Spawn { session_id: Some(ref got), .. } if got == id));
+        let decoded: DaemonRequest =
+            serde_json::from_value(encoded).expect("decode spawn with sessionId");
+        assert!(
+            matches!(decoded, DaemonRequest::Spawn { session_id: Some(ref got), .. } if got == id)
+        );
 
         let without_id = DaemonRequest::Spawn {
-            client_request_id: "req-sid".into(), workspace_id: "ws".into(), worktree: None,
-            cwd: None, cols: 80, rows: 24, shell: None, startup: None, local_split: None,
+            client_request_id: "req-sid".into(),
+            workspace_id: "ws".into(),
+            worktree: None,
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+            startup: None,
+            local_split: None,
             session_id: None,
         };
         let encoded = serde_json::to_value(&without_id).expect("encode spawn without sessionId");
-        assert!(encoded.get("sessionId").is_none(), "absent id must not be serialized");
-        let decoded: DaemonRequest = serde_json::from_value(encoded).expect("decode spawn without sessionId");
-        assert!(matches!(decoded, DaemonRequest::Spawn { session_id: None, .. }));
+        assert!(
+            encoded.get("sessionId").is_none(),
+            "absent id must not be serialized"
+        );
+        let decoded: DaemonRequest =
+            serde_json::from_value(encoded).expect("decode spawn without sessionId");
+        assert!(matches!(
+            decoded,
+            DaemonRequest::Spawn {
+                session_id: None,
+                ..
+            }
+        ));
         // The version this file's DTOs belong to, stated so a bump cannot land here unnoticed.
         // Gated on the QA feature for the same reason as `capability_constant_and_protocol_version_pinned`:
         // `--all-features` raises the constant to the QA value and a bare 6 would fail there.
@@ -4055,7 +4354,10 @@ mod tests {
             serde_json::json!({"type":"agentScreen","sessionId":"s","state":"blocked",
                 "agent":"claude","ruleId":"claude-approval"})
         );
-        assert_eq!(decode_daemon_stream_frame(&wire.to_string()).expect("decode reading"), reading);
+        assert_eq!(
+            decode_daemon_stream_frame(&wire.to_string()).expect("decode reading"),
+            reading
+        );
         let identity = DaemonStreamMessage::AgentScreen {
             session_id: "s".into(),
             state: None,
@@ -4064,7 +4366,10 @@ mod tests {
         };
         let wire = serde_json::to_string(&identity).expect("encode identity");
         assert_eq!(wire, r#"{"type":"agentScreen","sessionId":"s"}"#);
-        assert_eq!(decode_daemon_stream_frame(&wire).expect("decode identity"), identity);
+        assert_eq!(
+            decode_daemon_stream_frame(&wire).expect("decode identity"),
+            identity
+        );
     }
 
     #[test]
@@ -4072,13 +4377,26 @@ mod tests {
         let legacy = serde_json::json!({"type":"spawn", "clientRequestId":"legacy-not-a-uuid",
             "workspaceId":"ws", "worktree":null, "cwd":null, "cols":80, "rows":24});
         let decoded: DaemonRequest = serde_json::from_value(legacy.clone()).expect("legacy spawn");
-        assert!(matches!(&decoded, DaemonRequest::Spawn { local_split: None, .. }));
-        assert_eq!(serde_json::to_value(decoded).expect("encode legacy spawn"), legacy);
+        assert!(matches!(
+            &decoded,
+            DaemonRequest::Spawn {
+                local_split: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(decoded).expect("encode legacy spawn"),
+            legacy
+        );
         let handshake = serde_json::json!({"type":"handshakeOk", "version":5, "pid":1, "epoch":42});
-        let decoded: DaemonResponse = serde_json::from_value(handshake.clone()).expect("legacy handshake");
+        let decoded: DaemonResponse =
+            serde_json::from_value(handshake.clone()).expect("legacy handshake");
         assert!(matches!(&decoded, DaemonResponse::HandshakeOk {
             capabilities, admission_time_unix_ms: None, .. } if capabilities.is_empty()));
-        assert_eq!(serde_json::to_value(decoded).expect("encode legacy handshake"), handshake);
+        assert_eq!(
+            serde_json::to_value(decoded).expect("encode legacy handshake"),
+            handshake
+        );
         #[cfg(not(feature = "qa-protocol-bump"))]
         assert_eq!(DAEMON_PROTOCOL_VERSION, 6);
         #[cfg(feature = "qa-protocol-bump")]
@@ -4091,7 +4409,10 @@ mod tests {
             "epoch":u64::MAX, "capabilities":[LOCAL_SPLIT_LIFECYCLE_CAPABILITY],
             "admissionTimeUnixMs":1700000000000_u64});
         let decoded: DaemonResponse = serde_json::from_value(wire.clone()).expect("handshake");
-        assert_eq!(serde_json::to_value(decoded).expect("handshake encode"), wire);
+        assert_eq!(
+            serde_json::to_value(decoded).expect("handshake encode"),
+            wire
+        );
     }
 
     #[test]
@@ -4100,8 +4421,12 @@ mod tests {
             let wire = serde_json::json!({"type":kind,
                 "clientRequestId":"550e8400-e29b-41d4-a716-446655440000",
                 "originEpoch":u64::MAX, "expiresAtUnixMs":600001});
-            let request: DaemonRequest = serde_json::from_value(wire.clone()).expect("operation request");
-            assert_eq!(serde_json::to_value(request).expect("encode operation"), wire);
+            let request: DaemonRequest =
+                serde_json::from_value(wire.clone()).expect("operation request");
+            assert_eq!(
+                serde_json::to_value(request).expect("encode operation"),
+                wire
+            );
         }
     }
 
@@ -4111,9 +4436,16 @@ mod tests {
             "identity":{"requestId":"550e8400-e29b-41d4-a716-446655440000",
                 "originEpoch":"18446744073709551615", "expiresAtUnixMs":600001},
             "workspaceId":"ws", "worktree":null, "cwd":"/repo", "shell":null,
-            "cols":80, "rows":24})).expect("prepared inputs");
-        let first = SplitOperationRequest::Status { identity: prepared.identity.clone(), remaining_ms: 9000 };
-        let retry = SplitOperationRequest::Status { identity: prepared.identity.clone(), remaining_ms: 2000 };
+            "cols":80, "rows":24}))
+        .expect("prepared inputs");
+        let first = SplitOperationRequest::Status {
+            identity: prepared.identity.clone(),
+            remaining_ms: 9000,
+        };
+        let retry = SplitOperationRequest::Status {
+            identity: prepared.identity.clone(),
+            remaining_ms: 2000,
+        };
         let first = serde_json::to_value(first).expect("first budget");
         let retry = serde_json::to_value(retry).expect("retry budget");
         assert_eq!(first["identity"], retry["identity"]);
@@ -4121,7 +4453,10 @@ mod tests {
         let frozen = serde_json::to_value(&prepared).expect("frozen preparation");
         assert!(frozen.get("remainingMs").is_none());
         assert!(frozen["identity"].get("remainingMs").is_none());
-        assert_eq!(serde_json::from_value::<PreparedLocalSplit>(frozen).expect("decode frozen"), prepared);
+        assert_eq!(
+            serde_json::from_value::<PreparedLocalSplit>(frozen).expect("decode frozen"),
+            prepared
+        );
     }
 
     #[test]
@@ -4130,7 +4465,10 @@ mod tests {
             "workspaceId":"ws", "worktree":null, "cwd":"/repo", "cols":80, "rows":24,
             "localSplit":{"originEpoch":42, "expiresAtUnixMs":600001, "remainingMs":9000}});
         let decoded: DaemonRequest = serde_json::from_value(wire.clone()).expect("reliable spawn");
-        assert_eq!(serde_json::to_value(decoded).expect("encode reliable spawn"), wire);
+        assert_eq!(
+            serde_json::to_value(decoded).expect("encode reliable spawn"),
+            wire
+        );
     }
 
     #[test]
@@ -4151,7 +4489,8 @@ mod tests {
             serde_json::json!({"state":"unknown", "reason":"publicationUncertain"}),
         ] {
             let wire = serde_json::json!({"type":"spawnOperationOk", "operation":operation});
-            let decoded: DaemonResponse = serde_json::from_value(wire.clone()).expect("operation result");
+            let decoded: DaemonResponse =
+                serde_json::from_value(wire.clone()).expect("operation result");
             assert_eq!(serde_json::to_value(decoded).expect("encode result"), wire);
         }
     }
@@ -4163,8 +4502,11 @@ mod tests {
                 "message":"cancelled"}, "noChild":no_child});
             assert!(serde_json::from_value::<SplitOperationResult>(wire).is_err());
         }
-        assert!(serde_json::from_value::<SplitOperationResult>(serde_json::json!({
-            "state":"failed", "error":{"code":SPAWN_CANCELLED,"message":"cancelled"}})).is_err());
+        assert!(
+            serde_json::from_value::<SplitOperationResult>(serde_json::json!({
+            "state":"failed", "error":{"code":SPAWN_CANCELLED,"message":"cancelled"}}))
+            .is_err()
+        );
     }
 
     #[test]
@@ -4172,56 +4514,101 @@ mod tests {
         let identity = serde_json::json!({"requestId":"550e8400-e29b-41d4-a716-446655440000",
             "originEpoch":"18446744073709551615", "expiresAtUnixMs":600001});
         for action in ["status", "cancel"] {
-            let wire = serde_json::json!({"action":action, "identity":identity, "remainingMs":3000});
-            let decoded: SplitOperationRequest = serde_json::from_value(wire.clone()).expect("Tauri request");
+            let wire =
+                serde_json::json!({"action":action, "identity":identity, "remainingMs":3000});
+            let decoded: SplitOperationRequest =
+                serde_json::from_value(wire.clone()).expect("Tauri request");
             assert_eq!(serde_json::to_value(decoded).expect("encode request"), wire);
             let wire = serde_json::json!({"action":action, "operation":{"state":"created",
                 "sessionId":"pty", "daemonEpoch":"18446744073709551615", "ownership":"created",
                 "session":{"sessionId":"pty","workspaceId":null,"worktree":null,"cwd":null,
                     "cols":80,"rows":24,"running":true,"startSequence":null,"endSequence":null,"lastOutputAgeMs":null,"suspended":false}}});
-            let decoded: SplitOperationResponse = serde_json::from_value(wire.clone()).expect("Tauri response");
-            assert_eq!(serde_json::to_value(decoded).expect("encode response"), wire);
+            let decoded: SplitOperationResponse =
+                serde_json::from_value(wire.clone()).expect("Tauri response");
+            assert_eq!(
+                serde_json::to_value(decoded).expect("encode response"),
+                wire
+            );
         }
         let wire = serde_json::json!({"action":"prepare", "prepared":{"identity":identity,
             "workspaceId":"ws","worktree":null,"cwd":"/repo","shell":null,"cols":80,"rows":24}});
-        let decoded: SplitOperationResponse = serde_json::from_value(wire.clone()).expect("prepared response");
-        assert_eq!(serde_json::to_value(decoded).expect("encode prepared"), wire);
+        let decoded: SplitOperationResponse =
+            serde_json::from_value(wire.clone()).expect("prepared response");
+        assert_eq!(
+            serde_json::to_value(decoded).expect("encode prepared"),
+            wire
+        );
         let request: SplitOperationRequest = serde_json::from_value(serde_json::json!({
             "action":"prepare", "requestId":"550e8400-e29b-41d4-a716-446655440000",
-            "request":{"workspaceId":"ws","worktree":null}, "remainingMs":9000})).expect("prepare request");
-        assert!(matches!(request, SplitOperationRequest::Prepare { remaining_ms: 9000, .. }));
+            "request":{"workspaceId":"ws","worktree":null}, "remainingMs":9000}))
+        .expect("prepare request");
+        assert!(matches!(
+            request,
+            SplitOperationRequest::Prepare {
+                remaining_ms: 9000,
+                ..
+            }
+        ));
     }
 
     #[test]
     fn local_split_reliability_dto_error_codes_and_delivery_roundtrip() {
-        for code in [SPAWN_REQUEST_CONFLICT, SPAWN_REQUEST_EXPIRED, SPAWN_EPOCH_CHANGED,
-            SPAWN_ATTEMPT_TIMEOUT, SPAWN_CANCELLED, "UNSUPPORTED_CAPABILITY"] {
+        for code in [
+            SPAWN_REQUEST_CONFLICT,
+            SPAWN_REQUEST_EXPIRED,
+            SPAWN_EPOCH_CHANGED,
+            SPAWN_ATTEMPT_TIMEOUT,
+            SPAWN_CANCELLED,
+            "UNSUPPORTED_CAPABILITY",
+        ] {
             let wire = serde_json::json!({"code":code, "message":"failure", "details":{
                 "requestId":"550e8400-e29b-41d4-a716-446655440000", "originEpoch":"42",
                 "stage":"handshake", "delivery":"notSent", "operationState":"absent"}});
-            let error: crate::ipc::IpcError = serde_json::from_value(wire.clone()).expect("structured error");
+            let error: crate::ipc::IpcError =
+                serde_json::from_value(wire.clone()).expect("structured error");
             assert_eq!(serde_json::to_value(error).expect("encode error"), wire);
-            let details: SplitErrorDetails = serde_json::from_value(wire["details"].clone()).expect("typed details");
-            assert_eq!(serde_json::to_value(details).expect("encode details"), wire["details"]);
+            let details: SplitErrorDetails =
+                serde_json::from_value(wire["details"].clone()).expect("typed details");
+            assert_eq!(
+                serde_json::to_value(details).expect("encode details"),
+                wire["details"]
+            );
         }
     }
 
     #[test]
     fn local_split_reliability_dto_qa_feature_is_nondefault() {
-        let manifest: toml::Value = toml::from_str(include_str!("../../Cargo.toml")).expect("manifest");
+        let manifest: toml::Value =
+            toml::from_str(include_str!("../../Cargo.toml")).expect("manifest");
         let features = manifest["features"].as_table().expect("features");
-        assert_eq!(features["local-split-qa"].as_array().expect("QA feature").len(), 0);
-        assert!(!features["default"].as_array().expect("defaults").iter()
+        assert_eq!(
+            features["local-split-qa"]
+                .as_array()
+                .expect("QA feature")
+                .len(),
+            0
+        );
+        assert!(!features["default"]
+            .as_array()
+            .expect("defaults")
+            .iter()
             .any(|value| value.as_str() == Some("local-split-qa")));
-        assert!(manifest["dev-dependencies"]["tokio"]["features"].as_array().expect("test features")
-            .iter().any(|value| value.as_str() == Some("test-util")));
+        assert!(manifest["dev-dependencies"]["tokio"]["features"]
+            .as_array()
+            .expect("test features")
+            .iter()
+            .any(|value| value.as_str() == Some("test-util")));
     }
 
     #[test]
     fn every_supervisor_goal_action_round_trips_on_the_daemon_wire() {
         use ferryx_hub::goals::contract::RequirementSpec;
         use ferryx_hub::goals::GoalMode;
-        let requirement = RequirementSpec { id: "r1".into(), text: "tests pass".into(), verifier: "cargo test".into() };
+        let requirement = RequirementSpec {
+            id: "r1".into(),
+            text: "tests pass".into(),
+            verifier: "cargo test".into(),
+        };
         let cases = vec![
             (
                 SupervisorGoalAction::Set {
@@ -4234,24 +4621,38 @@ mod tests {
                     "requirements":[{"id":"r1","text":"tests pass","verifier":"cargo test"}],"mode":"full","turnLimit":7}}),
             ),
             (
-                SupervisorGoalAction::Set { lane_key: "ledger".into(), requirements: vec![requirement], mode: None, turn_limit: None },
+                SupervisorGoalAction::Set {
+                    lane_key: "ledger".into(),
+                    requirements: vec![requirement],
+                    mode: None,
+                    turn_limit: None,
+                },
                 serde_json::json!({"type":"supervisorGoal","request":{"action":"set","laneKey":"ledger",
                     "requirements":[{"id":"r1","text":"tests pass","verifier":"cargo test"}]}}),
             ),
             (
-                SupervisorGoalAction::Show { lane_key: "ledger".into() },
+                SupervisorGoalAction::Show {
+                    lane_key: "ledger".into(),
+                },
                 serde_json::json!({"type":"supervisorGoal","request":{"action":"show","laneKey":"ledger"}}),
             ),
             (
-                SupervisorGoalAction::Mode { lane_key: "ledger".into(), mode: GoalMode::Supervised },
+                SupervisorGoalAction::Mode {
+                    lane_key: "ledger".into(),
+                    mode: GoalMode::Supervised,
+                },
                 serde_json::json!({"type":"supervisorGoal","request":{"action":"mode","laneKey":"ledger","mode":"supervised"}}),
             ),
             (
-                SupervisorGoalAction::Approve { lane_key: "ledger".into() },
+                SupervisorGoalAction::Approve {
+                    lane_key: "ledger".into(),
+                },
                 serde_json::json!({"type":"supervisorGoal","request":{"action":"approve","laneKey":"ledger"}}),
             ),
             (
-                SupervisorGoalAction::Discard { lane_key: "ledger".into() },
+                SupervisorGoalAction::Discard {
+                    lane_key: "ledger".into(),
+                },
                 serde_json::json!({"type":"supervisorGoal","request":{"action":"discard","laneKey":"ledger"}}),
             ),
             (
@@ -4264,7 +4665,9 @@ mod tests {
             ),
         ];
         for (action, wire) in cases {
-            let request = DaemonRequest::SupervisorGoal { request: action.clone() };
+            let request = DaemonRequest::SupervisorGoal {
+                request: action.clone(),
+            };
             assert_eq!(serde_json::to_value(&request).unwrap(), wire);
             match serde_json::from_value::<DaemonRequest>(wire).unwrap() {
                 DaemonRequest::SupervisorGoal { request } => assert_eq!(request, action),
@@ -4275,23 +4678,35 @@ mod tests {
             {"type":"supervisorGoal","request":{"action":"mode","laneKey":"ledger","mode":"turbo"}}
         ));
         assert!(refused.is_err(), "an unknown mode is refused on the wire");
-        let ok = DaemonResponse::SupervisorGoalOk { snapshot: serde_json::json!({"lanes": []}) };
+        let ok = DaemonResponse::SupervisorGoalOk {
+            snapshot: serde_json::json!({"lanes": []}),
+        };
         let text = serde_json::to_string(&ok).unwrap();
         assert!(text.contains(r#""type":"supervisorGoalOk""#), "{text}");
-        assert!(matches!(serde_json::from_str::<DaemonResponse>(&text).unwrap(), DaemonResponse::SupervisorGoalOk { .. }));
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(&text).unwrap(),
+            DaemonResponse::SupervisorGoalOk { .. }
+        ));
     }
 
     #[test]
     fn direct_supervisor_controls_round_trip_and_only_changes_are_owner_gated() {
         let pause = serde_json::json!({"type":"supervisorGlobalPause","paused":true});
         let request: DaemonRequest = serde_json::from_value(pause.clone()).unwrap();
-        assert!(matches!(request, DaemonRequest::SupervisorGlobalPause { paused: true }));
+        assert!(matches!(
+            request,
+            DaemonRequest::SupervisorGlobalPause { paused: true }
+        ));
         assert_eq!(serde_json::to_value(&request).unwrap(), pause);
         assert!(request.is_owner_supervisor_control());
 
         let undo: DaemonRequest =
-            serde_json::from_value(serde_json::json!({"type":"supervisorActionUndo","id":7})).unwrap();
-        assert!(matches!(undo, DaemonRequest::SupervisorActionUndo { id: 7 }));
+            serde_json::from_value(serde_json::json!({"type":"supervisorActionUndo","id":7}))
+                .unwrap();
+        assert!(matches!(
+            undo,
+            DaemonRequest::SupervisorActionUndo { id: 7 }
+        ));
         assert!(undo.is_owner_supervisor_control());
 
         let enable: DaemonRequest =
@@ -4300,11 +4715,21 @@ mod tests {
 
         let read: DaemonRequest =
             serde_json::from_value(serde_json::json!({"type":"supervisorSettings"})).unwrap();
-        assert!(matches!(read, DaemonRequest::SupervisorSettings { enabled: None }));
-        assert!(!read.is_owner_supervisor_control(), "reading the settings changes nothing");
+        assert!(matches!(
+            read,
+            DaemonRequest::SupervisorSettings { enabled: None }
+        ));
+        assert!(
+            !read.is_owner_supervisor_control(),
+            "reading the settings changes nothing"
+        );
         let turn_on: DaemonRequest =
-            serde_json::from_value(serde_json::json!({"type":"supervisorSettings","enabled":true})).unwrap();
-        assert!(turn_on.is_owner_supervisor_control(), "turning it on is an owner decision");
+            serde_json::from_value(serde_json::json!({"type":"supervisorSettings","enabled":true}))
+                .unwrap();
+        assert!(
+            turn_on.is_owner_supervisor_control(),
+            "turning it on is an owner decision"
+        );
         assert_eq!(
             serde_json::to_value(&read).unwrap(),
             serde_json::json!({"type":"supervisorSettings"}),
@@ -4315,10 +4740,18 @@ mod tests {
         let start: DaemonRequest =
             serde_json::from_value(serde_json::json!({"type":"supervisorHubStart"})).unwrap();
         assert!(matches!(start, DaemonRequest::SupervisorHubStart));
-        assert_eq!(serde_json::to_value(&start).unwrap(), serde_json::json!({"type":"supervisorHubStart"}));
-        assert!(start.is_owner_supervisor_control(), "starting the hub undoes the owner's Stop");
+        assert_eq!(
+            serde_json::to_value(&start).unwrap(),
+            serde_json::json!({"type":"supervisorHubStart"})
+        );
+        assert!(
+            start.is_owner_supervisor_control(),
+            "starting the hub undoes the owner's Stop"
+        );
 
-        let ok = DaemonResponse::SupervisorControlOk { result: serde_json::json!({"paused": true}) };
+        let ok = DaemonResponse::SupervisorControlOk {
+            result: serde_json::json!({"paused": true}),
+        };
         let text = serde_json::to_string(&ok).unwrap();
         assert!(text.contains(r#""type":"supervisorControlOk""#), "{text}");
     }
@@ -4326,7 +4759,9 @@ mod tests {
     #[test]
     fn supervisor_dispatch_actions_round_trip_on_the_daemon_wire() {
         let status = DaemonRequest::SupervisorDispatch {
-            request: SupervisorDispatchAction::Status { goal_id: "g-1".into() },
+            request: SupervisorDispatchAction::Status {
+                goal_id: "g-1".into(),
+            },
         };
         assert_eq!(
             serde_json::to_value(&status).unwrap(),
@@ -4339,24 +4774,37 @@ mod tests {
         match serde_json::from_value::<DaemonRequest>(wire.clone()).unwrap() {
             DaemonRequest::SupervisorDispatch { request } => {
                 assert!(request.mutates());
-                assert!(matches!(&request, SupervisorDispatchAction::Submit { session_id: Some(session), host_id: Some(host), .. }
-                    if session == "pane-1" && host == "paired-1"));
+                assert!(
+                    matches!(&request, SupervisorDispatchAction::Submit { session_id: Some(session), host_id: Some(host), .. }
+                    if session == "pane-1" && host == "paired-1")
+                );
                 let back = DaemonRequest::SupervisorDispatch { request };
-                assert_eq!(serde_json::to_value(&back).unwrap()["request"]["sessionId"], "pane-1");
+                assert_eq!(
+                    serde_json::to_value(&back).unwrap()["request"]["sessionId"],
+                    "pane-1"
+                );
             }
             other => panic!("decoded as {other:?}"),
         }
-        assert!(!SupervisorDispatchAction::Status { goal_id: "g".into() }.mutates());
+        assert!(!SupervisorDispatchAction::Status {
+            goal_id: "g".into()
+        }
+        .mutates());
         // The pane is the owner's choice on the request, never a field of the model's work.
         let smuggled = serde_json::json!({"type":"supervisorDispatch","request":{
             "action":"submit","messageId":"m-1","body":"b",
             "work":{"title":"t","instruction":"i","requirements":[],"sessionId":"pane-1"}
         }});
         assert!(serde_json::from_value::<DaemonRequest>(smuggled).is_err());
-        let ok = DaemonResponse::SupervisorDispatchOk { result: serde_json::json!({"goal": null}) };
+        let ok = DaemonResponse::SupervisorDispatchOk {
+            result: serde_json::json!({"goal": null}),
+        };
         let text = serde_json::to_string(&ok).unwrap();
         assert!(text.contains(r#""type":"supervisorDispatchOk""#), "{text}");
-        assert!(matches!(serde_json::from_str::<DaemonResponse>(&text).unwrap(), DaemonResponse::SupervisorDispatchOk { .. }));
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(&text).unwrap(),
+            DaemonResponse::SupervisorDispatchOk { .. }
+        ));
     }
 
     #[test]
@@ -4367,16 +4815,22 @@ mod tests {
                 serde_json::json!({"type":"supervisorEngine","request":{"action":"status"}}),
             ),
             (
-                SupervisorEngineAction::Assess { prompt: "grade this".into() },
+                SupervisorEngineAction::Assess {
+                    prompt: "grade this".into(),
+                },
                 serde_json::json!({"type":"supervisorEngine","request":{"action":"assess","prompt":"grade this"}}),
             ),
             (
-                SupervisorEngineAction::AssessGoal { goal_id: "g-1".into() },
+                SupervisorEngineAction::AssessGoal {
+                    goal_id: "g-1".into(),
+                },
                 serde_json::json!({"type":"supervisorEngine","request":{"action":"assessGoal","goalId":"g-1"}}),
             ),
         ];
         for (action, wire) in cases {
-            let request = DaemonRequest::SupervisorEngine { request: action.clone() };
+            let request = DaemonRequest::SupervisorEngine {
+                request: action.clone(),
+            };
             assert_eq!(serde_json::to_value(&request).unwrap(), wire);
             match serde_json::from_value::<DaemonRequest>(wire).unwrap() {
                 DaemonRequest::SupervisorEngine { request } => assert_eq!(request, action),
@@ -4465,19 +4919,44 @@ mod tests {
 
     #[test]
     fn mail_requests_and_events_round_trip_on_the_daemon_wire() {
-        let call = DaemonRequest::Mail { method: "ListEmails".into(), args: serde_json::json!(["a", "f", 50, 0]) };
+        let call = DaemonRequest::Mail {
+            method: "ListEmails".into(),
+            args: serde_json::json!(["a", "f", 50, 0]),
+        };
         let wire = serde_json::to_value(&call).unwrap();
-        assert_eq!(wire, serde_json::json!({"type": "mail", "method": "ListEmails", "args": ["a", "f", 50, 0]}));
-        assert!(matches!(serde_json::from_value::<DaemonRequest>(wire).unwrap(), DaemonRequest::Mail { .. }));
-        assert_eq!(serde_json::to_value(DaemonRequest::SubscribeMail).unwrap(), serde_json::json!({"type": "subscribeMail"}));
-        let ok = DaemonResponse::MailOk { value: serde_json::json!([]) };
-        assert_eq!(serde_json::to_value(&ok).unwrap(), serde_json::json!({"type": "mailOk", "value": []}));
+        assert_eq!(
+            wire,
+            serde_json::json!({"type": "mail", "method": "ListEmails", "args": ["a", "f", 50, 0]})
+        );
+        assert!(matches!(
+            serde_json::from_value::<DaemonRequest>(wire).unwrap(),
+            DaemonRequest::Mail { .. }
+        ));
+        assert_eq!(
+            serde_json::to_value(DaemonRequest::SubscribeMail).unwrap(),
+            serde_json::json!({"type": "subscribeMail"})
+        );
+        let ok = DaemonResponse::MailOk {
+            value: serde_json::json!([]),
+        };
+        assert_eq!(
+            serde_json::to_value(&ok).unwrap(),
+            serde_json::json!({"type": "mailOk", "value": []})
+        );
         let frame = DaemonStreamMessage::Mail {
-            event: ferryx_mail::host::MailEvent::AccountsChanged { account_id: "a".into() },
+            event: ferryx_mail::host::MailEvent::AccountsChanged {
+                account_id: "a".into(),
+            },
         };
         let text = serde_json::to_string(&frame).unwrap();
-        assert_eq!(text, r#"{"type":"mail","event":{"kind":"accountsChanged","accountId":"a"}}"#);
-        assert_eq!(serde_json::from_str::<DaemonStreamMessage<'static>>(&text).unwrap(), frame);
+        assert_eq!(
+            text,
+            r#"{"type":"mail","event":{"kind":"accountsChanged","accountId":"a"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<DaemonStreamMessage<'static>>(&text).unwrap(),
+            frame
+        );
     }
 
     /// Contract C1: the scheduler, sync and dead-lettered mutation events ride the same
@@ -4503,12 +4982,22 @@ mod tests {
                 "accountId": "a", "emailId": null, "error": null,
             }})
         );
-        assert_eq!(serde_json::from_str::<DaemonStreamMessage<'static>>(&text).unwrap(), frame);
+        assert_eq!(
+            serde_json::from_str::<DaemonStreamMessage<'static>>(&text).unwrap(),
+            frame
+        );
         let sync = DaemonStreamMessage::Mail {
-            event: ferryx_mail::host::MailEvent::Sync { account_id: "a".into(), state: "started".into(), error: None },
+            event: ferryx_mail::host::MailEvent::Sync {
+                account_id: "a".into(),
+                state: "started".into(),
+                error: None,
+            },
         };
         let text = serde_json::to_string(&sync).unwrap();
-        assert_eq!(serde_json::from_str::<DaemonStreamMessage<'static>>(&text).unwrap(), sync);
+        assert_eq!(
+            serde_json::from_str::<DaemonStreamMessage<'static>>(&text).unwrap(),
+            sync
+        );
         let failed = DaemonStreamMessage::Mail {
             event: ferryx_mail::host::MailEvent::MutationFailed {
                 account_id: "a".into(),
@@ -4518,7 +5007,10 @@ mod tests {
             },
         };
         let text = serde_json::to_string(&failed).unwrap();
-        assert_eq!(serde_json::from_str::<DaemonStreamMessage<'static>>(&text).unwrap(), failed);
+        assert_eq!(
+            serde_json::from_str::<DaemonStreamMessage<'static>>(&text).unwrap(),
+            failed
+        );
 
         // A kind this build does not know is an error for that one frame, never a panic.
         let future = r#"{"type":"mail","event":{"kind":"somethingNewer","accountId":"a"}}"#;
@@ -4535,35 +5027,56 @@ mod tests {
             DaemonRequest::SupervisorSetup { request: SupervisorSetupAction::Run { import_memory: true, projects } }
                 if projects.len() == 1 && projects[0].path == "/r"
         ));
-        for (action, wire) in [(SupervisorSetupAction::Status, "status"), (SupervisorSetupAction::AdoptAll, "adoptAll")] {
+        for (action, wire) in [
+            (SupervisorSetupAction::Status, "status"),
+            (SupervisorSetupAction::AdoptAll, "adoptAll"),
+        ] {
             let request = DaemonRequest::SupervisorSetup { request: action };
             assert_eq!(
                 serde_json::to_value(&request).unwrap(),
                 serde_json::json!({"type": "supervisorSetup", "request": {"action": wire}})
             );
         }
-        let ok = DaemonResponse::SupervisorSetupOk { value: serde_json::json!({"nextAction": "none"}) };
-        assert!(serde_json::to_string(&ok).unwrap().contains(r#""type":"supervisorSetupOk""#));
+        let ok = DaemonResponse::SupervisorSetupOk {
+            value: serde_json::json!({"nextAction": "none"}),
+        };
+        assert!(serde_json::to_string(&ok)
+            .unwrap()
+            .contains(r#""type":"supervisorSetupOk""#));
 
         let conversation = DaemonRequest::SupervisorReadV1 {
-            request: SupervisorReadAction::Conversation { project_id: "p1".into(), after: Some(3) },
+            request: SupervisorReadAction::Conversation {
+                project_id: "p1".into(),
+                after: Some(3),
+            },
         };
         assert_eq!(
             serde_json::to_value(&conversation).unwrap(),
             serde_json::json!({"type": "supervisorReadV1", "request": {"view": "conversation", "projectId": "p1", "after": 3}})
         );
-        let memory: DaemonRequest =
-            serde_json::from_value(serde_json::json!({"type": "supervisorReadV1", "request": {"view": "memory"}})).unwrap();
-        assert!(matches!(memory, DaemonRequest::SupervisorReadV1 { request: SupervisorReadAction::Memory }));
+        let memory: DaemonRequest = serde_json::from_value(
+            serde_json::json!({"type": "supervisorReadV1", "request": {"view": "memory"}}),
+        )
+        .unwrap();
+        assert!(matches!(
+            memory,
+            DaemonRequest::SupervisorReadV1 {
+                request: SupervisorReadAction::Memory
+            }
+        ));
         let first: DaemonRequest = serde_json::from_value(serde_json::json!(
             {"type": "supervisorReadV1", "request": {"view": "conversation", "projectId": "p1"}}
         ))
         .unwrap();
         assert!(matches!(
             first,
-            DaemonRequest::SupervisorReadV1 { request: SupervisorReadAction::Conversation { after: None, .. } }
+            DaemonRequest::SupervisorReadV1 {
+                request: SupervisorReadAction::Conversation { after: None, .. }
+            }
         ));
-        let ok = DaemonResponse::SupervisorReadV1Ok { value: serde_json::json!({"next": 4}) };
+        let ok = DaemonResponse::SupervisorReadV1Ok {
+            value: serde_json::json!({"next": 4}),
+        };
         let text = serde_json::to_string(&ok).unwrap();
         assert!(text.contains(r#""type":"supervisorReadV1Ok""#), "{text}");
     }
@@ -4585,11 +5098,18 @@ mod tests {
         .unwrap();
         assert!(matches!(
             transcript,
-            DaemonRequest::SupervisorReadV1 { request: SupervisorReadAction::Transcript { cursor: Some(4) } }
+            DaemonRequest::SupervisorReadV1 {
+                request: SupervisorReadAction::Transcript { cursor: Some(4) }
+            }
         ));
-        let ok = DaemonResponse::SupervisorConverseV1Ok { value: serde_json::json!({"replayed": false}) };
+        let ok = DaemonResponse::SupervisorConverseV1Ok {
+            value: serde_json::json!({"replayed": false}),
+        };
         let text = serde_json::to_string(&ok).unwrap();
-        assert!(text.contains(r#""type":"supervisorConverseV1Ok""#), "{text}");
+        assert!(
+            text.contains(r#""type":"supervisorConverseV1Ok""#),
+            "{text}"
+        );
     }
 
     #[test]
@@ -4666,11 +5186,17 @@ mod tests {
         assert_eq!(json["daemonEpoch"], "10");
         assert_eq!(json["incarnation"], "actor-incarnation");
         let decoded: DaemonRequest = serde_json::from_value(json).unwrap();
-        assert!(matches!(decoded, DaemonRequest::RetryPairedSession { backend_session_id, daemon_epoch, incarnation }
-            if backend_session_id == "daemon-session:host/session" && daemon_epoch == "10" && incarnation == "actor-incarnation"));
+        assert!(
+            matches!(decoded, DaemonRequest::RetryPairedSession { backend_session_id, daemon_epoch, incarnation }
+            if backend_session_id == "daemon-session:host/session" && daemon_epoch == "10" && incarnation == "actor-incarnation")
+        );
 
         let response = DaemonResponse::RetryPairedSessionResult {
-            admitted: false, owner_unavailable: false, stale_tuple: true, blocked: false, affirmative_exit: false,
+            admitted: false,
+            owner_unavailable: false,
+            stale_tuple: true,
+            blocked: false,
+            affirmative_exit: false,
             blocked_code: None,
         };
         let value = serde_json::to_value(response).unwrap();
@@ -4680,7 +5206,11 @@ mod tests {
         assert!(value.get("blockedCode").is_none());
 
         let blocked = DaemonResponse::RetryPairedSessionResult {
-            admitted: false, owner_unavailable: false, stale_tuple: false, blocked: true, affirmative_exit: false,
+            admitted: false,
+            owner_unavailable: false,
+            stale_tuple: false,
+            blocked: true,
+            affirmative_exit: false,
             blocked_code: Some("PAIRED_HOST_UNAUTHORIZED".into()),
         };
         let value = serde_json::to_value(blocked).unwrap();
@@ -4692,15 +5222,25 @@ mod tests {
     fn binary_attach_fields_are_optional_and_omitted_when_false() {
         // An N-1 client never sends `binaryOutput`; a new daemon decodes it as a JSON attach.
         let legacy: DaemonRequest =
-            serde_json::from_str(r#"{"type":"attach","sessionId":"s","afterSequence":null}"#).unwrap();
-        assert!(matches!(legacy, DaemonRequest::Attach { binary_output: false, control_only: false, .. }));
+            serde_json::from_str(r#"{"type":"attach","sessionId":"s","afterSequence":null}"#)
+                .unwrap();
+        assert!(matches!(
+            legacy,
+            DaemonRequest::Attach {
+                binary_output: false,
+                control_only: false,
+                ..
+            }
+        ));
         let plain = DaemonRequest::Attach {
             session_id: "s".into(),
             after_sequence: None,
             control_only: false,
             binary_output: false,
         };
-        assert!(!serde_json::to_string(&plain).unwrap().contains("binaryOutput"));
+        assert!(!serde_json::to_string(&plain)
+            .unwrap()
+            .contains("binaryOutput"));
         let binary = DaemonRequest::Attach {
             session_id: "s".into(),
             after_sequence: Some(3),
@@ -4711,7 +5251,10 @@ mod tests {
         assert!(wire.contains(r#""binaryOutput":true"#), "{wire}");
         assert!(matches!(
             serde_json::from_str::<DaemonRequest>(&wire).unwrap(),
-            DaemonRequest::Attach { binary_output: true, .. }
+            DaemonRequest::Attach {
+                binary_output: true,
+                ..
+            }
         ));
     }
 
@@ -4771,13 +5314,25 @@ mod tests {
         // Output is raw: the 70 000 payload bytes cost 70 000 wire bytes plus one header, not base64.
         let first_len = BINARY_STREAM_HEADER_BYTES + payload.len();
         assert_eq!(wire[0], BINARY_STREAM_KIND_OUTPUT);
-        assert_eq!(&wire[BINARY_STREAM_HEADER_BYTES..first_len], payload.as_slice());
+        assert_eq!(
+            &wire[BINARY_STREAM_HEADER_BYTES..first_len],
+            payload.as_slice()
+        );
         assert_eq!(decode_all(&wire, "s1"), messages);
         // Every prefix shorter than the whole first frame is incomplete, never a wrong message,
         // and leaves the buffered bytes for the read that completes it.
-        for cut in [0, 1, BINARY_STREAM_HEADER_BYTES - 1, BINARY_STREAM_HEADER_BYTES, first_len - 1] {
+        for cut in [
+            0,
+            1,
+            BINARY_STREAM_HEADER_BYTES - 1,
+            BINARY_STREAM_HEADER_BYTES,
+            first_len - 1,
+        ] {
             let mut frames = BytesMut::from(&wire[..cut]);
-            assert!(decode_binary_stream_frame(&mut frames, "s1").is_none(), "cut at {cut}");
+            assert!(
+                decode_binary_stream_frame(&mut frames, "s1").is_none(),
+                "cut at {cut}"
+            );
             assert_eq!(frames.len(), cut);
         }
     }
@@ -4805,7 +5360,10 @@ mod tests {
             };
             assert_eq!(data.as_ref(), expected);
             let at = data.as_ptr() as usize;
-            assert!((base..end).contains(&at), "payload copied out of the read buffer");
+            assert!(
+                (base..end).contains(&at),
+                "payload copied out of the read buffer"
+            );
         }
     }
 
@@ -4851,17 +5409,28 @@ mod tests {
             let mut decoder = DaemonStreamDecoder::new(binary, "s");
             for expected in &messages {
                 match decoder.read(&mut reader).await.unwrap() {
-                    DaemonStreamRead::Message(message) => assert_eq!(&message, expected, "binary={binary}"),
+                    DaemonStreamRead::Message(message) => {
+                        assert_eq!(&message, expected, "binary={binary}")
+                    }
                     other => panic!("binary={binary}: {other:?}"),
                 }
             }
-            assert!(matches!(decoder.read(&mut reader).await.unwrap(), DaemonStreamRead::End));
+            assert!(matches!(
+                decoder.read(&mut reader).await.unwrap(),
+                DaemonStreamRead::End
+            ));
             if binary {
                 let truncated = &wire[..wire.len() - 1];
                 let mut reader = tokio::io::BufReader::new(truncated);
                 let mut decoder = DaemonStreamDecoder::new(true, "s");
-                assert!(matches!(decoder.read(&mut reader).await.unwrap(), DaemonStreamRead::Message(_)));
-                assert!(matches!(decoder.read(&mut reader).await.unwrap(), DaemonStreamRead::End));
+                assert!(matches!(
+                    decoder.read(&mut reader).await.unwrap(),
+                    DaemonStreamRead::Message(_)
+                ));
+                assert!(matches!(
+                    decoder.read(&mut reader).await.unwrap(),
+                    DaemonStreamRead::End
+                ));
             }
         }
     }
@@ -4935,7 +5504,8 @@ mod tests {
             state: Cow::Borrowed("working"),
             agent: Some(Cow::Borrowed("omo")),
             detail: None,
-            provider_session: Some(AgentProviderSession { launcher: None,
+            provider_session: Some(AgentProviderSession {
+                launcher: None,
                 key: AgentProviderSessionKey::SessionId,
                 id: "provider-1".to_string(),
                 transcript_path: None,
@@ -5079,13 +5649,25 @@ mod tests {
     fn a_protocol_frame_round_trips_its_new_fields_without_a_new_origin_on_the_wire() {
         let frame = encode_daemon_stream_frame(&protocol_frame("idle")).expect("encode");
         let value: serde_json::Value = serde_json::from_str(frame.trim()).unwrap();
-        assert!(value.get("origin").is_none(), "protocol must not put a new origin on the wire: {frame}");
+        assert!(
+            value.get("origin").is_none(),
+            "protocol must not put a new origin on the wire: {frame}"
+        );
         assert_eq!(value["stateSource"], "protocol");
         assert_eq!(value["outcome"], "done");
         assert_eq!(value["kind"], "permission");
         match decode_daemon_stream_frame(&frame).expect("decode") {
-            DaemonStreamMessage::AgentState { origin, state_source, outcome, kind, .. } => {
-                assert_eq!(AgentStateOrigin::from_wire(origin, state_source), AgentStateOrigin::Protocol);
+            DaemonStreamMessage::AgentState {
+                origin,
+                state_source,
+                outcome,
+                kind,
+                ..
+            } => {
+                assert_eq!(
+                    AgentStateOrigin::from_wire(origin, state_source),
+                    AgentStateOrigin::Protocol
+                );
                 assert_eq!(outcome, Some(AgentOutcome::Done));
                 assert_eq!(kind, Some(AgentBlockedKind::Permission));
             }
@@ -5106,7 +5688,10 @@ mod tests {
             last_action: None,
         };
         let encoded = encode_daemon_stream_frame(&plain).unwrap();
-        assert_eq!(encoded, "{\"type\":\"agentState\",\"sessionId\":\"pty-1\",\"state\":\"idle\"}\n");
+        assert_eq!(
+            encoded,
+            "{\"type\":\"agentState\",\"sessionId\":\"pty-1\",\"state\":\"idle\"}\n"
+        );
         assert_eq!(decode_daemon_stream_frame(&encoded).unwrap(), plain);
     }
 
@@ -5114,7 +5699,13 @@ mod tests {
     fn an_old_frame_without_the_new_fields_decodes() {
         let old = r#"{"type":"agentState","sessionId":"pty-1","state":"blocked","detail":"q","origin":"processReleased"}"#;
         match decode_daemon_stream_frame(old).expect("decode old frame") {
-            DaemonStreamMessage::AgentState { origin, state_source, outcome, kind, .. } => {
+            DaemonStreamMessage::AgentState {
+                origin,
+                state_source,
+                outcome,
+                kind,
+                ..
+            } => {
                 assert_eq!(origin, AgentStateOrigin::ProcessReleased);
                 assert_eq!((state_source, outcome, kind), (None, None, None));
             }
@@ -5126,17 +5717,27 @@ mod tests {
     fn unknown_origin_and_field_values_from_a_newer_peer_do_not_fail_the_frame() {
         let newer = r#"{"type":"agentState","sessionId":"pty-1","state":"idle","origin":"somethingNew","stateSource":"later","outcome":"cancelled","kind":"payment"}"#;
         match decode_daemon_stream_frame(newer).expect("decode newer frame") {
-            DaemonStreamMessage::AgentState { origin, state_source, outcome, kind, .. } => {
+            DaemonStreamMessage::AgentState {
+                origin,
+                state_source,
+                outcome,
+                kind,
+                ..
+            } => {
                 assert_eq!(origin, AgentStateOrigin::Agent);
                 assert_eq!((state_source, outcome, kind), (None, None, None));
             }
             other => panic!("{other:?}"),
         }
         // `protocol` is never a wire origin, so a frame naming it gets the same fallback.
-        let named = r#"{"type":"agentState","sessionId":"pty-1","state":"idle","origin":"protocol"}"#;
+        let named =
+            r#"{"type":"agentState","sessionId":"pty-1","state":"idle","origin":"protocol"}"#;
         assert!(matches!(
             decode_daemon_stream_frame(named).unwrap(),
-            DaemonStreamMessage::AgentState { origin: AgentStateOrigin::Agent, .. }
+            DaemonStreamMessage::AgentState {
+                origin: AgentStateOrigin::Agent,
+                ..
+            }
         ));
     }
 
@@ -5174,8 +5775,14 @@ mod tests {
     fn an_older_peer_decodes_a_protocol_frame_as_a_self_report() {
         for state in ["working", "blocked", "idle"] {
             let frame = encode_daemon_stream_frame(&protocol_frame(state)).unwrap();
-            let PreProtocolStreamMessage::AgentState { session_id, state: decoded, agent, detail, is_snapshot, origin } =
-                serde_json::from_str(frame.trim()).expect("older peer decodes the new frame");
+            let PreProtocolStreamMessage::AgentState {
+                session_id,
+                state: decoded,
+                agent,
+                detail,
+                is_snapshot,
+                origin,
+            } = serde_json::from_str(frame.trim()).expect("older peer decodes the new frame");
             assert_eq!((session_id.as_str(), decoded.as_str()), ("pty-1", state));
             assert_eq!(agent.as_deref(), Some("claude"));
             assert_eq!(detail.as_deref(), Some("Allow edit?"));
@@ -5195,12 +5802,19 @@ mod tests {
         assert_eq!(value["lastAction"], "Edited auth.rs");
         // A protocol report travels as the wire-default origin plus `stateSource`; the consumer
         // restores it with `from_wire` (see the round-trip test above).
-        let DaemonStreamMessage::AgentState { origin, state_source, last_action, .. } =
-            decode_daemon_stream_frame(&encoded).unwrap()
+        let DaemonStreamMessage::AgentState {
+            origin,
+            state_source,
+            last_action,
+            ..
+        } = decode_daemon_stream_frame(&encoded).unwrap()
         else {
             panic!("an agentState frame decodes as one");
         };
-        assert_eq!(AgentStateOrigin::from_wire(origin, state_source), AgentStateOrigin::Protocol);
+        assert_eq!(
+            AgentStateOrigin::from_wire(origin, state_source),
+            AgentStateOrigin::Protocol
+        );
         assert_eq!(last_action.as_deref(), Some("Edited auth.rs"));
         let PreProtocolStreamMessage::AgentState { state, .. } =
             serde_json::from_str(encoded.trim()).expect("older peer ignores lastAction");
@@ -5209,7 +5823,10 @@ mod tests {
         let old = r#"{"type":"agentState","sessionId":"pty-1","state":"idle"}"#;
         assert!(matches!(
             decode_daemon_stream_frame(old).unwrap(),
-            DaemonStreamMessage::AgentState { last_action: None, .. }
+            DaemonStreamMessage::AgentState {
+                last_action: None,
+                ..
+            }
         ));
     }
 
@@ -5221,7 +5838,10 @@ mod tests {
         assert!(AgentStateOrigin::Protocol.is_wire_default());
         assert_eq!(AgentStateOrigin::Agent.wire_source(), None);
         assert_eq!(
-            AgentStateOrigin::from_wire(AgentStateOrigin::ProcessReleased, Some(AgentStateWireSource::Protocol)),
+            AgentStateOrigin::from_wire(
+                AgentStateOrigin::ProcessReleased,
+                Some(AgentStateWireSource::Protocol)
+            ),
             AgentStateOrigin::ProcessReleased,
             "only the wire default is reinterpreted"
         );
@@ -5398,16 +6018,36 @@ mod tests {
 
         let chunk = serde_json::json!({"type":"pasteWrite", "sessionId":"term-1", "pasteId":"p-1", "data":"eHg="});
         let decoded: DaemonRequest = serde_json::from_value(chunk).expect("paste chunk");
-        assert!(matches!(&decoded, DaemonRequest::PasteWrite { paste_id, data, final_chunk: false, .. }
-            if paste_id == "p-1" && data == b"xx"));
-        let cancel = DaemonRequest::CancelPaste { session_id: "term-1".into(), paste_id: "p-1".into() };
-        assert_eq!(serde_json::to_value(&cancel).unwrap(),
-            serde_json::json!({"type":"cancelPaste", "sessionId":"term-1", "pasteId":"p-1"}));
-        let ok = DaemonResponse::CancelPasteOk { found: true, bytes_written: 70000, settled: true };
+        assert!(
+            matches!(&decoded, DaemonRequest::PasteWrite { paste_id, data, final_chunk: false, .. }
+            if paste_id == "p-1" && data == b"xx")
+        );
+        let cancel = DaemonRequest::CancelPaste {
+            session_id: "term-1".into(),
+            paste_id: "p-1".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&cancel).unwrap(),
+            serde_json::json!({"type":"cancelPaste", "sessionId":"term-1", "pasteId":"p-1"})
+        );
+        let ok = DaemonResponse::CancelPasteOk {
+            found: true,
+            bytes_written: 70000,
+            settled: true,
+        };
         let wire = serde_json::to_value(&ok).unwrap();
-        assert_eq!(wire, serde_json::json!({"type":"cancelPasteOk", "found":true, "bytesWritten":70000, "settled":true}));
-        assert!(matches!(serde_json::from_value(wire).unwrap(),
-            DaemonResponse::CancelPasteOk { found: true, bytes_written: 70000, settled: true }));
+        assert_eq!(
+            wire,
+            serde_json::json!({"type":"cancelPasteOk", "found":true, "bytesWritten":70000, "settled":true})
+        );
+        assert!(matches!(
+            serde_json::from_value(wire).unwrap(),
+            DaemonResponse::CancelPasteOk {
+                found: true,
+                bytes_written: 70000,
+                settled: true
+            }
+        ));
     }
 
     #[test]
@@ -5509,7 +6149,10 @@ mod tests {
                 assert_eq!(pty_rows, None);
                 assert_eq!(history_segments, Vec::<HistorySegmentWire>::new());
                 assert_eq!(remote_generation, None);
-                assert!(!binary_output, "an answer without the field keeps JSON framing");
+                assert!(
+                    !binary_output,
+                    "an answer without the field keeps JSON framing"
+                );
             }
             _ => panic!("Expected AttachOk variant"),
         }
@@ -5663,7 +6306,10 @@ mod tests {
         )
         .expect("legacy describe response must decode");
         match decoded {
-            DaemonResponse::DescribeSessionOk { session, daemon_epoch } => {
+            DaemonResponse::DescribeSessionOk {
+                session,
+                daemon_epoch,
+            } => {
                 assert_eq!(daemon_epoch, None);
                 assert_eq!(session.last_output_age_ms, None);
             }
@@ -5693,9 +6339,8 @@ mod tests {
         assert!(!without_token_json.contains("token"));
 
         // Back-compat: a frame written before the field existed still decodes.
-        let legacy: DaemonRequest =
-            serde_json::from_str(r#"{"type":"handshake","version":5}"#)
-                .expect("deserialize legacy handshake");
+        let legacy: DaemonRequest = serde_json::from_str(r#"{"type":"handshake","version":5}"#)
+            .expect("deserialize legacy handshake");
         match legacy {
             DaemonRequest::Handshake { version, token } => {
                 // A legacy frame decodes with its own version; negotiation rejects it later.
@@ -5708,7 +6353,14 @@ mod tests {
 
     #[test]
     fn handshake_and_list_sessions_preserve_version_and_epoch() {
-        assert_eq!(DAEMON_PROTOCOL_VERSION, if cfg!(feature = "qa-protocol-bump") { 7 } else { 6 });
+        assert_eq!(
+            DAEMON_PROTOCOL_VERSION,
+            if cfg!(feature = "qa-protocol-bump") {
+                7
+            } else {
+                6
+            }
+        );
 
         let hs = DaemonResponse::HandshakeOk {
             version: DAEMON_PROTOCOL_VERSION,
@@ -5865,7 +6517,8 @@ mod tests {
                     startup,
                     TerminalStartup::AgentResume {
                         agent_type: "claude".to_string(),
-                        provider_session: AgentProviderSession { launcher: None,
+                        provider_session: AgentProviderSession {
+                            launcher: None,
                             key: AgentProviderSessionKey::SessionId,
                             id: "claude-session-123".to_string(),
                             transcript_path: Some("/path/to/transcript.json".to_string()),
@@ -6036,7 +6689,8 @@ mod tests {
                 remote_workspace_id: "project-remote".to_string(),
             }),
         };
-        let paired_json = serde_json::to_string(&paired_req).expect("serialize paired SubscribeDag");
+        let paired_json =
+            serde_json::to_string(&paired_req).expect("serialize paired SubscribeDag");
         assert!(paired_json.contains(r#""remoteWorkspaceId":"project-remote""#));
         match serde_json::from_str::<DaemonRequest>(&paired_json).expect("deserialize paired") {
             DaemonRequest::SubscribeDag {
@@ -6083,7 +6737,11 @@ mod tests {
         .expect("parse RemoteDesktopHostSet");
         assert!(matches!(
             set,
-            DaemonRequest::RemoteDesktopHostSet { enabled: true, allow_input: false, allow_clipboard: true }
+            DaemonRequest::RemoteDesktopHostSet {
+                enabled: true,
+                allow_input: false,
+                allow_clipboard: true
+            }
         ));
         let respond: DaemonRequest = serde_json::from_str(
             r#"{"type":"remoteDesktopHostRespond","requestId":"r-1","approve":false}"#,
@@ -6104,11 +6762,15 @@ mod tests {
                 allow_input: true,
                 allow_clipboard: false,
                 sessions: Vec::new(),
-                pending: vec![RdHostPending { request_id: "r-1".into(), client_name: "Laptop".into() }],
+                pending: vec![RdHostPending {
+                    request_id: "r-1".into(),
+                    client_name: "Laptop".into(),
+                }],
                 error: Some("capture denied".into()),
             },
         };
-        let rd_json: serde_json::Value = serde_json::to_value(&rd_state).expect("serialize RD state");
+        let rd_json: serde_json::Value =
+            serde_json::to_value(&rd_state).expect("serialize RD state");
         assert_eq!(rd_json["type"], "remoteDesktopHostState");
         assert_eq!(rd_json["state"]["allowClipboard"], false);
         assert_eq!(rd_json["state"]["pending"][0]["clientName"], "Laptop");

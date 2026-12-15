@@ -143,7 +143,10 @@ mod tests {
         let control = AgentSessionControl::new(recording.clone());
         // The default recorded result carries no receipt: no accepted request id is reported.
         assert_eq!(
-            control.answer(&session(), "p1", Some("r7"), 2).await.unwrap(),
+            control
+                .answer(&session(), "p1", Some("r7"), 2)
+                .await
+                .unwrap(),
             None
         );
         let ops = recording.ops();
@@ -173,7 +176,10 @@ mod tests {
             json!({"receipt": {"requestId": "sup-req-9", "stage": "accepted"}});
         let control = AgentSessionControl::new(recording.clone());
         assert_eq!(
-            control.answer(&session(), "p1", Some("r7"), 0).await.unwrap(),
+            control
+                .answer(&session(), "p1", Some("r7"), 0)
+                .await
+                .unwrap(),
             Some("sup-req-9".to_owned())
         );
     }

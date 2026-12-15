@@ -69,7 +69,9 @@ pub(in crate::supervisor) async fn adoption_adapter(
     .bind(source_message_id)
     .fetch_optional(&mut *conn)
     .await?;
-    adapter.map(|adapter| adapter.parse::<ChannelProvider>()).transpose()
+    adapter
+        .map(|adapter| adapter.parse::<ChannelProvider>())
+        .transpose()
 }
 
 /// The receipt of an earlier admission, if it is a replay of the same request: the same
@@ -128,7 +130,8 @@ pub async fn replayed_admission(
 }
 
 /// Status, attached pane, legacy proposal state and legacy goal mode of a legacy lane.
-pub(in crate::supervisor) type LegacyLaneRow = (String, Option<String>, Option<String>, Option<String>);
+pub(in crate::supervisor) type LegacyLaneRow =
+    (String, Option<String>, Option<String>, Option<String>);
 
 /// Refuses a legacy lane that cannot be adopted at `admitted_mode` now. `LEGACY_LANE_LIVE`: a
 /// worker attached to a lane that has not ended, a legacy goal turn `pending` or `sent` (left
@@ -302,8 +305,8 @@ pub async fn admit_request_bound(
     // A lane is adopted once, whichever adapter asks: the dedupe key is (adapter, message id),
     // so under the write lock an adoption first looks for `adopt:<lane>` from any adapter and
     // replays that admission (same owner and body) or refuses, never admitting a second goal.
-    let adopts_once = terms.adopts_lane.is_some()
-        || request.source_message_id.starts_with(ADOPT_SESSION_PREFIX);
+    let adopts_once =
+        terms.adopts_lane.is_some() || request.source_message_id.starts_with(ADOPT_SESSION_PREFIX);
     let replay_adapter = if adopts_once {
         adoption_adapter(&mut tx, &request.source_message_id)
             .await?

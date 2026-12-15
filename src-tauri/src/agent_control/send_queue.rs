@@ -94,38 +94,71 @@ impl QueueReason {
 
 /// What a row types: the person's own message, or the answer to an inbox question.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SendKind {
     UserMessage,
     InboxMail { item_id: String, mail_key: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum SendStatus {
-    Queued { reason: QueueReason },
+    Queued {
+        reason: QueueReason,
+    },
     /// Durably marked before the first byte. Still here at startup means it may have typed.
-    Dispatching { started_at_ms: u64 },
-    Sent { receipt: SentReceipt },
-    Failed { code: String, message: String },
+    Dispatching {
+        started_at_ms: u64,
+    },
+    Sent {
+        receipt: SentReceipt,
+    },
+    Failed {
+        code: String,
+        message: String,
+    },
     /// Bytes may have reached the pane. Terminal: never requeued, never retried.
-    Unknown { code: String, message: String },
+    Unknown {
+        code: String,
+        message: String,
+    },
     Cancelled,
 }
 
 impl SendStatus {
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Sent { .. } | Self::Failed { .. } | Self::Unknown { .. } | Self::Cancelled)
+        matches!(
+            self,
+            Self::Sent { .. } | Self::Failed { .. } | Self::Unknown { .. } | Self::Cancelled
+        )
     }
 
     /// The state a client renders.
     pub fn canonical(&self) -> CanonicalDeliveryState {
         match self {
-            Self::Queued { reason } => CanonicalDeliveryState::Queued { reason: reason.wire().into() },
-            Self::Dispatching { .. } => CanonicalDeliveryState::Queued { reason: "DISPATCHING".into() },
-            Self::Sent { receipt } => CanonicalDeliveryState::Sent { receipt: receipt.clone() },
-            Self::Failed { code, message } => CanonicalDeliveryState::failed(code.clone(), message.clone()),
-            Self::Unknown { code, message } => CanonicalDeliveryState::unknown(code.clone(), message.clone()),
+            Self::Queued { reason } => CanonicalDeliveryState::Queued {
+                reason: reason.wire().into(),
+            },
+            Self::Dispatching { .. } => CanonicalDeliveryState::Queued {
+                reason: "DISPATCHING".into(),
+            },
+            Self::Sent { receipt } => CanonicalDeliveryState::Sent {
+                receipt: receipt.clone(),
+            },
+            Self::Failed { code, message } => {
+                CanonicalDeliveryState::failed(code.clone(), message.clone())
+            }
+            Self::Unknown { code, message } => {
+                CanonicalDeliveryState::unknown(code.clone(), message.clone())
+            }
             Self::Cancelled => CanonicalDeliveryState::Failed {
                 code: CANCELLED.into(),
                 message: "the send was withdrawn".into(),
@@ -204,30 +237,41 @@ fn decode(row: &PendingSendRecord) -> Result<QueuedSend, CompanionStateError> {
 /// Writes `row` into its `pending_sends` slot. The outer fields follow the status so retention
 /// and startup reconciliation read the row correctly: waiting rows are never pruned, terminal
 /// rows are, and an unknown outcome is kept.
-fn save(state: &mut CompanionState, row: &QueuedSend, now_ms: u64) -> Result<(), CompanionStateError> {
+fn save(
+    state: &mut CompanionState,
+    row: &QueuedSend,
+    now_ms: u64,
+) -> Result<(), CompanionStateError> {
     let key = format!("{ROW_PREFIX}{}", row.request_id);
-    let revision = state.pending_sends.get(&key).map_or(1, |slot| slot.revision.saturating_add(1));
-    let (awaiting_dispatch, dispatch_started_at_ms, completed_at_ms, outcome_unknown) = match &row.status {
-        SendStatus::Queued { .. } => (true, None, None, false),
-        SendStatus::Dispatching { started_at_ms } => (false, Some(*started_at_ms), None, false),
-        SendStatus::Sent { .. } | SendStatus::Failed { .. } | SendStatus::Cancelled => {
-            (false, Some(now_ms), Some(now_ms), false)
-        }
-        SendStatus::Unknown { .. } => (false, Some(now_ms), Some(now_ms), true),
-    };
-    state.pending_sends.insert(key, PendingSendRecord {
-        device_id: ROW_DEVICE.into(),
-        request_id: row.request_id.clone(),
-        digest: digest(&row.session_id, &row.text, &row.mode),
-        session_id: row.session_id.clone(),
-        input: serde_json::to_string(row).map_err(|_| CompanionStateError::Corrupt)?,
-        issued_at_ms: row.created_at_ms,
-        awaiting_dispatch,
-        dispatch_started_at_ms,
-        completed_at_ms,
-        outcome_unknown,
-        revision,
-    });
+    let revision = state
+        .pending_sends
+        .get(&key)
+        .map_or(1, |slot| slot.revision.saturating_add(1));
+    let (awaiting_dispatch, dispatch_started_at_ms, completed_at_ms, outcome_unknown) =
+        match &row.status {
+            SendStatus::Queued { .. } => (true, None, None, false),
+            SendStatus::Dispatching { started_at_ms } => (false, Some(*started_at_ms), None, false),
+            SendStatus::Sent { .. } | SendStatus::Failed { .. } | SendStatus::Cancelled => {
+                (false, Some(now_ms), Some(now_ms), false)
+            }
+            SendStatus::Unknown { .. } => (false, Some(now_ms), Some(now_ms), true),
+        };
+    state.pending_sends.insert(
+        key,
+        PendingSendRecord {
+            device_id: ROW_DEVICE.into(),
+            request_id: row.request_id.clone(),
+            digest: digest(&row.session_id, &row.text, &row.mode),
+            session_id: row.session_id.clone(),
+            input: serde_json::to_string(row).map_err(|_| CompanionStateError::Corrupt)?,
+            issued_at_ms: row.created_at_ms,
+            awaiting_dispatch,
+            dispatch_started_at_ms,
+            completed_at_ms,
+            outcome_unknown,
+            revision,
+        },
+    );
     Ok(())
 }
 
@@ -287,7 +331,11 @@ impl SendQueueStore {
 
     pub fn get(&self, request_id: &str) -> Result<Option<QueuedSend>, SendQueueError> {
         let state = self.store.snapshot()?;
-        Ok(state.pending_sends.get(&format!("{ROW_PREFIX}{request_id}")).map(decode).transpose()?)
+        Ok(state
+            .pending_sends
+            .get(&format!("{ROW_PREFIX}{request_id}"))
+            .map(decode)
+            .transpose()?)
     }
 
     /// Every row, oldest first.
@@ -319,7 +367,12 @@ impl SendQueueStore {
         wake_epoch: u64,
         now_ms: u64,
     ) -> Result<QueuedSend, SendQueueError> {
-        let ScheduledSendPayload { request_id, session_id, text, mode } = payload;
+        let ScheduledSendPayload {
+            request_id,
+            session_id,
+            text,
+            mode,
+        } = payload;
         if request_id.trim().is_empty()
             || request_id.len() > 200
             || session_id.trim().is_empty()
@@ -335,7 +388,9 @@ impl SendQueueStore {
             kind: SendKind::UserMessage,
             text: text.clone(),
             mode: *mode,
-            status: SendStatus::Queued { reason: initial_reason(*mode, now_ms) },
+            status: SendStatus::Queued {
+                reason: initial_reason(*mode, now_ms),
+            },
             created_at_ms: now_ms,
             deliver_after_ms: match mode {
                 SendMode::AtMs(at) => Some(*at),
@@ -348,7 +403,10 @@ impl SendQueueStore {
             submitted_by_device_id,
         };
         let row = self.store.update(now_ms, |state| {
-            if let Some(slot) = state.pending_sends.get(&format!("{ROW_PREFIX}{request_id}")) {
+            if let Some(slot) = state
+                .pending_sends
+                .get(&format!("{ROW_PREFIX}{request_id}"))
+            {
                 let held = decode(slot)?;
                 let same = held.session_id == row.session_id
                     && held.text == row.text
@@ -378,7 +436,9 @@ impl SendQueueStore {
         let InboxKind::Question = item.kind else {
             return Err(SendQueueError::SecretMailForbidden);
         };
-        if item.status != InboxStatus::Answered || item.delivery_channel != Some(DeliveryChannel::IdleMailbox) {
+        if item.status != InboxStatus::Answered
+            || item.delivery_channel != Some(DeliveryChannel::IdleMailbox)
+        {
             return Ok(None);
         }
         match inbox.claim_delivery_channel(item_id, DeliveryChannel::IdleMailbox) {
@@ -390,14 +450,21 @@ impl SendQueueStore {
             .answer_record
             .and_then(|record| record.answer)
             .ok_or(SendQueueError::InvalidRequest)?;
-        let mail_key = item.mail_key.unwrap_or_else(|| format!("inbox-answer:{item_id}"));
+        let mail_key = item
+            .mail_key
+            .unwrap_or_else(|| format!("inbox-answer:{item_id}"));
         let row = QueuedSend {
             request_id: format!("inbox-mail:{item_id}"),
             session_id: item.session_id,
-            kind: SendKind::InboxMail { item_id: item_id.into(), mail_key: mail_key.clone() },
+            kind: SendKind::InboxMail {
+                item_id: item_id.into(),
+                mail_key: mail_key.clone(),
+            },
             text: mail_text(&item.question, item_id, &answer),
             mode: SendMode::AfterTurn,
-            status: SendStatus::Queued { reason: QueueReason::AgentBusy },
+            status: SendStatus::Queued {
+                reason: QueueReason::AgentBusy,
+            },
             created_at_ms: now_ms,
             deliver_after_ms: None,
             next_wake_epoch: None,
@@ -427,7 +494,10 @@ impl SendQueueStore {
         edit: impl FnOnce(&mut QueuedSend) -> bool,
     ) -> Result<Option<QueuedSend>, SendQueueError> {
         Ok(self.store.update(now_ms, |state| {
-            let Some(slot) = state.pending_sends.get(&format!("{ROW_PREFIX}{request_id}")) else {
+            let Some(slot) = state
+                .pending_sends
+                .get(&format!("{ROW_PREFIX}{request_id}"))
+            else {
                 return Ok(None);
             };
             let mut row = decode(slot)?;
@@ -439,7 +509,12 @@ impl SendQueueStore {
     }
 
     /// Records why a queued row still waits. A row that left `Queued` is not touched.
-    pub fn hold(&self, request_id: &str, reason: QueueReason, now_ms: u64) -> Result<Option<QueuedSend>, SendQueueError> {
+    pub fn hold(
+        &self,
+        request_id: &str,
+        reason: QueueReason,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
         self.edit(request_id, now_ms, |row| match row.status {
             SendStatus::Queued { reason: held } if held != reason => {
                 row.status = SendStatus::Queued { reason };
@@ -455,7 +530,9 @@ impl SendQueueStore {
     pub fn mark_interrupt(&self, request_id: &str, now_ms: u64) -> Result<bool, SendQueueError> {
         let mut marked = false;
         self.edit(request_id, now_ms, |row| {
-            if row.interrupt_dispatched_at_ms.is_some() || !matches!(row.status, SendStatus::Queued { .. }) {
+            if row.interrupt_dispatched_at_ms.is_some()
+                || !matches!(row.status, SendStatus::Queued { .. })
+            {
                 return false;
             }
             row.interrupt_dispatched_at_ms = Some(now_ms);
@@ -467,13 +544,19 @@ impl SendQueueStore {
 
     /// `Queued -> Dispatching`, durably. `None` when the row is not queued: another drain took it
     /// or it already ended. The caller types only after this returns the row.
-    pub fn begin_dispatch(&self, request_id: &str, now_ms: u64) -> Result<Option<QueuedSend>, SendQueueError> {
+    pub fn begin_dispatch(
+        &self,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
         let mut began = false;
         let row = self.edit(request_id, now_ms, |row| {
             if !matches!(row.status, SendStatus::Queued { .. }) {
                 return false;
             }
-            row.status = SendStatus::Dispatching { started_at_ms: now_ms };
+            row.status = SendStatus::Dispatching {
+                started_at_ms: now_ms,
+            };
             row.attempts = row.attempts.saturating_add(1);
             began = true;
             true
@@ -482,7 +565,12 @@ impl SendQueueStore {
     }
 
     /// Folds a dispatch outcome into a `Dispatching` row. Any other row is returned unchanged.
-    pub fn finish(&self, request_id: &str, outcome: DispatchOutcome, now_ms: u64) -> Result<Option<QueuedSend>, SendQueueError> {
+    pub fn finish(
+        &self,
+        request_id: &str,
+        outcome: DispatchOutcome,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
         self.edit(request_id, now_ms, |row| {
             if !matches!(row.status, SendStatus::Dispatching { .. }) {
                 return false;
@@ -501,7 +589,11 @@ impl SendQueueStore {
     }
 
     /// Fails every queued row of a pane that is gone. Returns the rows it failed.
-    pub fn fail_session(&self, session_id: &str, now_ms: u64) -> Result<Vec<QueuedSend>, SendQueueError> {
+    pub fn fail_session(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<QueuedSend>, SendQueueError> {
         Ok(self.store.update(now_ms, |state| {
             let mut failed = Vec::new();
             for mut row in rows_of(state)? {
@@ -519,7 +611,11 @@ impl SendQueueStore {
     }
 
     /// Resolves a send held with an unknown outcome: the person decided it. Types nothing.
-    pub fn resolve_unknown(&self, request_id: &str, now_ms: u64) -> Result<Option<QueuedSend>, SendQueueError> {
+    pub fn resolve_unknown(
+        &self,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
         self.edit(request_id, now_ms, |row| {
             if !matches!(row.status, SendStatus::Unknown { .. }) {
                 return false;
@@ -547,11 +643,18 @@ impl SendQueueStore {
                     }
                     SendStatus::Queued { .. } => {
                         let key = format!("{ROW_PREFIX}{}", row.request_id);
-                        if state.pending_sends.get(&key).is_some_and(|slot| !slot.awaiting_dispatch || slot.outcome_unknown) {
+                        if state
+                            .pending_sends
+                            .get(&key)
+                            .is_some_and(|slot| !slot.awaiting_dispatch || slot.outcome_unknown)
+                        {
                             save(state, &row, now_ms)?;
                         }
                     }
-                    SendStatus::Sent { .. } | SendStatus::Failed { .. } | SendStatus::Unknown { .. } | SendStatus::Cancelled => {}
+                    SendStatus::Sent { .. }
+                    | SendStatus::Failed { .. }
+                    | SendStatus::Unknown { .. }
+                    | SendStatus::Cancelled => {}
                 }
             }
             Ok(promoted)
@@ -591,9 +694,15 @@ fn classify_refusal(error: &ScopeError) -> DispatchOutcome {
         .and_then(|value| value.as_str().map(str::to_string))
         .unwrap_or_default();
     if error.code == ScopeErrorCode::OperationOutcomeUnknown || is_outcome_unknown_code(&wire) {
-        return DispatchOutcome::Unknown { code: wire, message: error.message.clone() };
+        return DispatchOutcome::Unknown {
+            code: wire,
+            message: error.message.clone(),
+        };
     }
-    let refused = |code: &str| DispatchOutcome::Refused { code: code.into(), message: error.message.clone() };
+    let refused = |code: &str| DispatchOutcome::Refused {
+        code: code.into(),
+        message: error.message.clone(),
+    };
     match error.code {
         ScopeErrorCode::ControlConflict => DispatchOutcome::NotReady(
             error
@@ -614,7 +723,10 @@ fn classify_refusal(error: &ScopeError) -> DispatchOutcome {
         | ScopeErrorCode::CaptureUnsupported
         | ScopeErrorCode::ProviderOwned
         | ScopeErrorCode::RequestConflict => refused(INVALID_TARGET),
-        ScopeErrorCode::OperationOutcomeUnknown => DispatchOutcome::Unknown { code: wire, message: error.message.clone() },
+        ScopeErrorCode::OperationOutcomeUnknown => DispatchOutcome::Unknown {
+            code: wire,
+            message: error.message.clone(),
+        },
     }
 }
 
@@ -623,7 +735,11 @@ pub trait SendDispatcher: Send + Sync {
     /// Types the row once. Called only after the row is durably `Dispatching`.
     fn deliver(&self, row: QueuedSend) -> BoxFuture<'static, DispatchOutcome>;
     /// The provider's interrupt key (the `Stop` op). Issued at most once per interrupt row.
-    fn interrupt(&self, session_id: String, request_id: String) -> BoxFuture<'static, std::result::Result<(), String>>;
+    fn interrupt(
+        &self,
+        session_id: String,
+        request_id: String,
+    ) -> BoxFuture<'static, std::result::Result<(), String>>;
     /// The hold a person's draft in the pane imposes, if any.
     fn draft_hold(&self, session_id: &str) -> Option<QueueReason>;
     /// Whether the pane still exists.
@@ -675,7 +791,15 @@ impl SendQueueWorker {
         dispatcher: Arc<dyn SendDispatcher>,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Arc<Self> {
-        Arc::new(Self { queue, inbox, bus, dispatcher, clock, wake: Notify::new(), state: Mutex::new(WorkerState::default()) })
+        Arc::new(Self {
+            queue,
+            inbox,
+            bus,
+            dispatcher,
+            clock,
+            wake: Notify::new(),
+            state: Mutex::new(WorkerState::default()),
+        })
     }
 
     pub fn store(&self) -> &SendQueueStore {
@@ -715,7 +839,13 @@ impl SendQueueWorker {
 
     /// The wake epoch a `NextWake` row enqueued now waits past.
     pub fn wake_epoch(&self, session_id: &str) -> u64 {
-        self.state.lock().wakes.get(session_id).copied().unwrap_or(0).max(self.now())
+        self.state
+            .lock()
+            .wakes
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+            .max(self.now())
     }
 
     /// Folds one observer reading into the edges the queue drains on.
@@ -738,13 +868,21 @@ impl SendQueueWorker {
         }
         // Any idle reading may be the one that covers the pane's newest input; an unknown one
         // may be an exit. Only a pane with queued rows is drained for them.
-        if (idle || observation.state == AgentControlState::Unknown) && state.pending.contains(&session) {
+        if (idle || observation.state == AgentControlState::Unknown)
+            && state.pending.contains(&session)
+        {
             state.dirty.insert(session);
         }
     }
 
     fn step(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        Arc::clone(self.state.lock().steps.entry(session_id.to_string()).or_default())
+        Arc::clone(
+            self.state
+                .lock()
+                .steps
+                .entry(session_id.to_string())
+                .or_default(),
+        )
     }
 
     async fn blocking<T: Send + 'static>(
@@ -763,7 +901,11 @@ impl SendQueueWorker {
         let promoted = self.blocking(move |queue| queue.recover(now)).await?;
         let rows = self.blocking(|queue| queue.rows()).await?;
         let mut state = self.state.lock();
-        state.dirty.extend(rows.iter().filter(|row| !row.status.is_terminal()).map(|row| row.session_id.clone()));
+        state.dirty.extend(
+            rows.iter()
+                .filter(|row| !row.status.is_terminal())
+                .map(|row| row.session_id.clone()),
+        );
         Ok(promoted)
     }
 
@@ -779,23 +921,33 @@ impl SendQueueWorker {
         let epoch = self.wake_epoch(&payload.session_id);
         let request_id = payload.request_id.clone();
         let session_id = payload.session_id.clone();
-        self.blocking(move |queue| queue.enqueue(&payload, submitted_by_device_id, epoch, now)).await?;
-        self.drain_sessions([session_id].into_iter().collect()).await;
+        self.blocking(move |queue| queue.enqueue(&payload, submitted_by_device_id, epoch, now))
+            .await?;
+        self.drain_sessions([session_id].into_iter().collect())
+            .await;
         // The loop re-arms its timer for a scheduled row.
         self.wake.notify_one();
-        self.blocking(move |queue| queue.get(&request_id)).await?.ok_or(SendQueueError::WorkerFailed)
+        self.blocking(move |queue| queue.get(&request_id))
+            .await?
+            .ok_or(SendQueueError::WorkerFailed)
     }
 
     /// Queues an answered inbox question for its pane and tries it right away.
-    pub async fn mail(&self, item_id: &str) -> std::result::Result<Option<QueuedSend>, SendQueueError> {
+    pub async fn mail(
+        &self,
+        item_id: &str,
+    ) -> std::result::Result<Option<QueuedSend>, SendQueueError> {
         let Some(inbox) = self.inbox.clone() else {
             return Ok(None);
         };
         let now = self.now();
         let id = item_id.to_string();
-        let row = self.blocking(move |queue| queue.enqueue_inbox_mail(&inbox, &id, now)).await?;
+        let row = self
+            .blocking(move |queue| queue.enqueue_inbox_mail(&inbox, &id, now))
+            .await?;
         if let Some(row) = &row {
-            self.drain_sessions([row.session_id.clone()].into_iter().collect()).await;
+            self.drain_sessions([row.session_id.clone()].into_iter().collect())
+                .await;
         }
         Ok(row)
     }
@@ -826,7 +978,10 @@ impl SendQueueWorker {
     async fn drain(&self) {
         let (dirty, scans) = {
             let mut state = self.state.lock();
-            (std::mem::take(&mut state.dirty), std::mem::take(&mut state.mail_scan))
+            (
+                std::mem::take(&mut state.dirty),
+                std::mem::take(&mut state.mail_scan),
+            )
         };
         for session in &scans {
             self.scan_mail(session).await;
@@ -847,7 +1002,10 @@ impl SendQueueWorker {
         };
         let mut by_session: BTreeMap<String, Vec<QueuedSend>> = BTreeMap::new();
         for row in rows.into_iter().filter(|row| !row.status.is_terminal()) {
-            by_session.entry(row.session_id.clone()).or_default().push(row);
+            by_session
+                .entry(row.session_id.clone())
+                .or_default()
+                .push(row);
         }
         for session in sessions {
             if let Some(rows) = by_session.get(&session) {
@@ -893,18 +1051,31 @@ impl SendQueueWorker {
         (!delivery::pane_ready(&self.bus, &row.session_id)).then_some(QueueReason::AgentBusy)
     }
 
-    async fn drain_session(&self, session_id: &str, rows: &[QueuedSend]) -> std::result::Result<(), SendQueueError> {
+    async fn drain_session(
+        &self,
+        session_id: &str,
+        rows: &[QueuedSend],
+    ) -> std::result::Result<(), SendQueueError> {
         // A row already in flight finishes before the next one is looked at.
-        if rows.iter().any(|row| matches!(row.status, SendStatus::Dispatching { .. })) {
+        if rows
+            .iter()
+            .any(|row| matches!(row.status, SendStatus::Dispatching { .. }))
+        {
             return Ok(());
         }
-        let Some(row) = rows.iter().find(|row| matches!(row.status, SendStatus::Queued { .. })) else {
+        let Some(row) = rows
+            .iter()
+            .find(|row| matches!(row.status, SendStatus::Queued { .. }))
+        else {
             return Ok(());
         };
         if !self.dispatcher.alive(session_id.to_string()).await {
             let now = self.now();
             let session = session_id.to_string();
-            for failed in self.blocking(move |queue| queue.fail_session(&session, now)).await? {
+            for failed in self
+                .blocking(move |queue| queue.fail_session(&session, now))
+                .await?
+            {
                 self.report_failed(&failed);
             }
             return Ok(());
@@ -912,14 +1083,22 @@ impl SendQueueWorker {
         let now = self.now();
         if let Some(reason) = self.hold_reason(row, now) {
             let id = row.request_id.clone();
-            self.blocking(move |queue| queue.hold(&id, reason, now)).await?;
+            self.blocking(move |queue| queue.hold(&id, reason, now))
+                .await?;
             return Ok(());
         }
         if row.mode == SendMode::Interrupt && row.interrupt_dispatched_at_ms.is_none() {
             let id = row.request_id.clone();
             // Durable before the key goes out, so a restart never interrupts twice.
-            if self.blocking(move |queue| queue.mark_interrupt(&id, now)).await? {
-                if let Err(error) = self.dispatcher.interrupt(session_id.to_string(), row.request_id.clone()).await {
+            if self
+                .blocking(move |queue| queue.mark_interrupt(&id, now))
+                .await?
+            {
+                if let Err(error) = self
+                    .dispatcher
+                    .interrupt(session_id.to_string(), row.request_id.clone())
+                    .await
+                {
                     tracing::warn!(session_id, %error, "the interrupt of a queued send was refused");
                 }
                 delivery::wait_until_ready(&self.bus, session_id, delivery::PANE_READY_WAIT).await;
@@ -930,19 +1109,26 @@ impl SendQueueWorker {
             });
             if let Some(reason) = held {
                 let id = row.request_id.clone();
-                self.blocking(move |queue| queue.hold(&id, reason, now)).await?;
+                self.blocking(move |queue| queue.hold(&id, reason, now))
+                    .await?;
                 return Ok(());
             }
         }
         let now = self.now();
         let id = row.request_id.clone();
-        let Some(dispatching) = self.blocking(move |queue| queue.begin_dispatch(&id, now)).await? else {
+        let Some(dispatching) = self
+            .blocking(move |queue| queue.begin_dispatch(&id, now))
+            .await?
+        else {
             return Ok(());
         };
         let outcome = self.dispatcher.deliver(dispatching).await;
         let now = self.now();
         let id = row.request_id.clone();
-        if let Some(finished) = self.blocking(move |queue| queue.finish(&id, outcome, now)).await? {
+        if let Some(finished) = self
+            .blocking(move |queue| queue.finish(&id, outcome, now))
+            .await?
+        {
             if matches!(finished.status, SendStatus::Failed { .. }) {
                 self.report_failed(&finished);
             }
@@ -1015,7 +1201,9 @@ impl SendQueueWorker {
 mod tests {
     use super::*;
     use crate::agent_control::events::ObservationDraft;
-    use crate::agent_control::inbox::{canonical_secret_aad, AnswerPayload, OpenAskRequest, SealedSecretEnvelope};
+    use crate::agent_control::inbox::{
+        canonical_secret_aad, AnswerPayload, OpenAskRequest, SealedSecretEnvelope,
+    };
     use crate::agent_control::{AgentStateSource, AgentTier};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use std::collections::VecDeque;
@@ -1065,10 +1253,15 @@ mod tests {
             Box::pin(async move { outcome })
         }
 
-        fn interrupt(&self, session_id: String, _request_id: String) -> BoxFuture<'static, std::result::Result<(), String>> {
+        fn interrupt(
+            &self,
+            session_id: String,
+            _request_id: String,
+        ) -> BoxFuture<'static, std::result::Result<(), String>> {
             self.interrupts.fetch_add(1, SeqCst);
             // The provider stops its turn: the pane reads idle.
-            self.bus.publish(reading(&session_id, AgentControlState::Idle));
+            self.bus
+                .publish(reading(&session_id, AgentControlState::Idle));
             Box::pin(async { Ok(()) })
         }
 
@@ -1098,7 +1291,9 @@ mod tests {
     impl Fixture {
         fn new(clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let store = Arc::new(CompanionStateStore::open(dir.path().join("team-machine-state.v1.json")).unwrap());
+            let store = Arc::new(
+                CompanionStateStore::open(dir.path().join("team-machine-state.v1.json")).unwrap(),
+            );
             let inbox = InboxStore::new(Arc::clone(&store));
             let bus = Arc::new(AgentEventBus::new(64));
             let (sender, delivered) = mpsc::unbounded_channel();
@@ -1119,7 +1314,14 @@ mod tests {
                 Arc::clone(&fake) as Arc<dyn SendDispatcher>,
                 clock,
             );
-            Self { _dir: dir, worker, fake, delivered, inbox, bus }
+            Self {
+                _dir: dir,
+                worker,
+                fake,
+                delivered,
+                inbox,
+                bus,
+            }
         }
 
         fn at(ms: &Arc<AtomicU64>) -> Self {
@@ -1128,7 +1330,11 @@ mod tests {
         }
 
         fn row(&self, request_id: &str) -> QueuedSend {
-            self.worker.store().get(request_id).unwrap().expect("the row")
+            self.worker
+                .store()
+                .get(request_id)
+                .unwrap()
+                .expect("the row")
         }
 
         fn deliveries(&mut self) -> Vec<String> {
@@ -1143,7 +1349,12 @@ mod tests {
     }
 
     fn send(request_id: &str, mode: SendMode) -> ScheduledSendPayload {
-        ScheduledSendPayload { request_id: request_id.into(), session_id: SESSION.into(), text: "run the tests".into(), mode }
+        ScheduledSendPayload {
+            request_id: request_id.into(),
+            session_id: SESSION.into(),
+            text: "run the tests".into(),
+            mode,
+        }
     }
 
     fn clock() -> Arc<AtomicU64> {
@@ -1154,22 +1365,41 @@ mod tests {
     async fn a_busy_pane_queues_and_its_idle_edge_delivers_exactly_once() {
         let mut fx = Fixture::at(&clock());
         fx.read(AgentControlState::Working);
-        let row = fx.worker.submit(send("r-busy", SendMode::AfterTurn), None).await.unwrap();
-        assert_eq!(row.status, SendStatus::Queued { reason: QueueReason::AgentBusy });
-        assert_eq!(row.status.canonical(), CanonicalDeliveryState::Queued { reason: "AGENT_BUSY".into() });
+        let row = fx
+            .worker
+            .submit(send("r-busy", SendMode::AfterTurn), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            row.status,
+            SendStatus::Queued {
+                reason: QueueReason::AgentBusy
+            }
+        );
+        assert_eq!(
+            row.status.canonical(),
+            CanonicalDeliveryState::Queued {
+                reason: "AGENT_BUSY".into()
+            }
+        );
         assert!(fx.deliveries().is_empty());
 
         // The loop subscribes first and then reads the queue, so an idle edge that landed before
         // it started is still seen: its startup drain finds the pane ready.
         fx.bus.publish(reading(SESSION, AgentControlState::Idle));
         tokio::spawn(Arc::clone(&fx.worker).run());
-        let delivered = tokio::time::timeout(Duration::from_secs(10), fx.delivered.recv()).await.expect("the idle edge drains");
+        let delivered = tokio::time::timeout(Duration::from_secs(10), fx.delivered.recv())
+            .await
+            .expect("the idle edge drains");
         assert_eq!(delivered.as_deref(), Some("r-busy"));
 
         fx.read(AgentControlState::Working);
         fx.read(AgentControlState::Idle);
         fx.worker.drain().await;
-        assert!(fx.deliveries().is_empty(), "a sent row is never typed again");
+        assert!(
+            fx.deliveries().is_empty(),
+            "a sent row is never typed again"
+        );
         assert!(matches!(fx.row("r-busy").status, SendStatus::Sent { .. }));
         assert_eq!(fx.row("r-busy").attempts, 1);
     }
@@ -1179,8 +1409,17 @@ mod tests {
         let mut fx = Fixture::at(&clock());
         fx.read(AgentControlState::Idle);
         *fx.fake.draft.lock() = Some(QueueReason::HumanDraftPresent);
-        let row = fx.worker.submit(send("r-draft", SendMode::AfterTurn), None).await.unwrap();
-        assert_eq!(row.status, SendStatus::Queued { reason: QueueReason::HumanDraftPresent });
+        let row = fx
+            .worker
+            .submit(send("r-draft", SendMode::AfterTurn), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            row.status,
+            SendStatus::Queued {
+                reason: QueueReason::HumanDraftPresent
+            }
+        );
         assert!(fx.deliveries().is_empty(), "a draft is never clobbered");
 
         *fx.fake.draft.lock() = None;
@@ -1199,14 +1438,28 @@ mod tests {
         let start = tokio::time::Instant::now();
         let mut fx = Fixture::new(Arc::new(move || BASE + start.elapsed().as_millis() as u64));
         fx.read(AgentControlState::Idle);
-        let row = fx.worker.submit(send("r-at", SendMode::AtMs(BASE + 5_000)), None).await.unwrap();
-        assert_eq!(row.status, SendStatus::Queued { reason: QueueReason::ScheduledTime });
+        let row = fx
+            .worker
+            .submit(send("r-at", SendMode::AtMs(BASE + 5_000)), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            row.status,
+            SendStatus::Queued {
+                reason: QueueReason::ScheduledTime
+            }
+        );
         assert!(fx.deliveries().is_empty());
 
         tokio::spawn(Arc::clone(&fx.worker).run());
-        let delivered = tokio::time::timeout(Duration::from_secs(60), fx.delivered.recv()).await.expect("the timer fires");
+        let delivered = tokio::time::timeout(Duration::from_secs(60), fx.delivered.recv())
+            .await
+            .expect("the timer fires");
         assert_eq!(delivered.as_deref(), Some("r-at"));
-        assert!(start.elapsed() >= Duration::from_millis(5_000), "never before its time");
+        assert!(
+            start.elapsed() >= Duration::from_millis(5_000),
+            "never before its time"
+        );
     }
 
     #[tokio::test]
@@ -1214,12 +1467,24 @@ mod tests {
         let now = clock();
         let mut fx = Fixture::at(&now);
         fx.read(AgentControlState::Idle);
-        let row = fx.worker.submit(send("r-wake", SendMode::NextWake), None).await.unwrap();
-        assert_eq!(row.status, SendStatus::Queued { reason: QueueReason::AwaitingNextWake });
+        let row = fx
+            .worker
+            .submit(send("r-wake", SendMode::NextWake), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            row.status,
+            SendStatus::Queued {
+                reason: QueueReason::AwaitingNextWake
+            }
+        );
 
         fx.worker.note_wake(SESSION);
         fx.worker.drain().await;
-        assert!(fx.deliveries().is_empty(), "a wake at the enqueue epoch is not a later one");
+        assert!(
+            fx.deliveries().is_empty(),
+            "a wake at the enqueue epoch is not a later one"
+        );
 
         now.store(1_001, SeqCst);
         fx.worker.note_wake(SESSION);
@@ -1232,9 +1497,18 @@ mod tests {
         let mut fx = Fixture::at(&clock());
         fx.read(AgentControlState::Working);
         *fx.fake.draft.lock() = Some(QueueReason::HumanDraftUnknown);
-        let row = fx.worker.submit(send("r-int", SendMode::Interrupt), None).await.unwrap();
+        let row = fx
+            .worker
+            .submit(send("r-int", SendMode::Interrupt), None)
+            .await
+            .unwrap();
         assert_eq!(fx.fake.interrupts.load(SeqCst), 1);
-        assert_eq!(row.status, SendStatus::Queued { reason: QueueReason::HumanDraftUnknown });
+        assert_eq!(
+            row.status,
+            SendStatus::Queued {
+                reason: QueueReason::HumanDraftUnknown
+            }
+        );
         assert!(row.interrupt_dispatched_at_ms.is_some());
         assert!(fx.deliveries().is_empty());
 
@@ -1242,7 +1516,11 @@ mod tests {
         fx.worker.note_draft_edge(SESSION, false);
         fx.worker.drain().await;
         assert_eq!(fx.deliveries(), vec!["r-int".to_string()]);
-        assert_eq!(fx.fake.interrupts.load(SeqCst), 1, "the interrupt is never issued twice");
+        assert_eq!(
+            fx.fake.interrupts.load(SeqCst),
+            1,
+            "the interrupt is never issued twice"
+        );
     }
 
     #[tokio::test]
@@ -1253,7 +1531,11 @@ mod tests {
             code: ferryx_hub::agent_control::OPERATION_OUTCOME_UNKNOWN.into(),
             message: "writer deadline".into(),
         });
-        let row = fx.worker.submit(send("r-unknown", SendMode::AfterTurn), None).await.unwrap();
+        let row = fx
+            .worker
+            .submit(send("r-unknown", SendMode::AfterTurn), None)
+            .await
+            .unwrap();
         assert!(matches!(row.status, SendStatus::Unknown { .. }));
         assert!(row.status.canonical().is_held());
 
@@ -1263,17 +1545,36 @@ mod tests {
             fx.worker.poke(SESSION);
             fx.worker.drain().await;
         }
-        assert_eq!(fx.deliveries(), vec!["r-unknown".to_string()], "zero retries");
-        assert!(fx.fake.failed.lock().is_empty(), "an unknown outcome is not a failure");
+        assert_eq!(
+            fx.deliveries(),
+            vec!["r-unknown".to_string()],
+            "zero retries"
+        );
+        assert!(
+            fx.fake.failed.lock().is_empty(),
+            "an unknown outcome is not a failure"
+        );
     }
 
     #[tokio::test]
     async fn a_pre_write_refusal_requeues_and_a_later_edge_delivers() {
         let mut fx = Fixture::at(&clock());
         fx.read(AgentControlState::Idle);
-        fx.fake.outcomes.lock().push_back(DispatchOutcome::NotReady(QueueReason::OfflineOrThrottled));
-        let row = fx.worker.submit(send("r-retry", SendMode::AfterTurn), None).await.unwrap();
-        assert_eq!(row.status, SendStatus::Queued { reason: QueueReason::OfflineOrThrottled });
+        fx.fake
+            .outcomes
+            .lock()
+            .push_back(DispatchOutcome::NotReady(QueueReason::OfflineOrThrottled));
+        let row = fx
+            .worker
+            .submit(send("r-retry", SendMode::AfterTurn), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            row.status,
+            SendStatus::Queued {
+                reason: QueueReason::OfflineOrThrottled
+            }
+        );
         assert_eq!(row.attempts, 1);
 
         fx.worker.poke(SESSION);
@@ -1286,22 +1587,42 @@ mod tests {
     async fn session_exit_and_terminal_refusals_fail_with_a_mutation_failed_event() {
         let fx = Fixture::at(&clock());
         fx.read(AgentControlState::Working);
-        fx.worker.submit(send("r-exit", SendMode::AfterTurn), None).await.unwrap();
+        fx.worker
+            .submit(send("r-exit", SendMode::AfterTurn), None)
+            .await
+            .unwrap();
         fx.fake.alive.store(false, SeqCst);
         fx.worker.session_exited(SESSION);
         fx.worker.drain().await;
         assert_eq!(
             fx.row("r-exit").status,
-            SendStatus::Failed { code: SESSION_EXITED.into(), message: "the pane exited before the send was typed".into() }
+            SendStatus::Failed {
+                code: SESSION_EXITED.into(),
+                message: "the pane exited before the send was typed".into()
+            }
         );
         let failed = fx.fake.failed.lock().clone();
         assert_eq!(failed.len(), 1);
-        assert_eq!((failed[0].request_id.as_str(), failed[0].kind.as_str(), failed[0].code.as_str()), ("r-exit", "scheduledSend", SESSION_EXITED));
+        assert_eq!(
+            (
+                failed[0].request_id.as_str(),
+                failed[0].kind.as_str(),
+                failed[0].code.as_str()
+            ),
+            ("r-exit", "scheduledSend", SESSION_EXITED)
+        );
 
         fx.fake.alive.store(true, SeqCst);
         fx.read(AgentControlState::Idle);
-        fx.fake.outcomes.lock().push_back(DispatchOutcome::Refused { code: UNAUTHORIZED.into(), message: "revoked".into() });
-        let row = fx.worker.submit(send("r-refused", SendMode::AfterTurn), None).await.unwrap();
+        fx.fake.outcomes.lock().push_back(DispatchOutcome::Refused {
+            code: UNAUTHORIZED.into(),
+            message: "revoked".into(),
+        });
+        let row = fx
+            .worker
+            .submit(send("r-refused", SendMode::AfterTurn), None)
+            .await
+            .unwrap();
         assert!(matches!(row.status, SendStatus::Failed { ref code, .. } if code == UNAUTHORIZED));
         assert_eq!(fx.fake.failed.lock().len(), 2);
     }
@@ -1311,16 +1632,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(CompanionStateStore::open(dir.path().join("state.json")).unwrap());
         let queue = SendQueueStore::new(Arc::clone(&store));
-        queue.enqueue(&send("r-flight", SendMode::AfterTurn), None, 0, 10).unwrap();
-        queue.enqueue(&send("r-waiting", SendMode::AfterTurn), None, 0, 11).unwrap();
+        queue
+            .enqueue(&send("r-flight", SendMode::AfterTurn), None, 0, 10)
+            .unwrap();
+        queue
+            .enqueue(&send("r-waiting", SendMode::AfterTurn), None, 0, 11)
+            .unwrap();
         assert!(queue.begin_dispatch("r-flight", 12).unwrap().is_some());
-        assert!(queue.begin_dispatch("r-flight", 12).unwrap().is_none(), "one dispatch per row");
+        assert!(
+            queue.begin_dispatch("r-flight", 12).unwrap().is_none(),
+            "one dispatch per row"
+        );
 
-        let reopened = SendQueueStore::new(Arc::new(CompanionStateStore::open(dir.path().join("state.json")).unwrap()));
+        let reopened = SendQueueStore::new(Arc::new(
+            CompanionStateStore::open(dir.path().join("state.json")).unwrap(),
+        ));
         let promoted = reopened.recover(20).unwrap();
-        assert_eq!(promoted.iter().map(|row| row.request_id.as_str()).collect::<Vec<_>>(), vec!["r-flight"]);
-        assert!(matches!(reopened.get("r-flight").unwrap().unwrap().status, SendStatus::Unknown { .. }));
-        assert!(matches!(reopened.get("r-waiting").unwrap().unwrap().status, SendStatus::Queued { .. }));
+        assert_eq!(
+            promoted
+                .iter()
+                .map(|row| row.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r-flight"]
+        );
+        assert!(matches!(
+            reopened.get("r-flight").unwrap().unwrap().status,
+            SendStatus::Unknown { .. }
+        ));
+        assert!(matches!(
+            reopened.get("r-waiting").unwrap().unwrap().status,
+            SendStatus::Queued { .. }
+        ));
         let slot = &store.snapshot().unwrap().pending_sends["send-queue-v1:r-flight"];
         assert!(slot.outcome_unknown && !slot.awaiting_dispatch);
     }
@@ -1328,16 +1670,30 @@ mod tests {
     #[test]
     fn a_reused_request_id_for_another_send_conflicts() {
         let dir = tempfile::tempdir().unwrap();
-        let queue = SendQueueStore::new(Arc::new(CompanionStateStore::open(dir.path().join("state.json")).unwrap()));
-        queue.enqueue(&send("r-1", SendMode::AfterTurn), None, 0, 10).unwrap();
-        assert!(queue.enqueue(&send("r-1", SendMode::AfterTurn), None, 0, 11).is_ok(), "a replay returns the row");
+        let queue = SendQueueStore::new(Arc::new(
+            CompanionStateStore::open(dir.path().join("state.json")).unwrap(),
+        ));
+        queue
+            .enqueue(&send("r-1", SendMode::AfterTurn), None, 0, 10)
+            .unwrap();
+        assert!(
+            queue
+                .enqueue(&send("r-1", SendMode::AfterTurn), None, 0, 11)
+                .is_ok(),
+            "a replay returns the row"
+        );
         assert!(matches!(
             queue.enqueue(&send("r-1", SendMode::Interrupt), None, 0, 12),
             Err(SendQueueError::RequestConflict)
         ));
         assert!(
             matches!(
-                queue.enqueue(&send("r-1", SendMode::AfterTurn), Some("dev-2".into()), 0, 13),
+                queue.enqueue(
+                    &send("r-1", SendMode::AfterTurn),
+                    Some("dev-2".into()),
+                    0,
+                    13
+                ),
                 Err(SendQueueError::RequestConflict)
             ),
             "another sender's replay never takes over the row"
@@ -1348,26 +1704,73 @@ mod tests {
     #[test]
     fn every_delivery_answer_maps_to_one_row_transition() {
         let refusal = |code: ScopeErrorCode, details: serde_json::Value| {
-            Err(ScopeError { code, message: "m".into(), retryable: false, details })
+            Err(ScopeError {
+                code,
+                message: "m".into(),
+                retryable: false,
+                details,
+            })
         };
         assert!(matches!(
-            classify_delivery("r", "s", Ok(DeliveryReport::Started { request_id: "r".into(), session_id: "s".into(), run_id: "run".into() })),
-            DispatchOutcome::Delivered(SentReceipt { run_id: Some(_), .. })
+            classify_delivery(
+                "r",
+                "s",
+                Ok(DeliveryReport::Started {
+                    request_id: "r".into(),
+                    session_id: "s".into(),
+                    run_id: "run".into()
+                })
+            ),
+            DispatchOutcome::Delivered(SentReceipt {
+                run_id: Some(_),
+                ..
+            })
         ));
         assert!(matches!(
-            classify_delivery("r", "s", Ok(DeliveryReport::Accepted { request_id: "r".into(), session_id: "s".into(), code: "TURN_NOT_OBSERVED".into() })),
+            classify_delivery(
+                "r",
+                "s",
+                Ok(DeliveryReport::Accepted {
+                    request_id: "r".into(),
+                    session_id: "s".into(),
+                    code: "TURN_NOT_OBSERVED".into()
+                })
+            ),
             DispatchOutcome::Delivered(SentReceipt { run_id: None, .. })
         ));
         assert_eq!(
-            classify_delivery("r", "s", Ok(DeliveryReport::NotReady { request_id: "r".into(), session_id: "s".into(), code: "PANE_NOT_READY".into(), message: None })),
+            classify_delivery(
+                "r",
+                "s",
+                Ok(DeliveryReport::NotReady {
+                    request_id: "r".into(),
+                    session_id: "s".into(),
+                    code: "PANE_NOT_READY".into(),
+                    message: None
+                })
+            ),
             DispatchOutcome::NotReady(QueueReason::AgentBusy)
         );
         assert_eq!(
-            classify_delivery("r", "s", refusal(ScopeErrorCode::ControlConflict, serde_json::json!({ "refusalCode": "HUMAN_DRAFT_UNKNOWN" }))),
+            classify_delivery(
+                "r",
+                "s",
+                refusal(
+                    ScopeErrorCode::ControlConflict,
+                    serde_json::json!({ "refusalCode": "HUMAN_DRAFT_UNKNOWN" })
+                )
+            ),
             DispatchOutcome::NotReady(QueueReason::HumanDraftUnknown)
         );
         assert!(matches!(
-            classify_delivery("r", "s", refusal(ScopeErrorCode::OperationOutcomeUnknown, serde_json::Value::Null)),
+            classify_delivery(
+                "r",
+                "s",
+                refusal(
+                    ScopeErrorCode::OperationOutcomeUnknown,
+                    serde_json::Value::Null
+                )
+            ),
             DispatchOutcome::Unknown { .. }
         ));
         assert!(matches!(
@@ -1393,30 +1796,55 @@ mod tests {
     }
 
     fn yes() -> AnswerPayload {
-        AnswerPayload { answer: Some("yes".into()), sealed_payload: None }
+        AnswerPayload {
+            answer: Some("yes".into()),
+            sealed_payload: None,
+        }
     }
 
     #[tokio::test]
     async fn a_secret_request_can_never_enter_the_send_queue() {
         let fx = Fixture::at(&clock());
-        let item = fx.inbox.open_ask(OpenAskRequest {
-            kind: InboxKind::SecretRequest {
-                secret_name: "TOKEN".into(),
-                ephemeral_pubkey_b64: STANDARD.encode([7; 32]),
-                machine_attach_pubkey_b64: STANDARD.encode([9; 32]),
-            },
-            ..question("secret", true)
-        }, 10).unwrap();
+        let item = fx
+            .inbox
+            .open_ask(
+                OpenAskRequest {
+                    kind: InboxKind::SecretRequest {
+                        secret_name: "TOKEN".into(),
+                        ephemeral_pubkey_b64: STANDARD.encode([7; 32]),
+                        machine_attach_pubkey_b64: STANDARD.encode([9; 32]),
+                    },
+                    ..question("secret", true)
+                },
+                10,
+            )
+            .unwrap();
         let sealed = SealedSecretEnvelope {
             version: 1,
             sender_ephemeral_pubkey_b64: STANDARD.encode([8; 32]),
             nonce_b64: STANDARD.encode([1; 24]),
             ciphertext_b64: STANDARD.encode([2; 32]),
-            aad_sha256: format!("{:x}", Sha256::digest(canonical_secret_aad(&[9; 32], &item.item_id, "TOKEN"))),
+            aad_sha256: format!(
+                "{:x}",
+                Sha256::digest(canonical_secret_aad(&[9; 32], &item.item_id, "TOKEN"))
+            ),
         };
-        fx.inbox.answer_ask(&item.item_id, "answer", AnswerPayload { answer: None, sealed_payload: Some(sealed) }, 11).unwrap();
+        fx.inbox
+            .answer_ask(
+                &item.item_id,
+                "answer",
+                AnswerPayload {
+                    answer: None,
+                    sealed_payload: Some(sealed),
+                },
+                11,
+            )
+            .unwrap();
         fx.inbox.mark_caller_detached(&item.item_id, 12).unwrap();
-        assert!(matches!(fx.worker.mail(&item.item_id).await, Err(SendQueueError::SecretMailForbidden)));
+        assert!(matches!(
+            fx.worker.mail(&item.item_id).await,
+            Err(SendQueueError::SecretMailForbidden)
+        ));
         assert!(fx.worker.store().rows().unwrap().is_empty());
     }
 
@@ -1424,11 +1852,21 @@ mod tests {
     async fn a_connected_blocking_caller_keeps_its_answer_off_the_mailbox() {
         let fx = Fixture::at(&clock());
         let item = fx.inbox.open_ask(question("blocking", true), 10).unwrap();
-        fx.inbox.answer_ask(&item.item_id, "answer", yes(), 11).unwrap();
+        fx.inbox
+            .answer_ask(&item.item_id, "answer", yes(), 11)
+            .unwrap();
         assert!(fx.worker.mail(&item.item_id).await.unwrap().is_none());
-        assert_eq!(fx.inbox.claim_delivery_channel(&item.item_id, DeliveryChannel::BlockingCliStdout).unwrap(), DeliveryChannel::BlockingCliStdout);
+        assert_eq!(
+            fx.inbox
+                .claim_delivery_channel(&item.item_id, DeliveryChannel::BlockingCliStdout)
+                .unwrap(),
+            DeliveryChannel::BlockingCliStdout
+        );
         fx.inbox.mark_caller_detached(&item.item_id, 12).unwrap();
-        assert!(fx.worker.mail(&item.item_id).await.unwrap().is_none(), "stdout XOR mailbox");
+        assert!(
+            fx.worker.mail(&item.item_id).await.unwrap().is_none(),
+            "stdout XOR mailbox"
+        );
         assert!(fx.worker.store().rows().unwrap().is_empty());
     }
 
@@ -1437,13 +1875,21 @@ mod tests {
         let mut fx = Fixture::at(&clock());
         fx.read(AgentControlState::Working);
         let item = fx.inbox.open_ask(question("detached", true), 10).unwrap();
-        fx.inbox.answer_ask(&item.item_id, "answer", yes(), 11).unwrap();
+        fx.inbox
+            .answer_ask(&item.item_id, "answer", yes(), 11)
+            .unwrap();
         fx.inbox.mark_caller_detached(&item.item_id, 12).unwrap();
 
         fx.read(AgentControlState::Idle);
         fx.worker.drain().await;
-        assert_eq!(fx.deliveries(), vec![format!("inbox-mail:{}", item.item_id)]);
-        let expected = format!("The user answered your question \"Ship it?\" ({}): yes", item.item_id);
+        assert_eq!(
+            fx.deliveries(),
+            vec![format!("inbox-mail:{}", item.item_id)]
+        );
+        let expected = format!(
+            "The user answered your question \"Ship it?\" ({}): yes",
+            item.item_id
+        );
         assert_eq!(fx.fake.texts.lock().clone(), vec![expected]);
 
         fx.read(AgentControlState::Working);
@@ -1452,6 +1898,8 @@ mod tests {
         assert!(fx.deliveries().is_empty(), "one mail per item");
         let rows = fx.worker.store().rows().unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(matches!(&rows[0].kind, SendKind::InboxMail { mail_key, .. } if *mail_key == format!("inbox-answer:{}", item.item_id)));
+        assert!(
+            matches!(&rows[0].kind, SendKind::InboxMail { mail_key, .. } if *mail_key == format!("inbox-answer:{}", item.item_id))
+        );
     }
 }

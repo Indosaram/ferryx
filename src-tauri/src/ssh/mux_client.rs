@@ -16,8 +16,7 @@
 
 use super::bridge::{BridgeConnection, BridgeError};
 use super::helper_runtime::process::{
-    read_mux_frame, write_mux_frame, MuxFrame, MuxKind, MUX_HELLO_MAGIC, MUX_PROTOCOL,
-    MUX_SEGMENT,
+    read_mux_frame, write_mux_frame, MuxFrame, MuxKind, MUX_HELLO_MAGIC, MUX_PROTOCOL, MUX_SEGMENT,
 };
 use super::helper_setup::HelperLocation;
 use super::master::ConnectionKey;
@@ -65,7 +64,10 @@ struct MuxKey {
 
 impl MuxKey {
     fn of(host: &SshHost, location: &HelperLocation) -> Self {
-        Self { connection: ConnectionKey::of(host), root: location.root.clone() }
+        Self {
+            connection: ConnectionKey::of(host),
+            root: location.root.clone(),
+        }
     }
 }
 
@@ -77,7 +79,7 @@ enum Slot {
 
 struct Registry {
     slots: std::sync::Mutex<HashMap<MuxKey, Slot>>,
-        /// One dial at a time per key. The value is the outcome of the last finished dial, so callers
+    /// One dial at a time per key. The value is the outcome of the last finished dial, so callers
     /// that queued behind a failed dial share its error instead of each dialing again.
     dialing: std::sync::Mutex<HashMap<MuxKey, Arc<Mutex<Option<(Instant, String)>>>>>,
 }
@@ -98,7 +100,10 @@ pub async fn open_stream(
     env: &RemoteEnvironment,
     location: &HelperLocation,
 ) -> Result<Acquired, BridgeError> {
-    open_stream_with(MuxKey::of(host, location), || HostMux::dial(host, env, location)).await
+    open_stream_with(MuxKey::of(host, location), || {
+        HostMux::dial(host, env, location)
+    })
+    .await
 }
 
 async fn open_stream_with<F, Fut>(key: MuxKey, dial: F) -> Result<Acquired, BridgeError>
@@ -251,8 +256,7 @@ pub fn cached_environment(host: &SshHost) -> Option<RemoteEnvironment> {
         .unwrap_or_else(|p| p.into_inner())
         .iter()
         .any(|(key, slot)| {
-            key.connection == connection
-                && matches!(slot, Slot::Live(mux) if mux.is_alive())
+            key.connection == connection && matches!(slot, Slot::Live(mux) if mux.is_alive())
         });
     live.then_some(environment)
 }
@@ -350,7 +354,11 @@ impl HostMux {
             channels.idle_since = None;
             id
         };
-        permit.send(MuxFrame { channel: id, kind: MuxKind::Open, payload: Vec::new() });
+        permit.send(MuxFrame {
+            channel: id,
+            kind: MuxKind::Open,
+            payload: Vec::new(),
+        });
         Ok(MuxStream {
             mux: Arc::clone(self),
             channel: id,
@@ -376,7 +384,11 @@ impl HostMux {
         if dead {
             return;
         }
-        let frame = MuxFrame { channel, kind: MuxKind::Close, payload: Vec::new() };
+        let frame = MuxFrame {
+            channel,
+            kind: MuxKind::Close,
+            payload: Vec::new(),
+        };
         if let Err(mpsc::error::TrySendError::Full(frame)) = self.outbound.try_send(frame) {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let outbound = self.outbound.clone();
@@ -394,7 +406,12 @@ impl HostMux {
         channels.inbound.clear();
         drop(channels);
         // Ends the `ssh` child now rather than when the last reference goes away.
-        drop(self._transport.lock().unwrap_or_else(|p| p.into_inner()).take());
+        drop(
+            self._transport
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take(),
+        );
     }
 
     async fn dial(
@@ -491,7 +508,10 @@ async fn read_frame_async<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Op
     };
     let len = u32::from_be_bytes(len) as usize;
     if !(5..=MUX_SEGMENT + 64).contains(&len) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "mux frame length"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "mux frame length",
+        ));
     }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).await?;
@@ -529,7 +549,10 @@ async fn read_task<R: AsyncRead + Unpin>(mut reader: R, mux: Weak<HostMux>) {
             Ok(None) | Err(_) => break,
         };
         let Some(mux) = mux.upgrade() else { return };
-        mux.channels.lock().unwrap_or_else(|p| p.into_inner()).last_inbound = Instant::now();
+        mux.channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_inbound = Instant::now();
         match frame.kind {
             MuxKind::Data => {
                 let channels = mux.channels.lock().unwrap_or_else(|p| p.into_inner());
@@ -565,7 +588,9 @@ async fn ping_task(mux: Weak<HostMux>) {
             if channels.dead {
                 return;
             }
-            channels.idle_since.is_some_and(|since| since.elapsed() >= MUX_IDLE_GRACE)
+            channels
+                .idle_since
+                .is_some_and(|since| since.elapsed() >= MUX_IDLE_GRACE)
                 || channels.last_inbound.elapsed() >= MUX_SILENCE_LIMIT
         };
         if expired {
@@ -574,7 +599,11 @@ async fn ping_task(mux: Weak<HostMux>) {
         }
         if mux
             .outbound
-            .send(MuxFrame { channel: 0, kind: MuxKind::Ping, payload: Vec::new() })
+            .send(MuxFrame {
+                channel: 0,
+                kind: MuxKind::Ping,
+                payload: Vec::new(),
+            })
             .await
             .is_err()
         {
@@ -650,8 +679,10 @@ impl AsyncWrite for MuxStream {
                 payload: data[..len].to_vec(),
             };
             let outbound = self.mux.outbound.clone();
-            self.sending =
-                Some((Box::pin(async move { outbound.send(frame).await.is_ok() }), len));
+            self.sending = Some((
+                Box::pin(async move { outbound.send(frame).await.is_ok() }),
+                len,
+            ));
         }
         let (future, len) = self.sending.as_mut().expect("send in progress");
         let len = *len;

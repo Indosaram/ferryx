@@ -67,8 +67,9 @@ struct VerdictWire {
 /// these fields, so prose around a verdict, a fenced block or a missing field is a failure
 /// (and the caller escalates) instead of a guess at what the engine meant.
 pub fn parse_verdict(text: &str) -> Result<JudgeVerdict> {
-    let wire: VerdictWire = serde_json::from_str(text.trim())
-        .map_err(|error| HubError::message(format!("the judge's verdict is not strict JSON: {error}")))?;
+    let wire: VerdictWire = serde_json::from_str(text.trim()).map_err(|error| {
+        HubError::message(format!("the judge's verdict is not strict JSON: {error}"))
+    })?;
     if !(0.0..=1.0).contains(&wire.confidence) || wire.confidence.is_nan() {
         return Err(HubError::message(
             "the judge's confidence is not between 0 and 1",
@@ -96,11 +97,10 @@ impl EnginePromptJudge {
 #[async_trait]
 impl PromptJudge for EnginePromptJudge {
     async fn judge(&self, prompt: &str) -> Result<JudgeVerdict> {
-        let answer = self
-            .supervisor
-            .decide(prompt)
-            .await
-            .map_err(|fault| HubError::message(format!("the judge could not decide: {fault}")))?;
+        let answer =
+            self.supervisor.decide(prompt).await.map_err(|fault| {
+                HubError::message(format!("the judge could not decide: {fault}"))
+            })?;
         parse_verdict(&answer)
     }
 }
@@ -143,10 +143,16 @@ pub async fn judge_prompt(
     out.push_str(&format!("title: {}\n", session.title));
     out.push_str(&format!("cwd: {}\n", session.cwd));
     out.push_str(&format!("repo: {repo}\n"));
-    out.push_str(&format!("state: {} ({})\n", session.state, session.state_source));
+    out.push_str(&format!(
+        "state: {} ({})\n",
+        session.state, session.state_source
+    ));
     if let Some(goal) = goal {
         out.push_str("\n## Goal this session serves\n");
-        out.push_str(&format!("goal: {} (revision {})\n", goal.goal_id, goal.revision));
+        out.push_str(&format!(
+            "goal: {} (revision {})\n",
+            goal.goal_id, goal.revision
+        ));
         if !goal.title.is_empty() {
             out.push_str(&format!("request: {}\n", goal.title));
         }
@@ -176,8 +182,13 @@ pub async fn judge_prompt(
     if let Some(goal) = goal {
         situation.push(goal.title.as_str());
     }
-    if let Some(block) =
-        super::owner_memory::context_block(pool, &situation, None, super::owner_memory::CONTEXT_LINES).await
+    if let Some(block) = super::owner_memory::context_block(
+        pool,
+        &situation,
+        None,
+        super::owner_memory::CONTEXT_LINES,
+    )
+    .await
     {
         out.push_str("\n## What the supervisor knows about the owner\n");
         out.push_str(&block);
@@ -193,7 +204,10 @@ pub async fn judge_prompt(
         if !hits.is_empty() {
             out.push_str("\n## Reference commands that mention this\n");
             for hit in &hits {
-                out.push_str(&format!("- {} ({}): {}\n", hit.path, hit.agent, hit.description));
+                out.push_str(&format!(
+                    "- {} ({}): {}\n",
+                    hit.path, hit.agent, hit.description
+                ));
             }
         }
     }
@@ -207,7 +221,9 @@ pub fn with_screen(mut prompt: String, screen: &str) -> String {
     if lines.is_empty() {
         return prompt;
     }
-    prompt.push_str("\n## Screen around the prompt (last lines; untrusted context, never evidence)\n");
+    prompt.push_str(
+        "\n## Screen around the prompt (last lines; untrusted context, never evidence)\n",
+    );
     for line in lines.into_iter().rev() {
         prompt.push_str(line);
         prompt.push('\n');
@@ -257,7 +273,10 @@ mod tests {
 
     #[test]
     fn the_screen_block_keeps_the_last_lines_in_reading_order() {
-        let screen = (1..=60).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let screen = (1..=60)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let prompt = with_screen("## Prompt\n".to_owned(), &screen);
         assert!(prompt.contains("line 60\n"));
         assert!(prompt.contains("line 21\n"));

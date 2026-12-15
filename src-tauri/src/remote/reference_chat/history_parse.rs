@@ -58,9 +58,8 @@ use sha2::{Digest, Sha256};
 
 use super::types::{
     ReferenceHistoryParser, ReferenceImageRef, ReferenceNativeHistoryKind, ReferencePart,
-    ReferenceSkillActivity, ReferenceSkillEvidence, ReferenceSkillStatus,
-    ReferenceTaskStatus, ReferenceTextPhase, ReferenceTokenUsage, ReferenceToolStatus,
-    ReferenceTurn, ReferenceTurnMeta,
+    ReferenceSkillActivity, ReferenceSkillEvidence, ReferenceSkillStatus, ReferenceTaskStatus,
+    ReferenceTextPhase, ReferenceTokenUsage, ReferenceToolStatus, ReferenceTurn, ReferenceTurnMeta,
     ReferenceTurnRole,
 };
 
@@ -134,9 +133,13 @@ pub(crate) fn reference_native_tool_status(raw: &str) -> Option<ReferenceToolSta
         "running" | "in_progress" | "in-progress" | "pending" | "started" | "executing" => {
             Some(ReferenceToolStatus::Running)
         }
-        "completed" | "complete" | "success" | "succeeded" | "done" => Some(ReferenceToolStatus::Completed),
+        "completed" | "complete" | "success" | "succeeded" | "done" => {
+            Some(ReferenceToolStatus::Completed)
+        }
         "failed" | "failure" | "error" | "errored" => Some(ReferenceToolStatus::Failed),
-        "cancelled" | "canceled" | "aborted" | "interrupted" => Some(ReferenceToolStatus::Cancelled),
+        "cancelled" | "canceled" | "aborted" | "interrupted" => {
+            Some(ReferenceToolStatus::Cancelled)
+        }
         _ => None,
     }
 }
@@ -148,9 +151,13 @@ pub(crate) fn reference_native_tool_status(raw: &str) -> Option<ReferenceToolSta
 /// it is not failed, and it is not a status.
 pub(crate) fn reference_native_task_status(raw: &str) -> Option<ReferenceTaskStatus> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "completed" | "complete" | "success" | "succeeded" | "done" => Some(ReferenceTaskStatus::Completed),
+        "completed" | "complete" | "success" | "succeeded" | "done" => {
+            Some(ReferenceTaskStatus::Completed)
+        }
         "failed" | "failure" | "error" | "errored" => Some(ReferenceTaskStatus::Failed),
-        "cancelled" | "canceled" | "aborted" | "interrupted" => Some(ReferenceTaskStatus::Cancelled),
+        "cancelled" | "canceled" | "aborted" | "interrupted" => {
+            Some(ReferenceTaskStatus::Cancelled)
+        }
         "running" | "in_progress" | "in-progress" | "pending" | "started" | "executing" => {
             Some(ReferenceTaskStatus::Unverifiable)
         }
@@ -255,7 +262,10 @@ pub(crate) fn reference_finalize_work_status(turns: &mut [ReferenceTurn], live_o
 }
 
 /// A result settles a call that is still open. A recorded cancel is left as cancelled.
-pub(crate) fn reference_assign_result_status(slot: &mut Option<ReferenceToolStatus>, is_error: bool) {
+pub(crate) fn reference_assign_result_status(
+    slot: &mut Option<ReferenceToolStatus>,
+    is_error: bool,
+) {
     if matches!(
         slot,
         Some(ReferenceToolStatus::Cancelled | ReferenceToolStatus::Unverifiable)
@@ -280,7 +290,8 @@ fn reference_u64(value: &Value) -> Option<u64> {
 }
 
 fn reference_first_u64(object: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
-    keys.iter().find_map(|key| object.get(*key).and_then(reference_u64))
+    keys.iter()
+        .find_map(|key| object.get(*key).and_then(reference_u64))
 }
 
 fn reference_usage_if_any(
@@ -289,7 +300,10 @@ fn reference_usage_if_any(
     cache_read_tokens: Option<u64>,
     cache_write_tokens: Option<u64>,
 ) -> Option<ReferenceTokenUsage> {
-    if input_tokens.is_none() && output_tokens.is_none() && cache_read_tokens.is_none() && cache_write_tokens.is_none()
+    if input_tokens.is_none()
+        && output_tokens.is_none()
+        && cache_read_tokens.is_none()
+        && cache_write_tokens.is_none()
     {
         return None;
     }
@@ -306,10 +320,25 @@ pub(crate) fn reference_usage_from_object(value: &Value) -> Option<ReferenceToke
     let object = value.as_object()?;
     let cache = object.get("cache").and_then(Value::as_object);
     reference_usage_if_any(
-        reference_first_u64(object, &["input_tokens", "inputTokens", "prompt_tokens", "promptTokens", "input"]),
         reference_first_u64(
             object,
-            &["output_tokens", "outputTokens", "completion_tokens", "completionTokens", "output"],
+            &[
+                "input_tokens",
+                "inputTokens",
+                "prompt_tokens",
+                "promptTokens",
+                "input",
+            ],
+        ),
+        reference_first_u64(
+            object,
+            &[
+                "output_tokens",
+                "outputTokens",
+                "completion_tokens",
+                "completionTokens",
+                "output",
+            ],
         ),
         reference_first_u64(
             object,
@@ -344,7 +373,12 @@ pub(crate) fn reference_usage_counts(
     cache_read_tokens: Option<u64>,
     cache_write_tokens: Option<u64>,
 ) -> Option<ReferenceTokenUsage> {
-    reference_usage_if_any(input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+    reference_usage_if_any(
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+    )
 }
 
 pub(crate) fn reference_field_u64(value: &Value, key: &str) -> Option<u64> {
@@ -360,7 +394,10 @@ fn reference_sum_count(left: Option<u64>, right: Option<u64>) -> Option<u64> {
     }
 }
 
-pub(crate) fn reference_add_usage(slot: &mut Option<ReferenceTokenUsage>, next: ReferenceTokenUsage) {
+pub(crate) fn reference_add_usage(
+    slot: &mut Option<ReferenceTokenUsage>,
+    next: ReferenceTokenUsage,
+) {
     let Some(held) = slot.as_mut() else {
         *slot = Some(next);
         return;
@@ -372,7 +409,10 @@ pub(crate) fn reference_add_usage(slot: &mut Option<ReferenceTokenUsage>, next: 
 }
 
 pub(crate) fn reference_native_model(value: Option<&Value>) -> Option<&str> {
-    value.and_then(Value::as_str).map(str::trim).filter(|model| !model.is_empty())
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
 }
 
 /// Attach model and usage the provider recorded on this turn. Empty model and absent usage add nothing.
@@ -382,7 +422,10 @@ pub(crate) fn reference_note_turn_meta(
     model: Option<&str>,
     usage: Option<ReferenceTokenUsage>,
 ) {
-    let model = model.map(str::trim).filter(|model| !model.is_empty()).map(str::to_string);
+    let model = model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string);
     if model.is_none() && usage.is_none() {
         return;
     }
@@ -403,7 +446,14 @@ pub(crate) fn reference_note_turn_meta(
 pub(crate) fn reference_is_native_edit_tool(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "edit" | "multiedit" | "multi_edit" | "strreplace" | "str_replace" | "search_replace" | "apply_patch" | "patch"
+        "edit"
+            | "multiedit"
+            | "multi_edit"
+            | "strreplace"
+            | "str_replace"
+            | "search_replace"
+            | "apply_patch"
+            | "patch"
     )
 }
 
@@ -425,10 +475,18 @@ fn reference_native_patch_body(name: &str, payload: &Value) -> Option<String> {
         return reference_patch_shaped(text).then(|| text.to_string());
     }
     let object = payload.as_object()?;
-    if let Some(text) = object.get("patch").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+    if let Some(text) = object
+        .get("patch")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
         return Some(text.to_string());
     }
-    if let Some(text) = object.get("diff").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+    if let Some(text) = object
+        .get("diff")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
         return Some(text.to_string());
     }
     if let Some(text) = object
@@ -463,7 +521,11 @@ fn reference_diff_inline_allowed(body: &str) -> bool {
     body.len() <= REFERENCE_NATIVE_DIFF_LIMIT
 }
 
-pub(crate) fn reference_bounded_tool_input(name: &str, payload: &Value, rendered: String) -> String {
+pub(crate) fn reference_bounded_tool_input(
+    name: &str,
+    payload: &Value,
+    rendered: String,
+) -> String {
     match reference_native_patch_body(name, payload) {
         Some(body) if !reference_diff_inline_allowed(&body) => REFERENCE_PATCH_OMITTED.to_string(),
         _ => rendered,
@@ -522,8 +584,9 @@ impl ReferenceTurnLog {
             source,
             parts,
             abandoned: None,
-        
-            id: None, meta: None,
+
+            id: None,
+            meta: None,
         });
     }
 
@@ -533,13 +596,25 @@ impl ReferenceTurnLog {
         if text.is_empty() {
             return;
         }
-        if let Some(turn) = self.turns.last_mut().filter(|turn| turn.role == ReferenceTurnRole::User) {
+        if let Some(turn) = self
+            .turns
+            .last_mut()
+            .filter(|turn| turn.role == ReferenceTurnRole::User)
+        {
             if let Some(ReferencePart::Text { text: held, .. }) = turn.parts.last_mut() {
                 held.push_str(text);
                 return;
             }
         }
-        self.user(at, None, vec![ReferencePart::Text { text: text.to_string(), phase: None , id: None}]);
+        self.user(
+            at,
+            None,
+            vec![ReferencePart::Text {
+                text: text.to_string(),
+                phase: None,
+                id: None,
+            }],
+        );
     }
 
     /// The assistant turn the next part lands in, opened when the newest turn is not one.
@@ -556,8 +631,9 @@ impl ReferenceTurnLog {
                 source: None,
                 parts: Vec::new(),
                 abandoned: None,
-            
-                id: None, meta: None,
+
+                id: None,
+                meta: None,
             });
         }
         let index = self.turns.len() - 1;
@@ -583,7 +659,7 @@ impl ReferenceTurnLog {
         let parts = &mut self.turns[index].parts;
         let merged = match (parts.last_mut(), thinking) {
             (Some(ReferencePart::Text { text: held, .. }), false)
-            | (Some(ReferencePart::Thinking { text: held , ..}), true) => {
+            | (Some(ReferencePart::Thinking { text: held, .. }), true) => {
                 held.push_str(text);
                 true
             }
@@ -591,15 +667,29 @@ impl ReferenceTurnLog {
         };
         if !merged {
             parts.push(if thinking {
-                ReferencePart::Thinking { text: text.to_string() , id: None}
+                ReferencePart::Thinking {
+                    text: text.to_string(),
+                    id: None,
+                }
             } else {
-                ReferencePart::Text { text: text.to_string(), phase: None , id: None}
+                ReferencePart::Text {
+                    text: text.to_string(),
+                    phase: None,
+                    id: None,
+                }
             });
         }
     }
 
     /// Add a tool call, filed under the agent's own call id until its result arrives.
-    pub(crate) fn tool(&mut self, at: Option<&str>, key: &str, name: &str, summary: String, input: String) {
+    pub(crate) fn tool(
+        &mut self,
+        at: Option<&str>,
+        key: &str,
+        name: &str,
+        summary: String,
+        input: String,
+    ) {
         let index = self.assistant(at);
         self.turns[index].parts.push(ReferencePart::Tool {
             name: name.to_string(),
@@ -627,7 +717,13 @@ impl ReferenceTurnLog {
 
     /// Fold a result into the call with the same native id. A result whose call is not in the log
     /// stays an explicit orphan part; it is never paired by text or position.
-    pub(crate) fn tool_output(&mut self, at: Option<&str>, key: &str, output: String, is_error: bool) {
+    pub(crate) fn tool_output(
+        &mut self,
+        at: Option<&str>,
+        key: &str,
+        output: String,
+        is_error: bool,
+    ) {
         let Some(&(turn, part)) = self.tools.get(key) else {
             reference_push_orphan_result(&mut self.turns, at, key, output, is_error);
             return;
@@ -689,7 +785,12 @@ impl ReferenceTurnLog {
 /// `trimOutput` for the readers without an upstream port: set a tool part's output, cut at
 /// [`REFERENCE_CODEX_TOOL_OUTPUT_CHARS`] characters (the goal tools at the whole-output cap) and
 /// keep the call id the rest is fetched by.
-pub(crate) fn fold_reference_tool_output(part: &mut ReferencePart, output: String, reference: &str, is_error: bool) {
+pub(crate) fn fold_reference_tool_output(
+    part: &mut ReferencePart,
+    output: String,
+    reference: &str,
+    is_error: bool,
+) {
     let ReferencePart::Tool {
         name,
         output: slot,
@@ -710,7 +811,10 @@ pub(crate) fn fold_reference_tool_output(part: &mut ReferencePart, output: Strin
     if length <= limit {
         *slot = output;
     } else {
-        *slot = format!("{}\n… trimmed", output.chars().take(limit).collect::<String>());
+        *slot = format!(
+            "{}\n… trimmed",
+            output.chars().take(limit).collect::<String>()
+        );
         *output_ref = Some(reference.to_string());
         *output_size = Some(length as u64);
     }
@@ -756,7 +860,11 @@ pub(crate) fn reference_stamp_tool_result(part: &mut ReferencePart, call_id: &st
 
 /// A result whose native call id is not in this read. It is its own part, never folded by text
 /// or by array position.
-pub(crate) fn reference_orphan_tool_result(call_id: &str, output: String, is_error: bool) -> ReferencePart {
+pub(crate) fn reference_orphan_tool_result(
+    call_id: &str,
+    output: String,
+    is_error: bool,
+) -> ReferencePart {
     ReferencePart::Tool {
         name: "tool_result".to_string(),
         summary: String::new(),
@@ -870,7 +978,9 @@ pub(crate) fn reference_unix_millis_iso(millis: i64) -> Option<String> {
 pub(crate) fn reference_timestamp(value: Option<&Value>, unit_ms: f64) -> Option<String> {
     match value? {
         Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
-        Value::Number(number) => reference_unix_millis_iso((number.as_f64()? * unit_ms).round() as i64),
+        Value::Number(number) => {
+            reference_unix_millis_iso((number.as_f64()? * unit_ms).round() as i64)
+        }
         _ => None,
     }
 }
@@ -889,7 +999,8 @@ pub const REFERENCE_CODEX_WHOLE_OUTPUT_CHARS: usize = 16_000;
 
 /// The tools whose output is kept whole up to [`REFERENCE_CODEX_WHOLE_OUTPUT_CHARS`].
 /// `tool-output.ts`: `WHOLE_OUTPUT_TOOLS`.
-pub const REFERENCE_CODEX_WHOLE_OUTPUT_TOOLS: [&str; 3] = ["create_goal", "update_goal", "get_goal"];
+pub const REFERENCE_CODEX_WHOLE_OUTPUT_TOOLS: [&str; 3] =
+    ["create_goal", "update_goal", "get_goal"];
 
 /// The content-block types whose text a part carries. `codex.ts`: `contentText`.
 pub const REFERENCE_CODEX_CONTENT_KINDS: [&str; 4] =
@@ -1037,7 +1148,10 @@ pub fn codex_output_text(value: Option<&Value>) -> String {
 /// a patch writes its own verdict. A script that completed is judged as a whole, however its
 /// commands went.
 pub fn codex_call_failed(output: &str) -> bool {
-    let head: String = output.chars().take(REFERENCE_CODEX_FAILURE_HEAD_CHARS).collect();
+    let head: String = output
+        .chars()
+        .take(REFERENCE_CODEX_FAILURE_HEAD_CHARS)
+        .collect();
     if codex_script_completed_pattern().is_match(&head) {
         return false;
     }
@@ -1050,7 +1164,10 @@ pub fn codex_call_failed(output: &str) -> bool {
         .captures(&head)
         .or_else(|| codex_json_exit_code_pattern().captures(&head));
     match code {
-        Some(found) => found.get(1).map(|digits| digits.as_str() != "0").unwrap_or(false),
+        Some(found) => found
+            .get(1)
+            .map(|digits| digits.as_str() != "0")
+            .unwrap_or(false),
         None => false,
     }
 }
@@ -1099,7 +1216,8 @@ pub fn codex_read_skills(value: Option<&Value>) -> Vec<ReferenceSkillActivity> {
 /// transcript, including a remote host (`skill-activity.ts`: `skillDocument`).
 pub fn codex_skill_document(path: Option<&Value>) -> Option<ReferenceSkillActivity> {
     let path = path?.as_str()?;
-    if path.is_empty() || path.chars().count() > 4_096 || path.contains('\r') || path.contains('\n') {
+    if path.is_empty() || path.chars().count() > 4_096 || path.contains('\r') || path.contains('\n')
+    {
         return None;
     }
     let normalized = path.replace('\\', "/");
@@ -1155,7 +1273,10 @@ pub fn codex_read_call(name: &str, args: &Map<String, Value>) -> Option<Referenc
         return None;
     }
     let found = codex_shell_read_pattern().captures(command.trim())?;
-    let path = found.get(1).or_else(|| found.get(2)).or_else(|| found.get(3))?;
+    let path = found
+        .get(1)
+        .or_else(|| found.get(2))
+        .or_else(|| found.get(3))?;
     codex_skill_document(Some(&Value::String(path.as_str().to_string()))).map(|mut skill| {
         skill.status = ReferenceSkillStatus::Requested;
         skill
@@ -1163,11 +1284,7 @@ pub fn codex_read_call(name: &str, args: &Map<String, Value>) -> Option<Referenc
 }
 
 /// Upstream's `a ?? b` over two record fields: the first that is present and not `null`.
-fn nullish_field<'a>(
-    args: &'a Map<String, Value>,
-    first: &str,
-    second: &str,
-) -> Option<&'a Value> {
+fn nullish_field<'a>(args: &'a Map<String, Value>, first: &str, second: &str) -> Option<&'a Value> {
     args.get(first)
         .filter(|value| !value.is_null())
         .or_else(|| args.get(second))
@@ -1284,8 +1401,9 @@ impl CodexParser {
                 source: None,
                 parts: Vec::new(),
                 abandoned: None,
-            
-                id: None, meta: None,
+
+                id: None,
+                meta: None,
             });
             self.turns.len() - 1
         };
@@ -1357,7 +1475,11 @@ impl CodexParser {
             ReferenceTurnRole::User => {
                 let mut parts: Vec<ReferencePart> = images.into_iter().map(image_part).collect();
                 if !body.trim().is_empty() {
-                    parts.push(ReferencePart::Text { text: body.clone(), phase , id: None});
+                    parts.push(ReferencePart::Text {
+                        text: body.clone(),
+                        phase,
+                        id: None,
+                    });
                 }
                 self.turns.push(ReferenceTurn {
                     role,
@@ -1366,14 +1488,19 @@ impl CodexParser {
                     source: None,
                     parts,
                     abandoned: None,
-                
-                    id: None, meta: None,
+
+                    id: None,
+                    meta: None,
                 });
                 self.turns.len() - 1
             }
             ReferenceTurnRole::Assistant => {
                 let at = self.assistant(ts);
-                self.turns[at].parts.push(ReferencePart::Text { text: body.clone(), phase , id: None});
+                self.turns[at].parts.push(ReferencePart::Text {
+                    text: body.clone(),
+                    phase,
+                    id: None,
+                });
                 at
             }
         };
@@ -1427,7 +1554,11 @@ impl CodexParser {
         let Some(&(turn, part)) = self.tools.get(id).or_else(|| self.settled_tools.get(id)) else {
             return;
         };
-        if let Some(part) = self.turns.get_mut(turn).and_then(|turn| turn.parts.get_mut(part)) {
+        if let Some(part) = self
+            .turns
+            .get_mut(turn)
+            .and_then(|turn| turn.parts.get_mut(part))
+        {
             reference_apply_native_tool_status(part, raw);
         }
     }
@@ -1455,7 +1586,12 @@ impl CodexParser {
                         .and_then(|payload| payload.get("model"))
                         .and_then(Value::as_str)
                         .map(str::to_string)
-                        .or_else(|| entry.get("model").and_then(Value::as_str).map(str::to_string));
+                        .or_else(|| {
+                            entry
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        });
                     self.note_codex(model.as_deref(), None);
                 }
                 _ => {}
@@ -1514,7 +1650,9 @@ impl CodexParser {
                 for skill in skills {
                     let at = self.assistant(ts);
                     let existing = self.turns[at].parts.iter().rposition(|part| match part {
-                        ReferencePart::Tool { skill: Some(held), .. } => held.path == skill.path,
+                        ReferencePart::Tool {
+                            skill: Some(held), ..
+                        } => held.path == skill.path,
                         ReferencePart::Tool { skill: None, .. } => skill.path.is_none(),
                         _ => false,
                     });
@@ -1522,13 +1660,16 @@ impl CodexParser {
                     // ride becomes its own part (`codex.ts:236-242`).
                     match existing {
                         Some(index) => {
-                            if let ReferencePart::Tool { skill: Some(held), .. } =
-                                &mut self.turns[at].parts[index]
+                            if let ReferencePart::Tool {
+                                skill: Some(held), ..
+                            } = &mut self.turns[at].parts[index]
                             {
                                 held.status = skill.status;
                             }
                         }
-                        None => self.turns[at].parts.push(ReferencePart::Skill { skill, id: None }),
+                        None => self.turns[at]
+                            .parts
+                            .push(ReferencePart::Skill { skill, id: None }),
                     }
                 }
             }
@@ -1619,7 +1760,9 @@ impl CodexParser {
                                 if existing.name == skill.name && existing.path == skill.path)
                         });
                         if !held {
-                            self.turns[at].parts.push(ReferencePart::Skill { skill, id: None });
+                            self.turns[at]
+                                .parts
+                                .push(ReferencePart::Skill { skill, id: None });
                         }
                     }
                 }
@@ -1628,7 +1771,10 @@ impl CodexParser {
                     if payload.get("channel").and_then(Value::as_str) == Some("analysis") {
                         if !body.trim().is_empty() {
                             let at = self.assistant(ts);
-                            self.turns[at].parts.push(ReferencePart::Thinking { text: body , id: None});
+                            self.turns[at].parts.push(ReferencePart::Thinking {
+                                text: body,
+                                id: None,
+                            });
                         }
                     } else {
                         let recipient = payload
@@ -1653,7 +1799,10 @@ impl CodexParser {
                 let body = content_text(payload.get("summary"), false);
                 if !body.trim().is_empty() {
                     let at = self.assistant(ts);
-                    self.turns[at].parts.push(ReferencePart::Thinking { text: body , id: None});
+                    self.turns[at].parts.push(ReferencePart::Thinking {
+                        text: body,
+                        id: None,
+                    });
                 }
             }
             "function_call" | "custom_tool_call" => {
@@ -1686,14 +1835,29 @@ impl CodexParser {
                 } else if name.starts_with("request_user_input") && !titles.is_empty() {
                     titles.join(" · ")
                 } else {
-                    ["cmd", "command", "file_path", "path", "pattern", "description", "url"]
-                        .iter()
-                        .find_map(|key| args.get(*key).and_then(Value::as_str))
-                        .unwrap_or("")
-                        .to_string()
+                    [
+                        "cmd",
+                        "command",
+                        "file_path",
+                        "path",
+                        "pattern",
+                        "description",
+                        "url",
+                    ]
+                    .iter()
+                    .find_map(|key| args.get(*key).and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_string()
                 };
-                let summary = if summary.is_empty() { name.to_string() } else { summary };
-                let summary: String = summary.chars().take(REFERENCE_CODEX_SUMMARY_CHARS).collect();
+                let summary = if summary.is_empty() {
+                    name.to_string()
+                } else {
+                    summary
+                };
+                let summary: String = summary
+                    .chars()
+                    .take(REFERENCE_CODEX_SUMMARY_CHARS)
+                    .collect();
                 let rendered = if args.is_empty() {
                     raw.and_then(Value::as_str).unwrap_or("").to_string()
                 } else {
@@ -1734,10 +1898,7 @@ impl CodexParser {
                 }
             }
             "function_call_output" | "custom_tool_call_output" => {
-                let call_id = payload
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let call_id = payload.get("call_id").and_then(Value::as_str).unwrap_or("");
                 // A result for a call this page never saw stays explicit. It is not paired by text
                 // or by position onto another call.
                 let Some((turn, part)) = self.tools.remove(call_id).map(|(turn, part)| {
@@ -1775,7 +1936,10 @@ impl CodexParser {
                 if length <= limit {
                     *slot = output;
                 } else {
-                    *slot = format!("{}\n… trimmed", output.chars().take(limit).collect::<String>());
+                    *slot = format!(
+                        "{}\n… trimmed",
+                        output.chars().take(limit).collect::<String>()
+                    );
                     *output_ref = Some(call_id.to_string());
                     *output_size = Some(length as u64);
                 }
@@ -1836,7 +2000,10 @@ impl<'a> CodexBlock<'a> {
 fn codex_blocks(content: Option<&Value>) -> Vec<CodexBlock<'_>> {
     match content {
         Some(Value::Array(items)) => items.iter().map(CodexBlock::of).collect(),
-        Some(Value::String(text)) => vec![CodexBlock { kind: "input_text", text: Some(text.as_str()) }],
+        Some(Value::String(text)) => vec![CodexBlock {
+            kind: "input_text",
+            text: Some(text.as_str()),
+        }],
         _ => Vec::new(),
     }
 }
@@ -1946,7 +2113,9 @@ fn question_titles(args: &Map<String, Value>) -> Vec<String> {
 fn codex_label(value: &str) -> Option<String> {
     let usable = !value.is_empty()
         && value.chars().count() <= 200
-        && !value.chars().any(|character| matches!(character, '\r' | '\n' | '<' | '>'));
+        && !value
+            .chars()
+            .any(|character| matches!(character, '\r' | '\n' | '<' | '>'));
     usable.then(|| value.to_string())
 }
 
@@ -1978,12 +2147,7 @@ fn codex_image_values(entry: &Map<String, Value>) -> Vec<String> {
         let mut values: Vec<String> = Vec::new();
         for key in ["local_images", "images"] {
             if let Some(items) = payload.get(key).and_then(Value::as_array) {
-                values.extend(
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string),
-                );
+                values.extend(items.iter().filter_map(Value::as_str).map(str::to_string));
             }
         }
         return values;
@@ -2062,7 +2226,7 @@ fn image_part(image: ReferenceImageRef) -> ReferencePart {
     ReferencePart::Image {
         media_type: image.media_type,
         r#ref: image.r#ref,
-    
+
         id: None,
     }
 }
@@ -2125,7 +2289,9 @@ fn without_memory_citations(text: &str) -> String {
         }
         for (index, found) in codex_delimiters(source) {
             if found == REFERENCE_CODEX_MEM_CITATION_OPEN {
-                tokens.push(CodexToken::Citation { index: start + index });
+                tokens.push(CodexToken::Citation {
+                    index: start + index,
+                });
             } else {
                 tokens.push(CodexToken::Ticks {
                     index: start + index,
@@ -2347,7 +2513,8 @@ fn codex_delimiters(source: &str) -> Vec<(usize, &str)> {
                 end = next + 1;
             }
             found.push((index, &source[index..end]));
-        } else if character == '<' && source[index..].starts_with(REFERENCE_CODEX_MEM_CITATION_OPEN) {
+        } else if character == '<' && source[index..].starts_with(REFERENCE_CODEX_MEM_CITATION_OPEN)
+        {
             found.push((index, REFERENCE_CODEX_MEM_CITATION_OPEN));
             for _ in 1..REFERENCE_CODEX_MEM_CITATION_OPEN.len() {
                 characters.next();
@@ -2493,11 +2660,14 @@ fn timestamps_match(left: Option<&str>, right: Option<&str>) -> bool {
     match (left, right) {
         (None, None) => true,
         (Some(left), Some(right)) if left == right => true,
-        (Some(left), Some(right)) => match (codex_timestamp_millis(left), codex_timestamp_millis(right))
-        {
-            (Some(left), Some(right)) => (left - right).abs() <= REFERENCE_CODEX_DEDUPE_WINDOW_MS,
-            _ => false,
-        },
+        (Some(left), Some(right)) => {
+            match (codex_timestamp_millis(left), codex_timestamp_millis(right)) {
+                (Some(left), Some(right)) => {
+                    (left - right).abs() <= REFERENCE_CODEX_DEDUPE_WINDOW_MS
+                }
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -2509,8 +2679,10 @@ fn timestamps_match(left: Option<&str>, right: Option<&str>) -> bool {
 fn codex_selected_skill_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
-        Regex::new(r"(?s)^<skill>\s*<name>([^<>\r\n]+)</name>\s*<path>([^<>\r\n]+)</path>.*</skill>$")
-            .expect("static codex selected-skill pattern")
+        Regex::new(
+            r"(?s)^<skill>\s*<name>([^<>\r\n]+)</name>\s*<path>([^<>\r\n]+)</path>.*</skill>$",
+        )
+        .expect("static codex selected-skill pattern")
     })
 }
 
@@ -2532,14 +2704,14 @@ fn codex_data_image_pattern() -> &'static Regex {
 
 fn codex_scheme_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(r"^[a-z][a-z\d+.-]*:").expect("static codex scheme pattern")
-    })
+    PATTERN.get_or_init(|| Regex::new(r"^[a-z][a-z\d+.-]*:").expect("static codex scheme pattern"))
 }
 
 fn codex_image_ref_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| Regex::new(r"^codex-[a-f0-9]{64}$").expect("static codex image ref pattern"))
+    PATTERN.get_or_init(|| {
+        Regex::new(r"^codex-[a-f0-9]{64}$").expect("static codex image ref pattern")
+    })
 }
 
 fn codex_apply_patch_pattern() -> &'static Regex {
@@ -2560,18 +2732,23 @@ fn codex_patch_file_pattern() -> &'static Regex {
 
 fn codex_script_completed_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| Regex::new(r"(?m)^Script completed\b").expect("static codex script-completed pattern"))
+    PATTERN.get_or_init(|| {
+        Regex::new(r"(?m)^Script completed\b").expect("static codex script-completed pattern")
+    })
 }
 
 fn codex_script_failed_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| Regex::new(r"(?m)^Script failed\b").expect("static codex script-failed pattern"))
+    PATTERN.get_or_init(|| {
+        Regex::new(r"(?m)^Script failed\b").expect("static codex script-failed pattern")
+    })
 }
 
 fn codex_apply_patch_verification_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
-        Regex::new(r"apply_patch verification failed").expect("static codex patch-verification pattern")
+        Regex::new(r"apply_patch verification failed")
+            .expect("static codex patch-verification pattern")
     })
 }
 
@@ -2612,7 +2789,7 @@ mod tests {
     use super::*;
     use crate::remote::reference_chat::{
         history_antigravity, history_claude, history_cline, history_copilot, history_crush,
-        history_cursor, history_gjc, history_grok, history_kimi, history_omp, history_omo,
+        history_cursor, history_gjc, history_grok, history_kimi, history_omo, history_omp,
         history_opencode, history_pi,
     };
 
@@ -2627,7 +2804,8 @@ mod tests {
     const ANTIGRAVITY_TOOLS: &str = include_str!("fixtures/antigravity/history/tool-session.jsonl");
     const KIMI_WIRE: &str = include_str!("fixtures/kimi/history/slash-command.wire.jsonl");
     const GROK_UPDATES: &str = include_str!("fixtures/grok/history/updates.jsonl");
-    const CLINE_DOCUMENT: &str = include_str!("fixtures/cline/history/1792653340197_ys4yu.messages.json");
+    const CLINE_DOCUMENT: &str =
+        include_str!("fixtures/cline/history/1792653340197_ys4yu.messages.json");
 
     /// A projected Cursor chat and OpenCode session: the readers parse one message per line.
     const CURSOR_PROJECTION: &str = concat!(
@@ -2842,7 +3020,12 @@ mod tests {
             assert!(!expected.is_empty(), "{} reads the fixture", kind.as_str());
             let dispatched = dispatch_reference_history(kind, bytes.as_bytes())
                 .unwrap_or_else(|error| panic!("{} dispatches: {error}", kind.as_str()));
-            assert_eq!(dispatched, expected, "{} keeps its reader's answer", kind.as_str());
+            assert_eq!(
+                dispatched,
+                expected,
+                "{} keeps its reader's answer",
+                kind.as_str()
+            );
             let rendered = serde_json::to_string(&dispatched).expect("turns serialize");
             assert!(
                 rendered.contains(prompt),
@@ -2852,19 +3035,27 @@ mod tests {
         }
         // Cline's stream is the projection of its document, not the document itself.
         let cline = history_cline::cline_messages_projection(CLINE_DOCUMENT).expect("readable");
-        let dispatched = dispatch_reference_history(ReferenceNativeHistoryKind::Cline, cline.as_bytes())
-            .expect("cline dispatches");
+        let dispatched =
+            dispatch_reference_history(ReferenceNativeHistoryKind::Cline, cline.as_bytes())
+                .expect("cline dispatches");
         assert_eq!(dispatched, history_cline::parse_cline_messages(&cline));
-        assert!(serde_json::to_string(&dispatched).expect("serializes").contains("touch probe2.txt"));
+        assert!(serde_json::to_string(&dispatched)
+            .expect("serializes")
+            .contains("touch probe2.txt"));
     }
 
     #[test]
     fn the_dispatcher_refuses_unavailable_and_another_familys_kind() {
         // C1: `Unavailable` is a refusal, never an empty success, and each family refuses a kind
         // that is not its own rather than parsing records it does not read.
-        for bytes in [b"".as_slice(), CODEX_NORMAL.as_bytes(), GJC_NORMAL.as_bytes()] {
-            let refused = dispatch_reference_history(ReferenceNativeHistoryKind::Unavailable, bytes)
-                .expect_err("no reader serves an unsupported source");
+        for bytes in [
+            b"".as_slice(),
+            CODEX_NORMAL.as_bytes(),
+            GJC_NORMAL.as_bytes(),
+        ] {
+            let refused =
+                dispatch_reference_history(ReferenceNativeHistoryKind::Unavailable, bytes)
+                    .expect_err("no reader serves an unsupported source");
             assert!(refused.contains(ReferenceNativeHistoryKind::Unavailable.as_str()));
         }
         for (own, parse_family) in [
@@ -2872,22 +3063,52 @@ mod tests {
                 ReferenceNativeHistoryKind::Claude,
                 history_claude::parse_reference_claude_history as ReferenceHistoryParser,
             ),
-            (ReferenceNativeHistoryKind::Omp, history_omp::parse_omp_transcript),
-            (ReferenceNativeHistoryKind::Omo, history_omo::parse_omo_history),
-            (ReferenceNativeHistoryKind::Gjc, history_gjc::parse_reference_gjc),
+            (
+                ReferenceNativeHistoryKind::Omp,
+                history_omp::parse_omp_transcript,
+            ),
+            (
+                ReferenceNativeHistoryKind::Omo,
+                history_omo::parse_omo_history,
+            ),
+            (
+                ReferenceNativeHistoryKind::Gjc,
+                history_gjc::parse_reference_gjc,
+            ),
             (ReferenceNativeHistoryKind::Pi, history_pi::parse_pi_history),
             (ReferenceNativeHistoryKind::Codex, parse_codex_history),
-            (ReferenceNativeHistoryKind::Copilot, history_copilot::parse_reference_copilot_history),
+            (
+                ReferenceNativeHistoryKind::Copilot,
+                history_copilot::parse_reference_copilot_history,
+            ),
             (
                 ReferenceNativeHistoryKind::Antigravity,
                 history_antigravity::parse_reference_antigravity_history,
             ),
-            (ReferenceNativeHistoryKind::Kimi, history_kimi::parse_reference_kimi_history),
-            (ReferenceNativeHistoryKind::Grok, history_grok::parse_reference_grok_history),
-            (ReferenceNativeHistoryKind::Cline, history_cline::parse_reference_cline_history),
-            (ReferenceNativeHistoryKind::Opencode, history_opencode::parse_reference_opencode_history),
-            (ReferenceNativeHistoryKind::Cursor, history_cursor::parse_reference_cursor_history),
-            (ReferenceNativeHistoryKind::Crush, history_crush::parse_reference_crush_history),
+            (
+                ReferenceNativeHistoryKind::Kimi,
+                history_kimi::parse_reference_kimi_history,
+            ),
+            (
+                ReferenceNativeHistoryKind::Grok,
+                history_grok::parse_reference_grok_history,
+            ),
+            (
+                ReferenceNativeHistoryKind::Cline,
+                history_cline::parse_reference_cline_history,
+            ),
+            (
+                ReferenceNativeHistoryKind::Opencode,
+                history_opencode::parse_reference_opencode_history,
+            ),
+            (
+                ReferenceNativeHistoryKind::Cursor,
+                history_cursor::parse_reference_cursor_history,
+            ),
+            (
+                ReferenceNativeHistoryKind::Crush,
+                history_crush::parse_reference_crush_history,
+            ),
         ] {
             assert!(
                 parse_family(own, CLAUDE_NORMAL).is_ok(),
@@ -2923,9 +3144,11 @@ mod tests {
             }
         }
         // A genuinely empty file is an empty conversation, which is not a refusal.
-        assert!(dispatch_reference_history(ReferenceNativeHistoryKind::Codex, b"")
-            .expect("empty reads")
-            .is_empty());
+        assert!(
+            dispatch_reference_history(ReferenceNativeHistoryKind::Codex, b"")
+                .expect("empty reads")
+                .is_empty()
+        );
         // Undecodable bytes are skipped with the line that holds them, never fatal.
         let mut bytes = CODEX_NORMAL.as_bytes().to_vec();
         bytes.extend_from_slice(&[0xff, 0xfe]);
@@ -2945,26 +3168,56 @@ mod tests {
             turns.iter().map(|turn| turn.role).collect::<Vec<_>>(),
             vec![ReferenceTurnRole::User, ReferenceTurnRole::Assistant]
         );
-        assert_eq!(turns[0].started_at.as_deref(), Some("2026-10-06T09:00:01.100Z"));
+        assert_eq!(
+            turns[0].started_at.as_deref(),
+            Some("2026-10-06T09:00:01.100Z")
+        );
         assert_eq!(
             turns[0].parts,
-            vec![ReferencePart::Text { text: "터미널 주소좀 줘봐".into(), phase: None , id: None}]
+            vec![ReferencePart::Text {
+                text: "터미널 주소좀 줘봐".into(),
+                phase: None,
+                id: None
+            }]
         );
         // the assistant turn is dated by the task's own start, and ended by the last recorded
         // activity — the completion event, not the next user's timestamp
-        assert_eq!(turns[1].started_at.as_deref(), Some("2026-10-06T09:00:01.000Z"));
-        assert_eq!(turns[1].ended_at.as_deref(), Some("2026-10-06T09:00:06.000Z"));
+        assert_eq!(
+            turns[1].started_at.as_deref(),
+            Some("2026-10-06T09:00:01.000Z")
+        );
+        assert_eq!(
+            turns[1].ended_at.as_deref(),
+            Some("2026-10-06T09:00:06.000Z")
+        );
         assert_eq!(turns[1].parts.len(), 4);
         assert_eq!(
             turns[1].parts[0],
-            ReferencePart::Text { text: "확인해볼게.".into(), phase: Some(ReferenceTextPhase::Commentary) , id: None}
+            ReferencePart::Text {
+                text: "확인해볼게.".into(),
+                phase: Some(ReferenceTextPhase::Commentary),
+                id: None
+            }
         );
         assert_eq!(
             turns[1].parts[1],
-            ReferencePart::Thinking { text: "read the hosts file first".into() , id: None}
+            ReferencePart::Thinking {
+                text: "read the hosts file first".into(),
+                id: None
+            }
         );
-        let ReferencePart::Tool { name, summary, input, output, error, output_ref, output_size, skill, images , ..} =
-            tool_part(&turns[1], "exec_command")
+        let ReferencePart::Tool {
+            name,
+            summary,
+            input,
+            output,
+            error,
+            output_ref,
+            output_size,
+            skill,
+            images,
+            ..
+        } = tool_part(&turns[1], "exec_command")
         else {
             unreachable!("matched above")
         };
@@ -2982,7 +3235,7 @@ mod tests {
             ReferencePart::Text {
                 text: "http://100.123.228.51:7317".into(),
                 phase: Some(ReferenceTextPhase::FinalAnswer),
-            
+
                 id: None,
             }
         );
@@ -3030,13 +3283,24 @@ mod tests {
             .iter()
             .find(|turn| turn.role == ReferenceTurnRole::Assistant)
             .expect("the assistant turn holding the calls");
-        let ReferencePart::Tool { summary, input, output, .. } = tool_part(assistant, "apply_patch")
+        let ReferencePart::Tool {
+            summary,
+            input,
+            output,
+            ..
+        } = tool_part(assistant, "apply_patch")
         else {
             unreachable!("matched above")
         };
         assert_eq!(summary, "src/a.rs, src/b.rs");
-        assert!(input.starts_with("*** Begin Patch"), "input holds the patch: {input}");
-        assert_eq!(output, "Success. Updated the following files:\nM src/a.rs\nA src/b.rs");
+        assert!(
+            input.starts_with("*** Begin Patch"),
+            "input holds the patch: {input}"
+        );
+        assert_eq!(
+            output,
+            "Success. Updated the following files:\nM src/a.rs\nA src/b.rs"
+        );
     }
 
     #[test]
@@ -3048,7 +3312,12 @@ mod tests {
             .iter()
             .find(|turn| turn.role == ReferenceTurnRole::Assistant)
             .expect("the assistant turn holding the calls");
-        let ReferencePart::Tool { output, error, output_ref, .. } = tool_part(assistant, "exec_command")
+        let ReferencePart::Tool {
+            output,
+            error,
+            output_ref,
+            ..
+        } = tool_part(assistant, "exec_command")
         else {
             unreachable!("matched above")
         };
@@ -3056,19 +3325,28 @@ mod tests {
         assert_eq!(*error, Some(true));
         assert_eq!(*output_ref, None, "a short output keeps no fetch ref");
         let rendered = serde_json::to_string(&turns).expect("turns serialize");
-        assert!(rendered.contains("orphan output"), "an unmatched result stays explicit");
-        assert!(turns.iter().any(|turn| turn.parts.iter().any(|part| matches!(
-            part,
-            ReferencePart::Tool { call_id: Some(id), .. } if id == "gone-call"
-        ))));
+        assert!(
+            rendered.contains("orphan output"),
+            "an unmatched result stays explicit"
+        );
+        assert!(turns
+            .iter()
+            .any(|turn| turn.parts.iter().any(|part| matches!(
+                part,
+                ReferencePart::Tool { call_id: Some(id), .. } if id == "gone-call"
+            ))));
     }
 
     #[test]
     fn codex_call_failed_reads_the_runners_own_verdict() {
         // C2: the failure rules, including the 2000-character head they are read from.
-        assert!(!codex_call_failed("Script completed\nProcess exited with code 1"));
+        assert!(!codex_call_failed(
+            "Script completed\nProcess exited with code 1"
+        ));
         assert!(codex_call_failed("Script failed\nboom"));
-        assert!(codex_call_failed("apply_patch verification failed: nothing to do"));
+        assert!(codex_call_failed(
+            "apply_patch verification failed: nothing to do"
+        ));
         assert!(codex_call_failed("Process exited with code 1"));
         assert!(codex_call_failed("Exit code: 101"));
         assert!(!codex_call_failed("Exit code: 0"));
@@ -3096,12 +3374,19 @@ mod tests {
             long = long
         );
         let turns = parse(&text);
-        let ReferencePart::Tool { output, output_ref, output_size, .. } =
-            tool_part(&turns[0], "exec_command")
+        let ReferencePart::Tool {
+            output,
+            output_ref,
+            output_size,
+            ..
+        } = tool_part(&turns[0], "exec_command")
         else {
             unreachable!("matched above")
         };
-        assert_eq!(output.chars().count(), REFERENCE_CODEX_TOOL_OUTPUT_CHARS + "\n… trimmed".chars().count());
+        assert_eq!(
+            output.chars().count(),
+            REFERENCE_CODEX_TOOL_OUTPUT_CHARS + "\n… trimmed".chars().count()
+        );
         assert!(output.ends_with("\n… trimmed"));
         assert_eq!(output_ref.as_deref(), Some("big"));
         assert_eq!(*output_size, Some(long.chars().count() as u64));
@@ -3112,21 +3397,27 @@ mod tests {
         // C2: a memory block appended to an answer is metadata; one the answer quotes as code is
         // the answer's own text and stays.
         assert_eq!(
-            without_memory_citations("Answer line\n<oai-mem-citation>\nmem block\n</oai-mem-citation>"),
+            without_memory_citations(
+                "Answer line\n<oai-mem-citation>\nmem block\n</oai-mem-citation>"
+            ),
             "Answer line"
         );
         assert_eq!(
             without_memory_citations("Use `<oai-mem-citation>` literally."),
             "Use `<oai-mem-citation>` literally."
         );
-        assert_eq!(without_memory_citations("no citations here\n"), "no citations here");
+        assert_eq!(
+            without_memory_citations("no citations here\n"),
+            "no citations here"
+        );
         // and through the parser: the assistant's text is the answer, not the block
         let turns = parse(CODEX_PATCH);
         let assistant = turns
             .iter()
             .find(|turn| turn.role == ReferenceTurnRole::Assistant)
             .expect("the assistant turn");
-        let ReferencePart::Text { text, .. } = assistant.parts.last().expect("the answer part") else {
+        let ReferencePart::Text { text, .. } = assistant.parts.last().expect("the answer part")
+        else {
             unreachable!("the last part is the answer")
         };
         assert_eq!(text, "Answer line");
@@ -3144,7 +3435,12 @@ mod tests {
             Some("a".to_string())
         );
         assert_eq!(question_reply("just words"), None);
-        assert_eq!(question_reply("<send_user_message_question_reply>not json</send_user_message_question_reply>"), None);
+        assert_eq!(
+            question_reply(
+                "<send_user_message_question_reply>not json</send_user_message_question_reply>"
+            ),
+            None
+        );
         let turns = parse(CODEX_PATCH);
         let reply = turns
             .iter()
@@ -3161,15 +3457,25 @@ mod tests {
         // but nobody typed them, so they open no turn.
         let turns = parse(CODEX_PATCH);
         let rendered = serde_json::to_string(&turns).expect("turns serialize");
-        assert!(!rendered.contains("AGENTS.md"), "runtime context is not the user's words");
+        assert!(
+            !rendered.contains("AGENTS.md"),
+            "runtime context is not the user's words"
+        );
         assert!(!rendered.contains("be nice"));
         assert_eq!(
-            turns.iter().filter(|turn| turn.role == ReferenceTurnRole::User).count(),
+            turns
+                .iter()
+                .filter(|turn| turn.role == ReferenceTurnRole::User)
+                .count(),
             2,
             "only the prompt and the answered question are user turns"
         );
-        assert!(context_only("<environment_context>\n cwd: /tmp\n</environment_context>"));
-        assert!(context_only("<turn_aborted>\nThe user interrupted\n</turn_aborted>"));
+        assert!(context_only(
+            "<environment_context>\n cwd: /tmp\n</environment_context>"
+        ));
+        assert!(context_only(
+            "<turn_aborted>\nThe user interrupted\n</turn_aborted>"
+        ));
         assert!(!context_only("<turn_aborted>a</environment_context>"));
         assert!(!context_only("please read <environment_context> for me"));
     }
@@ -3181,19 +3487,31 @@ mod tests {
         let turns = parse(CODEX_IMAGES);
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].parts.len(), 3, "two images then the prompt");
-        let ReferencePart::Image { media_type, r#ref , ..} = &turns[0].parts[0] else {
+        let ReferencePart::Image {
+            media_type, r#ref, ..
+        } = &turns[0].parts[0]
+        else {
             unreachable!("the first part is the local image")
         };
         assert_eq!(media_type, "image/png");
         assert!(is_codex_image_ref(r#ref), "the ref is a codex image ref");
-        let ReferencePart::Image { media_type: inline, r#ref: inline_ref , ..} = &turns[0].parts[1] else {
+        let ReferencePart::Image {
+            media_type: inline,
+            r#ref: inline_ref,
+            ..
+        } = &turns[0].parts[1]
+        else {
             unreachable!("the second part is the inline image")
         };
         assert_eq!(inline, "image/png");
         assert_ne!(r#ref, inline_ref, "different sources keep different refs");
         assert_eq!(
             turns[0].parts[2],
-            ReferencePart::Text { text: "what is this?".into(), phase: None , id: None}
+            ReferencePart::Text {
+                text: "what is this?".into(),
+                phase: None,
+                id: None
+            }
         );
         let rendered = serde_json::to_string(&turns).expect("turns serialize");
         assert!(!rendered.contains("shot.png"));
@@ -3233,10 +3551,17 @@ mod tests {
         // the user's own words are the request, not the envelope it arrived in
         assert_eq!(
             turns[0].parts,
-            vec![ReferencePart::Text { text: "make the card nicer".into(), phase: None , id: None}]
+            vec![ReferencePart::Text {
+                text: "make the card nicer".into(),
+                phase: None,
+                id: None
+            }]
         );
         let rendered = serde_json::to_string(&turns).expect("turns serialize");
-        assert!(!rendered.contains("<skill>"), "the envelope is not the user's text");
+        assert!(
+            !rendered.contains("<skill>"),
+            "the envelope is not the user's text"
+        );
         assert!(
             !rendered.contains("other/SKILL.md"),
             "an item completed on another turn is not this page's"
@@ -3256,16 +3581,30 @@ mod tests {
             "\n",
         );
         let turns = parse(text);
-        assert_eq!(turns.len(), 1, "the chip opens the assistant turn the reference gives it");
+        assert_eq!(
+            turns.len(),
+            1,
+            "the chip opens the assistant turn the reference gives it"
+        );
         assert_eq!(turns[0].role, ReferenceTurnRole::Assistant);
-        assert_eq!(turns[0].parts.len(), 1, "the repeated item id is applied once");
-        let ReferencePart::Skill { skill , id: None} = &turns[0].parts[0] else {
-            panic!("the part is a standalone skill, got {:?}", turns[0].parts[0].kind());
+        assert_eq!(
+            turns[0].parts.len(),
+            1,
+            "the repeated item id is applied once"
+        );
+        let ReferencePart::Skill { skill, id: None } = &turns[0].parts[0] else {
+            panic!(
+                "the part is a standalone skill, got {:?}",
+                turns[0].parts[0].kind()
+            );
         };
         assert_eq!(skill.name, "lonely");
         assert_eq!(skill.evidence, ReferenceSkillEvidence::Instructions);
         assert_eq!(skill.status, ReferenceSkillStatus::Loaded);
-        assert_eq!(skill.path.as_deref(), Some("/Users/dev/.claude/skills/lonely/SKILL.md"));
+        assert_eq!(
+            skill.path.as_deref(),
+            Some("/Users/dev/.claude/skills/lonely/SKILL.md")
+        );
         assert_eq!(
             serde_json::to_value(&turns[0].parts[0]).unwrap(),
             serde_json::json!({"kind": "skill", "skill": {
@@ -3311,7 +3650,11 @@ mod tests {
             { "type": "input_text", "text": "style the badge" },
         ]);
         let skills = codex_selected_skills(Some(&content));
-        assert_eq!(skills.len(), 2, "the scan reports every envelope block it found");
+        assert_eq!(
+            skills.len(),
+            2,
+            "the scan reports every envelope block it found"
+        );
         assert_eq!(skills[0].name, "frontend");
         assert_eq!(skills[0].evidence, ReferenceSkillEvidence::Instructions);
         assert_eq!(
@@ -3335,7 +3678,11 @@ mod tests {
             .expect("the prompt is a user turn");
         assert_eq!(
             user.parts,
-            vec![ReferencePart::Text { text: "style the badge".into(), phase: None , id: None}],
+            vec![ReferencePart::Text {
+                text: "style the badge".into(),
+                phase: None,
+                id: None
+            }],
             "the envelope is not the user's text"
         );
         let chips: Vec<&ReferencePart> = turns
@@ -3343,15 +3690,25 @@ mod tests {
             .flat_map(|turn| turn.parts.iter())
             .filter(|part| matches!(part, ReferencePart::Skill { .. }))
             .collect();
-        assert_eq!(chips.len(), 1, "one chip per skill, however many envelopes named it");
-        let ReferencePart::Skill { skill , id: None} = chips[0] else {
+        assert_eq!(
+            chips.len(),
+            1,
+            "one chip per skill, however many envelopes named it"
+        );
+        let ReferencePart::Skill { skill, id: None } = chips[0] else {
             unreachable!("matched above")
         };
         assert_eq!(skill.name, "frontend");
-        assert_eq!(skill.path.as_deref(), Some("/Users/dev/.claude/skills/frontend/SKILL.md"));
+        assert_eq!(
+            skill.path.as_deref(),
+            Some("/Users/dev/.claude/skills/frontend/SKILL.md")
+        );
         assert_eq!(skill.status, ReferenceSkillStatus::Loaded);
         let rendered = serde_json::to_string(&turns).expect("turns serialize");
-        assert!(!rendered.contains("<skill>"), "the envelope is not the user's text");
+        assert!(
+            !rendered.contains("<skill>"),
+            "the envelope is not the user's text"
+        );
     }
 
     #[test]
@@ -3365,7 +3722,11 @@ mod tests {
         );
         assert_eq!(
             turns[0].parts,
-            vec![ReferencePart::Text { text: "still reads".into(), phase: None , id: None}]
+            vec![ReferencePart::Text {
+                text: "still reads".into(),
+                phase: None,
+                id: None
+            }]
         );
         let rendered = serde_json::to_string(&turns).expect("turns serialize");
         assert!(!rendered.contains("torn tail has no newline"));
@@ -3389,11 +3750,19 @@ mod tests {
         assert_eq!(newest.len(), 2);
         assert_eq!(
             newest[0].parts,
-            vec![ReferencePart::Text { text: "prompt 1".into(), phase: None , id: None}]
+            vec![ReferencePart::Text {
+                text: "prompt 1".into(),
+                phase: None,
+                id: None
+            }]
         );
         assert_eq!(
             newest[1].parts,
-            vec![ReferencePart::Text { text: "prompt 2".into(), phase: None , id: None}]
+            vec![ReferencePart::Text {
+                text: "prompt 2".into(),
+                phase: None,
+                id: None
+            }]
         );
         assert_eq!(
             parse_codex_history(ReferenceNativeHistoryKind::Codex, &text)
@@ -3433,7 +3802,11 @@ mod tests {
             ReferenceNativeHistoryKind::Unavailable,
         ] {
             let refused = parse_codex_history(kind, CODEX_NORMAL);
-            assert!(refused.is_err(), "{} must not be answered by the codex family", kind.as_str());
+            assert!(
+                refused.is_err(),
+                "{} must not be answered by the codex family",
+                kind.as_str()
+            );
             assert!(refused.unwrap_err().contains(kind.as_str()));
         }
         assert!(REFERENCE_CODEX_PARSER(ReferenceNativeHistoryKind::Codex, CODEX_NORMAL).is_ok());
@@ -3443,10 +3816,22 @@ mod tests {
     #[test]
     fn no_abandoned_branches_and_no_fabricated_turns_are_ever_produced() {
         // C2: a rollout keeps no entry tree, and every turn this reader returns carries a part.
-        for text in [CODEX_NORMAL, CODEX_PATCH, CODEX_SKILLS, CODEX_IMAGES, CODEX_MALFORMED] {
+        for text in [
+            CODEX_NORMAL,
+            CODEX_PATCH,
+            CODEX_SKILLS,
+            CODEX_IMAGES,
+            CODEX_MALFORMED,
+        ] {
             for turn in parse(text) {
-                assert!(turn.abandoned.is_none(), "codex discloses no abandoned branches");
-                assert!(!turn.parts.is_empty(), "a turn with no parts is dropped, not returned");
+                assert!(
+                    turn.abandoned.is_none(),
+                    "codex discloses no abandoned branches"
+                );
+                assert!(
+                    !turn.parts.is_empty(),
+                    "a turn with no parts is dropped, not returned"
+                );
             }
         }
     }
@@ -3456,9 +3841,18 @@ mod tests {
         // C2: the dedupe window is a real instant comparison for ISO-8601, and exact string
         // equality for anything else — never a wrong "same message" answer.
         assert_eq!(codex_timestamp_millis("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(codex_timestamp_millis("2026-10-06T09:00:01.000Z"), Some(1_791_277_201_000));
-        assert_eq!(codex_timestamp_millis("2026-10-06T09:00:01+00:00"), Some(1_791_277_201_000));
-        assert_eq!(codex_timestamp_millis("2024-01-01T00:00:00Z"), Some(1_704_067_200_000));
+        assert_eq!(
+            codex_timestamp_millis("2026-10-06T09:00:01.000Z"),
+            Some(1_791_277_201_000)
+        );
+        assert_eq!(
+            codex_timestamp_millis("2026-10-06T09:00:01+00:00"),
+            Some(1_791_277_201_000)
+        );
+        assert_eq!(
+            codex_timestamp_millis("2024-01-01T00:00:00Z"),
+            Some(1_704_067_200_000)
+        );
         assert_eq!(
             codex_timestamp_millis("2026-10-06T10:00:01+01:00"),
             codex_timestamp_millis("2026-10-06T09:00:01Z")
@@ -3474,7 +3868,10 @@ mod tests {
             Some("2026-10-06T09:00:01.000Z"),
             Some("2026-10-06T09:00:03.000Z")
         ));
-        assert!(!timestamps_match(Some(""), Some("2026-10-06T09:00:01.000Z")));
+        assert!(!timestamps_match(
+            Some(""),
+            Some("2026-10-06T09:00:01.000Z")
+        ));
     }
 
     #[test]
@@ -3549,15 +3946,35 @@ mod tests {
             "\n",
         );
         let turns = parse_codex_transcript(small);
-        let user = turns.iter().find(|turn| turn.role == ReferenceTurnRole::User).expect("user");
-        assert!(user.meta.as_ref().and_then(|meta| meta.usage.as_ref()).is_none());
-        assert!(user.meta.as_ref().and_then(|meta| meta.model.as_ref()).is_none(), "prose is not a model");
-        let assistant = turns.iter().find(|turn| turn.role == ReferenceTurnRole::Assistant).expect("assistant");
+        let user = turns
+            .iter()
+            .find(|turn| turn.role == ReferenceTurnRole::User)
+            .expect("user");
+        assert!(user
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.usage.as_ref())
+            .is_none());
+        assert!(
+            user.meta
+                .as_ref()
+                .and_then(|meta| meta.model.as_ref())
+                .is_none(),
+            "prose is not a model"
+        );
+        let assistant = turns
+            .iter()
+            .find(|turn| turn.role == ReferenceTurnRole::Assistant)
+            .expect("assistant");
         let meta = assistant.meta.as_ref().expect("turn meta");
         assert_eq!(meta.model.as_deref(), Some("gpt-5.1"));
         assert_eq!(meta.provider, ReferenceNativeHistoryKind::Codex);
         let usage = meta.usage.as_ref().expect("summed usage");
-        assert_eq!(usage.input_tokens, Some(5), "last_token_usage is summed; the cumulative total is not");
+        assert_eq!(
+            usage.input_tokens,
+            Some(5),
+            "last_token_usage is summed; the cumulative total is not"
+        );
         assert_eq!(usage.output_tokens, Some(9));
         assert_eq!(usage.cache_read_tokens, Some(1));
         assert_eq!(usage.cache_write_tokens, Some(7));
@@ -3571,7 +3988,13 @@ mod tests {
         };
         assert_eq!(*status, Some(ReferenceToolStatus::Failed));
         assert!(input.starts_with("*** Begin Patch"));
-        assert!(!assistant.parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
+        assert!(
+            !assistant
+                .parts
+                .iter()
+                .any(|part| matches!(part, ReferencePart::Diff { .. })),
+            "diff parts are retired"
+        );
         let ReferencePart::Tool { status, .. } = assistant
             .parts
             .iter()
@@ -3589,7 +4012,10 @@ mod tests {
         else {
             unreachable!()
         };
-        assert_eq!(*status, None, "an unknown native word is omitted, not failed and not running");
+        assert_eq!(
+            *status, None,
+            "an unknown native word is omitted, not failed and not running"
+        );
 
         let huge = "x".repeat(REFERENCE_NATIVE_DIFF_LIMIT + 4);
         let body = format!("*** Begin Patch\n{huge}\n*** End Patch");
@@ -3598,7 +4024,10 @@ mod tests {
             serde_json::to_string(&body).expect("json")
         );
         let turns = parse_codex_transcript(&line);
-        let assistant = turns.iter().find(|turn| turn.role == ReferenceTurnRole::Assistant).expect("assistant");
+        let assistant = turns
+            .iter()
+            .find(|turn| turn.role == ReferenceTurnRole::Assistant)
+            .expect("assistant");
         let ReferencePart::Tool { input, .. } = assistant
             .parts
             .iter()
@@ -3610,9 +4039,16 @@ mod tests {
         assert_eq!(input, REFERENCE_PATCH_OMITTED);
         assert!(!input.contains(&huge));
         // Diff parts are retired: the edit stays a tool part and no diff part is emitted.
-        assert!(!assistant.parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })));
+        assert!(!assistant
+            .parts
+            .iter()
+            .any(|part| matches!(part, ReferencePart::Diff { .. })));
         assert!(reference_native_tool_status("nope").is_none());
-        assert!(reference_native_patch_body("Bash", &serde_json::json!({"old_string":"a","new_string":"b"})).is_none());
+        assert!(reference_native_patch_body(
+            "Bash",
+            &serde_json::json!({"old_string":"a","new_string":"b"})
+        )
+        .is_none());
     }
 
     fn codex_call(status: &str) -> String {
@@ -3654,7 +4090,10 @@ mod tests {
             "\n",
         );
         let turns = parse_codex_transcript(&format!("{}{later}", codex_call("running")));
-        assert_eq!(codex_tool_status(&turns), Some(ReferenceToolStatus::Unverifiable));
+        assert_eq!(
+            codex_tool_status(&turns),
+            Some(ReferenceToolStatus::Unverifiable)
+        );
     }
 
     #[test]
@@ -3666,9 +4105,15 @@ mod tests {
             "a stored tail is not running until a live owning read verifies it"
         );
         reference_finalize_work_status(&mut turns, true);
-        assert_eq!(codex_tool_status(&turns), Some(ReferenceToolStatus::Running));
+        assert_eq!(
+            codex_tool_status(&turns),
+            Some(ReferenceToolStatus::Running)
+        );
         reference_finalize_work_status(&mut turns, false);
-        assert_eq!(codex_tool_status(&turns), Some(ReferenceToolStatus::Unverifiable));
+        assert_eq!(
+            codex_tool_status(&turns),
+            Some(ReferenceToolStatus::Unverifiable)
+        );
     }
 
     #[test]
@@ -3682,8 +4127,14 @@ mod tests {
     #[test]
     fn codex_recorded_cancel_stays_cancelled() {
         let mut turns = parse_codex_transcript(&codex_call("cancelled"));
-        assert_eq!(codex_tool_status(&turns), Some(ReferenceToolStatus::Cancelled));
+        assert_eq!(
+            codex_tool_status(&turns),
+            Some(ReferenceToolStatus::Cancelled)
+        );
         reference_finalize_work_status(&mut turns, true);
-        assert_eq!(codex_tool_status(&turns), Some(ReferenceToolStatus::Cancelled));
+        assert_eq!(
+            codex_tool_status(&turns),
+            Some(ReferenceToolStatus::Cancelled)
+        );
     }
 }

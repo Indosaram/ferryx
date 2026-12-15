@@ -1,7 +1,7 @@
 use crate::{
     codec::{checked_bytes, push_i32, push_u16, push_u32, usize_to_u16, Decoder},
-    Capabilities, ClipboardImageChunk, ClipboardTextChunk, CodecError, GuestPermissions, HostStatus,
-    PairingTrustGrant, PairingTrustRequest, RttProbe, SecureAttentionRequest,
+    Capabilities, ClipboardImageChunk, ClipboardTextChunk, CodecError, GuestPermissions,
+    HostStatus, PairingTrustGrant, PairingTrustRequest, RttProbe, SecureAttentionRequest,
     SecureAttentionResponse, SessionEnded, UnicodeText, WireCodec,
 };
 
@@ -1329,9 +1329,9 @@ impl WireCodec for ControlMessage {
             ControlMessageType::DirectPathSwitch => Ok(Self::DirectPathSwitch(
                 crate::DirectPathSwitch::decode(body)?,
             )),
-            ControlMessageType::ClipboardTextChunk => Ok(Self::ClipboardTextChunk(
-                ClipboardTextChunk::decode(body)?,
-            )),
+            ControlMessageType::ClipboardTextChunk => {
+                Ok(Self::ClipboardTextChunk(ClipboardTextChunk::decode(body)?))
+            }
             ControlMessageType::UnicodeText => Ok(Self::UnicodeText(UnicodeText::decode(body)?)),
         }
     }
@@ -1721,7 +1721,14 @@ mod tests {
                 custom_allowed: true,
                 changed: true,
                 current: mode,
-                modes: vec![mode, DisplayMode { width: 1920, height: 1080, ..mode }],
+                modes: vec![
+                    mode,
+                    DisplayMode {
+                        width: 1920,
+                        height: 1080,
+                        ..mode
+                    },
+                ],
             }),
             ControlMessage::DisplayModeRequest(DisplayModeRequest {
                 request_id: 9,
@@ -1751,7 +1758,10 @@ mod tests {
             current: mode,
             modes: vec![mode; MAX_DISPLAY_MODES + 1],
         };
-        assert!(matches!(too_many.encode(), Err(CodecError::LengthLimit { .. })));
+        assert!(matches!(
+            too_many.encode(),
+            Err(CodecError::LengthLimit { .. })
+        ));
 
         let mut bad_flags = ControlMessage::DisplayModeList(DisplayModeList {
             modes: vec![],

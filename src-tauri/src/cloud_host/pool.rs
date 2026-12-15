@@ -31,13 +31,17 @@ impl PoolRegistry {
         if let Ok(explicit) = std::env::var(POOL_DIR_ENV) {
             let trimmed = explicit.trim();
             if !trimmed.is_empty() {
-                return Ok(Self { root: PathBuf::from(trimmed) });
+                return Ok(Self {
+                    root: PathBuf::from(trimmed),
+                });
             }
         }
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .ok_or_else(|| "cannot resolve $HOME for cloud pool leases".to_string())?;
-        Ok(Self { root: PathBuf::from(home).join(STATE_DIR).join(POOL_LEASES_DIR) })
+        Ok(Self {
+            root: PathBuf::from(home).join(STATE_DIR).join(POOL_LEASES_DIR),
+        })
     }
 
     pub fn at(root: impl Into<PathBuf>) -> Self {
@@ -194,7 +198,9 @@ impl PoolRegistry {
         let bytes = serde_json::to_vec_pretty(&lease)
             .map_err(|error| format!("cannot encode lease: {error}"))?;
         let final_path = self.lease_path(machine);
-        let tmp_path = self.root.join(format!(".{machine}.lease.tmp.{}", std::process::id()));
+        let tmp_path = self
+            .root
+            .join(format!(".{machine}.lease.tmp.{}", std::process::id()));
         write_private_bytes(&tmp_path, &bytes)?;
         std::fs::rename(&tmp_path, &final_path).map_err(|error| {
             let _ = std::fs::remove_file(&tmp_path);
@@ -314,18 +320,30 @@ mod tests {
         let candidates = vec!["box-a".to_string(), "box-b".to_string()];
         let pid = std::process::id();
 
-        let l1 = pool.claim_first_free(&candidates, pid, Some("st_1")).unwrap().unwrap();
+        let l1 = pool
+            .claim_first_free(&candidates, pid, Some("st_1"))
+            .unwrap()
+            .unwrap();
         assert_eq!(l1.machine, "box-a");
 
-        let l2 = pool.claim_first_free(&candidates, pid, Some("st_2")).unwrap().unwrap();
+        let l2 = pool
+            .claim_first_free(&candidates, pid, Some("st_2"))
+            .unwrap()
+            .unwrap();
         assert_eq!(l2.machine, "box-b");
 
-        assert!(pool.claim_first_free(&candidates, pid, Some("st_3")).unwrap().is_none());
+        assert!(pool
+            .claim_first_free(&candidates, pid, Some("st_3"))
+            .unwrap()
+            .is_none());
 
         assert!(pool.release("box-a", Some("wrong-id"), false).is_err());
         assert!(pool.release("box-a", Some(&l1.lease_id), false).unwrap());
 
-        let l3 = pool.claim_first_free(&candidates, pid, Some("st_3")).unwrap().unwrap();
+        let l3 = pool
+            .claim_first_free(&candidates, pid, Some("st_3"))
+            .unwrap()
+            .unwrap();
         assert_eq!(l3.machine, "box-a");
     }
 
@@ -334,10 +352,16 @@ mod tests {
     fn dead_owner_lease_is_automatically_reaped() {
         let dir = tempfile::tempdir().unwrap();
         let pool = PoolRegistry::at(dir.path());
-        let _ = pool.claim_machine("box-dead", 999_999, Some("st_dead")).unwrap();
+        let _ = pool
+            .claim_machine("box-dead", 999_999, Some("st_dead"))
+            .unwrap();
 
         let reused = pool
-            .claim_first_free(&["box-dead".to_string()], std::process::id(), Some("st_new"))
+            .claim_first_free(
+                &["box-dead".to_string()],
+                std::process::id(),
+                Some("st_new"),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(reused.machine, "box-dead");

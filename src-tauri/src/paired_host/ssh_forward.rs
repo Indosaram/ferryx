@@ -144,7 +144,10 @@ pub fn normalize_machine_token(raw: &str) -> String {
 
 fn origin_host_and_port(origin: &str) -> Option<(String, Option<u16>)> {
     let url = reqwest::Url::parse(origin).ok()?;
-    let host = url.host_str()?.trim_matches(['[', ']']).to_ascii_lowercase();
+    let host = url
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
     Some((host, url.port()))
 }
 
@@ -363,7 +366,8 @@ async fn pump_stdio_forward(mut tcp: tokio::net::TcpStream, host: SshHost, remot
     let Ok(mut child) = cmd.spawn() else {
         return;
     };
-    let (Some(mut child_in), Some(mut child_out)) = (child.stdin.take(), child.stdout.take()) else {
+    let (Some(mut child_in), Some(mut child_out)) = (child.stdin.take(), child.stdout.take())
+    else {
         let _ = child.kill().await;
         return;
     };
@@ -409,9 +413,7 @@ pub async fn ensure_forward_origin(host: &SshHost, remote_port: u16) -> Option<S
         task.abort();
         return Some(existing.origin.clone());
     }
-    state
-        .origin_to_ssh
-        .insert(origin.clone(), host.id.clone());
+    state.origin_to_ssh.insert(origin.clone(), host.id.clone());
     state.forwards.insert(
         key,
         ForwardHandle {
@@ -465,7 +467,9 @@ pub async fn candidates_for_paired(
 }
 
 #[cfg(test)]
-pub(crate) async fn spawn_test_forward<C, F, Fut>(connector: F) -> (String, tokio::task::AbortHandle)
+pub(crate) async fn spawn_test_forward<C, F, Fut>(
+    connector: F,
+) -> (String, tokio::task::AbortHandle)
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: Fn() -> Fut + Send + Sync + 'static,

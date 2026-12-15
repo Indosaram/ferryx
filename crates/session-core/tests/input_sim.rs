@@ -11,26 +11,92 @@ const AUTHORS: usize = 2;
 
 #[derive(Debug, Clone)]
 enum ToHost {
-    Acquire { id: u64, s: usize },
-    Release { id: u64, s: usize, epoch: u64 },
-    Reclaim { id: u64, s: usize, epoch: u64 },
-    Write { attempt: u64, s: usize, epoch: u64, start: u64, bytes: Vec<u8> },
-    Get { id: u64, s: usize, epoch: u64 },
+    Acquire {
+        id: u64,
+        s: usize,
+    },
+    Release {
+        id: u64,
+        s: usize,
+        epoch: u64,
+    },
+    Reclaim {
+        id: u64,
+        s: usize,
+        epoch: u64,
+    },
+    Write {
+        attempt: u64,
+        s: usize,
+        epoch: u64,
+        start: u64,
+        bytes: Vec<u8>,
+    },
+    Get {
+        id: u64,
+        s: usize,
+        epoch: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
 enum ToClient {
-    Granted { id: u64, s: usize, epoch: u64 },
-    Released { id: u64 },
-    Ack { attempt: Option<u64>, s: usize, epoch: u64, accepted: u64, committed: u64 },
-    Retry { attempt: u64, s: usize, epoch: u64, gap: Option<u64> },
-    Lost { s: usize, epoch: u64, other: u64 },
-    Reclaimed { id: u64, ok: bool, current: u64, accepted: u64, committed: u64, finals: Option<(u64, u64, u64)> },
-    ReclaimUnknown { id: u64 },
-    Epoch { id: u64, s: usize, epoch: u64, fa: u64, cm: u64, pd: u64, fenced: bool },
-    EpochUnknown { s: usize, epoch: u64 },
-    Failed { id: u64 },
-    Vacated { s: usize },
+    Granted {
+        id: u64,
+        s: usize,
+        epoch: u64,
+    },
+    Released {
+        id: u64,
+    },
+    Ack {
+        attempt: Option<u64>,
+        s: usize,
+        epoch: u64,
+        accepted: u64,
+        committed: u64,
+    },
+    Retry {
+        attempt: u64,
+        s: usize,
+        epoch: u64,
+        gap: Option<u64>,
+    },
+    Lost {
+        s: usize,
+        epoch: u64,
+        other: u64,
+    },
+    Reclaimed {
+        id: u64,
+        ok: bool,
+        current: u64,
+        accepted: u64,
+        committed: u64,
+        finals: Option<(u64, u64, u64)>,
+    },
+    ReclaimUnknown {
+        id: u64,
+    },
+    Epoch {
+        id: u64,
+        s: usize,
+        epoch: u64,
+        fa: u64,
+        cm: u64,
+        pd: u64,
+        fenced: bool,
+    },
+    EpochUnknown {
+        s: usize,
+        epoch: u64,
+    },
+    Failed {
+        id: u64,
+    },
+    Vacated {
+        s: usize,
+    },
 }
 
 struct Sim {
@@ -71,13 +137,50 @@ impl Sim {
     fn flush(&mut self, i: usize) {
         for o in self.authors[i].take_out() {
             let m = match o {
-                AOut::Acquire { id, session } => ToHost::Acquire { id, s: session as usize },
-                AOut::Release { id, session, epoch } => ToHost::Release { id, s: session as usize, epoch },
-                AOut::Reclaim { id, session, epoch } => ToHost::Reclaim { id, s: session as usize, epoch },
-                AOut::Write { attempt, session, epoch, start, bytes } => ToHost::Write { attempt, s: session as usize, epoch, start, bytes },
-                AOut::GetEpochState { id, session, epoch } => ToHost::Get { id, s: session as usize, epoch },
-                AOut::Classified { session, bytes, statuses, .. } => {
-                    self.statuses[i].extend(bytes.into_iter().zip(statuses).map(|(b, st)| (session as usize, b, st)));
+                AOut::Acquire { id, session } => ToHost::Acquire {
+                    id,
+                    s: session as usize,
+                },
+                AOut::Release { id, session, epoch } => ToHost::Release {
+                    id,
+                    s: session as usize,
+                    epoch,
+                },
+                AOut::Reclaim { id, session, epoch } => ToHost::Reclaim {
+                    id,
+                    s: session as usize,
+                    epoch,
+                },
+                AOut::Write {
+                    attempt,
+                    session,
+                    epoch,
+                    start,
+                    bytes,
+                } => ToHost::Write {
+                    attempt,
+                    s: session as usize,
+                    epoch,
+                    start,
+                    bytes,
+                },
+                AOut::GetEpochState { id, session, epoch } => ToHost::Get {
+                    id,
+                    s: session as usize,
+                    epoch,
+                },
+                AOut::Classified {
+                    session,
+                    bytes,
+                    statuses,
+                    ..
+                } => {
+                    self.statuses[i].extend(
+                        bytes
+                            .into_iter()
+                            .zip(statuses)
+                            .map(|(b, st)| (session as usize, b, st)),
+                    );
                     continue;
                 }
             };
@@ -104,7 +207,9 @@ impl Sim {
     fn host_handle(&mut self, i: usize, m: ToHost, fail: bool) {
         let who = holder(i);
         let lease_request = match &m {
-            ToHost::Acquire { id, s } | ToHost::Reclaim { id, s, .. } | ToHost::Release { id, s, .. } => Some((*id, *s)),
+            ToHost::Acquire { id, s }
+            | ToHost::Reclaim { id, s, .. }
+            | ToHost::Release { id, s, .. } => Some((*id, *s)),
             _ => None,
         };
         if let Some((id, s)) = lease_request {
@@ -113,7 +218,11 @@ impl Sim {
             }
         }
         if fail {
-            if let ToHost::Acquire { id, .. } | ToHost::Reclaim { id, .. } | ToHost::Get { id, .. } | ToHost::Release { id, .. } = m {
+            if let ToHost::Acquire { id, .. }
+            | ToHost::Reclaim { id, .. }
+            | ToHost::Get { id, .. }
+            | ToHost::Release { id, .. } = m
+            {
                 return self.reply(i, ToClient::Failed { id });
             }
         }
@@ -121,9 +230,23 @@ impl Sim {
             ToHost::Acquire { id, s } => match self.hosts[s].acquire(who) {
                 Ok(g) => {
                     if let Some(r) = g.revoked {
-                        self.event(holder_index(r.holder), ToClient::Lost { s, epoch: r.revoked_epoch, other: r.new_epoch });
+                        self.event(
+                            holder_index(r.holder),
+                            ToClient::Lost {
+                                s,
+                                epoch: r.revoked_epoch,
+                                other: r.new_epoch,
+                            },
+                        );
                     }
-                    self.reply(i, ToClient::Granted { id, s, epoch: g.epoch });
+                    self.reply(
+                        i,
+                        ToClient::Granted {
+                            id,
+                            s,
+                            epoch: g.epoch,
+                        },
+                    );
                 }
                 Err(_) => self.reply(i, ToClient::Failed { id }),
             },
@@ -134,17 +257,78 @@ impl Sim {
             }
             ToHost::Reclaim { id, s, epoch } => match self.hosts[s].reclaim(who, epoch) {
                 Err(()) => self.reply(i, ToClient::ReclaimUnknown { id }),
-                Ok(Ok((a, c))) => self.reply(i, ToClient::Reclaimed { id, ok: true, current: epoch, accepted: a, committed: c, finals: None }),
-                Ok(Err((cur, fa, cm, pd))) => self.reply(i, ToClient::Reclaimed { id, ok: false, current: cur, accepted: 0, committed: 0, finals: Some((fa, cm, pd)) }),
+                Ok(Ok((a, c))) => self.reply(
+                    i,
+                    ToClient::Reclaimed {
+                        id,
+                        ok: true,
+                        current: epoch,
+                        accepted: a,
+                        committed: c,
+                        finals: None,
+                    },
+                ),
+                Ok(Err((cur, fa, cm, pd))) => self.reply(
+                    i,
+                    ToClient::Reclaimed {
+                        id,
+                        ok: false,
+                        current: cur,
+                        accepted: 0,
+                        committed: 0,
+                        finals: Some((fa, cm, pd)),
+                    },
+                ),
             },
-            ToHost::Write { attempt, s, epoch, start, bytes } => {
+            ToHost::Write {
+                attempt,
+                s,
+                epoch,
+                start,
+                bytes,
+            } => {
                 let crc = fxsh::input_crc32c(&bytes);
                 match self.hosts[s].write(who, epoch, start, &bytes, crc) {
-                    Ok(a) => self.reply(i, ToClient::Ack { attempt: Some(attempt), s, epoch, accepted: a.accepted, committed: a.committed }),
-                    Err((WriteError::StaleLease { current_epoch, .. }, _)) => self.reply(i, ToClient::Lost { s, epoch, other: current_epoch }),
-                    Err((WriteError::Gap { accepted }, _)) => self.reply(i, ToClient::Retry { attempt, s, epoch, gap: Some(accepted) }),
-                    Err((WriteError::Backpressure { .. }, _)) => self.reply(i, ToClient::Retry { attempt, s, epoch, gap: None }),
-                    Err((WriteError::Diverged { .. } | WriteError::Unverifiable { .. }, revoke)) => {
+                    Ok(a) => self.reply(
+                        i,
+                        ToClient::Ack {
+                            attempt: Some(attempt),
+                            s,
+                            epoch,
+                            accepted: a.accepted,
+                            committed: a.committed,
+                        },
+                    ),
+                    Err((WriteError::StaleLease { current_epoch, .. }, _)) => self.reply(
+                        i,
+                        ToClient::Lost {
+                            s,
+                            epoch,
+                            other: current_epoch,
+                        },
+                    ),
+                    Err((WriteError::Gap { accepted }, _)) => self.reply(
+                        i,
+                        ToClient::Retry {
+                            attempt,
+                            s,
+                            epoch,
+                            gap: Some(accepted),
+                        },
+                    ),
+                    Err((WriteError::Backpressure { .. }, _)) => self.reply(
+                        i,
+                        ToClient::Retry {
+                            attempt,
+                            s,
+                            epoch,
+                            gap: None,
+                        },
+                    ),
+                    Err((
+                        WriteError::Diverged { .. } | WriteError::Unverifiable { .. },
+                        revoke,
+                    )) => {
                         if let Some((_, vacated)) = revoke {
                             self.vacate(s, vacated);
                         }
@@ -154,7 +338,18 @@ impl Sim {
                 }
             }
             ToHost::Get { id, s, epoch } => match self.hosts[s].epoch_state(epoch) {
-                Some((fa, cm, pd, fenced)) => self.reply(i, ToClient::Epoch { id, s, epoch, fa, cm, pd, fenced }),
+                Some((fa, cm, pd, fenced)) => self.reply(
+                    i,
+                    ToClient::Epoch {
+                        id,
+                        s,
+                        epoch,
+                        fa,
+                        cm,
+                        pd,
+                        fenced,
+                    },
+                ),
                 None => self.reply(i, ToClient::EpochUnknown { s, epoch }),
             },
         }
@@ -165,12 +360,38 @@ impl Sim {
         match m {
             ToClient::Granted { id, s, epoch } => a.on_granted(id, s as u64, epoch),
             ToClient::Released { id } => a.on_released(id),
-            ToClient::Ack { attempt, s, epoch, accepted, committed } => a.on_input_ack(attempt, s as u64, epoch, accepted, committed),
-            ToClient::Retry { attempt, s, epoch, gap } => a.on_write_retryable(attempt, s as u64, epoch, gap),
+            ToClient::Ack {
+                attempt,
+                s,
+                epoch,
+                accepted,
+                committed,
+            } => a.on_input_ack(attempt, s as u64, epoch, accepted, committed),
+            ToClient::Retry {
+                attempt,
+                s,
+                epoch,
+                gap,
+            } => a.on_write_retryable(attempt, s as u64, epoch, gap),
             ToClient::Lost { s, epoch, other } => a.on_lease_lost(s as u64, epoch, other),
-            ToClient::Reclaimed { id, ok, current, accepted, committed, finals } => a.on_reclaim_result(id, ok, current, accepted, committed, finals),
+            ToClient::Reclaimed {
+                id,
+                ok,
+                current,
+                accepted,
+                committed,
+                finals,
+            } => a.on_reclaim_result(id, ok, current, accepted, committed, finals),
             ToClient::ReclaimUnknown { id } => a.on_reclaim_epoch_unknown(id),
-            ToClient::Epoch { id, s, epoch, fa, cm, pd, fenced } => a.on_epoch_state(id, s as u64, epoch, fa, cm, pd, fenced),
+            ToClient::Epoch {
+                id,
+                s,
+                epoch,
+                fa,
+                cm,
+                pd,
+                fenced,
+            } => a.on_epoch_state(id, s as u64, epoch, fa, cm, pd, fenced),
             ToClient::EpochUnknown { s, epoch } => a.on_epoch_unknown(s as u64, epoch),
             ToClient::Failed { id } => a.on_request_failed(id),
             ToClient::Vacated { s } => a.on_vacated(s as u64),
@@ -183,7 +404,11 @@ impl Sim {
             let e = &self.net[k];
             (e.0, e.1, e.2.is_ok())
         };
-        let head = self.net.iter().position(|e| e.0 == pi && e.1 == pc && e.2.is_ok() == to_host).unwrap();
+        let head = self
+            .net
+            .iter()
+            .position(|e| e.0 == pi && e.1 == pc && e.2.is_ok() == to_host)
+            .unwrap();
         let (i, c, m) = self.net.remove(head);
         let dead = c != self.conn[i];
         match m {
@@ -198,11 +423,22 @@ impl Sim {
     }
 
     fn write_some(&mut self, s: usize, n: usize) {
-        let Some(head) = self.hosts[s].head() else { return };
+        let Some(head) = self.hosts[s].head() else {
+            return;
+        };
         let take = n.min(head.len());
         self.taps[s].extend_from_slice(&head[..take]);
         if let Some(ack) = self.hosts[s].on_written(take) {
-            self.event(holder_index(ack.holder), ToClient::Ack { attempt: None, s, epoch: ack.epoch, accepted: ack.accepted, committed: ack.committed });
+            self.event(
+                holder_index(ack.holder),
+                ToClient::Ack {
+                    attempt: None,
+                    s,
+                    epoch: ack.epoch,
+                    accepted: ack.accepted,
+                    committed: ack.committed,
+                },
+            );
         }
     }
 
@@ -305,12 +541,30 @@ fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
     for (sess, tap) in s.taps.iter().enumerate() {
         for b in tap {
             let (i, n) = ((*b >> 7) as usize, (*b & 0x7f) as usize);
-            prop_assert!(seen.insert((i, n)), "byte {n} of author {i} written twice (session {sess})");
-            prop_assert_eq!(s.typed_for[i][n], sess, "author {} byte {} typed for session {} but written to {}", i, n, s.typed_for[i][n], sess);
+            prop_assert!(
+                seen.insert((i, n)),
+                "byte {n} of author {i} written twice (session {sess})"
+            );
+            prop_assert_eq!(
+                s.typed_for[i][n],
+                sess,
+                "author {} byte {} typed for session {} but written to {}",
+                i,
+                n,
+                s.typed_for[i][n],
+                sess
+            );
         }
         for i in 0..AUTHORS {
-            let order: Vec<usize> = tap.iter().filter(|b| (**b >> 7) as usize == i).map(|b| (*b & 0x7f) as usize).collect();
-            prop_assert!(order.windows(2).all(|w| w[0] < w[1]), "author {i} bytes out of order in session {sess}: {order:?}");
+            let order: Vec<usize> = tap
+                .iter()
+                .filter(|b| (**b >> 7) as usize == i)
+                .map(|b| (*b & 0x7f) as usize)
+                .collect();
+            prop_assert!(
+                order.windows(2).all(|w| w[0] < w[1]),
+                "author {i} bytes out of order in session {sess}: {order:?}"
+            );
         }
     }
     for i in 0..AUTHORS {
@@ -320,28 +574,64 @@ fn run(steps: Vec<Step>) -> Result<(), TestCaseError> {
             classified.insert(n);
             let on_own_tap = s.taps[*sess].contains(b);
             match st {
-                Status::Written | Status::AcceptedPendingWrite => prop_assert!(on_own_tap, "author {i} byte {n} marked {st:?} but not written to session {sess}"),
-                Status::NotDelivered => prop_assert!(!seen.contains(&(i, n)), "author {i} byte {n} marked NotDelivered but written"),
+                Status::Written | Status::AcceptedPendingWrite => prop_assert!(
+                    on_own_tap,
+                    "author {i} byte {n} marked {st:?} but not written to session {sess}"
+                ),
+                Status::NotDelivered => prop_assert!(
+                    !seen.contains(&(i, n)),
+                    "author {i} byte {n} marked NotDelivered but written"
+                ),
                 Status::AcceptedThenDropped | Status::OutcomeUnknown => {}
             }
         }
         let still_held = s.authors[i].unassigned_len() + s.authors[i].unaccepted_len() as usize;
         for n in 0..s.typed[i].saturating_sub(still_held) {
-            prop_assert!(seen.contains(&(i, n)) || classified.contains(&n), "author {i} byte {n} lost without classification");
+            prop_assert!(
+                seen.contains(&(i, n)) || classified.contains(&n),
+                "author {i} byte {n} lost without classification"
+            );
         }
         let a = &s.authors[i];
-        prop_assert!(a.finalizing_epochs().is_empty(), "author {i} finalizing stuck: {:?}", a.finalizing_epochs());
-        prop_assert!(a.disowned.is_empty() && a.pending.is_none(), "author {i} not settled: disowned={:?} pending={:?}", a.disowned, a.pending);
+        prop_assert!(
+            a.finalizing_epochs().is_empty(),
+            "author {i} finalizing stuck: {:?}",
+            a.finalizing_epochs()
+        );
+        prop_assert!(
+            a.disowned.is_empty() && a.pending.is_none(),
+            "author {i} not settled: disowned={:?} pending={:?}",
+            a.disowned,
+            a.pending
+        );
     }
     let a0 = &s.authors[0];
-    prop_assert_eq!(a0.unassigned_len(), 0, "focused author left unassigned bytes");
-    prop_assert_eq!(a0.unaccepted_len(), 0, "focused author left unaccepted bytes");
-    prop_assert!(s.authors[1].current().is_none(), "unfocused author still holds a lease");
-    let (b0, e0) = a0.current().ok_or_else(|| TestCaseError::fail("focused typing author holds no lease"))?;
+    prop_assert_eq!(
+        a0.unassigned_len(),
+        0,
+        "focused author left unassigned bytes"
+    );
+    prop_assert_eq!(
+        a0.unaccepted_len(),
+        0,
+        "focused author left unaccepted bytes"
+    );
+    prop_assert!(
+        s.authors[1].current().is_none(),
+        "unfocused author still holds a lease"
+    );
+    let (b0, e0) = a0
+        .current()
+        .ok_or_else(|| TestCaseError::fail("focused typing author holds no lease"))?;
     for sess in 0..SESSIONS {
         let host = &s.hosts[sess];
         if sess as u64 == b0 {
-            prop_assert_eq!((host.holder(), host.current_epoch()), (Some(holder(0)), e0), "session {} lease not with the focused author", sess);
+            prop_assert_eq!(
+                (host.holder(), host.current_epoch()),
+                (Some(holder(0)), e0),
+                "session {} lease not with the focused author",
+                sess
+            );
         } else {
             prop_assert_eq!(host.holder(), None, "session {} has an orphan holder", sess);
         }

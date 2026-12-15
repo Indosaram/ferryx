@@ -215,7 +215,13 @@ pub struct AgentEvent {
 impl AgentEvent {
     /// A state-only typed event (no prompt/approval).
     pub fn state(sequence: u64, state: AgentState, source: StateSource, snapshot: bool) -> Self {
-        Self { sequence, state, source, snapshot, prompt_id: None }
+        Self {
+            sequence,
+            state,
+            source,
+            snapshot,
+            prompt_id: None,
+        }
     }
 
     /// A typed approval/prompt event with its prompt id.
@@ -260,7 +266,13 @@ impl EventSupervision {
         last_sequence: Option<u64>,
         typed_prompt: HashSet<String>,
     ) -> Self {
-        Self { state, source, last_sequence, gap: false, typed_prompt }
+        Self {
+            state,
+            source,
+            last_sequence,
+            gap: false,
+            typed_prompt,
+        }
     }
 
     /// The state a supervisor may act on: a gap or an untyped source is always Unknown.
@@ -363,7 +375,11 @@ pub struct Ceilings {
 
 impl Default for Ceilings {
     fn default() -> Self {
-        Self { wall_minutes: Some(DEFAULT_WALL_MINUTES), tokens: None, cost_micros: None }
+        Self {
+            wall_minutes: Some(DEFAULT_WALL_MINUTES),
+            tokens: None,
+            cost_micros: None,
+        }
     }
 }
 
@@ -411,7 +427,14 @@ pub enum Due {
 
 /// What is due for a lane at `now`. Pure: no IO, no clock. A quota-blocked lane gets no
 /// reminder, stall alert or ceiling action; the single lead notice is emitted by the guard.
-pub fn decide(s: &Snapshot, backend: Backend, state: AgentState, totals: &Totals, now: i64, quota_blocked: bool) -> Vec<Due> {
+pub fn decide(
+    s: &Snapshot,
+    backend: Backend,
+    state: AgentState,
+    totals: &Totals,
+    now: i64,
+    quota_blocked: bool,
+) -> Vec<Due> {
     if !backend.active() || quota_blocked {
         return Vec::new();
     }
@@ -423,7 +446,9 @@ pub fn decide(s: &Snapshot, backend: Backend, state: AgentState, totals: &Totals
     let quiet = now.saturating_sub(s.last_progress_at_ms);
     let waiting = s.waiting_on_owner || state == AgentState::AwaitingOwner;
     let mut due = Vec::new();
-    let next = usize::try_from(s.reminders_sent).ok().and_then(|sent| REMINDER_MINUTES.get(sent));
+    let next = usize::try_from(s.reminders_sent)
+        .ok()
+        .and_then(|sent| REMINDER_MINUTES.get(sent));
     if let Some(&minutes) = next {
         if state == AgentState::Idle && !waiting && quiet >= minutes * MINUTE_MS {
             due.push(Due::Remind(minutes));
@@ -439,7 +464,13 @@ pub fn decide(s: &Snapshot, backend: Backend, state: AgentState, totals: &Totals
 /// run has had no new evidence for as long, and the worktree fingerprint has not changed for as
 /// long. Pure. An unknown busy time or fingerprint is never stuck, and the lead hears it once per
 /// quiet stretch.
-pub fn stuck(s: &Snapshot, backend: Backend, state: AgentState, working_since_ms: Option<i64>, now: i64) -> bool {
+pub fn stuck(
+    s: &Snapshot,
+    backend: Backend,
+    state: AgentState,
+    working_since_ms: Option<i64>,
+    now: i64,
+) -> bool {
     let window = STUCK_MINUTES * MINUTE_MS;
     backend.active()
         && !s.stuck_alerted
@@ -447,12 +478,17 @@ pub fn stuck(s: &Snapshot, backend: Backend, state: AgentState, working_since_ms
         && state == AgentState::Working
         && working_since_ms.is_some_and(|since| now.saturating_sub(since) >= window)
         && now.saturating_sub(s.last_progress_at_ms) >= window
-        && s.fingerprint_at_ms.is_some_and(|at| now.saturating_sub(at) >= window)
+        && s.fingerprint_at_ms
+            .is_some_and(|at| now.saturating_sub(at) >= window)
 }
 
 fn ceiling_hit(s: &Snapshot, totals: &Totals, now: i64) -> Option<String> {
     let used_ms = now.saturating_sub(s.run_started_at_ms);
-    if let Some(wall) = s.ceilings.wall_minutes.filter(|wall| used_ms >= wall * MINUTE_MS) {
+    if let Some(wall) = s
+        .ceilings
+        .wall_minutes
+        .filter(|wall| used_ms >= wall * MINUTE_MS)
+    {
         return Some(format!("wall ceiling of {wall} minutes reached"));
     }
     if let (Some(limit), Total::Known(used)) = (s.ceilings.tokens, totals.tokens) {
@@ -462,7 +498,9 @@ fn ceiling_hit(s: &Snapshot, totals: &Totals, now: i64) -> Option<String> {
     }
     if let (Some(limit), Total::Known(used)) = (s.ceilings.cost_micros, totals.cost_micros) {
         if used >= limit {
-            return Some(format!("cost ceiling of {limit} micro-USD reached ({used} used)"));
+            return Some(format!(
+                "cost ceiling of {limit} micro-USD reached ({used} used)"
+            ));
         }
     }
     None
@@ -475,7 +513,10 @@ pub fn deadline(s: &Snapshot, backend: Backend, now: i64) -> Option<i64> {
         return None;
     }
     let mut at = Vec::with_capacity(3);
-    if let Some(&minutes) = usize::try_from(s.reminders_sent).ok().and_then(|sent| REMINDER_MINUTES.get(sent)) {
+    if let Some(&minutes) = usize::try_from(s.reminders_sent)
+        .ok()
+        .and_then(|sent| REMINDER_MINUTES.get(sent))
+    {
         at.push(s.last_progress_at_ms + minutes * MINUTE_MS);
     }
     if !s.stall_alerted {
@@ -541,7 +582,10 @@ fn view(limit: Option<i64>, total: Total) -> CeilingView {
 pub fn status_of(row: &Row, totals: &Totals, now: i64) -> OversightStatus {
     let backend = row.backend;
     let (mode, mut note) = if backend.active() {
-        ("active", "reminders, stall alert, stuck alert and ceiling hold apply".to_owned())
+        (
+            "active",
+            "reminders, stall alert, stuck alert and ceiling hold apply".to_owned(),
+        )
     } else {
         ("observe_only", format!(
             "observe-only: backend {} has no typed agent events, confirmed idle/working state and hold; no reminders, alerts or holds",
@@ -572,7 +616,10 @@ pub fn status_of(row: &Row, totals: &Totals, now: i64) -> OversightStatus {
         last_progress_at_ms: row.snapshot.last_progress_at_ms,
         reminders_sent: row.snapshot.reminders_sent,
         deadline_at_ms: row.deadline_at_ms,
-        wall: view(row.snapshot.ceilings.wall_minutes, Total::Known(used_minutes)),
+        wall: view(
+            row.snapshot.ceilings.wall_minutes,
+            Total::Known(used_minutes),
+        ),
         tokens: view(row.snapshot.ceilings.tokens, totals.tokens),
         cost_micros: view(row.snapshot.ceilings.cost_micros, totals.cost_micros),
     }

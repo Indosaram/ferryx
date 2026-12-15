@@ -202,15 +202,8 @@ pub async fn mirror_hub_delivery(
     if trimmed.is_empty() {
         return Ok(false);
     }
-    let mut key = find_session_by_origin(
-        pool,
-        platform,
-        posted_channel,
-        thread_id,
-        user_id,
-        None,
-    )
-    .await?;
+    let mut key =
+        find_session_by_origin(pool, platform, posted_channel, thread_id, user_id, None).await?;
     // When a Slack DM was addressed by user ID (`U...`) before Slack resolved it to `D...`,
     // fall back to the owner's most recent DM session (`channel_id LIKE 'D%'`).
     if key.is_none()
@@ -295,7 +288,10 @@ pub async fn peek_pending_cron_briefings(
     let mut selected: Vec<(String, String)> = Vec::new();
     let mut truncated = false;
     for (id, content, created_at, source) in rows.iter().rev() {
-        let job = source.strip_prefix("cron:").or_else(|| source.strip_prefix("hub:")).unwrap_or(source);
+        let job = source
+            .strip_prefix("cron:")
+            .or_else(|| source.strip_prefix("hub:"))
+            .unwrap_or(source);
         let mut entry = format!("--- {created_at} ({job})\n{}\n", content.trim());
         let mut len = entry.chars().count();
         if selected.is_empty() && used + len > MAX_BRIEFING_CHARS {
@@ -476,45 +472,88 @@ mod tests {
         .await
         .unwrap();
 
-        let notice = "camping-blog-daily-publish-v1: 실행이 실패했지만 원인을 자동으로 확인하지 못했습니다";
-        assert!(
-            mirror_hub_delivery(&pool, "slack", "D0C9HNVUK5M", None, Some("U04M1JNJM8T"), notice, "hub:outbox")
-                .await
-                .unwrap()
-        );
+        let notice =
+            "camping-blog-daily-publish-v1: 실행이 실패했지만 원인을 자동으로 확인하지 못했습니다";
+        assert!(mirror_hub_delivery(
+            &pool,
+            "slack",
+            "D0C9HNVUK5M",
+            None,
+            Some("U04M1JNJM8T"),
+            notice,
+            "hub:outbox"
+        )
+        .await
+        .unwrap());
         // Duplicate pending notice is not inserted twice.
-        assert!(
-            !mirror_hub_delivery(&pool, "slack", "D0C9HNVUK5M", None, Some("U04M1JNJM8T"), notice, "hub:outbox")
-                .await
-                .unwrap()
-        );
+        assert!(!mirror_hub_delivery(
+            &pool,
+            "slack",
+            "D0C9HNVUK5M",
+            None,
+            Some("U04M1JNJM8T"),
+            notice,
+            "hub:outbox"
+        )
+        .await
+        .unwrap());
         // Fallback when only user ID (`U...`) is available still resolves the owner's DM session.
-        assert!(
-            mirror_hub_delivery(&pool, "slack", "U04M1JNJM8T", None, Some("U04M1JNJM8T"), "second hub notice", "hub:outbox")
-                .await
-                .unwrap()
-        );
+        assert!(mirror_hub_delivery(
+            &pool,
+            "slack",
+            "U04M1JNJM8T",
+            None,
+            Some("U04M1JNJM8T"),
+            "second hub notice",
+            "hub:outbox"
+        )
+        .await
+        .unwrap());
 
         // A public channel with no session must NEVER leak into the owner's DM session.
-        assert!(
-            !mirror_hub_delivery(&pool, "slack", "C_UNMATCHED", None, Some("U04M1JNJM8T"), "channel-only notice", "hub:outbox")
-                .await
-                .unwrap()
-        );
+        assert!(!mirror_hub_delivery(
+            &pool,
+            "slack",
+            "C_UNMATCHED",
+            None,
+            Some("U04M1JNJM8T"),
+            "channel-only notice",
+            "hub:outbox"
+        )
+        .await
+        .unwrap());
         // Owner tokens are always redacted before mirroring.
-        assert!(
-            mirror_hub_delivery(&pool, "slack", "D0C9HNVUK5M", None, Some("U04M1JNJM8T"), "run --owner-token secret123", "hub:outbox")
-                .await
-                .unwrap()
-        );
+        assert!(mirror_hub_delivery(
+            &pool,
+            "slack",
+            "D0C9HNVUK5M",
+            None,
+            Some("U04M1JNJM8T"),
+            "run --owner-token secret123",
+            "hub:outbox"
+        )
+        .await
+        .unwrap());
 
         let briefings = peek_pending_cron_briefings(&pool, dm_key)
             .await
             .unwrap()
             .expect("hub deliveries should be pending for the supervisor");
-        assert!(briefings.text.contains("camping-blog-daily-publish-v1"), "{}", briefings.text);
-        assert!(briefings.text.contains("second hub notice"), "{}", briefings.text);
-        assert!(!briefings.text.contains("channel-only notice"), "{}", briefings.text);
+        assert!(
+            briefings.text.contains("camping-blog-daily-publish-v1"),
+            "{}",
+            briefings.text
+        );
+        assert!(
+            briefings.text.contains("second hub notice"),
+            "{}",
+            briefings.text
+        );
+        assert!(
+            !briefings.text.contains("channel-only notice"),
+            "{}",
+            briefings.text
+        );
         assert!(!briefings.text.contains("secret123"), "{}", briefings.text);
         assert_eq!(briefings.message_ids.len(), 3);
     }

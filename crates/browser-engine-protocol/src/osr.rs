@@ -42,8 +42,17 @@ pub mod modifiers {
     pub const IS_KEY_PAD: u32 = 1 << 9;
     pub const IS_REPEAT: u32 = 1 << 13;
     /// Every flag above; anything else from the wire is dropped.
-    pub const KNOWN: u32 =
-        CAPS_LOCK | SHIFT | CONTROL | ALT | LEFT_BUTTON | MIDDLE_BUTTON | RIGHT_BUTTON | COMMAND | NUM_LOCK | IS_KEY_PAD | IS_REPEAT;
+    pub const KNOWN: u32 = CAPS_LOCK
+        | SHIFT
+        | CONTROL
+        | ALT
+        | LEFT_BUTTON
+        | MIDDLE_BUTTON
+        | RIGHT_BUTTON
+        | COMMAND
+        | NUM_LOCK
+        | IS_KEY_PAD
+        | IS_REPEAT;
 }
 
 /// How one shared buffer file is laid out: `slots` frames of `height` rows of `stride` bytes,
@@ -59,10 +68,21 @@ pub struct BufferLayout {
 impl BufferLayout {
     /// The layout for `width` x `height` frames, or `None` for an empty or oversized frame.
     pub fn new(width: u32, height: u32, slots: u32) -> Option<Self> {
-        if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || slots == 0 || slots > 8 {
+        if width == 0
+            || height == 0
+            || width > MAX_SIDE
+            || height > MAX_SIDE
+            || slots == 0
+            || slots > 8
+        {
             return None;
         }
-        Some(Self { width, height, stride: width * BYTES_PER_PIXEL, slots })
+        Some(Self {
+            width,
+            height,
+            stride: width * BYTES_PER_PIXEL,
+            slots,
+        })
     }
 
     /// A layout read from the wire: its stride must hold a row, and its size must fit in memory.
@@ -79,7 +99,9 @@ impl BufferLayout {
     }
 
     fn total_len_checked(&self) -> Option<usize> {
-        (self.stride as usize).checked_mul(self.height as usize)?.checked_mul(self.slots as usize)
+        (self.stride as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(self.slots as usize)
     }
 
     pub fn total_len(&self) -> usize {
@@ -92,7 +114,12 @@ impl BufferLayout {
     }
 
     pub fn full_rect(&self) -> Rect {
-        Rect { x: 0, y: 0, width: self.width as i32, height: self.height as i32 }
+        Rect {
+            x: 0,
+            y: 0,
+            width: self.width as i32,
+            height: self.height as i32,
+        }
     }
 }
 
@@ -102,12 +129,19 @@ pub fn clip(rect: Rect, width: u32, height: u32) -> Option<Rect> {
     let y0 = rect.y.max(0) as i64;
     let x1 = (rect.x as i64 + rect.width.max(0) as i64).min(width as i64);
     let y1 = (rect.y as i64 + rect.height.max(0) as i64).min(height as i64);
-    (x1 > x0 && y1 > y0).then(|| Rect { x: x0 as i32, y: y0 as i32, width: (x1 - x0) as i32, height: (y1 - y0) as i32 })
+    (x1 > x0 && y1 > y0).then(|| Rect {
+        x: x0 as i32,
+        y: y0 as i32,
+        width: (x1 - x0) as i32,
+        height: (y1 - y0) as i32,
+    })
 }
 
 /// The smallest rectangle holding every rectangle of `rects`.
 pub fn bounding_box(rects: &[Rect]) -> Option<Rect> {
-    let mut iter = rects.iter().filter(|rect| rect.width > 0 && rect.height > 0);
+    let mut iter = rects
+        .iter()
+        .filter(|rect| rect.width > 0 && rect.height > 0);
     let first = iter.next()?;
     let (mut x0, mut y0) = (first.x as i64, first.y as i64);
     let (mut x1, mut y1) = (x0 + first.width as i64, y0 + first.height as i64);
@@ -117,7 +151,12 @@ pub fn bounding_box(rects: &[Rect]) -> Option<Rect> {
         x1 = x1.max(rect.x as i64 + rect.width as i64);
         y1 = y1.max(rect.y as i64 + rect.height as i64);
     }
-    Some(Rect { x: x0 as i32, y: y0 as i32, width: (x1 - x0) as i32, height: (y1 - y0) as i32 })
+    Some(Rect {
+        x: x0 as i32,
+        y: y0 as i32,
+        width: (x1 - x0) as i32,
+        height: (y1 - y0) as i32,
+    })
 }
 
 fn contains(outer: &Rect, inner: &Rect) -> bool {
@@ -174,9 +213,9 @@ impl SlotDamage {
 
     /// A free slot to paint into, or `None` while Ferryx holds all of them.
     pub fn acquire(&self) -> Option<u32> {
-        (0..self.busy.len() as u32).find(|slot| !self.busy[*slot as usize] && Some(*slot) != self.newest).or_else(|| {
-            self.newest.filter(|slot| !self.busy[*slot as usize])
-        })
+        (0..self.busy.len() as u32)
+            .find(|slot| !self.busy[*slot as usize] && Some(*slot) != self.newest)
+            .or_else(|| self.newest.filter(|slot| !self.busy[*slot as usize]))
     }
 
     /// Writes a frame with `dirty` damage into `slot`: returns what to copy into the slot (its
@@ -259,7 +298,11 @@ pub(crate) fn parse_rects(field: &str) -> Option<Vec<Rect>> {
 
 /// A CSS cursor keyword as the engine names a page's cursor: lowercase letters and `-` only.
 pub fn is_cursor_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 32 && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
 }
 
 /// A pointer button of [`crate::Command::OsrMouse`].
@@ -370,7 +413,12 @@ mod tests {
     use super::*;
 
     fn r(x: i32, y: i32, width: i32, height: i32) -> Rect {
-        Rect { x, y, width, height }
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     #[test]
@@ -387,21 +435,38 @@ mod tests {
         // From the wire: a stride shorter than a row, or not whole pixels, is refused.
         assert_eq!(BufferLayout::checked(800, 600, 3199, 3), None);
         assert_eq!(BufferLayout::checked(800, 600, 3202, 3), None);
-        assert_eq!(BufferLayout::checked(800, 600, 3328, 3).map(|layout| layout.stride), Some(3328));
+        assert_eq!(
+            BufferLayout::checked(800, 600, 3328, 3).map(|layout| layout.stride),
+            Some(3328)
+        );
     }
 
     #[test]
     fn damage_is_clipped_deduplicated_and_capped() {
         // Outside the frame, or empty: gone. Straddling the edge: cut.
-        assert_eq!(normalize(&[r(-10, -10, 5, 5), r(10, 10, 0, 4)], 100, 100), vec![]);
-        assert_eq!(normalize(&[r(90, -5, 20, 20)], 100, 100), vec![r(90, 0, 10, 15)]);
+        assert_eq!(
+            normalize(&[r(-10, -10, 5, 5), r(10, 10, 0, 4)], 100, 100),
+            vec![]
+        );
+        assert_eq!(
+            normalize(&[r(90, -5, 20, 20)], 100, 100),
+            vec![r(90, 0, 10, 15)]
+        );
         // A rectangle inside another adds nothing, whichever comes first.
-        assert_eq!(normalize(&[r(0, 0, 50, 50), r(10, 10, 5, 5)], 100, 100), vec![r(0, 0, 50, 50)]);
-        assert_eq!(normalize(&[r(10, 10, 5, 5), r(0, 0, 50, 50)], 100, 100), vec![r(0, 0, 50, 50)]);
+        assert_eq!(
+            normalize(&[r(0, 0, 50, 50), r(10, 10, 5, 5)], 100, 100),
+            vec![r(0, 0, 50, 50)]
+        );
+        assert_eq!(
+            normalize(&[r(10, 10, 5, 5), r(0, 0, 50, 50)], 100, 100),
+            vec![r(0, 0, 50, 50)]
+        );
         // Too many become their bounding box.
         let many: Vec<Rect> = (0..20).map(|i| r(i * 4, i * 2, 2, 2)).collect();
         assert_eq!(normalize(&many, 200, 200), vec![r(0, 0, 78, 40)]);
-        let few: Vec<Rect> = (0..MAX_DAMAGE_RECTS as i32).map(|i| r(i * 4, 0, 2, 2)).collect();
+        let few: Vec<Rect> = (0..MAX_DAMAGE_RECTS as i32)
+            .map(|i| r(i * 4, 0, 2, 2))
+            .collect();
         assert_eq!(normalize(&few, 200, 200).len(), MAX_DAMAGE_RECTS);
     }
 
@@ -423,7 +488,10 @@ mod tests {
         // The lowest free slot that is not on screen: `first`, not the never-written third.
         let third = slots.acquire().unwrap();
         assert_eq!(third, first);
-        assert_eq!(slots.write(third, &[r(50, 50, 1, 1)]), vec![r(20, 20, 5, 5), r(50, 50, 1, 1)]);
+        assert_eq!(
+            slots.write(third, &[r(50, 50, 1, 1)]),
+            vec![r(20, 20, 5, 5), r(50, 50, 1, 1)]
+        );
     }
 
     #[test]
@@ -438,7 +506,10 @@ mod tests {
         slots.drop_frame(&[r(1, 1, 2, 2)]);
         assert!(slots.release(a));
         assert_eq!(slots.acquire(), Some(a));
-        assert_eq!(slots.write(a, &[r(5, 5, 1, 1)]), vec![r(1, 1, 2, 2), r(5, 5, 1, 1)]);
+        assert_eq!(
+            slots.write(a, &[r(5, 5, 1, 1)]),
+            vec![r(1, 1, 2, 2), r(5, 5, 1, 1)]
+        );
         assert!(slots.stale(b).contains(&r(1, 1, 2, 2)));
         assert!(slots.stale(b).contains(&r(5, 5, 1, 1)));
         assert!(!slots.release(9));

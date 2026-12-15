@@ -235,8 +235,10 @@ async fn swapped_checked_out_branches_cannot_delete_a_stale_identity_slot() {
 
     run_git(&created_a.path, &["checkout", "--detach"]).expect("detach slot A");
     run_git(&created_b.path, &["checkout", "--detach"]).expect("detach slot B");
-    run_git(&created_a.path, &["checkout", "ferryx/agent/slot-b"]).expect("swap branch into slot A");
-    run_git(&created_b.path, &["checkout", "ferryx/agent/slot-a"]).expect("swap branch into slot B");
+    run_git(&created_a.path, &["checkout", "ferryx/agent/slot-b"])
+        .expect("swap branch into slot A");
+    run_git(&created_b.path, &["checkout", "ferryx/agent/slot-a"])
+        .expect("swap branch into slot B");
 
     let err = cmd_worktree_delete(
         app.handle().clone(),

@@ -138,8 +138,12 @@ mod tests {
     #[test]
     fn a_proxy_jump_gets_two_hops_of_connect_timeout() {
         let direct = host(None).argv().unwrap();
-        assert!(direct.windows(2).any(|args| args == ["-o", "ConnectTimeout=3"]));
+        assert!(direct
+            .windows(2)
+            .any(|args| args == ["-o", "ConnectTimeout=3"]));
         let jumped = host(Some("jump")).argv().unwrap();
-        assert!(jumped.windows(2).any(|args| args == ["-o", "ConnectTimeout=10"]));
+        assert!(jumped
+            .windows(2)
+            .any(|args| args == ["-o", "ConnectTimeout=10"]));
     }
 }

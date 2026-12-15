@@ -378,24 +378,32 @@ mod tests {
             .unwrap();
         let control = RecordingControl::default();
         for _ in 0..2 {
-            assert!(intercept(&pool, &control, &reply("UOWNER", "m1", "pick this up again"))
-                .await
-                .unwrap());
+            assert!(intercept(
+                &pool,
+                &control,
+                &reply("UOWNER", "m1", "pick this up again")
+            )
+            .await
+            .unwrap());
         }
-        assert!(control.ops().is_empty(), "nothing was sent to the legacy pane");
+        assert!(
+            control.ops().is_empty(),
+            "nothing was sent to the legacy pane"
+        );
         let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = 'ledger'")
             .fetch_one(&pool)
             .await
             .unwrap();
         assert_eq!(status, "closed");
-        let (state, error): (String, Option<String>) = sqlx::query_as(
-            "SELECT state, error FROM lane_owner_replies WHERE message_id = 'm1'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let (state, error): (String, Option<String>) =
+            sqlx::query_as("SELECT state, error FROM lane_owner_replies WHERE message_id = 'm1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(state, "refused");
-        assert!(error.unwrap().starts_with(crate::lanes::runner::LEGACY_LANE_HISTORICAL));
+        assert!(error
+            .unwrap()
+            .starts_with(crate::lanes::runner::LEGACY_LANE_HISTORICAL));
         let told: Vec<String> = sqlx::query_scalar(
             "SELECT body FROM lane_events WHERE lane_key = 'ledger' AND kind = 'owner_reply_failed'",
         )
@@ -411,7 +419,10 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let fresh = OwnerReply { thread_ts: "222.2", ..reply("UOWNER", "m2", "again") };
+        let fresh = OwnerReply {
+            thread_ts: "222.2",
+            ..reply("UOWNER", "m2", "again")
+        };
         assert!(intercept(&pool, &control, &fresh).await.unwrap());
         let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = 'fresh'")
             .fetch_one(&pool)
@@ -429,19 +440,35 @@ mod tests {
     #[tokio::test]
     async fn a_reply_racing_an_adoption_is_left_to_normal_routing_on_both_paths() {
         use crate::supervisor::admission::{adopt_work, ActorContext, AdoptWork, OwnerChoices};
-        use crate::supervisor::{bind_project_host, create_project, ensure_identity, ChannelProvider};
+        use crate::supervisor::{
+            bind_project_host, create_project, ensure_identity, ChannelProvider,
+        };
         const OWNER: &str = "slack:T1:UOWNER";
         let pool = crate::storage::memory().await.unwrap();
         let identity = ensure_identity(&pool, OWNER).await.unwrap();
-        let project = create_project(&pool, &identity.supervisor_id, "ledger", "github.com/example/ledger")
+        let project = create_project(
+            &pool,
+            &identity.supervisor_id,
+            "ledger",
+            "github.com/example/ledger",
+        )
+        .await
+        .unwrap();
+        bind_project_host(&pool, &project.project_id, "host-a", "/tmp/.git")
             .await
             .unwrap();
-        bind_project_host(&pool, &project.project_id, "host-a", "/tmp/.git").await.unwrap();
         let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
         for (key, thread) in [("plain", "1.1"), ("goal", "2.2")] {
-            insert_lane(&pool, key, "Ledger", "lead-key", "/tmp", "merged acme/app#12")
-                .await
-                .unwrap();
+            insert_lane(
+                &pool,
+                key,
+                "Ledger",
+                "lead-key",
+                "/tmp",
+                "merged acme/app#12",
+            )
+            .await
+            .unwrap();
             set_pane(&pool, key, "pane-7").await.unwrap();
             sqlx::query("UPDATE lanes SET status = 'failed', thread_channel_id = ? WHERE key = ?")
                 .bind(format!("slack:C1:{thread}"))
@@ -463,8 +490,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!crate::lanes::runner::legacy_history(&pool, "plain").await.unwrap());
-        assert!(crate::lanes::runner::legacy_history(&pool, "goal").await.unwrap());
+        assert!(!crate::lanes::runner::legacy_history(&pool, "plain")
+            .await
+            .unwrap());
+        assert!(crate::lanes::runner::legacy_history(&pool, "goal")
+            .await
+            .unwrap());
         for key in ["plain", "goal"] {
             let actor = ActorContext {
                 principal: OWNER.into(),
@@ -475,7 +506,12 @@ mod tests {
                 channel_binding_id: None,
                 choices: OwnerChoices::default(),
             };
-            let adopt = AdoptWork { lane_key: key.into(), project_id: None, host_id: None, requirements: Vec::new() };
+            let adopt = AdoptWork {
+                lane_key: key.into(),
+                project_id: None,
+                host_id: None,
+                requirements: Vec::new(),
+            };
             adopt_work(&pool, &runtime, &actor, &adopt).await.unwrap();
             sqlx::query("UPDATE supervisor_requests SET source_message_id = 'hidden:' || ? WHERE source_message_id = 'adopt:' || ?")
                 .bind(key)
@@ -483,7 +519,9 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-            assert!(!crate::supervisor::supervisor_owns_lane(&pool, key).await.unwrap());
+            assert!(!crate::supervisor::supervisor_owns_lane(&pool, key)
+                .await
+                .unwrap());
         }
         sqlx::query(
             "CREATE TRIGGER adoption_after_lookup AFTER INSERT ON lane_owner_replies BEGIN
@@ -496,11 +534,22 @@ mod tests {
         .unwrap();
         let control = RecordingControl::default();
         for (key, thread) in [("plain", "1.1"), ("goal", "2.2")] {
-            let race = OwnerReply { thread_ts: thread, ..reply("UOWNER", key, "keep going") };
+            let race = OwnerReply {
+                thread_ts: thread,
+                ..reply("UOWNER", key, "keep going")
+            };
             for attempt in ["first", "redelivered"] {
-                assert!(!intercept(&pool, &control, &race).await.unwrap(), "{key} {attempt}");
+                assert!(
+                    !intercept(&pool, &control, &race).await.unwrap(),
+                    "{key} {attempt}"
+                );
             }
-            assert!(crate::supervisor::supervisor_owns_lane(&pool, key).await.unwrap(), "{key}");
+            assert!(
+                crate::supervisor::supervisor_owns_lane(&pool, key)
+                    .await
+                    .unwrap(),
+                "{key}"
+            );
             let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
                 .bind(key)
                 .fetch_one(&pool)
@@ -509,12 +558,17 @@ mod tests {
             assert_eq!(status, "failed", "{key}: not reopened");
         }
         assert!(control.ops().is_empty(), "nothing reached a legacy pane");
-        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_owner_replies").fetch_one(&pool).await.unwrap();
-        assert_eq!(left, 0, "the claims are forgotten");
-        let told: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind = 'owner_reply_failed'")
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_owner_replies")
             .fetch_one(&pool)
             .await
             .unwrap();
+        assert_eq!(left, 0, "the claims are forgotten");
+        let told: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lane_events WHERE kind = 'owner_reply_failed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(told, 0, "no history refusal was announced");
     }
 

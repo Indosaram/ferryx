@@ -15,8 +15,14 @@ fn built_in_browser_may_load_plain_http_pages() {
     // WKWebView applies App Transport Security: without this exception every http:// page fails
     // with NSURLErrorDomain -1022 (load error `ats`) and dns/refused/timeout are never reached.
     let allow = "<key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>";
-    assert!(compact(INFO_PLIST).contains(allow), "the bundle Info.plist must allow plain-http web content");
-    assert!(compact(DEV_RUNNER).contains(allow), "the dev bundle plist must match the release one");
+    assert!(
+        compact(INFO_PLIST).contains(allow),
+        "the bundle Info.plist must allow plain-http web content"
+    );
+    assert!(
+        compact(DEV_RUNNER).contains(allow),
+        "the dev bundle plist must match the release one"
+    );
     assert!(
         !compact(INFO_PLIST).contains("<key>NSAllowsArbitraryLoads</key>"),
         "only web content is exempt; the app's own networking keeps ATS"

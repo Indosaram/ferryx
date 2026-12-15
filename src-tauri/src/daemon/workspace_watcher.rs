@@ -67,11 +67,10 @@ impl WorkspaceWatch {
                 match event {
                     Ok(event) if matches!(event.kind, notify::EventKind::Access(_)) => return,
                     Ok(event)
-                        if !event.paths.is_empty()
-                            && {
-                                let roots = roots.read();
-                                event.paths.iter().all(|path| is_noise_path(&roots, path))
-                            } =>
+                        if !event.paths.is_empty() && {
+                            let roots = roots.read();
+                            event.paths.iter().all(|path| is_noise_path(&roots, path))
+                        } =>
                     {
                         return
                     }
@@ -288,7 +287,10 @@ mod tests {
         .await
         .unwrap();
         // When the native watch set is refreshed.
-        let refreshed = WorkspaceWatch::new().unwrap().refresh(service.clone()).await;
+        let refreshed = WorkspaceWatch::new()
+            .unwrap()
+            .refresh(service.clone())
+            .await;
         let (watched_live, watched_vanished) = match &refreshed {
             Ok(watch) => (
                 watch.paths.get(&live).copied(),

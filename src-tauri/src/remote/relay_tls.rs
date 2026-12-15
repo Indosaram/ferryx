@@ -76,7 +76,12 @@ pub fn load_static_server_config(
     let certs = CertificateDer::pem_file_iter(cert_path)
         .map_err(|err| format!("cannot read TLS certificate {}: {err}", cert_path.display()))?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| format!("invalid PEM in TLS certificate {}: {err}", cert_path.display()))?;
+        .map_err(|err| {
+            format!(
+                "invalid PEM in TLS certificate {}: {err}",
+                cert_path.display()
+            )
+        })?;
     if certs.is_empty() {
         return Err(format!(
             "TLS certificate {} contains no CERTIFICATE block",
@@ -108,8 +113,12 @@ pub fn prepare_cache_dir(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir)
         .map_err(|err| format!("cannot create TLS cache directory {}: {err}", dir.display()))?;
     let probe = dir.join(".ferryx-write-probe");
-    std::fs::write(&probe, b"")
-        .map_err(|err| format!("TLS cache directory {} is not writable: {err}", dir.display()))?;
+    std::fs::write(&probe, b"").map_err(|err| {
+        format!(
+            "TLS cache directory {} is not writable: {err}",
+            dir.display()
+        )
+    })?;
     let _ = std::fs::remove_file(&probe);
     // The cache holds the ACME account key and certificate private keys.
     #[cfg(unix)]
@@ -394,11 +403,7 @@ mod tests {
     }
 
     /// One HTTP/1.1 GET over TLS; returns the client's local socket address and the raw response.
-    async fn https_get(
-        addr: SocketAddr,
-        cert: &TestCert,
-        path: &str,
-    ) -> (SocketAddr, String) {
+    async fn https_get(addr: SocketAddr, cert: &TestCert, path: &str) -> (SocketAddr, String) {
         let tcp = TcpStream::connect(addr).await.unwrap();
         let local = tcp.local_addr().unwrap();
         let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
@@ -433,9 +438,10 @@ mod tests {
         let (_keys, router) = test_relay_router();
         let (addr, server) = spawn_tls(&cert, router).await;
 
-        let (_, response) = tokio::time::timeout(TEST_TIMEOUT, https_get(addr, &cert, "/install.sh"))
-            .await
-            .unwrap();
+        let (_, response) =
+            tokio::time::timeout(TEST_TIMEOUT, https_get(addr, &cert, "/install.sh"))
+                .await
+                .unwrap();
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("text/x-shellscript"), "{response}");
         server.abort();
@@ -460,7 +466,10 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SWITCHING_PROTOCOLS
+        );
         // The relay opens the control channel with a signed-challenge nonce.
         let first = tokio::time::timeout(TEST_TIMEOUT, socket.next())
             .await
@@ -483,9 +492,10 @@ mod tests {
         );
         let (addr, server) = spawn_tls(&cert, router).await;
 
-        let (client, response) = tokio::time::timeout(TEST_TIMEOUT, https_get(addr, &cert, "/peer"))
-            .await
-            .unwrap();
+        let (client, response) =
+            tokio::time::timeout(TEST_TIMEOUT, https_get(addr, &cert, "/peer"))
+                .await
+                .unwrap();
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
         // The exact client socket: loopback IP (never UNSPECIFIED) and the client's own port.
@@ -502,9 +512,10 @@ mod tests {
 
         // Connects but never sends a ClientHello.
         let _silent = TcpStream::connect(addr).await.unwrap();
-        let (_, response) = tokio::time::timeout(TEST_TIMEOUT, https_get(addr, &cert, "/install.sh"))
-            .await
-            .unwrap();
+        let (_, response) =
+            tokio::time::timeout(TEST_TIMEOUT, https_get(addr, &cert, "/install.sh"))
+                .await
+                .unwrap();
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         server.abort();
     }
@@ -571,17 +582,25 @@ mod tests {
         let cert = self_signed();
         let missing = cert.cert_path.with_file_name("missing.pem");
 
-        let err = load_static_server_config(&missing, &cert.key_path).err().unwrap();
+        let err = load_static_server_config(&missing, &cert.key_path)
+            .err()
+            .unwrap();
         assert!(err.contains("missing.pem"), "{err}");
 
-        let err = load_static_server_config(&cert.key_path, &cert.key_path).err().unwrap();
+        let err = load_static_server_config(&cert.key_path, &cert.key_path)
+            .err()
+            .unwrap();
         assert!(err.contains("no CERTIFICATE block"), "{err}");
 
-        let err = load_static_server_config(&cert.cert_path, &cert.cert_path).err().unwrap();
+        let err = load_static_server_config(&cert.cert_path, &cert.cert_path)
+            .err()
+            .unwrap();
         assert!(err.contains("private key"), "{err}");
 
         let other = self_signed();
-        let err = load_static_server_config(&cert.cert_path, &other.key_path).err().unwrap();
+        let err = load_static_server_config(&cert.cert_path, &other.key_path)
+            .err()
+            .unwrap();
         assert!(err.contains("not a usable pair"), "{err}");
     }
 
@@ -599,4 +618,3 @@ mod tests {
         assert!(err.contains("TLS cache directory"), "{err}");
     }
 }
-

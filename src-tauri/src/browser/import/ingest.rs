@@ -55,7 +55,14 @@ pub struct TypeIngest {
 
 impl TypeIngest {
     fn new(data_type: ImportDataType) -> Self {
-        Self { data_type, stored: 0, duplicates: 0, conflicts: 0, skipped: 0, error: None }
+        Self {
+            data_type,
+            stored: 0,
+            duplicates: 0,
+            conflicts: 0,
+            skipped: 0,
+            error: None,
+        }
     }
 
     fn fail(&mut self, error: ImportTypeError) {
@@ -77,14 +84,22 @@ impl TypeIngest {
 
 fn staged_type(name: &str) -> Option<ImportDataType> {
     let kind = name.split('-').next()?;
-    [ImportDataType::Bookmarks, ImportDataType::History, ImportDataType::Passwords]
-        .into_iter()
-        .find(|data_type| data_type.as_str() == kind)
+    [
+        ImportDataType::Bookmarks,
+        ImportDataType::History,
+        ImportDataType::Passwords,
+    ]
+    .into_iter()
+    .find(|data_type| data_type.as_str() == kind)
 }
 
 /// The writer's pid of a `<type>-<millis>-<run>-<pid>.jsonl.partial` name.
 fn partial_pid(name: &str) -> Option<u32> {
-    name.strip_suffix(&format!(".jsonl{PARTIAL_SUFFIX}"))?.rsplit('-').next()?.parse().ok()
+    name.strip_suffix(&format!(".jsonl{PARTIAL_SUFFIX}"))?
+        .rsplit('-')
+        .next()?
+        .parse()
+        .ok()
 }
 
 fn wipe(path: &Path) -> std::io::Result<()> {
@@ -108,7 +123,10 @@ pub(super) fn shred(path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
-fn records<T: serde::de::DeserializeOwned>(text: &str, ingest: &mut TypeIngest) -> Vec<StagedRecord<T>> {
+fn records<T: serde::de::DeserializeOwned>(
+    text: &str,
+    ingest: &mut TypeIngest,
+) -> Vec<StagedRecord<T>> {
     text.lines()
         .filter(|line| !line.trim().is_empty())
         .filter_map(|line| match serde_json::from_str(line) {
@@ -136,7 +154,11 @@ fn ingest_bookmarks(text: &str, library: &BrowserLibrary) -> TypeIngest {
             }
             let mut folder_path = vec![format!("Imported from {}", staged.source.trim())];
             folder_path.extend(staged.record.folder_path);
-            Some(LibraryBookmark { title: staged.record.title, url: staged.record.url, folder_path })
+            Some(LibraryBookmark {
+                title: staged.record.title,
+                url: staged.record.url,
+                folder_path,
+            })
         })
         .collect();
     let added = library.with_bookmarks(|store| {
@@ -166,7 +188,12 @@ fn ingest_history(text: &str, library: &BrowserLibrary) -> TypeIngest {
                 return None;
             }
             let title = Some(entry.title).filter(|title| !title.trim().is_empty());
-            Some(ImportedVisit { url: entry.url, title, visited_at, visit_count: entry.visit_count })
+            Some(ImportedVisit {
+                url: entry.url,
+                title,
+                visited_at,
+                visit_count: entry.visit_count,
+            })
         })
         .collect();
     match library.with_history(|history| history.import_new(&visits)) {
@@ -203,9 +230,11 @@ fn ingest_passwords(text: &str, vault: &dyn PasswordVault) -> TypeIngest {
             let password = Zeroizing::new(std::mem::take(&mut record.password));
             record.action_url.zeroize();
             match origin_of_page(&record.origin_url) {
-                Ok(origin) if !password.is_empty() => {
-                    Some(Login { origin, username: record.username, password })
-                }
+                Ok(origin) if !password.is_empty() => Some(Login {
+                    origin,
+                    username: record.username,
+                    password,
+                }),
                 _ => {
                     ingest.skipped += 1;
                     None
@@ -280,7 +309,11 @@ fn ingest_file(
 }
 
 /// Stores every staged file in `dir` and deletes it; one entry per data type that had a file.
-pub fn ingest_pending(dir: &Path, library: &BrowserLibrary, vault: &dyn PasswordVault) -> Vec<TypeIngest> {
+pub fn ingest_pending(
+    dir: &Path,
+    library: &BrowserLibrary,
+    vault: &dyn PasswordVault,
+) -> Vec<TypeIngest> {
     let _one_at_a_time = INGEST.lock();
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -314,12 +347,19 @@ pub fn ingest_pending(dir: &Path, library: &BrowserLibrary, vault: &dyn Password
                 format!("could not delete {}: {error}", path.display()),
             ));
         }
-        match outcomes.iter_mut().find(|outcome| outcome.data_type == data_type) {
+        match outcomes
+            .iter_mut()
+            .find(|outcome| outcome.data_type == data_type)
+        {
             Some(outcome) => outcome.merge(ingest),
             None => outcomes.push(ingest),
         }
     }
-    outcomes.sort_by_key(|outcome| ImportDataType::ALL.iter().position(|kind| *kind == outcome.data_type));
+    outcomes.sort_by_key(|outcome| {
+        ImportDataType::ALL
+            .iter()
+            .position(|kind| *kind == outcome.data_type)
+    });
     outcomes
 }
 
@@ -327,7 +367,10 @@ pub fn ingest_pending(dir: &Path, library: &BrowserLibrary, vault: &dyn Password
 /// this import (a file an earlier, interrupted import left) is appended.
 pub fn apply(results: &mut Vec<ImportTypeResult>, ingested: Vec<TypeIngest>) {
     for ingest in ingested {
-        match results.iter_mut().find(|result| result.data_type == ingest.data_type) {
+        match results
+            .iter_mut()
+            .find(|result| result.data_type == ingest.data_type)
+        {
             Some(result) => {
                 result.imported = ingest.stored;
                 result.duplicates = ingest.duplicates;

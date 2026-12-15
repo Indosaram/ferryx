@@ -20,8 +20,8 @@ use tokio::sync::broadcast;
 
 use super::events::{self, AgentEventBus, AgentObservation, AgentReplay, WaitHit};
 use super::{AgentControlOp, AgentControlState};
-use crate::remote::RemoteGatewayState;
 use crate::remote::server::agent_control_service;
+use crate::remote::RemoteGatewayState;
 use crate::scoped_contracts::{ScopeError, ScopeErrorCode};
 
 /// Env override for the turn-start deadline, in milliseconds.
@@ -215,7 +215,11 @@ pub const FOREIGN_INPUT: &str = "FOREIGN_INPUT";
 /// What a delivery learned once its bytes were typed. A refusal (nothing typed) and an
 /// unknown outcome are errors of the send itself, exactly as for a plain send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "stage", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "stage",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum DeliveryReport {
     /// The pane started a turn that only this request can have caused. `run_id` names the
     /// observer reading that started it ([`ferryx_hub::agent_control::pty_run_id`]).
@@ -275,7 +279,11 @@ pub(crate) fn pane_ready(bus: &AgentEventBus, session_id: &str) -> bool {
 /// Waits up to `deadline` for `session_id` to be observed ready. It subscribes before it reads
 /// the latest reading, so a reading published in between is never missed, and it also wakes
 /// when the newest input of the pane passes the observer's settle horizon.
-pub(crate) async fn wait_until_ready(bus: &AgentEventBus, session_id: &str, deadline: Duration) -> bool {
+pub(crate) async fn wait_until_ready(
+    bus: &AgentEventBus,
+    session_id: &str,
+    deadline: Duration,
+) -> bool {
     let mut receiver = bus.subscribe();
     let until = tokio::time::Instant::now() + deadline;
     loop {
@@ -350,7 +358,12 @@ fn first_start(
         .min_by_key(|observation| observation.sequence)
 }
 
-fn logged_start(bus: &AgentEventBus, session_id: &str, after: u64, pre: &PreSend) -> Option<AgentObservation> {
+fn logged_start(
+    bus: &AgentEventBus,
+    session_id: &str,
+    after: u64,
+    pre: &PreSend,
+) -> Option<AgentObservation> {
     match bus.replay(after) {
         AgentReplay::Events { events, .. } => first_start(events, session_id, after, pre),
         AgentReplay::Gap { snapshot, .. } => first_start(snapshot, session_id, after, pre),
@@ -494,7 +507,9 @@ pub const START_RECEIPT_MISSING: &str = "START_RECEIPT_MISSING";
 /// a pane that was not ready (nothing typed), or the send's own failure. A failure is a
 /// refusal only for a code that proves nothing was typed
 /// ([`ferryx_hub::agent_control::Delivery::from_error_code`]); any other is uncertain.
-pub fn hub_delivery(result: Result<DeliveryReport, ScopeError>) -> ferryx_hub::agent_control::Delivery {
+pub fn hub_delivery(
+    result: Result<DeliveryReport, ScopeError>,
+) -> ferryx_hub::agent_control::Delivery {
     use ferryx_hub::agent_control::{Delivery, StartReceipt};
     match result {
         Ok(DeliveryReport::Started {
@@ -513,9 +528,10 @@ pub fn hub_delivery(result: Result<DeliveryReport, ScopeError>) -> ferryx_hub::a
         Ok(DeliveryReport::NotReady { code, message, .. }) => {
             Delivery::from_error(Some(code.as_str()), message.as_deref())
         }
-        Err(error) => {
-            Delivery::from_error(Some(wire_code(error.code).as_str()), Some(error.message.as_str()))
-        }
+        Err(error) => Delivery::from_error(
+            Some(wire_code(error.code).as_str()),
+            Some(error.message.as_str()),
+        ),
     }
 }
 
@@ -678,7 +694,10 @@ mod tests {
         }
     }
 
-    fn pane(session_id: &str, on_enter: Vec<ObservationDraft>) -> (Arc<Pane>, Arc<RemoteGatewayState>) {
+    fn pane(
+        session_id: &str,
+        on_enter: Vec<ObservationDraft>,
+    ) -> (Arc<Pane>, Arc<RemoteGatewayState>) {
         let backend = Arc::new(Pane {
             session_id: session_id.to_string(),
             writes: Mutex::new(Vec::new()),
@@ -721,8 +740,19 @@ mod tests {
         assert_eq!(backend.write_attempts.load(Ordering::SeqCst), 2);
     }
 
-    async fn send(state: &Arc<RemoteGatewayState>, session_id: &str, request_id: &str) -> SendOutcome {
-        send_confirmed(state, session_id, "do it".into(), request_id.into(), DEADLINE).await
+    async fn send(
+        state: &Arc<RemoteGatewayState>,
+        session_id: &str,
+        request_id: &str,
+    ) -> SendOutcome {
+        send_confirmed(
+            state,
+            session_id,
+            "do it".into(),
+            request_id.into(),
+            DEADLINE,
+        )
+        .await
     }
 
     fn not_observed() -> SendOutcome {
@@ -734,18 +764,30 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_working_reading_after_the_send_is_started() {
         let session_id = "delivery-started";
-        let (backend, state) = pane(session_id, vec![draft(session_id, AgentControlState::Working)]);
+        let (backend, state) = pane(
+            session_id,
+            vec![draft(session_id, AgentControlState::Working)],
+        );
 
-        assert_eq!(send(&state, session_id, "hub-goal-1").await, SendOutcome::Started);
+        assert_eq!(
+            send(&state, session_id, "hub-goal-1").await,
+            SendOutcome::Started
+        );
         assert_one_submit(&backend);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_blocked_reading_after_the_send_is_started() {
         let session_id = "delivery-blocked";
-        let (_backend, state) = pane(session_id, vec![draft(session_id, AgentControlState::Blocked)]);
+        let (_backend, state) = pane(
+            session_id,
+            vec![draft(session_id, AgentControlState::Blocked)],
+        );
 
-        assert_eq!(send(&state, session_id, "hub-goal-2").await, SendOutcome::Started);
+        assert_eq!(
+            send(&state, session_id, "hub-goal-2").await,
+            SendOutcome::Started
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -759,7 +801,10 @@ mod tests {
             ],
         );
 
-        assert_eq!(send(&state, session_id, "hub-goal-3").await, SendOutcome::Started);
+        assert_eq!(
+            send(&state, session_id, "hub-goal-3").await,
+            SendOutcome::Started
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -777,7 +822,10 @@ mod tests {
             bus.publish(draft("delivery-live", AgentControlState::Working));
         });
 
-        assert_eq!(send(&state, session_id, "hub-goal-4").await, SendOutcome::Started);
+        assert_eq!(
+            send(&state, session_id, "hub-goal-4").await,
+            SendOutcome::Started
+        );
         observer.await.expect("observer task");
     }
 
@@ -789,20 +837,28 @@ mod tests {
             .agent_events
             .publish(draft(session_id, AgentControlState::Working));
 
-        assert_eq!(send(&state, session_id, "hub-goal-11").await, not_observed());
+        assert_eq!(
+            send(&state, session_id, "hub-goal-11").await,
+            not_observed()
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_pane_already_working_needs_a_new_screen_revision_after_the_send() {
         let session_id = "delivery-busy-same-screen";
         // The send republishes Working on the same screen: a newer sequence, but no evidence.
-        let (_backend, state) =
-            pane(session_id, vec![draft(session_id, AgentControlState::Working)]);
+        let (_backend, state) = pane(
+            session_id,
+            vec![draft(session_id, AgentControlState::Working)],
+        );
         state
             .agent_events
             .publish(draft(session_id, AgentControlState::Working));
 
-        assert_eq!(send(&state, session_id, "hub-goal-12").await, not_observed());
+        assert_eq!(
+            send(&state, session_id, "hub-goal-12").await,
+            not_observed()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -815,7 +871,10 @@ mod tests {
             .agent_events
             .publish(draft(session_id, AgentControlState::Working));
 
-        assert_eq!(send(&state, session_id, "hub-goal-13").await, SendOutcome::Started);
+        assert_eq!(
+            send(&state, session_id, "hub-goal-13").await,
+            SendOutcome::Started
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -864,7 +923,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_person_who_just_typed_refuses_with_control_conflict() {
         let session_id = "delivery-human-typing";
-        let (backend, state) = pane(session_id, vec![draft(session_id, AgentControlState::Working)]);
+        let (backend, state) = pane(
+            session_id,
+            vec![draft(session_id, AgentControlState::Working)],
+        );
         // Same process-global human-input clock exposure as the existing service test.
         crate::remote::server::agent_control_service::note_human_keystrokes(session_id);
 
@@ -894,7 +956,10 @@ mod tests {
 
     #[test]
     fn scope_codes_map_to_their_wire_strings() {
-        assert_eq!(wire_code(ScopeErrorCode::ControlConflict), "CONTROL_CONFLICT");
+        assert_eq!(
+            wire_code(ScopeErrorCode::ControlConflict),
+            "CONTROL_CONFLICT"
+        );
         assert_eq!(
             wire_code(ScopeErrorCode::OperationOutcomeUnknown),
             "OPERATION_OUTCOME_UNKNOWN"
@@ -904,12 +969,27 @@ mod tests {
     #[test]
     fn the_turn_start_deadline_defaults_and_clamps() {
         assert_eq!(parse_turn_start_ms(None), Duration::from_millis(20_000));
-        assert_eq!(parse_turn_start_ms(Some("not a number")), Duration::from_millis(20_000));
+        assert_eq!(
+            parse_turn_start_ms(Some("not a number")),
+            Duration::from_millis(20_000)
+        );
         assert_eq!(parse_turn_start_ms(Some("")), Duration::from_millis(20_000));
-        assert_eq!(parse_turn_start_ms(Some("5000")), Duration::from_millis(5_000));
-        assert_eq!(parse_turn_start_ms(Some(" 7000 ")), Duration::from_millis(7_000));
-        assert_eq!(parse_turn_start_ms(Some("10")), Duration::from_millis(2_000));
-        assert_eq!(parse_turn_start_ms(Some("999999")), Duration::from_millis(120_000));
+        assert_eq!(
+            parse_turn_start_ms(Some("5000")),
+            Duration::from_millis(5_000)
+        );
+        assert_eq!(
+            parse_turn_start_ms(Some(" 7000 ")),
+            Duration::from_millis(7_000)
+        );
+        assert_eq!(
+            parse_turn_start_ms(Some("10")),
+            Duration::from_millis(2_000)
+        );
+        assert_eq!(
+            parse_turn_start_ms(Some("999999")),
+            Duration::from_millis(120_000)
+        );
     }
 
     async fn deliver_one(
@@ -917,7 +997,15 @@ mod tests {
         session_id: &str,
         request_id: &str,
     ) -> Result<DeliveryReport, ScopeError> {
-        deliver(state, session_id, "do it".into(), request_id.into(), DEADLINE, None).await
+        deliver(
+            state,
+            session_id,
+            "do it".into(),
+            request_id.into(),
+            DEADLINE,
+            None,
+        )
+        .await
     }
 
     /// The observer saw the pane idle with no prompt: ready for a delivery.
@@ -934,12 +1022,20 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_start_caused_only_by_this_delivery_is_its_run() {
         let session_id = "deliver-causal";
-        let (backend, state) = pane(session_id, vec![draft(session_id, AgentControlState::Working)]);
+        let (backend, state) = pane(
+            session_id,
+            vec![draft(session_id, AgentControlState::Working)],
+        );
         ready_pane(&state, session_id);
         let cursor = cursor_now(&state.agent_events);
 
-        let report = deliver_one(&state, session_id, "sv-goal-r1-d1").await.expect("typed");
-        let start = state.agent_events.latest(session_id).expect("the start reading");
+        let report = deliver_one(&state, session_id, "sv-goal-r1-d1")
+            .await
+            .expect("typed");
+        let start = state
+            .agent_events
+            .latest(session_id)
+            .expect("the start reading");
         assert!(start.sequence > cursor);
         assert_eq!(
             report,
@@ -950,7 +1046,10 @@ mod tests {
             }
         );
         assert_eq!(
-            ferryx_hub::agent_control::pty_run_start(&run_id(&state, session_id, start.sequence), session_id),
+            ferryx_hub::agent_control::pty_run_start(
+                &run_id(&state, session_id, start.sequence),
+                session_id
+            ),
             Some((state.agent_events.instance(), start.sequence))
         );
         assert_one_submit(&backend);
@@ -972,7 +1071,9 @@ mod tests {
             bus.publish(draft("deliver-foreign", AgentControlState::Working));
         });
 
-        let report = deliver_one(&state, session_id, "sv-goal-r1-d1").await.expect("typed");
+        let report = deliver_one(&state, session_id, "sv-goal-r1-d1")
+            .await
+            .expect("typed");
         other.await.expect("the other input");
         assert_eq!(
             report,
@@ -995,7 +1096,9 @@ mod tests {
         ready_pane(&state, session_id);
 
         assert_eq!(
-            deliver_one(&state, session_id, "sv-goal-r1-d2").await.expect("typed"),
+            deliver_one(&state, session_id, "sv-goal-r1-d2")
+                .await
+                .expect("typed"),
             DeliveryReport::Accepted {
                 request_id: "sv-goal-r1-d2".into(),
                 session_id: session_id.into(),
@@ -1008,11 +1111,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_refused_delivery_types_nothing() {
         let session_id = "deliver-human-typing";
-        let (backend, state) = pane(session_id, vec![draft(session_id, AgentControlState::Working)]);
+        let (backend, state) = pane(
+            session_id,
+            vec![draft(session_id, AgentControlState::Working)],
+        );
         ready_pane(&state, session_id);
         crate::remote::server::agent_control_service::note_human_keystrokes(session_id);
 
-        let error = deliver_one(&state, session_id, "sv-goal-r1-d3").await.expect_err("refused");
+        let error = deliver_one(&state, session_id, "sv-goal-r1-d3")
+            .await
+            .expect_err("refused");
         assert_eq!(error.code, ScopeErrorCode::ControlConflict);
         assert_eq!(backend.write_attempts.load(Ordering::SeqCst), 0);
     }
@@ -1086,7 +1194,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_busy_pane_is_never_typed_into() {
         let session_id = "deliver-busy";
-        let (backend, state) = pane(session_id, vec![draft(session_id, AgentControlState::Working)]);
+        let (backend, state) = pane(
+            session_id,
+            vec![draft(session_id, AgentControlState::Working)],
+        );
         // The agent is mid-turn: its next reading belongs to that turn, not to this request.
         let mut busy = draft(session_id, AgentControlState::Working);
         busy.screen_revision = Some("rev-earlier-turn".into());
@@ -1094,34 +1205,59 @@ mod tests {
         let begun = tokio::time::Instant::now();
 
         assert_eq!(
-            deliver_one(&state, session_id, "sv-goal-r1-d4").await.expect("not an error"),
-            not_ready_report(session_id, "sv-goal-r1-d4", Some("the pane is working, not idle"))
+            deliver_one(&state, session_id, "sv-goal-r1-d4")
+                .await
+                .expect("not an error"),
+            not_ready_report(
+                session_id,
+                "sv-goal-r1-d4",
+                Some("the pane is working, not idle")
+            )
         );
-        assert!(begun.elapsed() >= PANE_READY_WAIT, "it waited the bounded time for readiness");
-        assert_eq!(backend.write_attempts.load(Ordering::SeqCst), 0, "nothing was typed");
+        assert!(
+            begun.elapsed() >= PANE_READY_WAIT,
+            "it waited the bounded time for readiness"
+        );
+        assert_eq!(
+            backend.write_attempts.load(Ordering::SeqCst),
+            0,
+            "nothing was typed"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_pane_with_no_readings_is_never_typed_into() {
         let session_id = "deliver-fresh";
         // A pane launched just now: no reading yet, so a boot-time reading could pass for a start.
-        let (backend, state) = pane(session_id, vec![draft(session_id, AgentControlState::Working)]);
+        let (backend, state) = pane(
+            session_id,
+            vec![draft(session_id, AgentControlState::Working)],
+        );
 
         assert_eq!(
-            deliver_one(&state, session_id, "sv-goal-r1-d5").await.expect("not an error"),
+            deliver_one(&state, session_id, "sv-goal-r1-d5")
+                .await
+                .expect("not an error"),
             not_ready_report(
                 session_id,
                 "sv-goal-r1-d5",
                 Some("the pane has no observer reading yet (still starting)")
             )
         );
-        assert_eq!(backend.write_attempts.load(Ordering::SeqCst), 0, "nothing was typed");
+        assert_eq!(
+            backend.write_attempts.load(Ordering::SeqCst),
+            0,
+            "nothing was typed"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_busy_pane_that_turns_idle_within_the_wait_is_delivered_to() {
         let session_id = "deliver-busy-then-idle";
-        let (backend, state) = pane(session_id, vec![draft(session_id, AgentControlState::Working)]);
+        let (backend, state) = pane(
+            session_id,
+            vec![draft(session_id, AgentControlState::Working)],
+        );
         state
             .agent_events
             .publish(draft(session_id, AgentControlState::Working));
@@ -1136,7 +1272,10 @@ mod tests {
         ready_pane(&state, session_id);
 
         let report = delivery.await.expect("typed");
-        let start = state.agent_events.latest(session_id).expect("the start reading");
+        let start = state
+            .agent_events
+            .latest(session_id)
+            .expect("the start reading");
         assert_eq!(start.state, AgentControlState::Working);
         assert_eq!(
             report,
@@ -1152,7 +1291,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn input_of_another_request_with_no_reading_yet_keeps_the_pane_unready() {
         let session_id = "deliver-stale-ready";
-        let (backend, state) = pane(session_id, vec![draft(session_id, AgentControlState::Working)]);
+        let (backend, state) = pane(
+            session_id,
+            vec![draft(session_id, AgentControlState::Working)],
+        );
         ready_pane(&state, session_id);
         // A phone chat message is typed in full; the observer has not published its turn yet
         // (its Enter publishes nothing), so the latest reading is still the stale Idle.
@@ -1170,7 +1312,9 @@ mod tests {
         let begun = tokio::time::Instant::now();
 
         assert_eq!(
-            deliver_one(&state, session_id, "sv-goal-r1-d9").await.expect("not an error"),
+            deliver_one(&state, session_id, "sv-goal-r1-d9")
+                .await
+                .expect("not an error"),
             not_ready_report(
                 session_id,
                 "sv-goal-r1-d9",
@@ -1178,7 +1322,10 @@ mod tests {
             ),
             "the stale Idle cannot carry this request's start"
         );
-        assert!(begun.elapsed() >= PANE_READY_WAIT, "it waited the bounded time for readiness");
+        assert!(
+            begun.elapsed() >= PANE_READY_WAIT,
+            "it waited the bounded time for readiness"
+        );
         assert_eq!(
             backend.writes.lock().expect("writes").len(),
             2,
@@ -1189,7 +1336,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_pane_idle_after_other_input_is_delivered_to_once_the_observer_settles() {
         let session_id = "deliver-settled-ready";
-        let (backend, state) = pane(session_id, vec![draft(session_id, AgentControlState::Working)]);
+        let (backend, state) = pane(
+            session_id,
+            vec![draft(session_id, AgentControlState::Working)],
+        );
         ready_pane(&state, session_id);
         backend.skip_enters.store(1, Ordering::SeqCst);
         agent_control_service::send_text(
@@ -1211,12 +1361,17 @@ mod tests {
         after.screen_revision = Some("rev-after-the-phone-message".into());
         state.agent_events.publish(after);
 
-        let report = deliver_one(&state, session_id, "sv-goal-r1-d10").await.expect("typed");
+        let report = deliver_one(&state, session_id, "sv-goal-r1-d10")
+            .await
+            .expect("typed");
         assert!(
             tokio::time::Instant::now() >= settles,
             "nothing is typed before the other message is past the observer's settle horizon"
         );
-        let start = state.agent_events.latest(session_id).expect("the start reading");
+        let start = state
+            .agent_events
+            .latest(session_id)
+            .expect("the start reading");
         assert_eq!(
             report,
             DeliveryReport::Started {
@@ -1229,9 +1384,13 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_input_queued_ahead_and_typed_after_the_readiness_check_keeps_the_delivery_untyped() {
+    async fn an_input_queued_ahead_and_typed_after_the_readiness_check_keeps_the_delivery_untyped()
+    {
         let session_id = "deliver-queued-ahead";
-        let (backend, state) = pane(session_id, vec![draft(session_id, AgentControlState::Working)]);
+        let (backend, state) = pane(
+            session_id,
+            vec![draft(session_id, AgentControlState::Working)],
+        );
         ready_pane(&state, session_id);
         // The input ahead is a phone chat message: another request id typed through the same
         // per-pane queue and writer. It holds the pane's step inside its first write until
@@ -1256,7 +1415,11 @@ mod tests {
         entered_rx.await.expect("the input ahead is being typed");
         // Marked at the write itself, while its transaction is still running: a mark issued
         // only after the transaction joins would leave the ledger unchanged here.
-        assert_eq!(state.agent_events.input_cursor(), before + 1, "the first write was marked");
+        assert_eq!(
+            state.agent_events.input_cursor(),
+            before + 1,
+            "the first write was marked"
+        );
         // The observer then reads the pane idle again and the first write settles, so the
         // readiness check before the cursor passes; the Enter ahead is still to come.
         let mut after = draft(session_id, AgentControlState::Idle);
@@ -1275,7 +1438,11 @@ mod tests {
         let cursor = state.agent_events.input_cursor();
         release_tx.send(()).expect("release the input ahead");
         ahead.await.expect("the input ahead").expect("typed");
-        assert_eq!(state.agent_events.input_cursor(), cursor + 1, "the Enter ahead was marked");
+        assert_eq!(
+            state.agent_events.input_cursor(),
+            cursor + 1,
+            "the Enter ahead was marked"
+        );
 
         assert_eq!(
             delivery.await.expect("typed"),
@@ -1288,7 +1455,11 @@ mod tests {
              pane is no longer observed ready, so nothing is typed"
         );
         let writes = backend.writes.lock().expect("writes").clone();
-        assert_eq!(writes.len(), 2, "only the message ahead was typed: {writes:?}");
+        assert_eq!(
+            writes.len(),
+            2,
+            "only the message ahead was typed: {writes:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1310,7 +1481,9 @@ mod tests {
             bus.publish(draft("deliver-keystroke", AgentControlState::Working));
         });
 
-        let report = deliver_one(&state, session_id, "sv-goal-r1-d8").await.expect("typed");
+        let report = deliver_one(&state, session_id, "sv-goal-r1-d8")
+            .await
+            .expect("typed");
         person.await.expect("the person typing");
         assert_eq!(
             report,
@@ -1355,7 +1528,10 @@ mod tests {
             })
         );
         // A typed send without a readable receipt is never a start.
-        for reply in [serde_json::json!({}), serde_json::json!({"delivery": {"stage": "started"}})] {
+        for reply in [
+            serde_json::json!({}),
+            serde_json::json!({"delivery": {"stage": "started"}}),
+        ] {
             assert_eq!(
                 hub_delivery_from_reply(&reply),
                 Delivery::Uncertain {
@@ -1429,7 +1605,10 @@ mod tests {
             message: Some("the pane is blocked on an open menu prompt (p-1)".into()),
         };
         let wire = serde_json::to_value(&report).unwrap();
-        assert_eq!(wire["message"], "the pane is blocked on an open menu prompt (p-1)");
+        assert_eq!(
+            wire["message"],
+            "the pane is blocked on an open menu prompt (p-1)"
+        );
         let delivery = hub_delivery_from_reply(&serde_json::json!({ "delivery": wire }));
         assert_eq!(
             delivery,
@@ -1476,7 +1655,10 @@ mod tests {
             "the pane is blocked on an open menu prompt (p-1)"
         );
         reading.prompt_id = None;
-        assert_eq!(not_ready_message(Some(&reading)), "the pane is blocked, not idle");
+        assert_eq!(
+            not_ready_message(Some(&reading)),
+            "the pane is blocked, not idle"
+        );
         reading.state = AgentControlState::Idle;
         assert_eq!(
             not_ready_message(Some(&reading)),
@@ -1488,7 +1670,13 @@ mod tests {
     fn a_delivery_waits_the_asked_time_within_bounds() {
         assert_eq!(observe_deadline(0), turn_start_deadline());
         assert_eq!(observe_deadline(5_000), Duration::from_millis(5_000));
-        assert_eq!(observe_deadline(1), Duration::from_millis(TURN_START_MIN_MS));
-        assert_eq!(observe_deadline(u64::MAX), Duration::from_millis(TURN_START_MAX_MS));
+        assert_eq!(
+            observe_deadline(1),
+            Duration::from_millis(TURN_START_MIN_MS)
+        );
+        assert_eq!(
+            observe_deadline(u64::MAX),
+            Duration::from_millis(TURN_START_MAX_MS)
+        );
     }
 }

@@ -63,7 +63,12 @@ async fn an_open_gateway_connection_holds_no_guard_between_requests() {
     let (mut client, server) = tokio::io::duplex(4096);
     let (closed, mut receiver) = tokio::sync::watch::channel(false);
     let listener = Listener {
-        connection: Some(Connection { stream: server, closed, read_deadline: None, write_deadline: None }),
+        connection: Some(Connection {
+            stream: server,
+            closed,
+            read_deadline: None,
+            write_deadline: None,
+        }),
     };
     let serving = tokio::spawn(async move {
         let _ = axum::serve(listener, guard_each_request(router, admit))
@@ -80,15 +85,23 @@ async fn an_open_gateway_connection_holds_no_guard_between_requests() {
     let mut response = Vec::new();
     while !response.ends_with(b"\r\n\r\n1") {
         let mut byte = [0];
-        tokio::time::timeout(std::time::Duration::from_secs(5), client.read_exact(&mut byte))
-            .await
-            .expect("response arrives")
-            .expect("response byte");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_exact(&mut byte),
+        )
+        .await
+        .expect("response arrives")
+        .expect("response byte");
         response.push(byte[0]);
     }
     // Then: the request held the guard while it ran, and the idle open connection holds none,
     // so a handover commit waiting for in-flight requests is not blocked by it.
-    assert_eq!(held.load(Ordering::SeqCst), 0, "{}", String::from_utf8_lossy(&response));
+    assert_eq!(
+        held.load(Ordering::SeqCst),
+        0,
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
     drop(client);
     serving.abort();
 }
@@ -102,7 +115,12 @@ async fn a_refused_admission_answers_service_unavailable() {
     let (mut client, server) = tokio::io::duplex(4096);
     let (closed, _receiver) = tokio::sync::watch::channel(false);
     let listener = Listener {
-        connection: Some(Connection { stream: server, closed, read_deadline: None, write_deadline: None }),
+        connection: Some(Connection {
+            stream: server,
+            closed,
+            read_deadline: None,
+            write_deadline: None,
+        }),
     };
     let serving = tokio::spawn(async move {
         let _ = axum::serve(listener, guard_each_request(router, admit)).await;
@@ -113,13 +131,19 @@ async fn a_refused_admission_answers_service_unavailable() {
         .await
         .unwrap();
     let mut response = Vec::new();
-    tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut response))
-        .await
-        .expect("response arrives")
-        .expect("response read");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.read_to_end(&mut response),
+    )
+    .await
+    .expect("response arrives")
+    .expect("response read");
     // Then: it is refused with the code and the handler never runs.
     let text = String::from_utf8_lossy(&response);
     assert!(text.starts_with("HTTP/1.1 503"), "{text}");
-    assert!(text.contains("HOST_UNAVAILABLE") && !text.contains("served"), "{text}");
+    assert!(
+        text.contains("HOST_UNAVAILABLE") && !text.contains("served"),
+        "{text}"
+    );
     serving.abort();
 }

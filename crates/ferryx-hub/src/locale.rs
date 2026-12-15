@@ -23,7 +23,10 @@ pub struct OwnerLocale {
 
 impl OwnerLocale {
     pub fn new(language: &str, timezone: Tz) -> Self {
-        Self { language: primary_subtag(language).unwrap_or_else(|| "en".into()), timezone }
+        Self {
+            language: primary_subtag(language).unwrap_or_else(|| "en".into()),
+            timezone,
+        }
     }
 
     pub fn korean() -> Self {
@@ -56,7 +59,11 @@ impl OwnerLocale {
 
     /// The Korean text for a Korean owner, the English text for everyone else.
     pub fn pick<'a>(&self, korean: &'a str, english: &'a str) -> &'a str {
-        if self.is_korean() { korean } else { english }
+        if self.is_korean() {
+            korean
+        } else {
+            english
+        }
     }
 
     /// The owner's calendar date of `at`.
@@ -101,16 +108,27 @@ impl OwnerLocale {
     /// True when prose (letters only) is mostly not in the owner's script: under 30% of its
     /// letters. Text with no letters is not foreign.
     pub fn is_foreign_prose(&self, text: &str) -> bool {
-        let (letters, own) = text.chars().filter(|c| c.is_alphabetic()).fold((0usize, 0usize), |(l, o), c| {
-            (l + 1, o + usize::from(self.is_owner_letter(c)))
-        });
+        let (letters, own) = text
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .fold((0usize, 0usize), |(l, o), c| {
+                (l + 1, o + usize::from(self.is_owner_letter(c)))
+            });
         letters > 0 && own * 10 < letters * 3
     }
 }
 
 fn primary_subtag(tag: &str) -> Option<String> {
-    let primary = tag.trim().split(['-', '_', '.', '@']).next()?.trim().to_ascii_lowercase();
-    (primary.len() >= 2 && primary.len() <= 3 && primary.chars().all(|c| c.is_ascii_alphabetic()) && primary != "c")
+    let primary = tag
+        .trim()
+        .split(['-', '_', '.', '@'])
+        .next()?
+        .trim()
+        .to_ascii_lowercase();
+    (primary.len() >= 2
+        && primary.len() <= 3
+        && primary.chars().all(|c| c.is_ascii_alphabetic())
+        && primary != "c")
         .then_some(primary)
 }
 
@@ -138,7 +156,8 @@ fn timezone_from(name: &str) -> Option<Tz> {
     let name = name.trim().trim_start_matches(':');
     name.parse::<Tz>().ok().or_else(|| {
         // A TZ path such as /usr/share/zoneinfo/Asia/Seoul.
-        name.split_once("zoneinfo/").and_then(|(_, zone)| zone.parse::<Tz>().ok())
+        name.split_once("zoneinfo/")
+            .and_then(|(_, zone)| zone.parse::<Tz>().ok())
     })
 }
 
@@ -153,22 +172,40 @@ fn system_timezone() -> Option<Tz> {
 }
 
 /// The configured locale: explicit settings, then the system's, then English/UTC.
-pub fn from_settings(language: Option<&str>, timezone: Option<&str>, system_language: Option<&str>, system_zone: Option<Tz>) -> OwnerLocale {
+pub fn from_settings(
+    language: Option<&str>,
+    timezone: Option<&str>,
+    system_language: Option<&str>,
+    system_zone: Option<Tz>,
+) -> OwnerLocale {
     let language = language
         .and_then(primary_subtag)
         .or_else(|| system_language.and_then(primary_subtag))
         .unwrap_or_else(|| "en".into());
-    let zone = timezone.and_then(timezone_from).or(system_zone).unwrap_or(chrono_tz::UTC);
-    OwnerLocale { language, timezone: zone }
+    let zone = timezone
+        .and_then(timezone_from)
+        .or(system_zone)
+        .unwrap_or(chrono_tz::UTC);
+    OwnerLocale {
+        language,
+        timezone: zone,
+    }
 }
 
 fn configured() -> &'static OwnerLocale {
     static LOCALE: OnceLock<OwnerLocale> = OnceLock::new();
     LOCALE.get_or_init(|| {
         let locale = from_settings(
-            crate::hub_env::var("FERRYX_HUB_OWNER_LANGUAGE").ok().as_deref(),
-            crate::hub_env::var("FERRYX_HUB_OWNER_TIMEZONE").ok().as_deref(),
-            std::env::var("LC_ALL").ok().or_else(|| std::env::var("LANG").ok()).as_deref(),
+            crate::hub_env::var("FERRYX_HUB_OWNER_LANGUAGE")
+                .ok()
+                .as_deref(),
+            crate::hub_env::var("FERRYX_HUB_OWNER_TIMEZONE")
+                .ok()
+                .as_deref(),
+            std::env::var("LC_ALL")
+                .ok()
+                .or_else(|| std::env::var("LANG").ok())
+                .as_deref(),
             system_timezone(),
         );
         tracing::info!(language = %locale.language, timezone = %locale.timezone, "owner locale");
@@ -221,22 +258,44 @@ mod tests {
     #[test]
     fn settings_win_then_the_system_then_english_utc() {
         let seoul = from_settings(Some("ko-KR"), Some("Asia/Seoul"), Some("en_US.UTF-8"), None);
-        assert_eq!((seoul.language.as_str(), seoul.timezone), ("ko", chrono_tz::Asia::Seoul));
-        let system = from_settings(None, None, Some("ja_JP.UTF-8"), Some(chrono_tz::Asia::Tokyo));
-        assert_eq!((system.language.as_str(), system.timezone), ("ja", chrono_tz::Asia::Tokyo));
+        assert_eq!(
+            (seoul.language.as_str(), seoul.timezone),
+            ("ko", chrono_tz::Asia::Seoul)
+        );
+        let system = from_settings(
+            None,
+            None,
+            Some("ja_JP.UTF-8"),
+            Some(chrono_tz::Asia::Tokyo),
+        );
+        assert_eq!(
+            (system.language.as_str(), system.timezone),
+            ("ja", chrono_tz::Asia::Tokyo)
+        );
         let bare = from_settings(None, Some("not/a-zone"), Some("C"), None);
-        assert_eq!((bare.language.as_str(), bare.timezone), ("en", chrono_tz::UTC));
-        assert_eq!(from_settings(None, Some("/usr/share/zoneinfo/Europe/Paris"), None, None).timezone, chrono_tz::Europe::Paris);
+        assert_eq!(
+            (bare.language.as_str(), bare.timezone),
+            ("en", chrono_tz::UTC)
+        );
+        assert_eq!(
+            from_settings(None, Some("/usr/share/zoneinfo/Europe/Paris"), None, None).timezone,
+            chrono_tz::Europe::Paris
+        );
     }
 
     #[test]
     fn days_and_scripts_follow_the_owner() {
-        let at = DateTime::parse_from_rfc3339("2026-10-31T16:30:00Z").unwrap().with_timezone(&Utc);
+        let at = DateTime::parse_from_rfc3339("2026-10-31T16:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let seoul = OwnerLocale::korean();
         let utc = OwnerLocale::english_utc();
         assert_eq!(seoul.local_date(at).to_string(), "2026-11-01");
         assert_eq!(utc.local_date(at).to_string(), "2026-10-31");
-        assert_eq!(seoul.day_start(seoul.local_date(at)).to_rfc3339(), "2026-10-31T15:00:00+00:00");
+        assert_eq!(
+            seoul.day_start(seoul.local_date(at)).to_rfc3339(),
+            "2026-10-31T15:00:00+00:00"
+        );
         assert_eq!(seoul.format(at, "%m-%d %H:%M"), "11-01 01:30 KST");
         assert!(seoul.is_foreign_prose("I'll wait for the login attempt result."));
         assert!(!seoul.is_foreign_prose("메일 제목은 \"Sign in to Ferryx\"입니다."));

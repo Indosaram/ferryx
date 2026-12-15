@@ -193,7 +193,11 @@ pub fn store_passphrase(credential_key: &[u8; 32]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"ferryx-mail sqlcipher store key v1\0");
     hasher.update(credential_key);
-    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Makes `path` private to the user: 0700 for a directory, 0600 for a file. Unix only; on
@@ -211,8 +215,13 @@ pub fn restrict_to_owner(path: &Path) {
         }
         let mode = if metadata.is_dir() { 0o700 } else { 0o600 };
         if metadata.permissions().mode() & 0o777 != mode {
-            if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
-                log::warn!("could not restrict {} to its owner: {error}", path.display());
+            if let Err(error) =
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            {
+                log::warn!(
+                    "could not restrict {} to its owner: {error}",
+                    path.display()
+                );
             }
         }
     }
@@ -257,7 +266,9 @@ fn restrict_store(data_dir: &Path, db_path: &Path) {
 ///
 /// Blocking (disk, SQLCipher key derivation): call it off the async runtime.
 pub fn open(data_dir: &Path, credential_key: [u8; 32]) -> Result<EventSender> {
-    let _serialized = OPEN_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _serialized = OPEN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(events) = OPENED.get() {
         return Ok(events.clone());
     }
@@ -276,7 +287,11 @@ pub fn open(data_dir: &Path, credential_key: [u8; 32]) -> Result<EventSender> {
         db_path,
         // The transfer artifact keys its database copy with this; empty while the store is
         // still plaintext (a conversion that failed this run is retried at the next open).
-        sqlcipher_key: if opened.encrypted { passphrase } else { String::new() },
+        sqlcipher_key: if opened.encrypted {
+            passphrase
+        } else {
+            String::new()
+        },
         credential_key,
     });
     state::set_ctx(Arc::clone(&ctx))?;
@@ -344,7 +359,12 @@ fn text(ptr: *const c_char) -> String {
 /// - `calendarAutoDeclined`: `provider` is the decimal count;
 /// - `rsvpReply`: `provider` is the state (`failed` | `drained`), `reason` is JSON
 ///   `{"eventId": String, "summary": String, "error": String|null}`.
-fn map_event(event_type: &str, account_id: String, provider: String, reason: String) -> Option<MailEvent> {
+fn map_event(
+    event_type: &str,
+    account_id: String,
+    provider: String,
+    reason: String,
+) -> Option<MailEvent> {
     let non_empty = |text: String| Some(text).filter(|text| !text.is_empty());
     Some(match event_type {
         "accounts-changed" => MailEvent::AccountsChanged { account_id },
@@ -356,7 +376,12 @@ fn map_event(event_type: &str, account_id: String, provider: String, reason: Str
         "auth-refresh-succeeded" => MailEvent::AuthRefreshSucceeded { account_id },
         "scheduler" => {
             let detail: serde_json::Value = serde_json::from_str(&reason).unwrap_or_default();
-            let field = |name: &str| detail.get(name).and_then(|value| value.as_str()).map(str::to_owned);
+            let field = |name: &str| {
+                detail
+                    .get(name)
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned)
+            };
             MailEvent::Scheduler {
                 event: provider,
                 item_id: field("itemId").unwrap_or_default(),
@@ -377,7 +402,11 @@ fn map_event(event_type: &str, account_id: String, provider: String, reason: Str
                 email_ids: detail
                     .get("emailIds")
                     .and_then(|ids| ids.as_array())
-                    .map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_owned)).collect())
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(|id| id.as_str().map(str::to_owned))
+                            .collect()
+                    })
                     .unwrap_or_default(),
                 op: provider,
                 error: detail
@@ -401,7 +430,12 @@ fn map_event(event_type: &str, account_id: String, provider: String, reason: Str
         },
         "rsvpReply" => {
             let detail: serde_json::Value = serde_json::from_str(&reason).unwrap_or_default();
-            let field = |name: &str| detail.get(name).and_then(|value| value.as_str()).map(str::to_owned);
+            let field = |name: &str| {
+                detail
+                    .get(name)
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned)
+            };
             MailEvent::RsvpReply {
                 account_id,
                 state: provider,
@@ -415,14 +449,22 @@ fn map_event(event_type: &str, account_id: String, provider: String, reason: Str
         },
         "otpDetected" => {
             let detail: serde_json::Value = serde_json::from_str(&reason).unwrap_or_default();
-            let field = |name: &str| detail.get(name).and_then(|value| value.as_str()).map(str::to_owned);
+            let field = |name: &str| {
+                detail
+                    .get(name)
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned)
+            };
             MailEvent::OtpDetected {
                 account_id,
                 email_id: field("emailId").unwrap_or_default(),
                 sender: field("sender").unwrap_or_default(),
                 subject: field("subject").unwrap_or_default(),
                 code: provider,
-                expires_at_ms: detail.get("expiresAtMs").and_then(|v| v.as_i64()).unwrap_or_default(),
+                expires_at_ms: detail
+                    .get("expiresAtMs")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or_default(),
             }
         }
         "backfill" => {
@@ -430,9 +472,18 @@ fn map_event(event_type: &str, account_id: String, provider: String, reason: Str
             MailEvent::Backfill {
                 account_id,
                 state: provider,
-                completed: detail.get("completed").and_then(|v| v.as_u64()).unwrap_or_default() as u32,
-                total: detail.get("total").and_then(|v| v.as_u64()).unwrap_or_default() as u32,
-                error: detail.get("error").and_then(|v| v.as_str()).map(str::to_owned),
+                completed: detail
+                    .get("completed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_default() as u32,
+                total: detail
+                    .get("total")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_default() as u32,
+                error: detail
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
             }
         }
         "outbox" => {
@@ -440,8 +491,14 @@ fn map_event(event_type: &str, account_id: String, provider: String, reason: Str
             MailEvent::Outbox {
                 account_id,
                 state: provider,
-                count: detail.get("count").and_then(|v| v.as_u64()).unwrap_or_default() as u32,
-                error: detail.get("error").and_then(|v| v.as_str()).map(str::to_owned),
+                count: detail
+                    .get("count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_default() as u32,
+                error: detail
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
             }
         }
         "importProgress" => {
@@ -449,10 +506,22 @@ fn map_event(event_type: &str, account_id: String, provider: String, reason: Str
             MailEvent::ImportProgress {
                 account_id,
                 state: provider,
-                processed: detail.get("processed").and_then(|v| v.as_u64()).unwrap_or_default() as u32,
-                total: detail.get("total").and_then(|v| v.as_u64()).unwrap_or_default() as u32,
-                imported: detail.get("imported").and_then(|v| v.as_u64()).unwrap_or_default() as u32,
-                error: detail.get("error").and_then(|v| v.as_str()).map(str::to_owned),
+                processed: detail
+                    .get("processed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_default() as u32,
+                total: detail
+                    .get("total")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_default() as u32,
+                imported: detail
+                    .get("imported")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_default() as u32,
+                error: detail
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
             }
         }
         "behaviorPrefsChanged" => MailEvent::BehaviorPrefsChanged,
@@ -465,8 +534,14 @@ fn map_event(event_type: &str, account_id: String, provider: String, reason: Str
             MailEvent::AgentStream {
                 session_id: account_id,
                 event: provider,
-                content: detail.get("content").and_then(|v| v.as_str()).map(str::to_owned),
-                error: detail.get("error").and_then(|v| v.as_str()).map(str::to_owned),
+                content: detail
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                error: detail
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
             }
         }
         "gatekeeperPending" => {
@@ -507,7 +582,12 @@ unsafe extern "C" fn on_event(
     provider: *const c_char,
     reason: *const c_char,
 ) {
-    if let Some(event) = map_event(&text(event_type), text(account_id), text(provider), text(reason)) {
+    if let Some(event) = map_event(
+        &text(event_type),
+        text(account_id),
+        text(provider),
+        text(reason),
+    ) {
         send(event);
     }
 }
@@ -556,7 +636,10 @@ mod tests {
     #[test]
     fn the_store_lives_in_a_mail_directory() {
         assert_eq!(db_path(Path::new("/d")), PathBuf::from("/d/mail/mail.db"));
-        assert_eq!(attachment_cache_dir(Path::new("/d")), PathBuf::from("/d/mail/AttachmentCache"));
+        assert_eq!(
+            attachment_cache_dir(Path::new("/d")),
+            PathBuf::from("/d/mail/AttachmentCache")
+        );
     }
 
     #[test]
@@ -592,15 +675,38 @@ mod tests {
                 "error": "smtp down",
             })
         );
-        let no_account = map_event("scheduler", String::new(), "reminderTriggered".into(), r#"{"itemId":"e1","emailId":"e1"}"#.into()).unwrap();
-        assert!(matches!(no_account, MailEvent::Scheduler { account_id: None, email_id: Some(_), error: None, .. }));
+        let no_account = map_event(
+            "scheduler",
+            String::new(),
+            "reminderTriggered".into(),
+            r#"{"itemId":"e1","emailId":"e1"}"#.into(),
+        )
+        .unwrap();
+        assert!(matches!(
+            no_account,
+            MailEvent::Scheduler {
+                account_id: None,
+                email_id: Some(_),
+                error: None,
+                ..
+            }
+        ));
     }
 
     #[test]
     fn sync_and_mutation_events_map_to_the_c1_shape() {
-        let sync = serde_json::to_value(map_event("sync", "a".into(), "error".into(), "timeout".into()).unwrap()).unwrap();
-        assert_eq!(sync, serde_json::json!({"kind": "sync", "accountId": "a", "state": "error", "error": "timeout"}));
-        let done = serde_json::to_value(map_event("sync", "a".into(), "finished".into(), String::new()).unwrap()).unwrap();
+        let sync = serde_json::to_value(
+            map_event("sync", "a".into(), "error".into(), "timeout".into()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sync,
+            serde_json::json!({"kind": "sync", "accountId": "a", "state": "error", "error": "timeout"})
+        );
+        let done = serde_json::to_value(
+            map_event("sync", "a".into(), "finished".into(), String::new()).unwrap(),
+        )
+        .unwrap();
         assert_eq!(done["error"], serde_json::Value::Null);
         let failed = map_event(
             "mutationFailed",
@@ -625,7 +731,10 @@ mod tests {
     #[test]
     fn connection_queue_and_calendar_events_map_to_their_wire_shape() {
         let wire = |event_type: &str, provider: &str, reason: &str| {
-            serde_json::to_value(map_event(event_type, "a".into(), provider.into(), reason.into()).unwrap()).unwrap()
+            serde_json::to_value(
+                map_event(event_type, "a".into(), provider.into(), reason.into()).unwrap(),
+            )
+            .unwrap()
         };
         assert_eq!(
             wire("connection", "disconnected", ""),
@@ -641,7 +750,11 @@ mod tests {
             serde_json::json!({"kind": "calendarAutoDeclined", "accountId": "a", "count": 3})
         );
         assert_eq!(
-            wire("rsvpReply", "failed", r#"{"eventId":"ev1","summary":"Review","error":"rejected"}"#),
+            wire(
+                "rsvpReply",
+                "failed",
+                r#"{"eventId":"ev1","summary":"Review","error":"rejected"}"#
+            ),
             serde_json::json!({
                 "kind": "rsvpReply",
                 "accountId": "a",
@@ -651,13 +764,24 @@ mod tests {
                 "error": "rejected",
             })
         );
-        assert_eq!(wire("rsvpReply", "drained", r#"{"eventId":"ev1","summary":"","error":null}"#)["error"], serde_json::Value::Null);
+        assert_eq!(
+            wire(
+                "rsvpReply",
+                "drained",
+                r#"{"eventId":"ev1","summary":"","error":null}"#
+            )["error"],
+            serde_json::Value::Null
+        );
         assert_eq!(
             wire("unreadChanged", "7", ""),
             serde_json::json!({"kind": "unreadChanged", "totalUnread": 7})
         );
         assert_eq!(
-            wire("otpDetected", "482910", r#"{"emailId":"e1","sender":"auth@acme.test","subject":"Code","expiresAtMs":1700000000000}"#),
+            wire(
+                "otpDetected",
+                "482910",
+                r#"{"emailId":"e1","sender":"auth@acme.test","subject":"Code","expiresAtMs":1700000000000}"#
+            ),
             serde_json::json!({
                 "kind": "otpDetected",
                 "accountId": "a",
@@ -669,7 +793,11 @@ mod tests {
             })
         );
         assert_eq!(
-            wire("backfill", "progress", r#"{"completed":10,"total":25,"error":null}"#),
+            wire(
+                "backfill",
+                "progress",
+                r#"{"completed":10,"total":25,"error":null}"#
+            ),
             serde_json::json!({"kind": "backfill", "accountId": "a", "state": "progress", "completed": 10, "total": 25, "error": null})
         );
         assert_eq!(
@@ -677,7 +805,11 @@ mod tests {
             serde_json::json!({"kind": "outbox", "accountId": "a", "state": "flushed", "count": 2, "error": null})
         );
         assert_eq!(
-            wire("importProgress", "completed", r#"{"processed":5,"total":5,"imported":4,"error":null}"#),
+            wire(
+                "importProgress",
+                "completed",
+                r#"{"processed":5,"total":5,"imported":4,"error":null}"#
+            ),
             serde_json::json!({"kind": "importProgress", "accountId": "a", "state": "completed", "processed": 5, "total": 5, "imported": 4, "error": null})
         );
         assert_eq!(
@@ -689,7 +821,11 @@ mod tests {
             serde_json::json!({"kind": "lifecycle", "state": "ready", "generation": 2})
         );
         assert_eq!(
-            wire("agentStream", "chunk", r#"{"content":"hello","error":null}"#),
+            wire(
+                "agentStream",
+                "chunk",
+                r#"{"content":"hello","error":null}"#
+            ),
             serde_json::json!({"kind": "agentStream", "sessionId": "a", "event": "chunk", "content": "hello", "error": null})
         );
     }
@@ -701,7 +837,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "ferryx-mail-perm-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("mail.db");
@@ -710,8 +849,14 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         restrict_to_owner(&dir);
         restrict_to_owner(&file);
-        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -46,15 +46,22 @@ pub(crate) async fn http_observe(
     headers: HeaderMap,
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match agent_control_service::http_machine_peer_async(&state, &headers, true).await {
+    let device = match agent_control_service::http_machine_peer_async(&state, &headers, true).await
+    {
         Ok(device) => device,
         Err(response) => return *response,
     };
     let Ok(Json(observation)) = body else {
-        return reference_chat_error(ScopeErrorCode::InvalidRequest, "the body must be one observation");
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the body must be one observation",
+        );
     };
     let hosts = crate::supervisor_move::paired_host_views().await;
-    let sender = device.account_machine_id.as_deref().or(device.installation_id.as_deref());
+    let sender = device
+        .account_machine_id
+        .as_deref()
+        .or(device.installation_id.as_deref());
     match crate::hub_runtime::apply_observation(sender, &hosts, observation).await {
         Ok(value) => no_store(value),
         Err(failure) => service_refusal(&failure),
@@ -79,7 +86,9 @@ pub(crate) async fn http_lane_lifecycle(
     headers: HeaderMap,
     body: Result<Json<LaneLifecycleBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_machine_peer_async(&state, &headers, true).await {
+    if let Err(response) =
+        agent_control_service::http_machine_peer_async(&state, &headers, true).await
+    {
         return *response;
     }
     let Ok(Json(request)) = body else {
@@ -129,7 +138,9 @@ pub(crate) async fn http_panel(
     if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
         return response;
     }
-    no_store(serde_json::json!(crate::hub_runtime::supervisor_panel(&state).await))
+    no_store(serde_json::json!(
+        crate::hub_runtime::supervisor_panel(&state).await
+    ))
 }
 
 /// `GET /api/v1/supervisor/prs`: the pull-request lane, ordered by who acts next. Owner only,
@@ -144,11 +155,12 @@ pub(crate) async fn http_prs(
     if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
         return response;
     }
-    let lane = crate::hub_runtime::supervisor_prs().unwrap_or(ferryx_hub::supervisor::pr_lane::PrLane {
-        prs: Vec::new(),
-        outage: None,
-        refreshed_at_ms: 0,
-    });
+    let lane =
+        crate::hub_runtime::supervisor_prs().unwrap_or(ferryx_hub::supervisor::pr_lane::PrLane {
+            prs: Vec::new(),
+            outage: None,
+            refreshed_at_ms: 0,
+        });
     no_store(serde_json::json!(lane.feed()))
 }
 
@@ -162,7 +174,9 @@ pub(crate) async fn http_fleet_sessions(
     if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
         return response;
     }
-    no_store(serde_json::json!({ "sessions": crate::hub_runtime::panel_autonomy::fleet_sessions(&state).await }))
+    no_store(
+        serde_json::json!({ "sessions": crate::hub_runtime::panel_autonomy::fleet_sessions(&state).await }),
+    )
 }
 
 pub(crate) async fn http_pause(
@@ -183,7 +197,9 @@ pub(crate) async fn http_pause(
     let by = format!("remote:{}", device.id);
     let Some(lane_key) = body.lane_key else {
         return match crate::hub_runtime::set_supervisor_paused(&state, body.paused, &by).await {
-            Ok(changed) => no_store(serde_json::json!({ "paused": body.paused, "changed": changed })),
+            Ok(changed) => {
+                no_store(serde_json::json!({ "paused": body.paused, "changed": changed }))
+            }
             Err(error) => control_refusal(&error),
         };
     };
@@ -216,7 +232,12 @@ fn control_refusal(error: &crate::hub_runtime::SupervisorControlError) -> Respon
         Refused::Undo(UndoError::Storage(_)) => StatusCode::INTERNAL_SERVER_ERROR,
         Refused::Undo(UndoError::Failed(_)) => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    machine_error_with_details(status, error.code(), &error.to_string(), serde_json::Map::new())
+    machine_error_with_details(
+        status,
+        error.code(),
+        &error.to_string(),
+        serde_json::Map::new(),
+    )
 }
 
 /// `POST /api/v1/supervisor/actions/{id}/undo`: the panel's Undo on one action-log line. Only a
@@ -231,7 +252,10 @@ pub(crate) async fn http_action_undo(
         Err(response) => return response,
     };
     let Ok(id) = id.parse::<i64>() else {
-        return reference_chat_error(ScopeErrorCode::InvalidRequest, "the action id must be a number");
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the action id must be a number",
+        );
     };
     tracing::info!(device = %device.id, id, "supervisor action undo requested");
     match crate::hub_runtime::undo_supervisor_action(&state, id).await {
@@ -283,11 +307,19 @@ pub(crate) async fn http_start(
 fn start_refusal(error: &HubStartError) -> Response {
     let mut details = serde_json::Map::new();
     let (status, code) = match error {
-        HubStartError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, SUPERVISOR_UNAVAILABLE_CODE),
+        HubStartError::Unavailable => {
+            (StatusCode::SERVICE_UNAVAILABLE, SUPERVISOR_UNAVAILABLE_CODE)
+        }
         HubStartError::HandedOver => (StatusCode::CONFLICT, SUPERVISOR_INVALID_STATE_CODE),
         HubStartError::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
-        HubStartError::Standby { holder_machine_id, holder_label } => {
-            details.insert("holderMachineId".into(), serde_json::json!(holder_machine_id));
+        HubStartError::Standby {
+            holder_machine_id,
+            holder_label,
+        } => {
+            details.insert(
+                "holderMachineId".into(),
+                serde_json::json!(holder_machine_id),
+            );
             details.insert("holderLabel".into(), serde_json::json!(holder_label));
             (StatusCode::CONFLICT, SUPERVISOR_STANDBY_CODE)
         }
@@ -333,7 +365,10 @@ pub(crate) async fn http_setup_status(
 pub(crate) async fn http_setup_run(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
-    body: Result<Json<crate::hub_runtime::SetupRunRequest>, axum::extract::rejection::JsonRejection>,
+    body: Result<
+        Json<crate::hub_runtime::SetupRunRequest>,
+        axum::extract::rejection::JsonRejection,
+    >,
 ) -> Response {
     if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
         return response;
@@ -360,7 +395,9 @@ pub(crate) async fn http_adopt_all(
         Ok(device) => device,
         Err(response) => return response,
     };
-    let caller = crate::hub_runtime::SupervisorCaller::Remote { device_id: device.id.clone() };
+    let caller = crate::hub_runtime::SupervisorCaller::Remote {
+        device_id: device.id.clone(),
+    };
     match crate::hub_runtime::supervisor_adopt_all(&state, caller).await {
         Ok(value) => no_store(value),
         Err(error) => setup_refusal(&error),
@@ -373,15 +410,13 @@ fn service_refusal(failure: &ferryx_hub::supervisor::request::RequestFailure) ->
     let status = StatusCode::from_u16(failure.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut details = serde_json::Map::new();
     if let Some((holder_machine_id, holder_label)) = &failure.holder {
-        details.insert("holderMachineId".into(), serde_json::json!(holder_machine_id));
+        details.insert(
+            "holderMachineId".into(),
+            serde_json::json!(holder_machine_id),
+        );
         details.insert("holderLabel".into(), serde_json::json!(holder_label));
     }
-    machine_error_with_details(
-        status,
-        &failure.code,
-        &failure.message,
-        details,
-    )
+    machine_error_with_details(status, &failure.code, &failure.message, details)
 }
 
 fn no_store(value: serde_json::Value) -> Response {
@@ -402,7 +437,8 @@ pub(crate) async fn http_request(
     headers: HeaderMap,
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match agent_control_service::http_machine_peer_async(&state, &headers, true).await {
+    let device = match agent_control_service::http_machine_peer_async(&state, &headers, true).await
+    {
         Ok(device) => device,
         Err(response) => return *response,
     };
@@ -505,10 +541,7 @@ pub(crate) struct TranscriptQuery {
 pub(crate) async fn http_transcript(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
-    query: Result<
-        axum::extract::Query<TranscriptQuery>,
-        axum::extract::rejection::QueryRejection,
-    >,
+    query: Result<axum::extract::Query<TranscriptQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     if let Err(response) = agent_control_service::http_device_async(&state, &headers, false).await {
         return response;
@@ -611,10 +644,15 @@ pub(crate) async fn http_move(
         Err(response) => return response,
     };
     let Ok(Json(body)) = body else {
-        return reference_chat_error(ScopeErrorCode::InvalidRequest, "the move body must be {force, replaceLocal?}");
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the move body must be {force, replaceLocal?}",
+        );
     };
     let by = format!("remote:{}", device.id);
-    match crate::supervisor_move::move_here_installed(&state, body.force, body.replace_local, &by).await {
+    match crate::supervisor_move::move_here_installed(&state, body.force, body.replace_local, &by)
+        .await
+    {
         Ok(moved) => no_store(serde_json::json!({ "moved": moved })),
         Err(error) => move_refusal(error),
     }
@@ -648,7 +686,10 @@ pub(crate) async fn http_adopt_archived(
         Err(response) => return response,
     };
     let Ok(Json(body)) = body else {
-        return reference_chat_error(ScopeErrorCode::InvalidRequest, "the body must be {goalIds?}");
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the body must be {goalIds?}",
+        );
     };
     let selections: Vec<Option<String>> = match body.goal_ids.filter(|ids| !ids.is_empty()) {
         Some(ids) => ids.into_iter().map(Some).collect(),
@@ -656,9 +697,15 @@ pub(crate) async fn http_adopt_archived(
     };
     let mut adopted = Vec::new();
     for selection in selections {
-        match crate::hub_runtime::adopt_archived_in_process(&state, &device.id, selection.clone()).await {
+        match crate::hub_runtime::adopt_archived_in_process(&state, &device.id, selection.clone())
+            .await
+        {
             Ok(reports) => {
-                adopted.extend(reports.into_iter().map(|report| serde_json::to_value(report).unwrap_or_default()));
+                adopted.extend(
+                    reports
+                        .into_iter()
+                        .map(|report| serde_json::to_value(report).unwrap_or_default()),
+                );
             }
             Err(failure) => adopted.push(serde_json::json!({
                 "goalId": selection,
@@ -675,7 +722,9 @@ pub(crate) async fn http_adopt_archived(
 
 /// The first entry's refusal when every adopt entry carries an error (and there is at least
 /// one), read back from its `RequestFailure::to_json` shape; `None` otherwise.
-fn all_failed(adopted: &[serde_json::Value]) -> Option<ferryx_hub::supervisor::request::RequestFailure> {
+fn all_failed(
+    adopted: &[serde_json::Value],
+) -> Option<ferryx_hub::supervisor::request::RequestFailure> {
     use ferryx_hub::supervisor::request::RequestFailure;
     let errors: Vec<&serde_json::Value> = adopted
         .iter()
@@ -685,10 +734,19 @@ fn all_failed(adopted: &[serde_json::Value]) -> Option<ferryx_hub::supervisor::r
         return None;
     }
     let error = errors[0];
-    let text = |key: &str| error.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+    let text = |key: &str| {
+        error
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
     let code = text("code").unwrap_or_else(|| "INTERNAL".to_owned());
     let mut failure = RequestFailure::new(&code, text("message").unwrap_or_default());
-    if let Some(status) = error.get("status").and_then(serde_json::Value::as_u64).and_then(|s| u16::try_from(s).ok()) {
+    if let Some(status) = error
+        .get("status")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|s| u16::try_from(s).ok())
+    {
         failure.status = status;
     }
     if error.get("holderMachineId").is_some() || error.get("holderLabel").is_some() {
@@ -712,11 +770,16 @@ pub(crate) async fn http_release_to(
     headers: HeaderMap,
     body: Result<Json<ReleaseToBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_machine_peer_async(&state, &headers, true).await {
+    if let Err(response) =
+        agent_control_service::http_machine_peer_async(&state, &headers, true).await
+    {
         return *response;
     }
     let Ok(Json(body)) = body else {
-        return reference_chat_error(ScopeErrorCode::InvalidRequest, "the body must be {targetMachineId}");
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the body must be {targetMachineId}",
+        );
     };
     match crate::hub_runtime::release_supervisor_to(&body.target_machine_id).await {
         Ok(checkpoint_id) => no_store(serde_json::json!({ "checkpointId": checkpoint_id })),
@@ -733,11 +796,18 @@ pub(crate) async fn http_checkpoint(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_machine_peer_async(&state, &headers, true).await {
+    if let Err(response) =
+        agent_control_service::http_machine_peer_async(&state, &headers, true).await
+    {
         return *response;
     }
     let Some(dir) = crate::supervisor_checkpoint::checkpoint_dir() else {
-        return machine_error_with_details(StatusCode::NOT_FOUND, "NOT_FOUND", "no supervisor checkpoint", serde_json::Map::new());
+        return machine_error_with_details(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "no supervisor checkpoint",
+            serde_json::Map::new(),
+        );
     };
     let store = crate::supervisor_checkpoint::CheckpointStore::new(dir);
     let read = tokio::task::spawn_blocking(move || {
@@ -754,11 +824,21 @@ pub(crate) async fn http_checkpoint(
             [
                 (header::CACHE_CONTROL, "no-store".to_owned()),
                 (header::CONTENT_TYPE, "application/zstd".to_owned()),
-                (header::HeaderName::from_static(crate::supervisor_checkpoint::CHECKPOINT_ID_HEADER), id),
+                (
+                    header::HeaderName::from_static(
+                        crate::supervisor_checkpoint::CHECKPOINT_ID_HEADER,
+                    ),
+                    id,
+                ),
             ],
             bytes,
         )
             .into_response(),
-        None => machine_error_with_details(StatusCode::NOT_FOUND, "NOT_FOUND", "no supervisor checkpoint", serde_json::Map::new()),
+        None => machine_error_with_details(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "no supervisor checkpoint",
+            serde_json::Map::new(),
+        ),
     }
 }

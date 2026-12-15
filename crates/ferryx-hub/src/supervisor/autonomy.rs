@@ -19,11 +19,8 @@ use async_trait::async_trait;
 use sqlx::SqlitePool;
 
 use super::activity::SqliteActionLog;
-use super::answer_history::{
-    irreversible_or_external, AnswerContext, AnswerHistory, AnswerRecord,
-};
+use super::answer_history::{irreversible_or_external, AnswerContext, AnswerHistory, AnswerRecord};
 use super::answers::PromptSource;
-use crate::lanes::oversight::{AgentEvent, Backend, EventSupervision, StateSource};
 use super::panel_contract::{
     ActionEntry, ActionKind, ActionLog, AnswerDecision, Escalation, EvidenceRef, FleetSession,
     PendingPrompt, RuleStore, SessionControl, SessionRef, StandingRule, UndoHandle,
@@ -34,6 +31,7 @@ use super::rules::SqliteRuleStore;
 use super::undo::{ActionUndo, UndoError};
 use crate::error::Result;
 use crate::fleet::EscalationSource;
+use crate::lanes::oversight::{AgentEvent, Backend, EventSupervision, StateSource};
 use crate::meta::mhc_supervisor::AnswerGate;
 use crate::security::{auto_answer_decided, AutoDecision, Reading};
 
@@ -82,7 +80,13 @@ impl ActionLog for PublishingActionLog {
 
     async fn mark_undone(&self, id: i64, now_ms: i64) -> Result<()> {
         self.inner.mark_undone(id, now_ms).await?;
-        if let Some(entry) = self.inner.list_today(0).await?.into_iter().find(|entry| entry.id == id) {
+        if let Some(entry) = self
+            .inner
+            .list_today(0)
+            .await?
+            .into_iter()
+            .find(|entry| entry.id == id)
+        {
             self.publisher.action(&entry);
         }
         Ok(())
@@ -130,7 +134,8 @@ impl EscalationRegistry {
     }
 
     fn put(&self, escalation: Escalation) {
-        self.guard().insert(escalation.session_ref.clone(), escalation);
+        self.guard()
+            .insert(escalation.session_ref.clone(), escalation);
     }
 
     fn remove(&self, session_ref: &SessionRef) -> Option<Escalation> {
@@ -308,7 +313,10 @@ impl DecisionGate {
             if state.source != StateSource::TypedEvent || state.in_gap() {
                 return PromptSource::ObserveOnly;
             }
-            let prompt_id = session.pending_prompt.as_ref().map(|prompt| prompt.prompt_id.as_str());
+            let prompt_id = session
+                .pending_prompt
+                .as_ref()
+                .map(|prompt| prompt.prompt_id.as_str());
             let typed_prompt = prompt_id.is_some_and(|id| state.typed_prompt.contains(id));
             if typed_prompt || session.event_is_snapshot {
                 PromptSource::TypedEvent
@@ -398,12 +406,16 @@ impl DecisionGate {
         };
         let decisions = self.contract_decisions(session).await?;
         self.history
-            .decide(&context, &rules, decisions.as_ref().map(|(revision, decisions)| {
-                super::answer_history::ContractDecisions {
-                    goal_revision: *revision,
-                    decisions,
-                }
-            }))
+            .decide(
+                &context,
+                &rules,
+                decisions.as_ref().map(|(revision, decisions)| {
+                    super::answer_history::ContractDecisions {
+                        goal_revision: *revision,
+                        decisions,
+                    }
+                }),
+            )
             .await
     }
 
@@ -525,7 +537,11 @@ impl DecisionGate {
             });
         }
         // An index that is not an option is no recommendation at all; the learned one stands.
-        let recommended_index = if index < prompt.options.len() { index } else { recommended_index };
+        let recommended_index = if index < prompt.options.len() {
+            index
+        } else {
+            recommended_index
+        };
         Some(AnswerDecision::Escalate {
             recommended_index,
             reason: if verdict.reason.is_empty() {
@@ -542,7 +558,10 @@ impl DecisionGate {
     }
 
     pub async fn session_paused(&self, session: &SessionRef) -> bool {
-        self.paused().await || super::hold::session_held(&self.pool, session).await.unwrap_or(true)
+        self.paused().await
+            || super::hold::session_held(&self.pool, session)
+                .await
+                .unwrap_or(true)
     }
 
     /// The hub database the goal decisions and answer history live in.
@@ -563,7 +582,9 @@ impl AnswerGate for DecisionGate {
             return Err("the supervisor is paused; the owner decides".to_owned());
         }
         if self.prompt_source(session) != PromptSource::TypedEvent {
-            return Err("the prompt was not reported by a typed agent event; the owner decides".to_owned());
+            return Err(
+                "the prompt was not reported by a typed agent event; the owner decides".to_owned(),
+            );
         }
         let worktree = (!session.cwd.is_empty()).then_some(session.cwd.as_str());
         if let Some(category) = irreversible_or_external(prompt, worktree) {
@@ -865,13 +886,20 @@ impl Autonomy {
         // engine call is spent and nothing is typed.
         let healthy = self.health.healthy().await;
         if paused || !healthy {
-            let (recommended_index, basis) = match self.gate.decide_learned(session, &prompt).await {
-                Ok(AnswerDecision::Answer { option_index, basis }) => (option_index, basis),
+            let (recommended_index, basis) = match self.gate.decide_learned(session, &prompt).await
+            {
+                Ok(AnswerDecision::Answer {
+                    option_index,
+                    basis,
+                }) => (option_index, basis),
                 Ok(AnswerDecision::Escalate {
                     recommended_index,
                     reason,
                 }) => (recommended_index, reason),
-                Err(error) => (0, format!("Your earlier answers could not be read ({error}).")),
+                Err(error) => (
+                    0,
+                    format!("Your earlier answers could not be read ({error})."),
+                ),
             };
             let why = if healthy {
                 format!("The supervisor is paused. {basis}")
@@ -899,7 +927,10 @@ impl Autonomy {
         let worktree = (!session.cwd.is_empty()).then_some(session.cwd.as_str());
         let source = self.gate.prompt_source(session);
         match decision {
-            Ok(AnswerDecision::Answer { option_index, basis }) => {
+            Ok(AnswerDecision::Answer {
+                option_index,
+                basis,
+            }) => {
                 let decided = AnswerDecision::Answer {
                     option_index,
                     basis: basis.clone(),
@@ -978,7 +1009,11 @@ impl Autonomy {
                 basis: basis.to_owned(),
             },
         );
-        let label = prompt.options.get(option_index).cloned().unwrap_or_default();
+        let label = prompt
+            .options
+            .get(option_index)
+            .cloned()
+            .unwrap_or_default();
         let undo = UndoHandle {
             kind: RESTORE_DECISION.to_owned(),
             payload: serde_json::json!({
@@ -1029,7 +1064,12 @@ impl Autonomy {
         who: &str,
         line: LogLine,
     ) {
-        let LogLine { summary, basis, undo, receipt } = line;
+        let LogLine {
+            summary,
+            basis,
+            undo,
+            receipt,
+        } = line;
         let now = now_ms();
         let entry = ActionEntry {
             id: 0,
@@ -1063,7 +1103,11 @@ impl Autonomy {
     /// tracked prompt. `None` for a prompt the supervisor never saw or that is already settled
     /// (answered by the supervisor, or by the owner a moment ago), so nothing is recorded twice
     /// and the supervisor's own answers are never learned as the owner's.
-    pub fn take_owner_answer(&self, backend_session_id: &str, prompt_id: &str) -> Option<OwnerAnswer> {
+    pub fn take_owner_answer(
+        &self,
+        backend_session_id: &str,
+        prompt_id: &str,
+    ) -> Option<OwnerAnswer> {
         let mut tracked = self.tracked();
         let (session_ref, known) = tracked.iter_mut().find(|(session_ref, known)| {
             session_ref.backend_session_id() == backend_session_id
@@ -1093,9 +1137,10 @@ impl Autonomy {
         backend_session_id: &str,
         prompt_id: &str,
     ) -> Option<OwnerAnswer> {
-        let (claimed, ()) = self.peek_owner_answer_where(host_matches, backend_session_id, |prompt| {
-            (prompt.prompt_id == prompt_id).then_some(())
-        })?;
+        let (claimed, ()) =
+            self.peek_owner_answer_where(host_matches, backend_session_id, |prompt| {
+                (prompt.prompt_id == prompt_id).then_some(())
+            })?;
         Some(claimed)
     }
 
@@ -1225,7 +1270,12 @@ impl Autonomy {
 
     /// The owner chose option `option_index` of prompt `prompt_id` (a card tap, the phone, the
     /// desktop, Slack). See [`Self::take_owner_answer`] and [`Self::record_owner_answer`].
-    pub async fn owner_answered(&self, backend_session_id: &str, prompt_id: &str, option_index: usize) {
+    pub async fn owner_answered(
+        &self,
+        backend_session_id: &str,
+        prompt_id: &str,
+        option_index: usize,
+    ) {
         if let Some(answer) = self.take_owner_answer(backend_session_id, prompt_id) {
             self.record_owner_answer(answer, option_index).await;
         }
@@ -1276,7 +1326,10 @@ impl ActionUndo for Autonomy {
         }
         let session_ref = entry.session_ref.ok_or(UndoError::Nothing(id))?;
         let prompt_id = handle.payload.get("promptId").and_then(|v| v.as_str());
-        let revision = handle.payload.get("screenRevision").and_then(|v| v.as_str());
+        let revision = handle
+            .payload
+            .get("screenRevision")
+            .and_then(|v| v.as_str());
         let record = {
             let mut answered = self.answered();
             let current = answered.get(&session_ref).is_some_and(|known| {

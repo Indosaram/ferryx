@@ -25,9 +25,16 @@ const CHECKOUT: &str = "/work/qa";
 
 async fn owner_pool() -> SqlitePool {
     let pool = crate::storage::memory().await.unwrap();
-    provision_owner(&pool, OWNER, "qa-supervisor", "qa:qa-supervisor", PAIRED, "/work/qa/.git")
-        .await
-        .unwrap();
+    provision_owner(
+        &pool,
+        OWNER,
+        "qa-supervisor",
+        "qa:qa-supervisor",
+        PAIRED,
+        "/work/qa/.git",
+    )
+    .await
+    .unwrap();
     pool
 }
 
@@ -64,7 +71,15 @@ async fn admit_with(
         operations: OperationClass::BASELINE.to_vec(),
         turn_limit: None,
     };
-    match submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() {
+    match submit_work(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor,
+        &work,
+    )
+    .await
+    .unwrap()
+    {
         SubmitOutcome::Admitted(work) => (
             work.receipt.goal_id,
             work.receipt.dispatch_request_id,
@@ -93,8 +108,14 @@ fn host() -> Arc<FakeHost> {
 /// The dispatcher of a hub on another machine: `PAIRED` is a paired host to it, and its own
 /// launcher must never be used for that host.
 fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
-    Dispatcher::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), control, Arc::new(FixedLauncher::new("never-launched")), LOCAL_HOST_ID)
-        .with_admission_limits(AdmissionLimits::default())
+    Dispatcher::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        control,
+        Arc::new(FixedLauncher::new("never-launched")),
+        LOCAL_HOST_ID,
+    )
+    .with_admission_limits(AdmissionLimits::default())
 }
 
 fn sends(control: &RecordingControl) -> Vec<(Option<String>, String, String)> {
@@ -102,7 +123,11 @@ fn sends(control: &RecordingControl) -> Vec<(Option<String>, String, String)> {
         .ops()
         .into_iter()
         .filter_map(|(host, op)| match op {
-            AgentOp::Send { session_id, request_id, .. } => Some((host, session_id, request_id)),
+            AgentOp::Send {
+                session_id,
+                request_id,
+                ..
+            } => Some((host, session_id, request_id)),
             _ => None,
         })
         .collect()
@@ -126,7 +151,10 @@ async fn a_paired_host_lane_is_launched_on_that_host_from_its_own_facts() {
     let drained = scoped(host.clone(), dispatcher(&pool, control.clone()).drain()).await;
     assert_eq!(
         drained,
-        vec![DispatchResult::Transmitted { request_id: request_id.clone(), outcome: SendOutcome::Started }]
+        vec![DispatchResult::Transmitted {
+            request_id: request_id.clone(),
+            outcome: SendOutcome::Started
+        }]
     );
     // Admission read the host's resources, the host created the worktree from its checkout,
     // and the agent was launched there.
@@ -140,7 +168,10 @@ async fn a_paired_host_lane_is_launched_on_that_host_from_its_own_facts() {
         ]
     );
     // The lane points at the host's worktree, recorded as the hub's own for that host.
-    assert_eq!(lane_row(&pool, &lane).await, (tree.clone(), Some(PAIRED.to_owned())));
+    assert_eq!(
+        lane_row(&pool, &lane).await,
+        (tree.clone(), Some(PAIRED.to_owned()))
+    );
     let recorded: (String, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT repo, host_id, start_commit FROM lane_owned_worktrees WHERE lane_key = ? AND path = ?",
     )
@@ -149,17 +180,37 @@ async fn a_paired_host_lane_is_launched_on_that_host_from_its_own_facts() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(recorded, (CHECKOUT.to_owned(), Some(PAIRED.to_owned()), Some("abc123".to_owned())));
+    assert_eq!(
+        recorded,
+        (
+            CHECKOUT.to_owned(),
+            Some(PAIRED.to_owned()),
+            Some("abc123".to_owned())
+        )
+    );
     // The launch context: that hub-created worktree of a project the owner registered on that
     // host, so its trust dialog may be accepted there and nowhere else.
     let launched = host.lanes.lock().unwrap()[0].clone();
     let owned = launched.owned_worktree.clone().unwrap();
-    assert_eq!((owned.path.as_str(), owned.host_id.as_deref()), (tree.as_str(), Some(PAIRED)));
+    assert_eq!(
+        (owned.path.as_str(), owned.host_id.as_deref()),
+        (tree.as_str(), Some(PAIRED))
+    );
     assert!(launched.registered_project);
     assert!(crate::supervisor::lane_launch::auto_trust(&launched, &tree, false).is_ok());
     // The brief went to the launched pane on that host, once.
-    assert_eq!(sends(&control), vec![(Some(PAIRED.to_owned()), "remote-pane".to_owned(), request_id)]);
-    let binding = execution_binding_of(&pool, &goal_id).await.unwrap().unwrap();
+    assert_eq!(
+        sends(&control),
+        vec![(
+            Some(PAIRED.to_owned()),
+            "remote-pane".to_owned(),
+            request_id
+        )]
+    );
+    let binding = execution_binding_of(&pool, &goal_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(binding.provider_session_id.as_deref(), Some("remote-pane"));
 }
 
@@ -173,23 +224,36 @@ async fn a_paired_host_that_cannot_launch_holds_the_goal_with_its_reason() {
     host.readings.lock().unwrap().disk_free_bytes = Some(1);
     let drained = scoped(host.clone(), dispatcher(&pool, control.clone()).drain()).await;
     match drained.as_slice() {
-        [DispatchResult::Held { state: RunState::Degraded, detail, .. }]
-            if detail.starts_with(LAUNCH_FAILED_CONFIG) && detail.contains(PAIRED) => {}
+        [DispatchResult::Held {
+            state: RunState::Degraded,
+            detail,
+            ..
+        }] if detail.starts_with(LAUNCH_FAILED_CONFIG) && detail.contains(PAIRED) => {}
         other => panic!("held for the host's resources: {other:?}"),
     }
-    assert_eq!(host.calls().len(), 1, "only the readings were asked: {:?}", host.calls());
+    assert_eq!(
+        host.calls().len(),
+        1,
+        "only the readings were asked: {:?}",
+        host.calls()
+    );
 
     // A host whose agent launch is refused (an older host): typed, with the host's code.
     let pool = owner_pool().await;
     let (goal_id2, _, _) = admit(&pool, "m-2").await;
     let host = self::host();
-    *host.launch_refusal.lock().unwrap() =
-        Some(HostRefusal::new("PAIRED_HOST_CAPABILITY_UNAVAILABLE", "agentControlSpawnV1 missing"));
+    *host.launch_refusal.lock().unwrap() = Some(HostRefusal::new(
+        "PAIRED_HOST_CAPABILITY_UNAVAILABLE",
+        "agentControlSpawnV1 missing",
+    ));
     let drained = scoped(host, dispatcher(&pool, control.clone()).drain()).await;
     match drained.as_slice() {
-        [DispatchResult::Held { state: RunState::Degraded, detail, .. }]
-            if detail.starts_with(REMOTE_LAUNCH_UNAVAILABLE)
-                && detail.contains("PAIRED_HOST_CAPABILITY_UNAVAILABLE") => {}
+        [DispatchResult::Held {
+            state: RunState::Degraded,
+            detail,
+            ..
+        }] if detail.starts_with(REMOTE_LAUNCH_UNAVAILABLE)
+            && detail.contains("PAIRED_HOST_CAPABILITY_UNAVAILABLE") => {}
         other => panic!("held REMOTE_LAUNCH_UNAVAILABLE: {other:?}"),
     }
     // No paired-host transport at all: the same typed refusal.
@@ -214,19 +278,32 @@ async fn an_unreachable_host_holds_the_dispatch_unsent_until_it_returns() {
     let drained = scoped(host.clone(), dispatcher.drain()).await;
     assert_eq!(
         drained,
-        vec![DispatchResult::Skipped { request_id: request_id.clone(), code: PAIRED_HOST_UNREACHABLE.into() }]
+        vec![DispatchResult::Skipped {
+            request_id: request_id.clone(),
+            code: PAIRED_HOST_UNREACHABLE.into()
+        }]
     );
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
     assert_eq!(goal.run_state, RunState::Ready, "nothing was claimed");
-    assert!(goal.state_detail.as_deref().unwrap().starts_with(PAIRED_HOST_UNREACHABLE));
-    assert!(host.calls().is_empty() && control.ops().is_empty(), "the host was not asked anything");
+    assert!(goal
+        .state_detail
+        .as_deref()
+        .unwrap()
+        .starts_with(PAIRED_HOST_UNREACHABLE));
+    assert!(
+        host.calls().is_empty() && control.ops().is_empty(),
+        "the host was not asked anything"
+    );
 
     // Back online: the same intent goes out, once.
     host.set_offline(PAIRED, None);
     let drained = scoped(host.clone(), dispatcher.drain()).await;
     assert_eq!(
         drained,
-        vec![DispatchResult::Transmitted { request_id: request_id.clone(), outcome: SendOutcome::Started }]
+        vec![DispatchResult::Transmitted {
+            request_id: request_id.clone(),
+            outcome: SendOutcome::Started
+        }]
     );
     assert_eq!(sends(&control).len(), 1);
 }
@@ -238,30 +315,56 @@ async fn a_launch_cut_off_by_the_host_is_requeued_when_the_host_returns() {
     let control = Arc::new(RecordingControl::observing());
     let host = host();
     // The host drops between the reachability check and the launch.
-    *host.launch_refusal.lock().unwrap() =
-        Some(HostRefusal::new(PAIRED_HOST_UNREACHABLE, "relay session closed"));
+    *host.launch_refusal.lock().unwrap() = Some(HostRefusal::new(
+        PAIRED_HOST_UNREACHABLE,
+        "relay session closed",
+    ));
     let dispatcher = dispatcher(&pool, control.clone());
     match scoped(host.clone(), dispatcher.drain()).await.as_slice() {
-        [DispatchResult::Held { state: RunState::Degraded, detail, .. }]
-            if detail.starts_with(PAIRED_HOST_UNREACHABLE) => {}
+        [DispatchResult::Held {
+            state: RunState::Degraded,
+            detail,
+            ..
+        }] if detail.starts_with(PAIRED_HOST_UNREACHABLE) => {}
         other => panic!("held PAIRED_HOST_UNREACHABLE: {other:?}"),
     }
     // Still offline: nothing resumes.
     host.set_offline(PAIRED, Some("relay session closed"));
-    assert_eq!(scoped(host.clone(), dispatcher.resume_paired_hosts()).await, 0);
-    assert_eq!(goal_of(&pool, &goal_id).await.unwrap().unwrap().run_state, RunState::Degraded);
+    assert_eq!(
+        scoped(host.clone(), dispatcher.resume_paired_hosts()).await,
+        0
+    );
+    assert_eq!(
+        goal_of(&pool, &goal_id).await.unwrap().unwrap().run_state,
+        RunState::Degraded
+    );
     // Back: the never-sent goal is requeued with a new intent and launched on the kept worktree.
     host.set_offline(PAIRED, None);
     *host.launch_refusal.lock().unwrap() = None;
-    assert_eq!(scoped(host.clone(), dispatcher.resume_paired_hosts()).await, 1);
-    assert_eq!(goal_of(&pool, &goal_id).await.unwrap().unwrap().run_state, RunState::Ready);
+    assert_eq!(
+        scoped(host.clone(), dispatcher.resume_paired_hosts()).await,
+        1
+    );
+    assert_eq!(
+        goal_of(&pool, &goal_id).await.unwrap().unwrap().run_state,
+        RunState::Ready
+    );
     let drained = scoped(host.clone(), dispatcher.drain()).await;
     assert!(
         matches!(drained.as_slice(), [DispatchResult::Transmitted { request_id: next, outcome: SendOutcome::Started }] if *next != request_id),
         "{drained:?}"
     );
-    let worktrees = host.calls().iter().filter(|call| call.starts_with("worktree ")).count();
-    assert_eq!(worktrees, 1, "the host's worktree is reused: {:?}", host.calls());
+    let worktrees = host
+        .calls()
+        .iter()
+        .filter(|call| call.starts_with("worktree "))
+        .count();
+    assert_eq!(
+        worktrees,
+        1,
+        "the host's worktree is reused: {:?}",
+        host.calls()
+    );
     assert_eq!(sends(&control).len(), 1);
 }
 
@@ -276,30 +379,88 @@ async fn a_started_run_whose_host_went_offline_is_watched_again_never_resent() {
     };
     let (goal_id, request_id, _) = admit_with(&pool, "m-1", pane).await;
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-    claim_dispatch(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, goal.revision, 1).await.unwrap();
-    confirm_claim_before_transmit(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id).await.unwrap();
-    record_receipt(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &Receipt::Accepted).await.unwrap();
+    claim_dispatch(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        goal.revision,
+        1,
+    )
+    .await
+    .unwrap();
+    confirm_claim_before_transmit(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+    )
+    .await
+    .unwrap();
+    record_receipt(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        1,
+        &Receipt::Accepted,
+    )
+    .await
+    .unwrap();
     let run_id = pty_run_id("remote-pane", RecordingControl::EPOCH, 1);
-    let started = Receipt::Started { run_id: run_id.clone(), provider_session_id: "remote-pane".into() };
-    record_receipt(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request_id, 1, &started).await.unwrap();
+    let started = Receipt::Started {
+        run_id: run_id.clone(),
+        provider_session_id: "remote-pane".into(),
+    };
+    record_receipt(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request_id,
+        1,
+        &started,
+    )
+    .await
+    .unwrap();
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-    transition_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, goal.revision, RunState::Dispatching, RunState::Running, None)
-        .await
-        .unwrap();
+    transition_goal(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &goal_id,
+        goal.revision,
+        RunState::Dispatching,
+        RunState::Running,
+        None,
+    )
+    .await
+    .unwrap();
     let detail = format!("{PAIRED_HOST_UNREACHABLE}: its end was not observed");
-    assert!(hold_live_run(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, &request_id, &run_id, &detail).await.unwrap());
+    assert!(hold_live_run(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &goal_id,
+        &request_id,
+        &run_id,
+        &detail
+    )
+    .await
+    .unwrap());
 
     // The host's waits never answer here, so the watch armed again stays on the run.
     let control = Arc::new(RecordingControl::observing());
-    control.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+    control
+        .hang
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let dispatcher = dispatcher(&pool, control.clone());
     let host = host();
     host.set_offline(PAIRED, Some("relay session closed"));
-    assert_eq!(scoped(host.clone(), dispatcher.resume_paired_hosts()).await, 0);
+    assert_eq!(
+        scoped(host.clone(), dispatcher.resume_paired_hosts()).await,
+        0
+    );
     host.set_offline(PAIRED, None);
     assert_eq!(scoped(host, dispatcher.resume_paired_hosts()).await, 1);
     // Running again on the same run; nothing re-sent and no new intent.
-    assert_eq!(goal_of(&pool, &goal_id).await.unwrap().unwrap().run_state, RunState::Running);
+    assert_eq!(
+        goal_of(&pool, &goal_id).await.unwrap().unwrap().run_state,
+        RunState::Running
+    );
     assert!(sends(&control).is_empty());
     assert_eq!(dispatches_of(&pool, &goal_id).await.unwrap().len(), 1);
 }

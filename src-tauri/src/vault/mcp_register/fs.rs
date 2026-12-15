@@ -103,7 +103,11 @@ pub fn stable_ferryx_cli_path(home: Option<&Path>) -> PathBuf {
     }
     #[cfg(not(unix))]
     let _ = home;
-    PathBuf::from(if cfg!(windows) { "ferryx-cli.exe" } else { "ferryx-cli" })
+    PathBuf::from(if cfg!(windows) {
+        "ferryx-cli.exe"
+    } else {
+        "ferryx-cli"
+    })
 }
 
 /// Reads an existing config file as UTF-8. Missing files return `Ok(None)`; non-UTF-8 files map
@@ -112,7 +116,12 @@ pub(crate) fn read_existing_utf8(path: &Path) -> Result<Option<String>, McpRegis
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(McpRegisterError::Io { path: path.to_path_buf(), source }),
+        Err(source) => {
+            return Err(McpRegisterError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+        }
     };
     String::from_utf8(bytes)
         .map(Some)
@@ -143,11 +152,18 @@ pub(crate) fn create_backup(path: &Path) -> Result<PathBuf, McpRegisterError> {
         let mut os = path.as_os_str().to_os_string();
         os.push(&suffix);
         let backup_path = PathBuf::from(os);
-        match OpenOptions::new().write(true).create_new(true).open(&backup_path) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup_path)
+        {
             Ok(mut file) => {
                 file.write_all(&original)
                     .and_then(|()| file.sync_all())
-                    .map_err(|source| McpRegisterError::Io { path: backup_path.clone(), source })?;
+                    .map_err(|source| McpRegisterError::Io {
+                        path: backup_path.clone(),
+                        source,
+                    })?;
                 if let Some(perms) = existing_perms {
                     if let Err(error) = fs::set_permissions(&backup_path, perms) {
                         tracing::warn!(path = %backup_path.display(), %error, "failed to copy permissions to MCP backup");
@@ -156,7 +172,12 @@ pub(crate) fn create_backup(path: &Path) -> Result<PathBuf, McpRegisterError> {
                 return Ok(backup_path);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(source) => return Err(McpRegisterError::Io { path: backup_path, source }),
+            Err(source) => {
+                return Err(McpRegisterError::Io {
+                    path: backup_path,
+                    source,
+                })
+            }
         }
     }
     Err(McpRegisterError::Io {
@@ -182,7 +203,10 @@ pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<(), McpRegiste
         .and_then(OsStr::to_str)
         .unwrap_or("mcp-config");
     let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!(".{file_name}.ferryx-{}-{nonce}.tmp", std::process::id()));
+    let tmp_path = path.with_file_name(format!(
+        ".{file_name}.ferryx-{}-{nonce}.tmp",
+        std::process::id()
+    ));
 
     let write_res = OpenOptions::new()
         .write(true)
@@ -194,12 +218,18 @@ pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<(), McpRegiste
         });
     if let Err(source) = write_res {
         remove_temp_best_effort(&tmp_path);
-        return Err(McpRegisterError::Io { path: tmp_path, source });
+        return Err(McpRegisterError::Io {
+            path: tmp_path,
+            source,
+        });
     }
     apply_permissions(&tmp_path, existing_perms);
     if let Err(source) = fs::rename(&tmp_path, path) {
         remove_temp_best_effort(&tmp_path);
-        return Err(McpRegisterError::Io { path: path.to_path_buf(), source });
+        return Err(McpRegisterError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
     }
     Ok(())
 }

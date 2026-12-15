@@ -844,7 +844,9 @@ pub mod macos {
                 .resolve_font_for_char('A', false, false, 2.0)
                 .expect("primary face at 2x");
             assert_eq!(system.glyph_font_cache.len(), 1);
-            assert!(system.glyph_font_cache.contains_key(&('A', false, false, 2000)));
+            assert!(system
+                .glyph_font_cache
+                .contains_key(&('A', false, false, 2000)));
             let second = system
                 .resolve_font_for_char('A', false, false, 2.0)
                 .expect("cached face at 2x");
@@ -866,7 +868,9 @@ pub mod macos {
             assert_eq!(system.glyph_font_cache.len(), GLYPH_FONT_CACHE_MAX_ENTRIES);
             let _ = system.resolve_font_for_char('Z', false, false, 2.0);
             assert_eq!(system.glyph_font_cache.len(), 1);
-            assert!(system.glyph_font_cache.contains_key(&('Z', false, false, 2000)));
+            assert!(system
+                .glyph_font_cache
+                .contains_key(&('Z', false, false, 2000)));
         }
 
         #[test]

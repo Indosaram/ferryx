@@ -56,7 +56,11 @@ impl RemoteSessionBackend for Sessions {
     ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
         Box::pin(async { Err("attach unsupported".into()) })
     }
-    fn write_input<'a>(&'a self, _id: &'a str, _data: &'a [u8]) -> BoxFuture<'a, Result<(), String>> {
+    fn write_input<'a>(
+        &'a self,
+        _id: &'a str,
+        _data: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
     fn resize<'a>(&'a self, _id: &'a str, _c: u16, _r: u16) -> BoxFuture<'a, Result<(), String>> {
@@ -82,7 +86,11 @@ fn tree() -> Tree {
     std::fs::create_dir_all(root.join("src")).unwrap();
     let source: String = (1..=60).map(|n| format!("fn line_{n}() {{}}\n")).collect();
     std::fs::write(root.join("src/a.rs"), source).unwrap();
-    std::fs::write(root.join("logo.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01").unwrap();
+    std::fs::write(
+        root.join("logo.png"),
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01",
+    )
+    .unwrap();
     let oversize = crate::ipc::file_preview_text::limits::TEXT_MAX_BYTES as usize + 1;
     std::fs::write(root.join("big.log"), vec![b'a'; oversize]).unwrap();
     let outside = dir.path().join("outside");
@@ -141,7 +149,9 @@ async fn fixture_with_machine_services() -> Fixture {
     fixture_with(Some(daemon)).await
 }
 
-async fn fixture_with(daemon: Option<(tempfile::TempDir, crate::daemon::server::DaemonServer)>) -> Fixture {
+async fn fixture_with(
+    daemon: Option<(tempfile::TempDir, crate::daemon::server::DaemonServer)>,
+) -> Fixture {
     let tree = crate::ipc::run_blocking(|| Ok(tree())).await.unwrap();
     let mut state = Arc::new(RemoteGatewayState::new_with_paths_backend(
         Arc::new(Sessions {
@@ -152,8 +162,9 @@ async fn fixture_with(daemon: Option<(tempfile::TempDir, crate::daemon::server::
         Some(tree.dir.path().join("gateway/auth.json")),
     ));
     if let Some((_, daemon)) = &daemon {
-        Arc::get_mut(&mut state).expect("unpublished gateway").machine_services =
-            daemon.remote_state().machine_services.clone();
+        Arc::get_mut(&mut state)
+            .expect("unpublished gateway")
+            .machine_services = daemon.remote_state().machine_services.clone();
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -180,7 +191,10 @@ async fn fixture_with(daemon: Option<(tempfile::TempDir, crate::daemon::server::
 impl Fixture {
     /// A phone paired with View permission; a View device is always mirror scope.
     fn view_phone(&self) -> (String, String) {
-        let pin = self.state.auth_manager.create_pairing_code(DevicePermission::View);
+        let pin = self
+            .state
+            .auth_manager
+            .create_pairing_code(DevicePermission::View);
         let (token, device) = self
             .state
             .auth_manager
@@ -208,7 +222,11 @@ impl Fixture {
             .get("cache-control")
             .map(|value| value.to_str().unwrap().to_string());
         let text = response.text().await.unwrap();
-        (status, cache, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+        (
+            status,
+            cache,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        )
     }
 
     async fn read(&self, body: Value) -> (u16, Value) {
@@ -251,7 +269,11 @@ async fn a_view_phone_reads_a_session_file_by_its_relative_path_without_a_host_p
     let fixture = fixture().await;
     let (token, _) = fixture.view_phone();
     let (status, cache, body) = fixture
-        .post(ROUTE, &token, json!({ "sessionId": "local", "path": "src/a.rs", "line": 42 }))
+        .post(
+            ROUTE,
+            &token,
+            json!({ "sessionId": "local", "path": "src/a.rs", "line": 42 }),
+        )
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(cache.as_deref(), Some("no-store"));
@@ -259,13 +281,19 @@ async fn a_view_phone_reads_a_session_file_by_its_relative_path_without_a_host_p
     assert_eq!(body["language"], "rs");
     assert_eq!(body["truncated"], false);
     assert_eq!(body["line"], 42);
-    assert_eq!(body["text"].as_str().unwrap().lines().nth(41), Some("fn line_42() {}"));
+    assert_eq!(
+        body["text"].as_str().unwrap().lines().nth(41),
+        Some("fn line_42() {}")
+    );
     let wire = body.to_string();
     for host in [
         host_path(fixture.tree.dir.path()),
         host_path(&std::fs::canonicalize(fixture.tree.dir.path()).unwrap()),
     ] {
-        assert!(!wire.contains(&host), "the answer leaks the host path {host}: {wire}");
+        assert!(
+            !wire.contains(&host),
+            "the answer leaks the host path {host}: {wire}"
+        );
     }
     fixture.close().await;
 }
@@ -274,7 +302,9 @@ async fn a_view_phone_reads_a_session_file_by_its_relative_path_without_a_host_p
 async fn an_absolute_path_inside_the_root_answers_root_relative() {
     let fixture = fixture().await;
     let inside = host_path(&fixture.tree.root.join("src").join("a.rs"));
-    let (status, body) = fixture.read(json!({ "sessionId": "local", "path": inside })).await;
+    let (status, body) = fixture
+        .read(json!({ "sessionId": "local", "path": inside }))
+        .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["relPath"], "src/a.rs");
     fixture.close().await;
@@ -283,11 +313,20 @@ async fn an_absolute_path_inside_the_root_answers_root_relative() {
 #[tokio::test]
 async fn a_managed_worktree_is_addressed_by_workspace_and_slug() {
     let fixture = fixture().await;
-    let (status, body) = fixture.read(json!({ "worktreeId": "ws1/feat", "path": "a.txt" })).await;
+    let (status, body) = fixture
+        .read(json!({ "worktreeId": "ws1/feat", "path": "a.txt" }))
+        .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!((body["relPath"].as_str(), body["text"].as_str()), (Some("a.txt"), Some("base\n")));
+    assert_eq!(
+        (body["relPath"].as_str(), body["text"].as_str()),
+        (Some("a.txt"), Some("base\n"))
+    );
     fixture
-        .refused(json!({ "worktreeId": "ws1/missing", "path": "a.txt" }), 404, "WORKTREE_NOT_FOUND")
+        .refused(
+            json!({ "worktreeId": "ws1/missing", "path": "a.txt" }),
+            404,
+            "WORKTREE_NOT_FOUND",
+        )
         .await;
     fixture.close().await;
 }
@@ -298,7 +337,11 @@ async fn a_symlink_to_etc_passwd_is_outside_the_worktree() {
     let fixture = fixture().await;
     std::os::unix::fs::symlink("/etc/passwd", fixture.tree.root.join("passwd")).unwrap();
     fixture
-        .refused(json!({ "sessionId": "local", "path": "passwd" }), 403, "FILE_OUTSIDE_WORKTREE")
+        .refused(
+            json!({ "sessionId": "local", "path": "passwd" }),
+            403,
+            "FILE_OUTSIDE_WORKTREE",
+        )
         .await;
     fixture.close().await;
 }
@@ -307,7 +350,11 @@ async fn a_symlink_to_etc_passwd_is_outside_the_worktree() {
 async fn a_parent_escape_is_outside_the_worktree() {
     let fixture = fixture().await;
     fixture
-        .refused(json!({ "sessionId": "local", "path": "../../x" }), 403, "FILE_OUTSIDE_WORKTREE")
+        .refused(
+            json!({ "sessionId": "local", "path": "../../x" }),
+            403,
+            "FILE_OUTSIDE_WORKTREE",
+        )
         .await;
     fixture
         .refused(
@@ -324,7 +371,11 @@ async fn an_absolute_path_outside_the_root_is_outside_the_worktree() {
     let fixture = fixture().await;
     let secret = host_path(&fixture.tree.outside.join("secret.txt"));
     fixture
-        .refused(json!({ "sessionId": "local", "path": secret }), 403, "FILE_OUTSIDE_WORKTREE")
+        .refused(
+            json!({ "sessionId": "local", "path": secret }),
+            403,
+            "FILE_OUTSIDE_WORKTREE",
+        )
         .await;
     fixture.close().await;
 }
@@ -333,7 +384,11 @@ async fn an_absolute_path_outside_the_root_is_outside_the_worktree() {
 async fn a_binary_file_is_refused() {
     let fixture = fixture().await;
     fixture
-        .refused(json!({ "sessionId": "local", "path": "logo.png" }), 415, "FILE_BINARY")
+        .refused(
+            json!({ "sessionId": "local", "path": "logo.png" }),
+            415,
+            "FILE_BINARY",
+        )
         .await;
     fixture.close().await;
 }
@@ -342,7 +397,11 @@ async fn a_binary_file_is_refused() {
 async fn a_file_past_the_text_bound_is_refused_not_truncated() {
     let fixture = fixture().await;
     fixture
-        .refused(json!({ "sessionId": "local", "path": "big.log" }), 413, "FILE_TOO_LARGE")
+        .refused(
+            json!({ "sessionId": "local", "path": "big.log" }),
+            413,
+            "FILE_TOO_LARGE",
+        )
         .await;
     fixture.close().await;
 }
@@ -352,7 +411,11 @@ async fn a_missing_file_or_a_directory_is_not_found() {
     let fixture = fixture().await;
     for path in ["src/missing.rs", "src"] {
         fixture
-            .refused(json!({ "sessionId": "local", "path": path }), 404, "FILE_NOT_FOUND")
+            .refused(
+                json!({ "sessionId": "local", "path": path }),
+                404,
+                "FILE_NOT_FOUND",
+            )
             .await;
     }
     fixture.close().await;
@@ -362,7 +425,11 @@ async fn a_missing_file_or_a_directory_is_not_found() {
 async fn ssh_roots_unknown_sessions_and_ambiguous_targets_are_refused() {
     let fixture = fixture().await;
     fixture
-        .refused(json!({ "sessionId": "remote", "path": "src/a.rs" }), 400, "UNSUPPORTED_REMOTE_FILE")
+        .refused(
+            json!({ "sessionId": "remote", "path": "src/a.rs" }),
+            400,
+            "UNSUPPORTED_REMOTE_FILE",
+        )
         .await;
     fixture
         .refused(
@@ -372,7 +439,11 @@ async fn ssh_roots_unknown_sessions_and_ambiguous_targets_are_refused() {
         )
         .await;
     fixture
-        .refused(json!({ "sessionId": "gone", "path": "src/a.rs" }), 404, "SESSION_NOT_FOUND")
+        .refused(
+            json!({ "sessionId": "gone", "path": "src/a.rs" }),
+            404,
+            "SESSION_NOT_FOUND",
+        )
         .await;
     for body in [
         json!({ "path": "src/a.rs" }),
@@ -391,7 +462,11 @@ async fn a_revoked_token_is_unauthorized() {
     let (token, device) = fixture.view_phone();
     fixture.state.auth_manager.revoke_device(&device).unwrap();
     let (status, _, body) = fixture
-        .post(ROUTE, &token, json!({ "sessionId": "local", "path": "src/a.rs" }))
+        .post(
+            ROUTE,
+            &token,
+            json!({ "sessionId": "local", "path": "src/a.rs" }),
+        )
         .await;
     assert_eq!(status, 401, "{body}");
     assert_eq!(body["error"]["code"], "UNAUTHORIZED");
@@ -442,7 +517,10 @@ async fn own_session(state: &Arc<RemoteGatewayState>, id: &str) {
     .await
     .unwrap();
     assert_eq!(services.sessions.machine_only_async(id).await, Ok(true));
-    assert_eq!(services.sessions.machine_only_async("shared").await, Ok(false));
+    assert_eq!(
+        services.sessions.machine_only_async("shared").await,
+        Ok(false)
+    );
 }
 
 /// A Mirror phone gets the unknown-session answer for a machine-only session, so the route
@@ -451,24 +529,40 @@ async fn own_session(state: &Arc<RemoteGatewayState>, id: &str) {
 async fn a_machine_only_session_reads_as_unknown_to_a_mirror_phone() {
     let fixture = fixture_with_machine_services().await;
     own_session(&fixture.state, "local").await;
-    let (hidden_status, hidden) =
-        fixture.read(json!({ "sessionId": "local", "path": "src/a.rs" })).await;
-    let (unknown_status, unknown) =
-        fixture.read(json!({ "sessionId": "gone", "path": "src/a.rs" })).await;
-    assert_eq!((hidden_status, unknown_status), (404, 404), "{hidden} / {unknown}");
+    let (hidden_status, hidden) = fixture
+        .read(json!({ "sessionId": "local", "path": "src/a.rs" }))
+        .await;
+    let (unknown_status, unknown) = fixture
+        .read(json!({ "sessionId": "gone", "path": "src/a.rs" }))
+        .await;
+    assert_eq!(
+        (hidden_status, unknown_status),
+        (404, 404),
+        "{hidden} / {unknown}"
+    );
     assert_eq!(hidden["error"]["code"], "SESSION_NOT_FOUND");
     assert_eq!(hidden["error"]["code"], unknown["error"]["code"]);
     assert_eq!(hidden["error"]["message"], unknown["error"]["message"]);
-    let (status, body) = fixture.read(json!({ "sessionId": "shared", "path": "src/a.rs" })).await;
+    let (status, body) = fixture
+        .read(json!({ "sessionId": "shared", "path": "src/a.rs" }))
+        .await;
     assert_eq!(status, 200, "{body}");
     let pin = fixture
         .state
         .auth_manager
         .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
-    let (machine, _) = fixture.state.auth_manager.exchange_pairing_code(&pin, "desk").unwrap();
+    let (machine, _) = fixture
+        .state
+        .auth_manager
+        .exchange_pairing_code(&pin, "desk")
+        .unwrap();
     let (status, _, body) = fixture
-        .post(ROUTE, &machine, json!({ "sessionId": "local", "path": "src/a.rs" }))
+        .post(
+            ROUTE,
+            &machine,
+            json!({ "sessionId": "local", "path": "src/a.rs" }),
+        )
         .await;
     assert_eq!(status, 200, "{body}");
     fixture.close().await;
@@ -488,11 +582,22 @@ fn a_descriptor_that_resolved_outside_the_root_is_refused() {
         ensure_opened_inside(Some(&sibling_with_root_prefix), &root),
         Err(WorktreeFileReadError::OutsideWorktree)
     );
-    assert_eq!(ensure_opened_inside(None, &root), Err(WorktreeFileReadError::OutsideWorktree));
-    assert_eq!(ensure_opened_inside(Some(&root.join("src/a.rs")), &root), Ok(()));
+    assert_eq!(
+        ensure_opened_inside(None, &root),
+        Err(WorktreeFileReadError::OutsideWorktree)
+    );
+    assert_eq!(
+        ensure_opened_inside(Some(&root.join("src/a.rs")), &root),
+        Ok(())
+    );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", windows))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    windows
+))]
 #[test]
 fn the_kernel_path_of_an_opened_file_is_its_canonical_path() {
     use crate::remote::worktree_file_read::{ensure_opened_inside, opened_path};
@@ -502,6 +607,10 @@ fn the_kernel_path_of_an_opened_file_is_its_canonical_path() {
     let file = std::fs::File::open(&file_path).unwrap();
     let opened = opened_path(&file).expect("this target reports descriptor paths");
     let root = std::fs::canonicalize(dir.path()).unwrap();
-    assert_eq!(ensure_opened_inside(Some(&opened), &root), Ok(()), "{opened:?} vs {root:?}");
+    assert_eq!(
+        ensure_opened_inside(Some(&opened), &root),
+        Ok(()),
+        "{opened:?} vs {root:?}"
+    );
     assert_eq!(opened.file_name(), file_path.file_name());
 }

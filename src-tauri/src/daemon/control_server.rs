@@ -79,9 +79,8 @@ impl DaemonServer {
                 .handover_manager
                 .take_inherited_listener(AuthorityListenerRole::Control)
             {
-                Some(inherited) => UnixListener::from_std(inherited).map_err(|e| {
-                    format!("Failed to serve the inherited control listener: {e}")
-                })?,
+                Some(inherited) => UnixListener::from_std(inherited)
+                    .map_err(|e| format!("Failed to serve the inherited control listener: {e}"))?,
                 None => {
                     remove_stale_socket_after_lock(&path)?;
                     let listener = UnixListener::bind(&path).map_err(|e| {
@@ -96,8 +95,10 @@ impl DaemonServer {
             self.note_published_endpoint(&path);
             {
                 use std::os::fd::AsRawFd;
-                self.handover_manager
-                    .register_authority_listener(AuthorityListenerRole::Control, listener.as_raw_fd())?;
+                self.handover_manager.register_authority_listener(
+                    AuthorityListenerRole::Control,
+                    listener.as_raw_fd(),
+                )?;
             }
             let server = Arc::clone(self);
             tokio::spawn(async move {
@@ -287,8 +288,10 @@ impl DaemonServer {
     fn dispatch_control(&self, request: ControlRequest) -> (ControlReply, AfterFlush) {
         match request {
             ControlRequest::Hello => {
-                let mut ops: Vec<String> =
-                    control::FROZEN_OPS.iter().map(|op| op.to_string()).collect();
+                let mut ops: Vec<String> = control::FROZEN_OPS
+                    .iter()
+                    .map(|op| op.to_string())
+                    .collect();
                 // The handover wire is frozen as handover-v1 (tests/fixtures/handover-v1.json);
                 // only unix daemons hand over.
                 if cfg!(unix) {
@@ -381,7 +384,9 @@ impl DaemonServer {
         staged_executable: String,
         generation_key: Option<String>,
     ) -> ControlReply {
-        use crate::daemon::handover_request::{self as request_file, CandidateStart, HandoverRequest};
+        use crate::daemon::handover_request::{
+            self as request_file, CandidateStart, HandoverRequest,
+        };
         let failed = |code: &str| ControlReply::Failed(ControlFailure::code(code));
         let Some(key) = generation_key else {
             tracing::warn!("RequestUpgrade refused: no generation_key");
@@ -478,14 +483,23 @@ impl DaemonServer {
                     generation_key = %request.generation_key,
                     "RequestUpgrade accepted: successor generation job started as handover candidate"
                 );
-                static HANDOVER_ATTEMPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let attempt_seq = HANDOVER_ATTEMPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                static HANDOVER_ATTEMPT_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let attempt_seq =
+                    HANDOVER_ATTEMPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 Arc::clone(self).serve_legacy_handover_socket(legacy_listener);
-                Arc::clone(self).abandon_handover_if_never_claimed(runtime_dir, &HANDOVER_ATTEMPT_SEQ, attempt_seq);
+                Arc::clone(self).abandon_handover_if_never_claimed(
+                    runtime_dir,
+                    &HANDOVER_ATTEMPT_SEQ,
+                    attempt_seq,
+                );
                 ControlReply::UpgradeAccepted
             }
             refused => {
-                tracing::warn!(?refused, "RequestUpgrade refused: successor job not started; predecessor keeps serving");
+                tracing::warn!(
+                    ?refused,
+                    "RequestUpgrade refused: successor job not started; predecessor keeps serving"
+                );
                 drop(legacy_listener);
                 // The request may never have been written, so its snapshot is removed by key here;
                 // abandon_prepared_handover removes it again from the request when there is one.
@@ -635,7 +649,9 @@ impl DaemonServer {
         if self.handover_manager.status() == crate::daemon::handover::HandoverStatus::Prepared
             && attempt_counter.load(std::sync::atomic::Ordering::SeqCst) == attempt_seq
         {
-            tracing::warn!("Handover request expired without a commit; predecessor stays the owner");
+            tracing::warn!(
+                "Handover request expired without a commit; predecessor stays the owner"
+            );
             self.abandon_prepared_handover(runtime_dir).await;
             return true;
         }
@@ -657,11 +673,14 @@ impl DaemonServer {
             ))
             .await;
             if prepared.is_some()
-                && self.handover_manager.status() == crate::daemon::handover::HandoverStatus::Prepared
+                && self.handover_manager.status()
+                    == crate::daemon::handover::HandoverStatus::Prepared
                 && self.handover_manager.prepared_legacy_path() == prepared
                 && crate::daemon::handover_request::transfers_started() == transfers
             {
-                tracing::warn!("Prepared handover received no transfer; predecessor stays the owner");
+                tracing::warn!(
+                    "Prepared handover received no transfer; predecessor stays the owner"
+                );
                 self.abandon_prepared_handover(get_runtime_dir()).await;
             }
         });

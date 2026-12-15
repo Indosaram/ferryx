@@ -139,7 +139,8 @@ fn sanitized_code(raw: &Value) -> Option<String> {
     let value = sanitize_public_string(raw.as_str()?);
     let mut bytes = value.bytes();
     let first_ok = bytes.next().is_some_and(|byte| byte.is_ascii_uppercase());
-    let rest_ok = bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+    let rest_ok =
+        bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
     (first_ok && rest_ok && value.len() <= 64 && !has_pin_like_run(&value)).then_some(value)
 }
 
@@ -148,7 +149,8 @@ fn sanitized_read(raw: &Value) -> Option<String> {
     let value = sanitize_public_string(raw.as_str()?);
     let mut bytes = value.bytes();
     let first_ok = bytes.next().is_some_and(|byte| byte.is_ascii_lowercase());
-    let rest_ok = bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+    let rest_ok =
+        bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
     (first_ok && rest_ok && value.len() <= 48 && !has_pin_like_run(&value)).then_some(value)
 }
 
@@ -184,7 +186,10 @@ fn sanitize_event(raw: &Value) -> Option<Value> {
             out.insert(key.into(), Value::from(value));
         }
     }
-    if let Some(schema) = input.get("schema").and_then(|value| one_of(value, SCHEMA_VERDICTS)) {
+    if let Some(schema) = input
+        .get("schema")
+        .and_then(|value| one_of(value, SCHEMA_VERDICTS))
+    {
         out.insert("schema".into(), Value::String(schema));
     }
     if let Some(read) = input.get("read").and_then(sanitized_read) {
@@ -199,8 +204,11 @@ pub fn sanitize_upload(body: &[u8]) -> Result<(Vec<Value>, usize), DeviceLogsErr
     if body.len() > MAX_PAYLOAD_BYTES {
         return Err(DeviceLogsError::PayloadTooLarge);
     }
-    let parsed: Value = serde_json::from_slice(body).map_err(|_| DeviceLogsError::MalformedPayload)?;
-    let object = parsed.as_object().ok_or(DeviceLogsError::MalformedPayload)?;
+    let parsed: Value =
+        serde_json::from_slice(body).map_err(|_| DeviceLogsError::MalformedPayload)?;
+    let object = parsed
+        .as_object()
+        .ok_or(DeviceLogsError::MalformedPayload)?;
     if object.get("schema").and_then(Value::as_u64) != Some(UPLOAD_SCHEMA) {
         return Err(DeviceLogsError::MalformedPayload);
     }
@@ -275,7 +283,9 @@ impl DeviceLogStore {
     fn ensure_root(&self) -> Result<(), DeviceLogsError> {
         if let Ok(meta) = fs::symlink_metadata(&self.root) {
             if !meta.is_dir() || meta.file_type().is_symlink() {
-                return Err(storage_error("device log directory is not a real directory"));
+                return Err(storage_error(
+                    "device log directory is not a real directory",
+                ));
             }
         } else {
             fs::create_dir_all(&self.root).map_err(storage_error)?;
@@ -284,7 +294,12 @@ impl DeviceLogStore {
     }
 
     /// Appends sanitized events for one device, rotating, expiring and capping as needed.
-    pub fn append(&self, device_id: &str, events: &[Value], now: SystemTime) -> Result<(), DeviceLogsError> {
+    pub fn append(
+        &self,
+        device_id: &str,
+        events: &[Value],
+        now: SystemTime,
+    ) -> Result<(), DeviceLogsError> {
         let device_id = validate_device_id(device_id)?;
         self.ensure_root()?;
         self.expire(now)?;
@@ -332,7 +347,8 @@ impl DeviceLogStore {
         for generation in (0..last).rev() {
             let from = self.file_path(device_id, generation);
             if fs::symlink_metadata(&from).is_ok() {
-                fs::rename(&from, self.file_path(device_id, generation + 1)).map_err(storage_error)?;
+                fs::rename(&from, self.file_path(device_id, generation + 1))
+                    .map_err(storage_error)?;
             }
         }
         Ok(())
@@ -403,7 +419,10 @@ struct LogFile {
 /// `<id>.jsonl` is generation 0 and `<id>.jsonl.<n>` generation n; anything else is not ours.
 fn log_generation(name: &str) -> Option<usize> {
     let (stem, generation) = match name.rsplit_once(".jsonl.") {
-        Some((stem, suffix)) => (stem, suffix.parse::<usize>().ok().filter(|value| *value > 0)?),
+        Some((stem, suffix)) => (
+            stem,
+            suffix.parse::<usize>().ok().filter(|value| *value > 0)?,
+        ),
         None => (name.strip_suffix(".jsonl")?, 0),
     };
     validate_device_id(stem).ok().map(|_| generation)
@@ -463,7 +482,15 @@ mod tests {
     #[test]
     fn traversal_and_separator_device_ids_are_rejected_with_400() {
         let too_long = "x".repeat(65);
-        for raw in ["../evil", "..", "a/b", "a\\b", "", "dev.ice", too_long.as_str()] {
+        for raw in [
+            "../evil",
+            "..",
+            "a/b",
+            "a\\b",
+            "",
+            "dev.ice",
+            too_long.as_str(),
+        ] {
             let error = validate_device_id(raw).unwrap_err();
             assert_eq!(error, DeviceLogsError::InvalidDeviceId, "{raw}");
             assert_eq!(error.status(), StatusCode::BAD_REQUEST);
@@ -498,7 +525,10 @@ mod tests {
         .unwrap();
         assert_eq!(dropped, 1);
         assert_eq!(kept[0], json!({ "kind": "tunnel_open", "atMs": 7 }));
-        assert_eq!(kept[1], json!({ "kind": "stalled_read", "atMs": 9, "read": "accountWorktrees" }));
+        assert_eq!(
+            kept[1],
+            json!({ "kind": "stalled_read", "atMs": 9, "read": "accountWorktrees" })
+        );
         let stored = serde_json::to_string(&kept).unwrap();
         for leaked in ["token", "ticket", "secret", "/Users", "123456"] {
             assert!(!stored.contains(leaked), "{leaked} leaked into {stored}");
@@ -517,7 +547,10 @@ mod tests {
     #[test]
     fn each_device_rotates_across_three_files_of_bounded_size() {
         let dir = tempfile::tempdir().unwrap();
-        let limits = DeviceLogLimits { max_file_bytes: 4 * 1024, ..DeviceLogLimits::default() };
+        let limits = DeviceLogLimits {
+            max_file_bytes: 4 * 1024,
+            ..DeviceLogLimits::default()
+        };
         let store = DeviceLogStore::with_limits(dir.path(), limits);
         let now = SystemTime::now();
         for batch in 0..40u64 {
@@ -527,7 +560,11 @@ mod tests {
         let root = store.root();
         for generation in ["phone-1.jsonl", "phone-1.jsonl.1", "phone-1.jsonl.2"] {
             let meta = fs::metadata(root.join(generation)).unwrap();
-            assert!(meta.len() <= limits.max_file_bytes, "{generation} is {} bytes", meta.len());
+            assert!(
+                meta.len() <= limits.max_file_bytes,
+                "{generation} is {} bytes",
+                meta.len()
+            );
         }
         assert!(!root.join("phone-1.jsonl.3").exists());
         let newest = fs::read_to_string(root.join("phone-1.jsonl")).unwrap();
@@ -544,8 +581,16 @@ mod tests {
         let now = SystemTime::now();
         store.append("old-phone", &[event(1)], now).unwrap();
         store.append("recent-phone", &[event(2)], now).unwrap();
-        set_age(&store.root().join("old-phone.jsonl"), now, MAX_FILE_AGE + Duration::from_secs(60));
-        set_age(&store.root().join("recent-phone.jsonl"), now, Duration::from_secs(6 * 24 * 60 * 60));
+        set_age(
+            &store.root().join("old-phone.jsonl"),
+            now,
+            MAX_FILE_AGE + Duration::from_secs(60),
+        );
+        set_age(
+            &store.root().join("recent-phone.jsonl"),
+            now,
+            Duration::from_secs(6 * 24 * 60 * 60),
+        );
 
         store.append("other-phone", &[event(3)], now).unwrap();
 
@@ -577,7 +622,10 @@ mod tests {
         // Live files survive; the rotated generations are what the cap removed.
         assert!(store.root().join("phone-a.jsonl").exists());
         assert!(store.root().join("phone-b.jsonl").exists());
-        assert!(!store.root().join("phone-a.jsonl.2").exists() || !store.root().join("phone-b.jsonl.2").exists());
+        assert!(
+            !store.root().join("phone-a.jsonl.2").exists()
+                || !store.root().join("phone-b.jsonl.2").exists()
+        );
     }
 
     #[test]
@@ -595,8 +643,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let store = DeviceLogStore::new(dir.path());
-        store.append("phone-1", &[event(1)], SystemTime::now()).unwrap();
-        let file_mode = fs::metadata(store.root().join("phone-1.jsonl")).unwrap().permissions().mode();
+        store
+            .append("phone-1", &[event(1)], SystemTime::now())
+            .unwrap();
+        let file_mode = fs::metadata(store.root().join("phone-1.jsonl"))
+            .unwrap()
+            .permissions()
+            .mode();
         let dir_mode = fs::metadata(store.root()).unwrap().permissions().mode();
         assert_eq!(file_mode & 0o777, 0o600);
         assert_eq!(dir_mode & 0o777, 0o700);
@@ -607,7 +660,9 @@ mod tests {
     fn a_symlinked_log_file_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let store = DeviceLogStore::new(dir.path());
-        store.append("phone-1", &[event(1)], SystemTime::now()).unwrap();
+        store
+            .append("phone-1", &[event(1)], SystemTime::now())
+            .unwrap();
         let target = dir.path().join("elsewhere");
         fs::write(&target, b"").unwrap();
         let live = store.root().join("phone-1.jsonl");
@@ -625,14 +680,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().to_path_buf();
 
-        let error = ingest_device_logs(data.clone(), "../evil", bytes::Bytes::from(upload(vec![event(1)])))
-            .await
-            .unwrap_err();
+        let error = ingest_device_logs(
+            data.clone(),
+            "../evil",
+            bytes::Bytes::from(upload(vec![event(1)])),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
         assert!(!data.join("logs").exists());
 
         let oversized = bytes::Bytes::from(vec![b' '; MAX_PAYLOAD_BYTES + 1]);
-        let error = ingest_device_logs(data.clone(), "phone-1", oversized).await.unwrap_err();
+        let error = ingest_device_logs(data.clone(), "phone-1", oversized)
+            .await
+            .unwrap_err();
         assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(!data.join("logs").exists());
 
@@ -643,7 +704,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(receipt, DeviceLogsReceipt { accepted: 1, dropped: 1 });
+        assert_eq!(
+            receipt,
+            DeviceLogsReceipt {
+                accepted: 1,
+                dropped: 1
+            }
+        );
         let stored = fs::read_to_string(data.join("logs/device-logs/phone-1.jsonl")).unwrap();
         assert_eq!(stored.lines().count(), 1);
     }

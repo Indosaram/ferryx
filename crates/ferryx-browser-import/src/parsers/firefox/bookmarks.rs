@@ -2,9 +2,9 @@
 //!
 //! Ports `maho-chromium/browser/importer/firefox_places_parser.cc`.
 
+use crate::{BookmarkEntry, ImportError, ImportResult};
 use std::collections::HashMap;
 use std::path::Path;
-use crate::{BookmarkEntry, ImportError, ImportResult};
 
 const MAX_RECURSION_DEPTH: usize = 50;
 

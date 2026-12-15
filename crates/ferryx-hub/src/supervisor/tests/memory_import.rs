@@ -1,10 +1,13 @@
 use chrono::{TimeZone, Utc};
 use sqlx::SqlitePool;
 
-use crate::supervisor::memory_import::{daily_tokens, OMO_MEMORY_CAUSE};
-use crate::supervisor::{ensure_identity, memory_import::{import_sessions_budgeted, ImportBounds, ImportSession, ImportTurn}};
 use crate::meta::mhc_fault::SupervisorFault;
 use crate::meta::mhc_supervisor::{IngestOutcome, MemoryRequestError, OwnerMemory};
+use crate::supervisor::memory_import::{daily_tokens, OMO_MEMORY_CAUSE};
+use crate::supervisor::{
+    ensure_identity,
+    memory_import::{import_sessions_budgeted, ImportBounds, ImportSession, ImportTurn},
+};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -21,8 +24,14 @@ fn one_session() -> Vec<ImportSession> {
         session_id: "c-1".into(),
         cwd: None,
         turns: vec![
-            ImportTurn { ordinal: 0, text: "Prefer focused commits".into() },
-            ImportTurn { ordinal: 1, text: "Fix the login bug".into() },
+            ImportTurn {
+                ordinal: 0,
+                text: "Prefer focused commits".into(),
+            },
+            ImportTurn {
+                ordinal: 1,
+                text: "Fix the login bug".into(),
+            },
         ],
     }]
 }
@@ -33,8 +42,24 @@ async fn an_import_makes_no_engine_call_and_a_digest_learns_it_in_one_turn() {
     let pool = store().await;
     let memory = Arc::new(CountingMemory::default());
     // When: the turns are imported, twice.
-    let report = import_sessions_budgeted(&pool, "desktop:owner", one_session(), ImportBounds::default(), None).await.unwrap();
-    let again = import_sessions_budgeted(&pool, "desktop:owner", one_session(), ImportBounds::default(), None).await.unwrap();
+    let report = import_sessions_budgeted(
+        &pool,
+        "desktop:owner",
+        one_session(),
+        ImportBounds::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    let again = import_sessions_budgeted(
+        &pool,
+        "desktop:owner",
+        one_session(),
+        ImportBounds::default(),
+        None,
+    )
+    .await
+    .unwrap();
     // Then: both turns are queued once, and no engine call was made.
     assert_eq!((report.turns_ingested, report.failed), (2, 0), "{report:?}");
     assert_eq!((again.turns_ingested, again.skipped), (0, 1), "{again:?}");
@@ -61,9 +86,15 @@ impl OwnerMemory for CountingMemory {
         Ok(json!({}))
     }
 
-    async fn ingest_owner_text(&self, _source: &str, _text: &str) -> Result<IngestOutcome, SupervisorFault> {
+    async fn ingest_owner_text(
+        &self,
+        _source: &str,
+        _text: &str,
+    ) -> Result<IngestOutcome, SupervisorFault> {
         *self.0.lock().unwrap() += 1;
-        Ok(IngestOutcome::Learned { reply: r#"{"memories": []}"#.into() })
+        Ok(IngestOutcome::Learned {
+            reply: r#"{"memories": []}"#.into(),
+        })
     }
 }
 
@@ -76,7 +107,13 @@ async fn the_daily_token_cap_stops_passes_until_tomorrow() {
     let today = Utc.with_ymd_and_hms(2026, 11, 27, 13, 0, 0).unwrap();
     // When: the breaker evaluates the exhausted day, then the next UTC day.
     let reached = daily_tokens(&pool, today, 10).await.unwrap();
-    let tomorrow = daily_tokens(&pool, Utc.with_ymd_and_hms(2026, 11, 28, 0, 0, 0).unwrap(), 10).await.unwrap();
+    let tomorrow = daily_tokens(
+        &pool,
+        Utc.with_ymd_and_hms(2026, 11, 28, 0, 0, 0).unwrap(),
+        10,
+    )
+    .await
+    .unwrap();
     // Then: it holds today and opens only on the next UTC day.
     assert!(reached.reached);
     assert_eq!(reached.input_tokens, 10);
@@ -90,7 +127,13 @@ async fn unknown_daily_token_counts_reach_the_cap() {
     sqlx::query("INSERT INTO supervisor_model_calls(cause, role, prompt_bytes, outcome, ms, created_at) VALUES(?, 'owner_ingest', 1, 'MHC_PROVIDER', 1, ?)")
         .bind(OMO_MEMORY_CAUSE).bind("2026-11-27T12:00:00Z").execute(&pool).await.unwrap();
     // When: daily usage is counted.
-    let status = daily_tokens(&pool, Utc.with_ymd_and_hms(2026, 11, 27, 13, 0, 0).unwrap(), 2_000_000).await.unwrap();
+    let status = daily_tokens(
+        &pool,
+        Utc.with_ymd_and_hms(2026, 11, 27, 13, 0, 0).unwrap(),
+        2_000_000,
+    )
+    .await
+    .unwrap();
     // Then: unknown usage closes the breaker.
     assert!(status.reached);
     assert_eq!(status.unknown_calls, 1);

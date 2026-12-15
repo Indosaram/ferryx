@@ -128,8 +128,14 @@ mod tests {
         std::fs::write(&path, "x".repeat(2048)).unwrap();
         append_boot_trace(&path, "after.cap", &json!(null), 1024).unwrap();
         let body = std::fs::read_to_string(&path).unwrap();
-        assert!(body.contains("after.cap"), "a full trace must keep recording");
-        assert!(!body.contains("xxxx"), "the full trace moves aside instead of growing");
+        assert!(
+            body.contains("after.cap"),
+            "a full trace must keep recording"
+        );
+        assert!(
+            !body.contains("xxxx"),
+            "the full trace moves aside instead of growing"
+        );
         assert_eq!(std::fs::read_to_string(&rotated).unwrap(), "x".repeat(2048));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&rotated);

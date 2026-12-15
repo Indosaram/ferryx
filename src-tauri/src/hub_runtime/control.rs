@@ -4,13 +4,20 @@ use super::*;
 /// socket (`supervisorReport`): handed to the goal's wake service through the hub's lane
 /// event path ([`ferryx_hub::lanes::dispatch::report_from_worker`]). The reply is one JSON
 /// value: `{ok:true, ...}` or `{ok:false, code, message}`.
-pub async fn supervisor_worker_report((session_id, event_id, body): (String, String, String)) -> Value {
+pub async fn supervisor_worker_report(
+    (session_id, event_id, body): (String, String, String),
+) -> Value {
     // On standby the worker's report goes to the holder, which supervises its goal.
     if let Some(holder) = current_holder() {
         let observation = json!({ "kind": "workerReport", "sessionId": session_id, "eventId": event_id, "body": body });
         let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
         return match holder_link::LINK
-            .forward(&holder, &hosts, &holder_link::AccountService, holder_observe(observation))
+            .forward(
+                &holder,
+                &hosts,
+                &holder_link::AccountService,
+                holder_observe(observation),
+            )
             .await
         {
             Ok(answer) => answer,
@@ -258,8 +265,12 @@ pub async fn set_supervisor_paused(
     by: &str,
 ) -> Result<bool, SupervisorControlError> {
     let pool = control_pool(state).await?;
-    let was = ferryx_hub::control::is_paused(&pool).await.map_err(control_storage)?;
-    ferryx_hub::control::set_paused(&pool, paused).await.map_err(control_storage)?;
+    let was = ferryx_hub::control::is_paused(&pool)
+        .await
+        .map_err(control_storage)?;
+    ferryx_hub::control::set_paused(&pool, paused)
+        .await
+        .map_err(control_storage)?;
     tracing::info!(by, paused, "supervisor pause changed");
     crate::remote::server::agent_control_service::publish_supervisor_changed(
         state,
@@ -282,14 +293,18 @@ pub async fn supervisor_settings(
     let home = settings::current_owner_home();
     if let Some(enabled) = enabled {
         let home = home.as_deref().ok_or(SupervisorControlError::NoOwnerHome)?;
-        settings::set_enabled(&pool, enabled, home).await.map_err(control_storage)?;
+        settings::set_enabled(&pool, enabled, home)
+            .await
+            .map_err(control_storage)?;
         crate::remote::server::agent_control_service::publish_supervisor_changed(
             state,
             json!({ "enabled": enabled }),
         );
     }
     let saved = settings::load(&pool).await.map_err(control_storage)?;
-    let effective = settings::is_enabled(&pool, home.as_deref()).await.map_err(control_storage)?;
+    let effective = settings::is_enabled(&pool, home.as_deref())
+        .await
+        .map_err(control_storage)?;
     Ok(json!({
         "enabled": effective,
         "requested": saved.enabled,
@@ -312,7 +327,10 @@ pub(super) fn undo_belongs_to_autonomy(kind: &str) -> bool {
 pub(super) fn undo_hub(
     state: &RemoteGatewayState,
 ) -> Result<
-    (ferryx_hub::goals::SqlitePool, Option<Arc<ferryx_hub::supervisor::autonomy::Autonomy>>),
+    (
+        ferryx_hub::goals::SqlitePool,
+        Option<Arc<ferryx_hub::supervisor::autonomy::Autonomy>>,
+    ),
     SupervisorControlError,
 > {
     if standby_refusal().is_some() {
@@ -324,7 +342,8 @@ pub(super) fn undo_hub(
     }
     let _ = state;
     let (hub, _) = supervisor_view().ok_or(SupervisorControlError::Unavailable)?;
-    let autonomy = panel_autonomy::installed_for(&hub).ok_or(SupervisorControlError::Unavailable)?;
+    let autonomy =
+        panel_autonomy::installed_for(&hub).ok_or(SupervisorControlError::Unavailable)?;
     Ok((hub.pool.clone(), Some(autonomy)))
 }
 
@@ -355,7 +374,10 @@ pub async fn undo_supervisor_action(
         .is_some_and(|handle| undo_belongs_to_autonomy(&handle.kind));
     if decision {
         let autonomy = autonomy.ok_or(SupervisorControlError::Unavailable)?;
-        autonomy.undo(id).await.map_err(SupervisorControlError::Undo)?;
+        autonomy
+            .undo(id)
+            .await
+            .map_err(SupervisorControlError::Undo)?;
         crate::remote::server::agent_control_service::publish_supervisor_changed(
             state,
             json!({ "actionId": id }),
@@ -367,12 +389,10 @@ pub async fn undo_supervisor_action(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as i64)
     };
-    let rules = SqliteRuleStore::open(pool.clone(), now_ms()).await.map_err(control_storage)?;
-    let undo = LoggedUndo::new(
-        Arc::new(log),
-        Arc::new(rules),
-        Arc::new(now_ms),
-    );
+    let rules = SqliteRuleStore::open(pool.clone(), now_ms())
+        .await
+        .map_err(control_storage)?;
+    let undo = LoggedUndo::new(Arc::new(log), Arc::new(rules), Arc::new(now_ms));
     undo.undo(id).await.map_err(SupervisorControlError::Undo)?;
     crate::remote::server::agent_control_service::publish_supervisor_changed(
         state,
@@ -419,19 +439,22 @@ impl From<ferryx_hub::goals::GoalError> for SupervisorGoalError {
         use ferryx_hub::goals::GoalError;
         let message = error.to_string();
         match error {
-            GoalError::NoContract(_) | GoalError::UnknownRequirement { .. } => Self::NotFound(message),
-            GoalError::TurnInFlight(_) | GoalError::RevisionChanged { .. } | GoalError::TurnLimit { .. } => {
-                Self::Conflict(message)
+            GoalError::NoContract(_) | GoalError::UnknownRequirement { .. } => {
+                Self::NotFound(message)
             }
+            GoalError::TurnInFlight(_)
+            | GoalError::RevisionChanged { .. }
+            | GoalError::TurnLimit { .. } => Self::Conflict(message),
             GoalError::EmptyContract
             | GoalError::InvalidContract(_)
             | GoalError::Unknown { .. }
             | GoalError::EvidenceRequired { .. }
             | GoalError::QuoteNotFound
             | GoalError::InvalidDecision(_) => Self::Invalid(message),
-            GoalError::JudgeUnavailable | GoalError::SupervisorFault(_) | GoalError::Sql(_) | GoalError::Hub(_) => {
-                Self::Storage(message)
-            }
+            GoalError::JudgeUnavailable
+            | GoalError::SupervisorFault(_)
+            | GoalError::Sql(_)
+            | GoalError::Hub(_) => Self::Storage(message),
         }
     }
 }
@@ -440,7 +463,9 @@ impl From<ferryx_hub::goals::GoalError> for SupervisorGoalError {
 /// already decided: the request raced the state, not a malformed request.
 pub(super) fn revision_refusal(error: ferryx_hub::goals::GoalError) -> SupervisorGoalError {
     match error {
-        ferryx_hub::goals::GoalError::InvalidContract(message) => SupervisorGoalError::Conflict(message),
+        ferryx_hub::goals::GoalError::InvalidContract(message) => {
+            SupervisorGoalError::Conflict(message)
+        }
         other => other.into(),
     }
 }
@@ -487,7 +512,10 @@ pub async fn supervisor_goal_local(
         .map_err(|error| SupervisorGoalError::Storage(error.to_string()))?;
     let mut snapshot = supervisor_snapshot(state).await;
     if let Some(fields) = snapshot.as_object_mut() {
-        fields.insert("goal".into(), json!({ "laneKey": lane_key, "goalContract": view }));
+        fields.insert(
+            "goal".into(),
+            json!({ "laneKey": lane_key, "goalContract": view }),
+        );
     }
     Ok(snapshot)
 }
@@ -516,13 +544,19 @@ impl SupervisorDispatchError {
 
 impl From<ferryx_hub::supervisor::admission::AdmissionError> for SupervisorDispatchError {
     fn from(error: ferryx_hub::supervisor::admission::AdmissionError) -> Self {
-        Self::Refused { code: error.code(), message: error.to_string() }
+        Self::Refused {
+            code: error.code(),
+            message: error.to_string(),
+        }
     }
 }
 
 impl From<ferryx_hub::supervisor::SupervisorError> for SupervisorDispatchError {
     fn from(error: ferryx_hub::supervisor::SupervisorError) -> Self {
-        Self::Refused { code: error.code(), message: error.to_string() }
+        Self::Refused {
+            code: error.code(),
+            message: error.to_string(),
+        }
     }
 }
 
@@ -557,7 +591,13 @@ pub(super) async fn apply_dispatch_action(
     use crate::daemon::protocol::SupervisorDispatchAction as Action;
     use ferryx_hub::supervisor::{self as sv, admission};
     match action {
-        Action::Submit { message_id, body, host_id, session_id, work } => {
+        Action::Submit {
+            message_id,
+            body,
+            host_id,
+            session_id,
+            work,
+        } => {
             let actor = admission::ActorContext {
                 principal: admission::installation_owner(pool).await?,
                 source_adapter: sv::ChannelProvider::Cli,
@@ -565,18 +605,25 @@ pub(super) async fn apply_dispatch_action(
                 source_body: body,
                 original_body: None,
                 channel_binding_id: None,
-                choices: admission::OwnerChoices { host_id, session_id, ..Default::default() },
+                choices: admission::OwnerChoices {
+                    host_id,
+                    session_id,
+                    ..Default::default()
+                },
             };
-            let outcome = admission::submit_work(pool, &generation_runtime(), &actor, &work).await?;
+            let outcome =
+                admission::submit_work(pool, &generation_runtime(), &actor, &work).await?;
             serde_json::to_value(&outcome).map_err(|error| SupervisorDispatchError::Refused {
                 code: "INTERNAL",
                 message: error.to_string(),
             })
         }
         Action::Status { goal_id } => {
-            let goal = sv::goal_of(pool, &goal_id).await?.ok_or_else(|| SupervisorDispatchError::Refused {
-                code: "NOT_FOUND",
-                message: format!("goal not found: {goal_id}"),
+            let goal = sv::goal_of(pool, &goal_id).await?.ok_or_else(|| {
+                SupervisorDispatchError::Refused {
+                    code: "NOT_FOUND",
+                    message: format!("goal not found: {goal_id}"),
+                }
             })?;
             let binding = sv::execution_binding_of(pool, &goal_id).await?;
             let dispatches = sv::dispatches_of(pool, &goal_id).await?;
@@ -638,7 +685,9 @@ pub(super) async fn apply_goal_action(
             .map_err(|error| SupervisorGoalError::Storage(error.to_string()))?
             .is_none()
         {
-            return Err(SupervisorGoalError::NotFound(format!("lane not found: {lane_key}")));
+            return Err(SupervisorGoalError::NotFound(format!(
+                "lane not found: {lane_key}"
+            )));
         }
         // A supervisor goal's lane changes only through the supervisor (which bumps the goal
         // revision), like `lane.drive`: the legacy set, mode, approve, discard and revision
@@ -646,14 +695,21 @@ pub(super) async fn apply_goal_action(
         ferryx_hub::supervisor::refuse_legacy_goal_action(pool, lane_key, action.mutates())
             .await
             .map_err(|error| match error {
-                ferryx_hub::supervisor::SupervisorError::Sql(error) => SupervisorGoalError::Storage(error.to_string()),
+                ferryx_hub::supervisor::SupervisorError::Sql(error) => {
+                    SupervisorGoalError::Storage(error.to_string())
+                }
                 refused => SupervisorGoalError::Conflict(refused.to_string()),
             })?;
     }
     let changed = json!({});
     let lane_key: String = match action {
         Action::Show { lane_key } => lane_key,
-        Action::Set { lane_key, requirements, mode, turn_limit } => {
+        Action::Set {
+            lane_key,
+            requirements,
+            mode,
+            turn_limit,
+        } => {
             let existing = contract::contract_of(pool, &lane_key).await?;
             let mode = mode
                 .or(existing.as_ref().map(|contract| contract.mode))
@@ -677,7 +733,9 @@ pub(super) async fn apply_goal_action(
         }
         Action::Discard { lane_key } => {
             if contract::contract_of(pool, &lane_key).await?.is_none() {
-                return Err(SupervisorGoalError::NotFound(format!("lane {lane_key} has no goal contract")));
+                return Err(SupervisorGoalError::NotFound(format!(
+                    "lane {lane_key} has no goal contract"
+                )));
             }
             let moved = contract::set_proposal_state(
                 pool,
@@ -693,7 +751,12 @@ pub(super) async fn apply_goal_action(
             }
             lane_key
         }
-        Action::AcceptRevision { id } => revision::accept(pool, id).await.map_err(revision_refusal)?.lane_key,
+        Action::AcceptRevision { id } => {
+            revision::accept(pool, id)
+                .await
+                .map_err(revision_refusal)?
+                .lane_key
+        }
         Action::RejectRevision { id } => {
             // Read before the reject, which returns nothing.
             let lane_key = revision::lane_of(pool, id).await?;

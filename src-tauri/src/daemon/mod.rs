@@ -10,11 +10,11 @@ pub mod control;
 // supervised restart off unless a live PTY keeper is registered (Phase 2; the keeper itself is
 // Phase 3 and is reachable only through `crash_supervisor::KeeperPresence`).
 pub mod crash_supervisor;
-pub mod pid1_init;
 pub mod dag_service;
 pub mod git_hook_install;
 pub mod git_shim_install;
 pub mod handover;
+pub mod pid1_init;
 // Predecessor-authored handover request that authorizes one HandoverCandidate start (todo 8).
 pub(crate) mod handover_request;
 #[cfg(unix)]
@@ -42,11 +42,11 @@ pub mod keeper_startup;
 // `#[cfg(target_os = "macos")]`.
 pub mod launchd;
 // The daemon-owned mail backend behind `DaemonRequest::Mail` / `SubscribeMail`.
-pub mod mail_service;
 pub(crate) mod logging;
+pub mod mail_service;
 pub mod manifest;
-pub mod parent_notice;
 pub(crate) mod owner_admission;
+pub mod parent_notice;
 pub(crate) mod perf_counters;
 pub mod protocol;
 pub mod proxy;
@@ -72,10 +72,10 @@ pub mod session_lifecycle;
 pub mod session_service;
 pub mod sidebar_snapshot;
 // Todo 7: daemon ownership of tunnel definitions, runtimes and the host observer.
+pub mod split_journal;
 pub mod tunnel_dispatch;
 #[cfg(all(test, unix))]
 mod tunnel_dispatch_tests;
-pub mod split_journal;
 // Portable facade over the OS service manager that owns the daemon's lifetime (macOS: `launchd`).
 pub mod supervisor;
 // Todo 3 part A: pure supervisor lease role machine (Holder/Provisional/Standby/Unleased).
@@ -151,4 +151,3 @@ pub use protocol::*;
 pub use proxy::*;
 pub use server::*;
 pub use session_lifecycle::*;
-

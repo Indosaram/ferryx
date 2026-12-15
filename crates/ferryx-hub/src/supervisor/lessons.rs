@@ -194,10 +194,12 @@ fn lesson_of(row: &SqliteRow) -> Result<Lesson, sqlx::Error> {
 
 /// One lesson by id.
 pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Lesson>, sqlx::Error> {
-    let row = sqlx::query(&format!("SELECT {COLUMNS} FROM supervisor_lessons WHERE id = ?"))
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM supervisor_lessons WHERE id = ?"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
     row.as_ref().map(lesson_of).transpose()
 }
 
@@ -275,7 +277,10 @@ fn fenced_line(rule: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .replace('`', "'");
-    format!("- {}", flat.split_whitespace().collect::<Vec<_>>().join(" "))
+    format!(
+        "- {}",
+        flat.split_whitespace().collect::<Vec<_>>().join(" ")
+    )
 }
 
 /// Picks pinned, effective, then candidate lessons, ranking keyword overlap first inside
@@ -737,7 +742,12 @@ pub fn rule_from_summary(summary: &str) -> String {
             }
         }
     }
-    flat[..end].chars().take(MAX_RULE_CHARS).collect::<String>().trim().to_owned()
+    flat[..end]
+        .chars()
+        .take(MAX_RULE_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 /// Asks the judge once (`LessonReflect`, options [`REFLECT_OPTIONS`]) whether `summary`
@@ -987,11 +997,13 @@ mod tests {
     }
 
     async fn set(pool: &SqlitePool, id: &str, assignment: &str) {
-        sqlx::query(&format!("UPDATE supervisor_lessons SET {assignment} WHERE id = ?"))
-            .bind(id)
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(&format!(
+            "UPDATE supervisor_lessons SET {assignment} WHERE id = ?"
+        ))
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     fn lesson_lines(block: &str) -> Vec<&str> {
@@ -1131,13 +1143,15 @@ mod tests {
         .unwrap()
         .expect("the record helper stores a new lesson");
         let now = Utc::now().to_rfc3339();
-        sqlx::query("UPDATE supervisor_lessons SET last_injected_at = ?, created_at = ? WHERE id = ?")
-            .bind(&now)
-            .bind(&now)
-            .bind(&seeded.id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE supervisor_lessons SET last_injected_at = ?, created_at = ? WHERE id = ?",
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(&seeded.id)
+        .execute(&pool)
+        .await
+        .unwrap();
         let block = injection_block_with_ids_for_turn(
             &pool,
             LessonDomain::Goal,
@@ -1158,12 +1172,11 @@ mod tests {
         settle_turns(&pool, "turn-correction", Outcome::Helped)
             .await
             .unwrap();
-        let helped: i64 =
-            sqlx::query_scalar("SELECT helped FROM supervisor_lessons WHERE id = ?")
-                .bind(&seeded.id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let helped: i64 = sqlx::query_scalar("SELECT helped FROM supervisor_lessons WHERE id = ?")
+            .bind(&seeded.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(helped, 1, "the correction outcome credited the lesson");
     }
 
@@ -1424,7 +1437,10 @@ mod tests {
         let long_rule = "x".repeat(MAX_RULE_CHARS + 1);
         let too_long = record(
             &pool,
-            LessonDraft { rule: &long_rule, ..draft("", "alert:known") },
+            LessonDraft {
+                rule: &long_rule,
+                ..draft("", "alert:known")
+            },
             |_| true,
         )
         .await
@@ -1446,17 +1462,29 @@ mod tests {
         let ids = vec![promoted.id.clone()];
         observe(&pool, &ids, Outcome::Helped).await.unwrap();
         observe(&pool, &ids, Outcome::Neutral).await.unwrap();
-        assert_eq!(get(&pool, &promoted.id).await.unwrap().unwrap().state, LessonState::Candidate);
+        assert_eq!(
+            get(&pool, &promoted.id).await.unwrap().unwrap().state,
+            LessonState::Candidate
+        );
         observe(&pool, &ids, Outcome::Helped).await.unwrap();
-        assert_eq!(get(&pool, &promoted.id).await.unwrap().unwrap().state, LessonState::Effective);
+        assert_eq!(
+            get(&pool, &promoted.id).await.unwrap().unwrap().state,
+            LessonState::Effective
+        );
 
         let tied = lesson(&pool, PROJECT, "tied").await;
         let ids = vec![tied.id.clone()];
         observe(&pool, &ids, Outcome::Helped).await.unwrap();
         observe(&pool, &ids, Outcome::Hurt).await.unwrap();
-        assert_eq!(get(&pool, &tied.id).await.unwrap().unwrap().state, LessonState::Candidate);
+        assert_eq!(
+            get(&pool, &tied.id).await.unwrap().unwrap().state,
+            LessonState::Candidate
+        );
         observe(&pool, &ids, Outcome::Hurt).await.unwrap();
-        assert_eq!(get(&pool, &tied.id).await.unwrap().unwrap().state, LessonState::Ineffective);
+        assert_eq!(
+            get(&pool, &tied.id).await.unwrap().unwrap().state,
+            LessonState::Ineffective
+        );
 
         let stale = lesson(&pool, PROJECT, "stale").await;
         let fresh = lesson(&pool, PROJECT, "fresh").await;
@@ -1515,11 +1543,15 @@ mod tests {
         let own = lesson(&pool, PROJECT, "only for project a").await;
         assert!(pin(&pool, &own.id).await.unwrap());
         assert_eq!(
-            injection_block(&pool, LessonDomain::Goal, OTHER).await.unwrap(),
+            injection_block(&pool, LessonDomain::Goal, OTHER)
+                .await
+                .unwrap(),
             None
         );
         assert_eq!(
-            injection_block(&pool, LessonDomain::Report, PROJECT).await.unwrap(),
+            injection_block(&pool, LessonDomain::Report, PROJECT)
+                .await
+                .unwrap(),
             None
         );
         assert!(list(&pool, OTHER).await.unwrap().is_empty());
@@ -1607,7 +1639,15 @@ mod tests {
             operations: OperationClass::BASELINE.to_vec(),
             turn_limit: None,
         };
-        match submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() {
+        match submit_work(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor,
+            &work,
+        )
+        .await
+        .unwrap()
+        {
             SubmitOutcome::Admitted(admitted) | SubmitOutcome::AwaitingOwner(admitted) => {
                 admitted.receipt.goal_id
             }
@@ -1659,7 +1699,10 @@ mod tests {
 
         // A second goal gets its own rows; the first goal's rows are unchanged.
         let other_goal = submit(&pool, "m-2").await;
-        assert_eq!(injections_of(&pool, &goal_subject(&other_goal)).await.len(), 2);
+        assert_eq!(
+            injections_of(&pool, &goal_subject(&other_goal)).await.len(),
+            2
+        );
         assert_eq!(injections_of(&pool, &goal_subject(&goal)).await.len(), 2);
         let foreign: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM lesson_injections WHERE lesson_id = ?")
@@ -1942,8 +1985,14 @@ mod tests {
         .await
         .unwrap();
         assert!(again.is_none(), "one lesson per evidence");
-        assert_eq!(rule_from_summary(&"y".repeat(500)).chars().count(), MAX_RULE_CHARS);
-        assert_eq!(rule_from_summary("v1.2 broke it. Pin it."), "v1.2 broke it.");
+        assert_eq!(
+            rule_from_summary(&"y".repeat(500)).chars().count(),
+            MAX_RULE_CHARS
+        );
+        assert_eq!(
+            rule_from_summary("v1.2 broke it. Pin it."),
+            "v1.2 broke it."
+        );
     }
 
     #[tokio::test]
@@ -1989,7 +2038,9 @@ mod tests {
                 .unwrap();
         }
         // The owner objected to one report: that subject already settled hurt.
-        settle(&pool, "report:objected", Outcome::Hurt).await.unwrap();
+        settle(&pool, "report:objected", Outcome::Hurt)
+            .await
+            .unwrap();
 
         assert_eq!(sweep_report_outcomes(&pool, now).await.unwrap(), 1);
         let outcome = |subject: &'static str| {

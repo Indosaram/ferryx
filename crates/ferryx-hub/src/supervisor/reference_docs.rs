@@ -60,13 +60,17 @@ pub fn keywords(text: &str) -> Vec<String> {
 
 /// Inserts every doc whose path is new or whose body hash changed; a doc already indexed at
 /// its hash is left alone.
-pub async fn index_reference_docs(pool: &SqlitePool, docs: &[ReferenceDoc]) -> Result<IndexReport, SupervisorError> {
-    let stored: HashMap<String, String> =
-        sqlx::query_as::<_, (String, String)>("SELECT path, body_sha256 FROM supervisor_reference_docs")
-            .fetch_all(pool)
-            .await?
-            .into_iter()
-            .collect();
+pub async fn index_reference_docs(
+    pool: &SqlitePool,
+    docs: &[ReferenceDoc],
+) -> Result<IndexReport, SupervisorError> {
+    let stored: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "SELECT path, body_sha256 FROM supervisor_reference_docs",
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
     let mut report = IndexReport::default();
     let now = now_rfc3339();
     for doc in docs {
@@ -97,7 +101,11 @@ pub async fn index_reference_docs(pool: &SqlitePool, docs: &[ReferenceDoc]) -> R
 
 /// The `limit` rows sharing the most distinct tokens with `query` (ties by path); rows sharing
 /// none are not returned.
-pub async fn search_reference(pool: &SqlitePool, query: &str, limit: usize) -> Result<Vec<ReferenceHit>, SupervisorError> {
+pub async fn search_reference(
+    pool: &SqlitePool,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<ReferenceHit>, SupervisorError> {
     let wanted = keywords(query);
     if wanted.is_empty() || limit == 0 {
         return Ok(Vec::new());
@@ -110,8 +118,16 @@ pub async fn search_reference(pool: &SqlitePool, query: &str, limit: usize) -> R
         .into_iter()
         .filter_map(|(path, agent, description, row_keywords)| {
             let have: BTreeSet<&str> = row_keywords.split(' ').collect();
-            let score = wanted.iter().filter(|token| have.contains(token.as_str())).count();
-            (score > 0).then_some(ReferenceHit { path, agent, description, score })
+            let score = wanted
+                .iter()
+                .filter(|token| have.contains(token.as_str()))
+                .count();
+            (score > 0).then_some(ReferenceHit {
+                path,
+                agent,
+                description,
+                score,
+            })
         })
         .collect();
     hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
@@ -135,22 +151,50 @@ mod tests {
 
     #[test]
     fn keywords_are_distinct_lowercase_tokens_of_any_script() {
-        assert_eq!(keywords("Maho-mac build, BUILD on maho-mac; a 빌드 호스트"), ["maho", "mac", "build", "on", "빌드", "호스트"]);
+        assert_eq!(
+            keywords("Maho-mac build, BUILD on maho-mac; a 빌드 호스트"),
+            ["maho", "mac", "build", "on", "빌드", "호스트"]
+        );
     }
 
     #[tokio::test]
     async fn an_unchanged_doc_is_not_rewritten_and_a_changed_one_is() {
         let pool = crate::storage::memory().await.unwrap();
-        let first = [doc("agents/a1/repo/notes/x.md", "x", "one"), doc("agents/a1/repo/notes/y.md", "y", "two")];
-        assert_eq!(index_reference_docs(&pool, &first).await.unwrap(), IndexReport { indexed: 2, unchanged: 0 });
-        assert_eq!(index_reference_docs(&pool, &first).await.unwrap(), IndexReport { indexed: 0, unchanged: 2 });
-        let changed = [doc("agents/a1/repo/notes/x.md", "x", "one changed"), first[1].clone()];
-        assert_eq!(index_reference_docs(&pool, &changed).await.unwrap(), IndexReport { indexed: 1, unchanged: 1 });
-        let stored: String = sqlx::query_scalar("SELECT body_sha256 FROM supervisor_reference_docs WHERE path = ?")
-            .bind("agents/a1/repo/notes/x.md")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let first = [
+            doc("agents/a1/repo/notes/x.md", "x", "one"),
+            doc("agents/a1/repo/notes/y.md", "y", "two"),
+        ];
+        assert_eq!(
+            index_reference_docs(&pool, &first).await.unwrap(),
+            IndexReport {
+                indexed: 2,
+                unchanged: 0
+            }
+        );
+        assert_eq!(
+            index_reference_docs(&pool, &first).await.unwrap(),
+            IndexReport {
+                indexed: 0,
+                unchanged: 2
+            }
+        );
+        let changed = [
+            doc("agents/a1/repo/notes/x.md", "x", "one changed"),
+            first[1].clone(),
+        ];
+        assert_eq!(
+            index_reference_docs(&pool, &changed).await.unwrap(),
+            IndexReport {
+                indexed: 1,
+                unchanged: 1
+            }
+        );
+        let stored: String =
+            sqlx::query_scalar("SELECT body_sha256 FROM supervisor_reference_docs WHERE path = ?")
+                .bind("agents/a1/repo/notes/x.md")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(stored, crate::usage::sha256_hex("one changed"));
     }
 
@@ -158,19 +202,39 @@ mod tests {
     async fn search_ranks_by_shared_tokens_and_drops_rows_sharing_none() {
         let pool = crate::storage::memory().await.unwrap();
         let docs = [
-            doc("agents/a1/repo/notes/ferryx/build-host.md", "Ferryx builds run on maho-mac", "cargo only on maho-mac"),
-            doc("agents/a1/repo/notes/ferryx/mobile.md", "Mobile build notes", "xcode archive"),
+            doc(
+                "agents/a1/repo/notes/ferryx/build-host.md",
+                "Ferryx builds run on maho-mac",
+                "cargo only on maho-mac",
+            ),
+            doc(
+                "agents/a1/repo/notes/ferryx/mobile.md",
+                "Mobile build notes",
+                "xcode archive",
+            ),
             doc("agents/a1/repo/reference/cooking.md", "Recipes", "pasta"),
         ];
         index_reference_docs(&pool, &docs).await.unwrap();
         let hits = search_reference(&pool, "maho-mac build", 10).await.unwrap();
-        let paths: Vec<_> = hits.iter().map(|hit| (hit.path.as_str(), hit.score)).collect();
+        let paths: Vec<_> = hits
+            .iter()
+            .map(|hit| (hit.path.as_str(), hit.score))
+            .collect();
         assert_eq!(
             paths,
-            [("agents/a1/repo/notes/ferryx/build-host.md", 3), ("agents/a1/repo/notes/ferryx/mobile.md", 1)]
+            [
+                ("agents/a1/repo/notes/ferryx/build-host.md", 3),
+                ("agents/a1/repo/notes/ferryx/mobile.md", 1)
+            ]
         );
         assert_eq!(hits[0].description, "Ferryx builds run on maho-mac");
-        assert_eq!(search_reference(&pool, "maho-mac build", 1).await.unwrap().len(), 1);
+        assert_eq!(
+            search_reference(&pool, "maho-mac build", 1)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(search_reference(&pool, "?", 10).await.unwrap().is_empty());
     }
 }

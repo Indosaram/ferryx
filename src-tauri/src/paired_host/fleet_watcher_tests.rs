@@ -126,7 +126,8 @@ impl FleetTransport for Fake {
 
     async fn read(&self, host_id: &str, session_id: &str) -> Result<Value, String> {
         assert_eq!(host_id, HOST);
-        self.read_calls.send_modify(|calls| calls.push(session_id.to_owned()));
+        self.read_calls
+            .send_modify(|calls| calls.push(session_id.to_owned()));
         let gate = self.read_gate.lock().clone();
         pass(gate).await?;
         let session = self.reads.lock().get(session_id).cloned();
@@ -150,9 +151,10 @@ impl FleetTransport for Fake {
         self.sockets.lock().push(sender);
         Ok(HostEvents {
             own_host_id: Some(OWN.into()),
-            frames: Box::pin(futures_util::stream::unfold(receiver, |mut receiver| async move {
-                receiver.recv().await.map(|frame| (frame, receiver))
-            })),
+            frames: Box::pin(futures_util::stream::unfold(
+                receiver,
+                |mut receiver| async move { receiver.recv().await.map(|frame| (frame, receiver)) },
+            )),
         })
     }
 }
@@ -295,15 +297,24 @@ async fn slim_heartbeat_updates_the_row_in_place_without_a_read() {
     let row = upserted(&mut changes).await;
     assert_eq!(row.state, "idle");
     assert_eq!(row.completed_at_ms, Some(60_000));
-    assert_eq!(row.attention.expect("attention").group, AttentionGroup::Unread);
-    assert!(fake.read_ids().is_empty(), "a heartbeat is never read: {:?}", fake.read_ids());
+    assert_eq!(
+        row.attention.expect("attention").group,
+        AttentionGroup::Unread
+    );
+    assert!(
+        fake.read_ids().is_empty(),
+        "a heartbeat is never read: {:?}",
+        fake.read_ids()
+    );
     assert_eq!(fake.lists(), 1);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_new_prompt_id_reads_the_session_once() {
     let fake = Fake::new(vec![entry("s1", "working", None)]);
-    fake.reads.lock().insert("s1".into(), entry("s1", "blocked", Some("p1")));
+    fake.reads
+        .lock()
+        .insert("s1".into(), entry("s1", "blocked", Some("p1")));
     let gate = Arc::new(Semaphore::new(0));
     *fake.read_gate.lock() = Some(Arc::clone(&gate));
     let watcher = start(&fake);
@@ -311,13 +322,19 @@ async fn a_new_prompt_id_reads_the_session_once() {
 
     fake.send(slim("local", "s1", "blocked", Some("p1")));
     let row = upserted(&mut changes).await;
-    assert_eq!(row.state, "blocked", "the slim fields apply while the read runs");
+    assert_eq!(
+        row.state, "blocked",
+        "the slim fields apply while the read runs"
+    );
     // The same prompt again, and a heartbeat on it, while the read is in flight.
     fake.send(slim("local", "s1", "blocked", Some("p1")));
     let mut heartbeat = slim("local", "s1", "blocked", Some("p1"));
     heartbeat["leaseExpiresAtMs"] = json!(70_000);
     fake.send(heartbeat.clone());
-    assert_eq!(upserted(&mut changes).await.lease_expires_at_ms, Some(70_000));
+    assert_eq!(
+        upserted(&mut changes).await.lease_expires_at_ms,
+        Some(70_000)
+    );
     let mut current = entry("s1", "blocked", Some("p1"));
     current["leaseExpiresAtMs"] = json!(70_000);
     fake.reads.lock().insert("s1".into(), current);
@@ -331,17 +348,30 @@ async fn a_new_prompt_id_reads_the_session_once() {
     let prompt = row.pending_prompt.expect("the read brings the prompt");
     assert_eq!(prompt.prompt_id, "p1");
     assert_eq!(prompt.question, "Question p1?");
-    assert_eq!(row.lease_expires_at_ms, Some(70_000), "the newer heartbeat survives the read");
-    assert_eq!(fake.read_ids(), vec!["s1", "s1"], "frames during a read cost one more read");
+    assert_eq!(
+        row.lease_expires_at_ms,
+        Some(70_000),
+        "the newer heartbeat survives the read"
+    );
+    assert_eq!(
+        fake.read_ids(),
+        vec!["s1", "s1"],
+        "frames during a read cost one more read"
+    );
     *fake.read_gate.lock() = None;
 
     // A frame on the prompt the row already has is not read again; a new prompt is.
     fake.send(heartbeat);
-    fake.reads.lock().insert("s1".into(), entry("s1", "blocked", Some("p2")));
+    fake.reads
+        .lock()
+        .insert("s1".into(), entry("s1", "blocked", Some("p2")));
     fake.send(slim("local", "s1", "blocked", Some("p2")));
     loop {
         let row = upserted(&mut changes).await;
-        if row.pending_prompt.is_some_and(|prompt| prompt.prompt_id == "p2") {
+        if row
+            .pending_prompt
+            .is_some_and(|prompt| prompt.prompt_id == "p2")
+        {
             break;
         }
     }
@@ -351,7 +381,9 @@ async fn a_new_prompt_id_reads_the_session_once() {
 #[tokio::test(start_paused = true)]
 async fn frames_are_remapped_to_the_inventory_host_and_foreign_hosts_are_dropped() {
     let fake = Fake::new(vec![entry("s1", "working", None)]);
-    fake.reads.lock().insert("s2".into(), entry("s2", "working", None));
+    fake.reads
+        .lock()
+        .insert("s2".into(), entry("s2", "working", None));
     let watcher = start(&fake);
     let mut changes = connect(&fake, &watcher, &["s1"]).await;
 
@@ -378,8 +410,10 @@ async fn frames_are_remapped_to_the_inventory_host_and_foreign_hosts_are_dropped
         )
         .remove(0)
     };
-    fake.send(json!({"type": "panel.session", "sessionRef": format!("{OWN}:s4"),
-        "sessionId": "s4", "state": "working", "session": owned("s4")}));
+    fake.send(
+        json!({"type": "panel.session", "sessionRef": format!("{OWN}:s4"),
+        "sessionId": "s4", "state": "working", "session": owned("s4")}),
+    );
     let row = upserted(&mut changes).await;
     assert_eq!(row.session_ref, reference("s4"));
     assert_eq!(row.host_label, LABEL);
@@ -392,7 +426,10 @@ async fn frames_are_remapped_to_the_inventory_host_and_foreign_hosts_are_dropped
     fake.send(marker);
     let row = upserted(&mut changes).await;
     assert_eq!(row.session_ref, reference("s1"));
-    assert_eq!(row.state, "working", "a foreign frame naming s1 changed nothing");
+    assert_eq!(
+        row.state, "working",
+        "a foreign frame naming s1 changed nothing"
+    );
     assert_eq!(row.lease_expires_at_ms, Some(1));
     assert_eq!(fake.read_ids(), vec!["s2"]);
     assert_eq!(ids(&watcher), vec!["s1", "s2", "s4"]);
@@ -400,13 +437,18 @@ async fn frames_are_remapped_to_the_inventory_host_and_foreign_hosts_are_dropped
 
 #[tokio::test(start_paused = true)]
 async fn a_closed_pane_is_removed_within_two_seconds() {
-    let fake = Fake::new(vec![entry("s1", "working", None), entry("s2", "idle", None)]);
+    let fake = Fake::new(vec![
+        entry("s1", "working", None),
+        entry("s2", "idle", None),
+    ]);
     let watcher = start(&fake);
     let mut changes = connect(&fake, &watcher, &["s1", "s2"]).await;
 
     let closed = Instant::now();
-    fake.send(json!({"sequence": "9", "revision": "9", "type": "sessionExited",
-        "workspaceId": "w-1", "sessionId": "s1", "payload": {"sessionId": "s1"}}));
+    fake.send(
+        json!({"sequence": "9", "revision": "9", "type": "sessionExited",
+        "workspaceId": "w-1", "sessionId": "s1", "payload": {"sessionId": "s1"}}),
+    );
     let change = tokio::time::timeout(Duration::from_secs(2), changes.recv())
         .await
         .expect("removed within 2 s")
@@ -420,7 +462,10 @@ async fn a_closed_pane_is_removed_within_two_seconds() {
 /// `panel.sessionRemoved`; the row goes at once, without waiting for a resync.
 #[tokio::test(start_paused = true)]
 async fn a_session_the_host_removed_goes_at_once_and_foreign_refs_are_ignored() {
-    let fake = Fake::new(vec![entry("s1", "working", None), entry("s2", "idle", None)]);
+    let fake = Fake::new(vec![
+        entry("s1", "working", None),
+        entry("s2", "idle", None),
+    ]);
     let watcher = start(&fake);
     let mut changes = connect(&fake, &watcher, &["s1", "s2"]).await;
 
@@ -429,11 +474,21 @@ async fn a_session_the_host_removed_goes_at_once_and_foreign_refs_are_ignored() 
     fake.send(json!({"type": "panel.sessionRemoved", "sessionRef": "elsewhere:s2"}));
     let closed = Instant::now();
     fake.send(json!({"type": "panel.sessionRemoved", "sessionRef": "local:s1"}));
-    assert_eq!(next(&mut changes).await, FleetChange::Removed(reference("s1")));
+    assert_eq!(
+        next(&mut changes).await,
+        FleetChange::Removed(reference("s1"))
+    );
     assert!(closed.elapsed() < Duration::from_secs(2));
-    assert_eq!(ids(&watcher), vec!["s2"], "a ref naming another host removes nothing");
+    assert_eq!(
+        ids(&watcher),
+        vec!["s2"],
+        "a ref naming another host removes nothing"
+    );
     fake.send(json!({"type": "panel.sessionRemoved", "sessionRef": format!("{OWN}:s2")}));
-    assert_eq!(next(&mut changes).await, FleetChange::Removed(reference("s2")));
+    assert_eq!(
+        next(&mut changes).await,
+        FleetChange::Removed(reference("s2"))
+    );
     assert!(watcher.snapshot().is_empty());
     assert_eq!(fake.lists(), 1, "removed without a resync");
 }
@@ -442,7 +497,10 @@ async fn a_session_the_host_removed_goes_at_once_and_foreign_refs_are_ignored() 
 /// top, keeps them, and the next pong or frame makes them fresh on the same socket.
 #[tokio::test(start_paused = true)]
 async fn a_silent_socket_marks_the_rows_stale_at_once_and_the_next_frame_makes_them_fresh() {
-    let fake = Fake::new(vec![entry("s1", "working", None), entry("s2", "idle", None)]);
+    let fake = Fake::new(vec![
+        entry("s1", "working", None),
+        entry("s2", "idle", None),
+    ]);
     let watcher = start(&fake);
     let mut changes = connect(&fake, &watcher, &["s1", "s2"]).await;
 
@@ -465,24 +523,38 @@ async fn a_silent_socket_marks_the_rows_stale_at_once_and_the_next_frame_makes_t
     assert!(upserted(&mut changes).await.stale);
     assert!(upserted(&mut changes).await.stale);
     fake.send(slim("local", "s1", "idle", None));
-    let rows = [upserted(&mut changes).await, upserted(&mut changes).await, upserted(&mut changes).await];
+    let rows = [
+        upserted(&mut changes).await,
+        upserted(&mut changes).await,
+        upserted(&mut changes).await,
+    ];
     assert!(rows.iter().all(|row| !row.stale), "{rows:?}");
     assert_eq!(rows[2].session_ref, reference("s1"));
     assert_eq!(rows[2].state, "idle");
-    assert_eq!(fake.lists(), 1, "a socket that only went quiet needs no new list");
+    assert_eq!(
+        fake.lists(),
+        1,
+        "a socket that only went quiet needs no new list"
+    );
     assert_eq!(fake.attaches.borrow().len(), 1, "the socket stays open");
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_session_missing_from_the_next_complete_boundary_is_removed() {
-    let fake = Fake::new(vec![entry("s1", "working", None), entry("s2", "idle", None)]);
+    let fake = Fake::new(vec![
+        entry("s1", "working", None),
+        entry("s2", "idle", None),
+    ]);
     let watcher = start(&fake);
     let mut changes = connect(&fake, &watcher, &["s1", "s2"]).await;
 
     // A partial boundary proves nothing about what is gone.
     fake.send(boundary_of(&["s2"], "partial"));
     fake.send(boundary(&["s2"]));
-    assert_eq!(next(&mut changes).await, FleetChange::Removed(reference("s1")));
+    assert_eq!(
+        next(&mut changes).await,
+        FleetChange::Removed(reference("s1"))
+    );
     assert_eq!(ids(&watcher), vec!["s2"]);
     assert_eq!(fake.lists(), 1, "a later boundary is a diff, not a list");
 }
@@ -494,7 +566,9 @@ async fn a_resync_reseeds_from_the_list() {
     let mut changes = connect(&fake, &watcher, &["s1"]).await;
 
     *fake.sessions.lock() = vec![entry("s7", "working", None)];
-    fake.send(json!({"type": "panel.resync", "reason": "lagged", "skipped": 3, "sessionRef": null}));
+    fake.send(
+        json!({"type": "panel.resync", "reason": "lagged", "skipped": 3, "sessionRef": null}),
+    );
     let mut seen = vec![next(&mut changes).await, next(&mut changes).await];
     seen.sort_by_key(|change| matches!(change, FleetChange::Upserted(_)));
     assert_eq!(seen[0], FleetChange::Removed(reference("s1")));
@@ -512,8 +586,14 @@ async fn a_host_without_panel_session_events_is_polled_every_ten_seconds() {
     let first = fake.attached(1).await;
     fake.listed(4).await;
     assert_near(first.elapsed(), FALLBACK_POLL_INTERVAL * 3);
-    assert_eq!(fake.attaches.borrow().len(), 1, "the socket is not retried while polling");
-    assert!(matches!(next(&mut changes).await, FleetChange::Upserted(row) if row.state == "working"));
+    assert_eq!(
+        fake.attaches.borrow().len(),
+        1,
+        "the socket is not retried while polling"
+    );
+    assert!(
+        matches!(next(&mut changes).await, FleetChange::Upserted(row) if row.state == "working")
+    );
 
     let changed = Instant::now();
     *fake.sessions.lock() = vec![entry("s1", "idle", None)];
@@ -537,7 +617,11 @@ async fn a_host_with_panel_session_events_makes_no_list_call_after_its_seed() {
     }
     fake.send(boundary(&["s1"]));
     tokio::time::sleep(Duration::from_secs(60)).await;
-    assert_eq!(fake.lists(), 1, "push works: zero list calls after the seed");
+    assert_eq!(
+        fake.lists(),
+        1,
+        "push works: zero list calls after the seed"
+    );
     assert!(fake.read_ids().is_empty());
 }
 
@@ -551,12 +635,19 @@ async fn an_hourly_relay_cut_reconnects_without_going_stale_within_grace() {
     let cut = Instant::now();
     fake.close_newest_socket();
     let reattached = fake.attached(2).await;
-    assert!(reattached - cut <= RECONNECT_JITTER_MAX, "jittered reconnect: {:?}", reattached - cut);
+    assert!(
+        reattached - cut <= RECONNECT_JITTER_MAX,
+        "jittered reconnect: {:?}",
+        reattached - cut
+    );
     fake.send(boundary(&["s1"]));
     fake.listed(2).await;
     tokio::time::sleep(CUT_GRACE + Duration::from_secs(5)).await;
     for change in drain(&mut changes) {
-        assert!(!matches!(change, FleetChange::Upserted(ref row) if row.stale), "{change:?}");
+        assert!(
+            !matches!(change, FleetChange::Upserted(ref row) if row.stale),
+            "{change:?}"
+        );
     }
     assert!(watcher.snapshot().iter().all(|row| !row.stale));
 }
@@ -584,17 +675,26 @@ async fn a_socket_closed_before_its_boundary_backs_off_exponentially() {
         attempts.push(fake.attached(count).await);
         fake.close_newest_socket();
     }
-    let gaps: Vec<u64> = attempts.windows(2).map(|pair| (pair[1] - pair[0]).as_secs()).collect();
+    let gaps: Vec<u64> = attempts
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).as_secs())
+        .collect();
     assert_eq!(gaps, vec![1, 2, 4, 8, 16, 32, 60, 60]);
-    assert_eq!(fake.lists(), 0, "a socket without a boundary is never seeded");
+    assert_eq!(
+        fake.lists(),
+        0,
+        "a socket without a boundary is never seeded"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_rate_limited_attach_waits_out_retry_after() {
     let fake = Fake::new(vec![entry("s1", "working", None)]);
-    fake.plans.lock().push_back(Plan::Refuse(AttachError::RateLimited {
-        retry_after: Duration::from_secs(30),
-    }));
+    fake.plans
+        .lock()
+        .push_back(Plan::Refuse(AttachError::RateLimited {
+            retry_after: Duration::from_secs(30),
+        }));
     let _watcher = start(&fake);
     let first = fake.attached(1).await;
     let second = fake.attached(2).await;
@@ -604,9 +704,11 @@ async fn a_rate_limited_attach_waits_out_retry_after() {
 #[tokio::test(start_paused = true)]
 async fn failure_and_rate_limit_backoffs_add_up_to_a_quarter_of_jitter() {
     let fake = Fake::new(vec![entry("s1", "working", None)]);
-    fake.plans.lock().push_back(Plan::Refuse(AttachError::RateLimited {
-        retry_after: Duration::from_secs(30),
-    }));
+    fake.plans
+        .lock()
+        .push_back(Plan::Refuse(AttachError::RateLimited {
+            retry_after: Duration::from_secs(30),
+        }));
     let _watcher = PairedFleetWatcher::spawn_jittered(
         Arc::clone(&fake) as Arc<dyn FleetTransport>,
         None,
@@ -641,7 +743,10 @@ async fn a_hung_attach_and_a_hung_list_are_bounded() {
 
 #[tokio::test(start_paused = true)]
 async fn an_offline_host_marks_its_rows_stale_and_recovers_fresh() {
-    let fake = Fake::new(vec![entry("s1", "working", None), entry("s2", "idle", None)]);
+    let fake = Fake::new(vec![
+        entry("s1", "working", None),
+        entry("s2", "idle", None),
+    ]);
     let watcher = start(&fake);
     let mut changes = connect(&fake, &watcher, &["s1", "s2"]).await;
 
@@ -649,7 +754,11 @@ async fn an_offline_host_marks_its_rows_stale_and_recovers_fresh() {
     assert!(upserted(&mut changes).await.stale);
     assert!(upserted(&mut changes).await.stale);
     assert!(watcher.snapshot().iter().all(|row| row.stale));
-    assert_eq!(watcher.snapshot().len(), 2, "an offline host keeps its rows");
+    assert_eq!(
+        watcher.snapshot().len(),
+        2,
+        "an offline host keeps its rows"
+    );
 
     fake.set_online(true);
     fake.attached(2).await;
@@ -665,7 +774,10 @@ async fn a_forgotten_host_loses_its_rows() {
     let watcher = start(&fake);
     let mut changes = connect(&fake, &watcher, &["s1"]).await;
     *fake.hosts.lock() = Some(Vec::new());
-    assert_eq!(next(&mut changes).await, FleetChange::Removed(reference("s1")));
+    assert_eq!(
+        next(&mut changes).await,
+        FleetChange::Removed(reference("s1"))
+    );
     assert!(watcher.snapshot().is_empty());
 }
 
@@ -677,7 +789,11 @@ async fn hosts_lists_every_followed_host_with_its_reachability() {
     let watcher = start(&fake);
     let mut changes = connect(&fake, &watcher, &["s1"]).await;
     let view = |watcher: &PairedFleetWatcher| -> Vec<(String, bool, usize)> {
-        watcher.hosts().into_iter().map(|host| (host.host_id, host.stale, host.sessions.len())).collect()
+        watcher
+            .hosts()
+            .into_iter()
+            .map(|host| (host.host_id, host.stale, host.sessions.len()))
+            .collect()
     };
     assert_eq!(view(&watcher), vec![(HOST.to_owned(), false, 1)]);
 
@@ -690,13 +806,19 @@ async fn hosts_lists_every_followed_host_with_its_reachability() {
     fake.set_online(true);
     fake.attached(2).await;
     fake.send(boundary(&[]));
-    assert_eq!(next(&mut changes).await, FleetChange::Removed(reference("s1")));
+    assert_eq!(
+        next(&mut changes).await,
+        FleetChange::Removed(reference("s1"))
+    );
     assert_eq!(view(&watcher), vec![(HOST.to_owned(), false, 0)]);
 
     // The paused clock runs the next inventory refresh before this sleep returns.
     *fake.hosts.lock() = Some(Vec::new());
     tokio::time::sleep(HOST_REFRESH * 2).await;
-    assert!(watcher.hosts().is_empty(), "a forgotten host is not followed");
+    assert!(
+        watcher.hosts().is_empty(),
+        "a forgotten host is not followed"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -709,7 +831,11 @@ async fn touch_announces_a_held_row_again_and_nothing_for_an_unknown_one() {
     watcher.touch(&reference("s1"));
     let row = upserted(&mut changes).await;
     assert_eq!(row.session_ref, reference("s1"));
-    assert_eq!(row, watcher.snapshot().remove(0), "the row is announced unchanged");
+    assert_eq!(
+        row,
+        watcher.snapshot().remove(0),
+        "the row is announced unchanged"
+    );
     assert!(drain(&mut changes).is_empty());
 }
 
@@ -755,7 +881,11 @@ async fn malformed_and_unknown_frames_are_ignored() {
     marker["leaseExpiresAtMs"] = json!(5);
     fake.send(marker);
     let row = upserted(&mut changes).await;
-    assert_eq!(row.lease_expires_at_ms, Some(5), "the first change is the valid frame");
+    assert_eq!(
+        row.lease_expires_at_ms,
+        Some(5),
+        "the first change is the valid frame"
+    );
     assert_eq!(row.state, "working");
     assert!(fake.read_ids().is_empty());
     assert_eq!(fake.lists(), 1);
@@ -789,9 +919,15 @@ async fn a_socket_dropped_mid_seed_reseeds_on_reconnect() {
 async fn a_restart_restores_persisted_rows_as_stale() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().join(SNAPSHOT_FILE_NAME);
-    let fake = Fake::new(vec![entry("s1", "working", None), entry("s2", "idle", None)]);
-    let watcher =
-        PairedFleetWatcher::spawn_with(Arc::clone(&fake) as Arc<dyn FleetTransport>, Some(path.clone()), || true);
+    let fake = Fake::new(vec![
+        entry("s1", "working", None),
+        entry("s2", "idle", None),
+    ]);
+    let watcher = PairedFleetWatcher::spawn_with(
+        Arc::clone(&fake) as Arc<dyn FleetTransport>,
+        Some(path.clone()),
+        || true,
+    );
     let mut writes = watcher.persisted_writes();
     let mut changes = connect(&fake, &watcher, &["s1", "s2"]).await;
     tokio::time::timeout(WAIT, writes.wait_for(|count| *count >= 1))
@@ -804,28 +940,41 @@ async fn a_restart_restores_persisted_rows_as_stale() {
         let mut heartbeat = slim("local", "s1", "working", None);
         heartbeat["leaseExpiresAtMs"] = json!(lease);
         fake.send(heartbeat);
-        assert_eq!(upserted(&mut changes).await.lease_expires_at_ms, Some(lease));
+        assert_eq!(
+            upserted(&mut changes).await.lease_expires_at_ms,
+            Some(lease)
+        );
     }
     tokio::time::timeout(WAIT, writes.wait_for(|count| *count >= 2))
         .await
         .expect("second write")
         .expect("open");
-    assert!(first.elapsed() >= PERSIST_MIN_GAP, "at most one write per {PERSIST_MIN_GAP:?}");
-    let written: Value = serde_json::from_slice(&std::fs::read(&path).expect("snapshot")).expect("json");
+    assert!(
+        first.elapsed() >= PERSIST_MIN_GAP,
+        "at most one write per {PERSIST_MIN_GAP:?}"
+    );
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("snapshot")).expect("json");
     assert_eq!(written["hosts"][HOST].as_array().map(Vec::len), Some(2));
     watcher.stop();
 
     let unreachable = Fake::new(Vec::new());
     *unreachable.refuse_all.lock() = Some(AttachError::Failed("HOST_UNAVAILABLE".into()));
-    let restarted =
-        PairedFleetWatcher::spawn_with(Arc::clone(&unreachable) as Arc<dyn FleetTransport>, Some(path), || true);
+    let restarted = PairedFleetWatcher::spawn_with(
+        Arc::clone(&unreachable) as Arc<dyn FleetTransport>,
+        Some(path),
+        || true,
+    );
     let mut restored = restarted.subscribe();
     let rows = [upserted(&mut restored).await, upserted(&mut restored).await];
     assert!(rows.iter().all(|row| row.stale && row.host_label == LABEL));
     unreachable.attached(3).await;
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(ids(&restarted), vec!["s1", "s2"]);
-    assert!(restarted.snapshot().iter().all(|row| row.stale), "restored rows never turn fresh unseen");
+    assert!(
+        restarted.snapshot().iter().all(|row| row.stale),
+        "restored rows never turn fresh unseen"
+    );
     let s1 = restarted
         .snapshot()
         .into_iter()
@@ -841,15 +990,22 @@ async fn the_persisted_rows_are_owner_only_and_leave_no_staging_file() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().join(SNAPSHOT_FILE_NAME);
     let fake = Fake::new(vec![entry("s1", "working", None)]);
-    let watcher =
-        PairedFleetWatcher::spawn_with(Arc::clone(&fake) as Arc<dyn FleetTransport>, Some(path.clone()), || true);
+    let watcher = PairedFleetWatcher::spawn_with(
+        Arc::clone(&fake) as Arc<dyn FleetTransport>,
+        Some(path.clone()),
+        || true,
+    );
     let mut writes = watcher.persisted_writes();
     let _changes = connect(&fake, &watcher, &["s1"]).await;
     tokio::time::timeout(WAIT, writes.wait_for(|count| *count >= 1))
         .await
         .expect("first write")
         .expect("open");
-    let mode = std::fs::metadata(&path).expect("snapshot").permissions().mode() & 0o777;
+    let mode = std::fs::metadata(&path)
+        .expect("snapshot")
+        .permissions()
+        .mode()
+        & 0o777;
     assert_eq!(mode, 0o600, "{mode:o}");
     let staged: Vec<_> = std::fs::read_dir(directory.path())
         .expect("dir")
@@ -868,8 +1024,11 @@ async fn a_corrupt_snapshot_starts_empty() {
     std::fs::write(&path, b"{not json").expect("write");
     let fake = Fake::new(Vec::new());
     *fake.refuse_all.lock() = Some(AttachError::Failed("HOST_UNAVAILABLE".into()));
-    let watcher =
-        PairedFleetWatcher::spawn_with(Arc::clone(&fake) as Arc<dyn FleetTransport>, Some(path), || true);
+    let watcher = PairedFleetWatcher::spawn_with(
+        Arc::clone(&fake) as Arc<dyn FleetTransport>,
+        Some(path),
+        || true,
+    );
     fake.attached(1).await;
     assert!(watcher.snapshot().is_empty());
 }
@@ -877,7 +1036,9 @@ async fn a_corrupt_snapshot_starts_empty() {
 #[tokio::test(start_paused = true)]
 async fn a_frame_during_a_read_is_not_lost_to_the_older_answer() {
     let fake = Fake::new(vec![entry("s1", "working", None)]);
-    fake.reads.lock().insert("s9".into(), entry("s9", "working", None));
+    fake.reads
+        .lock()
+        .insert("s9".into(), entry("s9", "working", None));
     let gate = Arc::new(Semaphore::new(0));
     *fake.read_gate.lock() = Some(Arc::clone(&gate));
     let watcher = start(&fake);
@@ -902,7 +1063,11 @@ async fn a_frame_during_a_read_is_not_lost_to_the_older_answer() {
             break;
         }
     }
-    assert_eq!(fake.read_ids(), vec!["s9", "s9"], "one read at a time, then one more");
+    assert_eq!(
+        fake.read_ids(),
+        vec!["s9", "s9"],
+        "one read at a time, then one more"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -920,13 +1085,26 @@ async fn watchers_from_spawn_with_are_independent_of_each_other() {
     let mut heartbeat = slim("local", "s2", "idle", None);
     heartbeat["leaseExpiresAtMs"] = json!(9);
     second_host.send(heartbeat);
-    assert_eq!(upserted(&mut second_changes).await.lease_expires_at_ms, Some(9));
-    assert_eq!(ids(&first), vec!["s1"], "a stopped watcher keeps its rows readable");
+    assert_eq!(
+        upserted(&mut second_changes).await.lease_expires_at_ms,
+        Some(9)
+    );
+    assert_eq!(
+        ids(&first),
+        vec!["s1"],
+        "a stopped watcher keeps its rows readable"
+    );
 }
 
 #[test]
 fn a_host_without_panel_session_events_is_polled_and_others_back_off() {
-    assert_eq!(attach_error("PAIRED_HOST_CAPABILITY_UNAVAILABLE".into(), "https://a.example"), AttachError::Unsupported);
+    assert_eq!(
+        attach_error(
+            "PAIRED_HOST_CAPABILITY_UNAVAILABLE".into(),
+            "https://a.example"
+        ),
+        AttachError::Unsupported
+    );
     assert_eq!(
         attach_error("HOST_UNAVAILABLE".into(), "https://a.example"),
         AttachError::Failed("HOST_UNAVAILABLE".into())
@@ -938,14 +1116,20 @@ fn a_rate_limited_attach_waits_for_the_relays_own_gate() {
     let origin = "https://fleet-watcher-gate.example";
     assert_eq!(
         attach_error("RATE_LIMITED".into(), origin),
-        AttachError::RateLimited { retry_after: BACKOFF_MIN },
+        AttachError::RateLimited {
+            retry_after: BACKOFF_MIN
+        },
         "an open gate falls back to the shortest backoff"
     );
     super::super::secure_http::record_rate_limit(origin, Some("30"), std::time::Instant::now());
-    let AttachError::RateLimited { retry_after } = attach_error("RATE_LIMITED".into(), origin) else {
+    let AttachError::RateLimited { retry_after } = attach_error("RATE_LIMITED".into(), origin)
+    else {
         panic!("a 429 stays rate limited");
     };
-    assert!(retry_after > Duration::from_secs(25) && retry_after <= Duration::from_secs(30), "{retry_after:?}");
+    assert!(
+        retry_after > Duration::from_secs(25) && retry_after <= Duration::from_secs(30),
+        "{retry_after:?}"
+    );
 }
 
 async fn socket_pair() -> (
@@ -966,15 +1150,22 @@ async fn a_half_open_event_socket_goes_silent_after_three_missed_pings_then_ends
     let (client, mut server) = socket_pair().await;
     let (_cancel, cancelled) = watch::channel(false);
     let mut frames = live_text_frames(client, (), cancelled, false);
-    server.send(tungstenite::Message::Text("hello".into())).await.expect("send");
+    server
+        .send(tungstenite::Message::Text("hello".into()))
+        .await
+        .expect("send");
     assert_eq!(frames.next().await.as_deref(), Some("hello"));
     let heard = Instant::now();
     // The peer never reads again, so no pong comes back.
-    let silent = tokio::time::timeout(WAIT, frames.next()).await.expect("the silence is reported");
+    let silent = tokio::time::timeout(WAIT, frames.next())
+        .await
+        .expect("the silence is reported");
     assert_eq!(silent.as_deref(), Some(SILENT_FRAME));
     assert_near(heard.elapsed(), LIVENESS_LIMIT);
     assert_eq!(LIVENESS_LIMIT, PING_INTERVAL * 3);
-    let ended = tokio::time::timeout(WAIT, frames.next()).await.expect("the stream ends");
+    let ended = tokio::time::timeout(WAIT, frames.next())
+        .await
+        .expect("the stream ends");
     assert_eq!(ended, None);
     assert_near(heard.elapsed(), SILENCE_LIMIT);
     drop(server);
@@ -985,7 +1176,9 @@ async fn a_half_open_event_socket_goes_silent_after_three_missed_pings_then_ends
 /// and the host's own heartbeat reply ends the silence.
 #[tokio::test(start_paused = true)]
 async fn a_relay_that_pongs_for_a_silent_host_still_goes_silent_with_the_heartbeat() {
-    use crate::remote::machine_protocol::{MACHINE_EVENTS_HEARTBEAT_PING, MACHINE_EVENTS_HEARTBEAT_PONG};
+    use crate::remote::machine_protocol::{
+        MACHINE_EVENTS_HEARTBEAT_PING, MACHINE_EVENTS_HEARTBEAT_PONG,
+    };
     use futures_util::SinkExt;
     let (client, mut relay) = socket_pair().await;
     let (_cancel, cancelled) = watch::channel(false);
@@ -994,7 +1187,10 @@ async fn a_relay_that_pongs_for_a_silent_host_still_goes_silent_with_the_heartbe
     let (pings, mut pinged) = watch::channel(0_usize);
     let leg = tokio::spawn(async move {
         while let Some(Ok(message)) = relay.next().await {
-            if message.to_text().is_ok_and(|text| text == MACHINE_EVENTS_HEARTBEAT_PING) {
+            if message
+                .to_text()
+                .is_ok_and(|text| text == MACHINE_EVENTS_HEARTBEAT_PING)
+            {
                 pings.send_modify(|count| *count += 1);
                 // The relay keeps its own leg alive; the host answers only once it is back.
                 let reply = if *answering.borrow() {
@@ -1009,13 +1205,17 @@ async fn a_relay_that_pongs_for_a_silent_host_still_goes_silent_with_the_heartbe
         }
     });
     let opened = Instant::now();
-    let silent = tokio::time::timeout(WAIT, frames.next()).await.expect("the silence is reported");
+    let silent = tokio::time::timeout(WAIT, frames.next())
+        .await
+        .expect("the silence is reported");
     assert_eq!(silent.as_deref(), Some(SILENT_FRAME));
     assert_near(opened.elapsed(), LIVENESS_LIMIT);
     assert!(*pinged.borrow_and_update() >= 2, "text heartbeats went out");
 
     answer.send_replace(true);
-    let heard = tokio::time::timeout(WAIT, frames.next()).await.expect("heard again");
+    let heard = tokio::time::timeout(WAIT, frames.next())
+        .await
+        .expect("heard again");
     assert_eq!(heard.as_deref(), Some(HEARD_FRAME));
     assert!(opened.elapsed() < SILENCE_LIMIT, "{:?}", opened.elapsed());
     leg.abort();
@@ -1027,16 +1227,22 @@ async fn a_quiet_event_socket_reports_its_silence_and_the_next_pong_ends_it() {
     let (_cancel, cancelled) = watch::channel(false);
     let mut frames = live_text_frames(client, (), cancelled, false);
     let opened = Instant::now();
-    let silent = tokio::time::timeout(WAIT, frames.next()).await.expect("the silence is reported");
+    let silent = tokio::time::timeout(WAIT, frames.next())
+        .await
+        .expect("the silence is reported");
     assert_eq!(silent.as_deref(), Some(SILENT_FRAME));
     assert_near(opened.elapsed(), LIVENESS_LIMIT);
     // The host reads again: its pongs to the pings it missed end the silence.
     let peer = tokio::spawn(async move { while let Some(Ok(_)) = server.next().await {} });
-    let heard = tokio::time::timeout(WAIT, frames.next()).await.expect("heard again");
+    let heard = tokio::time::timeout(WAIT, frames.next())
+        .await
+        .expect("heard again");
     assert_eq!(heard.as_deref(), Some(HEARD_FRAME));
     assert!(opened.elapsed() < SILENCE_LIMIT, "{:?}", opened.elapsed());
     assert!(
-        tokio::time::timeout(SILENCE_LIMIT * 2, frames.next()).await.is_err(),
+        tokio::time::timeout(SILENCE_LIMIT * 2, frames.next())
+            .await
+            .is_err(),
         "an answering socket stays open and says nothing more"
     );
     peer.abort();
@@ -1057,7 +1263,9 @@ async fn an_answering_event_socket_stays_open_past_the_silence_limit() {
         }
     });
     assert!(
-        tokio::time::timeout(SILENCE_LIMIT * 4, frames.next()).await.is_err(),
+        tokio::time::timeout(SILENCE_LIMIT * 4, frames.next())
+            .await
+            .is_err(),
         "pongs keep the socket open"
     );
     assert!(pings.load(std::sync::atomic::Ordering::SeqCst) >= 5);
@@ -1067,7 +1275,9 @@ async fn an_answering_event_socket_stays_open_past_the_silence_limit() {
 #[tokio::test(start_paused = true)]
 async fn a_read_answer_older_than_an_applied_frame_is_dropped() {
     let fake = Fake::new(vec![entry("s1", "working", None)]);
-    fake.reads.lock().insert("s1".into(), entry("s1", "blocked", Some("p1")));
+    fake.reads
+        .lock()
+        .insert("s1".into(), entry("s1", "blocked", Some("p1")));
     let gate = Arc::new(Semaphore::new(0));
     *fake.read_gate.lock() = Some(Arc::clone(&gate));
     let watcher = start(&fake);
@@ -1094,7 +1304,10 @@ async fn a_read_answer_older_than_an_applied_frame_is_dropped() {
     follow_up.add_permits(1);
     tokio::time::sleep(AGENT_CALL_TIMEOUT * 2).await;
     for change in drain(&mut changes) {
-        assert!(!matches!(change, FleetChange::Upserted(ref row) if row.state != "idle"), "{change:?}");
+        assert!(
+            !matches!(change, FleetChange::Upserted(ref row) if row.state != "idle"),
+            "{change:?}"
+        );
     }
     let row = watcher.snapshot().remove(0);
     assert_eq!(row.state, "idle");
@@ -1134,21 +1347,42 @@ async fn the_daemon_transport_follows_hosts_another_process_writes() {
     let file = root.path().join("paired-hosts.v1.json");
     let transport = daemon_transport(root.path());
     let followed = |hosts: Option<Vec<WatchedHost>>| -> Vec<String> {
-        hosts.expect("the inventory is readable").into_iter().map(|host| host.host_id).collect()
+        hosts
+            .expect("the inventory is readable")
+            .into_iter()
+            .map(|host| host.host_id)
+            .collect()
     };
     assert_eq!(followed(transport.hosts().await), Vec::<String>::new());
 
     let host = cloud_box(root.path());
-    assert_eq!(followed(transport.hosts().await), vec![host.host_id.clone()]);
+    assert_eq!(
+        followed(transport.hosts().await),
+        vec![host.host_id.clone()]
+    );
 
     let valid = std::fs::read(&file).unwrap();
     std::fs::write(&file, b"{not json").unwrap();
-    assert_eq!(transport.hosts().await, None, "a fenced inventory says nothing about which hosts are gone");
+    assert_eq!(
+        transport.hosts().await,
+        None,
+        "a fenced inventory says nothing about which hosts are gone"
+    );
     std::fs::write(&file, &valid).unwrap();
-    assert_eq!(followed(transport.hosts().await), vec![host.host_id.clone()]);
+    assert_eq!(
+        followed(transport.hosts().await),
+        vec![host.host_id.clone()]
+    );
 
-    Inventory::open(root.path()).unwrap().forget(&host.host_id, host.generation).unwrap();
-    assert_eq!(followed(transport.hosts().await), Vec::<String>::new(), "a forgotten host leaves the fleet");
+    Inventory::open(root.path())
+        .unwrap()
+        .forget(&host.host_id, host.generation)
+        .unwrap();
+    assert_eq!(
+        followed(transport.hosts().await),
+        Vec::<String>::new(),
+        "a forgotten host leaves the fleet"
+    );
 }
 
 /// Counts the host reads of the daemon transport it wraps.
@@ -1185,20 +1419,36 @@ async fn a_fenced_inventory_keeps_the_rows_stale() {
     let root = tempfile::tempdir().expect("temp dir");
     let host = cloud_box(root.path());
     let transport = daemon_transport(root.path());
-    assert!(transport.hosts().await.is_some(), "the inventory is loaded and readable");
+    assert!(
+        transport.hosts().await.is_some(),
+        "the inventory is loaded and readable"
+    );
     std::fs::write(root.path().join("paired-hosts.v1.json"), b"{not json").unwrap();
 
-    let watched = WatchedHost { host_id: host.host_id.clone(), label: "Cloud box".into(), online: true };
+    let watched = WatchedHost {
+        host_id: host.host_id.clone(),
+        label: "Cloud box".into(),
+        online: true,
+    };
     let snapshot = root.path().join(SNAPSHOT_FILE_NAME);
     let persisted = PersistedFleet {
         version: SNAPSHOT_VERSION,
-        hosts: BTreeMap::from([(host.host_id.clone(), rows_of(&watched, vec![entry("s1", "working", None)]))]),
+        hosts: BTreeMap::from([(
+            host.host_id.clone(),
+            rows_of(&watched, vec![entry("s1", "working", None)]),
+        )]),
     };
     std::fs::write(&snapshot, serde_json::to_vec(&persisted).unwrap()).unwrap();
 
     let (calls, mut counted) = watch::channel(0);
-    let counting = Arc::new(CountingHosts { inner: transport, calls });
-    let watcher = PairedFleetWatcher::spawn_with(counting as Arc<dyn FleetTransport>, Some(snapshot), || true);
+    let counting = Arc::new(CountingHosts {
+        inner: transport,
+        calls,
+    });
+    let watcher =
+        PairedFleetWatcher::spawn_with(counting as Arc<dyn FleetTransport>, Some(snapshot), || {
+            true
+        });
     let mut changes = watcher.subscribe();
     // The second read starts only after the first answer was applied.
     tokio::time::timeout(WAIT, counted.wait_for(|calls| *calls >= 2))

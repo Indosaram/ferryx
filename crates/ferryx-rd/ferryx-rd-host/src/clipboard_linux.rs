@@ -208,8 +208,13 @@ impl LinuxClipboard {
                     return Ok(None);
                 }
                 read_command_bounded(
-                    Command::new("xclip")
-                        .args(["-selection", "clipboard", "-t", "image/png", "-o"]),
+                    Command::new("xclip").args([
+                        "-selection",
+                        "clipboard",
+                        "-t",
+                        "image/png",
+                        "-o",
+                    ]),
                     crate::clipboard_image::LIMIT,
                 )?
             }

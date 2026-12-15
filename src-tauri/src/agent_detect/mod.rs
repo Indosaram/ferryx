@@ -3,20 +3,20 @@ pub mod engine;
 pub mod manifest;
 pub mod matcher;
 pub mod owner;
-pub mod registry;
 pub mod region;
+pub mod registry;
 
 pub use adapter::{
     provider_adapter, refuse_unless_rollback, refuse_unless_rollback_for, shipped_adapters,
-    ProviderAdapter, ProviderCapability, ProviderCapabilities, ProviderRefusal,
+    ProviderAdapter, ProviderCapabilities, ProviderCapability, ProviderRefusal,
 };
 pub use engine::{default_engine, AgentActivity, Detection, DetectionEngine, SHIPPED_MANIFESTS};
-pub use owner::{classify_agent_process, owner_proof, Classified, OwnerProof};
 pub use manifest::{
     load_manifest_from_str, CompiledManifest, CompiledRule, ManifestError, RawManifest, RawRule,
     RuleState,
 };
 pub use matcher::{CompiledMatcherNode, MatcherError, MatcherNode};
+pub use owner::{classify_agent_process, owner_proof, Classified, OwnerProof};
 pub use region::{Region, RegionError, RegionView, ScreenInput};
 
 /// Identities a shared runtime reports for itself rather than for the agent running on top of it.
@@ -91,7 +91,10 @@ mod tests {
                 Some(reported)
             );
         }
-        assert_eq!(resolve_agent_identity(None, Some("droid")).as_deref(), Some("droid"));
+        assert_eq!(
+            resolve_agent_identity(None, Some("droid")).as_deref(),
+            Some("droid")
+        );
         assert_eq!(resolve_agent_identity(None, None), None);
         assert_eq!(resolve_agent_identity(Some("  "), Some(" ")), None);
     }
@@ -372,7 +375,10 @@ contains = ["ready"]
         let manifest = load_manifest_from_str(manifest_toml).expect("manifest must parse");
         assert!(manifest.capabilities.prompt);
         assert!(manifest.capabilities.rollback_conversation);
-        assert!(!manifest.capabilities.answer, "an undeclared key stays false");
+        assert!(
+            !manifest.capabilities.answer,
+            "an undeclared key stays false"
+        );
         assert!(!manifest.capabilities.stop);
         assert!(!manifest.capabilities.usage);
         let adapter = crate::agent_detect::ProviderAdapter::from_manifest(&manifest);
@@ -1102,7 +1108,10 @@ mod parity_screens {
     // copilot's own "Do you trust the files in this folder?" stays copilot's.
     #[test]
     fn claude_trust_dialog_is_blocked_on_its_own_rule() {
-        for (name, text) in [fixture!("claude", "trust"), fixture!("claude", "trust-legacy")] {
+        for (name, text) in [
+            fixture!("claude", "trust"),
+            fixture!("claude", "trust-legacy"),
+        ] {
             assert_eq!(
                 default_engine()
                     .detect(&screen(text, ""), Some(AgentActivity::Idle))
@@ -1125,7 +1134,9 @@ mod parity_screens {
         // Answered: the dialog is gone and the welcome screen is the claude idle composer.
         let (_, idle) = fixture!("claude", "idle");
         assert_ne!(
-            default_engine().detect(&screen(idle, ""), None).map(|d| d.rule_id),
+            default_engine()
+                .detect(&screen(idle, ""), None)
+                .map(|d| d.rule_id),
             Some("trust_folder_blocked".to_string())
         );
     }
@@ -1233,14 +1244,26 @@ mod parity_screens {
     #[test]
     fn cursor_trust_box_blocks_until_trust_is_given() {
         for ((name, text), rule) in [
-            (fixture!("cursor-agent", "live2-trust"), "trust_folder_blocked"),
-            (fixture!("cursor-agent", "live2-approval"), "run_command_card_blocked"),
+            (
+                fixture!("cursor-agent", "live2-trust"),
+                "trust_folder_blocked",
+            ),
+            (
+                fixture!("cursor-agent", "live2-approval"),
+                "run_command_card_blocked",
+            ),
         ] {
             assert_eq!(
-                default_engine()
-                    .detect(&screen(text, ""), None)
-                    .map(|d| (d.manifest_id, d.state, d.rule_id)),
-                Some(("cursor".to_string(), AgentActivity::Blocked, rule.to_string())),
+                default_engine().detect(&screen(text, ""), None).map(|d| (
+                    d.manifest_id,
+                    d.state,
+                    d.rule_id
+                )),
+                Some((
+                    "cursor".to_string(),
+                    AgentActivity::Blocked,
+                    rule.to_string()
+                )),
                 "{name}"
             );
         }
@@ -1283,7 +1306,11 @@ mod parity_screens {
         let added: [(&str, Option<&[&str]>); 15] = [
             (
                 "claude",
-                Some(&["mode_footer_working", "mode_footer_idle", "trust_folder_blocked"]),
+                Some(&[
+                    "mode_footer_working",
+                    "mode_footer_idle",
+                    "trust_folder_blocked",
+                ]),
             ),
             ("codex", Some(&["composer_working"])),
             (

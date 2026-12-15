@@ -198,7 +198,10 @@ mod macos {
         fn IOPMAssertionRelease(id: u32) -> i32;
         fn IOPSCopyPowerSourcesInfo() -> Option<NonNull<CFType>>;
         fn IOPSCopyPowerSourcesList(blob: &CFType) -> Option<NonNull<CFArray>>;
-        fn IOPSGetPowerSourceDescription(blob: &CFType, source: *const c_void) -> *const CFDictionary;
+        fn IOPSGetPowerSourceDescription(
+            blob: &CFType,
+            source: *const c_void,
+        ) -> *const CFDictionary;
     }
 
     pub(super) struct Native(u32);
@@ -213,7 +216,9 @@ mod macos {
             let status =
                 unsafe { IOPMAssertionCreateWithName(&kind, ASSERTION_LEVEL_ON, &name, &mut id) };
             if status != 0 {
-                return Err(io::Error::other(format!("IOPMAssertionCreateWithName: {status:#x}")));
+                return Err(io::Error::other(format!(
+                    "IOPMAssertionCreateWithName: {status:#x}"
+                )));
             }
             Ok(Self(id))
         }
@@ -241,11 +246,18 @@ mod macos {
             // SAFETY: index is within the list, whose elements are the power-source handles
             // IOPSGetPowerSourceDescription expects; the description is borrowed from `info`,
             // which outlives this closure.
-            let description =
-                unsafe { IOPSGetPowerSourceDescription(&info, list.value_at_index(index)).as_ref() }?;
-            let state = value(description, &state_key)?.downcast_ref::<CFString>()?.to_string();
-            let current = value(description, &current_key)?.downcast_ref::<CFNumber>()?.as_i64()?;
-            let max = value(description, &max_key)?.downcast_ref::<CFNumber>()?.as_i64()?;
+            let description = unsafe {
+                IOPSGetPowerSourceDescription(&info, list.value_at_index(index)).as_ref()
+            }?;
+            let state = value(description, &state_key)?
+                .downcast_ref::<CFString>()?
+                .to_string();
+            let current = value(description, &current_key)?
+                .downcast_ref::<CFNumber>()?
+                .as_i64()?;
+            let max = value(description, &max_key)?
+                .downcast_ref::<CFNumber>()?
+                .as_i64()?;
             super::iops_source(&state, current, max)
         });
         super::combine(cells)
@@ -576,34 +588,64 @@ mod tests {
         supply(
             root.path(),
             "BAT0",
-            &[("type", "Battery"), ("status", "Discharging"), ("capacity", "15")],
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging"),
+                ("capacity", "15"),
+            ],
         );
         supply(
             root.path(),
             "hidpp_battery_0",
-            &[("type", "Battery"), ("scope", "Device"), ("status", "Discharging"), ("capacity", "90")],
+            &[
+                ("type", "Battery"),
+                ("scope", "Device"),
+                ("status", "Discharging"),
+                ("capacity", "90"),
+            ],
         );
         let battery = read_power_supply(root.path());
-        assert_eq!(battery, Some(Battery { discharging: true, percent: 15 }));
+        assert_eq!(
+            battery,
+            Some(Battery {
+                discharging: true,
+                percent: 15
+            })
+        );
     }
 
     #[test]
     fn sysfs_charger_online_overrides_a_discharging_status() {
         let root = tempfile::tempdir().unwrap();
-        supply(root.path(), "ucsi-source-psy-1", &[("type", "USB"), ("online", "1")]);
+        supply(
+            root.path(),
+            "ucsi-source-psy-1",
+            &[("type", "USB"), ("online", "1")],
+        );
         supply(
             root.path(),
             "BAT0",
-            &[("type", "Battery"), ("status", "Discharging"), ("capacity", "10")],
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging"),
+                ("capacity", "10"),
+            ],
         );
         supply(
             root.path(),
             "BAT1",
-            &[("type", "Battery"), ("status", "Unknown"), ("capacity", "30")],
+            &[
+                ("type", "Battery"),
+                ("status", "Unknown"),
+                ("capacity", "30"),
+            ],
         );
         assert_eq!(
             read_power_supply(root.path()),
-            Some(Battery { discharging: false, percent: 20 })
+            Some(Battery {
+                discharging: false,
+                percent: 20
+            })
         );
     }
 
@@ -619,11 +661,17 @@ mod tests {
     fn windows_power_status_maps_flags() {
         assert_eq!(
             from_system_power_status(0, 2, 12),
-            Some(Battery { discharging: true, percent: 12 })
+            Some(Battery {
+                discharging: true,
+                percent: 12
+            })
         );
         assert_eq!(
             from_system_power_status(1, 8, 12),
-            Some(Battery { discharging: false, percent: 12 })
+            Some(Battery {
+                discharging: false,
+                percent: 12
+            })
         );
         assert_eq!(from_system_power_status(1, 128, 255), None);
         assert_eq!(from_system_power_status(255, 255, 255), None);
@@ -634,11 +682,17 @@ mod tests {
     fn iops_sources_map_state_and_capacity() {
         assert_eq!(
             iops_source("Battery Power", 3000, 6000),
-            Some(Battery { discharging: true, percent: 50 })
+            Some(Battery {
+                discharging: true,
+                percent: 50
+            })
         );
         assert_eq!(
             iops_source("AC Power", 100, 100),
-            Some(Battery { discharging: false, percent: 100 })
+            Some(Battery {
+                discharging: false,
+                percent: 100
+            })
         );
         assert_eq!(iops_source("Battery Power", 1, 0), None);
         assert_eq!(combine(std::iter::empty()), None);

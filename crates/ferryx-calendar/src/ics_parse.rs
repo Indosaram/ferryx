@@ -14,9 +14,7 @@
 //! At most [`MAX_OCCURRENCES`] occurrences of one event are returned.
 use std::collections::{HashMap, HashSet};
 
-use chrono::{
-    DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc, Weekday,
-};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc, Weekday};
 use chrono_tz::Tz;
 
 use crate::model::{CalendarError, CalendarEvent, EventDraft, ProviderKind, Result, TimeWindow};
@@ -80,7 +78,10 @@ fn parse_line(line: &str) -> Option<Property> {
     let params = parts
         .filter_map(|part| {
             let (key, value) = part.split_once('=')?;
-            Some((key.trim().to_ascii_uppercase(), value.trim().trim_matches('"').to_owned()))
+            Some((
+                key.trim().to_ascii_uppercase(),
+                value.trim().trim_matches('"').to_owned(),
+            ))
         })
         .collect();
     Some(Property {
@@ -142,7 +143,10 @@ fn localize(zone: Tz, local: NaiveDateTime) -> DateTime<Utc> {
     zone.from_local_datetime(&local)
         .earliest()
         // A wall-clock time inside a DST gap does not exist: take the first time after the gap.
-        .or_else(|| zone.from_local_datetime(&(local + Duration::hours(1))).earliest())
+        .or_else(|| {
+            zone.from_local_datetime(&(local + Duration::hours(1)))
+                .earliest()
+        })
         .map(|at| at.with_timezone(&Utc))
         .unwrap_or_else(|| Utc.from_utc_datetime(&local))
 }
@@ -321,7 +325,11 @@ fn parse_rule(value: &str, zone: Tz) -> Option<Rule> {
 }
 
 fn days_in_month(year: i32, month: u32) -> u32 {
-    let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
     NaiveDate::from_ymd_opt(next_year, next_month, 1)
         .and_then(|first| first.pred_opt())
         .map_or(28, |last| last.day())
@@ -329,7 +337,10 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 
 fn add_months(year: i32, month: u32, months: i64) -> (i32, u32) {
     let index = i64::from(year) * 12 + i64::from(month - 1) + months;
-    ((index.div_euclid(12)) as i32, (index.rem_euclid(12) + 1) as u32)
+    (
+        (index.div_euclid(12)) as i32,
+        (index.rem_euclid(12) + 1) as u32,
+    )
 }
 
 /// The `ordinal`th `weekday` of the month (negative counts from the end).
@@ -342,7 +353,10 @@ fn nth_weekday(year: i32, month: u32, ordinal: i32, weekday: Weekday) -> Option<
     match ordinal {
         0 => None,
         n if n > 0 => days.get((n - 1) as usize).copied(),
-        n => days.len().checked_sub(n.unsigned_abs() as usize).and_then(|i| days.get(i).copied()),
+        n => days
+            .len()
+            .checked_sub(n.unsigned_abs() as usize)
+            .and_then(|i| days.get(i).copied()),
     }
 }
 
@@ -350,9 +364,13 @@ fn nth_weekday(year: i32, month: u32, ordinal: i32, weekday: Weekday) -> Option<
 fn period_dates(rule: &Rule, start: NaiveDate, k: i64) -> Vec<NaiveDate> {
     let step = i64::from(rule.interval) * k;
     let mut dates: Vec<NaiveDate> = match rule.freq {
-        Freq::Daily => start.checked_add_signed(Duration::days(step)).into_iter().collect(),
+        Freq::Daily => start
+            .checked_add_signed(Duration::days(step))
+            .into_iter()
+            .collect(),
         Freq::Weekly => {
-            let week_start = start - Duration::days(i64::from(start.weekday().num_days_from_monday()));
+            let week_start =
+                start - Duration::days(i64::from(start.weekday().num_days_from_monday()));
             let week = week_start + Duration::weeks(step);
             if rule.by_day.is_empty() {
                 vec![start + Duration::weeks(step)]
@@ -375,7 +393,9 @@ fn period_dates(rule: &Rule, start: NaiveDate, k: i64) -> Vec<NaiveDate> {
                                 .filter(|date| date.weekday() == *day)
                                 .collect::<Vec<_>>()
                         } else {
-                            nth_weekday(year, month, *ordinal, *day).into_iter().collect()
+                            nth_weekday(year, month, *ordinal, *day)
+                                .into_iter()
+                                .collect()
                         }
                     })
                     .collect()
@@ -392,7 +412,9 @@ fn period_dates(rule: &Rule, start: NaiveDate, k: i64) -> Vec<NaiveDate> {
                     })
                     .collect()
             } else {
-                NaiveDate::from_ymd_opt(year, month, start.day()).into_iter().collect()
+                NaiveDate::from_ymd_opt(year, month, start.day())
+                    .into_iter()
+                    .collect()
             }
         }
         Freq::Yearly => {
@@ -464,7 +486,9 @@ impl RawEvent {
     }
 
     fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Property> + 'a {
-        self.props.iter().filter(move |property| property.name == name)
+        self.props
+            .iter()
+            .filter(move |property| property.name == name)
     }
 }
 
@@ -571,7 +595,9 @@ pub fn parse_events(
             location: location.clone(),
             busy,
         };
-        let rule = raw.get("RRULE").and_then(|rule| parse_rule(&rule.value, start.zone));
+        let rule = raw
+            .get("RRULE")
+            .and_then(|rule| parse_rule(&rule.value, start.zone));
         let is_override = raw.get("RECURRENCE-ID").is_some();
         match rule.filter(|_| !is_override) {
             None => {
@@ -670,7 +696,11 @@ pub fn render_event(uid: &str, draft: &EventDraft) -> String {
     if let Some(location) = draft.location.as_deref().filter(|l| !l.trim().is_empty()) {
         lines.push(format!("LOCATION:{}", escape(location)));
     }
-    if let Some(description) = draft.description.as_deref().filter(|d| !d.trim().is_empty()) {
+    if let Some(description) = draft
+        .description
+        .as_deref()
+        .filter(|d| !d.trim().is_empty())
+    {
         lines.push(format!("DESCRIPTION:{}", escape(description)));
     }
     lines.push("END:VEVENT".to_owned());
@@ -684,8 +714,12 @@ mod tests {
 
     fn window(from: &str, to: &str) -> TimeWindow {
         TimeWindow::new(
-            DateTime::parse_from_rfc3339(from).unwrap().with_timezone(&Utc),
-            DateTime::parse_from_rfc3339(to).unwrap().with_timezone(&Utc),
+            DateTime::parse_from_rfc3339(from)
+                .unwrap()
+                .with_timezone(&Utc),
+            DateTime::parse_from_rfc3339(to)
+                .unwrap()
+                .with_timezone(&Utc),
         )
     }
 
@@ -697,28 +731,40 @@ mod tests {
 
     #[test]
     fn single_zoned_all_day_and_folded_events_are_read() {
-        let events = parse(FEED, &window("2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z"));
+        let events = parse(
+            FEED,
+            &window("2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z"),
+        );
         let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
         assert!(titles.contains(&"Standup, daily"), "{titles:?}");
         let review = events.iter().find(|e| e.event_id == "review-1").unwrap();
         // 10:00 Asia/Seoul is 01:00 UTC.
         assert_eq!(review.start.to_rfc3339(), "2026-12-10T01:00:00+00:00");
         assert_eq!(review.end.to_rfc3339(), "2026-12-10T02:30:00+00:00");
-        assert_eq!(review.title, "Design review with a very long title that is folded across lines");
+        assert_eq!(
+            review.title,
+            "Design review with a very long title that is folded across lines"
+        );
         assert_eq!(review.location.as_deref(), Some("Room 3; Floor 2"));
         let holiday = events.iter().find(|e| e.event_id == "holiday-1").unwrap();
         assert!(holiday.all_day);
         assert!(!holiday.busy, "TRANSPARENT is free");
         assert_eq!(holiday.end - holiday.start, Duration::days(1));
         assert!(!titles.contains(&"Cancelled thing"));
-        assert!(!titles.contains(&"Alarm text"), "VALARM content never leaks");
+        assert!(
+            !titles.contains(&"Alarm text"),
+            "VALARM content never leaks"
+        );
     }
 
     #[test]
     fn weekly_rule_with_exdate_and_override() {
         // Mondays and Wednesdays 09:00 UTC from 2026-12-07, five occurrences; 12-09 excluded,
         // 12-14 moved to 12-14 15:00.
-        let events = parse(FEED, &window("2026-12-01T00:00:00Z", "2027-01-31T00:00:00Z"));
+        let events = parse(
+            FEED,
+            &window("2026-12-01T00:00:00Z", "2027-01-31T00:00:00Z"),
+        );
         let sync: Vec<String> = events
             .iter()
             .filter(|e| e.title.starts_with("Sync"))
@@ -739,8 +785,14 @@ mod tests {
 
     #[test]
     fn daily_rule_keeps_wall_clock_and_until() {
-        let events = parse(FEED, &window("2026-12-10T00:00:00Z", "2026-12-20T00:00:00Z"));
-        let standups: Vec<_> = events.iter().filter(|e| e.title == "Standup, daily").collect();
+        let events = parse(
+            FEED,
+            &window("2026-12-10T00:00:00Z", "2026-12-20T00:00:00Z"),
+        );
+        let standups: Vec<_> = events
+            .iter()
+            .filter(|e| e.title == "Standup, daily")
+            .collect();
         // UNTIL 2026-12-12 (date): 10, 11, 12.
         assert_eq!(standups.len(), 3);
         assert_eq!(standups[0].start.to_rfc3339(), "2026-12-10T00:30:00+00:00");
@@ -748,7 +800,10 @@ mod tests {
 
     #[test]
     fn monthly_ordinal_and_yearly_rules() {
-        let events = parse(FEED, &window("2027-01-01T00:00:00Z", "2027-04-01T00:00:00Z"));
+        let events = parse(
+            FEED,
+            &window("2027-01-01T00:00:00Z", "2027-04-01T00:00:00Z"),
+        );
         let board: Vec<String> = events
             .iter()
             .filter(|e| e.title == "Board")
@@ -756,7 +811,10 @@ mod tests {
             .collect();
         // Last Friday of Jan, Feb, Mar 2027.
         assert_eq!(board, vec!["2027-01-29", "2027-02-26", "2027-03-26"]);
-        let year = parse(FEED, &window("2030-03-01T00:00:00Z", "2030-03-31T00:00:00Z"));
+        let year = parse(
+            FEED,
+            &window("2030-03-01T00:00:00Z", "2030-03-31T00:00:00Z"),
+        );
         assert!(year.iter().any(|e| e.title == "Anniversary"));
     }
 
@@ -769,7 +827,14 @@ mod tests {
 
     #[test]
     fn garbage_is_refused() {
-        assert!(parse_events("<html>", &window("2020-01-01T00:00:00Z", "2020-01-02T00:00:00Z"), ProviderKind::Ics, "c", "f").is_err());
+        assert!(parse_events(
+            "<html>",
+            &window("2020-01-01T00:00:00Z", "2020-01-02T00:00:00Z"),
+            ProviderKind::Ics,
+            "c",
+            "f"
+        )
+        .is_err());
     }
 
     #[test]
@@ -785,16 +850,25 @@ mod tests {
         let draft = EventDraft {
             calendar_id: None,
             title: "Lunch, with; Kim".into(),
-            start: DateTime::parse_from_rfc3339("2026-12-11T03:00:00Z").unwrap().with_timezone(&Utc),
-            end: DateTime::parse_from_rfc3339("2026-12-11T04:00:00Z").unwrap().with_timezone(&Utc),
+            start: DateTime::parse_from_rfc3339("2026-12-11T03:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            end: DateTime::parse_from_rfc3339("2026-12-11T04:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
             all_day: false,
             location: Some("Cafe".into()),
             description: Some("x".repeat(200)),
             time_zone: "Asia/Seoul".into(),
         };
         let text = render_event("uid-9", &draft);
-        assert!(text.lines().all(|line| line.trim_end_matches('\r').len() <= 75));
-        let back = parse(&text, &window("2026-12-11T00:00:00Z", "2026-12-12T00:00:00Z"));
+        assert!(text
+            .lines()
+            .all(|line| line.trim_end_matches('\r').len() <= 75));
+        let back = parse(
+            &text,
+            &window("2026-12-11T00:00:00Z", "2026-12-12T00:00:00Z"),
+        );
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].title, "Lunch, with; Kim");
         assert_eq!(back[0].event_id, "uid-9");

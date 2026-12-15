@@ -115,7 +115,8 @@ fn terminal_output_hub_burst_throughput_and_ring_monotonicity() {
 
     let publish_start = Instant::now();
     for _ in 0..chunks_count {
-        hub.publish(session_id, chunk.clone()).expect("publish should succeed");
+        hub.publish(session_id, chunk.clone())
+            .expect("publish should succeed");
     }
     let publish_elapsed = publish_start.elapsed();
 
@@ -126,5 +127,8 @@ fn terminal_output_hub_burst_throughput_and_ring_monotonicity() {
     );
 
     let snapshot = hub.subscribe(session_id).expect("session exists");
-    assert!(!snapshot.0.is_empty(), "Published buffer snapshot must contain buffered bytes");
+    assert!(
+        !snapshot.0.is_empty(),
+        "Published buffer snapshot must contain buffered bytes"
+    );
 }

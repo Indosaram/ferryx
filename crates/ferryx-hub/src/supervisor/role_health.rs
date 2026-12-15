@@ -222,15 +222,47 @@ pub async fn alert_owner_at(
             .fetch_optional(pool)
             .await?;
         let (next, text) = match (Told::parse(last.as_deref()), health.state) {
-            (Told::Failing { since, healthy_at: Some(_) }, "failing") => {
-                (Told::Failing { since, healthy_at: None }, None)
-            }
-            (Told::Failing { since, healthy_at: None }, "ok") => {
-                (Told::Failing { since, healthy_at: Some(now_ms) }, None)
-            }
-            (Told::Failing { since, healthy_at: Some(at) }, "ok") => {
+            (
+                Told::Failing {
+                    since,
+                    healthy_at: Some(_),
+                },
+                "failing",
+            ) => (
+                Told::Failing {
+                    since,
+                    healthy_at: None,
+                },
+                None,
+            ),
+            (
+                Told::Failing {
+                    since,
+                    healthy_at: None,
+                },
+                "ok",
+            ) => (
+                Told::Failing {
+                    since,
+                    healthy_at: Some(now_ms),
+                },
+                None,
+            ),
+            (
+                Told::Failing {
+                    since,
+                    healthy_at: Some(at),
+                },
+                "ok",
+            ) => {
                 if failed_since(pool, &health.role, at).await? {
-                    (Told::Failing { since, healthy_at: Some(now_ms) }, None)
+                    (
+                        Told::Failing {
+                            since,
+                            healthy_at: Some(now_ms),
+                        },
+                        None,
+                    )
                 } else if now_ms.saturating_sub(at) < millis(RECOVERY_SETTLE) {
                     continue;
                 } else {
@@ -255,7 +287,13 @@ pub async fn alert_owner_at(
                     &format!("수퍼바이저 모델 역할 `{role}`의 호출이 `{since}` 이후 {failures}번 연속 실패했습니다 (마지막 오류 `{error}`). 이 역할이 필요한 작업은 멈춘 채 자동으로 다시 시도됩니다. 역할의 모델이나 계정을 확인해 주세요."),
                     &format!("Supervisor model role `{role}` has failed {failures} calls in a row since `{since}` (last error `{error}`). Work that needs it waits and is retried automatically; check the role's model or its account."),
                 );
-                (Told::Failing { since: since.to_owned(), healthy_at: None }, Some(text))
+                (
+                    Told::Failing {
+                        since: since.to_owned(),
+                        healthy_at: None,
+                    },
+                    Some(text),
+                )
             }
             _ => continue,
         };
@@ -289,10 +327,15 @@ enum Told {
     Nothing,
     /// He was told the role fails since `since`; `healthy_at` is when it was first seen
     /// answering again (epoch ms), while the settle window runs.
-    Failing { since: String, healthy_at: Option<i64> },
+    Failing {
+        since: String,
+        healthy_at: Option<i64>,
+    },
     /// He was told the role recovered, at `at` (epoch ms; `None` for a mark written before
     /// the time was kept).
-    Recovered { at: Option<i64> },
+    Recovered {
+        at: Option<i64>,
+    },
 }
 
 impl Told {
@@ -313,7 +356,9 @@ impl Told {
             };
         }
         match value.strip_prefix(ALERTED_OK) {
-            Some(at) => Self::Recovered { at: at.parse().ok() },
+            Some(at) => Self::Recovered {
+                at: at.parse().ok(),
+            },
             None => Self::Recovered { at: None },
         }
     }
@@ -321,8 +366,14 @@ impl Told {
     fn mark(&self) -> String {
         match self {
             Self::Nothing => String::new(),
-            Self::Failing { since, healthy_at: None } => format!("{ALERTED_FAILING}{since}"),
-            Self::Failing { since, healthy_at: Some(at) } => {
+            Self::Failing {
+                since,
+                healthy_at: None,
+            } => format!("{ALERTED_FAILING}{since}"),
+            Self::Failing {
+                since,
+                healthy_at: Some(at),
+            } => {
                 format!("{ALERTED_FAILING}{since}{HEALTHY_AT}{at}")
             }
             Self::Recovered { at: None } => "ok".to_owned(),
@@ -386,9 +437,27 @@ mod tests {
         assert_eq!((idle.state, idle.code), ("idle", None));
 
         call(&pool, "decision", "ok", "2026-12-09T08:00:00+00:00").await;
-        call(&pool, "decision", "MHC_PROVIDER", "2026-12-09T09:00:00+00:00").await;
-        call(&pool, "decision", "MHC_CANCELLED", "2026-12-09T09:30:00+00:00").await;
-        call(&pool, "decision", "MHC_TIMEOUT", "2026-12-09T10:00:00+00:00").await;
+        call(
+            &pool,
+            "decision",
+            "MHC_PROVIDER",
+            "2026-12-09T09:00:00+00:00",
+        )
+        .await;
+        call(
+            &pool,
+            "decision",
+            "MHC_CANCELLED",
+            "2026-12-09T09:30:00+00:00",
+        )
+        .await;
+        call(
+            &pool,
+            "decision",
+            "MHC_TIMEOUT",
+            "2026-12-09T10:00:00+00:00",
+        )
+        .await;
         let two = role(&pool, "decision").await.unwrap();
         assert_eq!((two.state, two.consecutive_failures), ("ok", 2), "{two:?}");
 
@@ -398,29 +467,54 @@ mod tests {
         assert_eq!(failing.code, Some(ROLE_FAILING));
         assert_eq!(failing.consecutive_failures, 3);
         assert_eq!(failing.last_error.as_deref(), Some("MHC_QUOTA"));
-        assert_eq!(failing.failing_since.as_deref(), Some("2026-12-09T09:00:00+00:00"));
-        assert_eq!(failing.last_ok_at.as_deref(), Some("2026-12-09T08:00:00+00:00"));
+        assert_eq!(
+            failing.failing_since.as_deref(),
+            Some("2026-12-09T09:00:00+00:00")
+        );
+        assert_eq!(
+            failing.last_ok_at.as_deref(),
+            Some("2026-12-09T08:00:00+00:00")
+        );
         // Another role is untouched.
         assert_eq!(role(&pool, "conversation").await.unwrap().state, "idle");
 
         call(&pool, "decision", "ok", "2026-12-09T12:00:00+00:00").await;
         let recovered = role(&pool, "decision").await.unwrap();
-        assert_eq!((recovered.state, recovered.consecutive_failures, recovered.failing_since), ("ok", 0, None));
+        assert_eq!(
+            (
+                recovered.state,
+                recovered.consecutive_failures,
+                recovered.failing_since
+            ),
+            ("ok", 0, None)
+        );
         assert_eq!(recovered.last_error, None);
     }
 
     #[tokio::test]
     async fn a_role_that_never_answered_is_failing_from_its_first_failure() {
         let pool = crate::storage::memory().await.unwrap();
-        for at in ["2026-12-09T09:00:00+00:00", "2026-12-09T09:05:00+00:00", "2026-12-09T09:10:00+00:00"] {
+        for at in [
+            "2026-12-09T09:00:00+00:00",
+            "2026-12-09T09:05:00+00:00",
+            "2026-12-09T09:10:00+00:00",
+        ] {
             call(&pool, "convergence", "MHC_PROVIDER", at).await;
         }
         let health = role(&pool, "convergence").await.unwrap();
         assert_eq!(health.state, "failing");
-        assert_eq!(health.failing_since.as_deref(), Some("2026-12-09T09:00:00+00:00"));
+        assert_eq!(
+            health.failing_since.as_deref(),
+            Some("2026-12-09T09:00:00+00:00")
+        );
         assert_eq!(health.last_ok_at, None);
         let all = roles(&pool).await.unwrap();
-        assert_eq!(all.iter().map(|role| role.role.as_str()).collect::<Vec<_>>(), ROLES);
+        assert_eq!(
+            all.iter()
+                .map(|role| role.role.as_str())
+                .collect::<Vec<_>>(),
+            ROLES
+        );
     }
 
     /// One log on entering failure and one on recovery, never one per call.
@@ -438,13 +532,24 @@ mod tests {
         };
         let observations = RoleObservations::default();
         let note = |health: &RoleHealth| observations.note(health);
-        assert_eq!(note(&health("ok")), None, "a healthy first sighting is silent");
+        assert_eq!(
+            note(&health("ok")),
+            None,
+            "a healthy first sighting is silent"
+        );
         assert_eq!(note(&health("failing")), Some(Transition::EnteredFailure));
         assert_eq!(note(&health("failing")), None);
         assert_eq!(note(&health("ok")), Some(Transition::Recovered));
         assert_eq!(note(&health("ok")), None);
-        let fresh = RoleHealth { role: "transition-test-fresh".into(), ..health("failing") };
-        assert_eq!(note(&fresh), Some(Transition::EnteredFailure), "a failing first sighting logs once");
+        let fresh = RoleHealth {
+            role: "transition-test-fresh".into(),
+            ..health("failing")
+        };
+        assert_eq!(
+            note(&fresh),
+            Some(Transition::EnteredFailure),
+            "a failing first sighting logs once"
+        );
         assert_eq!(note(&fresh), None);
         assert_eq!(
             RoleObservations::default().note(&fresh),
@@ -461,7 +566,9 @@ mod tests {
     }
 
     fn at(text: &str) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&chrono::Utc)
+        chrono::DateTime::parse_from_rfc3339(text)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
     }
 
     /// The owner hears a role fail once and, once it kept answering for the settle window,
@@ -472,10 +579,26 @@ mod tests {
         const OWNER_DM: &str = "owner-dm";
         let pool = crate::storage::memory().await.unwrap();
         call(&pool, "decision", "ok", "2026-12-09T08:00:00+00:00").await;
-        call(&pool, "decision", "MHC_PROVIDER", "2026-12-09T09:00:00+00:00").await;
-        call(&pool, "decision", "MHC_TIMEOUT", "2026-12-09T09:10:00+00:00").await;
+        call(
+            &pool,
+            "decision",
+            "MHC_PROVIDER",
+            "2026-12-09T09:00:00+00:00",
+        )
+        .await;
+        call(
+            &pool,
+            "decision",
+            "MHC_TIMEOUT",
+            "2026-12-09T09:10:00+00:00",
+        )
+        .await;
         let pass = |now: &str| alert_owner_at(&pool, OWNER_DM, at(now));
-        assert_eq!(pass("2026-12-09T09:15:00+00:00").await.unwrap(), 0, "not failing yet");
+        assert_eq!(
+            pass("2026-12-09T09:15:00+00:00").await.unwrap(),
+            0,
+            "not failing yet"
+        );
         assert!(owner_lines(&pool).await.is_empty());
 
         call(&pool, "decision", "MHC_QUOTA", "2026-12-09T09:20:00+00:00").await;
@@ -487,26 +610,47 @@ mod tests {
 
         // A restart, and another failure of the same episode: still the one line.
         assert_eq!(pass("2026-12-09T09:22:00+00:00").await.unwrap(), 0);
-        call(&pool, "decision", "MHC_PROVIDER", "2026-12-09T09:30:00+00:00").await;
+        call(
+            &pool,
+            "decision",
+            "MHC_PROVIDER",
+            "2026-12-09T09:30:00+00:00",
+        )
+        .await;
         assert_eq!(pass("2026-12-09T09:31:00+00:00").await.unwrap(), 0);
         assert_eq!(owner_lines(&pool).await.len(), 1);
 
         call(&pool, "decision", "ok", "2026-12-09T10:00:00+00:00").await;
-        assert_eq!(pass("2026-12-09T10:01:00+00:00").await.unwrap(), 0, "the settle window runs");
-        assert_eq!(pass("2026-12-09T10:04:00+00:00").await.unwrap(), 0, "still settling");
+        assert_eq!(
+            pass("2026-12-09T10:01:00+00:00").await.unwrap(),
+            0,
+            "the settle window runs"
+        );
+        assert_eq!(
+            pass("2026-12-09T10:04:00+00:00").await.unwrap(),
+            0,
+            "still settling"
+        );
         assert_eq!(pass("2026-12-09T10:06:00+00:00").await.unwrap(), 1);
         let lines = owner_lines(&pool).await;
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[1].contains("`decision`"), "{lines:?}");
         assert_ne!(lines[1], lines[0]);
-        assert_eq!(pass("2026-12-09T10:07:00+00:00").await.unwrap(), 0, "a restart after recovery");
+        assert_eq!(
+            pass("2026-12-09T10:07:00+00:00").await.unwrap(),
+            0,
+            "a restart after recovery"
+        );
         assert_eq!(owner_lines(&pool).await.len(), 2);
         let stored: String = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
             .bind(format!("{ALERT_KEY_PREFIX}decision"))
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(stored, format!("ok:{}", at("2026-12-09T10:06:00+00:00").timestamp_millis()));
+        assert_eq!(
+            stored,
+            format!("ok:{}", at("2026-12-09T10:06:00+00:00").timestamp_millis())
+        );
     }
 
     /// A role that flaps (three failures, one answer, again and again) is one episode: one
@@ -518,12 +662,19 @@ mod tests {
         const OWNER_DM: &str = "owner-dm";
         let pool = crate::storage::memory().await.unwrap();
         let minute = |m: i64| at("2026-12-09T09:00:00+00:00") + chrono::Duration::seconds(m * 60);
-        let pass = |m: i64| alert_owner_at(&pool, OWNER_DM, minute(m) + chrono::Duration::seconds(30));
+        let pass =
+            |m: i64| alert_owner_at(&pool, OWNER_DM, minute(m) + chrono::Duration::seconds(30));
         let mut told = 0;
         for cycle in 0..6 {
             let base = cycle * 4;
             for offset in 0..3 {
-                call(&pool, "decision", "MHC_PROVIDER", &minute(base + offset).to_rfc3339()).await;
+                call(
+                    &pool,
+                    "decision",
+                    "MHC_PROVIDER",
+                    &minute(base + offset).to_rfc3339(),
+                )
+                .await;
             }
             if cycle % 2 == 0 {
                 told += pass(base + 2).await.unwrap();
@@ -534,16 +685,28 @@ mod tests {
         assert_eq!(told, 1, "one failing line for the whole flapping episode");
         assert_eq!(owner_lines(&pool).await.len(), 1);
 
-        assert_eq!(pass(26).await.unwrap(), 0, "healthy for less than the settle window");
+        assert_eq!(
+            pass(26).await.unwrap(),
+            0,
+            "healthy for less than the settle window"
+        );
         assert_eq!(pass(29).await.unwrap(), 1, "healthy for the settle window");
         assert_eq!(owner_lines(&pool).await.len(), 2);
 
         for m in 30..33 {
             call(&pool, "decision", "MHC_PROVIDER", &minute(m).to_rfc3339()).await;
         }
-        assert_eq!(pass(33).await.unwrap(), 0, "inside the cooldown after the recovery line");
+        assert_eq!(
+            pass(33).await.unwrap(),
+            0,
+            "inside the cooldown after the recovery line"
+        );
         assert_eq!(pass(88).await.unwrap(), 0, "still inside the cooldown");
-        assert_eq!(pass(90).await.unwrap(), 1, "the role still fails after the cooldown");
+        assert_eq!(
+            pass(90).await.unwrap(),
+            1,
+            "the role still fails after the cooldown"
+        );
         assert_eq!(pass(91).await.unwrap(), 0, "a restart repeats nothing");
         assert_eq!(owner_lines(&pool).await.len(), 3);
     }

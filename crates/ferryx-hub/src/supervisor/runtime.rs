@@ -224,14 +224,20 @@ mod tests {
         let old_turn = AppTurnGuard::begin(first.turns(), "g1-message", "first generation");
         let old_token = old_turn.token();
         assert!(live_turn_channel(first.turns(), Some(old_token)).is_some());
-        assert_eq!(first.roles().note(&failing("decision")), Some(Transition::EnteredFailure));
+        assert_eq!(
+            first.roles().note(&failing("decision")),
+            Some(Transition::EnteredFailure)
+        );
         let mut first_changes = first.changes().subscribe();
         first.changes().announce("goal-g1");
 
         let second = SupervisorRuntime::new();
         assert_ne!(second.id(), first.id());
         assert!(
-            second.revocations().check_before_typing("sv-goal-g1-r1-d1").is_ok(),
+            second
+                .revocations()
+                .check_before_typing("sv-goal-g1-r1-d1")
+                .is_ok(),
             "generation 1's revocation does not refuse a generation 2 send"
         );
         assert!(
@@ -253,7 +259,10 @@ mod tests {
             live_turn_channel(second.turns(), Some(new_turn.token())).is_some(),
             "the old guard's drop removed nothing from generation 2"
         );
-        assert!(live_turn_channel(first.turns(), Some(old_token)).is_none(), "it removed its own turn");
+        assert!(
+            live_turn_channel(first.turns(), Some(old_token)).is_none(),
+            "it removed its own turn"
+        );
         assert_eq!(
             second.roles().note(&failing("decision")),
             Some(Transition::EnteredFailure),
@@ -268,11 +277,18 @@ mod tests {
             .expect("generation 2's change arrives")
             .expect("the channel is open");
         assert_eq!(heard, "goal-g2");
-        assert!(second_changes.try_recv().is_err(), "nothing of generation 1 reached it");
+        assert!(
+            second_changes.try_recv().is_err(),
+            "nothing of generation 1 reached it"
+        );
         let mut first_heard = Vec::new();
         while let Ok(goal_id) = first_changes.try_recv() {
             first_heard.push(goal_id);
         }
-        assert_eq!(first_heard, ["goal-g1", "goal-g1-late"], "and generation 1 heard none of generation 2");
+        assert_eq!(
+            first_heard,
+            ["goal-g1", "goal-g1-late"],
+            "and generation 1 heard none of generation 2"
+        );
     }
 }

@@ -61,8 +61,12 @@ pub fn default_scrollback_budget(physical_memory: Option<u64>) -> (usize, usize)
     let Some(memory) = physical_memory.filter(|memory| *memory > 0) else {
         return (DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES);
     };
-    let share = usize::try_from(memory / 100 * SCROLLBACK_BUDGET_MEMORY_PERCENT).unwrap_or(usize::MAX);
-    let budget = share.clamp(MIN_DEFAULT_SCROLLBACK_BUDGET_BYTES, DEFAULT_SCROLLBACK_BUDGET_BYTES);
+    let share =
+        usize::try_from(memory / 100 * SCROLLBACK_BUDGET_MEMORY_PERCENT).unwrap_or(usize::MAX);
+    let budget = share.clamp(
+        MIN_DEFAULT_SCROLLBACK_BUDGET_BYTES,
+        DEFAULT_SCROLLBACK_BUDGET_BYTES,
+    );
     let min = (budget / MAX_CONCURRENT_SESSIONS).min(MIN_SESSION_HISTORY_BYTES);
     validated_scrollback_budget(budget, min)
 }
@@ -71,7 +75,10 @@ pub fn default_scrollback_budget(physical_memory: Option<u64>) -> (usize, usize)
 /// unusable: unparsable, zero, a minimum at or below libghostty's default, or a minimum larger than
 /// the budget. Pure so the deterministic tests never touch the process environment.
 pub fn scrollback_budget_from(raw: (Option<&str>, Option<&str>)) -> (usize, usize) {
-    scrollback_budget_with_default(raw, (DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES))
+    scrollback_budget_with_default(
+        raw,
+        (DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES),
+    )
 }
 
 /// [`scrollback_budget_from`] with `default` standing in for a side that is not overridden.
@@ -1773,7 +1780,10 @@ scrollback-limit-lines = 25000
     fn max_session_history_override_is_validated_like_the_floor() {
         assert_eq!(max_session_history_from(None), MAX_SESSION_HISTORY_BYTES);
         assert_eq!(max_session_history_from(Some("33554432")), 32 * 1024 * 1024);
-        assert_eq!(max_session_history_from(Some(" 134217728 ")), 128 * 1024 * 1024);
+        assert_eq!(
+            max_session_history_from(Some(" 134217728 ")),
+            128 * 1024 * 1024
+        );
         for unusable in ["", "x", "-1", "0", "10000"] {
             assert_eq!(
                 max_session_history_from(Some(unusable)),
@@ -1831,8 +1841,14 @@ mod memory_budget_tests {
         assert_eq!(budget, (16 * GIB / 100 * 5) as usize);
         assert!(budget < DEFAULT_SCROLLBACK_BUDGET_BYTES);
         // Large machines keep the old ceiling, small ones the floor.
-        assert_eq!(default_scrollback_budget(Some(64 * GIB)).0, DEFAULT_SCROLLBACK_BUDGET_BYTES);
-        assert_eq!(default_scrollback_budget(Some(2 * GIB)).0, MIN_DEFAULT_SCROLLBACK_BUDGET_BYTES);
+        assert_eq!(
+            default_scrollback_budget(Some(64 * GIB)).0,
+            DEFAULT_SCROLLBACK_BUDGET_BYTES
+        );
+        assert_eq!(
+            default_scrollback_budget(Some(2 * GIB)).0,
+            MIN_DEFAULT_SCROLLBACK_BUDGET_BYTES
+        );
         // An unreadable size keeps the fixed pair.
         let fixed = (DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES);
         assert_eq!(default_scrollback_budget(None), fixed);
@@ -1857,7 +1873,10 @@ mod memory_budget_tests {
     #[test]
     fn an_override_replaces_only_its_own_side_of_the_memory_default() {
         let memory_default = default_scrollback_budget(Some(16 * GIB));
-        assert_eq!(scrollback_budget_with_default((None, None), memory_default), memory_default);
+        assert_eq!(
+            scrollback_budget_with_default((None, None), memory_default),
+            memory_default
+        );
         assert_eq!(
             scrollback_budget_with_default((Some("268435456"), None), memory_default),
             (256 * 1024 * 1024, memory_default.1)

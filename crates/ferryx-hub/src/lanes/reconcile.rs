@@ -114,9 +114,7 @@ fn latch_slot() -> &'static Mutex<Option<Arc<StartupLatch>>> {
 /// Installs a fresh closed latch for this hub generation, replacing a previous generation's.
 pub fn install_startup_latch() -> Arc<StartupLatch> {
     let latch = StartupLatch::closed();
-    *latch_slot()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&latch));
+    *latch_slot().lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&latch));
     latch
 }
 
@@ -193,7 +191,11 @@ pub fn session_alive(reply: &Value, session_id: &str) -> Result<bool> {
 /// that cannot answer changes nothing: an unknown identity is never read as lost. The clear is
 /// conditional on the pane id and status the probe saw, so a lane that moved meanwhile keeps its
 /// pane. Returns whether the pane id was cleared.
-pub async fn detach_dead_pane(pool: &SqlitePool, lane_key: &str, probe: &dyn LaneProbe) -> Result<bool> {
+pub async fn detach_dead_pane(
+    pool: &SqlitePool,
+    lane_key: &str,
+    probe: &dyn LaneProbe,
+) -> Result<bool> {
     let lane: Option<(String, Option<String>, Option<String>)> =
         sqlx::query_as("SELECT status, host_id, omo_thread_id FROM lanes WHERE key = ?")
             .bind(lane_key)
@@ -202,7 +204,8 @@ pub async fn detach_dead_pane(pool: &SqlitePool, lane_key: &str, probe: &dyn Lan
     let Some((status, host, Some(pane))) = lane else {
         return Ok(false);
     };
-    let detachable = status == LaneStatus::Queued.as_str() || status == LaneStatus::Blocked.as_str();
+    let detachable =
+        status == LaneStatus::Queued.as_str() || status == LaneStatus::Blocked.as_str();
     if !detachable || pane.trim().is_empty() {
         return Ok(false);
     }
@@ -352,7 +355,9 @@ async fn reconcile_one(
         detach_dead_pane(pool, &lane.key, probe).await?;
         return Ok(Step::Left);
     }
-    if lane.status == LaneStatus::DoneClaimed.as_str() || lane.status == LaneStatus::NotDone.as_str() {
+    if lane.status == LaneStatus::DoneClaimed.as_str()
+        || lane.status == LaneStatus::NotDone.as_str()
+    {
         // A claim belongs to the settlement driver.
         return Ok(Step::Left);
     }
@@ -409,10 +414,12 @@ async fn fail_lane(
 async fn lost_lane(pool: &SqlitePool, lane: &OpenLane, session: &str) -> Result<Step> {
     let reason = format!("reconcile: session {session} is gone");
     state::transition(pool, &lane.key, LaneStatus::Failed, Some(&reason)).await?;
-    let tail = transcript_tail(pool, &lane.key).await.unwrap_or_else(|error| {
-        tracing::warn!(lane = %lane.key, %error, "the lane's transcript tail was not read");
-        "(unavailable)".to_owned()
-    });
+    let tail = transcript_tail(pool, &lane.key)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(lane = %lane.key, %error, "the lane's transcript tail was not read");
+            "(unavailable)".to_owned()
+        });
     let body = format!(
         "lane {} ({}) was lost during startup reconciliation: session {} is no longer alive.\nNo automatic retry was started. The worktree is kept at {}.\nLast transcript:\n{}",
         lane.key, lane.title, session, lane.cwd, tail
@@ -619,11 +626,10 @@ pub async fn persist_lead_recovery_summary(pool: &SqlitePool, summary: &str) -> 
 
 /// The summary persisted by the last hub generation, if any.
 pub async fn load_lead_recovery_summary(pool: &SqlitePool) -> Result<Option<String>> {
-    let summary: Option<String> =
-        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-            .bind(SUMMARY_META_KEY)
-            .fetch_optional(pool)
-            .await?;
+    let summary: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(SUMMARY_META_KEY)
+        .fetch_optional(pool)
+        .await?;
     Ok(summary)
 }
 
@@ -677,13 +683,7 @@ mod tests {
         }
     }
 
-    async fn lane(
-        pool: &SqlitePool,
-        key: &str,
-        status: &str,
-        session: Option<&str>,
-        cwd: &str,
-    ) {
+    async fn lane(pool: &SqlitePool, key: &str, status: &str, session: Option<&str>, cwd: &str) {
         state::insert_lane(pool, key, "a title", "lead-1", cwd, "[]")
             .await
             .unwrap();
@@ -745,24 +745,27 @@ mod tests {
     #[tokio::test]
     async fn a_gone_session_fails_once_with_the_transcript_tail() {
         let pool = crate::storage::memory().await.unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "ferryx-reconcile-lost-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-reconcile-lost-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("work.txt"), "kept").unwrap();
-        lane(&pool, "w-lost", "working", Some("s-gone"), &dir.to_string_lossy()).await;
+        lane(
+            &pool,
+            "w-lost",
+            "working",
+            Some("s-gone"),
+            &dir.to_string_lossy(),
+        )
+        .await;
         for line in 1..=7 {
-            sqlx::query(
-                "INSERT INTO lane_transcript(lane_key, at, role, text) VALUES(?,?,?,?)",
-            )
-            .bind("w-lost")
-            .bind("2026-01-02T00:00:00Z")
-            .bind("thread_post")
-            .bind(format!("line-{line}"))
-            .execute(&pool)
-            .await
-            .unwrap();
+            sqlx::query("INSERT INTO lane_transcript(lane_key, at, role, text) VALUES(?,?,?,?)")
+                .bind("w-lost")
+                .bind("2026-01-02T00:00:00Z")
+                .bind("thread_post")
+                .bind(format!("line-{line}"))
+                .execute(&pool)
+                .await
+                .unwrap();
         }
         let report = reconcile_open_lanes(&pool, &FakeProbe::default(), None)
             .await
@@ -831,7 +834,14 @@ mod tests {
     async fn a_paused_lane_is_left_parked() {
         let pool = crate::storage::memory().await.unwrap();
         lane(&pool, "w-pause", "working", Some("s1"), "/work/pause").await;
-        pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "w-pause", "lead-1").await.unwrap();
+        pause::pause(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            "w-pause",
+            "lead-1",
+        )
+        .await
+        .unwrap();
         let report = reconcile_open_lanes(&pool, &FakeProbe::with_alive(&["s1"]), None)
             .await
             .unwrap();
@@ -884,19 +894,30 @@ mod tests {
         assert_eq!(
             panes,
             [
-                ("w-live".to_owned(), "blocked".to_owned(), Some("s-live".to_owned())),
+                (
+                    "w-live".to_owned(),
+                    "blocked".to_owned(),
+                    Some("s-live".to_owned())
+                ),
                 ("w-stale".to_owned(), "blocked".to_owned(), None),
             ]
         );
         assert!(events(&pool, "w-stale").await.is_empty());
 
         lane(&pool, "w-unknown", "blocked", Some("s1"), "/work/unknown").await;
-        assert!(!detach_dead_pane(&pool, "w-unknown", &FakeProbe::failing()).await.unwrap());
-        let kept: Option<String> = sqlx::query_scalar("SELECT omo_thread_id FROM lanes WHERE key = 'w-unknown'")
-            .fetch_one(&pool)
+        assert!(!detach_dead_pane(&pool, "w-unknown", &FakeProbe::failing())
             .await
-            .unwrap();
-        assert_eq!(kept.as_deref(), Some("s1"), "an unanswered probe never reads as gone");
+            .unwrap());
+        let kept: Option<String> =
+            sqlx::query_scalar("SELECT omo_thread_id FROM lanes WHERE key = 'w-unknown'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            kept.as_deref(),
+            Some("s1"),
+            "an unanswered probe never reads as gone"
+        );
     }
 
     #[tokio::test]
@@ -943,7 +964,9 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         assert_eq!(load_lead_recovery_summary(&pool).await.unwrap(), None);
         persist_lead_recovery_summary(&pool, "first").await.unwrap();
-        persist_lead_recovery_summary(&pool, "second").await.unwrap();
+        persist_lead_recovery_summary(&pool, "second")
+            .await
+            .unwrap();
         assert_eq!(
             load_lead_recovery_summary(&pool).await.unwrap().as_deref(),
             Some("second")

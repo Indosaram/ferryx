@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::joiner::{
-    begin_join, complete_join, reconcile_pending_join_recovery, HttpJoinTransport, HttpSyncTransport,
-    JoinError, JoinOutcome, MAX_JOIN_NAME_LEN,
+    begin_join, complete_join, reconcile_pending_join_recovery, HttpJoinTransport,
+    HttpSyncTransport, JoinError, JoinOutcome, MAX_JOIN_NAME_LEN,
 };
 use super::vault_home;
 
@@ -314,11 +314,10 @@ async fn run_confirm(args: &[String], home: &Path, bearer: &str) -> ExitCode {
         Ok(base) => base,
         Err(error) => return join_failure(error),
     };
-    let transport =
-        match HttpSyncTransport::new(vault_api_base(&host_base), bearer) {
-            Ok(transport) => transport,
-            Err(error) => return join_failure(error),
-        };
+    let transport = match HttpSyncTransport::new(vault_api_base(&host_base), bearer) {
+        Ok(transport) => transport,
+        Err(error) => return join_failure(error),
+    };
     // Safe startup/retry recovery: if a previous confirm crashed after journaling, replay the
     // durable recovery record before attempting a new complete_join. This is idempotent and
     // identity-safe; it does not revoke unrelated same-key devices.
@@ -349,7 +348,10 @@ async fn run_confirm(args: &[String], home: &Path, bearer: &str) -> ExitCode {
 fn run_status(home: &Path) -> ExitCode {
     match read_parked(home) {
         Ok(Some(parked)) => {
-            println!("pending join for {} ({})", parked.join.name, parked.join.device_id);
+            println!(
+                "pending join for {} ({})",
+                parked.join.name, parked.join.device_id
+            );
             println!("this device's code: {}", parked.sas_code);
             ExitCode::SUCCESS
         }
@@ -474,7 +476,10 @@ mod tests {
     #[test]
     fn status_reports_nothing_before_a_join_is_parked() {
         let home = tempfile::tempdir().unwrap();
-        assert_eq!(pending_join_json(home.path()).unwrap(), serde_json::Value::Null);
+        assert_eq!(
+            pending_join_json(home.path()).unwrap(),
+            serde_json::Value::Null
+        );
         assert!(read_parked(home.path()).unwrap().is_none());
     }
 
@@ -547,8 +552,14 @@ mod tests {
         }
         let text = std::fs::read_to_string(state_path(home.path())).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert!(value.get("sasCode").is_some(), "the derived code is displayed");
-        assert!(value.get("sessionNonceB64").is_none(), "nonce lives inside join");
+        assert!(
+            value.get("sasCode").is_some(),
+            "the derived code is displayed"
+        );
+        assert!(
+            value.get("sessionNonceB64").is_none(),
+            "nonce lives inside join"
+        );
         assert!(!text.contains("private"), "{text}");
     }
 
@@ -559,7 +570,10 @@ mod tests {
         let (parked, join) = parked_with(&host, 10);
         let result = crate::vault::joiner::confirm_join(&join, &parked.host_pubkeys, "  ");
         assert_eq!(result, Err(JoinError::SasNotConfirmed));
-        assert!(read_parked(home.path()).unwrap().is_none(), "nothing was written");
+        assert!(
+            read_parked(home.path()).unwrap().is_none(),
+            "nothing was written"
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
-use super::*;
 use super::super::helper::StopReason;
+use super::*;
 #[cfg(unix)]
 use base64::Engine as _;
 use std::time::{Duration, Instant};
@@ -137,7 +137,10 @@ fn ssh_helper_idle_exit_waits_until_the_last_connection_closes() {
     .unwrap();
     runtime.set_idle_exit(Some(Duration::from_millis(200)));
 
-    assert_eq!(runtime.wait_for_stop(Some(Duration::from_millis(800))), None);
+    assert_eq!(
+        runtime.wait_for_stop(Some(Duration::from_millis(800))),
+        None
+    );
     drop(client);
     let closed = Instant::now();
     assert_eq!(
@@ -156,7 +159,10 @@ fn ssh_helper_idle_exit_waits_for_live_sessions() {
     let target = spawn(dir.path(), shell()).unwrap()["target"].clone();
     runtime.set_idle_exit(Some(Duration::from_millis(200)));
 
-    assert_eq!(runtime.wait_for_stop(Some(Duration::from_millis(800))), None);
+    assert_eq!(
+        runtime.wait_for_stop(Some(Duration::from_millis(800))),
+        None
+    );
     request(dir.path(), "pty.stop", json!({ "target": target })).unwrap();
     assert_eq!(
         runtime.wait_for_stop(Some(Duration::from_secs(10))),
@@ -179,13 +185,11 @@ fn ssh_helper_retire_refuses_new_sessions_and_exits_when_the_last_one_ends() {
     assert_eq!(retired["liveSessions"], 1);
     let refused = spawn(dir.path(), shell()).unwrap_err();
     assert!(refused.starts_with("REMOTE_RETIRED"), "{refused}");
-    assert_eq!(runtime.wait_for_stop(Some(Duration::from_millis(500))), None);
-    request(
-        dir.path(),
-        "pty.describe",
-        json!({ "target": target }),
-    )
-    .unwrap();
+    assert_eq!(
+        runtime.wait_for_stop(Some(Duration::from_millis(500))),
+        None
+    );
+    request(dir.path(), "pty.describe", json!({ "target": target })).unwrap();
 
     // A ConPTY does not report its child's exit, so Windows ends the session the way a closed
     // tab does; Unix lets the shell exit by itself.
@@ -266,8 +270,12 @@ fn ssh_helper_upgrade_that_cannot_exec_keeps_serving_every_session() {
     let before = request(dir.path(), "handshake", json!({})).unwrap();
     let target = spawn(dir.path(), shell()).unwrap()["target"].clone();
     let mut reader = Reader::new(&target);
-    request(dir.path(), "pty.write", json!({ "target": target, "text": "echo be''fore\n" }))
-        .unwrap();
+    request(
+        dir.path(),
+        "pty.write",
+        json!({ "target": target, "text": "echo be''fore\n" }),
+    )
+    .unwrap();
     reader.until(dir.path(), |text, _| text.contains("before"));
 
     let error = request(
@@ -280,12 +288,7 @@ fn ssh_helper_upgrade_that_cannot_exec_keeps_serving_every_session() {
 
     let not_executable = scratch.path().join("not-executable");
     std::fs::write(&not_executable, "not a program").unwrap();
-    let error = request(
-        dir.path(),
-        "upgrade",
-        json!({ "binary": not_executable }),
-    )
-    .unwrap_err();
+    let error = request(dir.path(), "upgrade", json!({ "binary": not_executable })).unwrap_err();
     assert!(error.starts_with("UPGRADE_FAILED"), "{error}");
     assert!(error.contains("cannot resume"), "{error}");
 
@@ -293,8 +296,12 @@ fn ssh_helper_upgrade_that_cannot_exec_keeps_serving_every_session() {
     assert_eq!(after["pid"], before["pid"]);
     assert_eq!(after["generation"], 0);
     assert_eq!(after["ownerId"], before["ownerId"]);
-    request(dir.path(), "pty.write", json!({ "target": target, "text": "echo af''ter\n" }))
-        .unwrap();
+    request(
+        dir.path(),
+        "pty.write",
+        json!({ "target": target, "text": "echo af''ter\n" }),
+    )
+    .unwrap();
     reader.until(dir.path(), |text, _| text.contains("after"));
     spawn(dir.path(), shell()).unwrap();
     let leftovers: Vec<_> = std::fs::read_dir(dir.path())
@@ -302,7 +309,10 @@ fn ssh_helper_upgrade_that_cannot_exec_keeps_serving_every_session() {
         .flatten()
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("resume-"))
         .collect();
-    assert!(leftovers.is_empty(), "resume state left behind: {leftovers:?}");
+    assert!(
+        leftovers.is_empty(),
+        "resume state left behind: {leftovers:?}"
+    );
 }
 
 #[cfg(unix)]
@@ -319,7 +329,11 @@ fn ssh_helper_upgrade_gives_up_while_a_request_stays_in_flight() {
     let root = dir.path().to_path_buf();
     let write_target = target.clone();
     let write = std::thread::spawn(move || {
-        request(&root, "pty.write", json!({ "target": write_target, "text": "echo x\n" }))
+        request(
+            &root,
+            "pty.write",
+            json!({ "target": write_target, "text": "echo x\n" }),
+        )
     });
     assert!(runtime.wait_input_pending_for_test(&held, Duration::from_secs(5)));
 
@@ -335,7 +349,10 @@ fn ssh_helper_upgrade_gives_up_while_a_request_stays_in_flight() {
 
     runtime.release_input_for_test(&held);
     assert_eq!(write.join().unwrap().unwrap()["accepted"], true);
-    assert_eq!(request(dir.path(), "handshake", json!({})).unwrap()["generation"], 0);
+    assert_eq!(
+        request(dir.path(), "handshake", json!({})).unwrap()["generation"],
+        0
+    );
 }
 
 /// Set in a helper process this test binary started: the CLI arguments, separated by 0x1f.
@@ -383,7 +400,12 @@ impl HelperProcess {
     fn start(args: &[&str], log: PathBuf, env: &[(&str, &str)]) -> Self {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", &Self::entry_name(), "--nocapture", "--test-threads=1"])
+            .args([
+                "--exact",
+                &Self::entry_name(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(HELPER_ARGS_ENV, args.join("\u{1f}"))
             .env("FERRYX_HELPER_IDLE_EXIT_SECS", "0")
             .stdin(std::process::Stdio::null())
@@ -459,13 +481,17 @@ fn next_generation_binary(dir: &Path) -> PathBuf {
 /// `DYLD_*` from the environment whenever a protected binary such as `/bin/sh` starts.
 #[cfg(unix)]
 fn loader_path_exports() -> String {
-    ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "LD_LIBRARY_PATH"]
-        .into_iter()
-        .filter_map(|key| {
-            let value = std::env::var(key).ok()?;
-            Some(format!("export {key}='{}'\n", value.replace('\'', "'\\''")))
-        })
-        .collect()
+    [
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "LD_LIBRARY_PATH",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        let value = std::env::var(key).ok()?;
+        Some(format!("export {key}='{}'\n", value.replace('\'', "'\\''")))
+    })
+    .collect()
 }
 
 /// Lines `<tag>-<n>` the session printed, in order.
@@ -496,12 +522,21 @@ fn ssh_helper_upgrade_in_place_keeps_pid_children_bytes_and_exit_codes() {
         &old_root,
         HOST,
         Instant::now() + Duration::from_secs(30),
-        || helper.exited.try_recv().ok().map(|status| format!("helper exited {status}")),
+        || {
+            helper
+                .exited
+                .try_recv()
+                .ok()
+                .map(|status| format!("helper exited {status}"))
+        },
     );
     assert!(matches!(ready, SpawnWait::Ready), "{}", helper.log());
     let old_root = old_root.canonicalize().unwrap();
     std::fs::create_dir_all(new_root.parent().unwrap()).unwrap();
-    assert_eq!(older_live_helpers(&new_root, HOST), vec![old_root_as_listed]);
+    assert_eq!(
+        older_live_helpers(&new_root, HOST),
+        vec![old_root_as_listed]
+    );
 
     let before = request(&old_root, "handshake", json!({})).unwrap();
     assert_eq!(before["pid"], helper.pid);
@@ -520,7 +555,10 @@ fn ssh_helper_upgrade_in_place_keeps_pid_children_bytes_and_exit_codes() {
         .unwrap();
         sessions.push((tag, spawned["target"].clone(), spawned["pid"].clone()));
     }
-    let mut readers: Vec<Reader> = sessions.iter().map(|(_, target, _)| Reader::new(target)).collect();
+    let mut readers: Vec<Reader> = sessions
+        .iter()
+        .map(|(_, target, _)| Reader::new(target))
+        .collect();
     for ((tag, _, _), reader) in sessions.iter().zip(&mut readers) {
         reader.until(&old_root, |text, _| !numbered_lines(text, tag).is_empty());
     }
@@ -558,7 +596,9 @@ fn ssh_helper_upgrade_in_place_keeps_pid_children_bytes_and_exit_codes() {
     }
 
     for (((tag, target, _), reader), code) in sessions.iter().zip(&mut readers).zip([7, 8, 9]) {
-        reader.until(&new_root, |text, _| numbered_lines(text, tag).last() == Some(&(LINES - 1)));
+        reader.until(&new_root, |text, _| {
+            numbered_lines(text, tag).last() == Some(&(LINES - 1))
+        });
         assert_eq!(
             numbered_lines(&reader.text(), tag),
             (0..LINES).collect::<Vec<_>>(),
@@ -620,7 +660,13 @@ fn ssh_helper_upgrade_serves_requests_arriving_while_it_waits_and_keeps_every_co
         &old_root,
         HOST,
         Instant::now() + Duration::from_secs(30),
-        || helper.exited.try_recv().ok().map(|status| format!("helper exited {status}")),
+        || {
+            helper
+                .exited
+                .try_recv()
+                .ok()
+                .map(|status| format!("helper exited {status}"))
+        },
     );
     assert!(matches!(ready, SpawnWait::Ready), "{}", helper.log());
     let old_root = old_root.canonicalize().unwrap();
@@ -646,13 +692,17 @@ fn ssh_helper_upgrade_serves_requests_arriving_while_it_waits_and_keeps_every_co
         &json!({ "protocol": 1, "token": ep.token, "op": "handshake", "params": {} }),
     )
     .unwrap();
-    assert_eq!(read_frame(&mut idle).unwrap().unwrap()["data"]["generation"], 0);
+    assert_eq!(
+        read_frame(&mut idle).unwrap().unwrap()["data"]["generation"],
+        0
+    );
 
     let root = old_root.clone();
     let binary = next_generation_binary(base.path());
     let next = new_root.clone();
-    let upgrade =
-        std::thread::spawn(move || request(&root, "upgrade", json!({ "binary": binary, "root": next })));
+    let upgrade = std::thread::spawn(move || {
+        request(&root, "upgrade", json!({ "binary": binary, "root": next }))
+    });
     assert!(
         journal_contains(&old_root, "upgrade requested", Duration::from_secs(30)),
         "{}",
@@ -666,10 +716,14 @@ fn ssh_helper_upgrade_serves_requests_arriving_while_it_waits_and_keeps_every_co
     )
     .unwrap_or_else(|error| panic!("request during the upgrade wait was dropped: {error}"));
     assert_eq!(late["accepted"], true, "{late}");
-    Reader::new(&target).until(&old_root, |text, _| text.replace("MARK''ER", "").contains("MARKER"));
+    Reader::new(&target).until(&old_root, |text, _| {
+        text.replace("MARK''ER", "").contains("MARKER")
+    });
 
     partial.write_all(tail).unwrap();
-    let answered = read_frame(&mut partial).unwrap().expect("half-sent request lost");
+    let answered = read_frame(&mut partial)
+        .unwrap()
+        .expect("half-sent request lost");
     assert_eq!(answered["ok"], true, "{answered}");
     let upgraded = upgrade
         .join()
@@ -694,7 +748,10 @@ fn ssh_helper_upgrade_serves_requests_arriving_while_it_waits_and_keeps_every_co
         .flatten()
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("resume-"))
         .collect();
-    assert!(leftovers.is_empty(), "resume state left behind: {leftovers:?}");
+    assert!(
+        leftovers.is_empty(),
+        "resume state left behind: {leftovers:?}"
+    );
 }
 
 /// The new image fails at the last fallible step of its resume, after its event loop started
@@ -728,7 +785,13 @@ fn ssh_helper_upgrade_whose_new_image_fails_late_hands_every_pty_back() {
         &old_root,
         HOST,
         Instant::now() + Duration::from_secs(30),
-        || helper.exited.try_recv().ok().map(|status| format!("helper exited {status}")),
+        || {
+            helper
+                .exited
+                .try_recv()
+                .ok()
+                .map(|status| format!("helper exited {status}"))
+        },
     );
     assert!(matches!(ready, SpawnWait::Ready), "{}", helper.log());
     let old_root = old_root.canonicalize().unwrap();
@@ -740,8 +803,12 @@ fn ssh_helper_upgrade_whose_new_image_fails_late_hands_every_pty_back() {
         let spawned = spawn(&old_root, shell()).unwrap();
         let target = spawned["target"].clone();
         let mut reader = Reader::new(&target);
-        request(&old_root, "pty.write", json!({ "target": target, "text": "echo be''fore\n" }))
-            .unwrap();
+        request(
+            &old_root,
+            "pty.write",
+            json!({ "target": target, "text": "echo be''fore\n" }),
+        )
+        .unwrap();
         reader.until(&old_root, |text, _| text.contains("before"));
         sessions.push((target, spawned["pid"].clone(), reader));
     }
@@ -764,7 +831,11 @@ fn ssh_helper_upgrade_whose_new_image_fails_late_hands_every_pty_back() {
         helper.log()
     );
     assert!(error.contains("failure injected by test"), "{error}");
-    assert!(helper.exited.try_recv().is_err(), "helper exited\n{}", helper.log());
+    assert!(
+        helper.exited.try_recv().is_err(),
+        "helper exited\n{}",
+        helper.log()
+    );
 
     let after = request(&old_root, "handshake", json!({})).unwrap();
     assert_eq!(after["pid"], helper.pid);
@@ -785,8 +856,12 @@ fn ssh_helper_upgrade_whose_new_image_fails_late_hands_every_pty_back() {
             .unwrap_or_else(|| panic!("session lost: {listed}"));
         assert_eq!(entry["pid"], *pid);
         assert_eq!(entry["exited"], false, "{entry}");
-        request(&old_root, "pty.write", json!({ "target": target, "text": "echo af''ter\n" }))
-            .unwrap();
+        request(
+            &old_root,
+            "pty.write",
+            json!({ "target": target, "text": "echo af''ter\n" }),
+        )
+        .unwrap();
         reader.until(&old_root, |text, _| text.contains("after"));
         request(
             &old_root,
@@ -802,7 +877,10 @@ fn ssh_helper_upgrade_whose_new_image_fails_late_hands_every_pty_back() {
         .flatten()
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("resume-"))
         .collect();
-    assert!(leftovers.is_empty(), "resume state left behind: {leftovers:?}");
+    assert!(
+        leftovers.is_empty(),
+        "resume state left behind: {leftovers:?}"
+    );
 }
 
 /// An agent-state report still being read holds the exec: its connection is not carried across,
@@ -818,7 +896,10 @@ fn ssh_helper_upgrade_waits_for_an_agent_state_report_in_flight() {
     register(dir.path(), project.path());
     let target = spawn(dir.path(), shell()).unwrap()["target"].clone();
     let session = target["backendSessionId"].as_str().unwrap().to_string();
-    let server = runtime.agent_state_server().expect("agent state server").clone();
+    let server = runtime
+        .agent_state_server()
+        .expect("agent state server")
+        .clone();
     let token = runtime.session_token(&session).expect("agent state token");
     let report = |state: &str| {
         format!(

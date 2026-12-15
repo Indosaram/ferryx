@@ -26,7 +26,8 @@ use crate::lanes::state::{set_pane, transition, LaneStatus};
 use crate::supervisor::admission::{
     adopt_work, handle_message, is_ordinary_question, submit_work, ActorContext, AdmittedWork,
     AdoptWork, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork, LEGACY_GOAL_OFF,
-    LEGACY_LANE_LIVE, LEGACY_TERMS_CHANGED, SCOPE_NEEDS_OWNER, SUPERVISOR_GOAL_LIVE, WORKER_CONTRACT,
+    LEGACY_LANE_LIVE, LEGACY_TERMS_CHANGED, SCOPE_NEEDS_OWNER, SUPERVISOR_GOAL_LIVE,
+    WORKER_CONTRACT,
 };
 use crate::supervisor::dispatcher::{
     DispatchResult, Dispatcher, DISPATCH_FAILED, GRANT_REVOKED, OWNER_APPROVAL_REQUIRED,
@@ -162,9 +163,16 @@ fn git(dir: &Path, args: &[&str]) {
 
 /// A legacy lane at [`REPO`] with a goal contract in `mode` and `turn_limit`.
 async fn legacy_lane(pool: &SqlitePool, key: &str, mode: GoalMode, turn_limit: u32) {
-    crate::lanes::state::insert_lane(pool, key, &format!("Legacy {key}"), "lead", REPO, "file marker")
-        .await
-        .unwrap();
+    crate::lanes::state::insert_lane(
+        pool,
+        key,
+        &format!("Legacy {key}"),
+        "lead",
+        REPO,
+        "file marker",
+    )
+    .await
+    .unwrap();
     set_contract(
         pool,
         key,
@@ -200,7 +208,13 @@ fn dispatcher(
     control: Arc<dyn AgentControl>,
     launcher: Arc<dyn TaskLauncher>,
 ) -> Dispatcher {
-    Dispatcher::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), control, launcher, HOST)
+    Dispatcher::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        control,
+        launcher,
+        HOST,
+    )
 }
 
 /// (host, session, request id) of every send the control received.
@@ -275,7 +289,13 @@ async fn legacy_goal_action(pool: &SqlitePool, lane_key: &str, action: &str) -> 
     written.map_err(|error| error.to_string())
 }
 
-type GoalSnapshot = (String, i64, i64, Option<String>, Vec<(String, String, String)>);
+type GoalSnapshot = (
+    String,
+    i64,
+    i64,
+    Option<String>,
+    Vec<(String, String, String)>,
+);
 
 /// Mode, budget, revision, proposal state and requirements of a lane's goal contract.
 async fn lane_goal_snapshot(pool: &SqlitePool, lane_key: &str) -> GoalSnapshot {
@@ -340,7 +360,8 @@ impl PausingLauncher {
     async fn hold(&self) -> crate::error::Result<String> {
         let goal = goal_of(&self.pool, &self.goal_id).await.unwrap().unwrap();
         transition_goal(
-            &self.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &self.pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             &self.goal_id,
             goal.revision,
             RunState::Dispatching,
@@ -468,13 +489,22 @@ impl AgentControl for SignalControl {
 async fn one_request_admits_one_goal_and_starts_one_worker_without_a_drive_call() {
     let pool = owner_pool().await;
     let work = admitted(
-        submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work())
-            .await
-            .unwrap(),
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
     );
     assert!(!work.duplicate);
     assert_eq!(work.run_state, RunState::Ready);
-    assert_eq!(work.mode, GoalMode::Full, "an owner execution request continues on its own");
+    assert_eq!(
+        work.mode,
+        GoalMode::Full,
+        "an owner execution request continues on its own"
+    );
     assert_eq!(
         (work.turn_limit, work.turns_remaining),
         (DEFAULT_TURN_LIMIT, DEFAULT_TURN_LIMIT)
@@ -515,7 +545,10 @@ async fn one_request_admits_one_goal_and_starts_one_worker_without_a_drive_call(
         sends(&control),
         vec![(None, PANE.to_owned(), request_id.clone())]
     );
-    assert_eq!(run_state(&pool, &work.receipt.goal_id).await, RunState::Running);
+    assert_eq!(
+        run_state(&pool, &work.receipt.goal_id).await,
+        RunState::Running
+    );
     let binding = execution_binding_of(&pool, &work.receipt.goal_id)
         .await
         .unwrap()
@@ -534,30 +567,63 @@ async fn one_request_admits_one_goal_and_starts_one_worker_without_a_drive_call(
             .await
             .unwrap();
     assert_eq!(status, "working");
-    assert_eq!(pane, None, "the pane is bound through the execution binding only");
+    assert_eq!(
+        pane, None,
+        "the pane is bound through the execution binding only"
+    );
     let turns = crate::goals::turns::turns_of(&pool, &work.receipt.lane_key)
         .await
         .unwrap();
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].origin, TurnOrigin::SubmittedRequest);
 
-    assert!(dispatcher.drain().await.is_empty(), "nothing is left to send");
+    assert!(
+        dispatcher.drain().await.is_empty(),
+        "nothing is left to send"
+    );
     assert_eq!(sends(&control).len(), 1);
 }
 
 #[tokio::test]
 async fn a_replayed_source_message_returns_the_same_receipt_and_starts_no_second_worker() {
     let pool = owner_pool().await;
-    let first = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let first = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let control = Arc::new(RecordingControl::observing());
     let launcher = Arc::new(FixedLauncher::new(PANE));
     let dispatcher = dispatcher(&pool, control.clone(), launcher.clone());
 
-    let before = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let before = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     assert!(before.duplicate);
     assert_eq!(before.receipt, first.receipt);
     assert_eq!(dispatcher.drain().await.len(), 1);
-    let after = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let after = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     assert!(after.duplicate);
     assert_eq!(after.receipt, first.receipt);
     assert_eq!(after.run_state, RunState::Running);
@@ -569,41 +635,92 @@ async fn a_replayed_source_message_returns_the_same_receipt_and_starts_no_second
         launcher.launched.lock().unwrap().is_empty(),
         "the worker pane is an agent session, not a shell"
     );
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_dispatches").await, 1);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        1
+    );
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_dispatches").await,
+        1
+    );
 }
 
 #[tokio::test]
 async fn a_changed_body_for_the_same_source_is_a_conflict_and_starts_nothing() {
     let pool = owner_pool().await;
-    admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let control = Arc::new(RecordingControl::observing());
     let dispatcher = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
     assert_eq!(dispatcher.drain().await.len(), 1);
 
     let edited = actor("m-1", "Create result.txt containing DONE instead.");
-    let error = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &edited, &work()).await.unwrap_err();
+    let error = submit_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &edited,
+        &work(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "REQUEST_CONFLICT", "{error}");
     assert!(dispatcher.drain().await.is_empty());
     assert_eq!(sends(&control).len(), 1);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_dispatches").await, 1);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        1
+    );
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_dispatches").await,
+        1
+    );
 }
 
 #[tokio::test]
 async fn a_replay_returns_the_admitted_goal_even_after_a_second_project_appears() {
     let pool = owner_pool().await;
-    let first = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
-    let identity = identity_of(&pool, OWNER).await.unwrap().unwrap();
-    let other = create_project(&pool, &identity.supervisor_id, "mhc", "github.com/example/mhc")
+    let first = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
         .await
-        .unwrap();
+        .unwrap(),
+    );
+    let identity = identity_of(&pool, OWNER).await.unwrap().unwrap();
+    let other = create_project(
+        &pool,
+        &identity.supervisor_id,
+        "mhc",
+        "github.com/example/mhc",
+    )
+    .await
+    .unwrap();
     bind_project_host(&pool, &other.project_id, HOST, "/home/owner/code/mhc/.git")
         .await
         .unwrap();
 
     // The dedupe row answers before the scope is resolved again.
-    let replay = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let replay = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     assert!(replay.duplicate);
     assert_eq!(replay.receipt, first.receipt);
     assert_eq!(
@@ -612,17 +729,40 @@ async fn a_replay_returns_the_admitted_goal_even_after_a_second_project_appears(
         "a replay reports the persisted grant"
     );
     let edited = actor("m-1", "Create result.txt containing DONE instead.");
-    let error = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &edited, &work()).await.unwrap_err();
+    let error = submit_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &edited,
+        &work(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "REQUEST_CONFLICT", "{error}");
     // A new message is resolved afresh and now needs the owner's pick.
-    let outcome = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-2", BODY), &work()).await.unwrap();
+    let outcome = submit_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-2", BODY),
+        &work(),
+    )
+    .await
+    .unwrap();
     assert!(
         matches!(outcome, SubmitOutcome::NeedsChoice { ref missing, .. } if missing == "project"),
         "{outcome:?}"
     );
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_requests").await, 1);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_dispatches").await, 1);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        1
+    );
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_requests").await,
+        1
+    );
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_dispatches").await,
+        1
+    );
 }
 
 #[tokio::test]
@@ -633,7 +773,16 @@ async fn a_read_only_request_is_granted_no_write_operation() {
     asked.instruction = "Find out why CI is red and report the cause.".into();
     asked.operations = Vec::new();
     let body = "Investigate why CI is red. Do not change any files.";
-    let read_only = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-ci", body), &asked).await.unwrap());
+    let read_only = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-ci", body),
+            &asked,
+        )
+        .await
+        .unwrap(),
+    );
     assert_eq!(read_only.run_state, RunState::Ready);
     assert!(read_only.grant.is_empty(), "{:?}", read_only.grant);
     let (instruction, stored): (String, String) = sqlx::query_as(
@@ -655,9 +804,14 @@ async fn a_read_only_request_is_granted_no_write_operation() {
     let mut tests_only = work();
     tests_only.operations = vec![OperationClass::Test];
     let tested = admitted(
-        submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-test", "Run the test suite and report."), &tests_only)
-            .await
-            .unwrap(),
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-test", "Run the test suite and report."),
+            &tests_only,
+        )
+        .await
+        .unwrap(),
     );
     assert_eq!(tested.grant, vec![OperationClass::Test]);
     let instruction: String =
@@ -674,16 +828,32 @@ async fn a_read_only_request_is_granted_no_write_operation() {
 #[tokio::test]
 async fn the_first_instruction_carries_the_worker_contract_once() {
     let pool = owner_pool().await;
-    let admitted = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-contract", BODY), &work()).await.unwrap());
+    let admitted = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-contract", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let instruction: String =
         sqlx::query_scalar("SELECT instruction FROM supervisor_dispatches WHERE request_id = ?")
             .bind(&admitted.receipt.dispatch_request_id)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(instruction.matches(WORKER_CONTRACT).count(), 1, "{instruction}");
+    assert_eq!(
+        instruction.matches(WORKER_CONTRACT).count(),
+        1,
+        "{instruction}"
+    );
     assert_eq!(instruction.matches("lane_ask").count(), 1, "{instruction}");
-    assert!(!instruction.contains("BLOCKED:"), "a screen question is never read: {instruction}");
+    assert!(
+        !instruction.contains("BLOCKED:"),
+        "a screen question is never read: {instruction}"
+    );
     let done_when = instruction.find("Done when:").expect("a Done when list");
     let contract = instruction.find(WORKER_CONTRACT).unwrap();
     assert!(done_when < contract, "{instruction}");
@@ -709,22 +879,48 @@ async fn two_goals_on_one_project_start_in_their_own_worktrees_not_the_checkout(
     let checkout = root.to_string_lossy().into_owned();
     let pool = crate::storage::memory().await.unwrap();
     let identity = ensure_identity(&pool, OWNER).await.unwrap();
-    let project = create_project(&pool, &identity.supervisor_id, "app", "github.com/example/app")
+    let project = create_project(
+        &pool,
+        &identity.supervisor_id,
+        "app",
+        "github.com/example/app",
+    )
+    .await
+    .unwrap();
+    bind_project_host(
+        &pool,
+        &project.project_id,
+        HOST,
+        &format!("{checkout}/.git"),
+    )
+    .await
+    .unwrap();
+    let first = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
         .await
-        .unwrap();
-    bind_project_host(&pool, &project.project_id, HOST, &format!("{checkout}/.git"))
-        .await
-        .unwrap();
-    let first = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+        .unwrap(),
+    );
     let second = admitted(
-        submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-2", "Create notes.txt containing DONE."), &work())
-            .await
-            .unwrap(),
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-2", "Create notes.txt containing DONE."),
+            &work(),
+        )
+        .await
+        .unwrap(),
     );
 
     let control = Arc::new(RecordingControl::observing());
     let launcher = Arc::new(SequenceLauncher::default());
-    let results = dispatcher(&pool, control.clone(), launcher.clone()).drain().await;
+    let results = dispatcher(&pool, control.clone(), launcher.clone())
+        .drain()
+        .await;
     assert_eq!(results.len(), 2, "{results:?}");
     assert!(
         results.iter().all(|result| matches!(
@@ -749,8 +945,14 @@ async fn two_goals_on_one_project_start_in_their_own_worktrees_not_the_checkout(
     expected.sort();
     let mut launched = launcher.cwds.lock().unwrap().clone();
     launched.sort();
-    assert_eq!(launched, expected, "each goal starts in its own task-owned worktree");
-    assert!(!launched.contains(&checkout), "no worker starts in the owner's checkout");
+    assert_eq!(
+        launched, expected,
+        "each goal starts in its own task-owned worktree"
+    );
+    assert!(
+        !launched.contains(&checkout),
+        "no worker starts in the owner's checkout"
+    );
     for goal in [&first, &second] {
         let cwd: String = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
             .bind(&goal.receipt.lane_key)
@@ -769,7 +971,16 @@ async fn two_goals_on_one_project_start_in_their_own_worktrees_not_the_checkout(
 #[tokio::test]
 async fn a_store_error_after_the_claim_releases_it_and_sends_nothing() {
     let pool = owner_pool().await;
-    let work = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let work = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let control = Arc::new(RecordingControl::observing());
     let launcher = Arc::new(BreakingLauncher { pool: pool.clone() });
     let results = dispatcher(&pool, control.clone(), launcher).drain().await;
@@ -787,30 +998,62 @@ async fn a_store_error_after_the_claim_releases_it_and_sends_nothing() {
         "released",
         "no claim is left behind"
     );
-    assert_eq!(run_state(&pool, &work.receipt.goal_id).await, RunState::Degraded);
+    assert_eq!(
+        run_state(&pool, &work.receipt.goal_id).await,
+        RunState::Degraded
+    );
 }
 
 #[tokio::test]
 async fn an_ordinary_question_creates_no_goal() {
     let pool = owner_pool().await;
     let question = actor("m-q", "What can you do?");
-    let outcome = handle_message(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &question, None, false).await.unwrap();
-    assert!(matches!(outcome, SubmitOutcome::Conversational { .. }), "{outcome:?}");
+    let outcome = handle_message(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &question,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome, SubmitOutcome::Conversational { .. }),
+        "{outcome:?}"
+    );
     // A model that calls submit_work on a question still launches nothing.
-    let outcome = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &question, &work()).await.unwrap();
-    assert!(matches!(outcome, SubmitOutcome::Conversational { .. }), "{outcome:?}");
+    let outcome = submit_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &question,
+        &work(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome, SubmitOutcome::Conversational { .. }),
+        "{outcome:?}"
+    );
     assert!(is_ordinary_question("What can you do?"));
     assert!(!is_ordinary_question("Can you fix the build?"));
     assert!(!is_ordinary_question("Why is CI red? Fix it?"));
 
     let control = Arc::new(RecordingControl::observing());
-    assert!(dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)))
-        .drain()
-        .await
-        .is_empty());
+    assert!(
+        dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)))
+            .drain()
+            .await
+            .is_empty()
+    );
     assert!(control.ops().is_empty());
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 0);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_requests").await, 0);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        0
+    );
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_requests").await,
+        0
+    );
 }
 
 #[tokio::test]
@@ -819,9 +1062,14 @@ async fn a_scope_beyond_the_grant_waits_for_the_owner_and_dispatches_nothing() {
     let mut asked = work();
     asked.operations = vec![OperationClass::Publish];
     asked.turn_limit = Some(500);
-    let outcome = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-pub", "Fix the docs and publish them."), &asked)
-        .await
-        .unwrap();
+    let outcome = submit_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-pub", "Fix the docs and publish them."),
+        &asked,
+    )
+    .await
+    .unwrap();
     let held = match outcome {
         SubmitOutcome::AwaitingOwner(held) => *held,
         other => panic!("expected awaiting_owner, got {other:?}"),
@@ -829,21 +1077,39 @@ async fn a_scope_beyond_the_grant_waits_for_the_owner_and_dispatches_nothing() {
     assert_eq!(held.run_state, RunState::AwaitingOwner);
     assert_eq!(held.mode, GoalMode::Supervised);
     assert_eq!(held.revision, 2, "the hold supersedes the admitted intent");
-    assert_eq!(held.turn_limit, DEFAULT_TURN_LIMIT, "a model cannot raise the budget");
+    assert_eq!(
+        held.turn_limit, DEFAULT_TURN_LIMIT,
+        "a model cannot raise the budget"
+    );
     assert!(
-        held.state_detail.as_deref().unwrap_or("").starts_with(SCOPE_NEEDS_OWNER),
+        held.state_detail
+            .as_deref()
+            .unwrap_or("")
+            .starts_with(SCOPE_NEEDS_OWNER),
         "the specific hold reason is committed with the goal: {:?}",
         held.state_detail
     );
-    assert!(held.state_detail.as_deref().unwrap_or("").contains("publish"));
+    assert!(held
+        .state_detail
+        .as_deref()
+        .unwrap_or("")
+        .contains("publish"));
     assert!(held.acknowledgment.contains("Nothing has been sent"));
 
     let mut outside = work();
     outside.cwd = Some("/etc".into());
-    let outcome = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-etc", "Tidy up the config."), &outside)
-        .await
-        .unwrap();
-    assert!(matches!(outcome, SubmitOutcome::AwaitingOwner(_)), "{outcome:?}");
+    let outcome = submit_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-etc", "Tidy up the config."),
+        &outside,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome, SubmitOutcome::AwaitingOwner(_)),
+        "{outcome:?}"
+    );
 
     let control = Arc::new(RecordingControl::observing());
     let launcher = Arc::new(FixedLauncher::new(PANE));
@@ -851,38 +1117,72 @@ async fn a_scope_beyond_the_grant_waits_for_the_owner_and_dispatches_nothing() {
     assert!(dispatcher.drain().await.is_empty());
     assert!(control.ops().is_empty());
     assert!(launcher.launched.lock().unwrap().is_empty());
-    assert_eq!(dispatch_state(&pool, &held.receipt.dispatch_request_id).await, "superseded");
+    assert_eq!(
+        dispatch_state(&pool, &held.receipt.dispatch_request_id).await,
+        "superseded"
+    );
 
     // Only the owner's explicit choice widens a grant.
     let mut chosen = actor("m-pub-2", "Fix the docs and publish them to the site.");
     chosen.choices.operations = vec![OperationClass::Publish];
-    let granted = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &chosen, &asked).await.unwrap());
+    let granted = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &chosen,
+            &asked,
+        )
+        .await
+        .unwrap(),
+    );
     assert_eq!(granted.run_state, RunState::Ready);
     assert!(granted.grant.contains(&OperationClass::Publish));
 
     // With two projects and no channel or choice naming one, the owner picks first.
     let identity = identity_of(&pool, OWNER).await.unwrap().unwrap();
-    let other = create_project(&pool, &identity.supervisor_id, "mhc", "github.com/example/mhc")
-        .await
-        .unwrap();
+    let other = create_project(
+        &pool,
+        &identity.supervisor_id,
+        "mhc",
+        "github.com/example/mhc",
+    )
+    .await
+    .unwrap();
     bind_project_host(&pool, &other.project_id, HOST, "/home/owner/code/mhc/.git")
         .await
         .unwrap();
     let goals = count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await;
-    let outcome = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-which", "Run the tests and fix failures."), &work())
-        .await
-        .unwrap();
+    let outcome = submit_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-which", "Run the tests and fix failures."),
+        &work(),
+    )
+    .await
+    .unwrap();
     assert!(
         matches!(outcome, SubmitOutcome::NeedsChoice { ref missing, .. } if missing == "project"),
         "{outcome:?}"
     );
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, goals);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        goals
+    );
 }
 
 #[tokio::test]
 async fn an_owner_pause_between_claim_and_transmit_sends_nothing() {
     let pool = owner_pool().await;
-    let work = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let work = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let control = Arc::new(RecordingControl::observing());
     let launcher = Arc::new(PausingLauncher {
         pool: pool.clone(),
@@ -894,12 +1194,18 @@ async fn an_owner_pause_between_claim_and_transmit_sends_nothing() {
         matches!(&results[0], DispatchResult::Released { code, .. } if code == "SUPERSEDED"),
         "{results:?}"
     );
-    assert!(sends(&control).is_empty(), "a paused goal is never transmitted to");
+    assert!(
+        sends(&control).is_empty(),
+        "a paused goal is never transmitted to"
+    );
     assert_eq!(
         dispatch_state(&pool, &work.receipt.dispatch_request_id).await,
         "released"
     );
-    assert_eq!(run_state(&pool, &work.receipt.goal_id).await, RunState::Paused);
+    assert_eq!(
+        run_state(&pool, &work.receipt.goal_id).await,
+        RunState::Paused
+    );
     let again = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
     assert!(again.drain().await.is_empty());
     assert!(sends(&control).is_empty());
@@ -908,7 +1214,16 @@ async fn an_owner_pause_between_claim_and_transmit_sends_nothing() {
 #[tokio::test]
 async fn a_committed_ready_intent_is_drained_exactly_once_across_dispatchers() {
     let pool = owner_pool().await;
-    let work = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let work = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let control = Arc::new(RecordingControl::observing());
     let launcher = Arc::new(FixedLauncher::new(PANE));
     let first = dispatcher(&pool, control.clone(), launcher.clone());
@@ -922,7 +1237,11 @@ async fn a_committed_ready_intent_is_drained_exactly_once_across_dispatchers() {
     assert_eq!(transmitted, 1, "{one:?} {two:?}");
     assert_eq!(
         sends(&control),
-        vec![(None, PANE.to_owned(), work.receipt.dispatch_request_id.clone())]
+        vec![(
+            None,
+            PANE.to_owned(),
+            work.receipt.dispatch_request_id.clone()
+        )]
     );
     assert_eq!(launcher.agents.lock().unwrap().len(), 1);
     assert!(first.drain().await.is_empty());
@@ -932,10 +1251,21 @@ async fn a_committed_ready_intent_is_drained_exactly_once_across_dispatchers() {
 #[tokio::test]
 async fn a_pty_dispatch_launches_an_agent_pane_not_a_shell() {
     let pool = owner_pool().await;
-    let work = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let work = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let control = Arc::new(RecordingControl::observing());
     let launcher = Arc::new(FixedLauncher::new(PANE));
-    let results = dispatcher(&pool, control.clone(), launcher.clone()).drain().await;
+    let results = dispatcher(&pool, control.clone(), launcher.clone())
+        .drain()
+        .await;
     assert_eq!(
         results,
         vec![DispatchResult::Transmitted {
@@ -967,13 +1297,24 @@ async fn a_pty_dispatch_launches_an_agent_pane_not_a_shell() {
 #[tokio::test]
 async fn a_lane_with_no_installed_agent_is_held_and_types_nothing() {
     let pool = owner_pool().await;
-    let work = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let work = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let control = Arc::new(RecordingControl::observing());
     let launcher = Arc::new(FixedLauncher::without_agent(
         PANE,
         format!("{AGENT_LAUNCH_UNAVAILABLE}: no coding agent is installed"),
     ));
-    let results = dispatcher(&pool, control.clone(), launcher.clone()).drain().await;
+    let results = dispatcher(&pool, control.clone(), launcher.clone())
+        .drain()
+        .await;
     assert!(
         matches!(
             &results[..],
@@ -988,7 +1329,10 @@ async fn a_lane_with_no_installed_agent_is_held_and_types_nothing() {
     );
     assert!(launcher.agents.lock().unwrap().is_empty());
     assert!(launcher.launched.lock().unwrap().is_empty());
-    assert_eq!(run_state(&pool, &work.receipt.goal_id).await, RunState::Degraded);
+    assert_eq!(
+        run_state(&pool, &work.receipt.goal_id).await,
+        RunState::Degraded
+    );
     let binding = execution_binding_of(&pool, &work.receipt.goal_id)
         .await
         .unwrap()
@@ -1021,10 +1365,22 @@ impl AgentControl for RefusingWithReason {
 #[tokio::test]
 async fn a_refusal_hold_names_the_target_reason() {
     let pool = owner_pool().await;
-    admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let refusing = dispatcher(
         &pool,
-        Arc::new(RefusingWithReason("INVALID_REQUEST", "blocked prompt: trust dialog")),
+        Arc::new(RefusingWithReason(
+            "INVALID_REQUEST",
+            "blocked prompt: trust dialog",
+        )),
         Arc::new(FixedLauncher::new(PANE)),
     );
     let results = refusing.drain().await;
@@ -1120,10 +1476,23 @@ async fn state_detail(pool: &SqlitePool, goal_id: &str) -> String {
 async fn a_busy_pane_refusal_is_resent_with_a_new_request_only_after_the_delay() {
     assert_eq!(REFUSED_RETRY_DELAY, Duration::from_secs(90));
     let pool = owner_pool().await;
-    let work = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let work = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let goal_id = work.receipt.goal_id.clone();
     let first = work.receipt.dispatch_request_id.clone();
-    let refusing = dispatcher(&pool, Arc::new(RefusingControl), Arc::new(FixedLauncher::new(PANE)));
+    let refusing = dispatcher(
+        &pool,
+        Arc::new(RefusingControl),
+        Arc::new(FixedLauncher::new(PANE)),
+    );
     let results = refusing.drain().await;
     assert!(
         matches!(
@@ -1138,17 +1507,29 @@ async fn a_busy_pane_refusal_is_resent_with_a_new_request_only_after_the_delay()
     assert_eq!(dispatch_state(&pool, &first).await, "released");
     assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
     assert!(
-        state_detail(&pool, &goal_id).await.starts_with("SEND_REFUSED_RETRY 1/5: CONTROL_CONFLICT"),
+        state_detail(&pool, &goal_id)
+            .await
+            .starts_with("SEND_REFUSED_RETRY 1/5: CONTROL_CONFLICT"),
         "{}",
         state_detail(&pool, &goal_id).await
     );
     let resend = dispatches_in(&pool, &goal_id, "ready").await;
-    assert_eq!(resend.len(), 1, "one new intent carries the same instruction");
-    assert_ne!(resend[0], first, "the resend is a new request, never the refused one");
+    assert_eq!(
+        resend.len(),
+        1,
+        "one new intent carries the same instruction"
+    );
+    assert_ne!(
+        resend[0], first,
+        "the resend is a new request, never the refused one"
+    );
     let revision = goal_of(&pool, &goal_id).await.unwrap().unwrap().revision;
     let (at, refusals, not_before) = refused_record(&pool, &goal_id).await.unwrap();
     assert_eq!((at, refusals), (revision, 1));
-    assert!(not_before > chrono::Utc::now().timestamp_millis() + 60_000, "{not_before}");
+    assert!(
+        not_before > chrono::Utc::now().timestamp_millis() + 60_000,
+        "{not_before}"
+    );
 
     // Inside the delay nothing is claimed, launched or typed.
     let control = Arc::new(RecordingControl::observing());
@@ -1186,9 +1567,22 @@ async fn a_busy_pane_refusal_is_resent_with_a_new_request_only_after_the_delay()
 async fn busy_pane_refusals_past_the_limit_hold_the_goal_for_the_owner() {
     assert_eq!(REFUSED_RETRY_LIMIT, 5);
     let pool = owner_pool().await;
-    let work = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let work = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let goal_id = work.receipt.goal_id.clone();
-    let refusing = dispatcher(&pool, Arc::new(RefusingControl), Arc::new(FixedLauncher::new(PANE)));
+    let refusing = dispatcher(
+        &pool,
+        Arc::new(RefusingControl),
+        Arc::new(FixedLauncher::new(PANE)),
+    );
     for attempt in 1..=REFUSED_RETRY_LIMIT {
         if attempt > 1 {
             expire_refused_delay(&pool, &goal_id).await;
@@ -1222,17 +1616,32 @@ async fn busy_pane_refusals_past_the_limit_hold_the_goal_for_the_owner() {
         6,
         "every refused claim was given back"
     );
-    assert!(dispatches_in(&pool, &goal_id, "ready").await.is_empty(), "nothing is resent on its own");
+    assert!(
+        dispatches_in(&pool, &goal_id, "ready").await.is_empty(),
+        "nothing is resent on its own"
+    );
     let control = Arc::new(RecordingControl::observing());
     let again = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
     assert!(again.drain().await.is_empty());
-    assert!(sends(&control).is_empty(), "the owner decides whether to send it again");
+    assert!(
+        sends(&control).is_empty(),
+        "the owner decides whether to send it again"
+    );
 }
 
 #[tokio::test]
 async fn another_refusal_code_is_held_for_the_owner_and_never_resent() {
     let pool = owner_pool().await;
-    let work = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let work = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let refusing = dispatcher(
         &pool,
         Arc::new(RefusingWith("INVALID_REQUEST")),
@@ -1257,18 +1666,33 @@ async fn another_refusal_code_is_held_for_the_owner_and_never_resent() {
     .await
     .unwrap();
     assert_eq!((state.as_str(), code.as_deref()), ("released", None));
-    assert_eq!(run_state(&pool, &work.receipt.goal_id).await, RunState::AwaitingOwner);
+    assert_eq!(
+        run_state(&pool, &work.receipt.goal_id).await,
+        RunState::AwaitingOwner
+    );
     assert_eq!(refused_record(&pool, &work.receipt.goal_id).await, None);
     let control = Arc::new(RecordingControl::observing());
     let again = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
     assert!(again.drain().await.is_empty());
-    assert!(sends(&control).is_empty(), "a refused dispatch waits for the owner's resolution");
+    assert!(
+        sends(&control).is_empty(),
+        "a refused dispatch waits for the owner's resolution"
+    );
 }
 
 #[tokio::test]
 async fn a_refusal_of_a_request_the_owner_revoked_is_not_resent() {
     let pool = owner_pool().await;
-    let work = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let work = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let goal_id = work.receipt.goal_id.clone();
     let revoked = dispatcher(
         &pool,
@@ -1285,8 +1709,15 @@ async fn a_refusal_of_a_request_the_owner_revoked_is_not_resent() {
         )),
         "{results:?}"
     );
-    assert_eq!(dispatch_state(&pool, &work.receipt.dispatch_request_id).await, "released");
-    assert_ne!(run_state(&pool, &goal_id).await, RunState::Ready, "held, not requeued");
+    assert_eq!(
+        dispatch_state(&pool, &work.receipt.dispatch_request_id).await,
+        "released"
+    );
+    assert_ne!(
+        run_state(&pool, &goal_id).await,
+        RunState::Ready,
+        "held, not requeued"
+    );
     assert!(dispatches_in(&pool, &goal_id, "ready").await.is_empty());
     assert_eq!(refused_record(&pool, &goal_id).await, None);
 }
@@ -1295,12 +1726,22 @@ async fn a_refusal_of_a_request_the_owner_revoked_is_not_resent() {
 async fn the_dispatcher_drains_at_start_and_subscribes_before_the_next_trigger() {
     let pool = owner_pool().await;
     // Committed before any dispatcher exists: the startup drain must pick it up.
-    let early = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-early", BODY), &work()).await.unwrap());
+    let early = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-early", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
     let wake = Arc::new(Notify::new());
     let dispatcher = Dispatcher::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         Arc::new(SignalControl { sent: sent_tx }),
         Arc::new(SequenceLauncher::default()),
         HOST,
@@ -1310,31 +1751,70 @@ async fn the_dispatcher_drains_at_start_and_subscribes_before_the_next_trigger()
     .with_drain_probe(probe_tx);
     let task = tokio::spawn(dispatcher.run(Arc::clone(&wake)));
 
-    let sent = timeout(DEADLINE, sent_rx.recv()).await.expect("startup drain");
-    assert_eq!(sent.as_deref(), Some(early.receipt.dispatch_request_id.as_str()));
-    assert_eq!(timeout(DEADLINE, probe_rx.recv()).await.expect("probe"), Some(1));
+    let sent = timeout(DEADLINE, sent_rx.recv())
+        .await
+        .expect("startup drain");
+    assert_eq!(
+        sent.as_deref(),
+        Some(early.receipt.dispatch_request_id.as_str())
+    );
+    assert_eq!(
+        timeout(DEADLINE, probe_rx.recv()).await.expect("probe"),
+        Some(1)
+    );
 
     // The loop enabled its wake subscription before that drain, so this trigger is kept
     // whether or not the loop is already waiting.
     let late = admitted(
-        submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-late", "Create notes.txt containing DONE."), &work())
-            .await
-            .unwrap(),
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-late", "Create notes.txt containing DONE."),
+            &work(),
+        )
+        .await
+        .unwrap(),
     );
     wake.notify_one();
-    let sent = timeout(DEADLINE, sent_rx.recv()).await.expect("woken drain");
-    assert_eq!(sent.as_deref(), Some(late.receipt.dispatch_request_id.as_str()));
-    assert_eq!(timeout(DEADLINE, probe_rx.recv()).await.expect("probe"), Some(1));
+    let sent = timeout(DEADLINE, sent_rx.recv())
+        .await
+        .expect("woken drain");
+    assert_eq!(
+        sent.as_deref(),
+        Some(late.receipt.dispatch_request_id.as_str())
+    );
+    assert_eq!(
+        timeout(DEADLINE, probe_rx.recv()).await.expect("probe"),
+        Some(1)
+    );
     task.abort();
-    assert!(sent_rx.try_recv().is_err(), "each intent was sent exactly once");
-    assert_eq!(run_state(&pool, &early.receipt.goal_id).await, RunState::Running);
-    assert_eq!(run_state(&pool, &late.receipt.goal_id).await, RunState::Running);
+    assert!(
+        sent_rx.try_recv().is_err(),
+        "each intent was sent exactly once"
+    );
+    assert_eq!(
+        run_state(&pool, &early.receipt.goal_id).await,
+        RunState::Running
+    );
+    assert_eq!(
+        run_state(&pool, &late.receipt.goal_id).await,
+        RunState::Running
+    );
 }
 
 #[tokio::test]
 async fn a_claim_left_by_a_stopped_dispatcher_is_held_uncertain_and_never_resent() {
     let pool = owner_pool().await;
-    let work = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let work = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let binding = execution_binding_of(&pool, &work.receipt.goal_id)
         .await
         .unwrap()
@@ -1342,7 +1822,8 @@ async fn a_claim_left_by_a_stopped_dispatcher_is_held_uncertain_and_never_resent
     // A previous dispatcher claimed the intent and stopped before any receipt; whether its
     // bytes left cannot be known.
     claim_dispatch(
-        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         &work.receipt.dispatch_request_id,
         work.revision,
         binding.generation,
@@ -1352,7 +1833,8 @@ async fn a_claim_left_by_a_stopped_dispatcher_is_held_uncertain_and_never_resent
     let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
     let restarted = Dispatcher::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         Arc::new(SignalControl { sent: sent_tx }),
         Arc::new(SequenceLauncher::default()),
         HOST,
@@ -1361,12 +1843,24 @@ async fn a_claim_left_by_a_stopped_dispatcher_is_held_uncertain_and_never_resent
     .with_drain_probe(probe_tx);
     let task = tokio::spawn(restarted.run(Arc::new(Notify::new())));
     // The startup drain runs after reconciliation and finds nothing it may send.
-    assert_eq!(timeout(DEADLINE, probe_rx.recv()).await.expect("probe"), Some(0));
+    assert_eq!(
+        timeout(DEADLINE, probe_rx.recv()).await.expect("probe"),
+        Some(0)
+    );
     task.abort();
-    assert!(sent_rx.try_recv().is_err(), "the unconfirmed claim is not resent");
-    let goal = goal_of(&pool, &work.receipt.goal_id).await.unwrap().unwrap();
+    assert!(
+        sent_rx.try_recv().is_err(),
+        "the unconfirmed claim is not resent"
+    );
+    let goal = goal_of(&pool, &work.receipt.goal_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(goal.run_state, RunState::DeliveryUncertain);
-    assert_eq!(goal.state_detail.as_deref(), Some(CLAIM_UNCONFIRMED_AT_RESTART));
+    assert_eq!(
+        goal.state_detail.as_deref(),
+        Some(CLAIM_UNCONFIRMED_AT_RESTART)
+    );
     let (state, code): (String, Option<String>) = sqlx::query_as(
         "SELECT state, uncertain_code FROM supervisor_dispatches WHERE request_id = ?",
     )
@@ -1389,7 +1883,14 @@ async fn a_stranger_cannot_submit_or_adopt_and_model_arguments_cannot_name_an_ac
     let pool = owner_pool().await;
     let mut stranger = actor("m-x", BODY);
     stranger.principal = STRANGER.into();
-    let error = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &stranger, &work()).await.unwrap_err();
+    let error = submit_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &stranger,
+        &work(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "UNAUTHORIZED");
     let adopt = AdoptWork {
         lane_key: "ledger".into(),
@@ -1397,13 +1898,23 @@ async fn a_stranger_cannot_submit_or_adopt_and_model_arguments_cannot_name_an_ac
         host_id: None,
         requirements: Vec::new(),
     };
-    let error = adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &stranger, &adopt).await.unwrap_err();
+    let error = adopt_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &stranger,
+        &adopt,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "UNAUTHORIZED");
     let injected = serde_json::from_value::<SubmitWork>(json!({
         "title": "t", "instruction": "i", "requirements": [], "principal": OWNER
     }));
     assert!(injected.is_err(), "unknown model fields are refused");
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 0);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        0
+    );
 }
 
 #[tokio::test]
@@ -1416,9 +1927,21 @@ async fn adopting_a_legacy_lane_keeps_its_terms_and_happens_once() {
         .unwrap();
     let adopt = adopt_of("ledger");
     // A supervised legacy goal is never widened: it waits for the owner with what it had left.
-    let first = awaiting(adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-adopt", "adopt ledger"), &adopt).await.unwrap());
+    let first = awaiting(
+        adopt_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-adopt", "adopt ledger"),
+            &adopt,
+        )
+        .await
+        .unwrap(),
+    );
     assert_eq!(first.mode, GoalMode::Supervised);
-    assert_eq!(first.turn_limit, 2, "the legacy budget left, not a fresh one");
+    assert_eq!(
+        first.turn_limit, 2,
+        "the legacy budget left, not a fresh one"
+    );
     assert!(
         first
             .state_detail
@@ -1430,7 +1953,16 @@ async fn adopting_a_legacy_lane_keeps_its_terms_and_happens_once() {
     );
     let mut desktop = actor("d-adopt", "adopt ledger");
     desktop.source_adapter = ChannelProvider::Desktop;
-    let again = awaiting(adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &desktop, &adopt).await.unwrap());
+    let again = awaiting(
+        adopt_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &desktop,
+            &adopt,
+        )
+        .await
+        .unwrap(),
+    );
     assert!(again.duplicate);
     assert_eq!(again.receipt, first.receipt);
     let contract = contract_of(&pool, &first.receipt.lane_key)
@@ -1443,14 +1975,22 @@ async fn adopting_a_legacy_lane_keeps_its_terms_and_happens_once() {
         lane_key: first.receipt.lane_key.clone(),
         ..adopt
     };
-    let error = adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-adopt-2", "adopt it"), &refused)
-        .await
-        .unwrap_err();
+    let error = adopt_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-adopt-2", "adopt it"),
+        &refused,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "INVALID_REQUEST");
 
     let control = Arc::new(RecordingControl::observing());
     let dispatcher = dispatcher(&pool, control.clone(), Arc::new(FixedLauncher::new(PANE)));
-    assert!(dispatcher.drain().await.is_empty(), "a held adoption is not dispatched");
+    assert!(
+        dispatcher.drain().await.is_empty(),
+        "a held adoption is not dispatched"
+    );
     assert!(sends(&control).is_empty());
     let legacy_pane: Option<String> =
         sqlx::query_scalar("SELECT omo_thread_id FROM lanes WHERE key = 'ledger'")
@@ -1462,34 +2002,56 @@ async fn adopting_a_legacy_lane_keeps_its_terms_and_happens_once() {
     // A full legacy goal stays full, with at most the default budget, and starts once.
     legacy_lane(&pool, "nightly", GoalMode::Full, 50).await;
     let full = admitted(
-        adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-nightly", "adopt nightly"), &adopt_of("nightly"))
-            .await
-            .unwrap(),
+        adopt_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-nightly", "adopt nightly"),
+            &adopt_of("nightly"),
+        )
+        .await
+        .unwrap(),
     );
     assert_eq!(full.mode, GoalMode::Full);
     assert_eq!(full.turn_limit, DEFAULT_TURN_LIMIT);
     assert_eq!(dispatcher.drain().await.len(), 1);
     assert_eq!(
         sends(&control),
-        vec![(None, PANE.to_owned(), full.receipt.dispatch_request_id.clone())]
+        vec![(
+            None,
+            PANE.to_owned(),
+            full.receipt.dispatch_request_id.clone()
+        )]
     );
 
     // An off legacy goal and a lane the legacy path still drives are refused.
     legacy_lane(&pool, "dormant", GoalMode::Off, 5).await;
-    let error = adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-dormant", "adopt dormant"), &adopt_of("dormant"))
-        .await
-        .unwrap_err();
+    let error = adopt_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-dormant", "adopt dormant"),
+        &adopt_of("dormant"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), LEGACY_GOAL_OFF, "{error}");
     legacy_lane(&pool, "busy", GoalMode::Full, 5).await;
     set_pane(&pool, "busy", "pane-legacy").await.unwrap();
     transition(&pool, "busy", LaneStatus::Working, Some("launched"))
         .await
         .unwrap();
-    let error = adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-busy", "adopt busy"), &adopt_of("busy"))
-        .await
-        .unwrap_err();
+    let error = adopt_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-busy", "adopt busy"),
+        &adopt_of("busy"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), LEGACY_LANE_LIVE, "{error}");
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 2);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        2
+    );
     assert!(dispatcher.drain().await.is_empty());
     assert_eq!(sends(&control).len(), 1);
 }
@@ -1497,7 +2059,16 @@ async fn adopting_a_legacy_lane_keeps_its_terms_and_happens_once() {
 #[tokio::test]
 async fn a_legacy_goal_action_on_a_supervisor_lane_is_refused_and_changes_nothing() {
     let pool = owner_pool().await;
-    let work = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let work = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let lane = work.receipt.lane_key.clone();
     // A pane and a proposal awaiting approval, so an unfenced approve or discard would act.
     set_pane(&pool, &lane, "pane-legacy").await.unwrap();
@@ -1516,10 +2087,19 @@ async fn a_legacy_goal_action_on_a_supervisor_lane_is_refused_and_changes_nothin
     let control = RecordingControl::default();
     assert_legacy_goal_actions_refused(&pool, &lane).await;
     assert_eq!(lane_goal_snapshot(&pool, &lane).await, before);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_goal_revisions").await, 0);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM lane_goal_revisions").await,
+        0
+    );
     assert!(control.ops().is_empty(), "nothing reached a pane");
-    let goal = goal_of(&pool, &work.receipt.goal_id).await.unwrap().unwrap();
-    assert_eq!((goal.run_state, goal.revision), (RunState::Ready, work.revision));
+    let goal = goal_of(&pool, &work.receipt.goal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (goal.run_state, goal.revision),
+        (RunState::Ready, work.revision)
+    );
 
     // A lane the supervisor does not own keeps the legacy APIs.
     legacy_lane(&pool, "ledger", GoalMode::Supervised, 3).await;
@@ -1532,14 +2112,23 @@ async fn an_adopted_legacy_lane_is_fenced_from_the_legacy_goal_apis() {
     let pool = owner_pool().await;
     legacy_lane(&pool, "nightly", GoalMode::Full, 50).await;
     assert!(!supervisor_owns_lane(&pool, "nightly").await.unwrap());
-    refuse_legacy_goal_action(&pool, "nightly", true).await.unwrap();
+    refuse_legacy_goal_action(&pool, "nightly", true)
+        .await
+        .unwrap();
     let adopted = admitted(
-        adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-nightly", "adopt nightly"), &adopt_of("nightly"))
-            .await
-            .unwrap(),
+        adopt_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-nightly", "adopt nightly"),
+            &adopt_of("nightly"),
+        )
+        .await
+        .unwrap(),
     );
     assert!(supervisor_owns_lane(&pool, "nightly").await.unwrap());
-    assert!(supervisor_owns_lane(&pool, &adopted.receipt.lane_key).await.unwrap());
+    assert!(supervisor_owns_lane(&pool, &adopted.receipt.lane_key)
+        .await
+        .unwrap());
 
     let before = lane_goal_snapshot(&pool, "nightly").await;
     let control = RecordingControl::default();
@@ -1549,14 +2138,26 @@ async fn an_adopted_legacy_lane_is_fenced_from_the_legacy_goal_apis() {
         before,
         "the legacy contract cannot start a second worker on the adopted work"
     );
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_goal_revisions").await, 0);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM lane_goal_revisions").await,
+        0
+    );
     assert!(control.ops().is_empty());
 }
 
 #[tokio::test]
 async fn an_unreadable_operation_grant_holds_the_goal_and_sends_nothing() {
     let pool = owner_pool().await;
-    let work = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let work = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     sqlx::query("UPDATE supervisor_goals SET operation_grant = '[\"root\"]' WHERE goal_id = ?")
         .bind(&work.receipt.goal_id)
         .execute(&pool)
@@ -1564,7 +2165,9 @@ async fn an_unreadable_operation_grant_holds_the_goal_and_sends_nothing() {
         .unwrap();
     let control = Arc::new(RecordingControl::default());
     let launcher = Arc::new(FixedLauncher::new(PANE));
-    let results = dispatcher(&pool, control.clone(), launcher.clone()).drain().await;
+    let results = dispatcher(&pool, control.clone(), launcher.clone())
+        .drain()
+        .await;
     assert!(
         matches!(
             &results[..],
@@ -1574,13 +2177,22 @@ async fn an_unreadable_operation_grant_holds_the_goal_and_sends_nothing() {
         "{results:?}"
     );
     assert!(sends(&control).is_empty());
-    assert!(launcher.launched.lock().unwrap().is_empty(), "no pane is launched");
-    assert!(launcher.agents.lock().unwrap().is_empty(), "no agent pane is launched");
+    assert!(
+        launcher.launched.lock().unwrap().is_empty(),
+        "no pane is launched"
+    );
+    assert!(
+        launcher.agents.lock().unwrap().is_empty(),
+        "no agent pane is launched"
+    );
     assert_eq!(
         dispatch_state(&pool, &work.receipt.dispatch_request_id).await,
         "superseded"
     );
-    assert_eq!(run_state(&pool, &work.receipt.goal_id).await, RunState::AwaitingOwner);
+    assert_eq!(
+        run_state(&pool, &work.receipt.goal_id).await,
+        RunState::AwaitingOwner
+    );
 }
 
 #[tokio::test]
@@ -1625,13 +2237,34 @@ async fn an_adoption_rechecks_its_legacy_lane_inside_the_admission_transaction()
     // The store itself refuses while the legacy worker is attached, under its write lock. The
     // other order, an adoption committing during a legacy launch, is refused by the legacy
     // attach (an_adoption_during_a_legacy_launch_...).
-    let error = admit_request_with(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request, &adopts).await.unwrap_err();
+    let error = admit_request_with(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request,
+        &adopts,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), LEGACY_LANE_LIVE, "{error}");
-    for table in ["supervisor_goals", "supervisor_requests", "supervisor_dispatches"] {
-        assert_eq!(count(&pool, &format!("SELECT COUNT(*) FROM {table}")).await, 0, "{table}");
+    for table in [
+        "supervisor_goals",
+        "supervisor_requests",
+        "supervisor_dispatches",
+    ] {
+        assert_eq!(
+            count(&pool, &format!("SELECT COUNT(*) FROM {table}")).await,
+            0,
+            "{table}"
+        );
     }
     // `adopt:` ids are reserved for adoption, and an adoption names its lane in the id.
-    let error = admit_request(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request).await.unwrap_err();
+    let error = admit_request(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "INVALID_REQUEST", "{error}");
     let elsewhere = AdmitTerms {
         owner_hold: None,
@@ -1639,14 +2272,28 @@ async fn an_adoption_rechecks_its_legacy_lane_inside_the_admission_transaction()
         legacy_goal_read: Some(None),
         ..AdmitTerms::default()
     };
-    let error = admit_request_with(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request, &elsewhere).await.unwrap_err();
+    let error = admit_request_with(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request,
+        &elsewhere,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "INVALID_REQUEST", "{error}");
     // An adoption always carries the legacy goal it read; without it nothing is re-checked.
     let unread = AdmitTerms {
         legacy_goal_read: None,
         ..adopts.clone()
     };
-    let error = admit_request_with(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request, &unread).await.unwrap_err();
+    let error = admit_request_with(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request,
+        &unread,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "INVALID_REQUEST", "{error}");
     assert!(!supervisor_owns_lane(&pool, "busy").await.unwrap());
 
@@ -1663,11 +2310,27 @@ async fn an_adoption_rechecks_its_legacy_lane_inside_the_admission_transaction()
         legacy_goal_read: goal_read(&pool, "busy").await,
         ..AdmitTerms::default()
     };
-    let admission = admit_request_with(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request, &held).await.unwrap();
+    let admission = admit_request_with(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request,
+        &held,
+    )
+    .await
+    .unwrap();
     assert!(!admission.duplicate);
-    assert_eq!(admission.receipt.revision, 1, "the receipt names the admitted revision");
-    let goal = goal_of(&pool, &admission.receipt.goal_id).await.unwrap().unwrap();
-    assert_eq!((goal.run_state, goal.revision), (RunState::AwaitingOwner, 2));
+    assert_eq!(
+        admission.receipt.revision, 1,
+        "the receipt names the admitted revision"
+    );
+    let goal = goal_of(&pool, &admission.receipt.goal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (goal.run_state, goal.revision),
+        (RunState::AwaitingOwner, 2)
+    );
     assert_eq!(goal.state_detail.as_deref(), Some(detail.as_str()));
     assert_eq!(
         dispatch_state(&pool, &admission.receipt.dispatch_request_id).await,
@@ -1678,7 +2341,11 @@ async fn an_adoption_rechecks_its_legacy_lane_inside_the_admission_transaction()
 }
 
 /// The admission an adoption of legacy lane `lane_key` makes, as `adopt_work` builds it.
-async fn adoption_request(pool: &SqlitePool, lane_key: &str, adapter: ChannelProvider) -> AdmitRequest {
+async fn adoption_request(
+    pool: &SqlitePool,
+    lane_key: &str,
+    adapter: ChannelProvider,
+) -> AdmitRequest {
     let identity = identity_of(pool, OWNER).await.unwrap().unwrap();
     let project_id: String = sqlx::query_scalar("SELECT project_id FROM supervisor_projects")
         .fetch_one(pool)
@@ -1723,10 +2390,27 @@ async fn two_adapters_adopting_one_lane_admit_one_goal() {
         source_adapter: ChannelProvider::Desktop,
         ..slack.clone()
     };
-    let first = admit_request_with(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &slack, &adopts).await.unwrap();
+    let first = admit_request_with(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &slack,
+        &adopts,
+    )
+    .await
+    .unwrap();
     assert!(!first.duplicate);
-    let second = admit_request_with(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &desktop, &adopts).await.unwrap();
-    assert!(second.duplicate, "the second adapter replays the first adoption");
+    let second = admit_request_with(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &desktop,
+        &adopts,
+    )
+    .await
+    .unwrap();
+    assert!(
+        second.duplicate,
+        "the second adapter replays the first adoption"
+    );
     assert_eq!(second.receipt, first.receipt);
     // A different body from a third adapter is a typed refusal, never a second goal.
     let edited = AdmitRequest {
@@ -1734,10 +2418,25 @@ async fn two_adapters_adopting_one_lane_admit_one_goal() {
         body: "Adopt legacy lane nightly: renamed".into(),
         ..slack.clone()
     };
-    let error = admit_request_with(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &edited, &adopts).await.unwrap_err();
+    let error = admit_request_with(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &edited,
+        &adopts,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "REQUEST_CONFLICT", "{error}");
-    for table in ["supervisor_goals", "supervisor_requests", "supervisor_dispatches"] {
-        assert_eq!(count(&pool, &format!("SELECT COUNT(*) FROM {table}")).await, 1, "{table}");
+    for table in [
+        "supervisor_goals",
+        "supervisor_requests",
+        "supervisor_dispatches",
+    ] {
+        assert_eq!(
+            count(&pool, &format!("SELECT COUNT(*) FROM {table}")).await,
+            1,
+            "{table}"
+        );
     }
 }
 
@@ -1753,28 +2452,66 @@ async fn an_adoption_that_finds_the_legacy_goal_turned_off_is_refused_at_commit(
         ..AdmitTerms::default()
     };
     // The owner narrowed the legacy goal after adopt_work read it as full.
-    set_mode(&pool, "nightly", GoalMode::Supervised).await.unwrap();
-    let error = admit_request_with(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request, &adopts).await.unwrap_err();
+    set_mode(&pool, "nightly", GoalMode::Supervised)
+        .await
+        .unwrap();
+    let error = admit_request_with(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request,
+        &adopts,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), LEGACY_TERMS_CHANGED, "{error}");
     set_mode(&pool, "nightly", GoalMode::Off).await.unwrap();
-    let error = admit_request_with(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request, &adopts).await.unwrap_err();
+    let error = admit_request_with(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request,
+        &adopts,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), LEGACY_TERMS_CHANGED, "{error}");
-    for table in ["supervisor_goals", "supervisor_requests", "supervisor_dispatches"] {
-        assert_eq!(count(&pool, &format!("SELECT COUNT(*) FROM {table}")).await, 0, "{table}");
+    for table in [
+        "supervisor_goals",
+        "supervisor_requests",
+        "supervisor_dispatches",
+    ] {
+        assert_eq!(
+            count(&pool, &format!("SELECT COUNT(*) FROM {table}")).await,
+            0,
+            "{table}"
+        );
     }
     // A supervised adoption of a supervised legacy goal is not narrower, so it commits.
-    set_mode(&pool, "nightly", GoalMode::Supervised).await.unwrap();
+    set_mode(&pool, "nightly", GoalMode::Supervised)
+        .await
+        .unwrap();
     let held = AdmitRequest {
         mode: GoalMode::Supervised,
         ..request
     };
     let terms = AdmitTerms {
-        owner_hold: Some(format!("{OWNER_APPROVAL_REQUIRED}: the owner decides first")),
+        owner_hold: Some(format!(
+            "{OWNER_APPROVAL_REQUIRED}: the owner decides first"
+        )),
         adopts_lane: Some("nightly".into()),
         legacy_goal_read: goal_read(&pool, "nightly").await,
         ..AdmitTerms::default()
     };
-    assert!(!admit_request_with(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &held, &terms).await.unwrap().duplicate);
+    assert!(
+        !admit_request_with(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &held,
+            &terms
+        )
+        .await
+        .unwrap()
+        .duplicate
+    );
 }
 
 /// Adopts the legacy lane from inside the legacy pane launch: the adoption commits after the
@@ -1788,9 +2525,14 @@ struct AdoptingLauncher {
 #[async_trait]
 impl TaskLauncher for AdoptingLauncher {
     async fn launch_pane(&self, _cwd: &str, _command: &[String]) -> crate::error::Result<String> {
-        let outcome = adopt_work(&self.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-race", "adopt it"), &adopt_of(self.lane_key))
-            .await
-            .unwrap();
+        let outcome = adopt_work(
+            &self.pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-race", "adopt it"),
+            &adopt_of(self.lane_key),
+        )
+        .await
+        .unwrap();
         *self.adopted.lock().unwrap() = Some(admitted(outcome));
         Ok("pane-legacy".to_owned())
     }
@@ -1805,9 +2547,16 @@ async fn an_adoption_during_a_legacy_launch_wins_and_the_legacy_drive_sends_noth
     use crate::lanes::runner::LaneRunner;
 
     let pool = owner_pool().await;
-    crate::lanes::state::insert_lane(&pool, "nightly", "Nightly", "lead", REPO, "merged acme/app#12")
-        .await
-        .unwrap();
+    crate::lanes::state::insert_lane(
+        &pool,
+        "nightly",
+        "Nightly",
+        "lead",
+        REPO,
+        "merged acme/app#12",
+    )
+    .await
+    .unwrap();
     legacy_lane(&pool, "ledger", GoalMode::Full, 50).await;
     let launcher = Arc::new(AdoptingLauncher {
         pool: pool.clone(),
@@ -1837,19 +2586,32 @@ async fn an_adoption_during_a_legacy_launch_wins_and_the_legacy_drive_sends_noth
         .await
         .expect("the legacy drive finishes")
         .expect_err("a lane under a legacy goal is history");
-    assert_eq!(history.code(), Some(crate::lanes::runner::LEGACY_LANE_HISTORICAL), "{history:?}");
-    assert!(launcher.adopted.lock().unwrap().is_none(), "the history lane never reached the launcher");
+    assert_eq!(
+        history.code(),
+        Some(crate::lanes::runner::LEGACY_LANE_HISTORICAL),
+        "{history:?}"
+    );
+    assert!(
+        launcher.adopted.lock().unwrap().is_none(),
+        "the history lane never reached the launcher"
+    );
 
     let refused = timeout(DEADLINE, runner.drive("nightly"))
         .await
         .expect("the legacy drive finishes")
         .expect_err("an adopted lane is not driven");
-    assert!(refused.to_string().starts_with(SUPERVISOR_OWNED), "{refused}");
+    assert!(
+        refused.to_string().starts_with(SUPERVISOR_OWNED),
+        "{refused}"
+    );
     assert!(
         refused.to_string().contains("pane-legacy"),
         "the unused pane is named so the owner can close it: {refused}"
     );
-    assert!(control.ops().is_empty(), "no brief was sent to the legacy pane");
+    assert!(
+        control.ops().is_empty(),
+        "no brief was sent to the legacy pane"
+    );
     let (pane, status): (Option<String>, String) =
         sqlx::query_as("SELECT omo_thread_id, status FROM lanes WHERE key = 'nightly'")
             .fetch_one(&pool)
@@ -1859,7 +2621,12 @@ async fn an_adoption_during_a_legacy_launch_wins_and_the_legacy_drive_sends_noth
     assert_eq!(status, "queued", "the legacy lane did not start");
 
     // The adopting goal is the one worker.
-    let adopted = launcher.adopted.lock().unwrap().take().expect("the adoption committed");
+    let adopted = launcher
+        .adopted
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the adoption committed");
     let worker = Arc::new(RecordingControl::observing());
     let dispatcher = dispatcher(&pool, worker.clone(), Arc::new(FixedLauncher::new(PANE)));
     assert_eq!(dispatcher.drain().await.len(), 1);
@@ -1867,7 +2634,10 @@ async fn an_adoption_during_a_legacy_launch_wins_and_the_legacy_drive_sends_noth
         sends(&worker),
         vec![(None, PANE.to_owned(), adopted.receipt.dispatch_request_id)]
     );
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        1
+    );
 }
 
 /// The legacy paths that reopen an ended lane and send to its pane leave an adopted lane to
@@ -1897,9 +2667,14 @@ async fn an_adopted_lane_is_not_reopened_or_sent_to_by_the_legacy_paths() {
         .unwrap();
     // Ended, so not live: the adoption commits with the legacy pane still attached.
     let adopted = admitted(
-        adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-nightly", "adopt nightly"), &adopt_of("nightly"))
-            .await
-            .unwrap(),
+        adopt_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-nightly", "adopt nightly"),
+            &adopt_of("nightly"),
+        )
+        .await
+        .unwrap(),
     );
     let lane_state = || async {
         sqlx::query_as::<_, (String, Option<String>)>(
@@ -1925,7 +2700,10 @@ async fn an_adopted_lane_is_not_reopened_or_sent_to_by_the_legacy_paths() {
     assert!(!consumed, "the reply is left to normal routing");
     assert!(legacy.ops().is_empty(), "nothing reached the legacy pane");
     assert_eq!(lane_state().await, ended);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_owner_replies").await, 0);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM lane_owner_replies").await,
+        0
+    );
 
     // The reopen statement refuses it by itself, as when the adoption commits after a lookup.
     let reopened = reopen_unless_supervised(&pool, "nightly", Some("note: reopened"))
@@ -1947,7 +2725,9 @@ async fn an_adopted_lane_is_not_reopened_or_sent_to_by_the_legacy_paths() {
         .await
         .unwrap();
     assert_eq!(moved.status(), StatusCode::CONFLICT);
-    let body = axum::body::to_bytes(moved.into_body(), 64 * 1024).await.unwrap();
+    let body = axum::body::to_bytes(moved.into_body(), 64 * 1024)
+        .await
+        .unwrap();
     assert!(
         String::from_utf8_lossy(&body).contains(SUPERVISOR_OWNED),
         "{}",
@@ -1990,7 +2770,14 @@ async fn an_adoption_that_finds_the_legacy_terms_changed_is_refused_at_commit() 
     set_contract(&pool, "nightly", &[requirement], GoalMode::Full, 2)
         .await
         .unwrap();
-    let error = admit_request_with(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request, &read).await.unwrap_err();
+    let error = admit_request_with(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request,
+        &read,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), LEGACY_TERMS_CHANGED, "{error}");
     // A legacy turn counted since the read is a change too.
     let read = read_now().await;
@@ -1998,22 +2785,54 @@ async fn an_adoption_that_finds_the_legacy_terms_changed_is_refused_at_commit() 
         .execute(&pool)
         .await
         .unwrap();
-    let error = admit_request_with(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request, &read).await.unwrap_err();
+    let error = admit_request_with(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request,
+        &read,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), LEGACY_TERMS_CHANGED, "{error}");
     // So is a legacy goal the lane did not have when it was read.
     let without = AdmitTerms {
         legacy_goal_read: Some(None),
         ..read
     };
-    let error = admit_request_with(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request, &without).await.unwrap_err();
+    let error = admit_request_with(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &request,
+        &without,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), LEGACY_TERMS_CHANGED, "{error}");
-    for table in ["supervisor_goals", "supervisor_requests", "supervisor_dispatches"] {
-        assert_eq!(count(&pool, &format!("SELECT COUNT(*) FROM {table}")).await, 0, "{table}");
+    for table in [
+        "supervisor_goals",
+        "supervisor_requests",
+        "supervisor_dispatches",
+    ] {
+        assert_eq!(
+            count(&pool, &format!("SELECT COUNT(*) FROM {table}")).await,
+            0,
+            "{table}"
+        );
     }
 
     // Read again, the adoption takes the current terms and commits.
     let current = read_now().await;
-    assert!(!admit_request_with(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &request, &current).await.unwrap().duplicate);
+    assert!(
+        !admit_request_with(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &request,
+            &current
+        )
+        .await
+        .unwrap()
+        .duplicate
+    );
     assert!(supervisor_owns_lane(&pool, "nightly").await.unwrap());
 }
 
@@ -2048,20 +2867,41 @@ async fn a_running_legacy_turn_refuses_an_adoption_until_its_pane_settles() {
         .execute(&pool)
         .await
         .unwrap();
-    let error = adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-early", "adopt it"), &adopt_of("nightly"))
-        .await
-        .unwrap_err();
+    let error = adopt_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-early", "adopt it"),
+        &adopt_of("nightly"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), LEGACY_LANE_LIVE, "{error}");
     assert!(!supervisor_owns_lane(&pool, "nightly").await.unwrap());
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 0);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        0
+    );
 
     // Another pane going idle settles nothing.
-    assert!(!crate::supervisor::cutover::settle_legacy_turn(&pool, "pane-other").await.unwrap());
-    assert!(crate::supervisor::cutover::settle_legacy_turn(&pool, "pane-legacy").await.unwrap());
+    assert!(
+        !crate::supervisor::cutover::settle_legacy_turn(&pool, "pane-other")
+            .await
+            .unwrap()
+    );
+    assert!(
+        crate::supervisor::cutover::settle_legacy_turn(&pool, "pane-legacy")
+            .await
+            .unwrap()
+    );
     assert_eq!(lane_goal_snapshot(&pool, "nightly").await.3, None);
-    adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-late", "adopt it"), &adopt_of("nightly"))
-        .await
-        .unwrap();
+    adopt_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-late", "adopt it"),
+        &adopt_of("nightly"),
+    )
+    .await
+    .unwrap();
     assert!(supervisor_owns_lane(&pool, "nightly").await.unwrap());
 }
 
@@ -2080,8 +2920,13 @@ async fn approving_a_legacy_proposal_is_a_historical_refusal_that_changes_nothin
     .await
     .unwrap();
     let before = lane_goal_snapshot(&pool, "ledger").await;
-    let refused = legacy_goal_action(&pool, "ledger", "approve").await.unwrap_err();
-    assert!(refused.starts_with(crate::lanes::runner::LEGACY_LANE_HISTORICAL), "{refused}");
+    let refused = legacy_goal_action(&pool, "ledger", "approve")
+        .await
+        .unwrap_err();
+    assert!(
+        refused.starts_with(crate::lanes::runner::LEGACY_LANE_HISTORICAL),
+        "{refused}"
+    );
     assert_eq!(lane_goal_snapshot(&pool, "ledger").await, before);
 }
 
@@ -2108,9 +2953,14 @@ async fn an_owner_reply_racing_an_adoption_is_left_to_normal_routing() {
             .execute(&pool)
             .await
             .unwrap();
-        adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor(lane_key, "adopt it"), &adopt_of(lane_key))
-            .await
-            .unwrap();
+        adopt_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor(lane_key, "adopt it"),
+            &adopt_of(lane_key),
+        )
+        .await
+        .unwrap();
         sqlx::query(
             "UPDATE supervisor_requests SET source_message_id = 'hidden:' || ?
              WHERE source_message_id = 'adopt:' || ?",
@@ -2206,18 +3056,28 @@ async fn an_adopted_lanes_worktree_is_never_removed_by_a_legacy_close() {
         .execute(&pool)
         .await
         .unwrap();
-    let error = adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", "adopt it"), &adopt_of("nightly"))
-        .await
-        .unwrap_err();
+    let error = adopt_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-1", "adopt it"),
+        &adopt_of("nightly"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), LEGACY_LANE_LIVE, "{error}");
     assert!(!supervisor_owns_lane(&pool, "nightly").await.unwrap());
     sqlx::query("UPDATE lane_owned_worktrees SET state = 'registered' WHERE lane_key = 'nightly'")
         .execute(&pool)
         .await
         .unwrap();
-    adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-2", "adopt it"), &adopt_of("nightly"))
-        .await
-        .unwrap();
+    adopt_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-2", "adopt it"),
+        &adopt_of("nightly"),
+    )
+    .await
+    .unwrap();
     assert!(supervisor_owns_lane(&pool, "nightly").await.unwrap());
 
     // A close whose caller checked ownership before the adoption committed: its claim refuses.
@@ -2314,19 +3174,44 @@ async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal
     let corrects = true;
     let thread = bound_actor_factory(&pool, "C1", "1700.000001").await;
     let first = admitted(
-        handle_message(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &bound(&thread, "C1/1", BODY), Some(&work()), corrects).await.unwrap(),
+        handle_message(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &bound(&thread, "C1/1", BODY),
+            Some(&work()),
+            corrects,
+        )
+        .await
+        .unwrap(),
     );
     let goal_id = first.receipt.goal_id.clone();
 
-    let refused = handle_message(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &bound(&thread, "C1/2", "Also log the result."), Some(&work()), corrects)
-        .await
-        .unwrap_err();
+    let refused = handle_message(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &bound(&thread, "C1/2", "Also log the result."),
+        Some(&work()),
+        corrects,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code(), SUPERVISOR_GOAL_LIVE, "{refused}");
     assert!(refused.to_string().contains(&goal_id), "{refused}");
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        1
+    );
 
     let replay = admitted(
-        handle_message(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &bound(&thread, "C1/1", BODY), Some(&work()), corrects).await.unwrap(),
+        handle_message(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &bound(&thread, "C1/1", BODY),
+            Some(&work()),
+            corrects,
+        )
+        .await
+        .unwrap(),
     );
     assert_eq!(replay.receipt.goal_id, goal_id, "a replay is unaffected");
     assert!(replay.duplicate);
@@ -2334,9 +3219,22 @@ async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal
     // A whole-channel binding (thread-less, like a Telegram chat) carries unrelated requests.
     let channel = bound_actor_factory(&pool, "C2", "").await;
     for (id, body) in [("C2/1", BODY), ("C2/2", "Write notes.txt.")] {
-        admitted(handle_message(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &bound(&channel, id, body), Some(&work()), corrects).await.unwrap());
+        admitted(
+            handle_message(
+                &pool,
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                &bound(&channel, id, body),
+                Some(&work()),
+                corrects,
+            )
+            .await
+            .unwrap(),
+        );
     }
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 3);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        3
+    );
 
     // QA failure scenario: the thread's goal completed, so the next submit is new work.
     sqlx::query("UPDATE supervisor_goals SET run_state = 'verifying' WHERE goal_id = ?")
@@ -2345,30 +3243,75 @@ async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal
         .await
         .unwrap();
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-    transition_goal(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &goal_id, goal.revision, RunState::Verifying, RunState::Completed, Some("verified"))
-        .await
-        .unwrap();
+    transition_goal(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &goal_id,
+        goal.revision,
+        RunState::Verifying,
+        RunState::Completed,
+        Some("verified"),
+    )
+    .await
+    .unwrap();
     let next = admitted(
-        handle_message(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &bound(&thread, "C1/3", "Now add a README line."), Some(&work()), corrects)
-            .await
-            .unwrap(),
+        handle_message(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &bound(&thread, "C1/3", "Now add a README line."),
+            Some(&work()),
+            corrects,
+        )
+        .await
+        .unwrap(),
     );
     assert_ne!(next.receipt.goal_id, goal_id);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 4);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        4
+    );
 
     // An engine older than the pinned one cannot send `correct`: its follow-up in a live thread is new work, and
     // so is a submit that does not come from an engine turn.
     let older = bound_actor_factory(&pool, "C3", "1700.000003").await;
-    let live = admitted(handle_message(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &bound(&older, "C3/1", BODY), Some(&work()), false).await.unwrap());
-    let follow_up = admitted(
-        handle_message(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &bound(&older, "C3/2", "Also log the result."), Some(&work()), false)
-            .await
-            .unwrap(),
+    let live = admitted(
+        handle_message(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &bound(&older, "C3/1", BODY),
+            Some(&work()),
+            false,
+        )
+        .await
+        .unwrap(),
     );
-    let direct = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &bound(&older, "C3/3", "Write notes.txt."), &work()).await.unwrap());
+    let follow_up = admitted(
+        handle_message(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &bound(&older, "C3/2", "Also log the result."),
+            Some(&work()),
+            false,
+        )
+        .await
+        .unwrap(),
+    );
+    let direct = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &bound(&older, "C3/3", "Write notes.txt."),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     assert_ne!(follow_up.receipt.goal_id, live.receipt.goal_id);
     assert_ne!(direct.receipt.goal_id, live.receipt.goal_id);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 7);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        7
+    );
 }
 
 /// A lane pane learns what the hub knows about it: the worktree the hub created for it, from
@@ -2380,16 +3323,37 @@ async fn a_lane_pane_is_told_its_hub_worktree_and_registered_repository() {
     let checkout = root.to_string_lossy().into_owned();
     let pool = crate::storage::memory().await.unwrap();
     let identity = ensure_identity(&pool, OWNER).await.unwrap();
-    let project = create_project(&pool, &identity.supervisor_id, "app", "github.com/example/app")
+    let project = create_project(
+        &pool,
+        &identity.supervisor_id,
+        "app",
+        "github.com/example/app",
+    )
+    .await
+    .unwrap();
+    bind_project_host(
+        &pool,
+        &project.project_id,
+        HOST,
+        &format!("{checkout}/.git"),
+    )
+    .await
+    .unwrap();
+    let goal = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
         .await
-        .unwrap();
-    bind_project_host(&pool, &project.project_id, HOST, &format!("{checkout}/.git"))
-        .await
-        .unwrap();
-    let goal = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+        .unwrap(),
+    );
     let control = Arc::new(RecordingControl::observing());
     let launcher = Arc::new(FixedLauncher::new(PANE));
-    let results = dispatcher(&pool, control.clone(), launcher.clone()).drain().await;
+    let results = dispatcher(&pool, control.clone(), launcher.clone())
+        .drain()
+        .await;
     assert!(
         matches!(&results[..], [DispatchResult::Transmitted { .. }]),
         "{results:?}"
@@ -2423,11 +3387,24 @@ async fn a_lane_pane_is_told_its_hub_worktree_and_registered_repository() {
 #[tokio::test]
 async fn a_lane_pane_outside_a_hub_worktree_is_told_none() {
     let pool = owner_pool().await;
-    admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let launcher = Arc::new(FixedLauncher::new(PANE));
-    dispatcher(&pool, Arc::new(RecordingControl::observing()), launcher.clone())
-        .drain()
-        .await;
+    dispatcher(
+        &pool,
+        Arc::new(RecordingControl::observing()),
+        launcher.clone(),
+    )
+    .drain()
+    .await;
     let lanes = launcher.lanes.lock().unwrap().clone();
     assert_eq!(lanes.len(), 1);
     assert_eq!(lanes[0].owned_worktree, None);
@@ -2439,12 +3416,23 @@ async fn a_lane_pane_outside_a_hub_worktree_is_told_none() {
 #[tokio::test]
 async fn a_lane_held_after_its_pane_opened_binds_the_pane_and_types_nothing() {
     let pool = owner_pool().await;
-    let goal = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    let goal = admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let control = Arc::new(RecordingControl::observing());
     let launcher = Arc::new(FixedLauncher::new(PANE));
     *launcher.hold.lock().unwrap() =
         Some("the trust dialog names /elsewhere, not the hub's worktree".into());
-    let results = dispatcher(&pool, control.clone(), launcher.clone()).drain().await;
+    let results = dispatcher(&pool, control.clone(), launcher.clone())
+        .drain()
+        .await;
     assert!(
         matches!(
             &results[..],
@@ -2455,12 +3443,18 @@ async fn a_lane_held_after_its_pane_opened_binds_the_pane_and_types_nothing() {
         ),
         "{results:?}"
     );
-    assert!(sends(&control).is_empty(), "nothing is typed into a held pane");
+    assert!(
+        sends(&control).is_empty(),
+        "nothing is typed into a held pane"
+    );
     assert_eq!(
         dispatch_state(&pool, &goal.receipt.dispatch_request_id).await,
         "released"
     );
-    assert_eq!(run_state(&pool, &goal.receipt.goal_id).await, RunState::AwaitingOwner);
+    assert_eq!(
+        run_state(&pool, &goal.receipt.goal_id).await,
+        RunState::AwaitingOwner
+    );
     let binding = execution_binding_of(&pool, &goal.receipt.goal_id)
         .await
         .unwrap()
@@ -2516,7 +3510,16 @@ async fn a_host_short_of_resources_launches_no_lane() {
         ),
     ] {
         let pool = owner_pool().await;
-        let goal = admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+        let goal = admitted(
+            submit_work(
+                &pool,
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                &actor("m-1", BODY),
+                &work(),
+            )
+            .await
+            .unwrap(),
+        );
         let control = Arc::new(RecordingControl::observing());
         let launcher = Arc::new(FixedLauncher::new(PANE));
         let results = dispatcher(&pool, control.clone(), launcher.clone())
@@ -2553,7 +3556,16 @@ async fn a_host_short_of_resources_launches_no_lane() {
 
     // Enough of everything launches as before.
     let pool = owner_pool().await;
-    admitted(submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1", BODY), &work()).await.unwrap());
+    admitted(
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-1", BODY),
+            &work(),
+        )
+        .await
+        .unwrap(),
+    );
     let control = Arc::new(RecordingControl::observing());
     let launcher = Arc::new(FixedLauncher::new(PANE));
     let results = dispatcher(&pool, control.clone(), launcher.clone())

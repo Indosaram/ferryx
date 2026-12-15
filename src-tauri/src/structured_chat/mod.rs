@@ -75,11 +75,18 @@ pub struct PartDraft {
 pub enum ProviderEvent {
     Part(PartDraft),
     /// A turn began on the provider side.
-    TurnStarted { turn_id: String },
+    TurnStarted {
+        turn_id: String,
+    },
     /// A turn finished; `error` carries the failure text when it did not complete.
-    TurnCompleted { turn_id: String, error: Option<String> },
+    TurnCompleted {
+        turn_id: String,
+        error: Option<String>,
+    },
     /// The provider process is gone (exit, EOF). The session becomes `ended`.
-    Ended { reason: String },
+    Ended {
+        reason: String,
+    },
 }
 
 /// A turn the provider started, as steer/interrupt bookkeeping addresses it.
@@ -165,7 +172,11 @@ pub trait StructuredProvider: Send + Sync {
             .slash_commands
             .into_iter()
             .map(|name| SlashCommandItem {
-                syntax: if name.starts_with('$') { "dollar".into() } else { "slash".into() },
+                syntax: if name.starts_with('$') {
+                    "dollar".into()
+                } else {
+                    "slash".into()
+                },
                 name: name.trim_start_matches(['/', '$']).to_owned(),
                 description: None,
                 source: "builtin".into(),
@@ -189,10 +200,7 @@ pub trait StructuredProvider: Send + Sync {
         ))
     }
 
-    async fn navigate_tree(
-        &self,
-        _body: &NavigateTreeBody,
-    ) -> Result<(), StructuredChatError> {
+    async fn navigate_tree(&self, _body: &NavigateTreeBody) -> Result<(), StructuredChatError> {
         Err(StructuredChatError::Unsupported(
             "TREE_UNSUPPORTED: provider has no session tree navigation".into(),
         ))

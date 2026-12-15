@@ -167,9 +167,10 @@ fn second_daemon_refuses_already_locked_socket_directory() -> TestResult<()> {
         }
         let status = timeout(DEADLINE, children[1].child.wait()).await??;
         if status.code() != Some(0) {
-            return Err(
-                format!("duplicate must relinquish startup with exit code 0, got {status}").into(),
-            );
+            return Err(format!(
+                "duplicate must relinquish startup with exit code 0, got {status}"
+            )
+            .into());
         }
         eprintln!("duplicate refused startup: {status}; no readiness token");
         if children[0].child.try_wait()?.is_some() {

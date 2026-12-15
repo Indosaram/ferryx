@@ -44,11 +44,19 @@ pub(crate) fn is_ferryx_cli_executable(executable: &str) -> bool {
 }
 
 /// Parses `raw` according to `format` and classifies the `ferryx-vault` entry, if any.
-pub(crate) fn inspect_text(format: ConfigFormat, server: McpServerSpec, raw: &str) -> Result<EntryStatus, String> {
+pub(crate) fn inspect_text(
+    format: ConfigFormat,
+    server: McpServerSpec,
+    raw: &str,
+) -> Result<EntryStatus, String> {
     let text = strip_utf8_bom(raw);
     match format {
-        ConfigFormat::McpServersJson => inspect_json_section(text, "mcpServers", server, classify_mcp_servers_entry),
-        ConfigFormat::OpenCodeJson => inspect_json_section(text, "mcp", server, classify_opencode_entry),
+        ConfigFormat::McpServersJson => {
+            inspect_json_section(text, "mcpServers", server, classify_mcp_servers_entry)
+        }
+        ConfigFormat::OpenCodeJson => {
+            inspect_json_section(text, "mcp", server, classify_opencode_entry)
+        }
         ConfigFormat::CodexToml => inspect_codex_toml(text, server),
     }
 }
@@ -65,10 +73,15 @@ pub(crate) fn merge_text(
 ) -> Result<String, String> {
     let (bom, text) = raw.map(split_utf8_bom).unwrap_or(("", ""));
     let merged = match format {
-        ConfigFormat::McpServersJson => {
-            merge_json_section(text, "mcpServers", server, build_mcp_servers_entry(server, cli_path))
+        ConfigFormat::McpServersJson => merge_json_section(
+            text,
+            "mcpServers",
+            server,
+            build_mcp_servers_entry(server, cli_path),
+        ),
+        ConfigFormat::OpenCodeJson => {
+            merge_json_section(text, "mcp", server, build_opencode_entry(server, cli_path))
         }
-        ConfigFormat::OpenCodeJson => merge_json_section(text, "mcp", server, build_opencode_entry(server, cli_path)),
         ConfigFormat::CodexToml => merge_codex_toml(text, server, cli_path),
     }?;
     Ok(format!("{bom}{merged}"))
@@ -76,7 +89,11 @@ pub(crate) fn merge_text(
 
 /// Removes `ferryx-vault` from `raw`, preserving every other byte. The caller classifies ownership
 /// first: a user-modified entry is never removed.
-pub(crate) fn remove_text(format: ConfigFormat, server: McpServerSpec, raw: &str) -> Result<String, String> {
+pub(crate) fn remove_text(
+    format: ConfigFormat,
+    server: McpServerSpec,
+    raw: &str,
+) -> Result<String, String> {
     let (bom, text) = split_utf8_bom(raw);
     let stripped = match format {
         ConfigFormat::McpServersJson => remove_json_section(text, "mcpServers", server),
@@ -99,7 +116,10 @@ fn strip_utf8_bom(text: &str) -> &str {
 
 fn json_strings_match(items: &[JsonValue], expected: &[&str]) -> bool {
     items.len() == expected.len()
-        && items.iter().zip(expected.iter()).all(|(item, want)| item.as_str() == Some(*want))
+        && items
+            .iter()
+            .zip(expected.iter())
+            .all(|(item, want)| item.as_str() == Some(*want))
 }
 
 // ---------------------------------------------------------------- classification (read-only)
@@ -127,11 +147,15 @@ fn inspect_json_section(
     let table = section_val
         .as_object()
         .ok_or_else(|| format!("\"{section}\" must be a JSON object"))?;
-    Ok(table.get(server.name).map_or(EntryStatus::Absent, |entry| classify(entry, server)))
+    Ok(table
+        .get(server.name)
+        .map_or(EntryStatus::Absent, |entry| classify(entry, server)))
 }
 
 fn classify_mcp_servers_entry(entry: &JsonValue, server: McpServerSpec) -> EntryStatus {
-    let Some(obj) = entry.as_object() else { return EntryStatus::UserModified };
+    let Some(obj) = entry.as_object() else {
+        return EntryStatus::UserModified;
+    };
     let Some(command) = obj.get("command").and_then(JsonValue::as_str) else {
         return EntryStatus::UserModified;
     };
@@ -149,19 +173,27 @@ fn classify_mcp_servers_entry(entry: &JsonValue, server: McpServerSpec) -> Entry
             _ => return EntryStatus::UserModified,
         }
     }
-    EntryStatus::FerryxOwned { cli_path: command.to_owned() }
+    EntryStatus::FerryxOwned {
+        cli_path: command.to_owned(),
+    }
 }
 
 fn classify_opencode_entry(entry: &JsonValue, server: McpServerSpec) -> EntryStatus {
-    let Some(obj) = entry.as_object() else { return EntryStatus::UserModified };
+    let Some(obj) = entry.as_object() else {
+        return EntryStatus::UserModified;
+    };
     if obj.get("type").and_then(JsonValue::as_str) != Some("local") {
         return EntryStatus::UserModified;
     }
     let Some(command) = obj.get("command").and_then(JsonValue::as_array) else {
         return EntryStatus::UserModified;
     };
-    let Some((first, tail)) = command.split_first() else { return EntryStatus::UserModified };
-    let Some(exe) = first.as_str() else { return EntryStatus::UserModified };
+    let Some((first, tail)) = command.split_first() else {
+        return EntryStatus::UserModified;
+    };
+    let Some(exe) = first.as_str() else {
+        return EntryStatus::UserModified;
+    };
     if !is_ferryx_cli_executable(exe) || !json_strings_match(tail, server.args) {
         return EntryStatus::UserModified;
     }
@@ -172,7 +204,9 @@ fn classify_opencode_entry(entry: &JsonValue, server: McpServerSpec) -> EntrySta
             _ => return EntryStatus::UserModified,
         }
     }
-    EntryStatus::FerryxOwned { cli_path: exe.to_owned() }
+    EntryStatus::FerryxOwned {
+        cli_path: exe.to_owned(),
+    }
 }
 
 fn parse_toml_table(text: &str) -> Result<toml::Table, String> {
@@ -184,15 +218,23 @@ fn parse_toml_table(text: &str) -> Result<toml::Table, String> {
 
 fn inspect_codex_toml(text: &str, server: McpServerSpec) -> Result<EntryStatus, String> {
     let root = parse_toml_table(text)?;
-    let Some(servers_val) = root.get("mcp_servers") else { return Ok(EntryStatus::Absent) };
+    let Some(servers_val) = root.get("mcp_servers") else {
+        return Ok(EntryStatus::Absent);
+    };
     let servers = servers_val
         .as_table()
         .ok_or_else(|| "\"mcp_servers\" must be a TOML table".to_owned())?;
-    Ok(servers.get(server.name).map_or(EntryStatus::Absent, |entry| classify_codex_toml_entry(entry, server)))
+    Ok(servers
+        .get(server.name)
+        .map_or(EntryStatus::Absent, |entry| {
+            classify_codex_toml_entry(entry, server)
+        }))
 }
 
 fn classify_codex_toml_entry(entry: &toml::Value, server: McpServerSpec) -> EntryStatus {
-    let Some(table) = entry.as_table() else { return EntryStatus::UserModified };
+    let Some(table) = entry.as_table() else {
+        return EntryStatus::UserModified;
+    };
     let Some(command) = table.get("command").and_then(toml::Value::as_str) else {
         return EntryStatus::UserModified;
     };
@@ -200,7 +242,10 @@ fn classify_codex_toml_entry(entry: &toml::Value, server: McpServerSpec) -> Entr
         return EntryStatus::UserModified;
     };
     let args_match = args.len() == server.args.len()
-        && args.iter().zip(server.args.iter()).all(|(item, want)| item.as_str() == Some(*want));
+        && args
+            .iter()
+            .zip(server.args.iter())
+            .all(|(item, want)| item.as_str() == Some(*want));
     if !is_ferryx_cli_executable(command) || !args_match {
         return EntryStatus::UserModified;
     }
@@ -211,7 +256,9 @@ fn classify_codex_toml_entry(entry: &toml::Value, server: McpServerSpec) -> Entr
             _ => return EntryStatus::UserModified,
         }
     }
-    EntryStatus::FerryxOwned { cli_path: command.to_owned() }
+    EntryStatus::FerryxOwned {
+        cli_path: command.to_owned(),
+    }
 }
 
 // ---------------------------------------------------------------- JSON splicing
@@ -281,7 +328,10 @@ fn scan_json_value(bytes: &[u8], start: usize) -> Result<usize, String> {
         Some(_) => {
             let mut cursor = index;
             while cursor < bytes.len()
-                && !matches!(bytes[cursor], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
+                && !matches!(
+                    bytes[cursor],
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'
+                )
             {
                 cursor += 1;
             }
@@ -367,7 +417,10 @@ fn line_start(text: &str, position: usize) -> usize {
         .iter()
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |index| index + 1);
-    if text[start..position.min(text.len())].chars().all(|ch| ch == ' ' || ch == '\t') {
+    if text[start..position.min(text.len())]
+        .chars()
+        .all(|ch| ch == ' ' || ch == '\t')
+    {
         start
     } else {
         position
@@ -379,7 +432,13 @@ fn render_json_value(value: &JsonValue, indent: &str) -> Result<String, String> 
     Ok(pretty
         .split('\n')
         .enumerate()
-        .map(|(index, line)| if index == 0 { line.to_owned() } else { format!("{indent}{line}") })
+        .map(|(index, line)| {
+            if index == 0 {
+                line.to_owned()
+            } else {
+                format!("{indent}{line}")
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n"))
 }
@@ -407,7 +466,10 @@ fn upsert_json_member(
 ) -> Result<String, String> {
     let members = json_members(text, object_start)?;
     let quoted_name = quote_json(name);
-    if let Some(existing) = members.iter().find(|member| text[member.key_start..member.key_end] == quoted_name) {
+    if let Some(existing) = members
+        .iter()
+        .find(|member| text[member.key_start..member.key_end] == quoted_name)
+    {
         let indent = line_indent(text, existing.key_start);
         let rendered = render_json_value(entry, &indent)?;
         let mut out = String::with_capacity(text.len() + rendered.len());
@@ -443,7 +505,12 @@ fn upsert_json_member(
     Ok(out)
 }
 
-fn merge_json_section(text: &str, section: &str, server: McpServerSpec, entry: JsonValue) -> Result<String, String> {
+fn merge_json_section(
+    text: &str,
+    section: &str,
+    server: McpServerSpec,
+    entry: JsonValue,
+) -> Result<String, String> {
     let (text, trailing_newline) = if text.trim().is_empty() {
         ("{}", "\n")
     } else {
@@ -517,7 +584,11 @@ fn remove_json_section(text: &str, section: &str, server: McpServerSpec) -> Resu
     };
     let object_end = scan_json_value(text.as_bytes(), section_member.value_start)?;
     let removed = if members.len() == 1 {
-        format!("{}{{}}{}", &text[..section_member.value_start], &text[object_end..])
+        format!(
+            "{}{{}}{}",
+            &text[..section_member.value_start],
+            &text[object_end..]
+        )
     } else if let Some(comma) = target.comma_after {
         let start = line_start(text, target.key_start);
         let bytes = text.as_bytes();
@@ -533,7 +604,9 @@ fn remove_json_section(text: &str, section: &str, server: McpServerSpec) -> Resu
         }
         format!("{}{}", &text[..start], &text[end..])
     } else {
-        let start = target.comma_before.unwrap_or_else(|| line_start(text, target.key_start));
+        let start = target
+            .comma_before
+            .unwrap_or_else(|| line_start(text, target.key_start));
         format!("{}{}", &text[..start], &text[target.value_end..])
     };
     validate_json_object(&removed)?;
@@ -541,7 +614,11 @@ fn remove_json_section(text: &str, section: &str, server: McpServerSpec) -> Resu
 }
 
 fn build_mcp_servers_entry(server: McpServerSpec, cli_path: &str) -> JsonValue {
-    let args = server.args.iter().map(|arg| JsonValue::String((*arg).to_owned())).collect();
+    let args = server
+        .args
+        .iter()
+        .map(|arg| JsonValue::String((*arg).to_owned()))
+        .collect();
     let mut entry = JsonMap::new();
     entry.insert("command".to_owned(), JsonValue::String(cli_path.to_owned()));
     entry.insert("args".to_owned(), JsonValue::Array(args));
@@ -551,7 +628,12 @@ fn build_mcp_servers_entry(server: McpServerSpec, cli_path: &str) -> JsonValue {
 fn build_opencode_entry(server: McpServerSpec, cli_path: &str) -> JsonValue {
     let mut command = Vec::with_capacity(1 + server.args.len());
     command.push(JsonValue::String(cli_path.to_owned()));
-    command.extend(server.args.iter().map(|arg| JsonValue::String((*arg).to_owned())));
+    command.extend(
+        server
+            .args
+            .iter()
+            .map(|arg| JsonValue::String((*arg).to_owned())),
+    );
     let mut entry = JsonMap::new();
     entry.insert("type".to_owned(), JsonValue::String("local".to_owned()));
     entry.insert("command".to_owned(), JsonValue::Array(command));
@@ -613,7 +695,10 @@ fn toml_header_path(line: &str) -> Option<Vec<String>> {
         let unquoted = part
             .strip_prefix('"')
             .and_then(|rest| rest.strip_suffix('"'))
-            .or_else(|| part.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')))
+            .or_else(|| {
+                part.strip_prefix('\'')
+                    .and_then(|rest| rest.strip_suffix('\''))
+            })
             .unwrap_or(part);
         parts.push(unquoted.to_owned());
     }
@@ -668,7 +753,10 @@ fn codex_inline_key_span(text: &str, server: McpServerSpec) -> Option<(usize, us
         let key = key
             .strip_prefix('"')
             .and_then(|rest| rest.strip_suffix('"'))
-            .or_else(|| key.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')))
+            .or_else(|| {
+                key.strip_prefix('\'')
+                    .and_then(|rest| rest.strip_suffix('\''))
+            })
             .unwrap_or(key);
         if key == server.name && trimmed.contains('=') {
             return Some((offset, offset + line.len()));
@@ -691,7 +779,12 @@ fn trim_trailing_blank_lines(text: &str, start: usize, end: usize) -> usize {
 }
 
 fn codex_block(server: McpServerSpec, cli_path: &str) -> String {
-    let args = server.args.iter().map(|arg| toml_basic_string(arg)).collect::<Vec<_>>().join(", ");
+    let args = server
+        .args
+        .iter()
+        .map(|arg| toml_basic_string(arg))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "[mcp_servers.{}]\ncommand = {}\nargs = [{args}]\n",
         server.name,

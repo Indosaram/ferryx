@@ -41,7 +41,10 @@ fn from_url(url: &url::Url, raw: &str) -> Result<CredentialOrigin, InvalidOrigin
     if scheme != "http" && scheme != "https" {
         return Err(invalid());
     }
-    let host = url.host_str().filter(|host| !host.is_empty()).ok_or_else(invalid)?;
+    let host = url
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(invalid)?;
     Ok(CredentialOrigin(match url.port() {
         Some(port) => format!("{scheme}://{host}:{port}"),
         None => format!("{scheme}://{host}"),
@@ -81,10 +84,28 @@ mod tests {
 
     #[test]
     fn canonicalization_lowercases_hosts_punycodes_and_drops_default_ports() {
-        assert_eq!(canonicalize_origin("HTTPS://Example.COM:443").unwrap().as_str(), "https://example.com");
-        assert_eq!(canonicalize_origin("http://example.com:80/").unwrap().as_str(), "http://example.com");
-        assert_eq!(canonicalize_origin("https://example.com:8443").unwrap().as_str(), "https://example.com:8443");
-        assert_eq!(canonicalize_origin("https://bücher.de").unwrap().as_str(), "https://xn--bcher-kva.de");
+        assert_eq!(
+            canonicalize_origin("HTTPS://Example.COM:443")
+                .unwrap()
+                .as_str(),
+            "https://example.com"
+        );
+        assert_eq!(
+            canonicalize_origin("http://example.com:80/")
+                .unwrap()
+                .as_str(),
+            "http://example.com"
+        );
+        assert_eq!(
+            canonicalize_origin("https://example.com:8443")
+                .unwrap()
+                .as_str(),
+            "https://example.com:8443"
+        );
+        assert_eq!(
+            canonicalize_origin("https://bücher.de").unwrap().as_str(),
+            "https://xn--bcher-kva.de"
+        );
     }
 
     #[test]
@@ -107,7 +128,9 @@ mod tests {
     #[test]
     fn page_origins_keep_only_scheme_host_and_port() {
         assert_eq!(
-            origin_of_page("https://Accounts.Example.com:443/signin?next=/#top").unwrap().as_str(),
+            origin_of_page("https://Accounts.Example.com:443/signin?next=/#top")
+                .unwrap()
+                .as_str(),
             "https://accounts.example.com"
         );
         assert!(origin_of_page("data:text/html,<form>").is_err());
@@ -116,15 +139,42 @@ mod tests {
     #[test]
     fn matching_is_exact_on_scheme_host_and_port() {
         let stored = "https://example.com";
-        assert!(credential_origin_matches(stored, "https://example.com/login"));
-        assert!(credential_origin_matches(stored, "https://EXAMPLE.com:443/a?b#c"));
+        assert!(credential_origin_matches(
+            stored,
+            "https://example.com/login"
+        ));
+        assert!(credential_origin_matches(
+            stored,
+            "https://EXAMPLE.com:443/a?b#c"
+        ));
         // Saved on https never fills on http.
-        assert!(!credential_origin_matches(stored, "http://example.com/login"));
-        assert!(!credential_origin_matches(stored, "https://example.com:8443/"));
-        assert!(!credential_origin_matches(stored, "https://login.example.com/"));
-        assert!(!credential_origin_matches(stored, "https://example.com.evil.test/"));
-        assert!(!credential_origin_matches(stored, "https://evilexample.com/"));
-        assert!(!credential_origin_matches("https://login.example.com", "https://example.com/"));
-        assert!(!credential_origin_matches("not an origin", "https://example.com/"));
+        assert!(!credential_origin_matches(
+            stored,
+            "http://example.com/login"
+        ));
+        assert!(!credential_origin_matches(
+            stored,
+            "https://example.com:8443/"
+        ));
+        assert!(!credential_origin_matches(
+            stored,
+            "https://login.example.com/"
+        ));
+        assert!(!credential_origin_matches(
+            stored,
+            "https://example.com.evil.test/"
+        ));
+        assert!(!credential_origin_matches(
+            stored,
+            "https://evilexample.com/"
+        ));
+        assert!(!credential_origin_matches(
+            "https://login.example.com",
+            "https://example.com/"
+        ));
+        assert!(!credential_origin_matches(
+            "not an origin",
+            "https://example.com/"
+        ));
     }
 }

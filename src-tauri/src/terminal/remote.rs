@@ -422,10 +422,7 @@ impl RemoteRuntime {
         Self::with_connector(hub, Arc::new(SshConnector))
     }
     #[cfg(test)]
-    pub(crate) fn with_sink(
-        hub: Arc<TerminalOutputHub>,
-        sink: Arc<dyn AgentStateSink>,
-    ) -> Self {
+    pub(crate) fn with_sink(hub: Arc<TerminalOutputHub>, sink: Arc<dyn AgentStateSink>) -> Self {
         let r = Self::with_connector(hub, Arc::new(SshConnector));
         *r.agent_sink.write() = Some(sink);
         r
@@ -524,14 +521,20 @@ impl RemoteRuntime {
     ) -> Result<(RemoteSessionDescriptor, RemoteSessionDetails), RemoteFailure> {
         let descriptor = self.create(config, params, client_request_id).await?;
         self.record_transport_qa_event("create", "registered", &descriptor, None);
-        let details = self.details(&descriptor.backend_session_id).ok_or_else(|| {
-            RemoteFailure::new(RemoteFailureKind::Missing, "Created QA session disappeared")
-        })?;
+        let details = self
+            .details(&descriptor.backend_session_id)
+            .ok_or_else(|| {
+                RemoteFailure::new(RemoteFailureKind::Missing, "Created QA session disappeared")
+            })?;
         Ok((descriptor, details))
     }
     #[cfg(feature = "local-split-qa")]
     pub(crate) fn transport_qa_audit(&self, id: &str) -> Vec<TransportQaOwnerEvent> {
-        self.transport_qa_audit.lock().get(id).cloned().unwrap_or_default()
+        self.transport_qa_audit
+            .lock()
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
     }
     #[cfg(feature = "local-split-qa")]
     pub(crate) fn transport_qa_subscribe(
@@ -549,9 +552,15 @@ impl RemoteRuntime {
         let mut updates = self.transport_qa_subscribe(id)?;
         loop {
             let current = updates.borrow().clone();
-            if current.state == state { return Ok(current); }
-            updates.changed().await.map_err(|_| RemoteFailure::new(
-                RemoteFailureKind::Disconnected, "Remote state subscription closed"))?;
+            if current.state == state {
+                return Ok(current);
+            }
+            updates.changed().await.map_err(|_| {
+                RemoteFailure::new(
+                    RemoteFailureKind::Disconnected,
+                    "Remote state subscription closed",
+                )
+            })?;
         }
     }
     #[cfg(feature = "local-split-qa")]
@@ -566,29 +575,42 @@ impl RemoteRuntime {
         let descriptor = initial.descriptor;
         let initial_attempts = initial.attempts;
         if initial.state != RemoteConnectionState::Disconnected {
-            return Err(RemoteFailure::new(RemoteFailureKind::Busy,
-                "Refusal count subscription must precede fault activation"));
+            return Err(RemoteFailure::new(
+                RemoteFailureKind::Busy,
+                "Refusal count subscription must precede fault activation",
+            ));
         }
         loop {
             let details = updates.borrow().clone();
             if details.state == RemoteConnectionState::Disconnected
-                && details.failure.as_ref().is_some_and(|failure| failure.kind == RemoteFailureKind::Transport)
+                && details
+                    .failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.kind == RemoteFailureKind::Transport)
                 && details.attempts.saturating_sub(initial_attempts) >= count
             {
                 return Ok(details);
             }
             if details.state == RemoteConnectionState::Expired {
-                return Err(RemoteFailure::new(RemoteFailureKind::Disconnected,
-                    "Owner left reconnecting state before refusal threshold"));
+                return Err(RemoteFailure::new(
+                    RemoteFailureKind::Disconnected,
+                    "Owner left reconnecting state before refusal threshold",
+                ));
             }
             if updates.changed().await.is_err() {
-                return Err(RemoteFailure::new(RemoteFailureKind::Disconnected,
-                    "Remote state subscription closed"));
+                return Err(RemoteFailure::new(
+                    RemoteFailureKind::Disconnected,
+                    "Remote state subscription closed",
+                ));
             }
             let current = updates.borrow().clone();
-            if current.descriptor.backend_session_id != descriptor.backend_session_id || current.descriptor.target != descriptor.target {
-                return Err(RemoteFailure::new(RemoteFailureKind::Protocol,
-                    "Remote owner identity changed during refusal window"));
+            if current.descriptor.backend_session_id != descriptor.backend_session_id
+                || current.descriptor.target != descriptor.target
+            {
+                return Err(RemoteFailure::new(
+                    RemoteFailureKind::Protocol,
+                    "Remote owner identity changed during refusal window",
+                ));
             }
         }
     }
@@ -600,12 +622,22 @@ impl RemoteRuntime {
         let entry = self.entry(id)?;
         let details = entry.state.lock().details.clone();
         if details.state != RemoteConnectionState::Disconnected
-            || details.failure.as_ref().is_none_or(|failure| failure.kind != RemoteFailureKind::Transport)
+            || details
+                .failure
+                .as_ref()
+                .is_none_or(|failure| failure.kind != RemoteFailureKind::Transport)
         {
-            return Err(RemoteFailure::new(RemoteFailureKind::Busy,
-                "Fault route can only be released after a transport disconnect"));
+            return Err(RemoteFailure::new(
+                RemoteFailureKind::Busy,
+                "Fault route can only be released after a transport disconnect",
+            ));
         }
-        self.record_transport_qa_event("fault-route", "release-authorized", &details.descriptor, Some(details.generation));
+        self.record_transport_qa_event(
+            "fault-route",
+            "release-authorized",
+            &details.descriptor,
+            Some(details.generation),
+        );
         Ok(details)
     }
     #[cfg(feature = "local-split-qa")]
@@ -634,7 +666,12 @@ impl RemoteRuntime {
         let operation = match self.write(id, generation, bytes) {
             Ok(operation) => operation,
             Err(failure) => {
-                self.record_transport_qa_event("write", "not-dispatched", &descriptor, Some(generation));
+                self.record_transport_qa_event(
+                    "write",
+                    "not-dispatched",
+                    &descriptor,
+                    Some(generation),
+                );
                 return Err(failure);
             }
         };
@@ -659,7 +696,9 @@ impl RemoteRuntime {
         generation: Option<u64>,
     ) {
         let mut audits = self.transport_qa_audit.lock();
-        let events = audits.entry(descriptor.backend_session_id.clone()).or_default();
+        let events = audits
+            .entry(descriptor.backend_session_id.clone())
+            .or_default();
         events.push(TransportQaOwnerEvent {
             sequence: events.len() as u64 + 1,
             operation: operation.to_owned(),
@@ -673,11 +712,27 @@ impl RemoteRuntime {
     pub(crate) fn transport_qa_recover(&self, id: &str) -> Result<(), RemoteFailure> {
         let entry = self.entry(id)?;
         let before = entry.state.lock().details.clone();
-        self.record_transport_qa_event("recovery", "requested", &before.descriptor, Some(before.generation));
+        self.record_transport_qa_event(
+            "recovery",
+            "requested",
+            &before.descriptor,
+            Some(before.generation),
+        );
         self.retry(id)?;
-        let after = self.details(id).ok_or_else(|| RemoteFailure::new(RemoteFailureKind::Missing, "QA session details disappeared"))?;
-        let outcome = if after.generation > before.generation { "rearmed" } else { "deduplicated" };
-        self.record_transport_qa_event("recovery", outcome, &after.descriptor, Some(after.generation));
+        let after = self.details(id).ok_or_else(|| {
+            RemoteFailure::new(RemoteFailureKind::Missing, "QA session details disappeared")
+        })?;
+        let outcome = if after.generation > before.generation {
+            "rearmed"
+        } else {
+            "deduplicated"
+        };
+        self.record_transport_qa_event(
+            "recovery",
+            outcome,
+            &after.descriptor,
+            Some(after.generation),
+        );
         Ok(())
     }
     /// Registers persisted identity and reattaches; never spawns a PTY.
@@ -1121,7 +1176,10 @@ impl RemoteRuntime {
             let f = RemoteFailure::from_bridge(&error);
             // The target is already gone (its helper restarted with a new owner/epoch, or it no
             // longer knows the target): there is nothing left to stop, so the close succeeded.
-            let target_gone = matches!(f.kind, RemoteFailureKind::Expired | RemoteFailureKind::Missing);
+            let target_gone = matches!(
+                f.kind,
+                RemoteFailureKind::Expired | RemoteFailureKind::Missing
+            );
             {
                 let mut s = e.state.lock();
                 fail(&mut s, f.clone());
@@ -1318,7 +1376,10 @@ impl RemoteRuntime {
                 "Backend session ID already registered",
             ));
         }
-        if map.values().any(|entry| entry.state.lock().details.descriptor.target == d.target) {
+        if map
+            .values()
+            .any(|entry| entry.state.lock().details.descriptor.target == d.target)
+        {
             return Err(RemoteFailure::new(
                 RemoteFailureKind::Protocol,
                 "Remote target already has a session controller",
@@ -1480,15 +1541,13 @@ fn process_agent_snapshot(
         .provider_session
         .as_ref()
         .and_then(|val| {
-            serde_json::from_value::<crate::daemon::protocol::AgentProviderSession>(val.clone()).ok()
+            serde_json::from_value::<crate::daemon::protocol::AgentProviderSession>(val.clone())
+                .ok()
         })
         .filter(|provider| {
-            snapshot
-                .agent
-                .as_deref()
-                .is_some_and(|agent| {
-                    crate::terminal::shell::resolve_agent_resume_plan(agent, provider).is_ok()
-                })
+            snapshot.agent.as_deref().is_some_and(|agent| {
+                crate::terminal::shell::resolve_agent_resume_plan(agent, provider).is_ok()
+            })
         });
     let candidate = crate::daemon::agent_state::AgentState {
         session_id: backend_session_id.to_string(),
@@ -1855,11 +1914,7 @@ async fn run_live(
             hub.publish_gap(&d.backend_session_id);
             s.details.replay_gap = Some(RemoteReplayGap {
                 requested_after_cursor: cursor,
-                available_from_cursor: read
-                    .chunks
-                    .first()
-                    .map(|c| c.cursor)
-                    .unwrap_or(read.cursor),
+                available_from_cursor: read.chunks.first().map(|c| c.cursor).unwrap_or(read.cursor),
             });
         }
         let replies = new_output(read.chunks, cursor)
@@ -1894,9 +1949,11 @@ async fn run_live(
     let next_generation = {
         let mut s = e.state.lock();
         if s.details.generation != generation
-            || !s.details.failure.as_ref().is_some_and(|failure| {
-                failure.kind == RemoteFailureKind::Transport
-            })
+            || !s
+                .details
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.kind == RemoteFailureKind::Transport)
         {
             return;
         }
@@ -2123,7 +2180,12 @@ pub(crate) fn clean_replay(
     after_sequence: Option<u64>,
 ) -> Vec<crate::terminal::output_hub::HistoryRange> {
     let start = attachment.snapshot.history_start_sequence;
-    clean_replay_history(&mut attachment.snapshot.history, start, ranges, after_sequence)
+    clean_replay_history(
+        &mut attachment.snapshot.history,
+        start,
+        ranges,
+        after_sequence,
+    )
 }
 
 /// [`clean_replay`] for history read without an attachment (the grid mirror's deep-scroll parse).
@@ -2136,7 +2198,8 @@ pub(crate) fn clean_replay_history(
     use crate::terminal::output_hub::{retained_history, HistoryRange};
 
     let original = std::mem::take(history);
-    let cleanup = retained_history::ReplayCleanup::for_request(after_sequence, history_start_sequence);
+    let cleanup =
+        retained_history::ReplayCleanup::for_request(after_sequence, history_start_sequence);
     let (cleaned, removed) = retained_history::clean_replay_bytes(&original, cleanup);
     if removed.is_empty() {
         *history = original;
@@ -2248,9 +2311,7 @@ mod tests {
     impl Connector for NonConnectingDialer {
         fn connect<'a>(&'a self, _: &'a RemoteSessionDescriptor) -> Rpc<'a, Arc<dyn Transport>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move {
-                Err(BridgeError::ConnectionClosed)
-            })
+            Box::pin(async move { Err(BridgeError::ConnectionClosed) })
         }
 
         fn delay(&self, _: u32) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -2327,16 +2388,25 @@ mod tests {
             next.descriptor.remote_cursor = RemoteCursor(cursor);
             assert!(!publish_output_details(&tx, &next, false));
         }
-        assert!(!rx.has_changed().unwrap(), "cursor-only reads must not wake receivers");
+        assert!(
+            !rx.has_changed().unwrap(),
+            "cursor-only reads must not wake receivers"
+        );
         assert_eq!(rx.borrow().descriptor.remote_cursor, RemoteCursor(1000));
 
         next.state = RemoteConnectionState::Reconnecting;
         next.descriptor.remote_cursor = RemoteCursor(1001);
         assert!(publish_output_details(&tx, &next, false));
         assert!(rx.has_changed().unwrap());
-        assert_eq!(rx.borrow_and_update().state, RemoteConnectionState::Reconnecting);
+        assert_eq!(
+            rx.borrow_and_update().state,
+            RemoteConnectionState::Reconnecting
+        );
         assert!(!publish_output_details(&tx, &next, false));
-        assert!(!rx.has_changed().unwrap(), "a repeated state must not wake again");
+        assert!(
+            !rx.has_changed().unwrap(),
+            "a repeated state must not wake again"
+        );
 
         next.replay_gap = Some(RemoteReplayGap {
             requested_after_cursor: RemoteCursor(1001),
@@ -2344,7 +2414,10 @@ mod tests {
         });
         assert!(publish_output_details(&tx, &next, false));
         assert_eq!(rx.borrow_and_update().replay_gap, next.replay_gap);
-        assert!(publish_output_details(&tx, &next, true), "forced publication always wakes");
+        assert!(
+            publish_output_details(&tx, &next, true),
+            "forced publication always wakes"
+        );
         assert!(rx.has_changed().unwrap());
     }
 
@@ -2372,7 +2445,9 @@ mod tests {
         let hub = Arc::new(TerminalOutputHub::default());
         let runtime = RemoteRuntime::with_connector(
             hub.clone(),
-            Arc::new(NonConnectingDialer { calls: AtomicUsize::new(0) }),
+            Arc::new(NonConnectingDialer {
+                calls: AtomicUsize::new(0),
+            }),
         );
         let (tx, rx) = mpsc::unbounded_channel();
         let transport = Arc::new(TestTransport {
@@ -2419,14 +2494,23 @@ mod tests {
 
         for cursor in 2..=1001 {
             tx.send(Ok(status_read(&target, cursor, false))).unwrap();
-            assert_eq!(&*next_chunk(&mut output).await.bytes, format!("c{cursor};").as_bytes());
+            assert_eq!(
+                &*next_chunk(&mut output).await.bytes,
+                format!("c{cursor};").as_bytes()
+            );
         }
         // `details` takes the session lock the pump publishes under, so the last read is settled.
         let details = runtime.details("sess-status").unwrap();
         assert_eq!(details.descriptor.remote_cursor, RemoteCursor(1001));
-        assert!(!status.has_changed().unwrap(), "1000 cursor-only reads woke the status stream");
+        assert!(
+            !status.has_changed().unwrap(),
+            "1000 cursor-only reads woke the status stream"
+        );
         assert_eq!(status.borrow().descriptor.remote_cursor, RemoteCursor(1001));
-        assert!(all.has_changed().unwrap(), "exact-cursor subscribers still see every read");
+        assert!(
+            all.has_changed().unwrap(),
+            "exact-cursor subscribers still see every read"
+        );
 
         // A replay gap is a transition: exactly one wakeup carrying the gap and the exact cursor.
         tx.send(Ok(status_read(&target, 1010, true))).unwrap();
@@ -2446,7 +2530,10 @@ mod tests {
                 available_from_cursor: RemoteCursor(1010),
             })
         );
-        assert!(!status.has_changed().unwrap(), "a transition must wake exactly once");
+        assert!(
+            !status.has_changed().unwrap(),
+            "a transition must wake exactly once"
+        );
     }
 
     /// A restore replays the helper's whole log in one read, often thousands of one-byte echoes.
@@ -2457,7 +2544,9 @@ mod tests {
         let hub = Arc::new(TerminalOutputHub::default());
         let runtime = RemoteRuntime::with_connector(
             hub.clone(),
-            Arc::new(NonConnectingDialer { calls: AtomicUsize::new(0) }),
+            Arc::new(NonConnectingDialer {
+                calls: AtomicUsize::new(0),
+            }),
         );
         let (tx, rx) = mpsc::unbounded_channel();
         let transport = Arc::new(TestTransport {
@@ -2514,7 +2603,11 @@ mod tests {
         .await
         .expect("the burst reaches the machine subscriber");
         assert_eq!(
-            runtime.details("sess-burst").unwrap().descriptor.remote_cursor,
+            runtime
+                .details("sess-burst")
+                .unwrap()
+                .descriptor
+                .remote_cursor,
             RemoteCursor(burst)
         );
     }
@@ -2539,7 +2632,9 @@ mod tests {
 
         // Seed session directly into runtime
         let d = sample_descriptor("sess-roundtrip", 55);
-        runtime.insert(d.clone(), Some(transport.clone())).expect("insert");
+        runtime
+            .insert(d.clone(), Some(transport.clone()))
+            .expect("insert");
 
         // Set specific generation and pending_size
         let entry = runtime.entry("sess-roundtrip").unwrap();
@@ -2551,7 +2646,10 @@ mod tests {
         }
 
         // Export session
-        let exported = runtime.export_for_transfer("sess-roundtrip").await.expect("export");
+        let exported = runtime
+            .export_for_transfer("sess-roundtrip")
+            .await
+            .expect("export");
         assert_eq!(exported.descriptor.backend_session_id, "sess-roundtrip");
         assert_eq!(exported.descriptor.remote_cursor, RemoteCursor(55));
         assert_eq!(exported.descriptor.cols, 100);
@@ -2579,7 +2677,9 @@ mod tests {
         });
 
         // Live import into successor
-        successor.import_transferred(exported, Some(imported_transport.clone())).expect("live_import");
+        successor
+            .import_transferred(exported, Some(imported_transport.clone()))
+            .expect("live_import");
 
         // Verify live import invariants:
         // 1. Never reconnected
@@ -2607,7 +2707,8 @@ mod tests {
                 bytes: b"hello live import".to_vec(),
             }],
             agent_state: None,
-        })).unwrap();
+        }))
+        .unwrap();
 
         // Wait for update
         let mut sub = successor.subscribe("sess-roundtrip").unwrap();
@@ -2619,13 +2720,21 @@ mod tests {
                 }
                 sub.changed().await.unwrap();
             }
-        }).await.expect("cursor updated");
+        })
+        .await
+        .expect("cursor updated");
 
         assert_eq!(updated.descriptor.remote_cursor, RemoteCursor(56));
 
         // 4. Output appeared in existing output hub
-        let attachment = hub.subscribe_with_sequence("sess-roundtrip", None).expect("attachment");
-        assert!(attachment.snapshot.history.windows(b"hello live import".len()).any(|w| w == b"hello live import"));
+        let attachment = hub
+            .subscribe_with_sequence("sess-roundtrip", None)
+            .expect("attachment");
+        assert!(attachment
+            .snapshot
+            .history
+            .windows(b"hello live import".len())
+            .any(|w| w == b"hello live import"));
     }
 
     #[cfg(windows)]
@@ -2707,7 +2816,8 @@ mod tests {
 
             let mut buf = [0u16; 1024];
             let mut size = buf.len() as u32;
-            let ok = unsafe { QueryFullProcessImageNameW(guard.handle, 0, buf.as_mut_ptr(), &mut size) };
+            let ok =
+                unsafe { QueryFullProcessImageNameW(guard.handle, 0, buf.as_mut_ptr(), &mut size) };
             assert_ne!(ok, 0, "QueryFullProcessImageNameW failed for PID {pid}");
             let image_name = String::from_utf16_lossy(&buf[..size as usize]);
             assert!(
@@ -2757,8 +2867,13 @@ mod tests {
 
             let mut buf = [0u16; 1024];
             let mut size = buf.len() as u32;
-            let ok = unsafe { QueryFullProcessImageNameW(self.handle, 0, buf.as_mut_ptr(), &mut size) };
-            assert_ne!(ok, 0, "QueryFullProcessImageNameW failed before terminate for PID {}", self.pid);
+            let ok =
+                unsafe { QueryFullProcessImageNameW(self.handle, 0, buf.as_mut_ptr(), &mut size) };
+            assert_ne!(
+                ok, 0,
+                "QueryFullProcessImageNameW failed before terminate for PID {}",
+                self.pid
+            );
             let image_name = String::from_utf16_lossy(&buf[..size as usize]);
             assert!(
                 image_name.eq_ignore_ascii_case(&self.expected_exe_path),
@@ -2769,7 +2884,11 @@ mod tests {
             let term_ok = unsafe { TerminateProcess(self.handle, 1) };
             assert_ne!(term_ok, 0, "TerminateProcess failed for PID {}", self.pid);
             let wait_res = unsafe { WaitForSingleObject(self.handle, 5000) };
-            assert_eq!(wait_res, WAIT_OBJECT_0, "WaitForSingleObject timed out (result: {wait_res}) for PID {}", self.pid);
+            assert_eq!(
+                wait_res, WAIT_OBJECT_0,
+                "WaitForSingleObject timed out (result: {wait_res}) for PID {}",
+                self.pid
+            );
             let close_ok = unsafe { CloseHandle(self.handle) };
             assert_ne!(close_ok, 0, "CloseHandle failed for PID {}", self.pid);
             self.handle = std::ptr::null_mut();
@@ -2797,7 +2916,9 @@ mod tests {
                 if self.verified {
                     let mut buf = [0u16; 1024];
                     let mut size = buf.len() as u32;
-                    let ok = unsafe { QueryFullProcessImageNameW(self.handle, 0, buf.as_mut_ptr(), &mut size) };
+                    let ok = unsafe {
+                        QueryFullProcessImageNameW(self.handle, 0, buf.as_mut_ptr(), &mut size)
+                    };
                     if ok == 0 {
                         eprintln!("[OwnedProcessGuard::drop] QueryFullProcessImageNameW failed for PID {}", self.pid);
                     } else {
@@ -2810,7 +2931,10 @@ mod tests {
                         } else {
                             let term_ok = unsafe { TerminateProcess(self.handle, 1) };
                             if term_ok == 0 {
-                                eprintln!("[OwnedProcessGuard::drop] TerminateProcess failed for PID {}", self.pid);
+                                eprintln!(
+                                    "[OwnedProcessGuard::drop] TerminateProcess failed for PID {}",
+                                    self.pid
+                                );
                             } else {
                                 let wait_res = unsafe { WaitForSingleObject(self.handle, 5000) };
                                 if wait_res != WAIT_OBJECT_0 {
@@ -2825,7 +2949,10 @@ mod tests {
                 }
                 let close_ok = unsafe { CloseHandle(self.handle) };
                 if close_ok == 0 {
-                    eprintln!("[OwnedProcessGuard::drop] CloseHandle failed for PID {}", self.pid);
+                    eprintln!(
+                        "[OwnedProcessGuard::drop] CloseHandle failed for PID {}",
+                        self.pid
+                    );
                 }
                 self.handle = std::ptr::null_mut();
             }
@@ -2858,7 +2985,14 @@ mod tests {
             _: RemoteCursor,
             _: RemoteCursor,
         ) -> Rpc<'a, ReadResult> {
-            Box::pin(async move { self.reads.lock().await.recv().await.expect("channel retained") })
+            Box::pin(async move {
+                self.reads
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .expect("channel retained")
+            })
         }
 
         fn write<'a>(&'a self, _: &'a TargetRef, bytes: &'a [u8]) -> Rpc<'a, ()> {
@@ -2881,7 +3015,9 @@ mod tests {
         let hub = Arc::new(TerminalOutputHub::default());
         let runtime = RemoteRuntime::with_connector(
             hub.clone(),
-            Arc::new(NonConnectingDialer { calls: AtomicUsize::new(0) }),
+            Arc::new(NonConnectingDialer {
+                calls: AtomicUsize::new(0),
+            }),
         );
         let (_unused_tx, unused_rx) = mpsc::unbounded_channel();
         let placeholder = Arc::new(TestTransport {
@@ -2892,13 +3028,20 @@ mod tests {
             stops: AtomicUsize::new(0),
             bridge_client: None,
         });
-        runtime.insert(sample_descriptor("ssh-query", 0), Some(placeholder)).expect("insert");
-        let exported = runtime.export_for_transfer("ssh-query").await.expect("export");
+        runtime
+            .insert(sample_descriptor("ssh-query", 0), Some(placeholder))
+            .expect("insert");
+        let exported = runtime
+            .export_for_transfer("ssh-query")
+            .await
+            .expect("export");
         let target = exported.descriptor.target.clone();
 
         let successor = RemoteRuntime::with_connector(
             hub.clone(),
-            Arc::new(NonConnectingDialer { calls: AtomicUsize::new(0) }),
+            Arc::new(NonConnectingDialer {
+                calls: AtomicUsize::new(0),
+            }),
         );
         let (reads_tx, reads_rx) = mpsc::unbounded_channel();
         let (written_tx, mut written_rx) = mpsc::unbounded_channel();
@@ -2906,7 +3049,9 @@ mod tests {
             reads: tokio::sync::Mutex::new(reads_rx),
             written: written_tx,
         });
-        successor.import_transferred(exported, Some(transport)).expect("live import");
+        successor
+            .import_transferred(exported, Some(transport))
+            .expect("live import");
 
         reads_tx
             .send(Ok(ReadResult {
@@ -2985,7 +3130,9 @@ mod tests {
         // Export must fail because connection is poisoned
         let err = match runtime.export_for_transfer("sess-poisoned").await {
             Err(e) => e,
-            Ok(_) => panic!("Expected export_for_transfer to fail on poisoned connection, but it succeeded"),
+            Ok(_) => panic!(
+                "Expected export_for_transfer to fail on poisoned connection, but it succeeded"
+            ),
         };
         assert_eq!(err.kind, RemoteFailureKind::Protocol);
 
@@ -3048,7 +3195,10 @@ mod tests {
         }
 
         // Detach without kill
-        runtime.detach_without_kill("sess-detach").await.expect("detach");
+        runtime
+            .detach_without_kill("sess-detach")
+            .await
+            .expect("detach");
 
         // Drop runtime
         drop(runtime);
@@ -3082,8 +3232,18 @@ mod tests {
         let history = b"prompt \x1b[5nsecond-segment".to_vec();
         let boundary = 7 + b"\x1b[5n".len();
         let ranges = vec![
-            HistoryRange { cols: Some(80), rows: Some(24), start: 0, end: boundary },
-            HistoryRange { cols: Some(100), rows: Some(30), start: boundary, end: history.len() },
+            HistoryRange {
+                cols: Some(80),
+                rows: Some(24),
+                start: 0,
+                end: boundary,
+            },
+            HistoryRange {
+                cols: Some(100),
+                rows: Some(30),
+                start: boundary,
+                end: history.len(),
+            },
         ];
         let (tx, receiver) = tokio::sync::broadcast::channel(4);
         drop(tx);
@@ -3105,10 +3265,20 @@ mod tests {
 
         // Then: the query is gone and the second segment still starts exactly where its bytes do,
         // so slicing the cleaned history by these offsets yields the original segment text.
-        assert!(!attachment.snapshot.history.windows(4).any(|w| w == b"\x1b[5n"));
+        assert!(!attachment
+            .snapshot
+            .history
+            .windows(4)
+            .any(|w| w == b"\x1b[5n"));
         let second = &attachment.snapshot.history[mapped[1].start..mapped[1].end];
-        assert_eq!(second, b"second-segment", "offsets point at the wrong bytes");
-        assert_eq!(&attachment.snapshot.history[mapped[0].start..mapped[0].end], b"prompt ");
+        assert_eq!(
+            second, b"second-segment",
+            "offsets point at the wrong bytes"
+        );
+        assert_eq!(
+            &attachment.snapshot.history[mapped[0].start..mapped[0].end],
+            b"prompt "
+        );
     }
 
     #[test]

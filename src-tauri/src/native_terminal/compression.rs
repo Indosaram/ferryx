@@ -226,7 +226,10 @@ mod tests {
         );
         assert!(!scheduler.is_due(start + Duration::from_millis(1999)));
         assert!(scheduler.is_due(start + COMPRESSION_IDLE_DELAY));
-        assert_eq!(scheduler.next_wakeup(start + Duration::from_secs(5)), Some(Duration::ZERO));
+        assert_eq!(
+            scheduler.next_wakeup(start + Duration::from_secs(5)),
+            Some(Duration::ZERO)
+        );
 
         let later = start + Duration::from_millis(1500);
         scheduler.mark_activity(later);
@@ -262,7 +265,10 @@ mod tests {
         scheduler.record(due, CompressionStep::Pending);
 
         let next = due + COMPRESSION_STEP_INTERVAL;
-        assert!(!scheduler.should_step(next, 2), "a changed token must not step");
+        assert!(
+            !scheduler.should_step(next, 2),
+            "a changed token must not step"
+        );
         assert_eq!(scheduler.next_wakeup(next), Some(COMPRESSION_IDLE_DELAY));
         // The restarted wait is a fresh idle period, not a continuation.
         assert!(scheduler.should_step(next + COMPRESSION_IDLE_DELAY, 3));
@@ -273,7 +279,10 @@ mod tests {
         let mut scheduler = CompressionScheduler::default();
         let now = Instant::now();
         scheduler.arm_now(now);
-        assert!(scheduler.is_due(now), "a hidden-pane pass must not wait out the idle delay");
+        assert!(
+            scheduler.is_due(now),
+            "a hidden-pane pass must not wait out the idle delay"
+        );
         assert_eq!(scheduler.next_wakeup(now), Some(Duration::ZERO));
 
         assert!(scheduler.should_step(now, 0));
@@ -292,8 +301,14 @@ mod tests {
         let due = start + COMPRESSION_STEP_INTERVAL;
 
         scheduler.mark_background_activity(start + Duration::from_millis(1));
-        assert!(scheduler.is_due(due), "output must not move the pass back by the idle delay");
-        assert!(scheduler.should_step(due, 2), "a changed token must not restart the pass");
+        assert!(
+            scheduler.is_due(due),
+            "output must not move the pass back by the idle delay"
+        );
+        assert!(
+            scheduler.should_step(due, 2),
+            "a changed token must not restart the pass"
+        );
         scheduler.record(due, CompressionStep::Complete);
         assert_eq!(scheduler.next_wakeup(due), None);
 
@@ -323,7 +338,10 @@ mod tests {
         scheduler.mark_activity(start);
         let due = start + COMPRESSION_IDLE_DELAY;
 
-        assert_eq!(scheduler.run_due_step(due, false, &mut terminal).unwrap(), None);
+        assert_eq!(
+            scheduler.run_due_step(due, false, &mut terminal).unwrap(),
+            None
+        );
         assert_eq!(scheduler.next_wakeup(due), None);
     }
 
@@ -335,7 +353,10 @@ mod tests {
         scheduler.mark_activity(start);
 
         let early = start + Duration::from_millis(100);
-        assert_eq!(scheduler.run_due_step(early, true, &mut terminal).unwrap(), None);
+        assert_eq!(
+            scheduler.run_due_step(early, true, &mut terminal).unwrap(),
+            None
+        );
 
         let due = start + COMPRESSION_IDLE_DELAY;
         let step = scheduler

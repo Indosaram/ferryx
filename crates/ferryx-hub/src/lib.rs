@@ -5,9 +5,9 @@
 #![deny(clippy::print_stdout)]
 
 pub mod account_routing;
+pub mod adoption;
 pub mod agent_api;
 pub mod agent_control;
-pub mod adoption;
 pub mod autonomy;
 pub mod browser;
 pub mod chat;
@@ -16,15 +16,13 @@ pub mod checkpoint_import;
 pub mod child_env;
 #[cfg(feature = "hub-voice")]
 pub mod codex_speech;
-#[cfg(feature = "hub-voice")]
-pub mod realtime_speech;
+pub mod commitments;
 pub mod config;
 pub mod context;
 pub mod control;
 pub mod cron;
 pub mod cron_exec;
 pub mod cron_remediate;
-pub mod commitments;
 pub mod dashboard_api;
 pub mod discord_surface;
 #[cfg(feature = "hub-discord")]
@@ -64,10 +62,12 @@ pub mod owner_alert;
 pub mod owner_directives;
 pub mod paired_lane;
 pub mod readiness;
+#[cfg(feature = "hub-voice")]
+pub mod realtime_speech;
+pub mod report_adoption;
 pub mod report_feedback;
 pub mod report_gate;
 pub mod report_mutation;
-pub mod report_adoption;
 pub mod report_rules;
 pub mod retention;
 pub mod schedule;

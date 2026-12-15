@@ -92,7 +92,11 @@ pub async fn cmd_browser_sign_in_handoff_plan<R: Runtime>(
 
 /// How an OS auth session ended, for the handoff bar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "outcome", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "outcome",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum AuthSessionResult {
     Completed { callback_url: String },
     Cancelled,
@@ -316,7 +320,14 @@ mod tests {
     #[test]
     fn sign_in_track_accepts_a_live_chromium_tab_of_the_profile() {
         let profile = BrowserProfileId::Default;
-        assert!(check_sign_in_track("accounts.google.com", TARGET, true, Some(&profile), &profile).is_ok());
+        assert!(check_sign_in_track(
+            "accounts.google.com",
+            TARGET,
+            true,
+            Some(&profile),
+            &profile
+        )
+        .is_ok());
     }
 
     #[test]
@@ -324,14 +335,52 @@ mod tests {
         let profile = BrowserProfileId::Default;
         let other = BrowserProfileId::Named("work".into());
         let host = "accounts.google.com";
-        assert!(rejected(check_sign_in_track("evil.test", TARGET, true, Some(&profile), &profile)));
-        assert!(rejected(check_sign_in_track("", TARGET, true, Some(&profile), &profile)));
-        assert!(rejected(check_sign_in_track(host, "http://mail.google.com/", true, Some(&profile), &profile)));
-        assert!(rejected(check_sign_in_track(host, "not a url", true, Some(&profile), &profile)));
+        assert!(rejected(check_sign_in_track(
+            "evil.test",
+            TARGET,
+            true,
+            Some(&profile),
+            &profile
+        )));
+        assert!(rejected(check_sign_in_track(
+            "",
+            TARGET,
+            true,
+            Some(&profile),
+            &profile
+        )));
+        assert!(rejected(check_sign_in_track(
+            host,
+            "http://mail.google.com/",
+            true,
+            Some(&profile),
+            &profile
+        )));
+        assert!(rejected(check_sign_in_track(
+            host,
+            "not a url",
+            true,
+            Some(&profile),
+            &profile
+        )));
         // An unknown or empty tab id has no session and no engine tab.
-        assert!(rejected(check_sign_in_track(host, TARGET, false, None, &profile)));
+        assert!(rejected(check_sign_in_track(
+            host, TARGET, false, None, &profile
+        )));
         // A system-webview tab of the profile.
-        assert!(rejected(check_sign_in_track(host, TARGET, false, Some(&profile), &profile)));
-        assert!(rejected(check_sign_in_track(host, TARGET, true, Some(&other), &profile)));
+        assert!(rejected(check_sign_in_track(
+            host,
+            TARGET,
+            false,
+            Some(&profile),
+            &profile
+        )));
+        assert!(rejected(check_sign_in_track(
+            host,
+            TARGET,
+            true,
+            Some(&other),
+            &profile
+        )));
     }
 }

@@ -96,7 +96,10 @@ pub struct ArchivedGoal {
 impl ArchivedGoal {
     /// `archived:<supervisor_id>:<goal_id>`: the holder's idempotency key for this adoption.
     pub fn source_id(&self) -> String {
-        format!("{ARCHIVED_SOURCE_PREFIX}{}:{}", self.supervisor_id, self.goal_id)
+        format!(
+            "{ARCHIVED_SOURCE_PREFIX}{}:{}",
+            self.supervisor_id, self.goal_id
+        )
     }
 
     /// The `supervisor.request` envelope that adopts this goal into the holder.
@@ -236,7 +239,11 @@ fn scratch_copy(hub_dir: &Path, from: &Path) -> io::Result<(PathBuf, PathBuf)> {
 /// returns, so neither the live database nor an archive is ever opened (no SQLite handle,
 /// `-shm` or `-wal` of this process stays on them; on Windows an open handle keeps the hub
 /// directory from being removed).
-async fn read_scratch_copy<T, F, Fut>(hub_dir: &Path, from: PathBuf, read: F) -> Result<T, AdoptionError>
+async fn read_scratch_copy<T, F, Fut>(
+    hub_dir: &Path,
+    from: PathBuf,
+    read: F,
+) -> Result<T, AdoptionError>
 where
     F: FnOnce(PathBuf) -> Fut,
     Fut: Future<Output = Result<T, AdoptionError>>,
@@ -260,7 +267,12 @@ where
 /// Every supervisor id of the hub database at `db` (empty without the table), read from a
 /// scratch copy ([`read_scratch_copy`]): the live database is never opened here.
 async fn local_supervisor_ids(hub_dir: &Path, db: PathBuf) -> Result<Vec<String>, AdoptionError> {
-    read_scratch_copy(hub_dir, db, |copy| async move { supervisor_ids_of(&copy).await }).await
+    read_scratch_copy(
+        hub_dir,
+        db,
+        |copy| async move { supervisor_ids_of(&copy).await },
+    )
+    .await
 }
 
 async fn supervisor_ids_of(copy: &Path) -> Result<Vec<String>, AdoptionError> {
@@ -390,7 +402,10 @@ pub async fn archived_goals(hub_dir: &Path) -> Result<Vec<ArchivedGoal>, Adoptio
     else {
         return Err(AdoptionError::NoArchive);
     };
-    read_scratch_copy(hub_dir, archive, |copy| async move { read_open_goals(&copy).await }).await
+    read_scratch_copy(hub_dir, archive, |copy| async move {
+        read_open_goals(&copy).await
+    })
+    .await
 }
 
 type GoalRow = (

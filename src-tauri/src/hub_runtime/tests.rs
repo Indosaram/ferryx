@@ -10,7 +10,10 @@ async fn machine_bridge() -> (tempfile::TempDir, DaemonBridge) {
             Some(root.path().join("auth")),
         );
         let gateway = Arc::clone(server.remote_state());
-        assert!(gateway.machine_services.is_some(), "the daemon state carries machine services");
+        assert!(
+            gateway.machine_services.is_some(),
+            "the daemon state carries machine services"
+        );
         Ok((root, DaemonBridge::new(DaemonClient::new(), Some(gateway))))
     })
     .await
@@ -19,7 +22,13 @@ async fn machine_bridge() -> (tempfile::TempDir, DaemonBridge) {
 
 fn machine_catalog(bridge: &DaemonBridge) -> crate::remote::workspace_catalog::Catalog {
     let gateway = bridge.gateway.as_ref().expect("gateway");
-    gateway.machine_services.as_ref().expect("services").workspaces.catalog().expect("catalog")
+    gateway
+        .machine_services
+        .as_ref()
+        .expect("services")
+        .workspaces
+        .catalog()
+        .expect("catalog")
 }
 
 /// A temp repo with one commit and a linked worktree `<repo>-lanes/lane` outside its root,
@@ -59,7 +68,10 @@ fn standby_under(holder: &str) -> crate::daemon::supervisor_lease_role::Role {
 /// Pull outcomes a test scripts: the instant of every pull, answered from `stored`.
 fn scripted_pulls(
     stored: impl Fn(usize) -> bool + Send + 'static,
-) -> (impl FnMut() -> std::future::Ready<bool>, tokio::sync::mpsc::UnboundedReceiver<tokio::time::Instant>) {
+) -> (
+    impl FnMut() -> std::future::Ready<bool>,
+    tokio::sync::mpsc::UnboundedReceiver<tokio::time::Instant>,
+) {
     let (pulled_tx, pulled) = tokio::sync::mpsc::unbounded_channel();
     let mut count = 0;
     let pull = move || {
@@ -70,13 +82,21 @@ fn scripted_pulls(
     (pull, pulled)
 }
 
-fn drained(pulled: &mut tokio::sync::mpsc::UnboundedReceiver<tokio::time::Instant>) -> Vec<tokio::time::Instant> {
+fn drained(
+    pulled: &mut tokio::sync::mpsc::UnboundedReceiver<tokio::time::Instant>,
+) -> Vec<tokio::time::Instant> {
     std::iter::from_fn(|| pulled.try_recv().ok()).collect()
 }
 
 /// A stub hub on a real run-now socket: it records the request line and answers `receipt`.
 #[cfg(unix)]
-fn stub_run_now_socket(receipt: &'static str) -> (tempfile::TempDir, std::path::PathBuf, std::thread::JoinHandle<String>) {
+fn stub_run_now_socket(
+    receipt: &'static str,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::thread::JoinHandle<String>,
+) {
     use std::io::{BufRead, Write};
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("cron-run-now.sock");
@@ -86,7 +106,10 @@ fn stub_run_now_socket(receipt: &'static str) -> (tempfile::TempDir, std::path::
         let mut reader = std::io::BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        reader.get_mut().write_all(format!("{receipt}\n").as_bytes()).unwrap();
+        reader
+            .get_mut()
+            .write_all(format!("{receipt}\n").as_bytes())
+            .unwrap();
         line
     });
     (dir, socket, served)
@@ -97,7 +120,9 @@ async fn lane_pool() -> ferryx_hub::goals::SqlitePool {
     ferryx_hub::lanes::state::insert_lane(&pool, "ledger", "Ledger", "lead", "/tmp", "file marker")
         .await
         .unwrap();
-    ferryx_hub::lanes::state::set_pane(&pool, "ledger", "pane-1").await.unwrap();
+    ferryx_hub::lanes::state::set_pane(&pool, "ledger", "pane-1")
+        .await
+        .unwrap();
     pool
 }
 
@@ -162,11 +187,16 @@ impl LeaseGate for FakeLease {
     }
 
     fn current_role(&self) -> Role {
-        if self.allows_hub() { Role::Holder { fence: 7 } } else { held_by_b() }
+        if self.allows_hub() {
+            Role::Holder { fence: 7 }
+        } else {
+            held_by_b()
+        }
     }
 
     async fn try_acquire(&self) -> Option<Role> {
-        self.acquires.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.acquires
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.acquire_grants {
             self.allows.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -221,7 +251,10 @@ fn counting_open(
 }
 
 fn inputs_of(launch: &HubLaunch) -> HubInputs {
-    HubInputs { server: Arc::clone(&launch.server), config: launch.config.clone() }
+    HubInputs {
+        server: Arc::clone(&launch.server),
+        config: launch.config.clone(),
+    }
 }
 
 /// A standby that has known no holder for `unknown_for`.
@@ -256,26 +289,49 @@ async fn a_staged_database_case() {
     assert!(sv::identities(&local).await.unwrap().is_empty());
     let incoming = staged_database(&database).unwrap();
     let imported = ferryx_hub::storage::connect(&incoming).await.unwrap();
-    sv::provision_owner(&imported, "slack:T1:U-owner", "ferryx", "github.com/example/ferryx", "host-b", "/repo/.git")
-        .await
-        .unwrap();
+    sv::provision_owner(
+        &imported,
+        "slack:T1:U-owner",
+        "ferryx",
+        "github.com/example/ferryx",
+        "host-b",
+        "/repo/.git",
+    )
+    .await
+    .unwrap();
     ferryx_hub::storage::close_fully(&imported).await;
 
     assert!(close_for_staged_swap(&local, &database).await.unwrap());
     assert!(local.is_closed(), "the old pool is closed before the swap");
-    assert!(!dir.path().join("hub.sqlite.incoming-wal").exists(), "the staged WAL was folded in");
+    assert!(
+        !dir.path().join("hub.sqlite.incoming-wal").exists(),
+        "the staged WAL was folded in"
+    );
     // The promotion reopens through the import's swap, as Hub::open does.
     let reopened = ferryx_hub::checkpoint_import::open_with_staged_swap(&database, 1_800_000_000)
         .await
         .unwrap();
     assert!(!incoming.exists());
-    assert_eq!(sv::identities(&reopened).await.unwrap().len(), 1, "the imported supervisor is there");
+    assert_eq!(
+        sv::identities(&reopened).await.unwrap().len(),
+        1,
+        "the imported supervisor is there"
+    );
     let backup = dir.path().join("hub.sqlite.pre-move-1800000000");
-    assert!(backup.exists(), "the replaced database is kept as a pre-move backup");
+    assert!(
+        backup.exists(),
+        "the replaced database is kept as a pre-move backup"
+    );
     let kept = ferryx_hub::storage::connect(&backup).await.unwrap();
-    assert!(sv::identities(&kept).await.unwrap().is_empty(), "the backup is the old database");
+    assert!(
+        sv::identities(&kept).await.unwrap().is_empty(),
+        "the backup is the old database"
+    );
     kept.close().await;
-    assert!(!close_for_staged_swap(&reopened, &database).await.unwrap(), "nothing staged: nothing swapped");
+    assert!(
+        !close_for_staged_swap(&reopened, &database).await.unwrap(),
+        "nothing staged: nothing swapped"
+    );
     assert!(!reopened.is_closed());
 }
 
@@ -310,7 +366,8 @@ impl CountingEffects {
 #[async_trait]
 impl GenerationEffects for CountingEffects {
     async fn flush_pending(&self, _pool: &ferryx_hub::goals::SqlitePool) {
-        self.flushes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.flushes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     async fn launch_pane(&self, _launch: &HubLaunch, _cwd: &str, _command: &[String]) {
@@ -367,11 +424,16 @@ fn pane_config() -> HubConfig {
 
 /// [`start_opened`] with a relay whose lease client answers `holder`: the gate it bound and
 /// the running slot control.sock was served with.
-async fn start_opened_with(launch: HubLaunch, holder: bool) -> (Arc<dyn LeaseGate>, SupervisorView) {
+async fn start_opened_with(
+    launch: HubLaunch,
+    holder: bool,
+) -> (Arc<dyn LeaseGate>, SupervisorView) {
     set_lease_gate(None);
     let (_published, published) = tokio::sync::watch::channel(0u64);
     let bound = Arc::new(std::sync::Mutex::new(Vec::<Arc<dyn LeaseGate>>::new()));
-    let served = Arc::new(std::sync::Mutex::new(None::<Arc<tokio::sync::Mutex<Option<Generation>>>>));
+    let served = Arc::new(std::sync::Mutex::new(
+        None::<Arc<tokio::sync::Mutex<Option<Generation>>>>,
+    ));
     let binds = Arc::clone(&bound);
     let serves = Arc::clone(&served);
     let followers = start_opened(
@@ -393,10 +455,21 @@ async fn start_opened_with(launch: HubLaunch, holder: bool) -> (Arc<dyn LeaseGat
     for task in followers {
         task.abort();
     }
-    let gate = bound.lock().unwrap().pop().expect("the relay's lease client was bound");
-    let running = served.lock().unwrap().take().expect("control.sock was served");
+    let gate = bound
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("the relay's lease client was bound");
+    let running = served
+        .lock()
+        .unwrap()
+        .take()
+        .expect("control.sock was served");
     let (hub, published) = supervisor_view().expect("the hub is published for the view");
-    assert!(Arc::ptr_eq(&published, &running), "control.sock serves the published slot");
+    assert!(
+        Arc::ptr_eq(&published, &running),
+        "control.sock serves the published slot"
+    );
     (gate, (hub, running))
 }
 
@@ -406,7 +479,11 @@ struct CountingChat(std::sync::atomic::AtomicUsize);
 
 #[async_trait]
 impl ferryx_hub::chat::router::Outbound for CountingChat {
-    async fn send(&self, _session: &ferryx_hub::chat::session::SessionKey, _text: &str) -> ferryx_hub::error::Result<()> {
+    async fn send(
+        &self,
+        _session: &ferryx_hub::chat::session::SessionKey,
+        _text: &str,
+    ) -> ferryx_hub::error::Result<()> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
@@ -446,7 +523,11 @@ impl LeaseGate for StandbyOnThisThread {
     }
 
     fn current_role(&self) -> Role {
-        if self.allows_hub() { Role::Holder { fence: 7 } } else { held_by_b() }
+        if self.allows_hub() {
+            Role::Holder { fence: 7 }
+        } else {
+            held_by_b()
+        }
     }
 
     async fn try_acquire(&self) -> Option<Role> {
@@ -478,7 +559,9 @@ impl LeaseGate for Granted {
     }
 
     fn current_role(&self) -> Role {
-        Role::Holder { fence: self.0.fence }
+        Role::Holder {
+            fence: self.0.fence,
+        }
     }
 
     async fn try_acquire(&self) -> Option<Role> {
@@ -501,13 +584,16 @@ async fn own_process_origin() -> crate::daemon::supervisor_peer::PeerOrigin {
     {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+        let (client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
         let _client = client.unwrap();
         let stream = accepted.unwrap().0;
         let (peer, local) = (stream.peer_addr().unwrap(), stream.local_addr().unwrap());
-        tokio::task::spawn_blocking(move || crate::daemon::supervisor_peer_win::sys::identify(peer, local))
-            .await
-            .unwrap()
+        tokio::task::spawn_blocking(move || {
+            crate::daemon::supervisor_peer_win::sys::identify(peer, local)
+        })
+        .await
+        .unwrap()
     }
 }
 

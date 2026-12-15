@@ -14,7 +14,8 @@ use ferryx_hub::HubConfig;
 use crate::browser::vault::keystore::{self, KeyStore, KeystoreError};
 
 fn calendar_dir() -> Option<PathBuf> {
-    crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key)).map(|dir| dir.join("calendar"))
+    crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
+        .map(|dir| dir.join("calendar"))
 }
 
 /// The calendar crate's secret store over the OS keystore. The keystore names a DPAPI key
@@ -52,7 +53,11 @@ pub fn open_registry() -> Result<Registry, String> {
     let dir = calendar_dir().ok_or("no Ferryx data directory")?;
     let secrets = KeystoreSecrets(keystore::platform(&dir));
     let http = ferryx_calendar::ReqwestHttp::try_new().map_err(|error| error.to_string())?;
-    Ok(Registry::new(dir.join("connections.json"), Arc::new(secrets), Arc::new(http)))
+    Ok(Registry::new(
+        dir.join("connections.json"),
+        Arc::new(secrets),
+        Arc::new(http),
+    ))
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -148,7 +153,10 @@ mod tests {
 
     #[test]
     fn keystore_slots_are_file_name_safe() {
-        assert_eq!(slot(&ferryx_calendar::secret_account("google-1")), "calendar-google-1");
+        assert_eq!(
+            slot(&ferryx_calendar::secret_account("google-1")),
+            "calendar-google-1"
+        );
     }
 
     #[test]
@@ -156,7 +164,10 @@ mod tests {
         use ferryx_calendar::SecretStore;
         let secrets = KeystoreSecrets(Box::new(keystore::MemoryKeyStore::default()));
         secrets.store("calendar:ics-1", b"token").unwrap();
-        assert_eq!(secrets.load("calendar:ics-1").unwrap(), Some(b"token".to_vec()));
+        assert_eq!(
+            secrets.load("calendar:ics-1").unwrap(),
+            Some(b"token".to_vec())
+        );
         secrets.delete("calendar:ics-1").unwrap();
         assert_eq!(secrets.load("calendar:ics-1").unwrap(), None);
     }

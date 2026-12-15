@@ -106,7 +106,11 @@ pub struct ReplayGap {
 
 impl ReplayGap {
     pub fn new(requested_after_offset: u64, resumed_at_offset: u64) -> Self {
-        Self { resumed_at_offset, requested_after_offset, retained_from_offset: resumed_at_offset }
+        Self {
+            resumed_at_offset,
+            requested_after_offset,
+            retained_from_offset: resumed_at_offset,
+        }
     }
 
     /// The typed `REPLAY_GAP` refusal, carrying the offset the daemon must continue at.
@@ -452,7 +456,10 @@ impl ReplayLog {
     /// window, which is the only case that has a backing buffer to take a remainder of.
     fn write_index(&self, skip: usize) -> usize {
         let backing = self.storage.len();
-        debug_assert!(backing > 0, "a window over a zero-capacity log has no index");
+        debug_assert!(
+            backing > 0,
+            "a window over a zero-capacity log has no index"
+        );
         (self.start + skip) % backing
     }
 
@@ -499,21 +506,35 @@ mod tests {
         // This push overflows: the retained suffix goes away entirely.
         log.push(b"ij");
         assert_eq!(log.head(), 10);
-        assert_eq!(log.retained_bytes(), 0, "the retained suffix is discarded entirely");
+        assert_eq!(
+            log.retained_bytes(),
+            0,
+            "the retained suffix is discarded entirely"
+        );
         assert_eq!(log.start_offset(), 10);
         assert!(log.is_empty());
         assert_eq!(log.reset_count(), 1);
-        assert_eq!(log.allocated_bytes(), 8, "the reset frees the window, not the allocation");
+        assert_eq!(
+            log.allocated_bytes(),
+            8,
+            "the reset frees the window, not the allocation"
+        );
 
         let gap = log.take_gap().expect("overflow must publish a gap");
         assert_eq!(gap.resumed_at_offset, 10);
-        assert_eq!(gap.resumed_at_offset, log.head(), "the resume offset is the current head");
+        assert_eq!(
+            gap.resumed_at_offset,
+            log.head(),
+            "the resume offset is the current head"
+        );
         assert_eq!(gap.requested_after_offset, 8);
         assert_eq!(gap.retained_from_offset, 10);
         assert!(log.take_gap().is_none(), "a gap is consumed exactly once");
 
         // The seek that produced the overflow is refused, naming the resume offset.
-        let error = log.try_read_from(0).expect_err("lost range must not replay");
+        let error = log
+            .try_read_from(0)
+            .expect_err("lost range must not replay");
         assert_eq!(error.code, KeeperErrorCode::ReplayGap);
         assert_eq!(error.offset, Some(10));
 
@@ -521,7 +542,10 @@ mod tests {
         log.push(b"klm");
         assert_eq!(log.read_from(10).expect("post-reset range"), b"klm");
         assert!(log.covers(10) && log.covers(13));
-        assert!(!log.covers(9), "the byte before the resume offset is not covered");
+        assert!(
+            !log.covers(9),
+            "the byte before the resume offset is not covered"
+        );
     }
 
     #[test]
@@ -562,7 +586,10 @@ mod tests {
         assert_eq!(log.retained_bytes(), 2);
         log.push(b"1;32mred");
         assert_eq!(log.head(), 10);
-        assert!(log.is_empty(), "the overflow discards the retained suffix whole");
+        assert!(
+            log.is_empty(),
+            "the overflow discards the retained suffix whole"
+        );
         assert_eq!(log.take_gap().expect("gap").resumed_at_offset, 10);
 
         // The next read begins in the middle of a sequence (the CSI tail). The log does not align
@@ -570,7 +597,10 @@ mod tests {
         // parser before consuming them.
         log.push(b"mst");
         assert_eq!(log.read_from(10).expect("post-reset"), b"mst");
-        assert!(log.read_from(9).is_err(), "no pre-head byte is served after a reset");
+        assert!(
+            log.read_from(9).is_err(),
+            "no pre-head byte is served after a reset"
+        );
     }
 
     #[test]
@@ -578,13 +608,25 @@ mod tests {
         let mut log = ReplayLog::new("s1", 4);
         log.push(b"abc");
         log.push(b"def"); // overflows at head 6
-        let gap = log.pending_gap().expect("published at the reset, not on demand");
+        let gap = log
+            .pending_gap()
+            .expect("published at the reset, not on demand");
         assert_eq!(gap.resumed_at_offset, 6);
-        assert_eq!(gap.requested_after_offset, 3, "the run whose push overflowed");
-        assert!(log.read_from(3).is_err(), "the byte before the head is not served");
+        assert_eq!(
+            gap.requested_after_offset, 3,
+            "the run whose push overflowed"
+        );
+        assert!(
+            log.read_from(3).is_err(),
+            "the byte before the head is not served"
+        );
 
         log.push(b"gh");
-        assert_eq!(log.pending_gap(), Some(gap), "still pending until the consumer takes it");
+        assert_eq!(
+            log.pending_gap(),
+            Some(gap),
+            "still pending until the consumer takes it"
+        );
         assert_eq!(log.take_gap(), Some(gap));
         assert_eq!(log.read_from(6).expect("post-reset"), b"gh");
     }
@@ -596,8 +638,15 @@ mod tests {
         assert_eq!(log.truncate_before(4), 4);
         assert_eq!(log.start_offset(), 4);
         assert_eq!(log.retained_bytes(), 6);
-        assert_eq!(log.allocated_bytes(), 64, "a truncation moves the window without reallocating");
-        assert_eq!(log.read_from(4).expect("at the checkpoint offset"), b"456789");
+        assert_eq!(
+            log.allocated_bytes(),
+            64,
+            "a truncation moves the window without reallocating"
+        );
+        assert_eq!(
+            log.read_from(4).expect("at the checkpoint offset"),
+            b"456789"
+        );
         // Pre-checkpoint bytes are gone; asking for them is a gap, not a silent drop.
         assert!(log.read_from(0).is_err());
         log.push(b"ab");
@@ -648,14 +697,25 @@ mod tests {
         assert_eq!(log.capacity(), 16);
         for byte in 0..64u8 {
             log.push(&[byte]);
-            assert_eq!(log.allocated_bytes(), allocated, "no push may resize the buffer");
+            assert_eq!(
+                log.allocated_bytes(),
+                allocated,
+                "no push may resize the buffer"
+            );
             assert!(log.retained_bytes() <= log.capacity());
         }
         let keep_from = log.head().saturating_sub(4);
         log.truncate_before(keep_from);
         assert_eq!(log.allocated_bytes(), allocated);
-        assert_eq!(log.retained_bytes(), 4, "the four bytes from keep_from to the head");
-        assert_eq!(log.read_from(keep_from).expect("covered"), vec![60, 61, 62, 63]);
+        assert_eq!(
+            log.retained_bytes(),
+            4,
+            "the four bytes from keep_from to the head"
+        );
+        assert_eq!(
+            log.read_from(keep_from).expect("covered"),
+            vec![60, 61, 62, 63]
+        );
     }
 
     #[test]
@@ -674,7 +734,11 @@ mod tests {
         let reserved = out.capacity();
         assert_eq!(log.read_into(9, &mut out).expect("covered"), 3);
         assert_eq!(out, b"xyz");
-        assert_eq!(out.capacity(), reserved, "the pre-charged buffer was reused, not regrown");
+        assert_eq!(
+            out.capacity(),
+            reserved,
+            "the pre-charged buffer was reused, not regrown"
+        );
 
         // A gap copies nothing, so the buffer keeps whatever it already held.
         let gap = log.read_into(0, &mut out).expect_err("a gap");
@@ -707,8 +771,9 @@ mod tests {
         // log's real footprint is its cap. 64 logs at 1 KiB must hold 64 KiB however they were
         // pushed, truncated or reset - never the 2x a doubling `Vec` can retain.
         let cap = 1024usize;
-        let mut logs: Vec<ReplayLog> =
-            (0..64).map(|n| ReplayLog::new(format!("s{n}"), cap)).collect();
+        let mut logs: Vec<ReplayLog> = (0..64)
+            .map(|n| ReplayLog::new(format!("s{n}"), cap))
+            .collect();
         for log in &mut logs {
             for _ in 0..40 {
                 log.push(&[b'x'; 97]);
@@ -718,7 +783,11 @@ mod tests {
             log.push(&[b'y'; 200]);
         }
         let held: usize = logs.iter().map(ReplayLog::allocated_bytes).sum();
-        assert_eq!(held, 64 * cap, "retained bytes may vary; the allocation may not");
+        assert_eq!(
+            held,
+            64 * cap,
+            "retained bytes may vary; the allocation may not"
+        );
         for log in &logs {
             assert!(log.retained_bytes() <= log.capacity());
             assert_eq!(log.allocated_bytes(), cap);
@@ -741,7 +810,10 @@ mod tests {
         log.push(b"abc");
         log.push(b"defgh");
         assert_eq!(log.head(), 8);
-        assert!(log.pending_gap().is_none(), "a full window is not an overflow");
+        assert!(
+            log.pending_gap().is_none(),
+            "a full window is not an overflow"
+        );
         assert_eq!(log.read_from(0).expect("covered"), b"abcdefgh");
 
         // And the next byte is what overflows.
@@ -767,13 +839,18 @@ mod tests {
         let second = log.pending_gap().expect("second gap supersedes the first");
         assert_eq!(second.resumed_at_offset, 10);
         assert_eq!(second.resumed_at_offset, log.head());
-        assert_eq!(second.requested_after_offset, 5, "the head before the overflowing push");
+        assert_eq!(
+            second.requested_after_offset, 5,
+            "the head before the overflowing push"
+        );
         assert_eq!(log.reset_count(), 2);
         assert!(log.is_empty());
 
         // Either gap's offset is at or below the head, so a reader that names one is told to resume
         // at the newest head rather than at a point whose bytes are no longer there.
-        let stale = log.try_read_from(first.requested_after_offset).expect_err("lost");
+        let stale = log
+            .try_read_from(first.requested_after_offset)
+            .expect_err("lost");
         assert_eq!(stale.offset, Some(10));
         assert_eq!(log.try_read_from(0).expect_err("lost").offset, Some(10));
 
@@ -787,10 +864,16 @@ mod tests {
         log.push(b"abc");
         assert_eq!(log.covered_len(4), None);
         let gap = log.read_from(4).expect_err("beyond the head");
-        assert_eq!(gap.requested_after_offset, 4, "the caller's own offset, as asked");
+        assert_eq!(
+            gap.requested_after_offset, 4,
+            "the caller's own offset, as asked"
+        );
         assert_eq!(gap.resumed_at_offset, 3, "the newest byte that exists");
         assert_eq!(gap.retained_from_offset, 0);
-        assert!(log.covers(3), "the head itself is covered: nothing was lost");
+        assert!(
+            log.covers(3),
+            "the head itself is covered: nothing was lost"
+        );
         assert!(!log.covers(4));
     }
 
@@ -821,7 +904,9 @@ mod tests {
         assert_eq!(budget.replay_bytes(), REPLAY_SESSION_BYTES as u64);
 
         let pattern = |start: usize, len: usize| -> Vec<u8> {
-            (start..start + len).map(|i| ((i * 31 + 7) % 251) as u8).collect()
+            (start..start + len)
+                .map(|i| ((i * 31 + 7) % 251) as u8)
+                .collect()
         };
 
         // Fill 48 KiB, truncate 32 KiB, then push 40 KiB so the window wraps inside 64 KiB.
@@ -833,7 +918,8 @@ mod tests {
         assert_eq!(log.allocated_bytes(), REPLAY_INITIAL_BYTES);
         assert_eq!(log.retained_bytes(), 56 * 1024);
         assert_eq!(
-            log.read_from(32 * 1024).expect("wrapped window inside 64 KiB"),
+            log.read_from(32 * 1024)
+                .expect("wrapped window inside 64 KiB"),
             pattern(32 * 1024, 56 * 1024)
         );
 
@@ -846,10 +932,7 @@ mod tests {
             log.read_from(32 * 1024).expect("linearized after growth"),
             pattern(32 * 1024, 80 * 1024)
         );
-        assert_eq!(
-            log.snapshot(),
-            (32 * 1024, pattern(32 * 1024, 80 * 1024))
-        );
+        assert_eq!(log.snapshot(), (32 * 1024, pattern(32 * 1024, 80 * 1024)));
 
         // Wrap inside 128 KiB and grow again to 256 KiB.
         assert_eq!(log.truncate_before(96 * 1024), 96 * 1024);
@@ -874,7 +957,10 @@ mod tests {
         log.push(b"!");
         assert!(log.is_empty());
         assert_eq!(log.allocated_bytes(), REPLAY_SESSION_BYTES);
-        assert_eq!(log.take_gap().expect("gap").resumed_at_offset, head_before + 1);
+        assert_eq!(
+            log.take_gap().expect("gap").resumed_at_offset,
+            head_before + 1
+        );
 
         budget.release_replay(REPLAY_SESSION_BYTES as u64);
         assert_eq!(budget.replay_bytes(), 0);

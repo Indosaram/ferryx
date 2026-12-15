@@ -88,7 +88,9 @@ impl OwnerLanguage {
                 '<' => markup = true,
                 '>' => markup = false,
                 _ if markup => {}
-                '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' => hangul += 1,
+                '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' => {
+                    hangul += 1
+                }
                 c if c.is_ascii_alphabetic() => latin += 1,
                 _ => {}
             }
@@ -128,7 +130,12 @@ impl GoalProgress {
     pub fn active(&self) -> bool {
         matches!(
             self.run_state.as_str(),
-            "ready" | "dispatching" | "running" | "waiting_children" | "waiting_event" | "verifying"
+            "ready"
+                | "dispatching"
+                | "running"
+                | "waiting_children"
+                | "waiting_event"
+                | "verifying"
         )
     }
 }
@@ -225,8 +232,12 @@ pub trait ObligationNotifier: Send + Sync {
 }
 
 pub async fn open_obligation(
-    pool: &SqlitePool, adapter: &str, conversation_id: &str, source_message_id: &str,
-    channel_id: Option<&str>, thread_id: Option<&str>,
+    pool: &SqlitePool,
+    adapter: &str,
+    conversation_id: &str,
+    source_message_id: &str,
+    channel_id: Option<&str>,
+    thread_id: Option<&str>,
 ) -> crate::error::Result<i64> {
     sqlx::query(
         "INSERT INTO owner_answer_obligations(adapter, conversation_id, source_message_id, channel_id, thread_id, admitted_at)
@@ -235,8 +246,13 @@ pub async fn open_obligation(
     .bind(adapter).bind(conversation_id).bind(source_message_id)
     .bind(channel_id).bind(thread_id).bind(Utc::now().to_rfc3339())
     .execute(pool).await?;
-    Ok(sqlx::query_scalar("SELECT id FROM owner_answer_obligations WHERE adapter = ? AND source_message_id = ?")
-        .bind(adapter).bind(source_message_id).fetch_one(pool).await?)
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM owner_answer_obligations WHERE adapter = ? AND source_message_id = ?",
+    )
+    .bind(adapter)
+    .bind(source_message_id)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// One owner request an adapter admitted: where it came from and the owner's own words.
@@ -254,7 +270,10 @@ pub struct OwnerRequest<'a> {
 
 /// [`open_obligation`] that also keeps the owner's words: the language the holding lines use
 /// and the first 500 characters the continuation notice quotes.
-pub async fn open_owner_request(pool: &SqlitePool, request: &OwnerRequest<'_>) -> crate::error::Result<i64> {
+pub async fn open_owner_request(
+    pool: &SqlitePool,
+    request: &OwnerRequest<'_>,
+) -> crate::error::Result<i64> {
     let id = open_obligation(
         pool,
         request.adapter,
@@ -264,7 +283,12 @@ pub async fn open_owner_request(pool: &SqlitePool, request: &OwnerRequest<'_>) -
         request.thread_id,
     )
     .await?;
-    let text: String = request.text.trim().chars().take(REQUEST_TEXT_CHARS).collect();
+    let text: String = request
+        .text
+        .trim()
+        .chars()
+        .take(REQUEST_TEXT_CHARS)
+        .collect();
     sqlx::query("UPDATE owner_answer_obligations SET language = ?, request_text = ? WHERE id = ?")
         .bind(OwnerLanguage::detect(request.text).code())
         .bind(text)
@@ -298,7 +322,12 @@ pub async fn open_and_arm(
     }
 }
 
-pub async fn update_status(pool: &SqlitePool, adapter: &str, source_message_id: &str, status: &str) -> crate::error::Result<()> {
+pub async fn update_status(
+    pool: &SqlitePool,
+    adapter: &str,
+    source_message_id: &str,
+    status: &str,
+) -> crate::error::Result<()> {
     sqlx::query("UPDATE owner_answer_obligations SET turn_status = ? WHERE adapter = ? AND source_message_id = ? AND answered_at IS NULL")
         .bind(status).bind(adapter).bind(source_message_id).execute(pool).await?;
     Ok(())
@@ -318,10 +347,19 @@ pub const UNANSWERED: &str = "unanswered";
 pub const STOPPED: &str = "stopped";
 
 async fn load(pool: &SqlitePool, id: i64) -> crate::error::Result<Option<Obligation>> {
-    Ok(sqlx::query_as("SELECT * FROM owner_answer_obligations WHERE id = ?").bind(id).fetch_optional(pool).await?)
+    Ok(
+        sqlx::query_as("SELECT * FROM owner_answer_obligations WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?,
+    )
 }
 
-pub async fn mark_answered(pool: &SqlitePool, adapter: &str, source_message_id: &str) -> crate::error::Result<()> {
+pub async fn mark_answered(
+    pool: &SqlitePool,
+    adapter: &str,
+    source_message_id: &str,
+) -> crate::error::Result<()> {
     sqlx::query("UPDATE owner_answer_obligations SET answered_at = ?, delivery_state = 'delivered', last_error = NULL WHERE adapter = ? AND source_message_id = ? AND answered_at IS NULL")
         .bind(Utc::now().to_rfc3339()).bind(adapter).bind(source_message_id).execute(pool).await?;
     Ok(())
@@ -334,7 +372,12 @@ pub async fn note_answered(pool: &SqlitePool, adapter: &str, source_message_id: 
     }
 }
 
-pub async fn mark_delivery_uncertain(pool: &SqlitePool, adapter: &str, source_message_id: &str, error: &str) -> crate::error::Result<()> {
+pub async fn mark_delivery_uncertain(
+    pool: &SqlitePool,
+    adapter: &str,
+    source_message_id: &str,
+    error: &str,
+) -> crate::error::Result<()> {
     sqlx::query("UPDATE owner_answer_obligations SET delivery_state = 'uncertain', last_error = ? WHERE adapter = ? AND source_message_id = ? AND answered_at IS NULL")
         .bind(error).bind(adapter).bind(source_message_id).execute(pool).await?;
     Ok(())
@@ -347,7 +390,10 @@ pub async fn uncertain_deliveries(pool: &SqlitePool) -> crate::error::Result<Vec
 /// The goal the obligation's request admitted, when it admitted one. Admission names a request
 /// by its source message id, which is the obligation's own id (Slack, Telegram, Discord) or the
 /// conversation and the id (`app:<request id>`).
-pub async fn related_goal(pool: &SqlitePool, ob: &Obligation) -> crate::error::Result<Option<GoalProgress>> {
+pub async fn related_goal(
+    pool: &SqlitePool,
+    ob: &Obligation,
+) -> crate::error::Result<Option<GoalProgress>> {
     let prefixed = format!("{}:{}", ob.conversation_id, ob.source_message_id);
     let row: Option<(Option<String>, String)> = sqlx::query_as(
         "SELECT l.title, g.run_state FROM supervisor_requests r
@@ -360,7 +406,10 @@ pub async fn related_goal(pool: &SqlitePool, ob: &Obligation) -> crate::error::R
     .bind(prefixed)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|(title, run_state)| GoalProgress { title: title.unwrap_or_default(), run_state }))
+    Ok(row.map(|(title, run_state)| GoalProgress {
+        title: title.unwrap_or_default(),
+        run_state,
+    }))
 }
 
 /// The holding line of `ob` as it stands now.
@@ -369,7 +418,11 @@ async fn holding_text(pool: &SqlitePool, ob: &Obligation) -> String {
         tracing::warn!(%error, "the goal of an owner request was not read for its holding line");
         None
     });
-    holding_line(OwnerLanguage::from_code(&ob.language), &ob.turn_status, goal.as_ref())
+    holding_line(
+        OwnerLanguage::from_code(&ob.language),
+        &ob.turn_status,
+        goal.as_ref(),
+    )
 }
 
 fn parse_time(raw: &str) -> crate::error::Result<DateTime<Utc>> {
@@ -388,35 +441,62 @@ pub async fn run_obligation_timer(
 }
 
 /// Up to three holding lines, one a minute, while nothing answered the request.
-async fn run_holding(pool: &SqlitePool, id: i64, notifier: &dyn ObligationNotifier) -> crate::error::Result<()> {
+async fn run_holding(
+    pool: &SqlitePool,
+    id: i64,
+    notifier: &dyn ObligationNotifier,
+) -> crate::error::Result<()> {
     loop {
-        let Some(ob) = load(pool, id).await? else { return Ok(()) };
-        if ob.answered_at.is_some() || ob.reminded_count >= REMINDER_LIMIT { return Ok(()) }
+        let Some(ob) = load(pool, id).await? else {
+            return Ok(());
+        };
+        if ob.answered_at.is_some() || ob.reminded_count >= REMINDER_LIMIT {
+            return Ok(());
+        }
         let admitted = parse_time(&ob.admitted_at)?;
-        let deadline = admitted + chrono::Duration::seconds(HOLDING_AFTER_SECS * (ob.reminded_count + 1));
+        let deadline =
+            admitted + chrono::Duration::seconds(HOLDING_AFTER_SECS * (ob.reminded_count + 1));
         let cutoff = admitted + chrono::Duration::seconds(REMINDER_WINDOW_SECS);
-        if deadline >= cutoff { return Ok(()) }
-        let remaining = deadline.signed_duration_since(Utc::now()).to_std().unwrap_or_default();
-        notifier.wait_for(remaining.max(Duration::from_millis(1))).await;
-        let Some(current) = load(pool, id).await? else { return Ok(()) };
-        if current.answered_at.is_some() { return Ok(()) }
+        if deadline >= cutoff {
+            return Ok(());
+        }
+        let remaining = deadline
+            .signed_duration_since(Utc::now())
+            .to_std()
+            .unwrap_or_default();
+        notifier
+            .wait_for(remaining.max(Duration::from_millis(1)))
+            .await;
+        let Some(current) = load(pool, id).await? else {
+            return Ok(());
+        };
+        if current.answered_at.is_some() {
+            return Ok(());
+        }
         let now = Utc::now();
-        if now >= cutoff { return Ok(()) }
+        if now >= cutoff {
+            return Ok(());
+        }
         // Claim the slot this timer waited for, not the one it reads after waking: an
         // overlapping timer that already posted it has advanced the count, and claiming the
         // advanced count would post the next line long before its deadline.
         let claimed = sqlx::query("UPDATE owner_answer_obligations SET reminded_count = reminded_count + 1, last_reminded_at = ? WHERE id = ? AND answered_at IS NULL AND reminded_count = ?")
             .bind(now.to_rfc3339()).bind(id).bind(ob.reminded_count).execute(pool).await?;
-        if claimed.rows_affected() == 0 { return Ok(()) }
+        if claimed.rows_affected() == 0 {
+            return Ok(());
+        }
         let text = holding_text(pool, &current).await;
         if !notifier.send_holding(&current, &text).await? {
-            return Ok(())
+            return Ok(());
         }
     }
 }
 
 /// The latest progress line posted in the obligation's thread, by any request there.
-async fn thread_progress_at(pool: &SqlitePool, ob: &Obligation) -> crate::error::Result<Option<DateTime<Utc>>> {
+async fn thread_progress_at(
+    pool: &SqlitePool,
+    ob: &Obligation,
+) -> crate::error::Result<Option<DateTime<Utc>>> {
     let latest: Option<String> = sqlx::query_scalar(
         "SELECT last_progress_at FROM owner_answer_obligations
           WHERE adapter = ? AND channel_id IS ? AND thread_id IS ? AND conversation_id = ?
@@ -436,7 +516,10 @@ async fn thread_progress_at(pool: &SqlitePool, ob: &Obligation) -> crate::error:
 /// its last holding line, its answer, its last progress line and any progress line in its thread.
 async fn progress_due(pool: &SqlitePool, ob: &Obligation) -> crate::error::Result<DateTime<Utc>> {
     let mut since = parse_time(&ob.admitted_at)?;
-    for stamp in [&ob.last_reminded_at, &ob.answered_at, &ob.last_progress_at].into_iter().flatten() {
+    for stamp in [&ob.last_reminded_at, &ob.answered_at, &ob.last_progress_at]
+        .into_iter()
+        .flatten()
+    {
         since = since.max(parse_time(stamp)?);
     }
     if let Some(thread) = thread_progress_at(pool, ob).await? {
@@ -447,13 +530,20 @@ async fn progress_due(pool: &SqlitePool, ob: &Obligation) -> crate::error::Resul
 
 /// Dori: after the holding lines, a progress line every 15 minutes while the request's goal is
 /// still running, and never more than one per 15 minutes per thread.
-async fn run_progress(pool: &SqlitePool, id: i64, notifier: &dyn ObligationNotifier) -> crate::error::Result<()> {
+async fn run_progress(
+    pool: &SqlitePool,
+    id: i64,
+    notifier: &dyn ObligationNotifier,
+) -> crate::error::Result<()> {
     loop {
-        let Some(ob) = load(pool, id).await? else { return Ok(()) };
+        let Some(ob) = load(pool, id).await? else {
+            return Ok(());
+        };
         // Still in the holding phase: a message nobody answered that has holding lines left.
         if ob.answered_at.is_none() && ob.reminded_count < REMINDER_LIMIT {
             let admitted = parse_time(&ob.admitted_at)?;
-            let next = admitted + chrono::Duration::seconds(HOLDING_AFTER_SECS * (ob.reminded_count + 1));
+            let next =
+                admitted + chrono::Duration::seconds(HOLDING_AFTER_SECS * (ob.reminded_count + 1));
             if next < admitted + chrono::Duration::seconds(REMINDER_WINDOW_SECS) {
                 return Ok(());
             }
@@ -463,10 +553,20 @@ async fn run_progress(pool: &SqlitePool, id: i64, notifier: &dyn ObligationNotif
             _ => return Ok(()),
         }
         let due = progress_due(pool, &ob).await?;
-        let remaining = due.signed_duration_since(Utc::now()).to_std().unwrap_or_default();
-        notifier.wait_for(remaining.max(Duration::from_millis(1))).await;
-        let Some(current) = load(pool, id).await? else { return Ok(()) };
-        let Some(goal) = related_goal(pool, &current).await?.filter(GoalProgress::active) else {
+        let remaining = due
+            .signed_duration_since(Utc::now())
+            .to_std()
+            .unwrap_or_default();
+        notifier
+            .wait_for(remaining.max(Duration::from_millis(1)))
+            .await;
+        let Some(current) = load(pool, id).await? else {
+            return Ok(());
+        };
+        let Some(goal) = related_goal(pool, &current)
+            .await?
+            .filter(GoalProgress::active)
+        else {
             return Ok(());
         };
         let now = Utc::now();
@@ -521,7 +621,9 @@ fn is_chat_adapter(adapter: &str) -> bool {
 #[async_trait]
 impl ObligationNotifier for AppTranscriptNotifier {
     async fn send_holding(&self, ob: &Obligation, text: &str) -> crate::error::Result<bool> {
-        if is_chat_adapter(&ob.adapter) { return Ok(false) }
+        if is_chat_adapter(&ob.adapter) {
+            return Ok(false);
+        }
         sqlx::query("INSERT INTO supervisor_app_transcript(role, text, evidence_json, request_id, created_at) VALUES('supervisor', ?, '[]', ?, ?)")
             .bind(text)
             .bind(format!("holding:{}:{}:{}:{}", ob.adapter, ob.source_message_id, ob.reminded_count + 1, Utc::now().timestamp_millis()))
@@ -535,7 +637,10 @@ impl ObligationNotifier for AppTranscriptNotifier {
 /// The session an obligation's chat lines are queued under: a Telegram private chat, or a
 /// Discord channel or thread (a Discord thread is a channel of its own).
 fn chat_session(ob: &Obligation) -> Option<crate::chat::session::SessionKey> {
-    let channel = ob.channel_id.as_deref().filter(|channel| !channel.is_empty())?;
+    let channel = ob
+        .channel_id
+        .as_deref()
+        .filter(|channel| !channel.is_empty())?;
     match ob.adapter.as_str() {
         "telegram" => Some(crate::chat::telegram::Telegram::session(channel)),
         "discord" => Some(crate::chat::session::SessionKey::new(
@@ -566,11 +671,19 @@ impl ObligationNotifier for OwnerChatNotifier {
                     .await
             }
             "telegram" | "discord" => {
-                let Some(session) = chat_session(ob) else { return Ok(false) };
-                Ok(crate::chat::reply::queue_and_post(&self.0, &session, text).await?.is_some())
+                let Some(session) = chat_session(ob) else {
+                    return Ok(false);
+                };
+                Ok(crate::chat::reply::queue_and_post(&self.0, &session, text)
+                    .await?
+                    .is_some())
             }
             adapter if is_chat_adapter(adapter) => Ok(false),
-            _ => AppTranscriptNotifier(self.0.clone()).send_holding(ob, text).await,
+            _ => {
+                AppTranscriptNotifier(self.0.clone())
+                    .send_holding(ob, text)
+                    .await
+            }
         }
     }
 }
@@ -585,9 +698,16 @@ pub async fn reconstruct_pending_obligations(
     let now = Utc::now();
     let obligations: Vec<Obligation> = sqlx::query_as("SELECT * FROM owner_answer_obligations WHERE answered_at IS NULL AND reminded_count < ? ORDER BY admitted_at")
         .bind(REMINDER_LIMIT).fetch_all(pool).await?;
-    let mut pending: Vec<Obligation> = obligations.into_iter().filter(|ob| {
-        DateTime::parse_from_rfc3339(&ob.admitted_at).ok().is_some_and(|at| now.signed_duration_since(at).num_seconds() < REMINDER_WINDOW_SECS)
-    }).collect();
+    let mut pending: Vec<Obligation> = obligations
+        .into_iter()
+        .filter(|ob| {
+            DateTime::parse_from_rfc3339(&ob.admitted_at)
+                .ok()
+                .is_some_and(|at| {
+                    now.signed_duration_since(at).num_seconds() < REMINDER_WINDOW_SECS
+                })
+        })
+        .collect();
     let recent = (now - chrono::Duration::seconds(PROGRESS_REARM_SECS)).to_rfc3339();
     let progressing: Vec<Obligation> = sqlx::query_as(
         "SELECT * FROM owner_answer_obligations
@@ -600,7 +720,10 @@ pub async fn reconstruct_pending_obligations(
     .fetch_all(pool)
     .await?;
     for ob in progressing {
-        if related_goal(pool, &ob).await?.is_some_and(|goal| goal.active()) {
+        if related_goal(pool, &ob)
+            .await?
+            .is_some_and(|goal| goal.active())
+        {
             pending.push(ob);
         }
     }
@@ -684,14 +807,22 @@ pub async fn take_continuation(
     }
     let mut tx = pool.begin().await?;
     for ob in &open {
-        sqlx::query("UPDATE owner_answer_obligations SET continuations = continuations + 1 WHERE id = ?")
-            .bind(ob.id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE owner_answer_obligations SET continuations = continuations + 1 WHERE id = ?",
+        )
+        .bind(ob.id)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
-    for ob in open.iter().filter(|ob| ob.continuations + 1 >= CONTINUATION_LIMIT) {
-        tracing::info!(obligation_id = ob.id, "owner request reached its last lead continuation");
+    for ob in open
+        .iter()
+        .filter(|ob| ob.continuations + 1 >= CONTINUATION_LIMIT)
+    {
+        tracing::info!(
+            obligation_id = ob.id,
+            "owner request reached its last lead continuation"
+        );
     }
     Ok(Some(Continuation {
         notice: continuation_notice(&open),
@@ -716,8 +847,15 @@ fn continuation_notice(open: &[Obligation]) -> String {
             .map(|at| at.with_timezone(&Utc).format("%H:%M UTC").to_string())
             .unwrap_or_else(|_| ob.admitted_at.clone());
         let quoted = short(&ob.request_text, NOTICE_QUOTE_CHARS);
-        let quoted = if quoted.is_empty() { "(no text kept)".to_owned() } else { quoted };
-        lines.push(format!("- {at} {} {}: \"{quoted}\"", ob.adapter, ob.source_message_id));
+        let quoted = if quoted.is_empty() {
+            "(no text kept)".to_owned()
+        } else {
+            quoted
+        };
+        lines.push(format!(
+            "- {at} {} {}: \"{quoted}\"",
+            ob.adapter, ob.source_message_id
+        ));
     }
     if open.len() > NOTICE_LIMIT {
         lines.push(format!("(+{} more)", open.len() - NOTICE_LIMIT));

@@ -222,7 +222,10 @@ impl Hub {
         let outcome = match self.apply(observation, Utc::now()).await {
             Ok(outcome) => outcome,
             Err(error) => {
-                self.arm(observation.target.clone(), Utc::now() + chrono::Duration::seconds(30));
+                self.arm(
+                    observation.target.clone(),
+                    Utc::now() + chrono::Duration::seconds(30),
+                );
                 return Err(error);
             }
         };
@@ -252,7 +255,11 @@ impl Hub {
                 return;
             }
             let now_ms = Utc::now().timestamp_millis();
-            match hub.summaries.on_idle(&hub.pool, &config, &session_id, message_count, now_ms).await {
+            match hub
+                .summaries
+                .on_idle(&hub.pool, &config, &session_id, message_count, now_ms)
+                .await
+            {
                 Ok(outcome) => tracing::debug!(?outcome, "session summary pass finished"),
                 Err(error) => tracing::warn!(%error, "session summary pass failed"),
             }
@@ -263,7 +270,11 @@ impl Hub {
         let outcome = self.watcher.on_observation(observation, now).await?;
         for notice in &outcome.due {
             if owner_post(self.watcher.mode(), &notice.kind) {
-                let session = if owner_actionable(&notice.kind) { self.owner_session() } else { self.home_session() };
+                let session = if owner_actionable(&notice.kind) {
+                    self.owner_session()
+                } else {
+                    self.home_session()
+                };
                 self.post_notice(&session, notice).await?;
             }
             if matches!(notice.kind.as_str(), "completion" | "failure") {
@@ -281,13 +292,16 @@ impl Hub {
                 if let Err(error) = crate::http::record_log(&self.pool, level, &notice.text).await {
                     tracing::warn!(%error, key = %notice.dedupe_key, "notice was not written to the activity log");
                 }
-
             }
         }
         Ok(outcome)
     }
 
-    async fn post_notice(&self, session: &SessionKey, notice: &crate::sessions::watch::Notice) -> Result<()> {
+    async fn post_notice(
+        &self,
+        session: &SessionKey,
+        notice: &crate::sessions::watch::Notice,
+    ) -> Result<()> {
         use crate::storage::WriteTx;
         let report = notice_report(notice);
         let text = format!("{}\n{}", report.body, notice.text);
@@ -299,7 +313,11 @@ impl Hub {
             Some(card) if session.platform.eq_ignore_ascii_case("slack") => {
                 crate::chat::slack::approval_blocks(&text, card)
             }
-            Some(card) if session.platform.eq_ignore_ascii_case(crate::chat::telegram::PLATFORM) => {
+            Some(card)
+                if session
+                    .platform
+                    .eq_ignore_ascii_case(crate::chat::telegram::PLATFORM) =>
+            {
                 let keyboard = crate::chat::telegram::approval_keyboard(card);
                 if keyboard.is_some() {
                     crate::chat::telegram::remember_card(&mut tx, card).await?;
@@ -309,12 +327,28 @@ impl Hub {
             _ => None,
         };
         let (_, id) = match blocks.as_ref().and_then(serde_json::Value::as_array) {
-            Some(blocks) => crate::report_gate::queue_card_in(
-                &mut tx, &session.storage_key(), &report, false, &text, blocks,
-            ).await?,
-            None => crate::report_gate::queue_delivery_in(
-                &mut tx, &session.storage_key(), &report, false, &text, None,
-            ).await?,
+            Some(blocks) => {
+                crate::report_gate::queue_card_in(
+                    &mut tx,
+                    &session.storage_key(),
+                    &report,
+                    false,
+                    &text,
+                    blocks,
+                )
+                .await?
+            }
+            None => {
+                crate::report_gate::queue_delivery_in(
+                    &mut tx,
+                    &session.storage_key(),
+                    &report,
+                    false,
+                    &text,
+                    None,
+                )
+                .await?
+            }
         };
         if let (Some(id), true) = (id, owner_actionable(&notice.kind)) {
             // The notice's own message is where the owner answers it: record which pane the
@@ -341,24 +375,39 @@ impl Hub {
         let posted: Result<()> = async {
             let mut tx = self.pool.begin_write().await?;
             let key = format!("chat_origin:{}", observation.session_id);
-            let origin: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-                .bind(&key).fetch_optional(&mut *tx).await?;
-            let Some(origin) = origin else { return Ok(()); };
+            let origin: Option<String> =
+                sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+                    .bind(&key)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(origin) = origin else {
+                return Ok(());
+            };
             let report = crate::report_gate::Report::new(
-                uuid::Uuid::new_v4().to_string(), "session-result",
+                uuid::Uuid::new_v4().to_string(),
+                "session-result",
                 format!("session-result:{}:{origin}", observation.target),
-                crate::report_gate::Salience::Result, text,
-            ).with_state(&format!("{}:{}", observation.message_count, observation.failed));
-            let (_, id) = crate::report_gate::queue_delivery_in(
-                &mut tx, &origin, &report, false, text, None,
-            ).await?;
-            sqlx::query("DELETE FROM hub_meta WHERE key = ?").bind(key).execute(&mut *tx).await?;
+                crate::report_gate::Salience::Result,
+                text,
+            )
+            .with_state(&format!(
+                "{}:{}",
+                observation.message_count, observation.failed
+            ));
+            let (_, id) =
+                crate::report_gate::queue_delivery_in(&mut tx, &origin, &report, false, text, None)
+                    .await?;
+            sqlx::query("DELETE FROM hub_meta WHERE key = ?")
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             if let Some(id) = id {
                 crate::owner_alert::post_queued(&self.pool, id, &origin, text).await?;
             }
             Ok(())
-        }.await;
+        }
+        .await;
         posted
     }
 
@@ -425,7 +474,10 @@ pub fn notice_report(notice: &crate::sessions::watch::Notice) -> crate::report_g
     let (salience, body) = match notice.kind.as_str() {
         "question" | "blocked" | "approval" => (
             Salience::Decision,
-            locale.pick("진행을 위해 확인이 필요합니다.", "Your confirmation is needed to continue."),
+            locale.pick(
+                "진행을 위해 확인이 필요합니다.",
+                "Your confirmation is needed to continue.",
+            ),
         ),
         "failure" | "error" | "crash" | "failed" | "remediation" => (
             Salience::Action,
@@ -436,14 +488,26 @@ pub fn notice_report(notice: &crate::sessions::watch::Notice) -> crate::report_g
         ),
         "completion" => (
             Salience::Result,
-            locale.pick("요청한 작업 결과입니다.", "Here is the result of the task you asked for."),
+            locale.pick(
+                "요청한 작업 결과입니다.",
+                "Here is the result of the task you asked for.",
+            ),
         ),
-        _ => (Salience::Internal, locale.pick("내부 작업 상태입니다.", "Internal task status.")),
+        _ => (
+            Salience::Internal,
+            locale.pick("내부 작업 상태입니다.", "Internal task status."),
+        ),
     };
-    Report::new(&notice.dedupe_key, "session-watch",
-        format!("session-watch:{}:{}", notice.target, notice.kind), salience, body)
-        .with_state(&notice.dedupe_key).with_quote(notice.text.clone())
-        .with_origin(notice.target.clone())
+    Report::new(
+        &notice.dedupe_key,
+        "session-watch",
+        format!("session-watch:{}:{}", notice.target, notice.kind),
+        salience,
+        body,
+    )
+    .with_state(&notice.dedupe_key)
+    .with_quote(notice.text.clone())
+    .with_origin(notice.target.clone())
 }
 
 pub fn default_database_path() -> PathBuf {
@@ -640,9 +704,15 @@ mod tests {
             },
         );
         let owner = hub.owner_session();
-        assert_eq!((owner.platform.as_str(), owner.channel_id.as_str()), ("telegram", "4242"));
+        assert_eq!(
+            (owner.platform.as_str(), owner.channel_id.as_str()),
+            ("telegram", "4242")
+        );
         let home = hub.home_session();
-        assert_eq!((home.platform.as_str(), home.channel_id.as_str()), ("telegram", "4242"));
+        assert_eq!(
+            (home.platform.as_str(), home.channel_id.as_str()),
+            ("telegram", "4242")
+        );
         let mut observation = blocked(Some("Proceed?"));
         observation.approval = Some(crate::sessions::watch::ApprovalCard {
             session_id: "pane".into(),
@@ -666,12 +736,16 @@ mod tests {
             crate::chat::telegram::callback_data("prompt-7", "rev-1", 0).unwrap()
         );
         assert_eq!(rows[1][0]["text"], "No");
-        let remembered: String =
-            sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'telegram_approval:prompt-7'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert!(remembered.contains("\"pane\"") && remembered.contains("\"rev-1\""), "{remembered}");
+        let remembered: String = sqlx::query_scalar(
+            "SELECT value FROM hub_meta WHERE key = 'telegram_approval:prompt-7'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            remembered.contains("\"pane\"") && remembered.contains("\"rev-1\""),
+            "{remembered}"
+        );
     }
 
     #[tokio::test]
@@ -701,15 +775,29 @@ mod tests {
     async fn an_owner_rule_mutes_a_watcher_question_before_queueing() {
         let pool = crate::storage::memory().await.unwrap();
         let scope = crate::report_rules::scope_from_alert(
-            "session-watch", None, None, Some("session-watch:local:pane:question"),
+            "session-watch",
+            None,
+            None,
+            Some("session-watch:local:pane:question"),
         );
-        crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Mute,
-            "owner-feedback", None).await.unwrap();
+        crate::report_rules::record(
+            &pool,
+            &scope,
+            crate::report_rules::Effect::Mute,
+            "owner-feedback",
+            None,
+        )
+        .await
+        .unwrap();
         let hub = hub_with(pool.clone(), std::time::Duration::ZERO, home_config());
         hub.ingest(&blocked(Some("Proceed?"))).await.unwrap();
         assert!(crate::chat::reply::pending(&pool).await.unwrap().is_empty());
-        let decision: String = sqlx::query_scalar("SELECT decision FROM report_suppressions WHERE source = 'session-watch'")
-            .fetch_one(&pool).await.unwrap();
+        let decision: String = sqlx::query_scalar(
+            "SELECT decision FROM report_suppressions WHERE source = 'session-watch'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(decision, "muted");
     }
 
@@ -723,7 +811,9 @@ mod tests {
         assert!(outcome.next_wake.is_some());
         assert!(notices(&pool).await.is_empty());
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), applied).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), applied)
+            .await
+            .unwrap();
         let sent = notices(&pool).await;
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].1, "question");
@@ -748,11 +838,21 @@ mod tests {
         assert_eq!(outbox.len(), 1, "the card is the only notice: {outbox:?}");
         assert!(outbox[0].2.contains("Proceed?"));
         let blocks: String = sqlx::query_scalar("SELECT blocks_json FROM chat_outbox WHERE id = ?")
-            .bind(outbox[0].0).fetch_one(&pool).await.unwrap();
+            .bind(outbox[0].0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         let blocks: serde_json::Value = serde_json::from_str(&blocks).unwrap();
-        assert_eq!(blocks[1]["elements"][0]["value"], "ferryx:approval:pane:same-prompt:rev-1:0:once");
-        let reports: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_delivery_parts WHERE outbox_id = ?")
-            .bind(outbox[0].0).fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            blocks[1]["elements"][0]["value"],
+            "ferryx:approval:pane:same-prompt:rev-1:0:once"
+        );
+        let reports: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM report_delivery_parts WHERE outbox_id = ?")
+                .bind(outbox[0].0)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(reports, 1);
         assert!(
             !outbox[0].2.contains("needs the owner"),
@@ -771,7 +871,9 @@ mod tests {
         answered.blocking_question = false;
         hub.ingest(&answered).await.unwrap();
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), applied).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), applied)
+            .await
+            .unwrap();
         assert!(notices(&pool).await.is_empty());
     }
 
@@ -826,9 +928,18 @@ mod tests {
     #[tokio::test]
     async fn an_origin_survives_a_failed_result_enqueue() {
         let pool = crate::storage::memory().await.unwrap();
-        let origin = SessionKey::new("slack", None::<String>, "CORIGIN", Some("123.456"), "UOWNER");
+        let origin = SessionKey::new(
+            "slack",
+            None::<String>,
+            "CORIGIN",
+            Some("123.456"),
+            "UOWNER",
+        );
         sqlx::query("INSERT INTO hub_meta(key, value) VALUES('chat_origin:pane', ?)")
-            .bind(origin.storage_key()).execute(&pool).await.unwrap();
+            .bind(origin.storage_key())
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query("CREATE TRIGGER refuse_result BEFORE INSERT ON chat_outbox BEGIN SELECT RAISE(ABORT, 'disk failure'); END")
             .execute(&pool).await.unwrap();
         let hub = hub_with(pool.clone(), std::time::Duration::ZERO, home_config());
@@ -836,21 +947,40 @@ mod tests {
         assert!(hub.ingest(&turn(false, false)).await.is_err());
         assert!(hub.wakes.lock().unwrap().contains_key("local:pane"));
         assert!(notices(&pool).await.is_empty());
-        let kept: String = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'chat_origin:pane'")
-            .fetch_one(&pool).await.unwrap();
+        let kept: String =
+            sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'chat_origin:pane'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(kept, origin.storage_key());
         let topics: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_topics")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(topics, 0);
-        sqlx::query("DROP TRIGGER refuse_result").execute(&pool).await.unwrap();
+        sqlx::query("DROP TRIGGER refuse_result")
+            .execute(&pool)
+            .await
+            .unwrap();
         let applied = hub.timer_applied.notified();
         hub.arm("local:pane".into(), Utc::now());
-        tokio::time::timeout(std::time::Duration::from_secs(5), applied).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), applied)
+            .await
+            .unwrap();
         let queued = crate::chat::reply::pending(&pool).await.unwrap();
-        assert_eq!(queued.iter().filter(|(_, key, _)| *key == origin.storage_key()).count(), 1);
+        assert_eq!(
+            queued
+                .iter()
+                .filter(|(_, key, _)| *key == origin.storage_key())
+                .count(),
+            1
+        );
         assert_eq!(notices(&pool).await.len(), 1);
         hub.ingest(&turn(false, false)).await.unwrap();
-        assert_eq!(crate::chat::reply::pending(&pool).await.unwrap().len(), queued.len());
+        assert_eq!(
+            crate::chat::reply::pending(&pool).await.unwrap().len(),
+            queued.len()
+        );
     }
 
     #[tokio::test]
@@ -927,7 +1057,10 @@ mod tests {
             text: "pane text".into(),
             approval: None,
         };
-        assert_eq!(notice_report(&notice("question")).body, "진행을 위해 확인이 필요합니다.");
+        assert_eq!(
+            notice_report(&notice("question")).body,
+            "진행을 위해 확인이 필요합니다."
+        );
         crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
             assert_eq!(
                 notice_report(&notice("question")).body,
@@ -935,7 +1068,10 @@ mod tests {
             );
             for kind in ["failure", "completion", "working"] {
                 let body = notice_report(&notice(kind)).body;
-                assert!(!body.chars().any(crate::locale::is_hangul), "{kind}: {body}");
+                assert!(
+                    !body.chars().any(crate::locale::is_hangul),
+                    "{kind}: {body}"
+                );
             }
         });
     }

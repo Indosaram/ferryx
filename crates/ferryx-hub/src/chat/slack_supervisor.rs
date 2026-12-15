@@ -38,8 +38,7 @@ use super::{
 };
 use crate::meta::mhc_profile::ConversationScope;
 use crate::meta::mhc_supervisor::{
-    MhcSupervisor, SessionTools, WorkToolCall, WorkToolHandler, WorkToolRejection,
-    WorkToolRequest,
+    MhcSupervisor, SessionTools, WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest,
 };
 use crate::supervisor::admission::{self, ActorContext, OwnerChoices, SubmitOutcome};
 use crate::supervisor::app_work::submit_from_call;

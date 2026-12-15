@@ -51,8 +51,11 @@ pub fn poke() {
 
 impl From<SyncError> for IpcError {
     fn from(error: SyncError) -> Self {
-        IpcError::new(IpcErrorCode::Custom(error.code().to_string()), error.to_string())
-            .with_details(json!({ "transient": error.is_transient() }))
+        IpcError::new(
+            IpcErrorCode::Custom(error.code().to_string()),
+            error.to_string(),
+        )
+        .with_details(json!({ "transient": error.is_transient() }))
     }
 }
 
@@ -75,7 +78,10 @@ struct Local {
 impl Local {
     fn of<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Self, IpcError> {
         let library = library(app)?;
-        Ok(Self { data_dir: library.data_dir().to_path_buf(), library })
+        Ok(Self {
+            data_dir: library.data_dir().to_path_buf(),
+            library,
+        })
     }
 
     fn state(&self) -> Result<SyncState, SyncError> {
@@ -153,7 +159,11 @@ fn run_cycle(local: &Local) -> Result<Option<SyncReport>, SyncError> {
 }
 
 fn record_error(state: &SyncState, error: &SyncError) {
-    let last = LastError { code: error.code().to_string(), message: error.to_string(), at: now_ms() };
+    let last = LastError {
+        code: error.code().to_string(),
+        message: error.to_string(),
+        at: now_ms(),
+    };
     if let Err(failure) = state.set_last_error(Some(&last)) {
         tracing::warn!(%failure, "could not record the browser sync error");
     }
@@ -163,7 +173,10 @@ fn announce<R: tauri::Runtime>(app: &AppHandle<R>, outcome: &Result<Option<SyncR
     match outcome {
         Ok(Some(report)) => {
             if report.bookmarks_changed {
-                let _ = app.emit(BROWSER_LIBRARY_CHANGED_EVENT, json!({ "kind": "bookmarks" }));
+                let _ = app.emit(
+                    BROWSER_LIBRARY_CHANGED_EVENT,
+                    json!({ "kind": "bookmarks" }),
+                );
             }
             if report.history_changed {
                 let _ = app.emit(BROWSER_LIBRARY_CHANGED_EVENT, json!({ "kind": "history" }));
@@ -185,7 +198,10 @@ pub fn start_sync_loop<R: tauri::Runtime>(app: AppHandle<R>) {
             let outcome = locked(&app, run_cycle).await;
             announce(&app, &outcome);
             let delay = match &outcome {
-                Err(error) if error.details.as_ref().and_then(|d| d.get("transient")) == Some(&Value::Bool(true)) => {
+                Err(error)
+                    if error.details.as_ref().and_then(|d| d.get("transient"))
+                        == Some(&Value::Bool(true)) =>
+                {
                     failures += 1;
                     backoff(failures)
                 }
@@ -219,7 +235,9 @@ pub struct SyncStatusView {
 }
 
 #[tauri::command]
-pub async fn cmd_browser_sync_status<R: tauri::Runtime>(app: AppHandle<R>) -> Result<SyncStatusView, IpcError> {
+pub async fn cmd_browser_sync_status<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Result<SyncStatusView, IpcError> {
     blocking(&app, |local| {
         let state = local.state()?;
         let config = state.config()?;
@@ -244,7 +262,9 @@ pub async fn cmd_browser_sync_status<R: tauri::Runtime>(app: AppHandle<R>) -> Re
 
 /// The account's sync devices, key id and storage use, from the server.
 #[tauri::command]
-pub async fn cmd_browser_sync_devices<R: tauri::Runtime>(app: AppHandle<R>) -> Result<SyncMeta, IpcError> {
+pub async fn cmd_browser_sync_devices<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Result<SyncMeta, IpcError> {
     locked(&app, |local| local.context()?.0.server.meta()).await
 }
 
@@ -269,32 +289,47 @@ pub async fn cmd_browser_sync_disable<R: tauri::Runtime>(
     app: AppHandle<R>,
     delete_server_data: bool,
 ) -> Result<(), IpcError> {
-    locked(&app, move |local| keys::disable(&local.context()?.0, delete_server_data)).await
+    locked(&app, move |local| {
+        keys::disable(&local.context()?.0, delete_server_data)
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn cmd_browser_sync_recover<R: tauri::Runtime>(app: AppHandle<R>, secret: String) -> Result<(), IpcError> {
-    locked(&app, move |local| keys::recover(&local.context()?.0, &secret)).await?;
+pub async fn cmd_browser_sync_recover<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    secret: String,
+) -> Result<(), IpcError> {
+    locked(&app, move |local| {
+        keys::recover(&local.context()?.0, &secret)
+    })
+    .await?;
     poke();
     Ok(())
 }
 
 /// Replaces the account's key; answers the new recovery secret.
 #[tauri::command]
-pub async fn cmd_browser_sync_reset_key<R: tauri::Runtime>(app: AppHandle<R>) -> Result<String, IpcError> {
+pub async fn cmd_browser_sync_reset_key<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Result<String, IpcError> {
     let secret = locked(&app, |local| keys::reset_key(&local.context()?.0)).await?;
     poke();
     Ok(secret)
 }
 
 #[tauri::command]
-pub async fn cmd_browser_sync_recovery_secret<R: tauri::Runtime>(app: AppHandle<R>) -> Result<String, IpcError> {
+pub async fn cmd_browser_sync_recovery_secret<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Result<String, IpcError> {
     locked(&app, |local| keys::recovery_secret(&local.context()?.0)).await
 }
 
 /// Runs a cycle now and answers what it did.
 #[tauri::command]
-pub async fn cmd_browser_sync_now<R: tauri::Runtime>(app: AppHandle<R>) -> Result<Option<SyncReport>, IpcError> {
+pub async fn cmd_browser_sync_now<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Result<Option<SyncReport>, IpcError> {
     let outcome = locked(&app, run_cycle).await;
     announce(&app, &outcome);
     outcome
@@ -305,7 +340,10 @@ pub async fn cmd_browser_sync_remove_device<R: tauri::Runtime>(
     app: AppHandle<R>,
     device_id: String,
 ) -> Result<(), IpcError> {
-    locked(&app, move |local| local.context()?.0.server.delete_device(&device_id)).await
+    locked(&app, move |local| {
+        local.context()?.0.server.delete_device(&device_id)
+    })
+    .await
 }
 
 /// Publishes this device's open Spaces and tabs. Ignored while sync is off.
@@ -359,7 +397,9 @@ pub async fn cmd_browser_sync_publish_settings<R: tauri::Runtime>(
 
 /// Other devices' open Spaces and tabs.
 #[tauri::command]
-pub async fn cmd_browser_sync_remote_tabs<R: tauri::Runtime>(app: AppHandle<R>) -> Result<Vec<TabsRecord>, IpcError> {
+pub async fn cmd_browser_sync_remote_tabs<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Result<Vec<TabsRecord>, IpcError> {
     blocking(&app, |local| {
         let state = local.state()?;
         if !state.config()?.enabled {

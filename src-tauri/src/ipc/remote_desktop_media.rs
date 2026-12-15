@@ -59,12 +59,17 @@ impl Default for RdAudioPlayer {
 impl RdAudioPlayer {
     #[cfg(test)]
     pub(crate) fn new_headless_for_test() -> Self {
-        Self { unavailable: true, ..Self::default() }
+        Self {
+            unavailable: true,
+            ..Self::default()
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn queued_samples(&self) -> usize {
-        self.queue.queued_samples().expect("audio queue sample count")
+        self.queue
+            .queued_samples()
+            .expect("audio queue sample count")
     }
 
     pub fn push_pcm(&mut self, pcm_f32_le: &[u8]) {
@@ -1006,16 +1011,19 @@ mod platform {
     fn installed(name: &str) -> bool {
         env::var_os("PATH").is_some_and(|path| {
             env::split_paths(&path).any(|dir| {
-                dir.join(name).metadata().is_ok_and(|meta| {
-                    meta.is_file() && meta.permissions().mode() & 0o111 != 0
-                })
+                dir.join(name)
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
             })
         })
     }
 
     fn has_non_blank_env(name: &str) -> bool {
-        env::var_os(name)
-            .is_some_and(|value| value.to_str().map_or(!value.is_empty(), |s| !s.trim().is_empty()))
+        env::var_os(name).is_some_and(|value| {
+            value
+                .to_str()
+                .map_or(!value.is_empty(), |s| !s.trim().is_empty())
+        })
     }
 
     fn backend() -> Result<Backend, ClipboardError> {
@@ -1024,7 +1032,9 @@ mod platform {
         } else if has_non_blank_env("DISPLAY") && installed("xclip") {
             Ok(Backend::X11)
         } else {
-            Err(unavailable("install wl-clipboard for Wayland or xclip for X11 clipboard support"))
+            Err(unavailable(
+                "install wl-clipboard for Wayland or xclip for X11 clipboard support",
+            ))
         }
     }
 
@@ -1059,8 +1069,16 @@ mod platform {
         let mut child = ChildGuard(
             Command::new(program)
                 .args(args)
-                .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-                .stdout(if input.is_some() { Stdio::null() } else { Stdio::piped() })
+                .stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(if input.is_some() {
+                    Stdio::null()
+                } else {
+                    Stdio::piped()
+                })
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|err| CommandError::Other(unavailable(err)))?,
@@ -1079,7 +1097,9 @@ mod platform {
         let mut eof = input.is_some();
         loop {
             if Instant::now() >= deadline {
-                return Err(CommandError::Other(unavailable("clipboard command timed out")));
+                return Err(CommandError::Other(unavailable(
+                    "clipboard command timed out",
+                )));
             }
             if let Some(pipe) = stdin.as_mut() {
                 let input = input.expect("stdin exists only for writes");
@@ -1179,49 +1199,54 @@ mod platform {
         fn snapshot(&self) -> Result<ClipboardSnapshot, ClipboardError> {
             let max_bytes = ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize;
             let mut types = Vec::new();
-            let result = match backend()? {
-                Backend::Wayland => {
-                    let listed = command("wl-paste", &["--list-types"], None, 64 * 1024)
-                        .map_err(|err| match err {
-                            CommandError::Oversized => unavailable("wl-paste type list oversized"),
-                            CommandError::Other(err) => err,
-                        })?;
-                    types = String::from_utf8(listed)
-                        .map_err(unavailable)?
-                        .lines()
-                        .map(str::to_owned)
-                        .collect();
-                    if types
-                        .iter()
-                        .any(|ty| ferryx_rd_app::CONCEALED_CLIPBOARD_TYPES.contains(&ty.as_str()))
-                    {
-                        return Ok(ClipboardSnapshot {
-                            change_count: self.observe(ObservedText::None)?,
-                            text: None,
-                            types,
-                            oversized: false,
-                        });
-                    }
-                    command(
-                        "wl-paste",
-                        &["--no-newline", "--type", "text/plain;charset=utf-8"],
-                        None,
-                        max_bytes,
-                    )
-                    .or_else(|err| match err {
-                        CommandError::Oversized => Err(CommandError::Oversized),
-                        CommandError::Other(_) => command(
+            let result =
+                match backend()? {
+                    Backend::Wayland => {
+                        let listed = command("wl-paste", &["--list-types"], None, 64 * 1024)
+                            .map_err(|err| match err {
+                                CommandError::Oversized => {
+                                    unavailable("wl-paste type list oversized")
+                                }
+                                CommandError::Other(err) => err,
+                            })?;
+                        types = String::from_utf8(listed)
+                            .map_err(unavailable)?
+                            .lines()
+                            .map(str::to_owned)
+                            .collect();
+                        if types.iter().any(|ty| {
+                            ferryx_rd_app::CONCEALED_CLIPBOARD_TYPES.contains(&ty.as_str())
+                        }) {
+                            return Ok(ClipboardSnapshot {
+                                change_count: self.observe(ObservedText::None)?,
+                                text: None,
+                                types,
+                                oversized: false,
+                            });
+                        }
+                        command(
                             "wl-paste",
-                            &["--no-newline", "--type", "text/plain"],
+                            &["--no-newline", "--type", "text/plain;charset=utf-8"],
                             None,
                             max_bytes,
-                        ),
-                    })
-                }
-                Backend::X11 => {
-                    command("xclip", &["-selection", "clipboard", "-out"], None, max_bytes)
-                }
-            };
+                        )
+                        .or_else(|err| match err {
+                            CommandError::Oversized => Err(CommandError::Oversized),
+                            CommandError::Other(_) => command(
+                                "wl-paste",
+                                &["--no-newline", "--type", "text/plain"],
+                                None,
+                                max_bytes,
+                            ),
+                        })
+                    }
+                    Backend::X11 => command(
+                        "xclip",
+                        &["-selection", "clipboard", "-out"],
+                        None,
+                        max_bytes,
+                    ),
+                };
             match result {
                 Ok(bytes) => {
                     let text = String::from_utf8(bytes).map_err(unavailable)?;
@@ -1292,7 +1317,8 @@ mod platform {
                     }
                     let png =
                         command("wl-paste", &["--type", "image/png"], None, max_bytes).ok()?;
-                    png.starts_with(ferryx_rd_proto::PNG_SIGNATURE).then_some(png)
+                    png.starts_with(ferryx_rd_proto::PNG_SIGNATURE)
+                        .then_some(png)
                 }
                 Backend::X11 => {
                     let targets = command(
@@ -1313,7 +1339,8 @@ mod platform {
                         max_bytes,
                     )
                     .ok()?;
-                    png.starts_with(ferryx_rd_proto::PNG_SIGNATURE).then_some(png)
+                    png.starts_with(ferryx_rd_proto::PNG_SIGNATURE)
+                        .then_some(png)
                 }
             }
         }
@@ -1323,9 +1350,7 @@ mod platform {
                 return Err("Invalid PNG image bytes".to_owned());
             }
             let result = match backend().map_err(|err| err.to_string())? {
-                Backend::Wayland => {
-                    command("wl-copy", &["--type", "image/png"], Some(png), 0)
-                }
+                Backend::Wayland => command("wl-copy", &["--type", "image/png"], Some(png), 0),
                 Backend::X11 => command(
                     "xclip",
                     &["-selection", "clipboard", "-t", "image/png", "-i"],
@@ -1333,12 +1358,10 @@ mod platform {
                     0,
                 ),
             };
-            result
-                .map(|_| None)
-                .map_err(|err| match err {
-                    CommandError::Oversized => "clipboard image write output oversized".to_owned(),
-                    CommandError::Other(err) => err.to_string(),
-                })
+            result.map(|_| None).map_err(|err| match err {
+                CommandError::Oversized => "clipboard image write output oversized".to_owned(),
+                CommandError::Other(err) => err.to_string(),
+            })
         }
     }
 }
@@ -1497,7 +1520,9 @@ mod tests {
     #[test]
     fn legacy_cursor_has_no_shape_and_hidden_sentinel_is_invisible() {
         let mut encoder = RdCursorEncoder::default();
-        let frame = encoder.encode(&ferryx_rd_app::CursorState::default(), |_| panic!("no shape"));
+        let frame = encoder.encode(&ferryx_rd_app::CursorState::default(), |_| {
+            panic!("no shape")
+        });
         let payload: RdCursorPayload = serde_json::from_slice(&frame[1..]).unwrap();
         assert_eq!(payload.shape_id, None);
         assert!(!payload.visible);

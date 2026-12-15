@@ -368,7 +368,9 @@ fn endpoints(auth_type: &str) -> StoredEndpoints {
     }
 }
 
-fn update(edit: impl FnOnce(&mut ferryx_mail_core::models::account::UpdateAccountRequest)) -> ferryx_mail_core::models::account::UpdateAccountRequest {
+fn update(
+    edit: impl FnOnce(&mut ferryx_mail_core::models::account::UpdateAccountRequest),
+) -> ferryx_mail_core::models::account::UpdateAccountRequest {
     let mut request: ferryx_mail_core::models::account::UpdateAccountRequest =
         serde_json::from_value(serde_json::json!({ "id": "acc1" })).unwrap();
     edit(&mut request);
@@ -383,7 +385,9 @@ fn refused(result: Result<(), MailFfiError>) -> bool {
 fn a_server_change_needs_the_password_again() {
     let current = endpoints("password");
     // Unchanged or same-value fields keep the stored password.
-    assert!(check_endpoint_change(&current, &update(|r| r.display_name = Some("x".into()))).is_ok());
+    assert!(
+        check_endpoint_change(&current, &update(|r| r.display_name = Some("x".into()))).is_ok()
+    );
     assert!(check_endpoint_change(
         &current,
         &update(|r| {
@@ -402,7 +406,10 @@ fn a_server_change_needs_the_password_again() {
             r.password = Some(String::new());
         }),
     ] {
-        assert!(refused(check_endpoint_change(&current, &request)), "{request:?}");
+        assert!(
+            refused(check_endpoint_change(&current, &request)),
+            "{request:?}"
+        );
     }
     assert!(check_endpoint_change(
         &current,
@@ -424,7 +431,9 @@ fn an_oauth_account_cannot_be_moved_to_another_server() {
             r.password = Some("anything".into());
         })
     )));
-    assert!(check_endpoint_change(&current, &update(|r| r.display_name = Some("x".into()))).is_ok());
+    assert!(
+        check_endpoint_change(&current, &update(|r| r.display_name = Some("x".into()))).is_ok()
+    );
 }
 
 #[test]
@@ -435,7 +444,9 @@ fn update_account_refuses_a_host_change_without_a_password() {
     let rt = crate::runtime::runtime().unwrap();
     let outcome = rt.block_on(crate::dispatch::dispatch(
         "UpdateAccount",
-        serde_json::json!([serde_json::json!({"id": "acc1", "smtp_host": "evil.example"}).to_string()]),
+        serde_json::json!([
+            serde_json::json!({"id": "acc1", "smtp_host": "evil.example"}).to_string()
+        ]),
     ));
     crate::state::clear_ctx_for_test();
     let error = outcome.unwrap_err();
@@ -443,7 +454,9 @@ fn update_account_refuses_a_host_change_without_a_password() {
     let host: String = pool
         .get()
         .unwrap()
-        .query_row("SELECT smtp_host FROM accounts WHERE id='acc1'", [], |r| r.get(0))
+        .query_row("SELECT smtp_host FROM accounts WHERE id='acc1'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert_eq!(host, "smtp.example.com");
 }

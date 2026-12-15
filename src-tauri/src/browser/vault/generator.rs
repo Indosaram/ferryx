@@ -244,8 +244,6 @@ impl std::error::Error for VaultGeneratorError {}
 
 // ---- generator ----
 
-
-
 const WORDLIST_RAW: &str = include_str!("wordlist.txt");
 
 static WORDLIST: OnceLock<Vec<&'static str>> = OnceLock::new();
@@ -953,7 +951,9 @@ mod tests {
         assert_eq!(words[0], "acid");
         assert_eq!(words[words.len() - 1], "zoom");
         // Words are joined with a user-chosen separator, so each one must be letters only.
-        assert!(words.iter().all(|word| word.chars().all(|ch| ch.is_ascii_lowercase())));
+        assert!(words
+            .iter()
+            .all(|word| word.chars().all(|ch| ch.is_ascii_lowercase())));
     }
 
     #[test]

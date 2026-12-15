@@ -4,9 +4,9 @@
 //! Reads the `History` SQLite database from a Chromium profile directory and
 //! extracts URL visit entries.
 
+use crate::{HistoryEntry, ImportError, ImportResult};
 use std::collections::HashSet;
 use std::path::Path;
-use crate::{HistoryEntry, ImportError, ImportResult};
 
 /// Maximum number of history rows to import.
 const MAX_HISTORY_ROWS: u32 = 100_000;

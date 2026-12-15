@@ -57,7 +57,10 @@ fn main() {
         "wry's UI delegate answers media capture requests; Ferryx replaces that method"
     );
     assert!(
-        delegate.name().to_string_lossy().contains("WryWebViewUIDelegate"),
+        delegate
+            .name()
+            .to_string_lossy()
+            .contains("WryWebViewUIDelegate"),
         "the live delegate is wry's class, got {:?}",
         delegate.name()
     );
@@ -70,7 +73,9 @@ fn main() {
     let download = wry_download_delegate().expect("wry registered its download delegate class");
     assert!(
         download
-            .instance_method(sel!(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))
+            .instance_method(
+                sel!(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:)
+            )
             .is_some(),
         "wry's download delegate decides download destinations; Ferryx wraps that method"
     );

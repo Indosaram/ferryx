@@ -10,7 +10,9 @@
 //! The file is read with positioned reads, not mapped: a shared mapping's writes are visible to
 //! reads of the same file on Linux, macOS and Windows alike, and no unsafe code is needed.
 
-use ferryx_browser_engine_protocol::osr::{bounding_box, normalize, BufferLayout, BYTES_PER_PIXEL, MAX_SIDE};
+use ferryx_browser_engine_protocol::osr::{
+    bounding_box, normalize, BufferLayout, BYTES_PER_PIXEL, MAX_SIDE,
+};
 use ferryx_browser_engine_protocol::Rect;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -34,14 +36,25 @@ struct Surface {
     frame: Frame,
 }
 
-static SURFACES: LazyLock<Mutex<HashMap<String, Surface>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SURFACES: LazyLock<Mutex<HashMap<String, Surface>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The layout an `OsrBuffer` announces, refused unless every frame fits: sides within
 /// [`MAX_SIDE`], a stride that holds a row and is no wider than the widest row, and the whole
 /// file within `i32::MAX` bytes (the `wl_shm` limit the Wayland path enforces too). Checked
 /// before anything is opened or allocated.
-pub fn checked_layout(width: u32, height: u32, stride: u32, slots: u32) -> std::io::Result<BufferLayout> {
-    let refused = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "unusable off-screen frame buffer layout");
+pub fn checked_layout(
+    width: u32,
+    height: u32,
+    stride: u32,
+    slots: u32,
+) -> std::io::Result<BufferLayout> {
+    let refused = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unusable off-screen frame buffer layout",
+        )
+    };
     if stride > MAX_SIDE * BYTES_PER_PIXEL {
         return Err(refused());
     }
@@ -75,17 +88,30 @@ pub fn set_buffer(
         tracing::debug!(%tab, %error, "could not unlink an off-screen frame buffer");
     }
     if file.metadata()?.len() < layout.total_len() as u64 {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame buffer is shorter than its layout"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "frame buffer is shorter than its layout",
+        ));
     }
     let mut surfaces = SURFACES.lock();
-    let sequence = surfaces.get(tab).map_or(0, |surface| surface.frame.sequence);
+    let sequence = surfaces
+        .get(tab)
+        .map_or(0, |surface| surface.frame.sequence);
     let frame = Frame {
         width: layout.width,
         height: layout.height,
         sequence,
         bgra: vec![0; layout.width as usize * layout.height as usize * 4],
     };
-    surfaces.insert(tab.to_string(), Surface { generation, layout, file, frame });
+    surfaces.insert(
+        tab.to_string(),
+        Surface {
+            generation,
+            layout,
+            file,
+            frame,
+        },
+    );
     Ok(())
 }
 
@@ -94,7 +120,10 @@ pub fn set_buffer(
 /// slot back.
 pub fn present(tab: &str, generation: u32, slot: u32, damage: &[Rect]) -> bool {
     let mut surfaces = SURFACES.lock();
-    let Some(surface) = surfaces.get_mut(tab).filter(|surface| surface.generation == generation) else {
+    let Some(surface) = surfaces
+        .get_mut(tab)
+        .filter(|surface| surface.generation == generation)
+    else {
         return false;
     };
     match surface.read(slot, damage) {
@@ -117,8 +146,19 @@ impl Surface {
             // One read of the damaged rows, then each rectangle's part of them into the copy.
             let stride = layout.stride as usize;
             let mut rows = vec![0u8; band.height as usize * stride];
-            read_at(&self.file, &mut rows, (slot_offset + band.y as usize * stride) as u64)?;
-            copy_rects(&mut self.frame.bgra, layout.width as usize * 4, &rows, stride, band.y, &rects);
+            read_at(
+                &self.file,
+                &mut rows,
+                (slot_offset + band.y as usize * stride) as u64,
+            )?;
+            copy_rects(
+                &mut self.frame.bgra,
+                layout.width as usize * 4,
+                &rows,
+                stride,
+                band.y,
+                &rects,
+            );
         }
         self.frame.sequence += 1;
         Ok(())
@@ -127,13 +167,22 @@ impl Surface {
 
 /// Copies `rects` out of `rows` (the frame's rows from `first_row` on, `source_stride` apart)
 /// into `target` (whole frame, `target_stride` apart).
-fn copy_rects(target: &mut [u8], target_stride: usize, rows: &[u8], source_stride: usize, first_row: i32, rects: &[Rect]) {
+fn copy_rects(
+    target: &mut [u8],
+    target_stride: usize,
+    rows: &[u8],
+    source_stride: usize,
+    first_row: i32,
+    rects: &[Rect],
+) {
     for rect in rects {
         let (x, bytes) = (rect.x as usize * 4, rect.width as usize * 4);
         for row in rect.y..rect.y + rect.height {
             let from = (row - first_row) as usize * source_stride + x;
             let to = row as usize * target_stride + x;
-            if let (Some(source), Some(target)) = (rows.get(from..from + bytes), target.get_mut(to..to + bytes)) {
+            if let (Some(source), Some(target)) =
+                (rows.get(from..from + bytes), target.get_mut(to..to + bytes))
+            {
                 target.copy_from_slice(source);
             }
         }
@@ -161,7 +210,11 @@ fn read_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<
 
 /// The latest page of `tab`, once a frame was read.
 pub fn frame(tab: &str) -> Option<Frame> {
-    SURFACES.lock().get(tab).filter(|surface| surface.frame.sequence > 0).map(|surface| surface.frame.clone())
+    SURFACES
+        .lock()
+        .get(tab)
+        .filter(|surface| surface.frame.sequence > 0)
+        .map(|surface| surface.frame.clone())
 }
 
 /// The tab closed: its buffer goes.
@@ -175,7 +228,12 @@ mod tests {
     use std::io::Write;
 
     fn r(x: i32, y: i32, width: i32, height: i32) -> Rect {
-        Rect { x, y, width, height }
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     /// A buffer file whose every byte of slot `n` is `n + 1`, as the engine would leave it.
@@ -183,7 +241,8 @@ mod tests {
         let path = dir.join("ferryx-osr-test");
         let mut file = File::create(&path).expect("create");
         for slot in 0..layout.slots {
-            file.write_all(&vec![slot as u8 + 1; layout.slot_len()]).expect("write");
+            file.write_all(&vec![slot as u8 + 1; layout.slot_len()])
+                .expect("write");
         }
         path
     }
@@ -194,9 +253,20 @@ mod tests {
         let layout = BufferLayout::new(4, 3, 2).expect("layout");
         let path = buffer_file(dir.path(), layout);
         let tab = "headless-osr-damage";
-        set_buffer(tab, 7, layout.width, layout.height, layout.stride, layout.slots, path.to_str().expect("utf-8"))
-            .expect("set_buffer");
-        assert!(!path.exists() || cfg!(windows), "the announced file is unlinked");
+        set_buffer(
+            tab,
+            7,
+            layout.width,
+            layout.height,
+            layout.stride,
+            layout.slots,
+            path.to_str().expect("utf-8"),
+        )
+        .expect("set_buffer");
+        assert!(
+            !path.exists() || cfg!(windows),
+            "the announced file is unlinked"
+        );
         assert_eq!(frame(tab), None, "no frame read yet");
 
         // Another generation's frame, or no buffer at all, is refused.
@@ -230,7 +300,16 @@ mod tests {
         let path = buffer_file(dir.path(), BufferLayout::new(4, 3, 1).expect("layout"));
         let layout = BufferLayout::new(4, 3, 3).expect("layout");
         let path = path.to_str().expect("utf-8");
-        assert!(set_buffer("headless-osr-short", 1, layout.width, layout.height, layout.stride, layout.slots, path).is_err());
+        assert!(set_buffer(
+            "headless-osr-short",
+            1,
+            layout.width,
+            layout.height,
+            layout.stride,
+            layout.slots,
+            path
+        )
+        .is_err());
         assert_eq!(frame("headless-osr-short"), None);
     }
 
@@ -239,19 +318,38 @@ mod tests {
         // No such file: a refusal must come from the layout check (InvalidInput), not the open.
         let missing = "/nonexistent/ferryx-osr-headless-missing";
         let refused = |width, height, stride, slots| {
-            set_buffer("headless-osr-bad", 1, width, height, stride, slots, missing).map_err(|error| error.kind())
+            set_buffer("headless-osr-bad", 1, width, height, stride, slots, missing)
+                .map_err(|error| error.kind())
         };
         // A stride of 2^31 bytes per row.
-        assert_eq!(refused(800, 600, 1 << 31, 3), Err(std::io::ErrorKind::InvalidInput));
+        assert_eq!(
+            refused(800, 600, 1 << 31, 3),
+            Err(std::io::ErrorKind::InvalidInput)
+        );
         // Taller than any frame the engine paints.
-        assert_eq!(refused(800, MAX_SIDE + 1, 800 * 4, 3), Err(std::io::ErrorKind::InvalidInput));
+        assert_eq!(
+            refused(800, MAX_SIDE + 1, 800 * 4, 3),
+            Err(std::io::ErrorKind::InvalidInput)
+        );
         // Each side allowed, but three slots past i32::MAX bytes together.
-        assert_eq!(refused(MAX_SIDE, MAX_SIDE, MAX_SIDE * 4, 3), Err(std::io::ErrorKind::InvalidInput));
+        assert_eq!(
+            refused(MAX_SIDE, MAX_SIDE, MAX_SIDE * 4, 3),
+            Err(std::io::ErrorKind::InvalidInput)
+        );
         // A stride shorter than a row, or not whole pixels.
-        assert_eq!(refused(800, 600, 799 * 4, 3), Err(std::io::ErrorKind::InvalidInput));
-        assert_eq!(refused(800, 600, 800 * 4 + 2, 3), Err(std::io::ErrorKind::InvalidInput));
+        assert_eq!(
+            refused(800, 600, 799 * 4, 3),
+            Err(std::io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            refused(800, 600, 800 * 4 + 2, 3),
+            Err(std::io::ErrorKind::InvalidInput)
+        );
         // A sane layout gets as far as opening the (missing) file.
-        assert_eq!(refused(800, 600, 800 * 4, 3), Err(std::io::ErrorKind::NotFound));
+        assert_eq!(
+            refused(800, 600, 800 * 4, 3),
+            Err(std::io::ErrorKind::NotFound)
+        );
         assert_eq!(frame("headless-osr-bad"), None);
     }
 

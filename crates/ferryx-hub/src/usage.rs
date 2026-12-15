@@ -165,8 +165,7 @@ pub const DELTA_MARKER: &str = "\n<ferryx-delta>\n";
 
 /// Splits `prompt` at [`DELTA_MARKER`]: `(prefix, delta)`. `None` when the prompt has none.
 pub fn split_prompt(prompt: &str) -> Option<(&str, &str)> {
-    prompt
-        .split_once(DELTA_MARKER)
+    prompt.split_once(DELTA_MARKER)
 }
 
 /// `prefix + DELTA_MARKER + delta`.
@@ -419,7 +418,8 @@ pub async fn supervisor_calls(
             "createdAt": row.try_get::<String, _>(20)?,
         }));
     }
-    let field = |index: usize| serde_json::json!({"known": known[index], "callsUnknown": unknown[index]});
+    let field =
+        |index: usize| serde_json::json!({"known": known[index], "callsUnknown": unknown[index]});
     Ok(serde_json::json!({
         "calls": calls,
         "totals": {"input": field(0), "output": field(1), "cacheRead": field(2), "cacheWrite": field(3)},
@@ -442,11 +442,12 @@ mod tests {
         // Oct 23 12:00Z: yesterday is Oct 22 in both zones, but Seoul's Oct 22 ended at 15:00Z.
         let now = Utc.with_ymd_and_hms(2026, 10, 23, 12, 0, 0).unwrap();
         assert_eq!(yesterday(&pool, now).await.unwrap().judge_calls, 0);
-        let (calls, line) = crate::locale::scope(crate::locale::OwnerLocale::english_utc(), async {
-            let report = yesterday(&pool, now).await.unwrap();
-            (report.judge_calls, report.digest_line())
-        })
-        .await;
+        let (calls, line) =
+            crate::locale::scope(crate::locale::OwnerLocale::english_utc(), async {
+                let report = yesterday(&pool, now).await.unwrap();
+                (report.judge_calls, report.digest_line())
+            })
+            .await;
         assert_eq!(calls, 1);
         assert_eq!(
             line,

@@ -28,9 +28,9 @@ mod lifecycle;
 mod mouse;
 mod mouse_encoder;
 mod paste;
+mod placeholders;
 #[cfg(feature = "native-terminal")]
 pub mod platform;
-mod placeholders;
 mod png_decoder;
 mod program_status;
 mod queries;
@@ -61,12 +61,12 @@ mod vt_format;
 pub mod wheel;
 
 pub use color::ColorRgb;
-pub use compression::{CompressionScheduler, CompressionStep, MemoryUsage};
 #[cfg(feature = "native-terminal")]
 pub use composition::{
     CellMetrics, CompositorTargetKind, LogicalBounds, PhysicalBounds, PlatformCompositorDescriptor,
     SurfaceCompositionLayout,
 };
+pub use compression::{CompressionScheduler, CompressionStep, MemoryUsage};
 pub use cursor::{CursorSnapshot, CursorState, CursorVisualStyle};
 pub use engine::TerminalEngine;
 pub use error::NativeTerminalError;
@@ -99,9 +99,9 @@ pub use snapshot_codec::{
     DEFAULT_MAX_SNAPSHOT_WIRE_BYTES, KITTY_GRAPHICS_IN_SNAPSHOT_SUPPORTED, SNAPSHOT_MAGIC,
     SNAPSHOT_VERSION_CURRENT,
 };
-pub use terminal::NativeTerminal;
 #[cfg(test)]
 pub(crate) use terminal::instances_created_on_this_thread;
+pub use terminal::NativeTerminal;
 pub use viewport::{ScrollViewport, ScrollbarState};
 #[cfg(feature = "native-terminal")]
 pub use wheel::{compute_wheel_outcome, TerminalWheelOutcome};

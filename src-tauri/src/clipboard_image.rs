@@ -132,15 +132,16 @@ pub fn read_clipboard_image() -> Option<ClipboardImage> {
         if let Some(url) = objc2_foundation::NSURL::URLWithString(&text) {
             if let Some(path_str) = url.path() {
                 let path_buf = std::path::PathBuf::from(path_str.to_string());
-                let is_image_file = path_buf
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| {
-                        matches!(
-                            ext.to_ascii_lowercase().as_str(),
-                            "tif" | "tiff" | "heic" | "heif" | "bmp"
-                        )
-                    });
+                let is_image_file =
+                    path_buf
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "tif" | "tiff" | "heic" | "heif" | "bmp"
+                            )
+                        });
                 if let Some(ext_static) = passthrough_image_extension(&path_buf) {
                     if let Ok(bytes) = std::fs::read(&path_buf) {
                         if let Some(image) = ClipboardImage::new(bytes, ext_static) {
@@ -148,7 +149,10 @@ pub fn read_clipboard_image() -> Option<ClipboardImage> {
                         }
                     }
                 } else if is_image_file {
-                    if let Some(image) = std::fs::read(&path_buf).ok().and_then(|bytes| to_png(&bytes)) {
+                    if let Some(image) = std::fs::read(&path_buf)
+                        .ok()
+                        .and_then(|bytes| to_png(&bytes))
+                    {
                         return Some(image);
                     }
                 }
@@ -281,9 +285,13 @@ pub fn read_clipboard_image() -> Option<ClipboardImage> {
     }
     // An image file copied in Explorer arrives as a file list, which the classifier already
     // calls an image.
-    let path = hdrop_format.and_then(read_format).and_then(|drop| first_dropped_path(&drop))?;
+    let path = hdrop_format
+        .and_then(read_format)
+        .and_then(|drop| first_dropped_path(&drop))?;
     let extension = passthrough_image_extension(&path)?;
-    std::fs::read(&path).ok().and_then(|bytes| ClipboardImage::new(bytes, extension))
+    std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| ClipboardImage::new(bytes, extension))
 }
 
 /// First path in a packed `DROPFILES` (`CF_HDROP`) payload.
@@ -324,10 +332,22 @@ const CLIPBOARD_TOOLS: [(&str, &[&str]); 8] = [
     ("wl-paste", &["--type", "image/jpeg"]),
     ("wl-paste", &["--type", "image/webp"]),
     ("wl-paste", &["--type", "image/gif"]),
-    ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]),
-    ("xclip", &["-selection", "clipboard", "-t", "image/jpeg", "-o"]),
-    ("xclip", &["-selection", "clipboard", "-t", "image/webp", "-o"]),
-    ("xclip", &["-selection", "clipboard", "-t", "image/gif", "-o"]),
+    (
+        "xclip",
+        &["-selection", "clipboard", "-t", "image/png", "-o"],
+    ),
+    (
+        "xclip",
+        &["-selection", "clipboard", "-t", "image/jpeg", "-o"],
+    ),
+    (
+        "xclip",
+        &["-selection", "clipboard", "-t", "image/webp", "-o"],
+    ),
+    (
+        "xclip",
+        &["-selection", "clipboard", "-t", "image/gif", "-o"],
+    ),
 ];
 
 /// Runs one clipboard helper and hands back its stdout bytes.
@@ -488,7 +508,9 @@ pub fn write_clipboard_image_png(png: &[u8]) -> Result<(), String> {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
 
     if !png.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Err("Invalid PNG image bytes".to_owned());
@@ -550,7 +572,10 @@ pub fn write_clipboard_image_png(png: &[u8]) -> Result<(), String> {
     }
     let helpers: &[(&str, &[&str])] = &[
         ("wl-copy", &["--type", "image/png"]),
-        ("xclip", &["-selection", "clipboard", "-t", "image/png", "-i"]),
+        (
+            "xclip",
+            &["-selection", "clipboard", "-t", "image/png", "-i"],
+        ),
     ];
     for &(program, args) in helpers {
         let Ok(mut child) = Command::new(program)
@@ -890,15 +915,22 @@ pub fn validate_drop_file_name(file_name: &str) -> Result<(), IpcError> {
         return Err(invalid_arg("Invalid drop file name length"));
     }
     if file_name == "." || file_name == ".." {
-        return Err(invalid_arg("Drop file name cannot be a relative directory reference"));
+        return Err(invalid_arg(
+            "Drop file name cannot be a relative directory reference",
+        ));
     }
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
         return Err(invalid_arg("Path traversal is forbidden"));
     }
     if file_name.chars().any(|c| c.is_control()) {
-        return Err(invalid_arg("Control characters forbidden in drop file name"));
+        return Err(invalid_arg(
+            "Control characters forbidden in drop file name",
+        ));
     }
-    if file_name.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
+    if file_name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
         return Err(invalid_arg("Invalid characters in drop file name"));
     }
     if file_name.ends_with(' ') || file_name.ends_with('.') {
@@ -931,9 +963,28 @@ pub fn sanitize_drop_file_name(raw: &str) -> String {
     let stem = candidate.split('.').next().unwrap_or(&candidate);
     let is_reserved = matches!(
         stem.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6"
-            | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6"
-            | "LPT7" | "LPT8" | "LPT9"
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
     );
     if is_reserved {
         candidate = format!("_{candidate}");
@@ -1185,7 +1236,10 @@ pub fn save_paste_chunk_v2(
 ) -> Result<Option<std::path::PathBuf>, IpcError> {
     let dir = default_paste_dir();
     save_paste_chunk_v2_in_dir(
-        PasteUploadDestination { dir: &dir, upload_id },
+        PasteUploadDestination {
+            dir: &dir,
+            upload_id,
+        },
         file_name,
         chunk_index,
         total_chunks,
@@ -1210,9 +1264,11 @@ pub async fn cmd_local_paste_clipboard_image<R: tauri::Runtime>(
     agent_paste: Option<bool>,
 ) -> Result<Option<LocalClipboardImagePaste>, IpcError> {
     use tauri::Manager;
-    let daemon = session_id
-        .as_ref()
-        .map(|_| app.state::<std::sync::Arc<crate::daemon::client::DaemonClient>>().inner().clone());
+    let daemon = session_id.as_ref().map(|_| {
+        app.state::<std::sync::Arc<crate::daemon::client::DaemonClient>>()
+            .inner()
+            .clone()
+    });
     let detect = |id: String| {
         let daemon = daemon.clone();
         async move {
@@ -1222,7 +1278,9 @@ pub async fn cmd_local_paste_clipboard_image<R: tauri::Runtime>(
             }
         }
     };
-    if agent_paste == Some(true) && agent_reads_clipboard_itself(session_id.clone(), &detect).await? {
+    if agent_paste == Some(true)
+        && agent_reads_clipboard_itself(session_id.clone(), &detect).await?
+    {
         // None makes the pane forward the paste chord, so the agent attaches the image itself.
         return Ok(None);
     }
@@ -1241,10 +1299,15 @@ pub async fn cmd_local_paste_clipboard_image<R: tauri::Runtime>(
 /// paste chord, and only then turns the image into an attachment; a pasted file path stays plain
 /// text to it. A manually typed SSH session still needs the upload, because the agent behind it
 /// can only read the remote host's clipboard.
-async fn agent_reads_clipboard_itself<D, DF>(session_id: Option<String>, detect: &D) -> Result<bool, IpcError>
+async fn agent_reads_clipboard_itself<D, DF>(
+    session_id: Option<String>,
+    detect: &D,
+) -> Result<bool, IpcError>
 where
     D: Fn(String) -> DF,
-    DF: std::future::Future<Output = Result<Option<crate::terminal::manual_ssh::ManualSshProcess>, IpcError>>,
+    DF: std::future::Future<
+        Output = Result<Option<crate::terminal::manual_ssh::ManualSshProcess>, IpcError>,
+    >,
 {
     match session_id {
         Some(id) => Ok(detect(id).await?.is_none()),
@@ -1263,7 +1326,9 @@ async fn paste_image_for_session<D, DF, U, UF>(
 ) -> Result<LocalClipboardImagePaste, IpcError>
 where
     D: Fn(String) -> DF,
-    DF: std::future::Future<Output = Result<Option<crate::terminal::manual_ssh::ManualSshProcess>, IpcError>>,
+    DF: std::future::Future<
+        Output = Result<Option<crate::terminal::manual_ssh::ManualSshProcess>, IpcError>,
+    >,
     U: FnOnce(crate::terminal::manual_ssh::ManualSshProcess, String, Vec<u8>) -> UF,
     UF: std::future::Future<Output = Result<String, IpcError>>,
 {
@@ -1284,7 +1349,8 @@ where
         None => None,
     };
     let Some(before) = before else {
-        let path = crate::ipc::run_blocking(move || save_paste_file(&file_name, &image.bytes)).await?;
+        let path =
+            crate::ipc::run_blocking(move || save_paste_file(&file_name, &image.bytes)).await?;
         // An ssh started while the file was written would receive a path its host cannot read.
         if let Some(id) = session_id {
             if detect(id).await?.is_some() {
@@ -1322,20 +1388,35 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     fn ssh(pid: u32) -> ManualSshProcess {
-        ManualSshProcess { pid, foreground_group: pid, argv: vec!["ssh".into(), "box".into()], executable: None, cwd: None }
+        ManualSshProcess {
+            pid,
+            foreground_group: pid,
+            argv: vec!["ssh".into(), "box".into()],
+            executable: None,
+            cwd: None,
+        }
     }
 
     fn png() -> ClipboardImage {
-        ClipboardImage { bytes: vec![1, 2, 3], extension: "png" }
+        ClipboardImage {
+            bytes: vec![1, 2, 3],
+            extension: "png",
+        }
     }
 
-    async fn route(answers: Vec<Result<Option<ManualSshProcess>, IpcError>>) -> Result<LocalClipboardImagePaste, IpcError> {
+    async fn route(
+        answers: Vec<Result<Option<ManualSshProcess>, IpcError>>,
+    ) -> Result<LocalClipboardImagePaste, IpcError> {
         let answers = StdMutex::new(answers.into_iter());
         paste_image_for_session(
             png(),
             Some("s1".into()),
             |_| {
-                let next = answers.lock().unwrap().next().expect("unexpected detect call");
+                let next = answers
+                    .lock()
+                    .unwrap()
+                    .next()
+                    .expect("unexpected detect call");
                 async move { next }
             },
             |_, name, _| async move { Ok(format!("/tmp/ferryx-paste/{name}")) },
@@ -1345,7 +1426,9 @@ mod tests {
 
     #[tokio::test]
     async fn manual_ssh_returns_remote_path_when_owner_is_unchanged() {
-        let paste = route(vec![Ok(Some(ssh(7))), Ok(Some(ssh(7)))]).await.unwrap();
+        let paste = route(vec![Ok(Some(ssh(7))), Ok(Some(ssh(7)))])
+            .await
+            .unwrap();
         assert!(paste.local_path.starts_with("/tmp/ferryx-paste/"));
         assert_eq!(paste.byte_length, 3);
     }
@@ -1354,54 +1437,81 @@ mod tests {
     async fn local_agent_reads_clipboard_unless_a_manual_ssh_owns_the_terminal() {
         let local = |_: String| async { Ok(None) };
         let remote = |_: String| async { Ok(Some(ssh(7))) };
-        assert!(agent_reads_clipboard_itself(Some("s1".into()), &local).await.unwrap());
+        assert!(agent_reads_clipboard_itself(Some("s1".into()), &local)
+            .await
+            .unwrap());
         assert!(agent_reads_clipboard_itself(None, &remote).await.unwrap());
-        assert!(!agent_reads_clipboard_itself(Some("s1".into()), &remote).await.unwrap());
+        assert!(!agent_reads_clipboard_itself(Some("s1".into()), &remote)
+            .await
+            .unwrap());
         let failing = |_: String| async { Err(changed_during_paste()) };
-        assert!(agent_reads_clipboard_itself(Some("s1".into()), &failing).await.is_err());
+        assert!(agent_reads_clipboard_itself(Some("s1".into()), &failing)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
     async fn manual_ssh_replaced_during_upload_fails() {
         for after in [None, Some(ssh(8))] {
             let err = route(vec![Ok(Some(ssh(7))), Ok(after)]).await.unwrap_err();
-            assert_eq!(err.details.unwrap()["code"], crate::terminal::manual_ssh::CODE_CHANGED);
+            assert_eq!(
+                err.details.unwrap()["code"],
+                crate::terminal::manual_ssh::CODE_CHANGED
+            );
         }
     }
 
     #[tokio::test]
     async fn ssh_started_during_local_save_fails() {
         let err = route(vec![Ok(None), Ok(Some(ssh(9)))]).await.unwrap_err();
-        assert_eq!(err.details.unwrap()["code"], crate::terminal::manual_ssh::CODE_CHANGED);
+        assert_eq!(
+            err.details.unwrap()["code"],
+            crate::terminal::manual_ssh::CODE_CHANGED
+        );
     }
 
     #[tokio::test]
     async fn detection_errors_never_fall_back_to_local_save() {
-        let old_daemon = crate::daemon::client::manual_ssh_response(crate::daemon::protocol::DaemonResponse::Error {
-            message: "Malformed request: unknown variant".into(),
-            code: None,
-            details: None,
-        })
+        let old_daemon = crate::daemon::client::manual_ssh_response(
+            crate::daemon::protocol::DaemonResponse::Error {
+                message: "Malformed request: unknown variant".into(),
+                code: None,
+                details: None,
+            },
+        )
         .unwrap_err();
-        assert!(matches!(old_daemon.code, crate::ipc::error::IpcErrorCode::DaemonProtocolMismatch));
+        assert!(matches!(
+            old_daemon.code,
+            crate::ipc::error::IpcErrorCode::DaemonProtocolMismatch
+        ));
         let err = route(vec![Err(old_daemon)]).await.unwrap_err();
-        assert!(matches!(err.code, crate::ipc::error::IpcErrorCode::DaemonProtocolMismatch));
+        assert!(matches!(
+            err.code,
+            crate::ipc::error::IpcErrorCode::DaemonProtocolMismatch
+        ));
     }
 
     #[test]
     fn structured_detection_codes_map_to_unsupported() {
-        let err = crate::daemon::client::manual_ssh_response(crate::daemon::protocol::DaemonResponse::Error {
-            message: "Multiple SSH clients own this terminal".into(),
-            code: Some(crate::terminal::manual_ssh::CODE_AMBIGUOUS.into()),
-            details: None,
-        })
+        let err = crate::daemon::client::manual_ssh_response(
+            crate::daemon::protocol::DaemonResponse::Error {
+                message: "Multiple SSH clients own this terminal".into(),
+                code: Some(crate::terminal::manual_ssh::CODE_AMBIGUOUS.into()),
+                details: None,
+            },
+        )
         .unwrap_err();
-        assert!(matches!(err.code, crate::ipc::error::IpcErrorCode::Unsupported));
-        let io = crate::daemon::client::manual_ssh_response(crate::daemon::protocol::DaemonResponse::Error {
-            message: "proc_listpgrppids failed".into(),
-            code: Some(crate::terminal::manual_ssh::CODE_IO.into()),
-            details: None,
-        })
+        assert!(matches!(
+            err.code,
+            crate::ipc::error::IpcErrorCode::Unsupported
+        ));
+        let io = crate::daemon::client::manual_ssh_response(
+            crate::daemon::protocol::DaemonResponse::Error {
+                message: "proc_listpgrppids failed".into(),
+                code: Some(crate::terminal::manual_ssh::CODE_IO.into()),
+                details: None,
+            },
+        )
         .unwrap_err();
         assert!(matches!(io.code, crate::ipc::error::IpcErrorCode::IoError));
     }
@@ -1492,8 +1602,14 @@ mod tests {
 
     #[test]
     fn image_bytes_are_labelled_by_their_own_format() {
-        assert_eq!(sniff_image_extension(&[0x89, 0x50, 0x4E, 0x47, 0x0D]), Some("png"));
-        assert_eq!(sniff_image_extension(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("jpg"));
+        assert_eq!(
+            sniff_image_extension(&[0x89, 0x50, 0x4E, 0x47, 0x0D]),
+            Some("png")
+        );
+        assert_eq!(
+            sniff_image_extension(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("jpg")
+        );
         assert_eq!(sniff_image_extension(b"GIF89a"), Some("gif"));
         assert_eq!(sniff_image_extension(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
         assert_eq!(sniff_image_extension(b"RIFF\0\0\0\0WAVEfmt "), None);
@@ -1515,16 +1631,28 @@ mod tests {
         for unit in "C:\\shots\\a.png".encode_utf16().chain([0, 0]) {
             wide.extend_from_slice(&unit.to_le_bytes());
         }
-        assert_eq!(first_dropped_path(&wide), Some(std::path::PathBuf::from("C:\\shots\\a.png")));
+        assert_eq!(
+            first_dropped_path(&wide),
+            Some(std::path::PathBuf::from("C:\\shots\\a.png"))
+        );
 
         let mut ansi = header(0);
         ansi.extend_from_slice(b"C:\\b.jpg\0\0");
-        assert_eq!(first_dropped_path(&ansi), Some(std::path::PathBuf::from("C:\\b.jpg")));
+        assert_eq!(
+            first_dropped_path(&ansi),
+            Some(std::path::PathBuf::from("C:\\b.jpg"))
+        );
 
         assert_eq!(first_dropped_path(&header(1)), None);
         assert_eq!(first_dropped_path(&[1, 2]), None);
-        assert_eq!(passthrough_image_extension(std::path::Path::new("x.JPEG")), Some("jpg"));
-        assert_eq!(passthrough_image_extension(std::path::Path::new("x.tiff")), None);
+        assert_eq!(
+            passthrough_image_extension(std::path::Path::new("x.JPEG")),
+            Some("jpg")
+        );
+        assert_eq!(
+            passthrough_image_extension(std::path::Path::new("x.tiff")),
+            None
+        );
     }
 
     #[test]
@@ -1629,7 +1757,10 @@ mod tests {
 
         // Deliver part 2 first
         let res = save_paste_chunk_v2_in_dir(
-            PasteUploadDestination { dir: &dir, upload_id },
+            PasteUploadDestination {
+                dir: &dir,
+                upload_id,
+            },
             file_name,
             1,
             3,
@@ -1642,7 +1773,10 @@ mod tests {
 
         // Deliver part 3 next
         let res = save_paste_chunk_v2_in_dir(
-            PasteUploadDestination { dir: &dir, upload_id },
+            PasteUploadDestination {
+                dir: &dir,
+                upload_id,
+            },
             file_name,
             2,
             3,
@@ -1655,7 +1789,10 @@ mod tests {
 
         // Deliver duplicate part 2 — idempotent write
         let res = save_paste_chunk_v2_in_dir(
-            PasteUploadDestination { dir: &dir, upload_id },
+            PasteUploadDestination {
+                dir: &dir,
+                upload_id,
+            },
             file_name,
             1,
             3,
@@ -1668,7 +1805,10 @@ mod tests {
 
         // Deliver part 1 — completes
         let res = save_paste_chunk_v2_in_dir(
-            PasteUploadDestination { dir: &dir, upload_id },
+            PasteUploadDestination {
+                dir: &dir,
+                upload_id,
+            },
             file_name,
             0,
             3,
@@ -1684,7 +1824,10 @@ mod tests {
 
         // Re-requesting after finalization returns the existing path idempotently
         let res_after = save_paste_chunk_v2_in_dir(
-            PasteUploadDestination { dir: &dir, upload_id },
+            PasteUploadDestination {
+                dir: &dir,
+                upload_id,
+            },
             file_name,
             0,
             3,
@@ -1704,13 +1847,46 @@ mod tests {
 
         // Exceeds 30MB
         let too_large = (MAX_REMOTE_DROP_FILE_BYTES + 1) as u64;
-        let err = save_paste_chunk_v2_in_dir(PasteUploadDestination { dir: &dir, upload_id }, "large.bin", 0, 1, 0, too_large, b"x");
+        let err = save_paste_chunk_v2_in_dir(
+            PasteUploadDestination {
+                dir: &dir,
+                upload_id,
+            },
+            "large.bin",
+            0,
+            1,
+            0,
+            too_large,
+            b"x",
+        );
         assert!(err.is_err());
 
         // Inconsistent metadata across chunks for same upload_id
-        let res1 = save_paste_chunk_v2_in_dir(PasteUploadDestination { dir: &dir, upload_id }, "name1.txt", 0, 2, 0, 10, b"hello");
+        let res1 = save_paste_chunk_v2_in_dir(
+            PasteUploadDestination {
+                dir: &dir,
+                upload_id,
+            },
+            "name1.txt",
+            0,
+            2,
+            0,
+            10,
+            b"hello",
+        );
         assert!(res1.is_ok());
-        let res2 = save_paste_chunk_v2_in_dir(PasteUploadDestination { dir: &dir, upload_id }, "name2.txt", 1, 2, 5, 10, b"world");
+        let res2 = save_paste_chunk_v2_in_dir(
+            PasteUploadDestination {
+                dir: &dir,
+                upload_id,
+            },
+            "name2.txt",
+            1,
+            2,
+            5,
+            10,
+            b"world",
+        );
         assert!(res2.is_err(), "mismatched file_name must be rejected");
     }
 
@@ -1726,8 +1902,14 @@ mod tests {
         assert!(validate_drop_file_name("trailing. ").is_err());
 
         assert_eq!(sanitize_drop_file_name("con.txt"), "_con.txt");
-        assert_eq!(sanitize_drop_file_name("my<bad>:name.txt"), "my_bad__name.txt");
-        assert_eq!(sanitize_drop_file_name("보고서 2026.pdf"), "보고서 2026.pdf");
+        assert_eq!(
+            sanitize_drop_file_name("my<bad>:name.txt"),
+            "my_bad__name.txt"
+        );
+        assert_eq!(
+            sanitize_drop_file_name("보고서 2026.pdf"),
+            "보고서 2026.pdf"
+        );
         assert_eq!(sanitize_drop_file_name("   "), "file");
 
         let legacy = legacy_safe_drop_file_name("u12345678-abcd", "보고서 2026.pdf");

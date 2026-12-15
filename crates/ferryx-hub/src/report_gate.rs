@@ -253,7 +253,9 @@ pub fn needs_owner(body: &str) -> bool {
         return true;
     }
     let lower = body.to_lowercase();
-    OWNER_ACTION_MARKERS.iter().any(|marker| lower.contains(marker))
+    OWNER_ACTION_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 /// True when every sentence of `body` is progress narration, tool chatter or a promise
@@ -261,23 +263,30 @@ pub fn needs_owner(body: &str) -> bool {
 fn progress_only(body: &str) -> bool {
     static KOREAN_RE: OnceLock<Regex> = OnceLock::new();
     static ENGLISH_RE: OnceLock<Regex> = OnceLock::new();
-    let korean = KOREAN_RE.get_or_init(|| Regex::new(KOREAN_NARRATION.narration).expect("static regex"));
-    let english = ENGLISH_RE.get_or_init(|| Regex::new(ENGLISH_NARRATION.narration).expect("static regex"));
+    let korean =
+        KOREAN_RE.get_or_init(|| Regex::new(KOREAN_NARRATION.narration).expect("static regex"));
+    let english =
+        ENGLISH_RE.get_or_init(|| Regex::new(ENGLISH_NARRATION.narration).expect("static regex"));
     let mut sentences = 0;
-    for raw in body.split_inclusive(|ch: char| ['.', '!', '?', '\n', '。', '！', '？'].contains(&ch)) {
-        let sentence = raw.trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '!' | '?' | '。' | '！' | '？'));
+    for raw in
+        body.split_inclusive(|ch: char| ['.', '!', '?', '\n', '。', '！', '？'].contains(&ch))
+    {
+        let sentence = raw.trim_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '.' | '!' | '?' | '。' | '！' | '？')
+        });
         if sentence.is_empty() {
             continue;
         }
         sentences += 1;
         let lower = sentence.to_lowercase();
         let narration_sentence = TOOL_NAMES.iter().any(|name| sentence.contains(name))
-            || [&KOREAN_NARRATION, &ENGLISH_NARRATION]
-                .iter()
-                .any(|table| {
-                    table.status_prefixes.iter().any(|prefix| sentence.starts_with(prefix))
-                        || table.holds.iter().any(|hold| lower.starts_with(hold))
-                })
+            || [&KOREAN_NARRATION, &ENGLISH_NARRATION].iter().any(|table| {
+                table
+                    .status_prefixes
+                    .iter()
+                    .any(|prefix| sentence.starts_with(prefix))
+                    || table.holds.iter().any(|hold| lower.starts_with(hold))
+            })
             || korean.is_match(sentence)
             || english.is_match(sentence);
         if !narration_sentence {
@@ -374,7 +383,11 @@ pub async fn consolidate_turn_report(
              JOIN chat_outbox o ON o.id = p.outbox_id
              WHERE o.session_key = ? AND o.cancelled_at IS NULL AND o.delivered_at IS NOT NULL
                AND json_extract(p.report_json, '$.topic_key') = ?)",
-        ).bind(session).bind(&report.topic_key).fetch_one(pool).await?;
+        )
+        .bind(session)
+        .bind(&report.topic_key)
+        .fetch_one(pool)
+        .await?;
         if let Some(turn) = report.turn.as_mut() {
             turn.salience_judged = true;
             turn.delivered_in_turn = delivered;
@@ -410,11 +423,19 @@ async fn same_topic_redundant(
          WHERE o.session_key = ? AND o.cancelled_at IS NULL
            AND json_extract(p.report_json, '$.topic_key') = ?
          ORDER BY o.id DESC LIMIT 1",
-    ).bind(session).bind(&report.topic_key).fetch_optional(pool).await?;
-    let Some(prior) = prior else { return Ok(false); };
+    )
+    .bind(session)
+    .bind(&report.topic_key)
+    .fetch_optional(pool)
+    .await?;
+    let Some(prior) = prior else {
+        return Ok(false);
+    };
     let prior: Report = serde_json::from_str(&prior)
         .map_err(|error| crate::HubError::message(error.to_string()))?;
-    if prior.state_hash == report.state_hash { return Ok(true); }
+    if prior.state_hash == report.state_hash {
+        return Ok(true);
+    }
     if normalized_body(&prior.body) == normalized_body(&report.body) {
         report.state_hash = prior.state_hash;
         return Ok(true);
@@ -427,7 +448,12 @@ async fn same_topic_redundant(
 /// session. A key that does not parse is its own destination.
 fn owner_destination(session: &str) -> String {
     match crate::chat::session::SessionKey::from_storage_key(session) {
-        Ok(key) => format!("{}|{}|{}", key.platform, key.guild_id.unwrap_or_default(), key.channel_id),
+        Ok(key) => format!(
+            "{}|{}|{}",
+            key.platform,
+            key.guild_id.unwrap_or_default(),
+            key.channel_id
+        ),
         Err(_) => session.to_owned(),
     }
 }
@@ -459,7 +485,8 @@ async fn session_repeat(
     session: &str,
     report: &Report,
 ) -> Result<Option<String>> {
-    let since = (Utc::now() - chrono::Duration::minutes(SESSION_NOVELTY_WINDOW_MINUTES)).to_rfc3339();
+    let since =
+        (Utc::now() - chrono::Duration::minutes(SESSION_NOVELTY_WINDOW_MINUTES)).to_rfc3339();
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT o.session_key, p.report_json FROM report_delivery_parts p
          JOIN chat_outbox o ON o.id = p.outbox_id
@@ -468,9 +495,16 @@ async fn session_repeat(
            AND json_extract(p.report_json, '$.turn') IS NOT NULL
            AND json_extract(p.report_json, '$.topic_key') <> ?
          ORDER BY o.id DESC, p.rowid DESC LIMIT 50",
-    ).bind(&since).bind(&report.topic_key).fetch_all(pool).await?;
+    )
+    .bind(&since)
+    .bind(&report.topic_key)
+    .fetch_all(pool)
+    .await?;
     let destination = owner_destination(session);
-    let Some((_, prior)) = rows.into_iter().find(|(key, _)| owner_destination(key) == destination) else {
+    let Some((_, prior)) = rows
+        .into_iter()
+        .find(|(key, _)| owner_destination(key) == destination)
+    else {
         return Ok(None);
     };
     let prior: Report = serde_json::from_str(&prior)
@@ -518,14 +552,25 @@ pub fn decide(
     if rule == Some(RuleEffect::Mute) {
         return Decision::Muted;
     }
-    let judged_owner_facing = report.turn.as_ref().is_some_and(|turn| turn.salience_judged)
-        && matches!(report.salience, Salience::Action | Salience::Decision | Salience::Result);
+    let judged_owner_facing = report
+        .turn
+        .as_ref()
+        .is_some_and(|turn| turn.salience_judged)
+        && matches!(
+            report.salience,
+            Salience::Action | Salience::Decision | Salience::Result
+        );
     // Prose in a language other than the owner's that is not his reply is working narration
     // whatever its classified importance (the rule reads kind and metadata, not language).
-    if !report.reply_to_owner && report.salience != Salience::Decision && is_foreign_prose(&report.body) {
+    if !report.reply_to_owner
+        && report.salience != Salience::Decision
+        && is_foreign_prose(&report.body)
+    {
         return Decision::Internal;
     }
-    if !report.reply_to_owner && !judged_owner_facing && report.salience != Salience::Decision
+    if !report.reply_to_owner
+        && !judged_owner_facing
+        && report.salience != Salience::Decision
         && is_leak(&report.body)
     {
         return Decision::Internal;
@@ -541,8 +586,14 @@ pub fn decide(
     {
         return Decision::Duplicate;
     }
-    let delivered_in_turn = report.turn.as_ref().is_some_and(|turn| turn.delivered_in_turn);
-    let opens_commitment = report.turn.as_ref().is_some_and(|turn| turn.opens_commitment);
+    let delivered_in_turn = report
+        .turn
+        .as_ref()
+        .is_some_and(|turn| turn.delivered_in_turn);
+    let opens_commitment = report
+        .turn
+        .as_ref()
+        .is_some_and(|turn| turn.opens_commitment);
     if report.salience == Salience::Internal
         && (!report.reply_to_owner || delivered_in_turn || opens_commitment)
     {
@@ -610,7 +661,15 @@ static KOREAN_NARRATION: NarrationMarkers = NarrationMarkers {
 
 static ENGLISH_NARRATION: NarrationMarkers = NarrationMarkers {
     status_prefixes: &["Done · ", "Failed · ", "Working on:"],
-    owner_asks: &["?", "please", "could you", "can you", "would you", "need you to", "let me know"],
+    owner_asks: &[
+        "?",
+        "please",
+        "could you",
+        "can you",
+        "would you",
+        "need you to",
+        "let me know",
+    ],
     narration: r"(?i)^(i['’]ll|i will|i['’]m going to|i am going to|let me|now i['’]ll|now i will|now add|now adding|waiting for|checking|looking into|working on|still working|starting)\b",
     holds: &["please wait", "one moment", "hold on"],
 };
@@ -625,7 +684,10 @@ fn narration_markers() -> (&'static NarrationMarkers, &'static Regex) {
     } else {
         (&ENGLISH_NARRATION, &ENGLISH)
     };
-    (markers, cell.get_or_init(|| Regex::new(markers.narration).expect("static regex")))
+    (
+        markers,
+        cell.get_or_init(|| Regex::new(markers.narration).expect("static regex")),
+    )
 }
 
 /// Progress narration, tool chatter, raw logs, or a body mostly not in the owner's language.
@@ -636,7 +698,12 @@ pub fn is_leak(body: &str) -> bool {
         || raw_log_prefix().is_match(body)
         || [&KOREAN_NARRATION, &ENGLISH_NARRATION]
             .iter()
-            .any(|markers| markers.status_prefixes.iter().any(|prefix| body.starts_with(prefix)))
+            .any(|markers| {
+                markers
+                    .status_prefixes
+                    .iter()
+                    .any(|prefix| body.starts_with(prefix))
+            })
     {
         return true;
     }
@@ -664,10 +731,7 @@ fn is_foreign_prose(body: &str) -> bool {
 
 fn prose_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?s)```.*?```|`[^`]*`|:[a-zA-Z0-9_+-]+:")
-            .expect("static regex")
-    })
+    RE.get_or_init(|| Regex::new(r"(?s)```.*?```|`[^`]*`|:[a-zA-Z0-9_+-]+:").expect("static regex"))
 }
 
 fn link_pattern() -> &'static Regex {
@@ -713,7 +777,10 @@ struct ActiveRule {
 }
 
 /// The newest matching owner rule, with the same ordering and normalization as inbox triage.
-async fn active_rule(conn: &mut sqlx::SqliteConnection, report: &Report) -> Result<Option<ActiveRule>> {
+async fn active_rule(
+    conn: &mut sqlx::SqliteConnection,
+    report: &Report,
+) -> Result<Option<ActiveRule>> {
     let rows: Vec<RuleRow> = sqlx::query_as(
         "SELECT id, sender_key, topic_key, pattern, effect, created_at FROM owner_report_rules
          WHERE source = ? AND closed_at IS NULL AND superseded_by IS NULL
@@ -722,10 +789,18 @@ async fn active_rule(conn: &mut sqlx::SqliteConnection, report: &Report) -> Resu
     .bind(&report.source)
     .fetch_all(&mut *conn)
     .await?;
-    let subject = crate::report_rules::subject_stem(report.quote.as_deref().unwrap_or(&report.body));
-    let sender = report.sender.as_deref().and_then(crate::report_rules::normalize_sender);
+    let subject =
+        crate::report_rules::subject_stem(report.quote.as_deref().unwrap_or(&report.body));
+    let sender = report
+        .sender
+        .as_deref()
+        .and_then(crate::report_rules::normalize_sender);
     for row in rows {
-        if row.topic_key.as_deref().is_some_and(|key| key != report.topic_key) {
+        if row
+            .topic_key
+            .as_deref()
+            .is_some_and(|key| key != report.topic_key)
+        {
             continue;
         }
         if row
@@ -735,17 +810,21 @@ async fn active_rule(conn: &mut sqlx::SqliteConnection, report: &Report) -> Resu
         {
             continue;
         }
-        if row
-            .pattern
-            .as_deref()
-            .is_some_and(|pattern| !subject.as_deref().is_some_and(|stem| stem.contains(pattern)))
-        {
+        if row.pattern.as_deref().is_some_and(|pattern| {
+            !subject
+                .as_deref()
+                .is_some_and(|stem| stem.contains(pattern))
+        }) {
             continue;
         }
         let Some(effect) = RuleEffect::parse(&row.effect) else {
             continue;
         };
-        return Ok(Some(ActiveRule { id: row.id, effect, created_at: row.created_at }));
+        return Ok(Some(ActiveRule {
+            id: row.id,
+            effect,
+            created_at: row.created_at,
+        }));
     }
     Ok(None)
 }
@@ -764,7 +843,11 @@ pub async fn submit_checked(pool: &SqlitePool, report: &Report, stale: bool) -> 
     Ok(decision)
 }
 
-async fn submit_in(conn: &mut sqlx::SqliteConnection, report: &Report, stale: bool) -> Result<Decision> {
+async fn submit_in(
+    conn: &mut sqlx::SqliteConnection,
+    report: &Report,
+    stale: bool,
+) -> Result<Decision> {
     let prior: Option<TopicRow> = sqlx::query_as(
         "SELECT topic_key, last_state_hash, last_sent_at, salience FROM report_topics WHERE topic_key = ?",
     )
@@ -772,7 +855,12 @@ async fn submit_in(conn: &mut sqlx::SqliteConnection, report: &Report, stale: bo
     .fetch_optional(&mut *conn)
     .await?;
     let rule = active_rule(conn, report).await?;
-    let decision = decide(report, prior.as_ref(), rule.as_ref().map(|rule| rule.effect), stale);
+    let decision = decide(
+        report,
+        prior.as_ref(),
+        rule.as_ref().map(|rule| rule.effect),
+        stale,
+    );
     // One failing run is one thing to tell the owner: when another producer (the job's own
     // collector, the hub's remediation) already delivered a request about the same run, this one
     // repeats it, and its topic state counts as told. A recovery result or an approval prompt is
@@ -787,7 +875,11 @@ async fn submit_in(conn: &mut sqlx::SqliteConnection, report: &Report, stale: bo
         }
         _ => false,
     };
-    let decision = if told_by_incident { Decision::Duplicate } else { decision };
+    let decision = if told_by_incident {
+        Decision::Duplicate
+    } else {
+        decision
+    };
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         "INSERT INTO report_suppressions(report_id, source, topic_key, salience, decision, rule_ref, state_hash, created_at, incident)
@@ -856,7 +948,8 @@ pub async fn queue(
     stale: bool,
 ) -> Result<(Decision, Option<i64>)> {
     let mut tx = pool.begin_write().await?;
-    let queued = if report.repeat_by_text && !report.reply_to_owner
+    let queued = if report.repeat_by_text
+        && !report.reply_to_owner
         && recent_identical_in(&mut tx, session, &report.body, IDENTICAL_WINDOW).await?
     {
         record_duplicate_in(&mut tx, report).await?;
@@ -915,7 +1008,6 @@ pub(crate) async fn recent_identical_in(
     .fetch_one(&mut *conn)
     .await?)
 }
-
 
 /// Inbox alerts render external text separately from the bot prose inspected by the gate.
 /// Their obligation must be committed with the same admission and delivery transaction.
@@ -981,9 +1073,17 @@ async fn queue_content_in(
         .execute(&mut *conn)
         .await?;
         let id = inserted.last_insert_rowid();
-        sqlx::query("INSERT INTO report_delivery_parts(outbox_id, report_id, report_json) VALUES(?, ?, ?)")
-            .bind(id).bind(&report.id).bind(serde_json::to_string(report).map_err(|error| crate::HubError::message(error.to_string()))?)
-            .execute(&mut *conn).await?;
+        sqlx::query(
+            "INSERT INTO report_delivery_parts(outbox_id, report_id, report_json) VALUES(?, ?, ?)",
+        )
+        .bind(id)
+        .bind(&report.id)
+        .bind(
+            serde_json::to_string(report)
+                .map_err(|error| crate::HubError::message(error.to_string()))?,
+        )
+        .execute(&mut *conn)
+        .await?;
         sqlx::query(
             "INSERT INTO delivered_alerts(platform, channel, message_id, source, sender, subject, topic_key, alert_ref, created_at)
              VALUES(?, 'outbox', ?, ?, ?, ?, ?, ?, ?)",
@@ -1003,11 +1103,17 @@ async fn queue_content_in(
                 .map_err(|error| crate::HubError::message(error.to_string()))?;
             let not_before = deferred.then(|| next_digest_slot(Utc::now()).to_rfc3339());
             sqlx::query("UPDATE chat_outbox SET blocks_json=?, report_not_before=? WHERE id=?")
-                .bind(blocks).bind(not_before).bind(id).execute(&mut *conn).await?;
+                .bind(blocks)
+                .bind(not_before)
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
         }
         if deferred {
             sqlx::query("DELETE FROM report_digest_pending WHERE topic_key=?")
-                .bind(&report.topic_key).execute(&mut *conn).await?;
+                .bind(&report.topic_key)
+                .execute(&mut *conn)
+                .await?;
             sqlx::query("INSERT INTO report_topics(topic_key,last_state_hash,last_sent_at,salience) VALUES(?,?,?,?)
                 ON CONFLICT(topic_key) DO UPDATE SET last_state_hash=excluded.last_state_hash,last_sent_at=excluded.last_sent_at,salience=excluded.salience")
                 .bind(&report.topic_key).bind(&report.state_hash).bind(&now).bind(report.salience.as_str())
@@ -1029,7 +1135,11 @@ async fn queue_content_in(
         // and its obligation stays 'pending' until that line goes out. Without it the obligation
         // would be 'suppressed' while the report still waits in report_digest_pending, and the
         // item would read as never delivered.
-        let state = if matches!(decision, Decision::Sent | Decision::Digest) { "pending" } else { "suppressed" };
+        let state = if matches!(decision, Decision::Sent | Decision::Digest) {
+            "pending"
+        } else {
+            "suppressed"
+        };
         sqlx::query("INSERT INTO delivery_obligations(id, state, body, updated_at, report_id, version)
             VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state, body = excluded.body,
                 updated_at = excluded.updated_at, report_id = excluded.report_id, version = excluded.version
@@ -1061,9 +1171,15 @@ pub(crate) type DirectiveDecisions = std::collections::HashMap<String, Directive
 async fn outbox_reports(pool: &SqlitePool, id: i64) -> Result<Vec<Report>> {
     let parts: Vec<String> = sqlx::query_scalar(
         "SELECT report_json FROM report_delivery_parts WHERE outbox_id = ? ORDER BY rowid",
-    ).bind(id).fetch_all(pool).await?;
-    parts.iter()
-        .map(|part| serde_json::from_str(part).map_err(|error| crate::HubError::message(error.to_string())))
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    parts
+        .iter()
+        .map(|part| {
+            serde_json::from_str(part).map_err(|error| crate::HubError::message(error.to_string()))
+        })
         .collect()
 }
 
@@ -1106,57 +1222,94 @@ pub(crate) async fn directive_decisions(
             .bind(&report.id).bind(&report.state_hash).bind(&projection.hash)
             .fetch_optional(pool).await?;
         let now = Utc::now();
-        let cached = found.filter(|(.., verdict, created_at)| verdict != "unchecked"
-            || !unchecked_expired(created_at, now))
+        let cached = found
+            .filter(|(.., verdict, created_at)| {
+                verdict != "unchecked" || !unchecked_expired(created_at, now)
+            })
             .map(|(row, effect, directive, ..)| (row, effect, directive));
         let (row, effect, directive) = match cached {
             Some(cached) => cached,
             None => {
-                let description = serde_json::json!({"source": report.source, "sender": report.sender,
+                let description =
+                    serde_json::json!({"source": report.source, "sender": report.sender,
                     "topic": report.topic_key, "salience": report.salience.as_str(),
-                    "body": report.body, "quote": report.quote}).to_string();
-                let judgment = crate::owner_directives::judge_delivery(judge, projection, &description).await;
+                    "body": report.body, "quote": report.quote})
+                    .to_string();
+                let judgment =
+                    crate::owner_directives::judge_delivery(judge, projection, &description).await;
                 let (effect, note) = match judgment.verdict {
                     DeliveryVerdict::Mute => ("mute", "directive stops this report"),
-                    DeliveryVerdict::Digest => ("digest", "directive defers this report to the digest"),
+                    DeliveryVerdict::Digest => {
+                        ("digest", "directive defers this report to the digest")
+                    }
                     DeliveryVerdict::Send => ("send", "directive asks for this report"),
                     DeliveryVerdict::None => ("none", "no directive governs this report"),
-                    DeliveryVerdict::Unchecked => ("none", "judge unavailable; default delivery, not an owner decision"),
+                    DeliveryVerdict::Unchecked => (
+                        "none",
+                        "judge unavailable; default delivery, not an owner decision",
+                    ),
                 };
-                let note = if judgment.partial_input { format!("{note}; partial input") } else { note.to_owned() };
-                sqlx::query("INSERT INTO report_directive_decisions(report_id, topic_key, state_hash,
+                let note = if judgment.partial_input {
+                    format!("{note}; partial input")
+                } else {
+                    note.to_owned()
+                };
+                sqlx::query(
+                    "INSERT INTO report_directive_decisions(report_id, topic_key, state_hash,
                         projection_hash, verdict, effect, directive_ref, note, created_at)
                     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(report_id, state_hash, projection_hash) DO UPDATE SET
                         verdict = excluded.verdict, effect = excluded.effect,
                         directive_ref = excluded.directive_ref, note = excluded.note,
                         created_at = excluded.created_at
-                    WHERE report_directive_decisions.verdict = 'unchecked'")
-                    .bind(&report.id).bind(&report.topic_key).bind(&report.state_hash)
-                    .bind(&projection.hash).bind(judgment.verdict.as_str()).bind(effect)
-                    .bind(&judgment.directive).bind(&note).bind(Utc::now().to_rfc3339())
-                    .execute(pool).await?;
+                    WHERE report_directive_decisions.verdict = 'unchecked'",
+                )
+                .bind(&report.id)
+                .bind(&report.topic_key)
+                .bind(&report.state_hash)
+                .bind(&projection.hash)
+                .bind(judgment.verdict.as_str())
+                .bind(effect)
+                .bind(&judgment.directive)
+                .bind(&note)
+                .bind(Utc::now().to_rfc3339())
+                .execute(pool)
+                .await?;
                 // A concurrent checker may have decided first; its durable row wins.
-                sqlx::query_as(&format!("SELECT id, effect, directive_ref FROM report_directive_decisions {key}"))
-                    .bind(&report.id).bind(&report.state_hash).bind(&projection.hash)
-                    .fetch_one(pool).await?
+                sqlx::query_as(&format!(
+                    "SELECT id, effect, directive_ref FROM report_directive_decisions {key}"
+                ))
+                .bind(&report.id)
+                .bind(&report.state_hash)
+                .bind(&projection.hash)
+                .fetch_one(pool)
+                .await?
             }
         };
-        decided.insert(report.id.clone(), DirectiveDecision {
-            rule_ref: format!("directive:{row}"),
-            effect: RuleEffect::parse(&effect),
-            given: directive.as_deref().and_then(crate::owner_directives::line_date),
-        });
+        decided.insert(
+            report.id.clone(),
+            DirectiveDecision {
+                rule_ref: format!("directive:{row}"),
+                effect: RuleEffect::parse(&effect),
+                given: directive
+                    .as_deref()
+                    .and_then(crate::owner_directives::line_date),
+            },
+        );
     }
     Ok(decided)
 }
 
 /// Refresh registered owner memory before delivery, outside the write transaction.
-async fn live_directive_decisions(pool: &SqlitePool, reports: &[Report]) -> Result<DirectiveDecisions> {
+async fn live_directive_decisions(
+    pool: &SqlitePool,
+    reports: &[Report],
+) -> Result<DirectiveDecisions> {
     if reports.is_empty() {
         return Ok(DirectiveDecisions::new());
     }
-    let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env()).with_pool(pool.clone());
+    let judge =
+        crate::judge::Judge::from_config(crate::judge::typesafe_from_env()).with_pool(pool.clone());
     let Some(projection) = crate::owner_directives::for_delivery(pool).await? else {
         return Ok(DirectiveDecisions::new());
     };
@@ -1218,7 +1371,10 @@ pub async fn check_parent_policy(pool: &SqlitePool, id: i64) -> Result<ParentPol
     Ok(parent_policy_snapshot(pool, id).await?.0)
 }
 
-pub(crate) async fn parent_policy_snapshot(pool: &SqlitePool, id: i64) -> Result<(ParentPolicy, DirectiveDecisions)> {
+pub(crate) async fn parent_policy_snapshot(
+    pool: &SqlitePool,
+    id: i64,
+) -> Result<(ParentPolicy, DirectiveDecisions)> {
     let decisions = live_directive_decisions(pool, &outbox_reports(pool, id).await?).await?;
     let policy = check_parent_policy_with(pool, id, &decisions).await?;
     Ok((policy, decisions))
@@ -1238,16 +1394,25 @@ pub(crate) async fn check_parent_policy_in(
     id: i64,
     decisions: &DirectiveDecisions,
 ) -> Result<ParentPolicy> {
-    let cancelled: Option<Option<String>> = sqlx::query_scalar("SELECT cancelled_at FROM chat_outbox WHERE id = ?")
-        .bind(id).fetch_optional(&mut *conn).await?;
+    let cancelled: Option<Option<String>> =
+        sqlx::query_scalar("SELECT cancelled_at FROM chat_outbox WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
     match cancelled {
         None => return Ok(ParentPolicy::Ungated),
         Some(Some(_)) => return Ok(ParentPolicy::Cancelled),
         Some(None) => {}
     }
-    let parts: Vec<String> = sqlx::query_scalar("SELECT report_json FROM report_delivery_parts WHERE outbox_id=? ORDER BY rowid")
-        .bind(id).fetch_all(&mut *conn).await?;
-    let reports: Vec<Report> = parts.iter().map(|part| serde_json::from_str(part))
+    let parts: Vec<String> = sqlx::query_scalar(
+        "SELECT report_json FROM report_delivery_parts WHERE outbox_id=? ORDER BY rowid",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let reports: Vec<Report> = parts
+        .iter()
+        .map(|part| serde_json::from_str(part))
         .collect::<std::result::Result<_, _>>()
         .map_err(|error| crate::HubError::message(error.to_string()))?;
     if reports.is_empty() {
@@ -1257,8 +1422,12 @@ pub(crate) async fn check_parent_policy_in(
     for report in &reports {
         let rule = active_rule(conn, report).await?;
         match current_policy(rule, decisions.get(&report.id)) {
-            (Some(rule_ref), Some(RuleEffect::Mute)) => { muted.get_or_insert(rule_ref); }
-            (Some(rule_ref), Some(RuleEffect::Digest)) => { deferred.get_or_insert(rule_ref); }
+            (Some(rule_ref), Some(RuleEffect::Mute)) => {
+                muted.get_or_insert(rule_ref);
+            }
+            (Some(rule_ref), Some(RuleEffect::Digest)) => {
+                deferred.get_or_insert(rule_ref);
+            }
             _ => {}
         }
     }
@@ -1275,7 +1444,11 @@ pub async fn prepare_delivery(pool: &SqlitePool, id: i64) -> Result<Option<Strin
     prepare_delivery_at(pool, id, Utc::now()).await
 }
 
-pub async fn prepare_delivery_at(pool: &SqlitePool, id: i64, at: DateTime<Utc>) -> Result<Option<String>> {
+pub async fn prepare_delivery_at(
+    pool: &SqlitePool,
+    id: i64,
+    at: DateTime<Utc>,
+) -> Result<Option<String>> {
     let decisions = live_directive_decisions(pool, &outbox_reports(pool, id).await?).await?;
     prepare_delivery_with(pool, id, at, &decisions).await
 }
@@ -1290,22 +1463,35 @@ pub(crate) async fn prepare_delivery_with(
     let text: Option<String> = sqlx::query_scalar(
         "SELECT text FROM chat_outbox WHERE id = ? AND delivered_at IS NULL AND cancelled_at IS NULL",
     ).bind(id).fetch_optional(&mut *tx).await?;
-    let Some(mut text) = text else { return Ok(None); };
-    let (not_before, blocks): (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT report_not_before,blocks_json FROM chat_outbox WHERE id=?")
-        .bind(id).fetch_one(&mut *tx).await?;
-    let mut held = not_before.as_deref().map(DateTime::parse_from_rfc3339).transpose()
+    let Some(mut text) = text else {
+        return Ok(None);
+    };
+    let (not_before, blocks): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT report_not_before,blocks_json FROM chat_outbox WHERE id=?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let mut held = not_before
+        .as_deref()
+        .map(DateTime::parse_from_rfc3339)
+        .transpose()
         .map_err(|error| crate::HubError::message(error.to_string()))?
         .is_some_and(|slot| slot > at);
     let parts: Vec<String> = sqlx::query_scalar(
         "SELECT report_json FROM report_delivery_parts WHERE outbox_id = ? ORDER BY rowid",
-    ).bind(id).fetch_all(&mut *tx).await?;
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
     if parts.is_empty() {
         tx.commit().await?;
         return Ok(Some(text));
     }
-    let day: Option<String> = sqlx::query_scalar("SELECT day FROM report_digest_deliveries WHERE outbox_id = ?")
-        .bind(id).fetch_optional(&mut *tx).await?;
+    let day: Option<String> =
+        sqlx::query_scalar("SELECT day FROM report_digest_deliveries WHERE outbox_id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let mut kept = Vec::new();
     for part in parts {
         let report: Report = serde_json::from_str(&part)
@@ -1315,7 +1501,10 @@ pub(crate) async fn prepare_delivery_with(
         let defer = day.is_none() && not_before.is_none() && effect == Some(RuleEffect::Digest);
         if defer && blocks.is_some() {
             sqlx::query("UPDATE chat_outbox SET report_not_before=? WHERE id=?")
-                .bind(next_digest_slot(at).to_rfc3339()).bind(id).execute(&mut *tx).await?;
+                .bind(next_digest_slot(at).to_rfc3339())
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
             held = true;
             kept.push(report);
             continue;
@@ -1325,9 +1514,18 @@ pub(crate) async fn prepare_delivery_with(
             continue;
         }
         // Rechecking an old delivery must not replay admission over a newer topic state.
-        let released = sqlx::query("DELETE FROM report_topics WHERE topic_key = ? AND last_state_hash = ?")
-            .bind(&report.topic_key).bind(&report.state_hash).execute(&mut *tx).await?.rows_affected();
-        let decision = if defer { Decision::Digest } else { Decision::Muted };
+        let released =
+            sqlx::query("DELETE FROM report_topics WHERE topic_key = ? AND last_state_hash = ?")
+                .bind(&report.topic_key)
+                .bind(&report.state_hash)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        let decision = if defer {
+            Decision::Digest
+        } else {
+            Decision::Muted
+        };
         let now = Utc::now().to_rfc3339();
         sqlx::query("INSERT INTO report_suppressions(report_id, source, topic_key, salience, decision, rule_ref, state_hash, created_at)
             VALUES(?, ?, ?, ?, ?, ?, ?, ?)")
@@ -1343,7 +1541,10 @@ pub(crate) async fn prepare_delivery_with(
                 .execute(&mut *tx).await?;
         }
         sqlx::query("DELETE FROM report_delivery_parts WHERE outbox_id = ? AND report_id = ?")
-            .bind(id).bind(&report.id).execute(&mut *tx).await?;
+            .bind(id)
+            .bind(&report.id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM delivered_alerts WHERE channel = 'outbox' AND message_id = ? AND alert_ref = ?")
             .bind(id.to_string()).bind(&report.id).execute(&mut *tx).await?;
         sqlx::query("UPDATE delivery_obligations SET state = 'suppressed', updated_at = ? WHERE report_id = ? AND state = 'pending'")
@@ -1351,7 +1552,10 @@ pub(crate) async fn prepare_delivery_with(
     }
     if kept.is_empty() {
         sqlx::query("UPDATE chat_outbox SET cancelled_at = ? WHERE id = ?")
-            .bind(Utc::now().to_rfc3339()).bind(id).execute(&mut *tx).await?;
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         return Ok(None);
     }
@@ -1363,13 +1567,19 @@ pub(crate) async fn prepare_delivery_with(
         let lines = digest_lines(&mut tx, &kept).await?;
         if lines.is_empty() {
             sqlx::query("UPDATE chat_outbox SET cancelled_at = ? WHERE id = ?")
-                .bind(Utc::now().to_rfc3339()).bind(id).execute(&mut *tx).await?;
+                .bind(Utc::now().to_rfc3339())
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             return Ok(None);
         }
         text = digest_text_of(&day, &lines);
         sqlx::query("UPDATE chat_outbox SET text = ? WHERE id = ?")
-            .bind(&text).bind(id).execute(&mut *tx).await?;
+            .bind(&text)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     Ok(Some(text))
@@ -1382,18 +1592,30 @@ const DIGEST_HOUR: u32 = 18;
 pub(crate) fn next_digest_slot(at: DateTime<Utc>) -> DateTime<Utc> {
     let locale = crate::locale::current();
     let slot_on = |date: chrono::NaiveDate| {
-        let local = date.and_hms_opt(DIGEST_HOUR, 0, 0).expect("valid digest hour");
-        locale.timezone.from_local_datetime(&local).earliest()
+        let local = date
+            .and_hms_opt(DIGEST_HOUR, 0, 0)
+            .expect("valid digest hour");
+        locale
+            .timezone
+            .from_local_datetime(&local)
+            .earliest()
             .map_or_else(|| local.and_utc(), |slot| slot.with_timezone(&Utc))
     };
     let today = locale.local_date(at);
     let slot = slot_on(today);
-    if slot > at { slot } else { slot_on(today + chrono::Duration::days(1)) }
+    if slot > at {
+        slot
+    } else {
+        slot_on(today + chrono::Duration::days(1))
+    }
 }
 
 /// The owner's calendar day (`YYYY-MM-DD`) a moment falls on; the digest is one message per day.
 pub fn owner_day(at: DateTime<Utc>) -> String {
-    crate::locale::current().local_date(at).format("%Y-%m-%d").to_string()
+    crate::locale::current()
+        .local_date(at)
+        .format("%Y-%m-%d")
+        .to_string()
 }
 
 /// The first line of a digest of `count` reports on `day`.
@@ -1418,10 +1640,16 @@ fn digest_text_of(day: &str, lines: &[String]) -> String {
 /// One digest line per report. An owner alert says who wrote what (its inbox item), not its
 /// generic heading, and is left out once the owner settled the item (answered, dismissed or
 /// done). A line that repeats an earlier one is said once.
-async fn digest_lines(conn: &mut sqlx::SqliteConnection, reports: &[Report]) -> Result<Vec<String>> {
+async fn digest_lines(
+    conn: &mut sqlx::SqliteConnection,
+    reports: &[Report],
+) -> Result<Vec<String>> {
     let mut lines: Vec<String> = Vec::new();
     for report in reports {
-        let line = match report.id.strip_prefix(crate::owner_alert::OBLIGATION_PREFIX) {
+        let line = match report
+            .id
+            .strip_prefix(crate::owner_alert::OBLIGATION_PREFIX)
+        {
             Some(item) => match crate::owner_alert::open_alert_line(&mut *conn, item).await? {
                 Some(line) => line,
                 None => continue,
@@ -1462,7 +1690,9 @@ pub async fn digest_topics(pool: &SqlitePool, at: DateTime<Utc>) -> Result<Vec<S
 pub async fn digest_text(pool: &SqlitePool, at: DateTime<Utc>) -> Result<Option<String>> {
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT body, quote FROM report_digest_pending ORDER BY created_at, topic_key LIMIT 20",
-    ).fetch_all(pool).await?;
+    )
+    .fetch_all(pool)
+    .await?;
     if rows.is_empty() {
         return Ok(None);
     }
@@ -1492,14 +1722,21 @@ struct DigestEntry {
 /// At 18:00 owner time or the next delivery sweep, queue at most one digest for that day.
 /// Undelivered topics remain pending across restarts; each included topic keeps its feedback
 /// identity. Recheck owner rules at delivery, since the owner may have muted a queued topic.
-pub async fn queue_digest(pool: &SqlitePool, session: &str, at: DateTime<Utc>) -> Result<Option<i64>> {
+pub async fn queue_digest(
+    pool: &SqlitePool,
+    session: &str,
+    at: DateTime<Utc>,
+) -> Result<Option<i64>> {
     if crate::locale::current().local_hour(at) < DIGEST_HOUR {
         return Ok(None);
     }
     let day = owner_day(at);
     let mut tx = pool.begin_write().await?;
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM report_digest_deliveries WHERE day = ?)")
-        .bind(&day).fetch_one(&mut *tx).await?;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM report_digest_deliveries WHERE day = ?)")
+            .bind(&day)
+            .fetch_one(&mut *tx)
+            .await?;
     if exists {
         tx.commit().await?;
         return Ok(None);
@@ -1507,29 +1744,48 @@ pub async fn queue_digest(pool: &SqlitePool, session: &str, at: DateTime<Utc>) -
     let entries: Vec<DigestEntry> = sqlx::query_as(
         "SELECT topic_key, report_id, source, sender, body, quote, state_hash
          FROM report_digest_pending ORDER BY created_at, topic_key LIMIT 20",
-    ).fetch_all(&mut *tx).await?;
+    )
+    .fetch_all(&mut *tx)
+    .await?;
     let mut reports = Vec::new();
     for entry in entries {
         let report = Report {
-            id: entry.report_id, source: entry.source, sender: entry.sender,
-            topic_key: entry.topic_key, salience: Salience::Fyi, body: entry.body,
+            id: entry.report_id,
+            source: entry.source,
+            sender: entry.sender,
+            topic_key: entry.topic_key,
+            salience: Salience::Fyi,
+            body: entry.body,
             reply_to_owner: false,
-            quote: entry.quote, thread: None, origin_ref: None, state_hash: entry.state_hash, turn: None,
-            incident: None, repeats: None, repeat_by_text: false,
+            quote: entry.quote,
+            thread: None,
+            origin_ref: None,
+            state_hash: entry.state_hash,
+            turn: None,
+            incident: None,
+            repeats: None,
+            repeat_by_text: false,
         };
         let rule = active_rule(&mut tx, &report).await?;
-        if matches!(decide(&report, None, rule.map(|rule| rule.effect), false), Decision::Sent | Decision::Digest) {
+        if matches!(
+            decide(&report, None, rule.map(|rule| rule.effect), false),
+            Decision::Sent | Decision::Digest
+        ) {
             reports.push(report);
         } else {
             sqlx::query("DELETE FROM report_digest_pending WHERE topic_key = ?")
-                .bind(&report.topic_key).execute(&mut *tx).await?;
+                .bind(&report.topic_key)
+                .execute(&mut *tx)
+                .await?;
         }
     }
     let lines = digest_lines(&mut tx, &reports).await?;
     if lines.is_empty() {
         for report in &reports {
             sqlx::query("DELETE FROM report_digest_pending WHERE topic_key = ?")
-                .bind(&report.topic_key).execute(&mut *tx).await?;
+                .bind(&report.topic_key)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         return Ok(None);
@@ -1538,14 +1794,33 @@ pub async fn queue_digest(pool: &SqlitePool, session: &str, at: DateTime<Utc>) -
     let now = at.to_rfc3339();
     let platform = crate::chat::session::SessionKey::from_storage_key(session)
         .map_or_else(|_| "slack".to_owned(), |key| key.platform);
-    let id = sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, ?, ?, ?)")
-        .bind(session).bind(&platform).bind(crate::outbound_redact::redact(&body)).bind(&now).execute(&mut *tx).await?.last_insert_rowid();
+    let id = sqlx::query(
+        "INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, ?, ?, ?)",
+    )
+    .bind(session)
+    .bind(&platform)
+    .bind(crate::outbound_redact::redact(&body))
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?
+    .last_insert_rowid();
     sqlx::query("INSERT INTO report_digest_deliveries(day, outbox_id) VALUES(?, ?)")
-        .bind(&day).bind(id).execute(&mut *tx).await?;
+        .bind(&day)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     for report in reports {
-        sqlx::query("INSERT INTO report_delivery_parts(outbox_id, report_id, report_json) VALUES(?, ?, ?)")
-            .bind(id).bind(&report.id).bind(serde_json::to_string(&report).map_err(|error| crate::HubError::message(error.to_string()))?)
-            .execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO report_delivery_parts(outbox_id, report_id, report_json) VALUES(?, ?, ?)",
+        )
+        .bind(id)
+        .bind(&report.id)
+        .bind(
+            serde_json::to_string(&report)
+                .map_err(|error| crate::HubError::message(error.to_string()))?,
+        )
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("INSERT INTO delivered_alerts(platform, channel, message_id, source, sender, subject, topic_key, alert_ref, created_at)
             VALUES(?, 'outbox', ?, ?, ?, ?, ?, ?, ?)")
             .bind(&platform).bind(id.to_string()).bind(&report.source).bind(&report.sender)
@@ -1556,7 +1831,9 @@ pub async fn queue_digest(pool: &SqlitePool, session: &str, at: DateTime<Utc>) -
             last_sent_at = excluded.last_sent_at, salience = excluded.salience")
             .bind(&report.topic_key).bind(&report.state_hash).bind(&now).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM report_digest_pending WHERE topic_key = ?")
-            .bind(&report.topic_key).execute(&mut *tx).await?;
+            .bind(&report.topic_key)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     Ok(Some(id))
@@ -1575,42 +1852,73 @@ mod tests {
         let mut report = Report::new(id, "slack_turn", topic, Salience::Result, body);
         report.reply_to_owner = reply;
         report.turn = Some(TurnContext {
-            final_answer: true, request: "[LANE_EVENT] update".into(), salience_judged: false,
-            delivered_in_turn: false, opens_commitment: false,
+            final_answer: true,
+            request: "[LANE_EVENT] update".into(),
+            salience_judged: false,
+            delivered_in_turn: false,
+            opens_commitment: false,
         });
         report
     }
 
     fn slack_session(channel: &str, thread: Option<&str>) -> String {
-        crate::chat::session::SessionKey::new("slack", None::<String>, channel, thread, "owner").storage_key()
+        crate::chat::session::SessionKey::new("slack", None::<String>, channel, thread, "owner")
+            .storage_key()
     }
 
     #[tokio::test]
-    async fn an_unsolicited_repeat_of_what_the_owner_session_was_told_is_a_duplicate_across_sessions() {
+    async fn an_unsolicited_repeat_of_what_the_owner_session_was_told_is_a_duplicate_across_sessions(
+    ) {
         // Given a fix report one agent session delivered in a thread of the owner's DM.
         let pool = crate::storage::memory().await.unwrap();
         let thread = slack_session("D1", Some("1.0"));
-        let mut fixed = turn_report("fix", "turn:a", "'삼국지: 패업' 발행이 막히던 원인을 찾아 코드를 고쳤습니다. 배포를 승인해 주세요.", false);
-        consolidate_turn_report(&pool, &thread, &mut fixed).await.unwrap();
-        let id = queue(&pool, &thread, &fixed, false).await.unwrap().1.unwrap();
+        let mut fixed = turn_report(
+            "fix",
+            "turn:a",
+            "'삼국지: 패업' 발행이 막히던 원인을 찾아 코드를 고쳤습니다. 배포를 승인해 주세요.",
+            false,
+        );
+        consolidate_turn_report(&pool, &thread, &mut fixed)
+            .await
+            .unwrap();
+        let id = queue(&pool, &thread, &fixed, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         crate::chat::reply::mark_delivered(&pool, id).await.unwrap();
 
         // When another agent session sends the same report with different punctuation and
         // spacing at the top of the same DM.
         let top = slack_session("D1", None);
         let mut again = turn_report("again", "turn:b", "  '삼국지: 패업' 발행이 막히던 원인을 찾아, 코드를 고쳤습니다! 배포를 승인해 주세요.  ", false);
-        consolidate_turn_report(&pool, &top, &mut again).await.unwrap();
+        consolidate_turn_report(&pool, &top, &mut again)
+            .await
+            .unwrap();
 
         // Then the same body identity names the delivered report and the gate drops the repeat.
         assert_eq!(again.repeats.as_deref(), Some("fix"));
-        assert_eq!(queue(&pool, &top, &again, false).await.unwrap().0, Decision::Duplicate);
+        assert_eq!(
+            queue(&pool, &top, &again, false).await.unwrap().0,
+            Decision::Duplicate
+        );
 
         // A report with a different action body to the same owner is still sent: identity, not a
         // model, decides a repeat.
-        let mut news = turn_report("news", "turn:c", "내일 발행 대상에서 '삼국지: 패업'을 뺐습니다. 승인해 주세요.", false);
-        consolidate_turn_report(&pool, &top, &mut news).await.unwrap();
+        let mut news = turn_report(
+            "news",
+            "turn:c",
+            "내일 발행 대상에서 '삼국지: 패업'을 뺐습니다. 승인해 주세요.",
+            false,
+        );
+        consolidate_turn_report(&pool, &top, &mut news)
+            .await
+            .unwrap();
         assert_eq!(news.repeats, None);
-        assert_eq!(queue(&pool, &top, &news, false).await.unwrap().0, Decision::Sent);
+        assert_eq!(
+            queue(&pool, &top, &news, false).await.unwrap().0,
+            Decision::Sent
+        );
     }
 
     #[tokio::test]
@@ -1622,27 +1930,51 @@ mod tests {
 
         // Admitted but not delivered: the owner was told nothing yet, so nothing is compared.
         let mut candidate = turn_report("c1", "turn:b", "작업 폴더를 복구했습니다.", false);
-        consolidate_turn_report(&pool, &dm, &mut candidate).await.unwrap();
+        consolidate_turn_report(&pool, &dm, &mut candidate)
+            .await
+            .unwrap();
         assert_eq!(candidate.repeats, None);
         crate::chat::reply::mark_delivered(&pool, id).await.unwrap();
 
         // A reply to an owner message is his answer and is never compared.
         let mut reply = turn_report("c2", "turn:b", "작업 폴더를 복구했습니다.", true);
-        consolidate_turn_report(&pool, &dm, &mut reply).await.unwrap();
+        consolidate_turn_report(&pool, &dm, &mut reply)
+            .await
+            .unwrap();
         assert_eq!(reply.repeats, None);
-        assert_eq!(decide(&Report { repeats: Some("prior".into()), ..reply }, None, None, false), Decision::Sent);
+        assert_eq!(
+            decide(
+                &Report {
+                    repeats: Some("prior".into()),
+                    ..reply
+                },
+                None,
+                None,
+                false
+            ),
+            Decision::Sent
+        );
 
         // Another owner conversation is not this owner session.
         let mut elsewhere = turn_report("c3", "turn:b", "작업 폴더를 복구했습니다.", false);
-        consolidate_turn_report(&pool, &slack_session("D2", None), &mut elsewhere).await.unwrap();
+        consolidate_turn_report(&pool, &slack_session("D2", None), &mut elsewhere)
+            .await
+            .unwrap();
         assert_eq!(elsewhere.repeats, None);
 
         // A delivery older than the window is not compared.
-        let old = (Utc::now() - chrono::Duration::minutes(SESSION_NOVELTY_WINDOW_MINUTES + 1)).to_rfc3339();
-        sqlx::query("UPDATE chat_outbox SET delivered_at = ? WHERE id = ?").bind(old).bind(id)
-            .execute(&pool).await.unwrap();
+        let old = (Utc::now() - chrono::Duration::minutes(SESSION_NOVELTY_WINDOW_MINUTES + 1))
+            .to_rfc3339();
+        sqlx::query("UPDATE chat_outbox SET delivered_at = ? WHERE id = ?")
+            .bind(old)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
         let mut late = turn_report("c4", "turn:b", "작업 폴더를 복구했습니다.", false);
-        consolidate_turn_report(&pool, &dm, &mut late).await.unwrap();
+        consolidate_turn_report(&pool, &dm, &mut late)
+            .await
+            .unwrap();
         assert_eq!(late.repeats, None);
     }
 
@@ -1658,11 +1990,19 @@ mod tests {
             turn.final_answer = false;
         }
         let hash = nothing.state_hash.clone();
-        consolidate_turn_report(&pool, &dm, &mut nothing).await.unwrap();
+        consolidate_turn_report(&pool, &dm, &mut nothing)
+            .await
+            .unwrap();
         assert_eq!(nothing.salience, Salience::Internal);
-        assert_eq!(nothing.repeats, None, "an internal report needs no comparison");
+        assert_eq!(
+            nothing.repeats, None,
+            "an internal report needs no comparison"
+        );
         assert_eq!(nothing.state_hash, hash);
-        assert_eq!(queue(&pool, &dm, &nothing, false).await.unwrap().0, Decision::Internal);
+        assert_eq!(
+            queue(&pool, &dm, &nothing, false).await.unwrap().0,
+            Decision::Internal
+        );
     }
 
     #[test]
@@ -1673,15 +2013,35 @@ mod tests {
         assert!(is_leak("I'll check the logs and report back."));
         assert!(!is_leak("배포 승인해 주세요."));
         with(OwnerLocale::english_utc(), || {
-            for body in ["I'll check the logs and report back.", "Let me look at the deploy.",
-                "Now I'll rerun the job.", "Now add the missing index.", "Waiting for CI.",
-                "Checking the mailbox.", "Looking into the bounce.", "Please wait a moment.",
-                "메일함을 확인하겠습니다.", "Done · 3m", "완료 · 3분"] {
-                assert_eq!(decide(&action("t", body), None, None, false), Decision::Internal, "{body}");
+            for body in [
+                "I'll check the logs and report back.",
+                "Let me look at the deploy.",
+                "Now I'll rerun the job.",
+                "Now add the missing index.",
+                "Waiting for CI.",
+                "Checking the mailbox.",
+                "Looking into the bounce.",
+                "Please wait a moment.",
+                "메일함을 확인하겠습니다.",
+                "Done · 3m",
+                "완료 · 3분",
+            ] {
+                assert_eq!(
+                    decide(&action("t", body), None, None, false),
+                    Decision::Internal,
+                    "{body}"
+                );
             }
-            for body in ["The build failed because the runner was offline.",
-                "I'll need you to approve the new certificate.", "Could you renew the token?"] {
-                assert_eq!(decide(&action("t", body), None, None, false), Decision::Sent, "{body}");
+            for body in [
+                "The build failed because the runner was offline.",
+                "I'll need you to approve the new certificate.",
+                "Could you renew the token?",
+            ] {
+                assert_eq!(
+                    decide(&action("t", body), None, None, false),
+                    Decision::Sent,
+                    "{body}"
+                );
             }
         });
     }
@@ -1689,12 +2049,25 @@ mod tests {
     #[tokio::test]
     async fn the_digest_follows_the_owner_time_zone_and_language() {
         use crate::locale::{scope, with, OwnerLocale};
-        let at = |text: &str| DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&Utc);
-        assert_eq!(next_digest_slot(at("2026-10-30T08:00:00Z")), at("2026-10-30T09:00:00Z"));
+        let at = |text: &str| {
+            DateTime::parse_from_rfc3339(text)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        assert_eq!(
+            next_digest_slot(at("2026-10-30T08:00:00Z")),
+            at("2026-10-30T09:00:00Z")
+        );
         assert_eq!(owner_day(at("2026-10-31T16:30:00Z")), "2026-11-01");
         with(OwnerLocale::english_utc(), || {
-            assert_eq!(next_digest_slot(at("2026-10-30T08:00:00Z")), at("2026-10-30T18:00:00Z"));
-            assert_eq!(next_digest_slot(at("2026-10-30T18:00:00Z")), at("2026-10-31T18:00:00Z"));
+            assert_eq!(
+                next_digest_slot(at("2026-10-30T08:00:00Z")),
+                at("2026-10-30T18:00:00Z")
+            );
+            assert_eq!(
+                next_digest_slot(at("2026-10-30T18:00:00Z")),
+                at("2026-10-31T18:00:00Z")
+            );
             assert_eq!(owner_day(at("2026-10-31T16:30:00Z")), "2026-10-31");
         });
         scope(OwnerLocale::english_utc(), async {
@@ -1702,12 +2075,25 @@ mod tests {
             let fyi = Report::new("n", "mail", "news", Salience::Fyi, "A newsletter arrived.");
             assert_eq!(submit(&pool, &fyi).await.unwrap(), Decision::Digest);
             // 09:00 UTC is 18:00 in Seoul but not yet the UTC owner's digest hour.
-            assert!(queue_digest(&pool, "owner", at("2026-10-30T09:00:00Z")).await.unwrap().is_none());
-            let id = queue_digest(&pool, "owner", at("2026-10-30T18:00:00Z")).await.unwrap().unwrap();
+            assert!(queue_digest(&pool, "owner", at("2026-10-30T09:00:00Z"))
+                .await
+                .unwrap()
+                .is_none());
+            let id = queue_digest(&pool, "owner", at("2026-10-30T18:00:00Z"))
+                .await
+                .unwrap()
+                .unwrap();
             let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id = ?")
-                .bind(id).fetch_one(&pool).await.unwrap();
-            assert!(text.starts_with("FYI digest for 2026-10-30: 1 item(s)"), "{text}");
-        }).await;
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert!(
+                text.starts_with("FYI digest for 2026-10-30: 1 item(s)"),
+                "{text}"
+            );
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -1715,40 +2101,92 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let run = Some("run-1".to_owned());
         // The job's own collector reports the failure of run-1.
-        let collector = Report::new("c", "autopilot", "autopilot:collect-error", Salience::Action,
-            "외주 수집을 완료하지 못했습니다.").with_incident(run.clone());
-        assert_eq!(queue(&pool, "owner", &collector, false).await.unwrap().0, Decision::Sent);
+        let collector = Report::new(
+            "c",
+            "autopilot",
+            "autopilot:collect-error",
+            Salience::Action,
+            "외주 수집을 완료하지 못했습니다.",
+        )
+        .with_incident(run.clone());
+        assert_eq!(
+            queue(&pool, "owner", &collector, false).await.unwrap().0,
+            Decision::Sent
+        );
         // The hub's remediation of the same run repeats it under another topic.
-        let remediation = Report::new("r", "cron", "cron-remediation:collect", Salience::Action,
-            "크론을 재개하려면 확인이 필요합니다.").with_incident(run.clone());
-        assert_eq!(queue(&pool, "home", &remediation, false).await.unwrap().0, Decision::Duplicate);
+        let remediation = Report::new(
+            "r",
+            "cron",
+            "cron-remediation:collect",
+            Salience::Action,
+            "크론을 재개하려면 확인이 필요합니다.",
+        )
+        .with_incident(run.clone());
+        assert_eq!(
+            queue(&pool, "home", &remediation, false).await.unwrap().0,
+            Decision::Duplicate
+        );
         // ...and its later unchanged repeat is a duplicate of the state counted as told.
-        let again = Report { id: "r2".into(), incident: None, ..remediation.clone() };
-        assert_eq!(queue(&pool, "home", &again, false).await.unwrap().0, Decision::Duplicate);
+        let again = Report {
+            id: "r2".into(),
+            incident: None,
+            ..remediation.clone()
+        };
+        assert_eq!(
+            queue(&pool, "home", &again, false).await.unwrap().0,
+            Decision::Duplicate
+        );
         // A recovery result and an approval prompt about that run are still new.
-        let recovered = Report::new("ok", "cron", "cron-remediation:collect", Salience::Result,
-            "재실행했고 결과를 확인했습니다.").with_incident(run.clone());
-        assert_eq!(queue(&pool, "home", &recovered, false).await.unwrap().0, Decision::Sent);
+        let recovered = Report::new(
+            "ok",
+            "cron",
+            "cron-remediation:collect",
+            Salience::Result,
+            "재실행했고 결과를 확인했습니다.",
+        )
+        .with_incident(run.clone());
+        assert_eq!(
+            queue(&pool, "home", &recovered, false).await.unwrap().0,
+            Decision::Sent
+        );
         // A different failing run is a new incident.
-        let next = Report::new("c2", "autopilot", "autopilot:collect-error", Salience::Action,
-            "외주 수집을 다시 완료하지 못했습니다.").with_incident(Some("run-2".into()));
-        assert_eq!(queue(&pool, "owner", &next, false).await.unwrap().0, Decision::Sent);
+        let next = Report::new(
+            "c2",
+            "autopilot",
+            "autopilot:collect-error",
+            Salience::Action,
+            "외주 수집을 다시 완료하지 못했습니다.",
+        )
+        .with_incident(Some("run-2".into()));
+        assert_eq!(
+            queue(&pool, "owner", &next, false).await.unwrap().0,
+            Decision::Sent
+        );
     }
 
     #[test]
     fn foreign_working_prose_stays_internal_even_when_judged_owner_facing() {
-        let mut narration = Report::new("n", "slack_turn", "turn:t", Salience::Action,
-            "Previous mail bounced once, so check for a bounce.");
+        let mut narration = Report::new(
+            "n",
+            "slack_turn",
+            "turn:t",
+            Salience::Action,
+            "Previous mail bounced once, so check for a bounce.",
+        );
         narration.turn = Some(TurnContext {
-            final_answer: false, request: String::new(), salience_judged: true,
-            delivered_in_turn: false, opens_commitment: false,
+            final_answer: false,
+            request: String::new(),
+            salience_judged: true,
+            delivered_in_turn: false,
+            opens_commitment: false,
         });
         assert_eq!(decide(&narration, None, None, false), Decision::Internal);
         // The owner's own reply is never withheld for its language.
         narration.reply_to_owner = true;
         assert_eq!(decide(&narration, None, None, false), Decision::Sent);
         // A Korean report quoting an English subject is not foreign prose.
-        let alert = action("inbox:m", "확인이 필요한 메일 연락").with_quote("Action required: log in again");
+        let alert = action("inbox:m", "확인이 필요한 메일 연락")
+            .with_quote("Action required: log in again");
         assert_eq!(decide(&alert, None, None, false), Decision::Sent);
     }
 
@@ -1756,21 +2194,46 @@ mod tests {
     async fn a_same_topic_reword_is_a_duplicate_but_a_new_outcome_is_sent() {
         // Given one admitted report in a specific owner turn.
         let pool = crate::storage::memory().await.unwrap();
-        let prior = Report::new("interim", "slack_turn", "turn:one", Salience::Result,
-            "수정은 완료됐지만 설치본은 아직 이전 버전입니다.");
+        let prior = Report::new(
+            "interim",
+            "slack_turn",
+            "turn:one",
+            Salience::Result,
+            "수정은 완료됐지만 설치본은 아직 이전 버전입니다.",
+        );
         queue(&pool, "owner", &prior, false).await.unwrap();
-        let mut duplicate = Report::new("final", "slack_turn", "turn:one", Salience::Result,
-            "수정은 완료됐지만, 설치본은 아직 이전 버전입니다.");
+        let mut duplicate = Report::new(
+            "final",
+            "slack_turn",
+            "turn:one",
+            Salience::Result,
+            "수정은 완료됐지만, 설치본은 아직 이전 버전입니다.",
+        );
 
         // When only punctuation and spacing changed, the same body identity is a duplicate.
-        consolidate_turn_report(&pool, "owner", &mut duplicate).await.unwrap();
-        assert_eq!(queue(&pool, "owner", &duplicate, false).await.unwrap().0, Decision::Duplicate);
+        consolidate_turn_report(&pool, "owner", &mut duplicate)
+            .await
+            .unwrap();
+        assert_eq!(
+            queue(&pool, "owner", &duplicate, false).await.unwrap().0,
+            Decision::Duplicate
+        );
 
         // A later changed outcome is admitted even within that same turn.
-        let mut changed = Report::new("installed", "slack_turn", "turn:one", Salience::Result,
-            "설치를 완료했고 실제 알림에 수정이 적용됐습니다.");
-        consolidate_turn_report(&pool, "owner", &mut changed).await.unwrap();
-        assert_eq!(queue(&pool, "owner", &changed, false).await.unwrap().0, Decision::Sent);
+        let mut changed = Report::new(
+            "installed",
+            "slack_turn",
+            "turn:one",
+            Salience::Result,
+            "설치를 완료했고 실제 알림에 수정이 적용됐습니다.",
+        );
+        consolidate_turn_report(&pool, "owner", &mut changed)
+            .await
+            .unwrap();
+        assert_eq!(
+            queue(&pool, "owner", &changed, false).await.unwrap().0,
+            Decision::Sent
+        );
         assert_eq!(decisions(&pool).await, ["sent", "duplicate", "sent"]);
     }
 
@@ -1778,31 +2241,71 @@ mod tests {
     async fn turn_comparison_never_uses_another_session_or_cancelled_report() {
         // Given an admitted report belonging to a different destination.
         let pool = crate::storage::memory().await.unwrap();
-        let prior = Report::new("prior", "slack_turn", "turn:one", Salience::Result, "이전 결과입니다.");
-        let id = queue(&pool, "other", &prior, false).await.unwrap().1.unwrap();
-        let mut candidate = Report::new("candidate", "slack_turn", "turn:one", Salience::Result, "이전 결과입니다.");
+        let prior = Report::new(
+            "prior",
+            "slack_turn",
+            "turn:one",
+            Salience::Result,
+            "이전 결과입니다.",
+        );
+        let id = queue(&pool, "other", &prior, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        let mut candidate = Report::new(
+            "candidate",
+            "slack_turn",
+            "turn:one",
+            Salience::Result,
+            "이전 결과입니다.",
+        );
         let hash = candidate.state_hash.clone();
 
         // When no report exists for this destination, nothing suppresses it.
-        consolidate_turn_report(&pool, "owner", &mut candidate).await.unwrap();
+        consolidate_turn_report(&pool, "owner", &mut candidate)
+            .await
+            .unwrap();
         assert_eq!(candidate.state_hash, hash);
         sqlx::query("UPDATE chat_outbox SET cancelled_at = 'cancelled' WHERE id = ?")
-            .bind(id).execute(&pool).await.unwrap();
-        consolidate_turn_report(&pool, "other", &mut candidate).await.unwrap();
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        consolidate_turn_report(&pool, "other", &mut candidate)
+            .await
+            .unwrap();
         assert_eq!(candidate.state_hash, hash);
     }
 
     #[tokio::test]
     async fn a_different_body_keeps_its_state_and_is_sent() {
         let pool = crate::storage::memory().await.unwrap();
-        let prior = Report::new("prior", "slack_turn", "turn:one", Salience::Result, "이전 결과입니다.");
+        let prior = Report::new(
+            "prior",
+            "slack_turn",
+            "turn:one",
+            Salience::Result,
+            "이전 결과입니다.",
+        );
         queue(&pool, "owner", &prior, false).await.unwrap();
-        let mut candidate = Report::new("candidate", "slack_turn", "turn:one", Salience::Result, "새 결과입니다.");
+        let mut candidate = Report::new(
+            "candidate",
+            "slack_turn",
+            "turn:one",
+            Salience::Result,
+            "새 결과입니다.",
+        );
         let hash = candidate.state_hash.clone();
-        consolidate_turn_report(&pool, "owner", &mut candidate).await.unwrap();
+        consolidate_turn_report(&pool, "owner", &mut candidate)
+            .await
+            .unwrap();
         assert_eq!(candidate.state_hash, hash);
         assert_eq!(candidate.repeats, None);
-        assert_eq!(queue(&pool, "owner", &candidate, false).await.unwrap().0, Decision::Sent);
+        assert_eq!(
+            queue(&pool, "owner", &candidate, false).await.unwrap().0,
+            Decision::Sent
+        );
     }
 
     #[test]
@@ -1834,7 +2337,12 @@ mod tests {
             turn.final_answer = false;
         }
         assert_eq!(classify_salience(&interim), Salience::Internal);
-        let mut blocked = turn_report("b", "turn:b", "배포가 막혔습니다: 러너가 꺼져 있습니다.", false);
+        let mut blocked = turn_report(
+            "b",
+            "turn:b",
+            "배포가 막혔습니다: 러너가 꺼져 있습니다.",
+            false,
+        );
         if let Some(turn) = blocked.turn.as_mut() {
             turn.final_answer = false;
         }
@@ -1853,7 +2361,10 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let report = action("security", "새 위치 로그인입니다. 확인해 주세요?");
         assert_eq!(classify_salience(&report), Salience::Action);
-        assert_eq!(queue(&pool, "owner", &report, false).await.unwrap().0, Decision::Sent);
+        assert_eq!(
+            queue(&pool, "owner", &report, false).await.unwrap().0,
+            Decision::Sent
+        );
     }
 
     async fn decisions(pool: &SqlitePool) -> Vec<String> {
@@ -1879,7 +2390,10 @@ mod tests {
         assert_eq!(submit(&pool, &reworded).await.unwrap(), Decision::Duplicate);
         let changed = first.clone().with_state("answered");
         assert_eq!(submit(&pool, &changed).await.unwrap(), Decision::Sent);
-        assert_eq!(decisions(&pool).await, ["sent", "duplicate", "duplicate", "sent"]);
+        assert_eq!(
+            decisions(&pool).await,
+            ["sent", "duplicate", "duplicate", "sent"]
+        );
     }
 
     #[test]
@@ -1894,7 +2408,11 @@ mod tests {
             "The build failed because the runner was offline.",
         ] {
             let report = action("t", body);
-            assert_eq!(decide(&report, None, None, false), Decision::Internal, "{body}");
+            assert_eq!(
+                decide(&report, None, None, false),
+                Decision::Internal,
+                "{body}"
+            );
         }
     }
 
@@ -1908,7 +2426,11 @@ mod tests {
             "[files:1]",
         ] {
             let report = Report::new("k", "kakao", "kakao:room:1", Salience::Action, body);
-            assert_eq!(decide(&report, None, None, false), Decision::Empty, "{body}");
+            assert_eq!(
+                decide(&report, None, None, false),
+                Decision::Empty,
+                "{body}"
+            );
         }
         let relayed = Report::new(
             "k",
@@ -1925,16 +2447,32 @@ mod tests {
     async fn concurrent_reports_queue_one_delivery_with_feedback() {
         let pool = crate::storage::memory().await.unwrap();
         let report = action("mail:1", "서류를 확인해 주세요.");
-        let (a, b) = tokio::join!(queue(&pool, "owner", &report, false),
-            queue(&pool, "owner", &report, false));
+        let (a, b) = tokio::join!(
+            queue(&pool, "owner", &report, false),
+            queue(&pool, "owner", &report, false)
+        );
         let results = [a.unwrap(), b.unwrap()];
-        assert_eq!(results.iter().filter(|(d, _)| *d == Decision::Sent).count(), 1);
-        assert_eq!(results.iter().filter(|(d, _)| *d == Decision::Duplicate).count(), 1);
+        assert_eq!(
+            results.iter().filter(|(d, _)| *d == Decision::Sent).count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|(d, _)| *d == Decision::Duplicate)
+                .count(),
+            1
+        );
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(rows, 1);
-        let feedback: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM delivered_alerts WHERE channel = 'outbox'")
-            .fetch_one(&pool).await.unwrap();
+        let feedback: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM delivered_alerts WHERE channel = 'outbox'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(feedback, 1);
     }
 
@@ -1943,26 +2481,61 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let body = "서버 인증서가 만료되었습니다. 갱신을 확인해 주세요.";
         // Two items with their own identity share a sentence: both reach the owner.
-        assert_eq!(queue(&pool, "owner", &action("cert:a", body), false).await.unwrap().0, Decision::Sent);
-        assert_eq!(queue(&pool, "owner", &action("cert:b", body), false).await.unwrap().0, Decision::Sent);
+        assert_eq!(
+            queue(&pool, "owner", &action("cert:a", body), false)
+                .await
+                .unwrap()
+                .0,
+            Decision::Sent
+        );
+        assert_eq!(
+            queue(&pool, "owner", &action("cert:b", body), false)
+                .await
+                .unwrap()
+                .0,
+            Decision::Sent
+        );
         // The same item raised again with nothing changed is a duplicate.
-        assert_eq!(queue(&pool, "owner", &action("cert:a", body), false).await.unwrap().0, Decision::Duplicate);
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox").fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            queue(&pool, "owner", &action("cert:a", body), false)
+                .await
+                .unwrap()
+                .0,
+            Decision::Duplicate
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(rows, 2);
         // recent_identical sees the text in this session only, and only inside the window.
-        assert!(recent_identical(&pool, "owner", body, IDENTICAL_WINDOW).await.unwrap());
-        assert!(!recent_identical(&pool, "other", body, IDENTICAL_WINDOW).await.unwrap());
+        assert!(recent_identical(&pool, "owner", body, IDENTICAL_WINDOW)
+            .await
+            .unwrap());
+        assert!(!recent_identical(&pool, "other", body, IDENTICAL_WINDOW)
+            .await
+            .unwrap());
         sqlx::query("UPDATE chat_outbox SET created_at = ?")
             .bind((Utc::now() - chrono::Duration::minutes(11)).to_rfc3339())
-            .execute(&pool).await.unwrap();
-        assert!(!recent_identical(&pool, "owner", body, IDENTICAL_WINDOW).await.unwrap());
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!recent_identical(&pool, "owner", body, IDENTICAL_WINDOW)
+            .await
+            .unwrap());
     }
 
     /// A notice with no item behind it, opted in to the identical-text check.
     fn system_notice(id: &str, body: &str) -> Report {
-        Report::new(id, "hub", format!("hub:{}", state_hash(body)), Salience::Action, body)
-            .with_state(id)
-            .repeat_by_text()
+        Report::new(
+            id,
+            "hub",
+            format!("hub:{}", state_hash(body)),
+            Salience::Action,
+            body,
+        )
+        .with_state(id)
+        .repeat_by_text()
     }
 
     #[tokio::test]
@@ -1972,14 +2545,31 @@ mod tests {
         // Distinct states so only the text check can withhold the repeats.
         let mut verdicts = Vec::new();
         for id in ["n1", "n2", "n3"] {
-            verdicts.push(queue(&pool, "owner", &system_notice(id, body), false).await.unwrap().0);
+            verdicts.push(
+                queue(&pool, "owner", &system_notice(id, body), false)
+                    .await
+                    .unwrap()
+                    .0,
+            );
         }
-        assert_eq!(verdicts, [Decision::Sent, Decision::Duplicate, Decision::Duplicate]);
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox").fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            verdicts,
+            [Decision::Sent, Decision::Duplicate, Decision::Duplicate]
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(rows, 1);
         assert_eq!(decisions(&pool).await, ["sent", "duplicate", "duplicate"]);
         // The same text to another session is not a repeat.
-        assert_eq!(queue(&pool, "other", &system_notice("n4", body), false).await.unwrap().0, Decision::Sent);
+        assert_eq!(
+            queue(&pool, "other", &system_notice("n4", body), false)
+                .await
+                .unwrap()
+                .0,
+            Decision::Sent
+        );
     }
 
     #[tokio::test]
@@ -1987,20 +2577,35 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let first = system_notice("n1", "허브 저장소가 가득 찼습니다. 공간을 확보해 주세요.");
         let second = system_notice("n2", "메일 연결이 끊겼습니다. 다시 로그인해 주세요.");
-        assert_eq!(queue(&pool, "owner", &first, false).await.unwrap().0, Decision::Sent);
-        assert_eq!(queue(&pool, "owner", &second, false).await.unwrap().0, Decision::Sent);
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox").fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            queue(&pool, "owner", &first, false).await.unwrap().0,
+            Decision::Sent
+        );
+        assert_eq!(
+            queue(&pool, "owner", &second, false).await.unwrap().0,
+            Decision::Sent
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(rows, 2);
     }
 
     async fn obligation(pool: &SqlitePool, id: &str) -> (String, Option<String>) {
         sqlx::query_as("SELECT state, report_id FROM delivery_obligations WHERE id = ?")
-            .bind(id).fetch_one(pool).await.unwrap()
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     async fn parts_for(pool: &SqlitePool, report: &str) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM report_delivery_parts WHERE report_id = ?")
-            .bind(report).fetch_one(pool).await.unwrap()
+            .bind(report)
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     /// 2026-11-12: a cron owner notice committed a bare 'pending' obligation, the gate answered
@@ -2009,17 +2614,54 @@ mod tests {
     async fn a_duplicate_decision_turns_a_bare_pending_obligation_suppressed() {
         let pool = crate::storage::memory().await.unwrap();
         let told = action("cron:1", "작업을 확인해 주세요.");
-        assert_eq!(queue(&pool, "owner", &told, false).await.unwrap().0, Decision::Sent);
+        assert_eq!(
+            queue(&pool, "owner", &told, false).await.unwrap().0,
+            Decision::Sent
+        );
         sqlx::query("INSERT INTO delivery_obligations(id, state, body, updated_at) VALUES('obl:dup', 'pending', 'x', '2026-11-12T00:00:00Z')")
             .execute(&pool).await.unwrap();
-        let repeat = Report::new("r-repeat", "mail", "cron:1", Salience::Action, "작업을 확인해 주세요.");
-        let (decision, outbox) = queue_delivery(&pool, "owner", &repeat, false, &repeat.body, Some("obl:dup")).await.unwrap();
+        let repeat = Report::new(
+            "r-repeat",
+            "mail",
+            "cron:1",
+            Salience::Action,
+            "작업을 확인해 주세요.",
+        );
+        let (decision, outbox) = queue_delivery(
+            &pool,
+            "owner",
+            &repeat,
+            false,
+            &repeat.body,
+            Some("obl:dup"),
+        )
+        .await
+        .unwrap();
         assert_eq!((decision, outbox), (Decision::Duplicate, None));
-        assert_eq!(obligation(&pool, "obl:dup").await, ("suppressed".to_owned(), Some("r-repeat".to_owned())));
+        assert_eq!(
+            obligation(&pool, "obl:dup").await,
+            ("suppressed".to_owned(), Some("r-repeat".to_owned()))
+        );
         // Not suppressed forever: the next sent notice for the item makes it pending again.
-        let news = Report::new("r-news", "mail", "cron:1", Salience::Action, "새 요청입니다.").with_state("changed");
-        assert_eq!(queue_delivery(&pool, "owner", &news, false, &news.body, Some("obl:dup")).await.unwrap().0, Decision::Sent);
-        assert_eq!(obligation(&pool, "obl:dup").await, ("pending".to_owned(), Some("r-news".to_owned())));
+        let news = Report::new(
+            "r-news",
+            "mail",
+            "cron:1",
+            Salience::Action,
+            "새 요청입니다.",
+        )
+        .with_state("changed");
+        assert_eq!(
+            queue_delivery(&pool, "owner", &news, false, &news.body, Some("obl:dup"))
+                .await
+                .unwrap()
+                .0,
+            Decision::Sent
+        );
+        assert_eq!(
+            obligation(&pool, "obl:dup").await,
+            ("pending".to_owned(), Some("r-news".to_owned()))
+        );
         assert_eq!(parts_for(&pool, "r-news").await, 1);
     }
 
@@ -2027,12 +2669,27 @@ mod tests {
     async fn a_sent_decision_commits_a_pending_obligation_with_exactly_one_outbox_row() {
         let pool = crate::storage::memory().await.unwrap();
         let report = action("cron:2", "재시도를 승인해 주세요.");
-        let (decision, outbox) = queue_delivery(&pool, "owner", &report, false, &report.body, Some("obl:sent")).await.unwrap();
+        let (decision, outbox) = queue_delivery(
+            &pool,
+            "owner",
+            &report,
+            false,
+            &report.body,
+            Some("obl:sent"),
+        )
+        .await
+        .unwrap();
         assert_eq!(decision, Decision::Sent);
         assert!(outbox.is_some());
-        assert_eq!(obligation(&pool, "obl:sent").await, ("pending".to_owned(), Some(report.id.clone())));
+        assert_eq!(
+            obligation(&pool, "obl:sent").await,
+            ("pending".to_owned(), Some(report.id.clone()))
+        );
         assert_eq!(parts_for(&pool, &report.id).await, 1);
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox").fetch_one(&pool).await.unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(rows, 1);
     }
 
@@ -2042,10 +2699,26 @@ mod tests {
         sqlx::query("CREATE TRIGGER reject_obligation BEFORE INSERT ON delivery_obligations BEGIN SELECT RAISE(ABORT, 'test failure'); END")
             .execute(&pool).await.unwrap();
         let report = action("cron:3", "재시도를 승인해 주세요.");
-        assert!(queue_delivery(&pool, "owner", &report, false, &report.body, Some("obl:fail")).await.is_err());
-        for table in ["chat_outbox", "report_delivery_parts", "report_topics", "delivery_obligations"] {
+        assert!(queue_delivery(
+            &pool,
+            "owner",
+            &report,
+            false,
+            &report.body,
+            Some("obl:fail")
+        )
+        .await
+        .is_err());
+        for table in [
+            "chat_outbox",
+            "report_delivery_parts",
+            "report_topics",
+            "delivery_obligations",
+        ] {
             let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-                .fetch_one(&pool).await.unwrap();
+                .fetch_one(&pool)
+                .await
+                .unwrap();
             assert_eq!(count, 0, "{table}");
         }
         assert!(decisions(&pool).await.is_empty());
@@ -2056,10 +2729,25 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let report = action("cron:4", "재시도를 승인해 주세요.");
         for _ in 0..2 {
-            queue_delivery(&pool, "owner", &report, false, &report.body, Some("obl:twice")).await.unwrap();
+            queue_delivery(
+                &pool,
+                "owner",
+                &report,
+                false,
+                &report.body,
+                Some("obl:twice"),
+            )
+            .await
+            .unwrap();
         }
-        assert_eq!(obligation(&pool, "obl:twice").await, ("pending".to_owned(), Some(report.id.clone())));
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox").fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            obligation(&pool, "obl:twice").await,
+            ("pending".to_owned(), Some(report.id.clone()))
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(rows, 1);
         assert_eq!(parts_for(&pool, &report.id).await, 1);
     }
@@ -2070,18 +2758,50 @@ mod tests {
         sqlx::query("CREATE TRIGGER reject_queue BEFORE INSERT ON chat_outbox BEGIN SELECT RAISE(ABORT, 'test failure'); END")
             .execute(&pool).await.unwrap();
         let report = action("mail:1", "서류를 확인해 주세요.");
-        assert!(queue_delivery(&pool, "owner", &report, false, &report.body, Some("obl:test")).await.is_err());
+        assert!(queue_delivery(
+            &pool,
+            "owner",
+            &report,
+            false,
+            &report.body,
+            Some("obl:test")
+        )
+        .await
+        .is_err());
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_topics")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(count, 0);
         assert!(decisions(&pool).await.is_empty());
         let obligations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM delivery_obligations")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(obligations, 0);
-        sqlx::query("DROP TRIGGER reject_queue").execute(&pool).await.unwrap();
-        assert_eq!(queue_delivery(&pool, "owner", &report, false, &report.body, Some("obl:test")).await.unwrap().0, Decision::Sent);
-        let state: String = sqlx::query_scalar("SELECT state FROM delivery_obligations WHERE id = 'obl:test'")
-            .fetch_one(&pool).await.unwrap();
+        sqlx::query("DROP TRIGGER reject_queue")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            queue_delivery(
+                &pool,
+                "owner",
+                &report,
+                false,
+                &report.body,
+                Some("obl:test")
+            )
+            .await
+            .unwrap()
+            .0,
+            Decision::Sent
+        );
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM delivery_obligations WHERE id = 'obl:test'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(state, "pending");
     }
 
@@ -2092,7 +2812,10 @@ mod tests {
             "작업 중 오류가 발생했습니다. 인증을 갱신해 주세요.",
             "조사는 끝났습니다. 원인은 인증 만료였습니다.",
         ] {
-            assert_eq!(decide(&action("t", body), None, None, false), Decision::Sent);
+            assert_eq!(
+                decide(&action("t", body), None, None, false),
+                Decision::Sent
+            );
         }
     }
 
@@ -2105,7 +2828,10 @@ mod tests {
             "ULTRAWORK MODE ENABLED!",
             "[web_search: 검색 결과]",
         ] {
-            assert_eq!(decide(&action("t", body), None, None, false), Decision::Internal);
+            assert_eq!(
+                decide(&action("t", body), None, None, false),
+                Decision::Internal
+            );
         }
     }
 
@@ -2122,9 +2848,8 @@ mod tests {
     #[tokio::test]
     async fn fyi_goes_to_one_daily_digest() {
         let pool = crate::storage::memory().await.unwrap();
-        let fyi = |id: &str, topic: &str, body: &str| {
-            Report::new(id, "mail", topic, Salience::Fyi, body)
-        };
+        let fyi =
+            |id: &str, topic: &str, body: &str| Report::new(id, "mail", topic, Salience::Fyi, body);
         let a = fyi("a", "mail:news-1", "뉴스레터가 도착했습니다.");
         let b = fyi("b", "mail:news-2", "청구서가 발행되었습니다.");
         assert_eq!(submit(&pool, &a).await.unwrap(), Decision::Digest);
@@ -2144,16 +2869,37 @@ mod tests {
     #[tokio::test]
     async fn report_and_digest_keep_the_destination_platform() {
         let pool = crate::storage::memory().await.unwrap();
-        let session = crate::chat::session::SessionKey::new("discord", None::<String>, "owner", None::<String>, "user").storage_key();
+        let session = crate::chat::session::SessionKey::new(
+            "discord",
+            None::<String>,
+            "owner",
+            None::<String>,
+            "user",
+        )
+        .storage_key();
         let report = action("platform-action", "확인이 필요합니다.");
-        let (_, id) = queue_delivery(&pool, &session, &report, false, &report.body, None).await.unwrap();
-        let info = Report::new("platform-info", "mail", "platform-info", Salience::Fyi, "새 소식이 있습니다.");
+        let (_, id) = queue_delivery(&pool, &session, &report, false, &report.body, None)
+            .await
+            .unwrap();
+        let info = Report::new(
+            "platform-info",
+            "mail",
+            "platform-info",
+            Salience::Fyi,
+            "새 소식이 있습니다.",
+        );
         submit(&pool, &info).await.unwrap();
-        let at = DateTime::parse_from_rfc3339("2026-10-30T09:00:00Z").unwrap().with_timezone(&Utc);
+        let at = DateTime::parse_from_rfc3339("2026-10-30T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let digest = queue_digest(&pool, &session, at).await.unwrap().unwrap();
         for id in [id.unwrap(), digest] {
-            let destination: (String, String) = sqlx::query_as("SELECT session_key,platform FROM chat_outbox WHERE id=?")
-                .bind(id).fetch_one(&pool).await.unwrap();
+            let destination: (String, String) =
+                sqlx::query_as("SELECT session_key,platform FROM chat_outbox WHERE id=?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
             assert_eq!(destination, (session.clone(), "discord".to_owned()));
         }
     }
@@ -2165,8 +2911,14 @@ mod tests {
             "Google 보안 알림: 새 기기에서 로그인했습니다. 본인이 아니면 비밀번호를 바꿔 주세요.",
         );
         assert_eq!(decide(&report, None, None, false), Decision::Sent);
-        assert_eq!(decide(&report, None, Some(RuleEffect::Mute), false), Decision::Muted);
-        assert_eq!(decide(&report, None, Some(RuleEffect::Digest), false), Decision::Digest);
+        assert_eq!(
+            decide(&report, None, Some(RuleEffect::Mute), false),
+            Decision::Muted
+        );
+        assert_eq!(
+            decide(&report, None, Some(RuleEffect::Digest), false),
+            Decision::Digest
+        );
         // An English mail subject relayed under Korean framing is not a leak.
         let relayed = action("mail:item-2", "확인이 필요한 메일 연락")
             .with_quote("📬 [메일] Ada — Quote for the renewal, in progress");
@@ -2179,7 +2931,9 @@ mod tests {
     #[tokio::test]
     async fn digest_names_who_said_what_and_skips_settled_or_repeated_alerts() {
         let pool = crate::storage::memory().await.unwrap();
-        let at = DateTime::parse_from_rfc3339("2026-11-23T09:00:00Z").unwrap().with_timezone(&Utc);
+        let at = DateTime::parse_from_rfc3339("2026-11-23T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         for (id, author, snippet, status) in [
             ("kakao:1", "하상우", "알려줘야함?", "open"),
             ("kakao:2", "하상우", "알려줘야함?", "open"),
@@ -2193,8 +2947,13 @@ mod tests {
                 .bind(id).bind(status).bind(at.to_rfc3339()).execute(&pool).await.unwrap();
             let report = crate::owner_alert::alert_report(
                 &crate::owner_alert::PendingAlert {
-                    item_id: id.into(), source: "kakao".into(), source_ref: id.into(), author: Some(author.into()),
-                    title: Some("이철로, 하상우".into()), snippet: snippet.into(), ..Default::default()
+                    item_id: id.into(),
+                    source: "kakao".into(),
+                    source_ref: id.into(),
+                    author: Some(author.into()),
+                    title: Some("이철로, 하상우".into()),
+                    snippet: snippet.into(),
+                    ..Default::default()
                 },
                 None,
                 &crate::inbox_prefilter::PrefilterRules::default(),
@@ -2208,24 +2967,54 @@ mod tests {
         }
         let id = queue_digest(&pool, "owner", at).await.unwrap().unwrap();
         let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id = ?")
-            .bind(id).fetch_one(&pool).await.unwrap();
-        assert_eq!(text, "2026-11-23 참고 알림 1건\n- 📬 [카톡] 이철로, 하상우 · 하상우 — 알려줘야함?");
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            text,
+            "2026-11-23 참고 알림 1건\n- 📬 [카톡] 이철로, 하상우 · 하상우 — 알려줘야함?"
+        );
         // Settled before the digest was sent: the queued digest is cancelled, not sent empty.
-        sqlx::query("UPDATE inbox_decisions SET status = 'done'").execute(&pool).await.unwrap();
-        assert_eq!(prepare_delivery_with(&pool, id, at, &DirectiveDecisions::default()).await.unwrap(), None);
+        sqlx::query("UPDATE inbox_decisions SET status = 'done'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            prepare_delivery_with(&pool, id, at, &DirectiveDecisions::default())
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
     async fn digest_is_durable_content_and_once_per_day_not_a_topic_list() {
         let pool = crate::storage::memory().await.unwrap();
-        let at = DateTime::parse_from_rfc3339("2026-10-30T09:00:00Z").unwrap().with_timezone(&Utc);
-        let report = Report::new("r1", "mail", "opaque-id", Salience::Fyi,
-            "뉴스레터가 도착했습니다.").with_quote("제목과 실제 내용");
+        let at = DateTime::parse_from_rfc3339("2026-10-30T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let report = Report::new(
+            "r1",
+            "mail",
+            "opaque-id",
+            Salience::Fyi,
+            "뉴스레터가 도착했습니다.",
+        )
+        .with_quote("제목과 실제 내용");
         submit(&pool, &report).await.unwrap();
-        assert!(queue_digest(&pool, "owner", at - chrono::TimeDelta::seconds(1)).await.unwrap().is_none());
+        assert!(
+            queue_digest(&pool, "owner", at - chrono::TimeDelta::seconds(1))
+                .await
+                .unwrap()
+                .is_none()
+        );
         let id = queue_digest(&pool, "owner", at).await.unwrap().unwrap();
         let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id = ?")
-            .bind(id).fetch_one(&pool).await.unwrap();
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert!(text.contains(&report.body));
         assert!(text.contains(report.quote.as_deref().unwrap()));
         assert!(!text.contains(&report.topic_key));
@@ -2233,87 +3022,199 @@ mod tests {
         let changed = report.with_state("updated");
         submit(&pool, &changed).await.unwrap();
         assert!(queue_digest(&pool, "owner", at).await.unwrap().is_none());
-        assert!(queue_digest(&pool, "owner", at + chrono::TimeDelta::days(1)).await.unwrap().is_some());
+        assert!(
+            queue_digest(&pool, "owner", at + chrono::TimeDelta::days(1))
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
     async fn deferred_cards_keep_buttons_receipts_and_obey_new_mutes() {
         let pool = crate::storage::memory().await.unwrap();
         let scope = crate::report_rules::scope_from_alert("autopilot", None, None, Some("card:42"));
-        crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Digest, "digest", None).await.unwrap();
+        crate::report_rules::record(
+            &pool,
+            &scope,
+            crate::report_rules::Effect::Digest,
+            "digest",
+            None,
+        )
+        .await
+        .unwrap();
         let input = serde_json::json!({"op":"report", "source":"autopilot", "topic":"card:42",
             "salience":"decision", "body":"승인 여부를 선택해 주세요.", "state":"draft:1",
             "blocks":[{"type":"actions","elements":[{"type":"button","action_id":"approve:42"}]}]});
-        let crate::control::ControlOp::Report(mut request) = crate::control::parse_control(&input.to_string()).unwrap() else {
+        let crate::control::ControlOp::Report(mut request) =
+            crate::control::parse_control(&input.to_string()).unwrap()
+        else {
             panic!("report expected");
         };
         let admitted = crate::control::report_reply(&pool, "owner", &request).await;
         assert_eq!(admitted["decision"], "digest");
         let id = admitted["outbox_id"].as_i64().unwrap();
-        assert_eq!(crate::control::report_status_reply(&pool, id).await["delivery"], "pending");
+        assert_eq!(
+            crate::control::report_status_reply(&pool, id).await["delivery"],
+            "pending"
+        );
         let duplicate = crate::control::report_reply(&pool, "owner", &request).await;
         assert_eq!(duplicate["decision"], "duplicate");
         assert_eq!(duplicate["outbox_id"], admitted["outbox_id"]);
-        let (slot, blocks): (String, String) = sqlx::query_as("SELECT report_not_before,blocks_json FROM chat_outbox WHERE id=?")
-            .bind(id).fetch_one(&pool).await.unwrap();
-        let slot = DateTime::parse_from_rfc3339(&slot).unwrap().with_timezone(&Utc);
-        assert!(prepare_delivery_at(&pool, id, slot - chrono::Duration::seconds(1)).await.unwrap().is_none());
-        assert_eq!(prepare_delivery_at(&pool, id, slot).await.unwrap(), Some(request.body.clone()));
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&blocks).unwrap(), input["blocks"]);
-        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM report_digest_pending").fetch_one(&pool).await.unwrap(), 0);
+        let (slot, blocks): (String, String) =
+            sqlx::query_as("SELECT report_not_before,blocks_json FROM chat_outbox WHERE id=?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let slot = DateTime::parse_from_rfc3339(&slot)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(
+            prepare_delivery_at(&pool, id, slot - chrono::Duration::seconds(1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            prepare_delivery_at(&pool, id, slot).await.unwrap(),
+            Some(request.body.clone())
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&blocks).unwrap(),
+            input["blocks"]
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM report_digest_pending")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
         request.state = "draft:2".into();
         let replacement = crate::control::report_reply(&pool, "owner", &request).await;
         let replacement_id = replacement["outbox_id"].as_i64().unwrap();
         assert_ne!(replacement_id, id);
-        assert_eq!(crate::control::report_status_reply(&pool, id).await["delivery"], "cancelled");
-        crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Mute, "stop", None).await.unwrap();
-        assert!(prepare_delivery_at(&pool, replacement_id, slot + chrono::Duration::days(2)).await.unwrap().is_none());
-        assert_eq!(crate::control::report_status_reply(&pool, replacement_id).await["delivery"], "cancelled");
+        assert_eq!(
+            crate::control::report_status_reply(&pool, id).await["delivery"],
+            "cancelled"
+        );
+        crate::report_rules::record(
+            &pool,
+            &scope,
+            crate::report_rules::Effect::Mute,
+            "stop",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            prepare_delivery_at(&pool, replacement_id, slot + chrono::Duration::days(2))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            crate::control::report_status_reply(&pool, replacement_id).await["delivery"],
+            "cancelled"
+        );
     }
 
     #[tokio::test]
     async fn a_mute_before_retry_cancels_without_claiming_delivery() {
         let pool = crate::storage::memory().await.unwrap();
         let report = action("pending-mail", "확인이 필요한 연락입니다.");
-        let (_, id) = queue_delivery(&pool, "owner", &report, false, &report.body, Some("obl:pending"))
-            .await.unwrap();
+        let (_, id) = queue_delivery(
+            &pool,
+            "owner",
+            &report,
+            false,
+            &report.body,
+            Some("obl:pending"),
+        )
+        .await
+        .unwrap();
         let id = id.unwrap();
-        assert_eq!(prepare_delivery(&pool, id).await.unwrap(), Some(report.body.clone()));
+        assert_eq!(
+            prepare_delivery(&pool, id).await.unwrap(),
+            Some(report.body.clone())
+        );
         let scope = crate::report_rules::scope_from_alert("mail", None, None, Some("pending-mail"));
-        let rule = crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Mute, "stop", None)
-            .await.unwrap();
+        let rule = crate::report_rules::record(
+            &pool,
+            &scope,
+            crate::report_rules::Effect::Mute,
+            "stop",
+            None,
+        )
+        .await
+        .unwrap();
         assert!(prepare_delivery(&pool, id).await.unwrap().is_none());
         assert!(prepare_delivery(&pool, id).await.unwrap().is_none());
-        let (delivered, cancelled): (Option<String>, Option<String>) = sqlx::query_as(
-            "SELECT delivered_at, cancelled_at FROM chat_outbox WHERE id = ?",
-        ).bind(id).fetch_one(&pool).await.unwrap();
+        let (delivered, cancelled): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT delivered_at, cancelled_at FROM chat_outbox WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(delivered.is_none());
         assert!(cancelled.is_some());
         assert!(crate::chat::reply::pending(&pool).await.unwrap().is_empty());
-        let state: String = sqlx::query_scalar("SELECT state FROM delivery_obligations WHERE id = 'obl:pending'")
-            .fetch_one(&pool).await.unwrap();
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM delivery_obligations WHERE id = 'obl:pending'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(state, "suppressed");
-        let audit: String = sqlx::query_scalar("SELECT rule_ref FROM report_suppressions WHERE decision = 'muted'")
-            .fetch_one(&pool).await.unwrap();
+        let audit: String =
+            sqlx::query_scalar("SELECT rule_ref FROM report_suppressions WHERE decision = 'muted'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(audit, rule.id);
     }
 
     #[tokio::test]
     async fn a_queued_digest_removes_only_newly_muted_parts() {
         let pool = crate::storage::memory().await.unwrap();
-        let first = Report::new("first", "mail", "first", Salience::Fyi, "첫 번째 뉴스입니다.");
-        let second = Report::new("second", "mail", "second", Salience::Fyi, "두 번째 소식입니다.");
+        let first = Report::new(
+            "first",
+            "mail",
+            "first",
+            Salience::Fyi,
+            "첫 번째 뉴스입니다.",
+        );
+        let second = Report::new(
+            "second",
+            "mail",
+            "second",
+            Salience::Fyi,
+            "두 번째 소식입니다.",
+        );
         submit(&pool, &first).await.unwrap();
         submit(&pool, &second).await.unwrap();
-        let at = DateTime::parse_from_rfc3339("2026-10-30T09:00:00Z").unwrap().with_timezone(&Utc);
+        let at = DateTime::parse_from_rfc3339("2026-10-30T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let id = queue_digest(&pool, "owner", at).await.unwrap().unwrap();
         let scope = crate::report_rules::scope_from_alert("mail", None, None, Some("first"));
-        crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Mute, "stop", None).await.unwrap();
+        crate::report_rules::record(
+            &pool,
+            &scope,
+            crate::report_rules::Effect::Mute,
+            "stop",
+            None,
+        )
+        .await
+        .unwrap();
         let text = prepare_delivery(&pool, id).await.unwrap().unwrap();
         assert!(!text.contains(&first.body));
         assert!(text.contains(&second.body));
         assert_eq!(prepare_delivery(&pool, id).await.unwrap(), Some(text));
-        let refs = crate::report_feedback::alerts_for_thread(&pool, "slack", "outbox", &id.to_string()).await.unwrap();
+        let refs =
+            crate::report_feedback::alerts_for_thread(&pool, "slack", "outbox", &id.to_string())
+                .await
+                .unwrap();
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].alert_ref, "second");
     }
@@ -2322,13 +3223,31 @@ mod tests {
     async fn a_digest_rule_before_retry_defers_instead_of_losing_content() {
         let pool = crate::storage::memory().await.unwrap();
         let report = action("defer", "정리해 둔 참고 소식입니다.");
-        let id = queue(&pool, "owner", &report, false).await.unwrap().1.unwrap();
+        let id = queue(&pool, "owner", &report, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         let scope = crate::report_rules::scope_from_alert("mail", None, None, Some("defer"));
-        crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Digest, "digest", None).await.unwrap();
+        crate::report_rules::record(
+            &pool,
+            &scope,
+            crate::report_rules::Effect::Digest,
+            "digest",
+            None,
+        )
+        .await
+        .unwrap();
         assert!(prepare_delivery(&pool, id).await.unwrap().is_none());
-        let at = DateTime::parse_from_rfc3339("2026-10-30T09:00:00Z").unwrap().with_timezone(&Utc);
+        let at = DateTime::parse_from_rfc3339("2026-10-30T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let digest = queue_digest(&pool, "owner", at).await.unwrap().unwrap();
-        assert!(prepare_delivery(&pool, digest).await.unwrap().unwrap().contains(&report.body));
+        assert!(prepare_delivery(&pool, digest)
+            .await
+            .unwrap()
+            .unwrap()
+            .contains(&report.body));
     }
 
     #[tokio::test]
@@ -2336,12 +3255,33 @@ mod tests {
         // Given an admitted report and a newer state already deferred by an owner rule.
         let pool = crate::storage::memory().await.unwrap();
         let first = action("evolving", "첫 번째 참고 소식입니다.").with_state("first");
-        let id = queue(&pool, "owner", &first, false).await.unwrap().1.unwrap();
+        let id = queue(&pool, "owner", &first, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         let scope = crate::report_rules::scope_from_alert("mail", None, None, Some("evolving"));
-        crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Digest, "digest", None).await.unwrap();
-        let latest = Report::new("latest", "mail", "evolving", Salience::Action, "새로 확인한 소식입니다.")
-            .with_state("latest");
-        assert_eq!(queue(&pool, "owner", &latest, false).await.unwrap().0, Decision::Digest);
+        crate::report_rules::record(
+            &pool,
+            &scope,
+            crate::report_rules::Effect::Digest,
+            "digest",
+            None,
+        )
+        .await
+        .unwrap();
+        let latest = Report::new(
+            "latest",
+            "mail",
+            "evolving",
+            Salience::Action,
+            "새로 확인한 소식입니다.",
+        )
+        .with_state("latest");
+        assert_eq!(
+            queue(&pool, "owner", &latest, false).await.unwrap().0,
+            Decision::Digest
+        );
 
         // When the older immediate delivery is rechecked.
         assert!(prepare_delivery(&pool, id).await.unwrap().is_none());
@@ -2350,7 +3290,10 @@ mod tests {
         let (report_id, body, hash): (String, String, String) = sqlx::query_as(
             "SELECT report_id, body, state_hash FROM report_digest_pending WHERE topic_key = 'evolving'",
         ).fetch_one(&pool).await.unwrap();
-        assert_eq!((report_id, body, hash), (latest.id, latest.body, latest.state_hash));
+        assert_eq!(
+            (report_id, body, hash),
+            (latest.id, latest.body, latest.state_hash)
+        );
     }
 
     #[tokio::test]
@@ -2358,46 +3301,88 @@ mod tests {
         // Given two subjects sharing a producer topic, only the older subject is muted.
         let pool = crate::storage::memory().await.unwrap();
         let first = action("mail-feed", "이전 메일입니다.").with_quote("Old notice");
-        let id = queue(&pool, "owner", &first, false).await.unwrap().1.unwrap();
-        let latest = Report::new("latest", "mail", "mail-feed", Salience::Fyi, "새로운 메일입니다.")
-            .with_quote("New notice");
+        let id = queue(&pool, "owner", &first, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        let latest = Report::new(
+            "latest",
+            "mail",
+            "mail-feed",
+            Salience::Fyi,
+            "새로운 메일입니다.",
+        )
+        .with_quote("New notice");
         assert_eq!(submit(&pool, &latest).await.unwrap(), Decision::Digest);
         let scope = crate::report_rules::scope_from_alert("mail", None, Some("Old notice"), None);
-        crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Mute, "stop old", None).await.unwrap();
+        crate::report_rules::record(
+            &pool,
+            &scope,
+            crate::report_rules::Effect::Mute,
+            "stop old",
+            None,
+        )
+        .await
+        .unwrap();
 
         // When the old queued delivery observes its mute.
         assert!(prepare_delivery(&pool, id).await.unwrap().is_none());
 
         // Then the unrelated subject remains deferred.
-        let pending: String = sqlx::query_scalar("SELECT report_id FROM report_digest_pending WHERE topic_key = 'mail-feed'")
-            .fetch_one(&pool).await.unwrap();
+        let pending: String = sqlx::query_scalar(
+            "SELECT report_id FROM report_digest_pending WHERE topic_key = 'mail-feed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(pending, latest.id);
     }
 
     #[tokio::test]
     async fn owner_mute_after_deferral_prevents_digest_delivery() {
         let pool = crate::storage::memory().await.unwrap();
-        let report = Report::new("r1", "mail", "news", Salience::Fyi, "뉴스레터가 도착했습니다.");
+        let report = Report::new(
+            "r1",
+            "mail",
+            "news",
+            Salience::Fyi,
+            "뉴스레터가 도착했습니다.",
+        );
         submit(&pool, &report).await.unwrap();
-        sqlx::query("INSERT INTO owner_report_rules(id, source, topic_key, effect, owner_words, created_at)
-            VALUES('mute', 'mail', 'news', 'mute', 'stop this', '2026-10-30T08:00:00Z')")
-            .execute(&pool).await.unwrap();
-        let at = DateTime::parse_from_rfc3339("2026-10-30T09:00:00Z").unwrap().with_timezone(&Utc);
+        sqlx::query(
+            "INSERT INTO owner_report_rules(id, source, topic_key, effect, owner_words, created_at)
+            VALUES('mute', 'mail', 'news', 'mute', 'stop this', '2026-10-30T08:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let at = DateTime::parse_from_rfc3339("2026-10-30T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         assert!(queue_digest(&pool, "owner", at).await.unwrap().is_none());
         let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_digest_pending")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(pending, 0);
     }
 
     /// A projection built from explicit directives; owner memory is never read.
-    async fn projection(pool: &SqlitePool, texts: &[(&str, &str)]) -> crate::owner_directives::Projection {
+    async fn projection(
+        pool: &SqlitePool,
+        texts: &[(&str, &str)],
+    ) -> crate::owner_directives::Projection {
         use crate::owner_directives::{project, store, Directive, DirectiveKind};
-        let active: Vec<Directive> = texts.iter().map(|(date, text)| Directive {
-            kind: DirectiveKind::Boundary,
-            date: chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap(),
-            text: (*text).into(),
-            id: format!("boundary:{date}"),
-        }).collect();
+        let active: Vec<Directive> = texts
+            .iter()
+            .map(|(date, text)| Directive {
+                kind: DirectiveKind::Boundary,
+                date: chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap(),
+                text: (*text).into(),
+                id: format!("boundary:{date}"),
+            })
+            .collect();
         store(pool, project(&active), Vec::new()).await.unwrap()
     }
 
@@ -2411,8 +3396,12 @@ mod tests {
         projection: &crate::owner_directives::Projection,
         id: i64,
     ) -> Option<String> {
-        let decisions = directive_decisions(pool, judge, projection, &reports_of(pool, id).await).await.unwrap();
-        prepare_delivery_with(pool, id, Utc::now(), &decisions).await.unwrap()
+        let decisions = directive_decisions(pool, judge, projection, &reports_of(pool, id).await)
+            .await
+            .unwrap();
+        prepare_delivery_with(pool, id, Utc::now(), &decisions)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -2421,7 +3410,8 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let report = action("ci:run-7", "배포 파이프라인 결과를 확인해 주세요.");
         let (_, id) = queue_delivery(&pool, "owner", &report, false, &report.body, Some("obl:ci"))
-            .await.unwrap();
+            .await
+            .unwrap();
         let id = id.unwrap();
         let directives = projection(&pool, &[("2026-10-30", "CI 결과 알림은 보내지 마세요")]).await;
         let judge = crate::judge::Judge::scripted(|purpose, state, options| {
@@ -2435,20 +3425,33 @@ mod tests {
         assert!(check(&pool, &judge, &directives, id).await.is_none());
         let (delivered, cancelled): (Option<String>, Option<String>) =
             sqlx::query_as("SELECT delivered_at, cancelled_at FROM chat_outbox WHERE id = ?")
-                .bind(id).fetch_one(&pool).await.unwrap();
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(delivered.is_none() && cancelled.is_some());
 
         // Then the suppression names the durable directive decision, which names the directive.
-        let rule_ref: String = sqlx::query_scalar("SELECT rule_ref FROM report_suppressions WHERE decision = 'muted'")
-            .fetch_one(&pool).await.unwrap();
+        let rule_ref: String =
+            sqlx::query_scalar("SELECT rule_ref FROM report_suppressions WHERE decision = 'muted'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let (row, verdict, directive): (i64, String, String) = sqlx::query_as(
-            "SELECT id, verdict, directive_ref FROM report_directive_decisions WHERE report_id = ?")
-            .bind(&report.id).fetch_one(&pool).await.unwrap();
+            "SELECT id, verdict, directive_ref FROM report_directive_decisions WHERE report_id = ?",
+        )
+        .bind(&report.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(rule_ref, format!("directive:{row}"));
         assert_eq!(verdict, "mute");
         assert!(directive.contains("CI 결과 알림은 보내지 마세요"));
-        let state: String = sqlx::query_scalar("SELECT state FROM delivery_obligations WHERE id = 'obl:ci'")
-            .fetch_one(&pool).await.unwrap();
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM delivery_obligations WHERE id = 'obl:ci'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(state, "suppressed");
     }
 
@@ -2456,17 +3459,31 @@ mod tests {
     async fn without_an_applicable_directive_the_report_is_sent() {
         let pool = crate::storage::memory().await.unwrap();
         let report = action("mail:invoice", "청구서 확인이 필요합니다.");
-        let id = queue(&pool, "owner", &report, false).await.unwrap().1.unwrap();
+        let id = queue(&pool, "owner", &report, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
 
         // No directives at all: no judge call is made.
         let empty = projection(&pool, &[]).await;
         let never = crate::judge::Judge::scripted(|_, _, _| panic!("no directive to apply"));
-        assert_eq!(check(&pool, &never, &empty, id).await, Some(report.body.clone()));
+        assert_eq!(
+            check(&pool, &never, &empty, id).await,
+            Some(report.body.clone())
+        );
 
         // Unrelated directives: the judge says none and the default send stands.
-        let directives = projection(&pool, &[("2026-10-30", "빌드인퍼블릭 글은 새 기능만 올리세요")]).await;
+        let directives = projection(
+            &pool,
+            &[("2026-10-30", "빌드인퍼블릭 글은 새 기능만 올리세요")],
+        )
+        .await;
         let none = crate::judge::Judge::forced("none");
-        assert_eq!(check(&pool, &none, &directives, id).await, Some(report.body.clone()));
+        assert_eq!(
+            check(&pool, &none, &directives, id).await,
+            Some(report.body.clone())
+        );
         assert_eq!(decisions(&pool).await, ["sent"]);
     }
 
@@ -2475,15 +3492,26 @@ mod tests {
         // Given a stopping directive but a judge that cannot answer.
         let pool = crate::storage::memory().await.unwrap();
         let report = action("ci:run-8", "배포 파이프라인 결과를 확인해 주세요.");
-        let id = queue(&pool, "owner", &report, false).await.unwrap().1.unwrap();
+        let id = queue(&pool, "owner", &report, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         let directives = projection(&pool, &[("2026-10-30", "CI 결과 알림은 보내지 마세요")]).await;
         let unavailable = crate::judge::Judge::forced("unused").with_jev_enabled(false);
 
         // The report keeps its default delivery, audited as unchecked rather than as a decision.
-        assert_eq!(check(&pool, &unavailable, &directives, id).await, Some(report.body.clone()));
+        assert_eq!(
+            check(&pool, &unavailable, &directives, id).await,
+            Some(report.body.clone())
+        );
         let (verdict, effect): (String, String) = sqlx::query_as(
-            "SELECT verdict, effect FROM report_directive_decisions WHERE report_id = ?")
-            .bind(&report.id).fetch_one(&pool).await.unwrap();
+            "SELECT verdict, effect FROM report_directive_decisions WHERE report_id = ?",
+        )
+        .bind(&report.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!((verdict.as_str(), effect.as_str()), ("unchecked", "none"));
         assert_eq!(decisions(&pool).await, ["sent"]);
 
@@ -2492,8 +3520,13 @@ mod tests {
         age_decision(&pool, &report, 900).await;
         let judge = crate::judge::Judge::forced("1:mute");
         assert!(check(&pool, &judge, &directives, id).await.is_none());
-        let verdict: String = sqlx::query_scalar("SELECT verdict FROM report_directive_decisions WHERE report_id = ?")
-            .bind(&report.id).fetch_one(&pool).await.unwrap();
+        let verdict: String = sqlx::query_scalar(
+            "SELECT verdict FROM report_directive_decisions WHERE report_id = ?",
+        )
+        .bind(&report.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(verdict, "mute");
     }
 
@@ -2507,7 +3540,12 @@ mod tests {
     }
 
     /// A judge that answers `selected` and counts its calls.
-    fn counting_judge(selected: &'static str) -> (crate::judge::Judge, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    fn counting_judge(
+        selected: &'static str,
+    ) -> (
+        crate::judge::Judge,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = calls.clone();
         let judge = crate::judge::Judge::scripted(move |_, _, _| {
@@ -2519,8 +3557,11 @@ mod tests {
 
     async fn age_decision(pool: &SqlitePool, report: &Report, secs: i64) {
         sqlx::query("UPDATE report_directive_decisions SET created_at = ? WHERE report_id = ?")
-            .bind((Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339()).bind(&report.id)
-            .execute(pool).await.unwrap();
+            .bind((Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339())
+            .bind(&report.id)
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -2529,17 +3570,36 @@ mod tests {
         let report = action("ci:run-20", "배포 파이프라인 결과를 확인해 주세요.");
         let directives = projection(&pool, &[("2026-10-30", "CI 결과 알림은 보내지 마세요")]).await;
         let unavailable = crate::judge::Judge::forced("unused").with_jev_enabled(false);
-        directive_decisions(&pool, &unavailable, &directives, std::slice::from_ref(&report)).await.unwrap();
+        directive_decisions(
+            &pool,
+            &unavailable,
+            &directives,
+            std::slice::from_ref(&report),
+        )
+        .await
+        .unwrap();
         age_decision(&pool, &report, 600).await;
-        let before: String = sqlx::query_scalar("SELECT created_at FROM report_directive_decisions WHERE report_id = ?")
-            .bind(&report.id).fetch_one(&pool).await.unwrap();
+        let before: String = sqlx::query_scalar(
+            "SELECT created_at FROM report_directive_decisions WHERE report_id = ?",
+        )
+        .bind(&report.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
 
         let (judge, calls) = counting_judge("1:mute");
-        let reused = directive_decisions(&pool, &judge, &directives, std::slice::from_ref(&report)).await.unwrap();
+        let reused = directive_decisions(&pool, &judge, &directives, std::slice::from_ref(&report))
+            .await
+            .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(reused[&report.id].effect, None);
-        let after: String = sqlx::query_scalar("SELECT created_at FROM report_directive_decisions WHERE report_id = ?")
-            .bind(&report.id).fetch_one(&pool).await.unwrap();
+        let after: String = sqlx::query_scalar(
+            "SELECT created_at FROM report_directive_decisions WHERE report_id = ?",
+        )
+        .bind(&report.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(after, before, "a cache hit must not refresh the TTL");
     }
 
@@ -2548,14 +3608,29 @@ mod tests {
         for secs in [900, 901] {
             let pool = crate::storage::memory().await.unwrap();
             let report = action("ci:run-21", "배포 파이프라인 결과를 확인해 주세요.");
-            let directives = projection(&pool, &[("2026-10-30", "CI 결과 알림은 보내지 마세요")]).await;
+            let directives =
+                projection(&pool, &[("2026-10-30", "CI 결과 알림은 보내지 마세요")]).await;
             let unavailable = crate::judge::Judge::forced("unused").with_jev_enabled(false);
-            directive_decisions(&pool, &unavailable, &directives, std::slice::from_ref(&report)).await.unwrap();
+            directive_decisions(
+                &pool,
+                &unavailable,
+                &directives,
+                std::slice::from_ref(&report),
+            )
+            .await
+            .unwrap();
             age_decision(&pool, &report, secs).await;
 
             let (judge, calls) = counting_judge("1:mute");
-            let judged = directive_decisions(&pool, &judge, &directives, std::slice::from_ref(&report)).await.unwrap();
-            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "age {secs}s");
+            let judged =
+                directive_decisions(&pool, &judge, &directives, std::slice::from_ref(&report))
+                    .await
+                    .unwrap();
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "age {secs}s"
+            );
             assert_eq!(judged[&report.id].effect, Some(RuleEffect::Mute));
         }
     }
@@ -2565,11 +3640,20 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let report = action("ci:run-22", "배포 파이프라인 결과를 확인해 주세요.");
         let directives = projection(&pool, &[("2026-10-30", "CI 결과 알림은 보내지 마세요")]).await;
-        directive_decisions(&pool, &crate::judge::Judge::forced("1:mute"), &directives, std::slice::from_ref(&report)).await.unwrap();
+        directive_decisions(
+            &pool,
+            &crate::judge::Judge::forced("1:mute"),
+            &directives,
+            std::slice::from_ref(&report),
+        )
+        .await
+        .unwrap();
         age_decision(&pool, &report, 24 * 60 * 60).await;
 
         let (judge, calls) = counting_judge("1:send");
-        let reused = directive_decisions(&pool, &judge, &directives, std::slice::from_ref(&report)).await.unwrap();
+        let reused = directive_decisions(&pool, &judge, &directives, std::slice::from_ref(&report))
+            .await
+            .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(reused[&report.id].effect, Some(RuleEffect::Mute));
     }
@@ -2581,24 +3665,49 @@ mod tests {
     async fn delivered_report_directive_audit_writes_no_outbox_row() {
         let pool = crate::storage::memory().await.unwrap();
         let report = action("ci:run-23", "배포 파이프라인 결과를 확인해 주세요.");
-        let id = queue(&pool, "owner", &report, false).await.unwrap().1.unwrap();
+        let id = queue(&pool, "owner", &report, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         sqlx::query("UPDATE chat_outbox SET delivered_at = ? WHERE id = ?")
-            .bind(Utc::now().to_rfc3339()).bind(id).execute(&pool).await.unwrap();
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
         let directives = projection(&pool, &[("2026-10-30", "CI 결과 알림은 보내지 마세요")]).await;
         let rows = |pool: SqlitePool| async move {
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chat_outbox").fetch_one(&pool).await.unwrap()
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chat_outbox")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
         };
         let outbox_before = rows(pool.clone()).await;
 
         // Judgment runs before eligibility: the delivered row still gets its audit decision.
         let (judge, calls) = counting_judge("1:mute");
-        let decisions = directive_decisions(&pool, &judge, &directives, &reports_of(&pool, id).await).await.unwrap();
-        check_parent_policy_with(&pool, id, &decisions).await.unwrap();
+        let decisions =
+            directive_decisions(&pool, &judge, &directives, &reports_of(&pool, id).await)
+                .await
+                .unwrap();
+        check_parent_policy_with(&pool, id, &decisions)
+            .await
+            .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let audited: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_directive_decisions WHERE report_id = ?")
-            .bind(&report.id).fetch_one(&pool).await.unwrap();
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM report_directive_decisions WHERE report_id = ?",
+        )
+        .bind(&report.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(audited, 1);
-        assert_eq!(rows(pool.clone()).await, outbox_before, "directive audit must not insert chat_outbox rows");
+        assert_eq!(
+            rows(pool.clone()).await,
+            outbox_before,
+            "directive audit must not insert chat_outbox rows"
+        );
     }
 
     // Drives a CANCELLED report through the replay entry `check_parent_policy`. With no owner
@@ -2607,21 +3716,42 @@ mod tests {
     async fn replaying_a_cancelled_report_yields_cancelled_without_outbox_insert() {
         let pool = crate::storage::memory().await.unwrap();
         let report = action("ci:run-cancelled", "배포 파이프라인 결과를 확인해 주세요.");
-        let id = queue(&pool, "owner", &report, false).await.unwrap().1.unwrap();
+        let id = queue(&pool, "owner", &report, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         sqlx::query("UPDATE chat_outbox SET cancelled_at = ? WHERE id = ?")
-            .bind(Utc::now().to_rfc3339()).bind(id).execute(&pool).await.unwrap();
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
         let outbox_rows = |pool: SqlitePool| async move {
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chat_outbox").fetch_one(&pool).await.unwrap()
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chat_outbox")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
         };
         let outbox_before = outbox_rows(pool.clone()).await;
-        let report_rows_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox WHERE session_key = 'owner'")
-            .fetch_one(&pool).await.unwrap();
+        let report_rows_before: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox WHERE session_key = 'owner'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
 
         let policy = check_parent_policy(&pool, id).await.unwrap();
         assert!(matches!(policy, ParentPolicy::Cancelled));
-        assert_eq!(outbox_rows(pool.clone()).await, outbox_before, "replay must not insert chat_outbox rows");
-        let report_rows_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox WHERE session_key = 'owner'")
-            .fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            outbox_rows(pool.clone()).await,
+            outbox_before,
+            "replay must not insert chat_outbox rows"
+        );
+        let report_rows_after: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox WHERE session_key = 'owner'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(report_rows_after, report_rows_before);
     }
 
@@ -2629,34 +3759,67 @@ mod tests {
     async fn a_newer_reversing_directive_is_judged_afresh_but_a_scoped_stop_stays_durable() {
         let pool = crate::storage::memory().await.unwrap();
         let older = projection(&pool, &[("2026-10-29", "CI 결과 알림은 보내지 마세요")]).await;
-        let newer = projection(&pool, &[
-            ("2026-10-30", "CI 결과 알림은 다시 바로 보내 주세요"),
-            ("2026-10-29", "CI 결과 알림은 보내지 마세요"),
-        ]).await;
+        let newer = projection(
+            &pool,
+            &[
+                ("2026-10-30", "CI 결과 알림은 다시 바로 보내 주세요"),
+                ("2026-10-29", "CI 결과 알림은 보내지 마세요"),
+            ],
+        )
+        .await;
         assert_ne!(older.hash, newer.hash);
 
         // A decided verdict is reused for the same projection without another judge call.
         let first = action("ci:run-9", "배포 파이프라인 결과를 확인해 주세요.");
         let reports = [first.clone()];
-        directive_decisions(&pool, &crate::judge::Judge::forced("1:mute"), &older, &reports).await.unwrap();
+        directive_decisions(
+            &pool,
+            &crate::judge::Judge::forced("1:mute"),
+            &older,
+            &reports,
+        )
+        .await
+        .unwrap();
         let never = crate::judge::Judge::scripted(|_, _, _| panic!("decision is durable"));
-        let reused = directive_decisions(&pool, &never, &older, &reports).await.unwrap();
+        let reused = directive_decisions(&pool, &never, &older, &reports)
+            .await
+            .unwrap();
         assert_eq!(reused[&first.id].effect, Some(RuleEffect::Mute));
 
         // The newer projection reverses it: the newest directive asks for the report.
-        let id = queue(&pool, "owner", &first, false).await.unwrap().1.unwrap();
+        let id = queue(&pool, "owner", &first, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         let reversing = crate::judge::Judge::forced("1:send");
-        assert_eq!(check(&pool, &reversing, &newer, id).await, Some(first.body.clone()));
+        assert_eq!(
+            check(&pool, &reversing, &newer, id).await,
+            Some(first.body.clone())
+        );
 
         // An explicit scoped owner stop still wins over a directive that asks for the report.
         let scope = crate::report_rules::scope_from_alert("mail", None, None, Some("ci:run-9"));
-        let rule = crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Mute, "stop", None)
-            .await.unwrap();
+        let rule = crate::report_rules::record(
+            &pool,
+            &scope,
+            crate::report_rules::Effect::Mute,
+            "stop",
+            None,
+        )
+        .await
+        .unwrap();
         sqlx::query("UPDATE owner_report_rules SET created_at='2026-11-01T00:00:00Z' WHERE id=?")
-            .bind(&rule.id).execute(&pool).await.unwrap();
+            .bind(&rule.id)
+            .execute(&pool)
+            .await
+            .unwrap();
         assert!(check(&pool, &reversing, &newer, id).await.is_none());
-        let rule_ref: String = sqlx::query_scalar("SELECT rule_ref FROM report_suppressions WHERE decision = 'muted'")
-            .fetch_one(&pool).await.unwrap();
+        let rule_ref: String =
+            sqlx::query_scalar("SELECT rule_ref FROM report_suppressions WHERE decision = 'muted'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(rule_ref, rule.id);
     }
 
@@ -2665,15 +3828,41 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let allowed = action("bundle:allowed", "결제 승인이 필요합니다.");
         let stopped = action("bundle:stopped", "문서가 준비됐습니다.");
-        let id = queue(&pool, "owner", &allowed, false).await.unwrap().1.unwrap();
-        sqlx::query("INSERT INTO report_delivery_parts(outbox_id,report_id,report_json) VALUES(?,?,?)")
-            .bind(id).bind(&stopped.id).bind(serde_json::to_string(&stopped).unwrap())
-            .execute(&pool).await.unwrap();
-        let scope = crate::report_rules::scope_from_alert(&stopped.source, None, None, Some(&stopped.topic_key));
-        crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Mute, "stop", None)
-            .await.unwrap();
-        assert!(matches!(check_parent_policy_with(&pool, id, &DirectiveDecisions::new()).await.unwrap(),
-            ParentPolicy::Muted { .. }));
+        let id = queue(&pool, "owner", &allowed, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO report_delivery_parts(outbox_id,report_id,report_json) VALUES(?,?,?)",
+        )
+        .bind(id)
+        .bind(&stopped.id)
+        .bind(serde_json::to_string(&stopped).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let scope = crate::report_rules::scope_from_alert(
+            &stopped.source,
+            None,
+            None,
+            Some(&stopped.topic_key),
+        );
+        crate::report_rules::record(
+            &pool,
+            &scope,
+            crate::report_rules::Effect::Mute,
+            "stop",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            check_parent_policy_with(&pool, id, &DirectiveDecisions::new())
+                .await
+                .unwrap(),
+            ParentPolicy::Muted { .. }
+        ));
     }
 
     #[tokio::test]
@@ -2681,48 +3870,113 @@ mod tests {
         // Given a delivered parent report.
         let pool = crate::storage::memory().await.unwrap();
         let report = action("ci:run-10", "배포 파이프라인 결과를 확인해 주세요.");
-        let id = queue(&pool, "owner", &report, false).await.unwrap().1.unwrap();
-        sqlx::query("UPDATE chat_outbox SET delivered_at = 'x' WHERE id = ?").bind(id).execute(&pool).await.unwrap();
+        let id = queue(&pool, "owner", &report, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        sqlx::query("UPDATE chat_outbox SET delivered_at = 'x' WHERE id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
         let directives = projection(&pool, &[("2026-10-30", "CI 결과 알림은 보내지 마세요")]).await;
         let reports = reports_of(&pool, id).await;
 
-        let none = directive_decisions(&pool, &crate::judge::Judge::forced("none"), &directives, &reports).await.unwrap();
-        assert_eq!(check_parent_policy_with(&pool, id, &none).await.unwrap(), ParentPolicy::Allowed);
-        let other = projection(&pool, &[("2026-10-31", "CI 결과 알림은 보내지 마세요. 정말로")]).await;
-        let muted = directive_decisions(&pool, &crate::judge::Judge::forced("1:mute"), &other, &reports).await.unwrap();
-        assert!(matches!(check_parent_policy_with(&pool, id, &muted).await.unwrap(),
-            ParentPolicy::Muted { rule_ref } if rule_ref.starts_with("directive:")));
-        assert_eq!(check_parent_policy_with(&pool, id + 100, &muted).await.unwrap(), ParentPolicy::Ungated);
+        let none = directive_decisions(
+            &pool,
+            &crate::judge::Judge::forced("none"),
+            &directives,
+            &reports,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            check_parent_policy_with(&pool, id, &none).await.unwrap(),
+            ParentPolicy::Allowed
+        );
+        let other = projection(
+            &pool,
+            &[("2026-10-31", "CI 결과 알림은 보내지 마세요. 정말로")],
+        )
+        .await;
+        let muted = directive_decisions(
+            &pool,
+            &crate::judge::Judge::forced("1:mute"),
+            &other,
+            &reports,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(check_parent_policy_with(&pool, id, &muted).await.unwrap(),
+            ParentPolicy::Muted { rule_ref } if rule_ref.starts_with("directive:"))
+        );
+        assert_eq!(
+            check_parent_policy_with(&pool, id + 100, &muted)
+                .await
+                .unwrap(),
+            ParentPolicy::Ungated
+        );
 
-        let digest = DirectiveDecisions::from([(report.id.clone(), DirectiveDecision {
-            rule_ref: "directive:digest-fixture".into(), effect: Some(RuleEffect::Digest), given: None,
-        })]);
+        let digest = DirectiveDecisions::from([(
+            report.id.clone(),
+            DirectiveDecision {
+                rule_ref: "directive:digest-fixture".into(),
+                effect: Some(RuleEffect::Digest),
+                given: None,
+            },
+        )]);
         let mut tx = pool.begin_write().await.unwrap();
-        assert!(matches!(check_parent_policy_in(&mut tx, id, &digest).await.unwrap(),
-            ParentPolicy::Deferred { rule_ref } if rule_ref == "directive:digest-fixture"));
+        assert!(
+            matches!(check_parent_policy_in(&mut tx, id, &digest).await.unwrap(),
+            ParentPolicy::Deferred { rule_ref } if rule_ref == "directive:digest-fixture")
+        );
         tx.rollback().await.unwrap();
 
         // No admission side effects: one suppression row, the topic unchanged, still delivered.
         assert_eq!(decisions(&pool).await, ["sent"]);
-        let topic: String = sqlx::query_scalar("SELECT last_state_hash FROM report_topics WHERE topic_key = ?")
-            .bind(&report.topic_key).fetch_one(&pool).await.unwrap();
+        let topic: String =
+            sqlx::query_scalar("SELECT last_state_hash FROM report_topics WHERE topic_key = ?")
+                .bind(&report.topic_key)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(topic, report.state_hash);
-        let cancelled: Option<String> = sqlx::query_scalar("SELECT cancelled_at FROM chat_outbox WHERE id = ?")
-            .bind(id).fetch_one(&pool).await.unwrap();
+        let cancelled: Option<String> =
+            sqlx::query_scalar("SELECT cancelled_at FROM chat_outbox WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(cancelled.is_none());
     }
 
     /// An owner rule for `report`'s topic given at the exact instant `at`.
     async fn rule_at(pool: &SqlitePool, id: &str, report: &Report, effect: &str, at: &str) {
-        sqlx::query("INSERT INTO owner_report_rules(id, source, topic_key, effect, owner_words, created_at)
-            VALUES(?, ?, ?, ?, 'owner words', ?)")
-            .bind(id).bind(&report.source).bind(&report.topic_key).bind(effect).bind(at)
-            .execute(pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO owner_report_rules(id, source, topic_key, effect, owner_words, created_at)
+            VALUES(?, ?, ?, ?, 'owner words', ?)",
+        )
+        .bind(id)
+        .bind(&report.source)
+        .bind(&report.topic_key)
+        .bind(effect)
+        .bind(at)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     async fn muted_by(pool: &SqlitePool, report: &Report) -> Option<String> {
-        sqlx::query_scalar("SELECT rule_ref FROM report_suppressions WHERE report_id = ? AND decision = 'muted'")
-            .bind(&report.id).fetch_optional(pool).await.unwrap().flatten()
+        sqlx::query_scalar(
+            "SELECT rule_ref FROM report_suppressions WHERE report_id = ? AND decision = 'muted'",
+        )
+        .bind(&report.id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .flatten()
     }
 
     #[tokio::test]
@@ -2731,30 +3985,62 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let report = action("ci:older-send", "배포 파이프라인 결과를 확인해 주세요.");
         rule_at(&pool, "send-1028", &report, "send", "2026-10-28T12:00:00Z").await;
-        let id = queue(&pool, "owner", &report, false).await.unwrap().1.unwrap();
+        let id = queue(&pool, "owner", &report, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         let directives = projection(&pool, &[("2026-10-30", "CI 결과 알림은 보내지 마세요")]).await;
 
         // The newest owner decision, the stop, governs.
-        assert!(check(&pool, &crate::judge::Judge::forced("1:mute"), &directives, id).await.is_none());
-        assert!(muted_by(&pool, &report).await.unwrap().starts_with("directive:"));
+        assert!(check(
+            &pool,
+            &crate::judge::Judge::forced("1:mute"),
+            &directives,
+            id
+        )
+        .await
+        .is_none());
+        assert!(muted_by(&pool, &report)
+            .await
+            .unwrap()
+            .starts_with("directive:"));
     }
 
     #[tokio::test]
     async fn a_newer_send_directive_lifts_an_older_stop_rule_but_not_a_newer_one() {
         let pool = crate::storage::memory().await.unwrap();
-        let directives = projection(&pool, &[("2026-10-30", "CI 결과 알림은 다시 바로 보내 주세요")]).await;
+        let directives = projection(
+            &pool,
+            &[("2026-10-30", "CI 결과 알림은 다시 바로 보내 주세요")],
+        )
+        .await;
         let send = crate::judge::Judge::forced("1:send");
 
         // A stop given on 10-28 is reversed by the 10-30 directive.
         let lifted = action("ci:older-stop", "배포 파이프라인 결과를 확인해 주세요.");
-        let id = queue(&pool, "owner", &lifted, false).await.unwrap().1.unwrap();
+        let id = queue(&pool, "owner", &lifted, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         rule_at(&pool, "mute-1028", &lifted, "mute", "2026-10-28T12:00:00Z").await;
-        assert_eq!(check(&pool, &send, &directives, id).await, Some(lifted.body.clone()));
+        assert_eq!(
+            check(&pool, &send, &directives, id).await,
+            Some(lifted.body.clone())
+        );
         assert_eq!(muted_by(&pool, &lifted).await, None);
 
         // A stop given after the directive's date began everywhere is not provably older: it stays.
-        let kept = action("ci:newer-stop", "배포 파이프라인 결과를 다시 확인해 주세요.");
-        let id = queue(&pool, "owner", &kept, false).await.unwrap().1.unwrap();
+        let kept = action(
+            "ci:newer-stop",
+            "배포 파이프라인 결과를 다시 확인해 주세요.",
+        );
+        let id = queue(&pool, "owner", &kept, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         rule_at(&pool, "mute-1101", &kept, "mute", "2026-11-01T00:00:00Z").await;
         assert!(check(&pool, &send, &directives, id).await.is_none());
         assert_eq!(muted_by(&pool, &kept).await.as_deref(), Some("mute-1101"));
@@ -2767,15 +4053,37 @@ mod tests {
 
         // Same day: the 10-30 directive may have come before or after the 10-30 rule.
         let same_day = action("ci:same-day", "배포 파이프라인 결과를 확인해 주세요.");
-        let id = queue(&pool, "owner", &same_day, false).await.unwrap().1.unwrap();
-        rule_at(&pool, "mute-1030", &same_day, "mute", "2026-10-30T03:00:00Z").await;
-        let dated = projection(&pool, &[("2026-10-30", "CI 결과 알림은 다시 바로 보내 주세요")]).await;
+        let id = queue(&pool, "owner", &same_day, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        rule_at(
+            &pool,
+            "mute-1030",
+            &same_day,
+            "mute",
+            "2026-10-30T03:00:00Z",
+        )
+        .await;
+        let dated = projection(
+            &pool,
+            &[("2026-10-30", "CI 결과 알림은 다시 바로 보내 주세요")],
+        )
+        .await;
         assert!(check(&pool, &send, &dated, id).await.is_none());
-        assert_eq!(muted_by(&pool, &same_day).await.as_deref(), Some("mute-1030"));
+        assert_eq!(
+            muted_by(&pool, &same_day).await.as_deref(),
+            Some("mute-1030")
+        );
 
         // An undated directive has no chronology even against a very old rule.
         let undated = action("ci:undated", "배포 파이프라인 결과를 다시 확인해 주세요.");
-        let id = queue(&pool, "owner", &undated, false).await.unwrap().1.unwrap();
+        let id = queue(&pool, "owner", &undated, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         rule_at(&pool, "mute-2000", &undated, "mute", "2000-01-01T00:00:00Z").await;
         let body = crate::owner_directives::project(&[crate::owner_directives::Directive {
             kind: crate::owner_directives::DirectiveKind::Instruction,
@@ -2783,9 +4091,14 @@ mod tests {
             text: "CI 결과 알림은 바로 보내 주세요".into(),
             id: "instruction:undated".into(),
         }]);
-        let undated_projection = crate::owner_directives::store(&pool, body, Vec::new()).await.unwrap();
+        let undated_projection = crate::owner_directives::store(&pool, body, Vec::new())
+            .await
+            .unwrap();
         assert!(check(&pool, &send, &undated_projection, id).await.is_none());
-        assert_eq!(muted_by(&pool, &undated).await.as_deref(), Some("mute-2000"));
+        assert_eq!(
+            muted_by(&pool, &undated).await.as_deref(),
+            Some("mute-2000")
+        );
     }
 
     #[tokio::test]
@@ -2794,38 +4107,94 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let invoice = action("mail:invoice", "청구서 확인이 필요합니다.");
         let deploy = action("ci:deploy", "배포 파이프라인 결과를 확인해 주세요.");
-        let invoice_id = queue(&pool, "owner", &invoice, false).await.unwrap().1.unwrap();
-        let deploy_id = queue(&pool, "owner", &deploy, false).await.unwrap().1.unwrap();
-        rule_at(&pool, "mute-invoice", &invoice, "mute", "2026-10-28T12:00:00Z").await;
+        let invoice_id = queue(&pool, "owner", &invoice, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        let deploy_id = queue(&pool, "owner", &deploy, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        rule_at(
+            &pool,
+            "mute-invoice",
+            &invoice,
+            "mute",
+            "2026-10-28T12:00:00Z",
+        )
+        .await;
         let directives = projection(&pool, &[("2026-10-30", "배포 결과는 바로 보내 주세요")]).await;
         let judge = crate::judge::Judge::scripted(|_, state, _| {
-            if state.contains("배포 파이프라인") { "1:send".into() } else { "none".into() }
+            if state.contains("배포 파이프라인") {
+                "1:send".into()
+            } else {
+                "none".into()
+            }
         });
-        assert!(check(&pool, &judge, &directives, invoice_id).await.is_none());
-        assert_eq!(muted_by(&pool, &invoice).await.as_deref(), Some("mute-invoice"));
-        assert_eq!(check(&pool, &judge, &directives, deploy_id).await, Some(deploy.body.clone()));
+        assert!(check(&pool, &judge, &directives, invoice_id)
+            .await
+            .is_none());
+        assert_eq!(
+            muted_by(&pool, &invoice).await.as_deref(),
+            Some("mute-invoice")
+        );
+        assert_eq!(
+            check(&pool, &judge, &directives, deploy_id).await,
+            Some(deploy.body.clone())
+        );
     }
 
     #[test]
     fn current_policy_orders_rules_and_directives_by_when_the_owner_gave_them() {
         let date = |text: &str| chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok();
-        let rule = |effect, at: &str| Some(ActiveRule { id: "rule".into(), effect, created_at: at.into() });
-        let directive = |effect, given| DirectiveDecision { rule_ref: "directive:1".into(), effect, given };
+        let rule = |effect, at: &str| {
+            Some(ActiveRule {
+                id: "rule".into(),
+                effect,
+                created_at: at.into(),
+            })
+        };
+        let directive = |effect, given| DirectiveDecision {
+            rule_ref: "directive:1".into(),
+            effect,
+            given,
+        };
         let newer_mute = directive(Some(RuleEffect::Mute), date("2026-10-30"));
-        assert_eq!(current_policy(rule(RuleEffect::Send, "2026-10-28T00:00:00Z"), Some(&newer_mute)),
-            (Some("directive:1".into()), Some(RuleEffect::Mute)));
-        assert_eq!(current_policy(rule(RuleEffect::Send, "2026-10-30T23:00:00Z"), Some(&newer_mute)),
-            (Some("rule".into()), Some(RuleEffect::Send)));
+        assert_eq!(
+            current_policy(
+                rule(RuleEffect::Send, "2026-10-28T00:00:00Z"),
+                Some(&newer_mute)
+            ),
+            (Some("directive:1".into()), Some(RuleEffect::Mute))
+        );
+        assert_eq!(
+            current_policy(
+                rule(RuleEffect::Send, "2026-10-30T23:00:00Z"),
+                Some(&newer_mute)
+            ),
+            (Some("rule".into()), Some(RuleEffect::Send))
+        );
         // Agreement keeps the rule as the reference; a directive with no effect never decides.
-        assert_eq!(current_policy(rule(RuleEffect::Mute, "2026-10-28T00:00:00Z"), Some(&newer_mute)),
-            (Some("rule".into()), Some(RuleEffect::Mute)));
+        assert_eq!(
+            current_policy(
+                rule(RuleEffect::Mute, "2026-10-28T00:00:00Z"),
+                Some(&newer_mute)
+            ),
+            (Some("rule".into()), Some(RuleEffect::Mute))
+        );
         let none = directive(None, date("2026-10-30"));
-        assert_eq!(current_policy(rule(RuleEffect::Send, "2026-10-28T00:00:00Z"), Some(&none)),
-            (Some("rule".into()), Some(RuleEffect::Send)));
+        assert_eq!(
+            current_policy(rule(RuleEffect::Send, "2026-10-28T00:00:00Z"), Some(&none)),
+            (Some("rule".into()), Some(RuleEffect::Send))
+        );
         assert_eq!(current_policy(None, Some(&none)), (None, None));
         assert_eq!(current_policy(None, None), (None, None));
         // An unreadable rule instant is not evidence that the directive is newer.
-        assert_eq!(current_policy(rule(RuleEffect::Send, "garbage"), Some(&newer_mute)),
-            (Some("rule".into()), Some(RuleEffect::Send)));
+        assert_eq!(
+            current_policy(rule(RuleEffect::Send, "garbage"), Some(&newer_mute)),
+            (Some("rule".into()), Some(RuleEffect::Send))
+        );
     }
 }

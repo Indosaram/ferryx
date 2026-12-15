@@ -102,7 +102,12 @@ fn prune_expired_captures(dir: &Path) {
     }
 }
 
-fn write_capture(dir: &Path, timestamp_ms: u64, nonce: u64, bytes: &[u8]) -> Result<PathBuf, IpcError> {
+fn write_capture(
+    dir: &Path,
+    timestamp_ms: u64,
+    nonce: u64,
+    bytes: &[u8],
+) -> Result<PathBuf, IpcError> {
     std::fs::create_dir_all(dir).map_err(|error| {
         IpcError::new(
             IpcErrorCode::IoError,
@@ -440,7 +445,10 @@ mod tests {
         assert_eq!(capture_route(None), CaptureRoute::Local);
         assert_eq!(capture_route(Some("project-1")), CaptureRoute::Local);
         assert_eq!(capture_route(Some("ssh:host-1")), CaptureRoute::Ssh);
-        assert_eq!(capture_route(Some("daemon:host-2")), CaptureRoute::PairedDaemon);
+        assert_eq!(
+            capture_route(Some("daemon:host-2")),
+            CaptureRoute::PairedDaemon
+        );
     }
 
     #[test]
@@ -458,7 +466,8 @@ mod tests {
     fn write_capture_never_reuses_an_existing_name() {
         let dir = tempfile::tempdir().unwrap();
         let first = write_capture(dir.path(), 1718000000123, 7, b"\x89PNG\r\n\x1a\nfirst").unwrap();
-        let second = write_capture(dir.path(), 1718000000123, 7, b"\x89PNG\r\n\x1a\nsecond").unwrap();
+        let second =
+            write_capture(dir.path(), 1718000000123, 7, b"\x89PNG\r\n\x1a\nsecond").unwrap();
 
         assert_ne!(first, second);
         assert_eq!(std::fs::read(&first).unwrap(), b"\x89PNG\r\n\x1a\nfirst");

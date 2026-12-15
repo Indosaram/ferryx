@@ -28,7 +28,11 @@ pub struct SentReceipt {
 
 /// The canonical state of one send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum CanonicalDeliveryState {
     /// The target took the send.
     Sent { receipt: SentReceipt },
@@ -112,9 +116,10 @@ impl CanonicalDeliveryState {
                     run_id: Some(run_id.clone()),
                 },
             },
-            DeliveryReport::Accepted { code, .. } => {
-                Self::unknown(code.clone(), "the bytes were typed but no turn start was attributed to this request")
-            }
+            DeliveryReport::Accepted { code, .. } => Self::unknown(
+                code.clone(),
+                "the bytes were typed but no turn start was attributed to this request",
+            ),
             DeliveryReport::NotReady { code, .. } => {
                 Self::failed(code.clone(), "the pane was not ready, so nothing was typed")
             }
@@ -160,7 +165,9 @@ mod tests {
     use crate::scoped_contracts::{
         DeliveryReceipt, DeliveryStage, Epoch, ScopeError, ScopeErrorCode, TargetRef,
     };
-    use ferryx_hub::agent_control::{StartReceipt, PANE_NOT_READY, PAIRED_HOST_CAPABILITY_UNAVAILABLE};
+    use ferryx_hub::agent_control::{
+        StartReceipt, PAIRED_HOST_CAPABILITY_UNAVAILABLE, PANE_NOT_READY,
+    };
 
     fn target() -> TargetRef {
         TargetRef {
@@ -212,7 +219,10 @@ mod tests {
         };
         let state = CanonicalDeliveryState::from_reference_input(&unknown);
         assert!(state.is_held());
-        assert_eq!(state, CanonicalDeliveryState::unknown(OPERATION_OUTCOME_UNKNOWN, "writer deadline"));
+        assert_eq!(
+            state,
+            CanonicalDeliveryState::unknown(OPERATION_OUTCOME_UNKNOWN, "writer deadline")
+        );
         // Even a refusal whose code says the outcome is unknown is held, never failed.
         let mislabelled = ReferenceInputOutcome::NotTyped {
             error: scope_error(ScopeErrorCode::OperationOutcomeUnknown),
@@ -269,7 +279,9 @@ mod tests {
             }
         );
         assert!(matches!(
-            CanonicalDeliveryState::from_hub_delivery(&Delivery::Refused { code: "NOT_FOUND".into() }),
+            CanonicalDeliveryState::from_hub_delivery(&Delivery::Refused {
+                code: "NOT_FOUND".into()
+            }),
             CanonicalDeliveryState::Failed { .. }
         ));
         for accepted in [false, true] {
@@ -298,7 +310,10 @@ mod tests {
             CanonicalDeliveryState::Failed { .. }
         ));
         assert!(matches!(
-            CanonicalDeliveryState::from_error_code(Some(PAIRED_HOST_CAPABILITY_UNAVAILABLE), "hold"),
+            CanonicalDeliveryState::from_error_code(
+                Some(PAIRED_HOST_CAPABILITY_UNAVAILABLE),
+                "hold"
+            ),
             CanonicalDeliveryState::Queued { .. }
         ));
     }
@@ -311,15 +326,22 @@ mod tests {
             wire,
             serde_json::json!({"state":"unknown","code":"OPERATION_OUTCOME_UNKNOWN","message":"lost","held":true})
         );
-        assert_eq!(serde_json::from_value::<CanonicalDeliveryState>(wire).unwrap(), unknown);
-        assert!(serde_json::from_value::<CanonicalDeliveryState>(serde_json::json!(
-            {"state":"unknown","code":"OPERATION_OUTCOME_UNKNOWN","message":"lost","held":false}
-        ))
-        .is_err());
-        assert!(serde_json::from_value::<CanonicalDeliveryState>(serde_json::json!(
-            {"state":"partial"}
-        ))
-        .is_err());
+        assert_eq!(
+            serde_json::from_value::<CanonicalDeliveryState>(wire).unwrap(),
+            unknown
+        );
+        assert!(
+            serde_json::from_value::<CanonicalDeliveryState>(serde_json::json!(
+                {"state":"unknown","code":"OPERATION_OUTCOME_UNKNOWN","message":"lost","held":false}
+            ))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<CanonicalDeliveryState>(serde_json::json!(
+                {"state":"partial"}
+            ))
+            .is_err()
+        );
         let sent = CanonicalDeliveryState::Sent {
             receipt: SentReceipt {
                 request_id: "r".into(),
@@ -332,7 +354,10 @@ mod tests {
             serde_json::json!({"state":"sent","receipt":{"requestId":"r"}})
         );
         assert_eq!(
-            serde_json::to_value(CanonicalDeliveryState::Queued { reason: "scheduled".into() }).unwrap(),
+            serde_json::to_value(CanonicalDeliveryState::Queued {
+                reason: "scheduled".into()
+            })
+            .unwrap(),
             serde_json::json!({"state":"queued","reason":"scheduled"})
         );
     }

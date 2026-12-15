@@ -65,7 +65,10 @@ struct LedgerFile {
 
 impl Default for LedgerFile {
     fn default() -> Self {
-        Self { version: LEDGER_VERSION, receipts: Vec::new() }
+        Self {
+            version: LEDGER_VERSION,
+            receipts: Vec::new(),
+        }
     }
 }
 
@@ -73,7 +76,8 @@ impl LedgerFile {
     /// Drops expired receipts and reports whether anything was removed.
     fn prune(&mut self, now_ms: u64) -> bool {
         let before = self.receipts.len();
-        self.receipts.retain(|receipt| receipt.expires_at_ms > now_ms);
+        self.receipts
+            .retain(|receipt| receipt.expires_at_ms > now_ms);
         before != self.receipts.len()
     }
 }
@@ -94,7 +98,10 @@ pub enum ApprovalReceiptError {
 
 /// Whether `value` has the shape of a confirmation digest: lowercase hex SHA-256.
 pub fn is_target_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The persisted receipt ledger. Independent handles on one path are safe: every read-modify-write
@@ -118,7 +125,9 @@ impl ApprovalReceiptStore {
             .path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "approval ledger parent"))?;
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "approval ledger parent")
+            })?;
         std::fs::create_dir_all(parent)?;
         // Not `write_private_json`'s own `<name>.lock`: that one is taken inside the write below.
         let path = self.path.with_extension("tx.lock");
@@ -130,7 +139,8 @@ impl ApprovalReceiptStore {
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let file = options.open(&path)?;
-        crate::ssh::helper_runtime::private_file(&path).map_err(ApprovalReceiptError::Permission)?;
+        crate::ssh::helper_runtime::private_file(&path)
+            .map_err(ApprovalReceiptError::Permission)?;
         file.lock()?;
         Ok(file)
     }
@@ -138,10 +148,13 @@ impl ApprovalReceiptStore {
     fn read_locked(&self) -> Result<LedgerFile, ApprovalReceiptError> {
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(LedgerFile::default()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LedgerFile::default())
+            }
             Err(error) => return Err(error.into()),
         };
-        let ledger: LedgerFile = serde_json::from_slice(&bytes).map_err(|_| ApprovalReceiptError::Corrupt)?;
+        let ledger: LedgerFile =
+            serde_json::from_slice(&bytes).map_err(|_| ApprovalReceiptError::Corrupt)?;
         if ledger.version != LEDGER_VERSION {
             return Err(ApprovalReceiptError::Corrupt);
         }
@@ -150,7 +163,8 @@ impl ApprovalReceiptStore {
 
     fn write_locked(&self, ledger: &LedgerFile) -> Result<(), ApprovalReceiptError> {
         super::auth::write_private_json(&self.path, ledger)?;
-        crate::ssh::helper_runtime::private_file(&self.path).map_err(ApprovalReceiptError::Permission)
+        crate::ssh::helper_runtime::private_file(&self.path)
+            .map_err(ApprovalReceiptError::Permission)
     }
 
     /// Records a fresh receipt approving `op` on exactly `target_digest` for `device_id`.
@@ -211,7 +225,11 @@ impl ApprovalReceiptStore {
         let _lock = self.lock_file()?;
         let mut ledger = self.read_locked()?;
         let mut changed = ledger.prune(now_ms);
-        let approved = match ledger.receipts.iter().position(|receipt| receipt.receipt_id == receipt_id) {
+        let approved = match ledger
+            .receipts
+            .iter()
+            .position(|receipt| receipt.receipt_id == receipt_id)
+        {
             Some(index) => {
                 let receipt = ledger.receipts.remove(index);
                 changed = true;
@@ -242,11 +260,29 @@ mod tests {
     #[test]
     fn a_receipt_approves_its_own_write_once() {
         let dir = tempfile::tempdir().unwrap();
-        let receipt = store(&dir).issue("device-1", ApprovalOp::PrMerge, DIGEST, None, 1_000).unwrap();
+        let receipt = store(&dir)
+            .issue("device-1", ApprovalOp::PrMerge, DIGEST, None, 1_000)
+            .unwrap();
         // An independent handle sees the persisted receipt.
         let other = store(&dir);
-        assert!(other.consume(&receipt.receipt_id, "device-1", ApprovalOp::PrMerge, DIGEST, 2_000).unwrap());
-        assert!(!other.consume(&receipt.receipt_id, "device-1", ApprovalOp::PrMerge, DIGEST, 2_001).unwrap());
+        assert!(other
+            .consume(
+                &receipt.receipt_id,
+                "device-1",
+                ApprovalOp::PrMerge,
+                DIGEST,
+                2_000
+            )
+            .unwrap());
+        assert!(!other
+            .consume(
+                &receipt.receipt_id,
+                "device-1",
+                ApprovalOp::PrMerge,
+                DIGEST,
+                2_001
+            )
+            .unwrap());
     }
 
     #[test]
@@ -259,17 +295,39 @@ mod tests {
             ("device-1", ApprovalOp::Land, DIGEST),
             ("device-1", ApprovalOp::PrMerge, other_digest.as_str()),
         ] {
-            let receipt = ledger.issue("device-1", ApprovalOp::PrMerge, DIGEST, None, 0).unwrap();
-            assert!(!ledger.consume(&receipt.receipt_id, device, op, digest, 1).unwrap());
+            let receipt = ledger
+                .issue("device-1", ApprovalOp::PrMerge, DIGEST, None, 0)
+                .unwrap();
+            assert!(!ledger
+                .consume(&receipt.receipt_id, device, op, digest, 1)
+                .unwrap());
             // A mismatched presentation burns the receipt.
-            assert!(!ledger.consume(&receipt.receipt_id, "device-1", ApprovalOp::PrMerge, DIGEST, 2).unwrap());
+            assert!(!ledger
+                .consume(
+                    &receipt.receipt_id,
+                    "device-1",
+                    ApprovalOp::PrMerge,
+                    DIGEST,
+                    2
+                )
+                .unwrap());
         }
-        let expired = ledger.issue("device-1", ApprovalOp::PrMerge, DIGEST, None, 0).unwrap();
+        let expired = ledger
+            .issue("device-1", ApprovalOp::PrMerge, DIGEST, None, 0)
+            .unwrap();
         assert!(!ledger
-            .consume(&expired.receipt_id, "device-1", ApprovalOp::PrMerge, DIGEST, APPROVAL_RECEIPT_TTL_MS)
+            .consume(
+                &expired.receipt_id,
+                "device-1",
+                ApprovalOp::PrMerge,
+                DIGEST,
+                APPROVAL_RECEIPT_TTL_MS
+            )
             .unwrap());
         for forged in ["", "not-a-receipt", "00000000-0000-4000-8000-000000000000"] {
-            assert!(!ledger.consume(forged, "device-1", ApprovalOp::PrMerge, DIGEST, 1).unwrap());
+            assert!(!ledger
+                .consume(forged, "device-1", ApprovalOp::PrMerge, DIGEST, 1)
+                .unwrap());
         }
     }
 
@@ -286,21 +344,33 @@ mod tests {
             Err(ApprovalReceiptError::Invalid("worktreePath"))
         ));
         for _ in 0..MAX_APPROVAL_RECEIPTS {
-            ledger.issue("device-1", ApprovalOp::Land, DIGEST, None, 0).unwrap();
+            ledger
+                .issue("device-1", ApprovalOp::Land, DIGEST, None, 0)
+                .unwrap();
         }
         assert!(matches!(
             ledger.issue("device-1", ApprovalOp::Land, DIGEST, None, 0),
             Err(ApprovalReceiptError::Full)
         ));
         // Expiry frees the ledger again.
-        ledger.issue("device-1", ApprovalOp::Land, DIGEST, None, APPROVAL_RECEIPT_TTL_MS).unwrap();
+        ledger
+            .issue(
+                "device-1",
+                ApprovalOp::Land,
+                DIGEST,
+                None,
+                APPROVAL_RECEIPT_TTL_MS,
+            )
+            .unwrap();
     }
 
     #[test]
     fn corrupt_bytes_refuse_every_receipt() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = store(&dir);
-        let receipt = ledger.issue("device-1", ApprovalOp::Land, DIGEST, None, 0).unwrap();
+        let receipt = ledger
+            .issue("device-1", ApprovalOp::Land, DIGEST, None, 0)
+            .unwrap();
         std::fs::write(ledger.path(), b"{corrupt").unwrap();
         assert!(matches!(
             ledger.consume(&receipt.receipt_id, "device-1", ApprovalOp::Land, DIGEST, 1),
@@ -319,8 +389,14 @@ mod tests {
             assert_eq!(serde_json::to_string(&op).unwrap(), wire);
             assert_eq!(serde_json::from_str::<ApprovalOp>(wire).unwrap(), op);
         }
-        assert_eq!(serde_json::from_str::<ApprovalOp>("\"prCreate\"").unwrap(), ApprovalOp::PrCreate);
-        assert_eq!(serde_json::from_str::<ApprovalOp>("\"prMergeSquash\"").unwrap(), ApprovalOp::PrMerge);
+        assert_eq!(
+            serde_json::from_str::<ApprovalOp>("\"prCreate\"").unwrap(),
+            ApprovalOp::PrCreate
+        );
+        assert_eq!(
+            serde_json::from_str::<ApprovalOp>("\"prMergeSquash\"").unwrap(),
+            ApprovalOp::PrMerge
+        );
         assert!(serde_json::from_str::<ApprovalOp>("\"commit\"").is_err());
     }
 }

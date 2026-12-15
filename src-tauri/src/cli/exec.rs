@@ -118,7 +118,10 @@ pub fn run_exec_cli(args: &[String]) -> i32 {
         Ok(rt) => rt.block_on(execute_remote(command)),
         Err(err) => {
             if json_mode {
-                println!("{}", json!({ "ok": false, "code": "INTERNAL", "message": err.to_string() }));
+                println!(
+                    "{}",
+                    json!({ "ok": false, "code": "INTERNAL", "message": err.to_string() })
+                );
             } else {
                 eprintln!("ferryx-cli exec: {err}");
             }
@@ -139,7 +142,10 @@ pub(crate) fn resolve_host(hosts: &[HostView], name: &str) -> Option<HostView> {
 
 fn report_err(json_mode: bool, code: &str, message: &str, exit_code: i32) -> i32 {
     if json_mode {
-        println!("{}", json!({ "ok": false, "code": code, "message": message }));
+        println!(
+            "{}",
+            json!({ "ok": false, "code": code, "message": message })
+        );
     } else {
         eprintln!("ferryx-cli exec ({code}): {message}");
     }
@@ -195,8 +201,14 @@ async fn execute_remote(cmd: ExecCliCommand) -> i32 {
     let stream = match connect_daemon().await {
         Ok(s) => s,
         Err((val, code)) => {
-            let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or("daemon unavailable");
-            let err_code = val.get("code").and_then(|v| v.as_str()).unwrap_or("NOT_FOUND");
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("daemon unavailable");
+            let err_code = val
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("NOT_FOUND");
             return report_err(json_mode, err_code, msg, code);
         }
     };
@@ -209,10 +221,20 @@ async fn execute_remote(cmd: ExecCliCommand) -> i32 {
         Ok(DaemonResponse::PairedHostListOk { hosts }) => hosts,
         Ok(DaemonResponse::PairedHostError { error }) => {
             let (val, code) = map_service(&error);
-            let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or("host list failed");
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("host list failed");
             return report_err(json_mode, &error.code, msg, code);
         }
-        Ok(other) => return report_err(json_mode, "INTERNAL", &format!("unexpected host list: {other:?}"), EXIT_FAILURE),
+        Ok(other) => {
+            return report_err(
+                json_mode,
+                "INTERNAL",
+                &format!("unexpected host list: {other:?}"),
+                EXIT_FAILURE,
+            )
+        }
         Err(msg) => return report_err(json_mode, "INTERNAL", &msg, EXIT_FAILURE),
     };
     let Some(host) = resolve_host(&hosts, &cmd.host) else {
@@ -297,7 +319,8 @@ async fn execute_remote(cmd: ExecCliCommand) -> i32 {
             loop {
                 match stdin.read(&mut buf).await {
                     Ok(0) => {
-                        let eof = serde_json::to_vec(&ExecClientControl::StdinEof).unwrap_or_default();
+                        let eof =
+                            serde_json::to_vec(&ExecClientControl::StdinEof).unwrap_or_default();
                         let _ = tx_in.send((0x02, eof)).await;
                         break;
                     }
@@ -317,7 +340,10 @@ async fn execute_remote(cmd: ExecCliCommand) -> i32 {
 
     let writer_task = tokio::spawn(async move {
         while let Some((kind, payload)) = rx_in.recv().await {
-            if write_uds_frame(&mut write_half, kind, &payload).await.is_err() {
+            if write_uds_frame(&mut write_half, kind, &payload)
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -383,11 +409,8 @@ async fn execute_remote(cmd: ExecCliCommand) -> i32 {
         return report_err(json_mode, &code, &message, EXIT_FAILURE);
     }
 
-    let final_code = exit_code.unwrap_or_else(|| {
-        exit_signal
-            .map(|sig| 128 + sig)
-            .unwrap_or(EXIT_FAILURE)
-    });
+    let final_code =
+        exit_code.unwrap_or_else(|| exit_signal.map(|sig| 128 + sig).unwrap_or(EXIT_FAILURE));
 
     if json_mode {
         println!(

@@ -363,7 +363,11 @@ pub enum ToolCallStatus {
 /// The conversation part kinds the history and event routes return. Every part is append-only
 /// and carries the monotonic `seq` of its [`StructuredPart`] envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum PartKind {
     UserMessage {
         text: String,
@@ -577,8 +581,6 @@ impl StructuredChatError {
     }
 }
 
-
-
 impl std::fmt::Display for StructuredChatError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.code(), self.message())
@@ -596,7 +598,10 @@ mod tests {
         for mode in PermissionMode::all() {
             let json = serde_json::to_value(mode).unwrap();
             assert_eq!(json, serde_json::json!(mode.as_str()));
-            assert_eq!(serde_json::from_value::<PermissionMode>(json).unwrap(), mode);
+            assert_eq!(
+                serde_json::from_value::<PermissionMode>(json).unwrap(),
+                mode
+            );
         }
         assert_eq!(
             serde_json::from_str::<PermissionMode>("\"auto-accept-edits\"").unwrap(),
@@ -613,10 +618,21 @@ mod tests {
             "changes": [{"path": "a.rs", "kind": "update", "diff": "- a\n+ b"}]
         });
         let part: PartKind = serde_json::from_value(row).expect("an old journal row still decodes");
-        let PartKind::FileChange { changes, .. } = &part else { panic!("{part:?}") };
-        assert_eq!(changes, &vec![FileChangeEntry { path: "a.rs".into(), kind: "update".into() }]);
+        let PartKind::FileChange { changes, .. } = &part else {
+            panic!("{part:?}")
+        };
+        assert_eq!(
+            changes,
+            &vec![FileChangeEntry {
+                path: "a.rs".into(),
+                kind: "update".into()
+            }]
+        );
         let wire = serde_json::to_value(&part).unwrap();
-        assert_eq!(wire["changes"][0], serde_json::json!({"path": "a.rs", "kind": "update"}));
+        assert_eq!(
+            wire["changes"][0],
+            serde_json::json!({"path": "a.rs", "kind": "update"})
+        );
     }
 
     #[test]
@@ -646,7 +662,8 @@ mod tests {
     #[test]
     fn error_codes_match_the_frozen_wire_names() {
         assert_eq!(
-            StructuredChatError::Unsupported("COMPACT_UNSUPPORTED: no compact method".into()).code(),
+            StructuredChatError::Unsupported("COMPACT_UNSUPPORTED: no compact method".into())
+                .code(),
             "COMPACT_UNSUPPORTED"
         );
         assert_eq!(

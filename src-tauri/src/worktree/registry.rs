@@ -224,8 +224,11 @@ impl WorkspaceRegistry {
             })?;
         manager.canonical_allowed_path(&worktree.path)?;
         WorktreeManager::format_branch_name(&identity.ws_id, &identity.slug)?;
-        if !manager.is_identity_branch(worktree.branch_short_name(), &identity.ws_id, &identity.slug)
-        {
+        if !manager.is_identity_branch(
+            worktree.branch_short_name(),
+            &identity.ws_id,
+            &identity.slug,
+        ) {
             return Err(WorktreeError::WorktreeIdentityNotFound {
                 workspace_id: workspace_id.to_string(),
                 ws_id: identity.ws_id.clone(),
@@ -244,7 +247,8 @@ impl WorkspaceRegistry {
         let target = manager.worktree_path_for(&identity.ws_id, &identity.slug)?;
         let record = manager.deletion_record(&target)?;
         WorktreeManager::format_branch_name(&identity.ws_id, &identity.slug)?;
-        if !manager.is_identity_branch(record.branch_short_name(), &identity.ws_id, &identity.slug) {
+        if !manager.is_identity_branch(record.branch_short_name(), &identity.ws_id, &identity.slug)
+        {
             return Err(WorktreeError::WorktreeIdentityNotFound {
                 workspace_id: workspace_id.into(),
                 ws_id: identity.ws_id.clone(),

@@ -68,7 +68,15 @@ mod tests {
 
     #[test]
     fn unset_empty_zero_and_garbage_all_mean_ephemeral() {
-        for raw in [None, Some(""), Some("   "), Some("0"), Some("abc"), Some("-1"), Some("70000")] {
+        for raw in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("abc"),
+            Some("-1"),
+            Some("70000"),
+        ] {
             assert_eq!(parse_preferred_local_port(raw), None, "raw={raw:?}");
         }
     }
@@ -91,7 +99,9 @@ mod tests {
             let port = probe.local_addr().expect("probe addr").port();
             drop(probe);
 
-            let socket = bind_direct_socket(Some(port)).await.expect("bind preferred");
+            let socket = bind_direct_socket(Some(port))
+                .await
+                .expect("bind preferred");
             if socket.local_addr().expect("addr").port() == port {
                 return;
             }

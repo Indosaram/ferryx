@@ -104,7 +104,10 @@ pub async fn cmd_summary_dry_run_estimate(
             .dry_run_summary_estimate(&pool, &config, &session_id, message_count, now_ms)
             .await
             .map_err(|error| error.to_string())?;
-        sessions.push(SessionDryRunEstimate { session_id, estimate });
+        sessions.push(SessionDryRunEstimate {
+            session_id,
+            estimate,
+        });
     }
     let status = summary::summary_status(&pool, now_ms)
         .await
@@ -118,9 +121,15 @@ pub async fn cmd_summary_dry_run_estimate(
         .min(status.daily_cap_microusd);
     let reason = if sessions.is_empty() {
         "no_sessions"
-    } else if sessions.iter().any(|session| session.estimate.model_id.is_none()) {
+    } else if sessions
+        .iter()
+        .any(|session| session.estimate.model_id.is_none())
+    {
         "model_unavailable"
-    } else if sessions.iter().any(|session| session.estimate.estimated_cost_microusd.is_none()) {
+    } else if sessions
+        .iter()
+        .any(|session| session.estimate.estimated_cost_microusd.is_none())
+    {
         "unknown_pricing"
     } else if !config.enabled {
         "disabled"
@@ -220,7 +229,9 @@ fn session_ids_of(listed: &serde_json::Value) -> Vec<String> {
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 fn usd(microusd: i64) -> f64 {
@@ -243,7 +254,9 @@ mod tests {
 
     #[test]
     fn the_dry_run_lists_named_sessions_only_and_is_bounded() {
-        let many: Vec<_> = (0..40).map(|index| serde_json::json!({ "sessionId": format!("s{index}") })).collect();
+        let many: Vec<_> = (0..40)
+            .map(|index| serde_json::json!({ "sessionId": format!("s{index}") }))
+            .collect();
         let listed = serde_json::json!({ "sessions": many });
         let ids = session_ids_of(&listed);
         assert_eq!(ids.len(), MAX_DRY_RUN_SESSIONS);

@@ -6,8 +6,8 @@ use aes_gcm::{
     aead::{Aead, AeadInPlace, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
-use hkdf::Hkdf;
 use ferryx_rd_proto::{PacketHeader, WireCodec};
+use hkdf::Hkdf;
 use sha2::Sha256;
 use thiserror::Error;
 

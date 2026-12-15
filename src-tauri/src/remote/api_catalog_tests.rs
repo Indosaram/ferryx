@@ -27,7 +27,9 @@ fn create_remote_router_body() -> &'static str {
         .find("pub fn create_remote_router(")
         .expect("create_remote_router is defined in server.rs");
     let rest = &SERVER_RS[start..];
-    &rest[..rest.find("\n}\n").expect("create_remote_router has a closing brace")]
+    &rest[..rest
+        .find("\n}\n")
+        .expect("create_remote_router has a closing brace")]
 }
 
 /// The text inside the parentheses that open at `open`, skipping string literals and `//`
@@ -61,19 +63,43 @@ fn without_line_comments(text: &str) -> String {
 }
 
 fn resolve_path(argument: &str) -> String {
-    if let Some(literal) = argument.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+    if let Some(literal) = argument
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
         return literal.to_string();
     }
     let constants: &[(&str, &str)] = &[
         ("super::api_catalog::LLMS_TXT_PATH", LLMS_TXT_PATH),
         ("super::api_catalog::API_HELP_PATH", API_HELP_PATH),
-        ("super::device_logs::DEVICE_LOGS_PATH", crate::remote::device_logs::DEVICE_LOGS_PATH),
-        ("WEB_LOGIN_TICKET_PATH", crate::remote::web_login::WEB_LOGIN_TICKET_PATH),
-        ("WEB_BOOTSTRAP_PATH", crate::remote::web_login::WEB_BOOTSTRAP_PATH),
-        ("WEB_EXCHANGE_PATH", crate::remote::web_login::WEB_EXCHANGE_PATH),
-        ("WEB_LOGIN_SESSION_PATH", crate::remote::web_login::WEB_LOGIN_SESSION_PATH),
-        ("WEB_LOGIN_ROTATE_PATH", crate::remote::web_login::WEB_LOGIN_ROTATE_PATH),
-        ("WEB_LOGIN_LOGOUT_PATH", crate::remote::web_login::WEB_LOGIN_LOGOUT_PATH),
+        (
+            "super::device_logs::DEVICE_LOGS_PATH",
+            crate::remote::device_logs::DEVICE_LOGS_PATH,
+        ),
+        (
+            "WEB_LOGIN_TICKET_PATH",
+            crate::remote::web_login::WEB_LOGIN_TICKET_PATH,
+        ),
+        (
+            "WEB_BOOTSTRAP_PATH",
+            crate::remote::web_login::WEB_BOOTSTRAP_PATH,
+        ),
+        (
+            "WEB_EXCHANGE_PATH",
+            crate::remote::web_login::WEB_EXCHANGE_PATH,
+        ),
+        (
+            "WEB_LOGIN_SESSION_PATH",
+            crate::remote::web_login::WEB_LOGIN_SESSION_PATH,
+        ),
+        (
+            "WEB_LOGIN_ROTATE_PATH",
+            crate::remote::web_login::WEB_LOGIN_ROTATE_PATH,
+        ),
+        (
+            "WEB_LOGIN_LOGOUT_PATH",
+            crate::remote::web_login::WEB_LOGIN_LOGOUT_PATH,
+        ),
         #[cfg(feature = "remote-desktop")]
         ("PAIR_ROUTE", crate::remote::remote_desktop::PAIR_ROUTE),
         #[cfg(feature = "remote-desktop")]
@@ -83,7 +109,9 @@ fn resolve_path(argument: &str) -> String {
         .iter()
         .find(|(name, _)| *name == argument)
         .map(|(_, path)| path.to_string())
-        .unwrap_or_else(|| panic!("route path `{argument}` is not a literal; add its constant to resolve_path"))
+        .unwrap_or_else(|| {
+            panic!("route path `{argument}` is not a literal; add its constant to resolve_path")
+        })
 }
 
 /// Every `(METHOD, path)` a `.route(path, method_router)` call in `source` mounts.
@@ -95,14 +123,18 @@ fn mounted_routes(source: &str) -> RouteSet {
             continue;
         }
         let arguments = without_line_comments(call_arguments(source, start + ".route".len()));
-        let (path, method_router) = arguments.split_once(',').expect("route takes two arguments");
+        let (path, method_router) = arguments
+            .split_once(',')
+            .expect("route takes two arguments");
         let path = resolve_path(path.trim());
         let bytes = method_router.as_bytes();
         let mut methods = 0;
-        for method in ["get", "post", "put", "delete", "patch", "head", "options", "any"] {
+        for method in [
+            "get", "post", "put", "delete", "patch", "head", "options", "any",
+        ] {
             for (at, _) in method_router.match_indices(&format!("{method}(")) {
-                let preceded_by_ident = at > 0
-                    && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+                let preceded_by_ident =
+                    at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
                 if !preceded_by_ident {
                     routes.insert((method.to_ascii_uppercase(), path.clone()));
                     methods += 1;
@@ -124,7 +156,10 @@ fn catalog_routes() -> RouteSet {
 fn router_and_catalog_mount_the_same_routes() {
     let body = create_remote_router_body();
     for unsupported in [".nest(", ".nest_service(", ".route_service("] {
-        assert!(!body.contains(unsupported), "{unsupported} is not read by this test; catalog it");
+        assert!(
+            !body.contains(unsupported),
+            "{unsupported} is not read by this test; catalog it"
+        );
     }
     let merged: Vec<&str> = body
         .match_indices(".merge(")
@@ -133,7 +168,10 @@ fn router_and_catalog_mount_the_same_routes() {
             callee[..callee.find('(').unwrap()].trim()
         })
         .collect();
-    assert_eq!(merged, MERGED_ROUTERS, "a merged router changed; read its routes here");
+    assert_eq!(
+        merged, MERGED_ROUTERS,
+        "a merged router changed; read its routes here"
+    );
 
     let mut mounted = mounted_routes(body);
     mounted.extend(mounted_routes(WEB_LOGIN_RS));
@@ -142,7 +180,11 @@ fn router_and_catalog_mount_the_same_routes() {
     mounted.extend(mounted_routes(REMOTE_DESKTOP_RS));
 
     let catalog = catalog_routes();
-    assert_eq!(catalog.len(), routes().count(), "the catalog lists a route twice");
+    assert_eq!(
+        catalog.len(),
+        routes().count(),
+        "the catalog lists a route twice"
+    );
     let uncatalogued: Vec<_> = mounted.difference(&catalog).collect();
     let unmounted: Vec<_> = catalog.difference(&mounted).collect();
     assert!(
@@ -211,9 +253,15 @@ async fn self_description_endpoints_answer_without_credentials() {
         .await
         .unwrap();
     assert_eq!(help.status(), reqwest::StatusCode::OK);
-    assert_eq!(help.headers()[reqwest::header::CONTENT_TYPE], "application/json");
+    assert_eq!(
+        help.headers()[reqwest::header::CONTENT_TYPE],
+        "application/json"
+    );
     let body = help.text().await.unwrap();
-    assert!(!body.contains(marker), "/api/help must not echo the request");
+    assert!(
+        !body.contains(marker),
+        "/api/help must not echo the request"
+    );
     let document: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(document["version"], GATEWAY_API_VERSION);
     let listed = document["routes"].as_array().unwrap();
@@ -223,7 +271,9 @@ async fn self_description_endpoints_answer_without_credentials() {
             assert!(route[field].is_string(), "{field} missing in {route}");
         }
     }
-    assert!(listed.iter().any(|route| route["path"] == API_HELP_PATH && route["auth"] == "none"));
+    assert!(listed
+        .iter()
+        .any(|route| route["path"] == API_HELP_PATH && route["auth"] == "none"));
 
     let post = http
         .post(format!("http://{addr}{API_HELP_PATH}"))

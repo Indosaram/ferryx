@@ -35,7 +35,14 @@ pub(crate) async fn open_lane(
     done: &str,
     thread: Option<&str>,
 ) -> Result<String> {
-    let request = LaneRequest { key_base, title, brief, cwd, done, thread };
+    let request = LaneRequest {
+        key_base,
+        title,
+        brief,
+        cwd,
+        done,
+        thread,
+    };
     open_lane_with_policy(pool, request, false).await
 }
 
@@ -53,11 +60,24 @@ pub(crate) async fn open_lane_with_policy(
     request: LaneRequest<'_>,
     cron_remediation: bool,
 ) -> Result<String> {
-    let LaneRequest { key_base, title, brief, cwd, done, thread } = request;
+    let LaneRequest {
+        key_base,
+        title,
+        brief,
+        cwd,
+        done,
+        thread,
+    } = request;
     let parsed = crate::lanes::signals::parse_signals(done)
         .map_err(|error| crate::error::HubError::message(error.to_string()))?;
-    if !cron_remediation && parsed.iter().all(|signal| matches!(signal, crate::lanes::signals::DoneSignal::File { .. })) {
-        return Err(crate::error::HubError::message("needs a verifiable done check"));
+    if !cron_remediation
+        && parsed
+            .iter()
+            .all(|signal| matches!(signal, crate::lanes::signals::DoneSignal::File { .. }))
+    {
+        return Err(crate::error::HubError::message(
+            "needs a verifiable done check",
+        ));
     }
     // Every check is admitted on its own: a worker-creatable marker next to a real command is
     // still a check the worker can satisfy itself.
@@ -72,8 +92,13 @@ pub(crate) async fn open_lane_with_policy(
         }
     }
     let brief_text = brief.trim();
-    if brief_text.is_empty() || !brief_text.to_ascii_lowercase().contains("source:") || !brief_text.to_ascii_lowercase().contains("owner request:") {
-        return Err(crate::error::HubError::message("brief must contain the owner's original request and source message reference"));
+    if brief_text.is_empty()
+        || !brief_text.to_ascii_lowercase().contains("source:")
+        || !brief_text.to_ascii_lowercase().contains("owner request:")
+    {
+        return Err(crate::error::HubError::message(
+            "brief must contain the owner's original request and source message reference",
+        ));
     }
     let thread = thread
         .filter(|value| crate::lanes::threads::parse_ref(value).is_some())
@@ -81,9 +106,16 @@ pub(crate) async fn open_lane_with_policy(
     for signal in &parsed {
         if !cron_remediation {
             if let crate::lanes::signals::DoneSignal::Command { .. } = signal {
-                let results = crate::lanes::signals::check_signals(std::slice::from_ref(signal), std::path::Path::new(cwd)).await;
+                let results = crate::lanes::signals::check_signals(
+                    std::slice::from_ref(signal),
+                    std::path::Path::new(cwd),
+                )
+                .await;
                 if results.first().is_some_and(|result| result.passed) {
-                    return Err(crate::error::HubError::message(format!("command done check already passes at open: {}", results[0].detail)));
+                    return Err(crate::error::HubError::message(format!(
+                        "command done check already passes at open: {}",
+                        results[0].detail
+                    )));
                 }
             }
         }
@@ -140,22 +172,38 @@ pub async fn migrate_legacy_file_only_lanes(pool: &SqlitePool) -> Result<u64> {
     for (key, status, lead, stored) in lanes {
         let parsed = serde_json::from_str::<Vec<crate::lanes::signals::DoneSignal>>(&stored)
             .or_else(|_| crate::lanes::signals::parse_signals(&stored));
-        if !parsed.is_ok_and(|signals| !signals.is_empty() && signals.iter().all(|signal| matches!(signal, crate::lanes::signals::DoneSignal::File { .. }))) {
+        if !parsed.is_ok_and(|signals| {
+            !signals.is_empty()
+                && signals
+                    .iter()
+                    .all(|signal| matches!(signal, crate::lanes::signals::DoneSignal::File { .. }))
+        }) {
             continue;
         }
         let transitioned = if status == "blocked" {
             true
         } else {
             crate::lanes::state::transition_unless_supervised(
-                pool, &key, crate::lanes::state::LaneStatus::Blocked,
+                pool,
+                &key,
+                crate::lanes::state::LaneStatus::Blocked,
                 Some("needs a verifiable done check"),
-            ).await.map_err(|error| crate::error::HubError::message(error.to_string()))?
+            )
+            .await
+            .map_err(|error| crate::error::HubError::message(error.to_string()))?
         };
         if transitioned {
             let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM lane_events WHERE lane_key = ? AND kind = 'legacy_file_only_done_check')")
                 .bind(&key).fetch_one(pool).await?;
             if !exists {
-                crate::lanes::dispatch::enqueue(pool, &key, &lead, "legacy_file_only_done_check", "Lane blocked: needs a verifiable done check").await?;
+                crate::lanes::dispatch::enqueue(
+                    pool,
+                    &key,
+                    &lead,
+                    "legacy_file_only_done_check",
+                    "Lane blocked: needs a verifiable done check",
+                )
+                .await?;
             }
             blocked += 1;
         }
@@ -225,9 +273,9 @@ pub(crate) async fn apply_lane_action(
         Ok(true) => {}
         Ok(false) => {
             return Err(format!(
-                "{}: lane {lane_key} belongs to a supervisor goal; act on it through the supervisor",
-                crate::supervisor::SUPERVISOR_OWNED
-            ))
+            "{}: lane {lane_key} belongs to a supervisor goal; act on it through the supervisor",
+            crate::supervisor::SUPERVISOR_OWNED
+        ))
         }
         Err(error) => return Err(error.to_string()),
     }
@@ -235,7 +283,8 @@ pub(crate) async fn apply_lane_action(
     if action == "reopen" {
         let now = chrono::Utc::now().timestamp_millis();
         let ceilings = crate::lanes::oversight::Ceilings::default();
-        if let Err(error) = crate::lanes::oversight::start_run(pool, lane_key, ceilings, now).await {
+        if let Err(error) = crate::lanes::oversight::start_run(pool, lane_key, ceilings, now).await
+        {
             return Err(error.to_string());
         }
     }

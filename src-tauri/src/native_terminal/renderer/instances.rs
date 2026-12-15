@@ -242,7 +242,12 @@ pub fn build_row_instances(
             fg_color = config.theme.cursor_accent;
         }
 
-        push_bg_rect(&mut bg_instances, [px_x, px_y, cell_w, cell_h], bg_color, merge_bg);
+        push_bg_rect(
+            &mut bg_instances,
+            [px_x, px_y, cell_w, cell_h],
+            bg_color,
+            merge_bg,
+        );
 
         if is_cursor {
             append_cursor_decorations(
@@ -687,8 +692,8 @@ mod tests {
         let c_red = [1.0, 0.0, 0.0, 1.0];
         let c_blue = [0.0, 0.0, 1.0, 1.0];
         let colors = [
-            c_default, c_default, c_default, c_red, c_red, c_blue, c_default, c_default,
-            c_default, c_default,
+            c_default, c_default, c_default, c_red, c_red, c_blue, c_default, c_default, c_default,
+            c_default,
         ];
         let (cell_w, cell_h, row_y) = (10.0f32, 20.0f32, 40.0f32);
 

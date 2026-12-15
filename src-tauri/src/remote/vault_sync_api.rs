@@ -164,9 +164,7 @@ pub async fn sync_apply(
         Ok(batch) => batch,
         Err(DecodeError::PayloadTooLarge) => {
             return sync_failure(
-                OwnerError::Broker(VaultBrokerError::DeviceSync(
-                    DeviceSyncError::BatchTooLarge,
-                )),
+                OwnerError::Broker(VaultBrokerError::DeviceSync(DeviceSyncError::BatchTooLarge)),
                 &id,
             )
         }
@@ -241,13 +239,11 @@ async fn owner_call(
 /// Maps an owner failure onto the machine error envelope, keeping the stable wire code.
 fn sync_failure(error: OwnerError, request_id: &str) -> Response {
     let (code, status, retryable): (String, axum::http::StatusCode, bool) = match &error {
-        OwnerError::Broker(VaultBrokerError::DeviceSync(device)) => {
-            (
-                device.code().to_owned(),
-                axum::http::StatusCode::BAD_REQUEST,
-                false,
-            )
-        }
+        OwnerError::Broker(VaultBrokerError::DeviceSync(device)) => (
+            device.code().to_owned(),
+            axum::http::StatusCode::BAD_REQUEST,
+            false,
+        ),
         OwnerError::Broker(VaultBrokerError::Busy) => (
             VaultBrokerError::Busy.code().to_owned(),
             axum::http::StatusCode::CONFLICT,
@@ -298,10 +294,8 @@ async fn sas_matches(
         .ok_or(OwnerError::Broker(VaultBrokerError::DeviceSync(
             DeviceSyncError::NoPendingJoin,
         )))?;
-    let expected =
-        pending_sas(entries, device_id).map_err(|error| {
-            OwnerError::Broker(VaultBrokerError::DeviceSync(error))
-        })?;
+    let expected = pending_sas(entries, device_id)
+        .map_err(|error| OwnerError::Broker(VaultBrokerError::DeviceSync(error)))?;
     Ok(normalize_sas(expected) == normalize_sas(confirmed))
 }
 
@@ -317,12 +311,7 @@ fn pending_sas<'a>(
 ) -> Result<&'a str, DeviceSyncError> {
     let entry = entries
         .iter()
-        .find(|entry| {
-            entry
-                .get("deviceId")
-                .and_then(serde_json::Value::as_str)
-                == Some(device_id)
-        })
+        .find(|entry| entry.get("deviceId").and_then(serde_json::Value::as_str) == Some(device_id))
         .ok_or(DeviceSyncError::NoPendingJoin)?;
     entry
         .get("sasCode")
@@ -370,4 +359,3 @@ mod tests {
         );
     }
 }
-

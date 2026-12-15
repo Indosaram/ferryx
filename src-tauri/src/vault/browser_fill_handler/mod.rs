@@ -54,7 +54,10 @@ impl<R: Runtime> FerryxBrowserFillHandler<R> {
         Ok(origin.as_str().to_owned())
     }
 
-    async fn execute_fill_inner(&self, request: BrowserFillRequest) -> Result<BrowserFillOutcome, BrokerError> {
+    async fn execute_fill_inner(
+        &self,
+        request: BrowserFillRequest,
+    ) -> Result<BrowserFillOutcome, BrokerError> {
         let tab = request.tab.clone();
         let origin = request.origin.clone();
         let item_id = request.item_id.to_string();
@@ -97,7 +100,10 @@ impl<R: Runtime> FerryxBrowserFillHandler<R> {
         .map_err(|_| fill_failure("browser fill timed out"))?
         .map_err(|_| BrokerError::Denied)?;
 
-        let current = self.manager.get_state(&tab).map_err(|_| BrokerError::Denied)?;
+        let current = self
+            .manager
+            .get_state(&tab)
+            .map_err(|_| BrokerError::Denied)?;
         if current.generation != state.generation
             || origin_of_page(&current.url).ok().as_ref() != Some(&current_origin)
             || eval_blocks_vault_for_origin(&origin)
@@ -117,9 +123,11 @@ impl<R: Runtime> BrowserFillHandler for FerryxBrowserFillHandler<R> {
     fn resolve_tab_origin<'a>(&'a self, tab: &'a str) -> BrowserFillFuture<'a, String> {
         let tab = tab.to_owned();
         Box::pin(async move {
-            tokio::time::timeout(RESOLVE_TIMEOUT, async { self.resolve_tab_origin_sync(&tab) })
-                .await
-                .map_err(|_| fill_failure("browser tab origin lookup timed out"))?
+            tokio::time::timeout(RESOLVE_TIMEOUT, async {
+                self.resolve_tab_origin_sync(&tab)
+            })
+            .await
+            .map_err(|_| fill_failure("browser tab origin lookup timed out"))?
         })
     }
 
@@ -155,7 +163,9 @@ async fn dispatch_fill_script<R: Runtime>(
     browser_id: &str,
     script: Zeroizing<String>,
 ) -> Result<(), BrokerError> {
-    let state = manager.get_state(browser_id).map_err(|_| BrokerError::Denied)?;
+    let state = manager
+        .get_state(browser_id)
+        .map_err(|_| BrokerError::Denied)?;
     match state.engine {
         BrowserEngine::Chromium => {
             crate::ipc::browser_vault::fill_chromium(browser_id, script.to_string())

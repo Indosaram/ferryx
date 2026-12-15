@@ -32,8 +32,8 @@ use super::dispatcher::{OWNER_APPROVAL_REQUIRED, TURN_LIMIT};
 use super::{
     admit_request_bound, goal_of, identity_of, replayed_admission, AdmissionReceipt, AdmitRequest,
     AdmitTerms, BoundSession, ChannelProvider, ExecutionKind, ExecutionTarget, LegacyGoalRead,
-    RunState, SupervisorError, SupervisorIdentity, SupervisorRuntime, ADOPT_MESSAGE_PREFIX, ADOPT_SESSION_PREFIX,
-    DEFAULT_TURN_LIMIT, LANE_KEY_PREFIX,
+    RunState, SupervisorError, SupervisorIdentity, SupervisorRuntime, ADOPT_MESSAGE_PREFIX,
+    ADOPT_SESSION_PREFIX, DEFAULT_TURN_LIMIT, LANE_KEY_PREFIX,
 };
 use crate::goals::contract::{contract_of, RequirementSpec};
 use crate::goals::types::{GoalError, GoalMode};
@@ -293,7 +293,10 @@ struct Scope {
 
 enum Resolved {
     Scope(Scope),
-    NeedsChoice { missing: &'static str, detail: String },
+    NeedsChoice {
+        missing: &'static str,
+        detail: String,
+    },
 }
 
 fn needs_choice(missing: &'static str, detail: String) -> Result<Resolved, AdmissionError> {
@@ -365,9 +368,8 @@ pub fn is_ordinary_question(body: &str) -> bool {
         return false;
     }
     const INTERROGATIVES: [&str; 22] = [
-        "what", "what's", "whats", "how", "how's", "why", "who", "whose", "whom", "when",
-        "where", "which", "is", "are", "was", "were", "do", "does", "did", "should", "has",
-        "have",
+        "what", "what's", "whats", "how", "how's", "why", "who", "whose", "whom", "when", "where",
+        "which", "is", "are", "was", "were", "do", "does", "did", "should", "has", "have",
     ];
     let first = lower.split_whitespace().next().unwrap_or("");
     INTERROGATIVES.contains(&first)
@@ -461,7 +463,10 @@ async fn submit_scoped(
             ),
         });
     }
-    admit_scoped(pool, rt, &identity, actor, &source, work, owner_hold, None, None).await
+    admit_scoped(
+        pool, rt, &identity, actor, &source, work, owner_hold, None, None,
+    )
+    .await
 }
 
 /// The newest goal of the actor's thread binding that is not `completed` or `cancelled`: one
@@ -512,7 +517,18 @@ pub async fn submit_hub_work(
         message_id: actor.source_message_id.clone(),
         body: &actor.source_body,
     };
-    admit_scoped(pool, rt, &identity, actor, &source, work, owner_hold, None, Some(goal_id)).await
+    admit_scoped(
+        pool,
+        rt,
+        &identity,
+        actor,
+        &source,
+        work,
+        owner_hold,
+        None,
+        Some(goal_id),
+    )
+    .await
 }
 
 /// Explicitly adopts one legacy lane as a new supervisor goal. The legacy lane itself is left
@@ -546,7 +562,8 @@ pub async fn adopt_work(
     let lane_key = adopt.lane_key.as_str();
     if actor.choices.session_id.is_some() {
         return Err(SupervisorError::Invalid(
-            "an adoption continues in its legacy lane; a pane choice is only for a new submission".into(),
+            "an adoption continues in its legacy lane; a pane choice is only for a new submission"
+                .into(),
         )
         .into());
     }
@@ -704,11 +721,16 @@ pub(crate) fn legacy_done_requirements(
         .iter()
         .enumerate()
         .map(|(index, signal)| {
-            crate::lanes::checks::admit_check(signal)
-                .map_err(|reason| refuse(format!("has a done check Ferryx cannot run: {reason}")))?;
+            crate::lanes::checks::admit_check(signal).map_err(|reason| {
+                refuse(format!("has a done check Ferryx cannot run: {reason}"))
+            })?;
             Ok(RequirementSpec {
                 id: format!("legacy-done-{}", index + 1),
-                text: format!("Done check {} of {count} of legacy lane {lane_key} ({}) passes", index + 1, title.trim()),
+                text: format!(
+                    "Done check {} of {count} of legacy lane {lane_key} ({}) passes",
+                    index + 1,
+                    title.trim()
+                ),
                 verifier: crate::lanes::checks::canonical(signal),
             })
         })
@@ -894,10 +916,9 @@ async fn admit_scoped(
             session_id: session_id.clone(),
         }),
         (Some(_), None) => {
-            return Err(SupervisorError::Invalid(
-                "a pane choice needs the host it lives on".into(),
+            return Err(
+                SupervisorError::Invalid("a pane choice needs the host it lives on".into()).into(),
             )
-            .into())
         }
     };
     let mode = if holds.is_empty() {
@@ -1035,8 +1056,7 @@ async fn admitted(
             .await?;
     let mode = mode.parse::<GoalMode>()?;
     let turn_limit = u32::try_from(turn_limit).unwrap_or(0);
-    let turns_remaining =
-        turn_limit.saturating_sub(u32::try_from(turns_used).unwrap_or(u32::MAX));
+    let turns_remaining = turn_limit.saturating_sub(u32::try_from(turns_used).unwrap_or(u32::MAX));
     let acknowledgment = match goal.run_state {
         RunState::AwaitingOwner => format!(
             "Goal {} is registered (lane {}, revision {}) and waits for your decision: {}. Nothing has been sent to a worker.",
@@ -1189,7 +1209,10 @@ async fn resolve_scope(
             _ => {
                 return needs_choice(
                     "host",
-                    format!("project {project_id} lives on {} hosts; pick one", hosts.len()),
+                    format!(
+                        "project {project_id} lives on {} hosts; pick one",
+                        hosts.len()
+                    ),
                 )
             }
         },
@@ -1319,7 +1342,11 @@ fn worker_instruction(
     original_body: Option<&str>,
     scope: &Scope,
 ) -> String {
-    let allowed: Vec<&str> = scope.grant.iter().map(|operation| operation.as_str()).collect();
+    let allowed: Vec<&str> = scope
+        .grant
+        .iter()
+        .map(|operation| operation.as_str())
+        .collect();
     let withheld: Vec<&str> = OperationClass::ALL
         .iter()
         .filter(|operation| !scope.grant.contains(operation))

@@ -22,7 +22,9 @@ async fn git_output(cwd: &std::path::Path, args: &[&str]) -> Result<std::process
     // Every inherited or hub-file `GIT_*` variable goes: git reads dozens of them to relocate
     // the repository, index, objects or config, and a lane's checks must read the lane's own.
     let inherited = std::env::vars().map(|(name, _)| name);
-    let from_hub_file = crate::hub_env::child_env().into_iter().map(|(name, _)| name);
+    let from_hub_file = crate::hub_env::child_env()
+        .into_iter()
+        .map(|(name, _)| name);
     for name in inherited.chain(from_hub_file) {
         if name.starts_with("GIT_") {
             command.env_remove(name);
@@ -149,7 +151,10 @@ pub(crate) async fn worktree_reasons(
         {
             Ok(status) => status,
             Err(error) => {
-                reasons.push(format!("git state unreadable for {}: {error}", path.display()));
+                reasons.push(format!(
+                    "git state unreadable for {}: {error}",
+                    path.display()
+                ));
                 continue;
             }
         };
@@ -159,7 +164,10 @@ pub(crate) async fn worktree_reasons(
         let head = match git_output(&path, &["rev-parse", "--verify", "-q", "HEAD"]).await {
             Ok(head) => head,
             Err(error) => {
-                reasons.push(format!("git state unreadable for {}: {error}", path.display()));
+                reasons.push(format!(
+                    "git state unreadable for {}: {error}",
+                    path.display()
+                ));
                 continue;
             }
         };
@@ -174,17 +182,21 @@ pub(crate) async fn worktree_reasons(
             ));
             continue;
         }
-        let count_text =
-            match git_text(&path, &["rev-list", "--count", "HEAD", "--not", "--remotes"]).await {
-                Ok(count) => count,
-                Err(error) => {
-                    reasons.push(format!(
-                        "git state unreadable for {}: {error}",
-                        path.display()
-                    ));
-                    continue;
-                }
-            };
+        let count_text = match git_text(
+            &path,
+            &["rev-list", "--count", "HEAD", "--not", "--remotes"],
+        )
+        .await
+        {
+            Ok(count) => count,
+            Err(error) => {
+                reasons.push(format!(
+                    "git state unreadable for {}: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
         let Ok(count) = count_text.trim().parse::<u64>() else {
             reasons.push(format!(
                 "git state unreadable for {}: rev-list count {count_text:?}",
@@ -221,7 +233,11 @@ pub(crate) async fn remote_worktree_reasons(host: &str, cwd: &str) -> Vec<String
                 .map_err(|refusal| refusal.to_string())
         }
     };
-    let unreadable = |error: String| vec![format!("git state unreadable for {cwd} on host {host}: {error}")];
+    let unreadable = |error: String| {
+        vec![format!(
+            "git state unreadable for {cwd} on host {host}: {error}"
+        )]
+    };
     let status = match git(&["status", "--porcelain", "--untracked-files=no"]).await {
         Ok(run) if run.exit_code == Some(0) => run.stdout,
         Ok(run) => return unreadable(format!("git status exit {:?}", run.exit_code)),
@@ -235,7 +251,13 @@ pub(crate) async fn remote_worktree_reasons(host: &str, cwd: &str) -> Vec<String
         // No commit yet: nothing to push.
         Ok(run) if run.exit_code == Some(1) => return reasons,
         Ok(run) if run.exit_code == Some(0) => {}
-        Ok(run) => return [reasons, unreadable(format!("git rev-parse exit {:?}", run.exit_code))].concat(),
+        Ok(run) => {
+            return [
+                reasons,
+                unreadable(format!("git rev-parse exit {:?}", run.exit_code)),
+            ]
+            .concat()
+        }
         Err(error) => return [reasons, unreadable(error)].concat(),
     }
     match git(&["rev-list", "--count", "HEAD", "--not", "--remotes"]).await {
@@ -265,10 +287,19 @@ mod remote_tests {
         host.answer("git status --porcelain --untracked-files=no", 0, "");
         host.answer("git rev-parse --verify -q HEAD", 0, "abc\n");
         host.answer("git rev-list --count HEAD --not --remotes", 0, "0\n");
-        assert!(scoped(host.clone(), remote_worktree_reasons("far", TREE)).await.is_empty());
-        assert!(host.calls().iter().all(|call| call.starts_with(&format!("run far {TREE} git "))));
+        assert!(scoped(host.clone(), remote_worktree_reasons("far", TREE))
+            .await
+            .is_empty());
+        assert!(host
+            .calls()
+            .iter()
+            .all(|call| call.starts_with(&format!("run far {TREE} git "))));
 
-        host.answer("git status --porcelain --untracked-files=no", 0, " M src/lib.rs\n");
+        host.answer(
+            "git status --porcelain --untracked-files=no",
+            0,
+            " M src/lib.rs\n",
+        );
         host.answer("git rev-list --count HEAD --not --remotes", 0, "2\n");
         let reasons = scoped(host.clone(), remote_worktree_reasons("far", TREE)).await;
         assert_eq!(
@@ -282,7 +313,10 @@ mod remote_tests {
         // An offline host, or a hub with no transport, is never a clean tree.
         host.set_offline("far", Some("relay down"));
         let offline = scoped(host, remote_worktree_reasons("far", TREE)).await;
-        assert!(offline[0].starts_with("git state unreadable"), "{offline:?}");
+        assert!(
+            offline[0].starts_with("git state unreadable"),
+            "{offline:?}"
+        );
         assert!(remote_worktree_reasons("far", TREE).await[0].starts_with("git state unreadable"));
     }
 }

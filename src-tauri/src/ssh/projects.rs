@@ -194,9 +194,8 @@ fn memoized_read<T: Clone + Default>(
         guard.remove(path);
     }
     match parsed {
-        Ok(ref file) => extract(file).ok_or_else(|| {
-            IpcError::new(IpcErrorCode::ParseError, "Unexpected cached file type")
-        }),
+        Ok(ref file) => extract(file)
+            .ok_or_else(|| IpcError::new(IpcErrorCode::ParseError, "Unexpected cached file type")),
         Err(e) => Err(e),
     }
 }
@@ -301,18 +300,17 @@ fn validate_project(project: &RemoteProject, workspace_id: &str) -> Result<(), I
         .validate_path(&project.repo_root)
 }
 
-pub fn list_enabled_with_hosts(host_store: &Path) -> Result<Vec<(RemoteProject, SshHost)>, IpcError> {
+pub fn list_enabled_with_hosts(
+    host_store: &Path,
+) -> Result<Vec<(RemoteProject, SshHost)>, IpcError> {
     let projects = read_projects(host_store)?;
     let Some((id, project)) = projects.first_key_value() else {
         return Ok(Vec::new());
     };
     validate_project(project, id)?;
-    let store = memoized_read(
-        host_store,
-        MemoKind::Hosts,
-        CachedFile::as_hosts,
-        |bytes| parse_host_store(bytes).map(CachedFile::Hosts),
-    )?;
+    let store = memoized_read(host_store, MemoKind::Hosts, CachedFile::as_hosts, |bytes| {
+        parse_host_store(bytes).map(CachedFile::Hosts)
+    })?;
     let mut hosts = HashMap::with_capacity(store.hosts.len());
     for host in &store.hosts {
         hosts.entry(host.id.as_str()).or_insert(host);
@@ -453,34 +451,55 @@ mod memo_tests {
         let mut disabled = host.clone();
         disabled.id = "disabled".into();
         disabled.disabled = Some(true);
-        std::fs::write(&host_store, serde_json::to_vec(&SshHostStore {
-            hosts: vec![host.clone(), disabled],
-            tombstones: vec![],
-        }).unwrap()).unwrap();
-        let projects: BTreeMap<_, _> = [host.id.as_str(), "disabled", "missing"].into_iter().map(|id| {
-            let project = RemoteProject {
-                workspace_id: identity(id, "/repo"),
-                host_id: id.into(),
-                repo_root: "/repo".into(),
-                git_root: None,
-                git_remote: None,
-                git_branch: None,
-                git_head: None,
-                platform: None,
-            };
-            (project.workspace_id.clone(), project)
-        }).collect();
-        std::fs::write(store_path(&host_store), serde_json::to_vec(&projects).unwrap()).unwrap();
-        let expected: Vec<_> = projects.keys().filter_map(|id| match resolve(&host_store, id) {
-            Ok((project, host)) => Some((project, host.id)),
-            Err(error) if error.code == IpcErrorCode::WorkspaceNotFound => None,
-            Err(error) => panic!("unexpected resolution error: {error:?}"),
-        }).collect();
+        std::fs::write(
+            &host_store,
+            serde_json::to_vec(&SshHostStore {
+                hosts: vec![host.clone(), disabled],
+                tombstones: vec![],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let projects: BTreeMap<_, _> = [host.id.as_str(), "disabled", "missing"]
+            .into_iter()
+            .map(|id| {
+                let project = RemoteProject {
+                    workspace_id: identity(id, "/repo"),
+                    host_id: id.into(),
+                    repo_root: "/repo".into(),
+                    git_root: None,
+                    git_remote: None,
+                    git_branch: None,
+                    git_head: None,
+                    platform: None,
+                };
+                (project.workspace_id.clone(), project)
+            })
+            .collect();
+        std::fs::write(
+            store_path(&host_store),
+            serde_json::to_vec(&projects).unwrap(),
+        )
+        .unwrap();
+        let expected: Vec<_> = projects
+            .keys()
+            .filter_map(|id| match resolve(&host_store, id) {
+                Ok((project, host)) => Some((project, host.id)),
+                Err(error) if error.code == IpcErrorCode::WorkspaceNotFound => None,
+                Err(error) => panic!("unexpected resolution error: {error:?}"),
+            })
+            .collect();
 
         let actual = list_enabled_with_hosts(&host_store).unwrap();
 
         assert_eq!(actual.len(), 1);
-        assert_eq!(actual.into_iter().map(|(project, host)| (project, host.id)).collect::<Vec<_>>(), expected);
+        assert_eq!(
+            actual
+                .into_iter()
+                .map(|(project, host)| (project, host.id))
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]
@@ -498,7 +517,11 @@ mod memo_tests {
             platform: None,
         };
         let projects = BTreeMap::from([("corrupt-key", project)]);
-        std::fs::write(store_path(&host_store), serde_json::to_vec(&projects).unwrap()).unwrap();
+        std::fs::write(
+            store_path(&host_store),
+            serde_json::to_vec(&projects).unwrap(),
+        )
+        .unwrap();
         let expected = resolve(&host_store, "corrupt-key").unwrap_err();
 
         let actual = list_enabled_with_hosts(&host_store).unwrap_err();
@@ -524,7 +547,11 @@ mod memo_tests {
         let mut projects = BTreeMap::new();
         projects.insert(proj.workspace_id.clone(), proj.clone());
         let projects_path = store_path(&host_store);
-        std::fs::write(&projects_path, serde_json::to_vec_pretty(&projects).unwrap()).unwrap();
+        std::fs::write(
+            &projects_path,
+            serde_json::to_vec_pretty(&projects).unwrap(),
+        )
+        .unwrap();
 
         PROJECTS_PARSE_COUNT.store(0, Ordering::SeqCst);
         let (p1, h1) = resolve(&host_store, &proj.workspace_id).expect("first resolve succeeds");
@@ -553,7 +580,11 @@ mod memo_tests {
         let mut projects = BTreeMap::new();
         projects.insert(proj.workspace_id.clone(), proj.clone());
         let projects_path = store_path(&host_store);
-        std::fs::write(&projects_path, serde_json::to_vec_pretty(&projects).unwrap()).unwrap();
+        std::fs::write(
+            &projects_path,
+            serde_json::to_vec_pretty(&projects).unwrap(),
+        )
+        .unwrap();
 
         PROJECTS_PARSE_COUNT.store(0, Ordering::SeqCst);
         let (initial, _) = resolve(&host_store, &proj.workspace_id).expect("initial resolve");
@@ -646,7 +677,8 @@ mod memo_tests {
         );
 
         // enabled_host must observe the new content (host is now disabled)
-        let error = enabled_host(&host_store, &host.id).expect_err("disabled host must be rejected");
+        let error =
+            enabled_host(&host_store, &host.id).expect_err("disabled host must be rejected");
         assert_eq!(error.code, IpcErrorCode::WorkspaceNotFound);
         assert_eq!(
             error
@@ -676,7 +708,11 @@ mod memo_tests {
         let mut projects = BTreeMap::new();
         projects.insert(proj.workspace_id.clone(), proj.clone());
         let projects_path = store_path(&host_store);
-        std::fs::write(&projects_path, serde_json::to_vec_pretty(&projects).unwrap()).unwrap();
+        std::fs::write(
+            &projects_path,
+            serde_json::to_vec_pretty(&projects).unwrap(),
+        )
+        .unwrap();
 
         // Populate both caches
         let _ = enabled_host(&host_store, &host.id).expect("host read");
@@ -724,7 +760,11 @@ mod memo_tests {
                 platform: None,
             },
         );
-        std::fs::write(&projects_path, serde_json::to_vec_pretty(&projects).unwrap()).unwrap();
+        std::fs::write(
+            &projects_path,
+            serde_json::to_vec_pretty(&projects).unwrap(),
+        )
+        .unwrap();
 
         // Simulate a reader whose read was in flight when an invalidation occurred:
         // Pass a parse closure that triggers an invalidation mid-flight.

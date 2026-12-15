@@ -1,9 +1,9 @@
 use bytes::Bytes;
-use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
 use ferryx_ptykeeper::rawlog::{
     heap_capacity_for_payload, RawLog, RawLogError, RecordMeta, Records, SeqGap,
 };
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 use thiserror::Error;
@@ -13,10 +13,10 @@ use super::scrollback_budget::{Eviction, ScrollbackBudget};
 use super::PtyError;
 
 const DEFAULT_BUFFER_CAPACITY: usize = 512 * 1024; // 512 KiB
-// Sequence-channel lag/backlog bound: 64 chunks x 64 KiB = ~4 MiB worst-case backlog vs
-// the 512 KiB ring = 8 chunks, still 8x headroom over ring coverage. A smaller bound only
-// increases Lagged frequency, which ReplayGap recovery already handles by resyncing via
-// snapshot_after. This is the only output broadcast: every subscriber gets sequenced chunks.
+                                                   // Sequence-channel lag/backlog bound: 64 chunks x 64 KiB = ~4 MiB worst-case backlog vs
+                                                   // the 512 KiB ring = 8 chunks, still 8x headroom over ring coverage. A smaller bound only
+                                                   // increases Lagged frequency, which ReplayGap recovery already handles by resyncing via
+                                                   // snapshot_after. This is the only output broadcast: every subscriber gets sequenced chunks.
 const BROADCAST_CAPACITY: usize = 64;
 const RESIZE_LEDGER_CAPACITY: usize = 4096;
 /// Budget enforcement after a publish runs at most this often while the overshoot it would fix
@@ -290,7 +290,9 @@ impl SessionHubSnapshot {
             return Err(OutputHubSnapshotError::InvalidNextSequence(0));
         }
         if self.gap_floor > self.next_sequence {
-            return Err(OutputHubSnapshotError::ReplayGapExceedsNextSequence(self.gap_floor));
+            return Err(OutputHubSnapshotError::ReplayGapExceedsNextSequence(
+                self.gap_floor,
+            ));
         }
 
         let mut prev_chunk_seq = 0u64;
@@ -432,10 +434,7 @@ impl BoundedBuffer {
         )
     }
 
-    pub fn with_retention(
-        capacity: usize,
-        budget: retained_history::RetentionBudget,
-    ) -> Self {
+    pub fn with_retention(capacity: usize, budget: retained_history::RetentionBudget) -> Self {
         Self {
             capacity,
             log: RawLog::heap(heap_capacity_for_payload(capacity)),
@@ -466,7 +465,8 @@ impl BoundedBuffer {
     fn append(&mut self, meta: RecordMeta, bytes: &[u8]) -> u64 {
         match self.log.append(&meta, bytes) {
             Ok(appended) => {
-                self.current_size = self.current_size - appended.evicted_payload_bytes + bytes.len();
+                self.current_size =
+                    self.current_size - appended.evicted_payload_bytes + bytes.len();
                 self.last_sequence = appended.seq;
             }
             Err(RawLogError::RecordTooLarge { .. }) => {
@@ -539,7 +539,9 @@ impl BoundedBuffer {
     /// Oldest sequence a *full* replay can reconstruct. Retention outlives the recovery ring,
     /// so this is at or before [`Self::start_sequence`].
     pub fn retained_start_sequence(&self) -> Option<u64> {
-        self.retained.start_sequence().or_else(|| self.start_sequence())
+        self.retained
+            .start_sequence()
+            .or_else(|| self.start_sequence())
     }
 
     pub fn retained_text_bytes(&self) -> usize {
@@ -649,7 +651,8 @@ impl BoundedBuffer {
         &self,
         after_sequence: Option<u64>,
     ) -> (Vec<u8>, Option<u64>, Option<u64>, Option<ReplayGap>) {
-        let (history, _, start, end, gap) = self.snapshot_after_ranges_impl(after_sequence, &[], false);
+        let (history, _, start, end, gap) =
+            self.snapshot_after_ranges_impl(after_sequence, &[], false);
         (history, start, end, gap)
     }
 
@@ -663,11 +666,14 @@ impl BoundedBuffer {
         } else {
             self.snapshot_after_ranges(after_sequence, ledger)
         };
-        let segments = ranges.into_iter().map(|r| HistorySegment {
-            cols: r.cols,
-            rows: r.rows,
-            bytes: history[r.start..r.end].to_vec(),
-        }).collect();
+        let segments = ranges
+            .into_iter()
+            .map(|r| HistorySegment {
+                cols: r.cols,
+                rows: r.rows,
+                bytes: history[r.start..r.end].to_vec(),
+            })
+            .collect();
         (history, segments, start, end, gap)
     }
 
@@ -694,7 +700,8 @@ impl BoundedBuffer {
         from_retained: bool,
     ) -> RangedHistory {
         let first = if from_retained {
-            self.retained_start_sequence().map(|sequence| sequence.max(self.gap_floor))
+            self.retained_start_sequence()
+                .map(|sequence| sequence.max(self.gap_floor))
         } else {
             self.start_sequence()
         };
@@ -1041,7 +1048,10 @@ fn spawn_screen_compression(hub: &Arc<RwLock<SessionHub>>) -> Option<tokio::task
     Some(runtime.spawn(drive_screen_compression(Arc::downgrade(hub), activity)))
 }
 
-async fn drive_screen_compression(hub: Weak<RwLock<SessionHub>>, activity: Arc<tokio::sync::Notify>) {
+async fn drive_screen_compression(
+    hub: Weak<RwLock<SessionHub>>,
+    activity: Arc<tokio::sync::Notify>,
+) {
     loop {
         let enabled = super::cached_terminal_preferences().scrollback_compression;
         // The wall clock the mirror's activity marks also use. A sleep may end slightly before
@@ -1051,7 +1061,9 @@ async fn drive_screen_compression(hub: Weak<RwLock<SessionHub>>, activity: Arc<t
         let wakeup = {
             let Some(hub) = hub.upgrade() else { return };
             let hub = hub.read();
-            let Some(screen) = hub.screen.as_ref() else { return };
+            let Some(screen) = hub.screen.as_ref() else {
+                return;
+            };
             let mut screen = screen.lock();
             if let Err(error) = screen.run_due_compression(now, enabled) {
                 tracing::warn!(%error, "screen mirror scrollback compression step failed");
@@ -1382,7 +1394,9 @@ impl TerminalOutputHub {
     ) -> Result<super::admission_store::ReservationOutcome, super::admission_store::AdmissionRefusal>
     {
         if let Some(refusal) = self.admission_refusal() {
-            return Err(super::admission_store::AdmissionRefusal::StoreUnusable(refusal));
+            return Err(super::admission_store::AdmissionRefusal::StoreUnusable(
+                refusal,
+            ));
         }
         let Some(ledger) = self.admission() else {
             self.admit_session(session_id)
@@ -1418,7 +1432,8 @@ impl TerminalOutputHub {
     pub fn note_recovered_sessions(
         &self,
         session_ids: &[String],
-    ) -> Result<super::admission_store::RecoveredAccounting, super::admission_store::StoreError> {
+    ) -> Result<super::admission_store::RecoveredAccounting, super::admission_store::StoreError>
+    {
         let Some(ledger) = self.admission() else {
             let mut counted = 0;
             for session_id in session_ids {
@@ -1441,7 +1456,10 @@ impl TerminalOutputHub {
     /// handover session, or one registered before its spawn gate ran). Accounting must cover it;
     /// the same trims follow because the ceiling changed.
     pub fn track_budget_session(&self, session_id: &str) {
-        if self.with_ledger(|budget| budget.track(session_id)).is_none() {
+        if self
+            .with_ledger(|budget| budget.track(session_id))
+            .is_none()
+        {
             return;
         }
         self.reapply_ceilings();
@@ -1450,7 +1468,10 @@ impl TerminalOutputHub {
 
     /// Drops a session from the budget, which raises every survivor's ceiling again.
     pub fn release_budget_session(&self, session_id: &str) {
-        if self.with_ledger(|budget| budget.release(session_id)).is_none() {
+        if self
+            .with_ledger(|budget| budget.release(session_id))
+            .is_none()
+        {
             return;
         }
         self.reapply_ceilings();
@@ -1478,7 +1499,8 @@ impl TerminalOutputHub {
 
     /// Trims forced so far, the deterministic signal the budget-pressure tests assert on.
     pub fn eviction_count(&self) -> u64 {
-        self.with_ledger(|budget| budget.eviction_count()).unwrap_or(0)
+        self.with_ledger(|budget| budget.eviction_count())
+            .unwrap_or(0)
     }
 
     /// Retained bytes this session holds right now, text plus images plus the unit still being
@@ -1539,8 +1561,8 @@ impl TerminalOutputHub {
     /// cap) -- including while only one session is live; an unbudgeted hub uses the capped
     /// native ceiling directly.
     fn mirror_limit_bytes(&self, ceiling: usize) -> usize {
-        let cap = super::NATIVE_SCROLLBACK_CEILING_BYTES
-            .min(Self::SCREEN_MIRROR_MAX_SCROLLBACK_BYTES);
+        let cap =
+            super::NATIVE_SCROLLBACK_CEILING_BYTES.min(Self::SCREEN_MIRROR_MAX_SCROLLBACK_BYTES);
         if self.with_ledger(|_| ()).is_some() {
             ceiling.min(cap)
         } else {
@@ -1556,7 +1578,10 @@ impl TerminalOutputHub {
         &self,
         ceiling: usize,
     ) -> (retained_history::RetentionBudget, usize) {
-        (self.retention_for(ceiling), self.mirror_limit_bytes(ceiling))
+        (
+            self.retention_for(ceiling),
+            self.mirror_limit_bytes(ceiling),
+        )
     }
 
     /// Records the session's retained history once per published batch and applies the trims the
@@ -1608,13 +1633,10 @@ impl TerminalOutputHub {
             };
             let retained_after = {
                 let mut hub = session_hub.write();
-                let (retention, mirror_limit) =
-                    self.retention_and_mirror_limit(trim.target_bytes);
+                let (retention, mirror_limit) = self.retention_and_mirror_limit(trim.target_bytes);
                 hub.buffer.retained.set_budget(retention);
                 if let Some(screen) = hub.screen.as_ref() {
-                    screen
-                        .lock()
-                        .set_scrollback_limit_bytes(mirror_limit);
+                    screen.lock().set_scrollback_limit_bytes(mirror_limit);
                 }
                 hub.buffer.retained.retained_bytes()
             };
@@ -1706,7 +1728,8 @@ impl TerminalOutputHub {
         session_id: &str,
         update: impl FnOnce(
             &mut super::screen_mirror::ScreenMirror,
-        ) -> Option<(bool, super::program_status_ingest::ProgramStatusChange)>,
+        )
+            -> Option<(bool, super::program_status_ingest::ProgramStatusChange)>,
     ) -> Option<Option<super::program_status::ProgramStatusSummary>> {
         let session_hub = self.sessions.read().get(session_id).cloned()?;
         let (changed, change) = {
@@ -1740,7 +1763,8 @@ impl TerminalOutputHub {
 
     /// The recorded exit code of the session's process, if it ended with a known one.
     pub fn exit_code(&self, session_id: &str) -> Option<i32> {
-        self.exit_status(session_id).and_then(|status| *status.read())
+        self.exit_status(session_id)
+            .and_then(|status| *status.read())
     }
 
     pub(crate) fn exit_status(&self, session_id: &str) -> Option<ExitStatusSlot> {
@@ -1779,7 +1803,9 @@ impl TerminalOutputHub {
         let ceiling = self.session_ceiling_bytes();
         let (retention, mirror_limit) = self.retention_and_mirror_limit(ceiling);
         let hub = SessionHub {
-            exit_status: self.exit_status(session_id).unwrap_or_else(|| self.begin_exit_status(session_id)),
+            exit_status: self
+                .exit_status(session_id)
+                .unwrap_or_else(|| self.begin_exit_status(session_id)),
             machine_senders: Vec::new(),
             // The session's share of the daemon budget, not the hub-wide ring capacity: the
             // ceiling is recomputed on every session add/remove.
@@ -1878,7 +1904,12 @@ impl TerminalOutputHub {
         chunk_bytes: impl Into<Bytes>,
         metrics_read_unix_micros: Option<u64>,
     ) -> Option<(OutputChunk, Vec<Vec<u8>>)> {
-        self.publish_chunk(session_id, chunk_bytes, metrics_read_unix_micros, Some(log_offset))
+        self.publish_chunk(
+            session_id,
+            chunk_bytes,
+            metrics_read_unix_micros,
+            Some(log_offset),
+        )
     }
 
     fn publish_chunk(
@@ -2030,7 +2061,10 @@ impl TerminalOutputHub {
         Some(title)
     }
 
-    pub fn subscribe_grid_updates(&self, session_id: &str) -> Option<broadcast::Receiver<OutputChunk>> {
+    pub fn subscribe_grid_updates(
+        &self,
+        session_id: &str,
+    ) -> Option<broadcast::Receiver<OutputChunk>> {
         let session = self.sessions.read().get(session_id).cloned()?;
         let mut hub = session.write();
         let receiver = hub.sender.subscribe();
@@ -2045,14 +2079,25 @@ impl TerminalOutputHub {
         session_id: &str,
         subscriber: &mut crate::remote::mirror::GridSubscriber,
     ) -> Result<crate::remote::protocol::RemoteGridFrame, String> {
-        let session_hub = self.sessions.read().get(session_id).cloned()
+        let session_hub = self
+            .sessions
+            .read()
+            .get(session_id)
+            .cloned()
             .ok_or_else(|| "Session not found".to_string())?;
         let (frame, history) = {
             let hub = session_hub.read();
-            let mut screen = hub.screen.as_ref().ok_or_else(|| "Screen mirror unavailable".to_string())?.lock();
+            let mut screen = hub
+                .screen
+                .as_ref()
+                .ok_or_else(|| "Screen mirror unavailable".to_string())?
+                .lock();
             let back = subscriber.scrollback();
             if back <= screen.grid_history_rows().map_err(|e| e.to_string())? {
-                (Some(screen.grid_frame(back).map_err(|e| e.to_string())?), None)
+                (
+                    Some(screen.grid_frame(back).map_err(|e| e.to_string())?),
+                    None,
+                )
             } else {
                 drop(screen);
                 let (cols, rows) = hub.initial_size.unwrap_or((80, 24));
@@ -2071,7 +2116,9 @@ impl TerminalOutputHub {
         let ranges = super::remote::clean_replay_history(&mut history, start, ranges, None);
         let mut transient = super::screen_mirror::ScreenMirror::new(cols, rows)
             .ok_or_else(|| "Grid history parser unavailable".to_string())?;
-        transient.set_grid_history_unlimited().map_err(|e| e.to_string())?;
+        transient
+            .set_grid_history_unlimited()
+            .map_err(|e| e.to_string())?;
         if ranges.is_empty() {
             transient.feed_replay(&history);
         } else {
@@ -2082,7 +2129,9 @@ impl TerminalOutputHub {
                 transient.feed_replay(&history[range.start..range.end]);
             }
         }
-        let frame = transient.grid_frame(subscriber.scrollback()).map_err(|e| e.to_string())?;
+        let frame = transient
+            .grid_frame(subscriber.scrollback())
+            .map_err(|e| e.to_string())?;
         Ok(subscriber.frame(frame))
     }
 
@@ -2140,13 +2189,17 @@ impl TerminalOutputHub {
         session_id: &str,
         after_sequence: Option<u64>,
     ) -> Option<SessionAttachment> {
-        let (mut attachment, ranges) = self.subscribe_with_sequence_ranges(session_id, after_sequence)?;
+        let (mut attachment, ranges) =
+            self.subscribe_with_sequence_ranges(session_id, after_sequence)?;
         let ranges = super::remote::clean_replay(&mut attachment, ranges, after_sequence);
-        attachment.snapshot.history_segments = ranges.into_iter().map(|r| HistorySegment {
-            cols: r.cols,
-            rows: r.rows,
-            bytes: attachment.snapshot.history[r.start..r.end].to_vec(),
-        }).collect();
+        attachment.snapshot.history_segments = ranges
+            .into_iter()
+            .map(|r| HistorySegment {
+                cols: r.cols,
+                rows: r.rows,
+                bytes: attachment.snapshot.history[r.start..r.end].to_vec(),
+            })
+            .collect();
         Some(attachment)
     }
 
@@ -2193,10 +2246,13 @@ impl TerminalOutputHub {
             self.remove_ended_session(session_id);
         }
 
-        Some((SessionAttachment {
-            snapshot,
-            receiver: rx,
-        }, history_segments))
+        Some((
+            SessionAttachment {
+                snapshot,
+                receiver: rx,
+            },
+            history_segments,
+        ))
     }
 
     /// Like [`Self::subscribe_with_sequence_ranges`] but substitutes the mirrored screen for
@@ -2217,7 +2273,10 @@ impl TerminalOutputHub {
         let (mut attachment, mut ranges) =
             self.subscribe_with_sequence_ranges(session_id, after_sequence)?;
         let hub = session_hub.read();
-        let retained_lost_bytes = hub.buffer.retained_start_sequence().is_some_and(|seq| seq > 1);
+        let retained_lost_bytes = hub
+            .buffer
+            .retained_start_sequence()
+            .is_some_and(|seq| seq > 1);
         let is_full_replay = after_sequence.is_none() || attachment.snapshot.gap.is_some();
         if is_full_replay && retained_lost_bytes {
             if let Some(seed) = hub.screen_seed() {
@@ -2401,9 +2460,12 @@ impl TerminalOutputHub {
         let is_transport_owner = snapshot.transport_owner;
         // A predecessor that predates `initial_size` sends no value; its oldest ledger point is
         // the best remaining evidence. Newer snapshots carry the real baseline and always win.
-        let initial_size = snapshot
-            .initial_size
-            .or_else(|| snapshot.resize_ledger.first().map(|point| (point.cols, point.rows)));
+        let initial_size = snapshot.initial_size.or_else(|| {
+            snapshot
+                .resize_ledger
+                .first()
+                .map(|point| (point.cols, point.rows))
+        });
         // The predecessor's mirrored screen is the authoritative starting point; without one the
         // mirror is rebuilt from the retained bytes, as good as a raw replay and no worse.
         let screen = match snapshot.screen_seed.as_ref() {
@@ -2421,7 +2483,9 @@ impl TerminalOutputHub {
             }
         };
         let hub = SessionHub {
-            exit_status: self.exit_status(session_id).unwrap_or_else(|| self.begin_exit_status(session_id)),
+            exit_status: self
+                .exit_status(session_id)
+                .unwrap_or_else(|| self.begin_exit_status(session_id)),
             machine_senders: Vec::new(),
             buffer,
             sender: tx,
@@ -2518,7 +2582,9 @@ mod tests {
             drop(output);
         }
         let status = hub.exit_status("late").expect("retained status");
-        let _attachment = hub.subscribe_with_screen_mirror("late", None).expect("late attach");
+        let _attachment = hub
+            .subscribe_with_screen_mirror("late", None)
+            .expect("late attach");
         assert!(!hub.has_session("late"));
         assert_eq!(*status.read(), Some(37));
         drop(status);
@@ -2568,7 +2634,11 @@ mod tests {
             .iter()
             .flat_map(|range| history[range.start..range.end].to_vec())
             .collect();
-        assert_eq!(joined.as_slice(), history.as_slice(), "segment offsets do not match the cleaned history");
+        assert_eq!(
+            joined.as_slice(),
+            history.as_slice(),
+            "segment offsets do not match the cleaned history"
+        );
     }
 
     #[test]
@@ -2626,26 +2696,44 @@ mod tests {
     fn resumed_replay_preserves_utf8_split_across_sequence_boundary() {
         let hub = TerminalOutputHub::new(64 * 1024);
         let _rx = hub.register_session("split-utf8");
-        let first: u64 = hub.publish("split-utf8", vec![0xe2])
-            .expect("publish lead").sequence;
-        hub.publish("split-utf8", vec![0x82, 0xac]).expect("publish tail");
+        let first: u64 = hub
+            .publish("split-utf8", vec![0xe2])
+            .expect("publish lead")
+            .sequence;
+        hub.publish("split-utf8", vec![0x82, 0xac])
+            .expect("publish tail");
 
-        let attachment = hub.subscribe_with_sequence("split-utf8", Some(first))
+        let attachment = hub
+            .subscribe_with_sequence("split-utf8", Some(first))
             .expect("resume sequence replay");
         assert!(attachment.snapshot.gap.is_none());
         assert_eq!(attachment.snapshot.history, vec![0x82, 0xac]);
         let mut client = vec![0xe2];
         client.extend_from_slice(&attachment.snapshot.history);
-        assert_eq!(std::str::from_utf8(&client).expect("complete character"), "\u{20ac}");
-        let segments: Vec<u8> = attachment.snapshot.history_segments.iter()
-            .flat_map(|segment| segment.bytes.iter().copied()).collect();
+        assert_eq!(
+            std::str::from_utf8(&client).expect("complete character"),
+            "\u{20ac}"
+        );
+        let segments: Vec<u8> = attachment
+            .snapshot
+            .history_segments
+            .iter()
+            .flat_map(|segment| segment.bytes.iter().copied())
+            .collect();
         assert_eq!(segments, vec![0x82, 0xac]);
 
-        let (attachment, ranges) = hub.subscribe_with_screen_mirror("split-utf8", Some(first))
+        let (attachment, ranges) = hub
+            .subscribe_with_screen_mirror("split-utf8", Some(first))
             .expect("resume screen replay");
         assert_eq!(attachment.snapshot.history, vec![0x82, 0xac]);
-        let joined: Vec<u8> = ranges.iter().flat_map(|range|
-            attachment.snapshot.history[range.start..range.end].iter().copied()).collect();
+        let joined: Vec<u8> = ranges
+            .iter()
+            .flat_map(|range| {
+                attachment.snapshot.history[range.start..range.end]
+                    .iter()
+                    .copied()
+            })
+            .collect();
         assert_eq!(joined, vec![0x82, 0xac]);
     }
 
@@ -2653,8 +2741,11 @@ mod tests {
     fn full_replay_preserves_a_pending_utf8_lead_without_eviction() {
         let hub = TerminalOutputHub::new(64 * 1024);
         let _rx = hub.register_session("pending-utf8");
-        hub.publish("pending-utf8", vec![0xe2]).expect("publish lead");
-        let attachment = hub.subscribe_with_sequence("pending-utf8", None).expect("full replay");
+        hub.publish("pending-utf8", vec![0xe2])
+            .expect("publish lead");
+        let attachment = hub
+            .subscribe_with_sequence("pending-utf8", None)
+            .expect("full replay");
         assert_eq!(attachment.snapshot.history, vec![0xe2]);
     }
 
@@ -2681,7 +2772,9 @@ mod tests {
                 }
             });
         }
-        fn enable() { ALLOC_COUNTS.with(|c| c.set(Some((0, 0)))); }
+        fn enable() {
+            ALLOC_COUNTS.with(|c| c.set(Some((0, 0))));
+        }
         fn disable() -> usize {
             ALLOC_COUNTS.with(|c| c.replace(None).unwrap().1)
         }
@@ -2689,12 +2782,16 @@ mod tests {
     unsafe impl GlobalAlloc for CountingAlloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let ptr = System.alloc(layout);
-            if !ptr.is_null() { Self::adjust(0, layout.size()); }
+            if !ptr.is_null() {
+                Self::adjust(0, layout.size());
+            }
             ptr
         }
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             let ptr = System.alloc_zeroed(layout);
-            if !ptr.is_null() { Self::adjust(0, layout.size()); }
+            if !ptr.is_null() {
+                Self::adjust(0, layout.size());
+            }
             ptr
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -2703,7 +2800,9 @@ mod tests {
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
             let new_ptr = System.realloc(ptr, layout, size);
-            if !new_ptr.is_null() { Self::adjust(layout.size(), size); }
+            if !new_ptr.is_null() {
+                Self::adjust(layout.size(), size);
+            }
             new_ptr
         }
     }
@@ -2714,15 +2813,28 @@ mod tests {
     fn alloc_peak_single_materialization() {
         let retained = 192 * 1024;
         let mut buffer = BoundedBuffer::new(retained);
-        for _ in 0..48 { buffer.push(vec![b'x'; retained / 48]); }
-        let ledger = vec![ResizePoint { sequence: 1, cols: 80, rows: 24 }];
+        for _ in 0..48 {
+            buffer.push(vec![b'x'; retained / 48]);
+        }
+        let ledger = vec![ResizePoint {
+            sequence: 1,
+            cols: 80,
+            rows: 24,
+        }];
         CountingAlloc::enable();
         let snapshot = buffer.snapshot_after_ranges_retained(None, &ledger);
         let peak = CountingAlloc::disable();
         assert_eq!(snapshot.0.len(), retained);
         assert!(!snapshot.1.is_empty());
-        println!("alloc peak: {peak}/{retained} = {:.6}x", peak as f64 / retained as f64);
-        assert!(peak * 100 <= retained * 135, "peak_bytes={peak}, retained={retained}, ratio={:.6}", peak as f64 / retained as f64);
+        println!(
+            "alloc peak: {peak}/{retained} = {:.6}x",
+            peak as f64 / retained as f64
+        );
+        assert!(
+            peak * 100 <= retained * 135,
+            "peak_bytes={peak}, retained={retained}, ratio={:.6}",
+            peak as f64 / retained as f64
+        );
     }
 
     #[test]
@@ -2795,7 +2907,11 @@ mod tests {
         hub.publish_gap("remote").unwrap();
         let between = hub.subscribe_with_sequence("remote", Some(1)).unwrap();
         assert!(between.snapshot.history.starts_with(b"stale"));
-        assert!(between.snapshot.history.windows(9).any(|w| w == b"[Ferryx: "));
+        assert!(between
+            .snapshot
+            .history
+            .windows(9)
+            .any(|w| w == b"[Ferryx: "));
         assert!(between.snapshot.history_incomplete);
         assert!(between.snapshot.gap.is_some());
         hub.publish("remote", b"recovered".to_vec());
@@ -2806,14 +2922,31 @@ mod tests {
         let output = live.receiver.try_recv().unwrap();
         assert_eq!(&*output.bytes, b"recovered");
         assert_eq!(gap.available_from_sequence, output.sequence);
-        let recovered_state = hub.export_session_state("remote").expect("export recovered gap state");
+        let recovered_state = hub
+            .export_session_state("remote")
+            .expect("export recovered gap state");
         assert_eq!(recovered_state.replay_gap, None);
         assert_eq!(recovered_state.gap_floor, gap.available_from_sequence);
         let successor = TerminalOutputHub::new(1024);
-        successor.import_session_state("remote", recovered_state).expect("import recovered gap state");
-        let after_handover = successor.subscribe_with_sequence("remote", Some(1)).unwrap();
-        assert_eq!(after_handover.snapshot.gap.as_ref().map(|g| g.available_from_sequence), Some(gap.available_from_sequence));
-        assert!(after_handover.snapshot.history.windows(9).any(|w| w == b"[Ferryx: "));
+        successor
+            .import_session_state("remote", recovered_state)
+            .expect("import recovered gap state");
+        let after_handover = successor
+            .subscribe_with_sequence("remote", Some(1))
+            .unwrap();
+        assert_eq!(
+            after_handover
+                .snapshot
+                .gap
+                .as_ref()
+                .map(|g| g.available_from_sequence),
+            Some(gap.available_from_sequence)
+        );
+        assert!(after_handover
+            .snapshot
+            .history
+            .windows(9)
+            .any(|w| w == b"[Ferryx: "));
         let late = hub.subscribe_with_sequence("remote", Some(1)).unwrap();
         assert!(late.snapshot.history.starts_with(b"stale"));
         assert!(late.snapshot.history.ends_with(b"recovered"));
@@ -2828,30 +2961,75 @@ mod tests {
             hub.publish("gap-history", format!("line-{line}\r\n").into_bytes());
         }
         let boundary = hub.publish_gap("gap-history").expect("publish gap");
-        let full = hub.subscribe_with_sequence("gap-history", None).expect("full attach");
-        assert!(full.snapshot.history.starts_with(b"line-0\r\nline-1\r\nline-2\r\nline-3\r\nline-4\r\n"));
+        let full = hub
+            .subscribe_with_sequence("gap-history", None)
+            .expect("full attach");
+        assert!(full
+            .snapshot
+            .history
+            .starts_with(b"line-0\r\nline-1\r\nline-2\r\nline-3\r\nline-4\r\n"));
         assert!(full.snapshot.history.windows(9).any(|w| w == b"[Ferryx: "));
         assert!(full.snapshot.history_incomplete);
         assert!(full.snapshot.gap.is_none());
 
         hub.publish("gap-history", b"after-gap\r\n".to_vec());
-        let stale = hub.subscribe_with_sequence("gap-history", Some(4)).expect("stale attach");
-        assert!(stale.snapshot.history.starts_with(b"line-0\r\nline-1\r\nline-2\r\nline-3\r\nline-4\r\n"));
+        let stale = hub
+            .subscribe_with_sequence("gap-history", Some(4))
+            .expect("stale attach");
+        assert!(stale
+            .snapshot
+            .history
+            .starts_with(b"line-0\r\nline-1\r\nline-2\r\nline-3\r\nline-4\r\n"));
         assert!(stale.snapshot.history.windows(9).any(|w| w == b"[Ferryx: "));
         assert!(stale.snapshot.history.ends_with(b"after-gap\r\n"));
-        assert_eq!(stale.snapshot.gap.as_ref().map(|gap| gap.available_from_sequence), boundary.replay_gap.as_ref().map(|gap| gap.available_from_sequence));
+        assert_eq!(
+            stale
+                .snapshot
+                .gap
+                .as_ref()
+                .map(|gap| gap.available_from_sequence),
+            boundary
+                .replay_gap
+                .as_ref()
+                .map(|gap| gap.available_from_sequence)
+        );
 
-        let exported = hub.export_session_state("gap-history").expect("export gap state");
+        let exported = hub
+            .export_session_state("gap-history")
+            .expect("export gap state");
         assert_eq!(exported.gap_floor, boundary.sequence + 1);
         let successor = TerminalOutputHub::new(1024);
-        successor.import_session_state("gap-history", exported).expect("import gap state");
-        let after_handover = successor.subscribe_with_sequence("gap-history", Some(4)).expect("reattach after handover");
-        assert!(after_handover.snapshot.history.starts_with(b"line-0\r\nline-1\r\nline-2\r\nline-3\r\nline-4\r\n"));
-        assert!(after_handover.snapshot.history.windows(9).any(|w| w == b"[Ferryx: "));
+        successor
+            .import_session_state("gap-history", exported)
+            .expect("import gap state");
+        let after_handover = successor
+            .subscribe_with_sequence("gap-history", Some(4))
+            .expect("reattach after handover");
+        assert!(after_handover
+            .snapshot
+            .history
+            .starts_with(b"line-0\r\nline-1\r\nline-2\r\nline-3\r\nline-4\r\n"));
+        assert!(after_handover
+            .snapshot
+            .history
+            .windows(9)
+            .any(|w| w == b"[Ferryx: "));
         assert!(after_handover.snapshot.history.ends_with(b"after-gap\r\n"));
-        assert_eq!(after_handover.snapshot.gap.as_ref().map(|gap| gap.available_from_sequence), boundary.replay_gap.as_ref().map(|gap| gap.available_from_sequence));
+        assert_eq!(
+            after_handover
+                .snapshot
+                .gap
+                .as_ref()
+                .map(|gap| gap.available_from_sequence),
+            boundary
+                .replay_gap
+                .as_ref()
+                .map(|gap| gap.available_from_sequence)
+        );
 
-        let recovered = hub.subscribe_with_sequence("gap-history", None).expect("recovered attach");
+        let recovered = hub
+            .subscribe_with_sequence("gap-history", None)
+            .expect("recovered attach");
         assert!(recovered.snapshot.history.ends_with(b"after-gap\r\n"));
         assert!(recovered.snapshot.history_incomplete);
     }
@@ -3124,7 +3302,10 @@ mod tests {
         assert_ne!(
             source
                 .export_session_state(session_id)
-                .and_then(|snapshot| snapshot.resize_ledger.first().map(|point| (point.cols, point.rows))),
+                .and_then(|snapshot| snapshot
+                    .resize_ledger
+                    .first()
+                    .map(|point| (point.cols, point.rows))),
             Some((132, 43)),
             "precondition: the ledger head has already moved off the baseline"
         );
@@ -3132,7 +3313,9 @@ mod tests {
         let snapshot = source.export_session_state(session_id).expect("snapshot");
         assert_eq!(snapshot.initial_size, Some((132, 43)));
         let successor = TerminalOutputHub::new(24);
-        successor.import_session_state(session_id, snapshot).unwrap();
+        successor
+            .import_session_state(session_id, snapshot)
+            .unwrap();
         assert_eq!(
             successor.initial_size(session_id),
             Some((132, 43)),
@@ -3150,7 +3333,9 @@ mod tests {
         hub.record_initial_size(session_id, 80, 24);
         let mut last = 0;
         for step in 0..RESIZE_LEDGER_CAPACITY + 7 {
-            last = hub.record_resize(session_id, 81 + (step % 5) as u16, 25).unwrap();
+            last = hub
+                .record_resize(session_id, 81 + (step % 5) as u16, 25)
+                .unwrap();
             hub.publish(session_id, b"x".to_vec());
         }
         let (attachment, ranges) = hub
@@ -3160,7 +3345,10 @@ mod tests {
         assert!(ranges.windows(2).all(|pair| pair[0].end <= pair[1].start));
         let snapshot = hub.export_session_state(session_id).expect("snapshot");
         assert_eq!(snapshot.resize_ledger.len(), RESIZE_LEDGER_CAPACITY);
-        assert_eq!(snapshot.resize_ledger.last().map(|point| point.sequence), Some(last));
+        assert_eq!(
+            snapshot.resize_ledger.last().map(|point| point.sequence),
+            Some(last)
+        );
         assert!(snapshot
             .resize_ledger
             .windows(2)
@@ -3177,7 +3365,9 @@ mod tests {
         snapshot.initial_size = None;
 
         let successor = TerminalOutputHub::new(24);
-        successor.import_session_state(session_id, snapshot).unwrap();
+        successor
+            .import_session_state(session_id, snapshot)
+            .unwrap();
         assert_eq!(
             successor.initial_size(session_id),
             Some((90, 30)),
@@ -3348,7 +3538,8 @@ mod tests {
 
         // When: 70 chunks are published against the 64-slot sequence ring.
         for _ in 0..70 {
-            hub.publish("t-lag", vec![0u8; 64]).expect("chunk published");
+            hub.publish("t-lag", vec![0u8; 64])
+                .expect("chunk published");
         }
 
         // Then: the receiver lags by exactly 70 - 64 = 6 skipped chunks instead of
@@ -3376,7 +3567,12 @@ mod tests {
         let received = rx.try_recv().expect("subscriber receives the chunk");
         assert_eq!(chunk.bytes.as_ptr(), reader_allocation);
         assert_eq!(received.bytes.as_ptr(), reader_allocation);
-        let session = hub.sessions.read().get("t-share").cloned().expect("session exists");
+        let session = hub
+            .sessions
+            .read()
+            .get("t-share")
+            .cloned()
+            .expect("session exists");
         let ring = session.read();
         let exported = ring.buffer.chunks();
         let retained = exported.last().expect("ring holds the chunk");
@@ -3394,12 +3590,14 @@ mod tests {
             .subscribe_with_sequence("t-slow", None)
             .expect("session exists")
             .receiver;
-        hub.publish("t-slow", vec![b'a'; 64]).expect("chunk published");
+        hub.publish("t-slow", vec![b'a'; 64])
+            .expect("chunk published");
         let last_seen = slow.try_recv().expect("first chunk").sequence;
 
         // When: 70 more chunks arrive while it is not reading (the broadcast holds 64).
         for index in 0..70u8 {
-            hub.publish("t-slow", vec![b'b' + index % 20; 64]).expect("chunk published");
+            hub.publish("t-slow", vec![b'b' + index % 20; 64])
+                .expect("chunk published");
         }
 
         // Then: it is told it lagged rather than silently losing output...
@@ -3412,7 +3610,11 @@ mod tests {
         let resync = hub
             .subscribe_with_sequence("t-slow", Some(last_seen))
             .expect("session exists");
-        let gap = resync.snapshot.gap.clone().expect("evicted output is reported as a gap");
+        let gap = resync
+            .snapshot
+            .gap
+            .clone()
+            .expect("evicted output is reported as a gap");
         assert_eq!(gap.requested_after_sequence, last_seen);
         let end = resync.snapshot.history_end_sequence.expect("history end");
         assert_eq!(end, last_seen + 70);
@@ -3421,9 +3623,14 @@ mod tests {
             "the gap names where retained output resumes: {gap:?}"
         );
         let newest = vec![b'b' + 69 % 20; 64];
-        assert!(resync.snapshot.history.ends_with(&newest), "the retained tail is handed back");
+        assert!(
+            resync.snapshot.history.ends_with(&newest),
+            "the retained tail is handed back"
+        );
         let mut live = resync.receiver;
-        let next = hub.publish("t-slow", b"live".to_vec()).expect("chunk published");
+        let next = hub
+            .publish("t-slow", b"live".to_vec())
+            .expect("chunk published");
         assert_eq!(next.sequence, end + 1);
         assert_eq!(&live.try_recv().expect("live chunk").bytes[..], b"live");
     }
@@ -3434,7 +3641,8 @@ mod tests {
         let hub = TerminalOutputHub::new(1024);
         drop(hub.register_session("t-late"));
         for _ in 0..2000 {
-            hub.publish("t-late", vec![0u8; 64]).expect("chunk published");
+            hub.publish("t-late", vec![0u8; 64])
+                .expect("chunk published");
         }
 
         // When: a subscriber attaches and one more chunk is published.
@@ -3448,7 +3656,10 @@ mod tests {
             .try_recv()
             .expect("new subscriber receives the newest chunk");
         assert_eq!(&received.bytes[..], b"after-subscribe");
-        assert!(late_rx.try_recv().is_err(), "nothing older is queued for it");
+        assert!(
+            late_rx.try_recv().is_err(),
+            "nothing older is queued for it"
+        );
     }
 
     #[tokio::test]
@@ -3507,11 +3718,21 @@ mod tests {
         assert_eq!(pred_attachment.snapshot.history_segments.len(), 2);
         // Last segment is trailing empty segment from resize at seq 4
         assert_eq!(
-            pred_attachment.snapshot.history_segments.last().unwrap().cols,
+            pred_attachment
+                .snapshot
+                .history_segments
+                .last()
+                .unwrap()
+                .cols,
             Some(120)
         );
         assert_eq!(
-            pred_attachment.snapshot.history_segments.last().unwrap().rows,
+            pred_attachment
+                .snapshot
+                .history_segments
+                .last()
+                .unwrap()
+                .rows,
             Some(40)
         );
         assert!(pred_attachment
@@ -3644,9 +3865,7 @@ mod tests {
             .expect("pred attach");
         assert!(pred_attach.snapshot.history.starts_with(b"\x1b[?2004h"));
 
-        let snapshot = hub1
-            .export_session_state(session_id)
-            .expect("export state");
+        let snapshot = hub1.export_session_state(session_id).expect("export state");
         assert!(snapshot.bracketed_paste_enabled);
 
         let serialized = serde_json::to_string(&snapshot).expect("serialize");
@@ -3679,18 +3898,18 @@ mod tests {
 
         // 1. Invalid next_sequence == 0
         let snap_zero_next = SessionHubSnapshot {
-          capacity: 512,
-          chunks: Vec::new(),
-          next_sequence: 0,
-          bracketed_paste_enabled: false,
-          resize_ledger: Vec::new(),
-          initial_size: None,
-          replay_gap: None,
-          gap_floor: 0,
-          transport_owner: false,
-          retained_state: None,
-          screen_seed: None,
-          history_incomplete: false,
+            capacity: 512,
+            chunks: Vec::new(),
+            next_sequence: 0,
+            bracketed_paste_enabled: false,
+            resize_ledger: Vec::new(),
+            initial_size: None,
+            replay_gap: None,
+            gap_floor: 0,
+            transport_owner: false,
+            retained_state: None,
+            screen_seed: None,
+            history_incomplete: false,
         };
         assert_eq!(
             snap_zero_next.validate(),
@@ -3699,23 +3918,23 @@ mod tests {
 
         // 2. Chunk sequence == 0
         let snap_zero_chunk_seq = SessionHubSnapshot {
-          capacity: 512,
-          chunks: vec![OutputChunk {
-              sequence: 0,
-              bytes: Bytes::from_static(b""),
-              metrics_read_unix_micros: None,
-              replay_gap: None,
-          }],
-          next_sequence: 5,
-          bracketed_paste_enabled: false,
-          resize_ledger: Vec::new(),
-          initial_size: None,
-          replay_gap: None,
-          gap_floor: 0,
-          transport_owner: false,
-          retained_state: None,
-          screen_seed: None,
-          history_incomplete: false,
+            capacity: 512,
+            chunks: vec![OutputChunk {
+                sequence: 0,
+                bytes: Bytes::from_static(b""),
+                metrics_read_unix_micros: None,
+                replay_gap: None,
+            }],
+            next_sequence: 5,
+            bracketed_paste_enabled: false,
+            resize_ledger: Vec::new(),
+            initial_size: None,
+            replay_gap: None,
+            gap_floor: 0,
+            transport_owner: false,
+            retained_state: None,
+            screen_seed: None,
+            history_incomplete: false,
         };
         assert_eq!(
             snap_zero_chunk_seq.validate(),
@@ -3724,56 +3943,61 @@ mod tests {
 
         // 3. Chunk sequence >= next_sequence
         let snap_chunk_seq_exceeds = SessionHubSnapshot {
-          capacity: 512,
-          chunks: vec![valid_chunk.clone(), OutputChunk {
-              sequence: 5,
-              bytes: Bytes::from_static(b"exceed"),
-              metrics_read_unix_micros: None,
-              replay_gap: None,
-          }],
-          next_sequence: 5,
-          bracketed_paste_enabled: false,
-          resize_ledger: Vec::new(),
-          initial_size: None,
-          replay_gap: None,
-          gap_floor: 0,
-          transport_owner: false,
-          retained_state: None,
-          screen_seed: None,
-          history_incomplete: false,
+            capacity: 512,
+            chunks: vec![
+                valid_chunk.clone(),
+                OutputChunk {
+                    sequence: 5,
+                    bytes: Bytes::from_static(b"exceed"),
+                    metrics_read_unix_micros: None,
+                    replay_gap: None,
+                },
+            ],
+            next_sequence: 5,
+            bracketed_paste_enabled: false,
+            resize_ledger: Vec::new(),
+            initial_size: None,
+            replay_gap: None,
+            gap_floor: 0,
+            transport_owner: false,
+            retained_state: None,
+            screen_seed: None,
+            history_incomplete: false,
         };
         assert_eq!(
             snap_chunk_seq_exceeds.validate(),
-            Err(OutputHubSnapshotError::ChunkSequenceExceedsNextSequence(5, 5))
+            Err(OutputHubSnapshotError::ChunkSequenceExceedsNextSequence(
+                5, 5
+            ))
         );
 
         // 4. Non-monotonic chunk sequences
         let snap_non_monotonic = SessionHubSnapshot {
-          capacity: 512,
-          chunks: vec![
-              OutputChunk {
-                  sequence: 3,
-                  bytes: Bytes::from_static(b"a"),
-                  metrics_read_unix_micros: None,
-                  replay_gap: None,
-              },
-              OutputChunk {
-                  sequence: 2,
-                  bytes: Bytes::from_static(b"b"),
-                  metrics_read_unix_micros: None,
-                  replay_gap: None,
-              },
-          ],
-          next_sequence: 10,
-          bracketed_paste_enabled: false,
-          resize_ledger: Vec::new(),
-          initial_size: None,
-          replay_gap: None,
-          gap_floor: 0,
-          transport_owner: false,
-          retained_state: None,
-          screen_seed: None,
-          history_incomplete: false,
+            capacity: 512,
+            chunks: vec![
+                OutputChunk {
+                    sequence: 3,
+                    bytes: Bytes::from_static(b"a"),
+                    metrics_read_unix_micros: None,
+                    replay_gap: None,
+                },
+                OutputChunk {
+                    sequence: 2,
+                    bytes: Bytes::from_static(b"b"),
+                    metrics_read_unix_micros: None,
+                    replay_gap: None,
+                },
+            ],
+            next_sequence: 10,
+            bracketed_paste_enabled: false,
+            resize_ledger: Vec::new(),
+            initial_size: None,
+            replay_gap: None,
+            gap_floor: 0,
+            transport_owner: false,
+            retained_state: None,
+            screen_seed: None,
+            history_incomplete: false,
         };
         assert_eq!(
             snap_non_monotonic.validate(),
@@ -3782,53 +4006,55 @@ mod tests {
 
         // 5. ResizePoint sequence >= next_sequence
         let snap_resize_exceeds = SessionHubSnapshot {
-          capacity: 512,
-          chunks: vec![valid_chunk.clone()],
-          next_sequence: 5,
-          bracketed_paste_enabled: false,
-          resize_ledger: vec![ResizePoint {
-              sequence: 5,
-              cols: 80,
-              rows: 24,
-          }],
-          initial_size: None,
-          replay_gap: None,
-          gap_floor: 0,
-          transport_owner: false,
-          retained_state: None,
-          screen_seed: None,
-          history_incomplete: false,
+            capacity: 512,
+            chunks: vec![valid_chunk.clone()],
+            next_sequence: 5,
+            bracketed_paste_enabled: false,
+            resize_ledger: vec![ResizePoint {
+                sequence: 5,
+                cols: 80,
+                rows: 24,
+            }],
+            initial_size: None,
+            replay_gap: None,
+            gap_floor: 0,
+            transport_owner: false,
+            retained_state: None,
+            screen_seed: None,
+            history_incomplete: false,
         };
         assert_eq!(
             snap_resize_exceeds.validate(),
-            Err(OutputHubSnapshotError::ResizeSequenceExceedsNextSequence(5, 5))
+            Err(OutputHubSnapshotError::ResizeSequenceExceedsNextSequence(
+                5, 5
+            ))
         );
 
         // 6. Resize ledger not ordered
         let snap_resize_unordered = SessionHubSnapshot {
-          capacity: 512,
-          chunks: vec![valid_chunk.clone()],
-          next_sequence: 10,
-          bracketed_paste_enabled: false,
-          resize_ledger: vec![
-              ResizePoint {
-                  sequence: 4,
-                  cols: 80,
-                  rows: 24,
-              },
-              ResizePoint {
-                  sequence: 2,
-                  cols: 100,
-                  rows: 30,
-              },
-          ],
-          initial_size: None,
-          replay_gap: None,
-          gap_floor: 0,
-          transport_owner: false,
-          retained_state: None,
-          screen_seed: None,
-          history_incomplete: false,
+            capacity: 512,
+            chunks: vec![valid_chunk.clone()],
+            next_sequence: 10,
+            bracketed_paste_enabled: false,
+            resize_ledger: vec![
+                ResizePoint {
+                    sequence: 4,
+                    cols: 80,
+                    rows: 24,
+                },
+                ResizePoint {
+                    sequence: 2,
+                    cols: 100,
+                    rows: 30,
+                },
+            ],
+            initial_size: None,
+            replay_gap: None,
+            gap_floor: 0,
+            transport_owner: false,
+            retained_state: None,
+            screen_seed: None,
+            history_incomplete: false,
         };
         assert_eq!(
             snap_resize_unordered.validate(),
@@ -3837,23 +4063,23 @@ mod tests {
 
         // 7. Retained bytes exceed capacity
         let snap_bytes_exceed = SessionHubSnapshot {
-          capacity: 5,
-          chunks: vec![OutputChunk {
-              sequence: 1,
-              bytes: Bytes::from_static(b"123456"),
-              metrics_read_unix_micros: None,
-              replay_gap: None,
-          }],
-          next_sequence: 2,
-          bracketed_paste_enabled: false,
-          resize_ledger: Vec::new(),
-          initial_size: None,
-          replay_gap: None,
-          gap_floor: 0,
-          transport_owner: false,
-          retained_state: None,
-          screen_seed: None,
-          history_incomplete: false,
+            capacity: 5,
+            chunks: vec![OutputChunk {
+                sequence: 1,
+                bytes: Bytes::from_static(b"123456"),
+                metrics_read_unix_micros: None,
+                replay_gap: None,
+            }],
+            next_sequence: 2,
+            bracketed_paste_enabled: false,
+            resize_ledger: Vec::new(),
+            initial_size: None,
+            replay_gap: None,
+            gap_floor: 0,
+            transport_owner: false,
+            retained_state: None,
+            screen_seed: None,
+            history_incomplete: false,
         };
         assert_eq!(
             snap_bytes_exceed.validate(),
@@ -3865,21 +4091,21 @@ mod tests {
 
         // 8. Invalid replay gap range (requested >= available)
         let snap_invalid_gap = SessionHubSnapshot {
-          capacity: 512,
-          chunks: Vec::new(),
-          next_sequence: 10,
-          bracketed_paste_enabled: false,
-          resize_ledger: Vec::new(),
-          initial_size: None,
-          replay_gap: Some(ReplayGap {
-              requested_after_sequence: 5,
-              available_from_sequence: 5,
-          }),
-          gap_floor: 0,
-          transport_owner: false,
-          retained_state: None,
-          screen_seed: None,
-          history_incomplete: false,
+            capacity: 512,
+            chunks: Vec::new(),
+            next_sequence: 10,
+            bracketed_paste_enabled: false,
+            resize_ledger: Vec::new(),
+            initial_size: None,
+            replay_gap: Some(ReplayGap {
+                requested_after_sequence: 5,
+                available_from_sequence: 5,
+            }),
+            gap_floor: 0,
+            transport_owner: false,
+            retained_state: None,
+            screen_seed: None,
+            history_incomplete: false,
         };
         assert_eq!(
             snap_invalid_gap.validate(),
@@ -3891,21 +4117,21 @@ mod tests {
 
         // 9. Replay gap available > next_sequence
         let snap_gap_future = SessionHubSnapshot {
-          capacity: 512,
-          chunks: Vec::new(),
-          next_sequence: 10,
-          bracketed_paste_enabled: false,
-          resize_ledger: Vec::new(),
-          initial_size: None,
-          replay_gap: Some(ReplayGap {
-              requested_after_sequence: 8,
-              available_from_sequence: 11,
-          }),
-          gap_floor: 0,
-          transport_owner: false,
-          retained_state: None,
-          screen_seed: None,
-          history_incomplete: false,
+            capacity: 512,
+            chunks: Vec::new(),
+            next_sequence: 10,
+            bracketed_paste_enabled: false,
+            resize_ledger: Vec::new(),
+            initial_size: None,
+            replay_gap: Some(ReplayGap {
+                requested_after_sequence: 8,
+                available_from_sequence: 11,
+            }),
+            gap_floor: 0,
+            transport_owner: false,
+            retained_state: None,
+            screen_seed: None,
+            history_incomplete: false,
         };
         assert_eq!(
             snap_gap_future.validate(),
@@ -3938,7 +4164,10 @@ mod tests {
         hub.register_session("ended-machine");
         hub.publish("ended-machine", b"final output".to_vec());
         assert!(!hub.end_session("ended-machine"));
-        let attachment = hub.subscribe_machine("ended-machine", None).unwrap().unwrap();
+        let attachment = hub
+            .subscribe_machine("ended-machine", None)
+            .unwrap()
+            .unwrap();
         assert_eq!(attachment.snapshot.value.history, b"final output");
         assert!(hub.session_sequence_range("ended-machine").is_none());
     }
@@ -3948,11 +4177,23 @@ mod tests {
         // Given: chunk sequences with a resize marker consuming one, the shape an N-1 GUI persisted.
         let mut buffer = BoundedBuffer::new(1024);
         for index in 1..=6u64 {
-            assert_eq!(buffer.push(format!("c{index};").into_bytes()).unwrap().sequence, index);
+            assert_eq!(
+                buffer
+                    .push(format!("c{index};").into_bytes())
+                    .unwrap()
+                    .sequence,
+                index
+            );
         }
         assert_eq!(buffer.allocate_sequence(), 7);
         for index in 8..=10u64 {
-            assert_eq!(buffer.push(format!("c{index};").into_bytes()).unwrap().sequence, index);
+            assert_eq!(
+                buffer
+                    .push(format!("c{index};").into_bytes())
+                    .unwrap()
+                    .sequence,
+                index
+            );
         }
 
         // When / Then: the cursor resumes exactly after the chunk it names.
@@ -3978,7 +4219,10 @@ mod tests {
         assert_eq!(buffer.end_sequence(), Some(2));
 
         let (history, _ranges, _first, _last, gap) = buffer.snapshot_after_ranges(Some(500), &[]);
-        assert!(gap.is_some(), "expected ReplayGap when requested sequence exceeds end sequence");
+        assert!(
+            gap.is_some(),
+            "expected ReplayGap when requested sequence exceeds end sequence"
+        );
         let gap = gap.unwrap();
         assert_eq!(gap.requested_after_sequence, 500);
         assert_eq!(gap.available_from_sequence, 1);
@@ -3993,7 +4237,10 @@ mod tests {
         assert!(buffer.next_sequence() > 1);
 
         let (_history, _ranges, _first, _last, gap) = buffer.snapshot_after_ranges(Some(0), &[]);
-        assert!(gap.is_some(), "expected ReplayGap when all chunks have been evicted");
+        assert!(
+            gap.is_some(),
+            "expected ReplayGap when all chunks have been evicted"
+        );
         let gap = gap.unwrap();
         assert_eq!(gap.requested_after_sequence, 0);
         assert_eq!(gap.available_from_sequence, buffer.next_sequence());
@@ -4013,10 +4260,16 @@ mod tests {
         }
         let ring_start = buffer.start_sequence().expect("ring start");
         let retained_start = buffer.retained_start_sequence().expect("retained start");
-        assert!(retained_start < ring_start, "retained start ({retained_start}) should be older than ring start ({ring_start})");
+        assert!(
+            retained_start < ring_start,
+            "retained start ({retained_start}) should be older than ring start ({ring_start})"
+        );
 
         let (history, _ranges, _first, _last, gap) = buffer.snapshot_after_ranges(Some(2), &[]);
-        assert_eq!(gap, None, "spurious ReplayGap emitted even though retained history covers the requested range");
+        assert_eq!(
+            gap, None,
+            "spurious ReplayGap emitted even though retained history covers the requested range"
+        );
         assert!(!history.is_empty(), "history should not be empty");
     }
 
@@ -4044,8 +4297,13 @@ mod tests {
 
         // The axis is untouched: the first real byte is still sequence 1, which is what a keeper
         // offset of `head - tail` maps onto. Seam bytes would have consumed a sequence number.
-        let chunk = hub.publish("recovered", b"tail".to_vec()).expect("published");
-        assert_eq!(chunk.sequence, 1, "marking the gap must not consume a sequence number");
+        let chunk = hub
+            .publish("recovered", b"tail".to_vec())
+            .expect("published");
+        assert_eq!(
+            chunk.sequence, 1,
+            "marking the gap must not consume a sequence number"
+        );
 
         // A session the hub never saw cannot be marked: there is no floor to set.
         assert!(!hub.mark_history_gap("never-seen"));
@@ -4081,7 +4339,8 @@ mod tests {
                 scope.spawn(move || {
                     let mut written = 0;
                     while written < 300 * MIB {
-                        hub.publish(id, chunk.clone()).expect("session is registered");
+                        hub.publish(id, chunk.clone())
+                            .expect("session is registered");
                         written += chunk.len();
                     }
                 });
@@ -4147,7 +4406,9 @@ mod tests {
         let hub = TerminalOutputHub::default();
         hub.register_session("recovered");
         assert!(hub.mark_history_gap("recovered"));
-        let chunk = hub.publish("recovered", b"tail".to_vec()).expect("published");
+        let chunk = hub
+            .publish("recovered", b"tail".to_vec())
+            .expect("published");
         assert_eq!(chunk.sequence, 1);
 
         let full = hub
@@ -4176,7 +4437,10 @@ mod tests {
         {
             let sessions = hub.sessions.read();
             let session_hub = sessions.get("gap-clear-test").unwrap().read();
-            assert!(session_hub.replay_gap.is_some(), "replay_gap should be set after publish_gap");
+            assert!(
+                session_hub.replay_gap.is_some(),
+                "replay_gap should be set after publish_gap"
+            );
         }
 
         for i in 0..5 {
@@ -4186,7 +4450,10 @@ mod tests {
         {
             let sessions = hub.sessions.read();
             let session_hub = sessions.get("gap-clear-test").unwrap().read();
-            assert_eq!(session_hub.replay_gap, None, "hub.replay_gap must be cleared after publishing new output");
+            assert_eq!(
+                session_hub.replay_gap, None,
+                "hub.replay_gap must be cleared after publishing new output"
+            );
         }
 
         let (attachment, _ranges) = hub
@@ -4210,14 +4477,20 @@ mod tests {
         let c1 = hub.publish(session_id, vec![b'a'; 40]).expect("chunk 1");
         assert_eq!(c1.bytes.len(), 40);
         assert_eq!(hub.session_published_bytes(session_id), Some(40));
-        assert_eq!(hub.session_sequence_range(session_id), Some((Some(1), Some(1))));
+        assert_eq!(
+            hub.session_sequence_range(session_id),
+            Some((Some(1), Some(1)))
+        );
 
         // Publish another 40 bytes (total 80 bytes -> causes eviction of c1 from 64-byte ring)
         let c2 = hub.publish(session_id, vec![b'b'; 40]).expect("chunk 2");
         assert_eq!(c2.bytes.len(), 40);
         assert_eq!(hub.session_published_bytes(session_id), Some(80));
         // Sequence 1 was evicted from the ring
-        assert_eq!(hub.session_sequence_range(session_id), Some((Some(2), Some(2))));
+        assert_eq!(
+            hub.session_sequence_range(session_id),
+            Some((Some(2), Some(2)))
+        );
 
         // Publish gap: gap chunk has 0 bytes, sequence advances, published_bytes unchanged
         let gap = hub.publish_gap(session_id).expect("gap chunk");
@@ -4228,9 +4501,11 @@ mod tests {
         // Import does not carry published_bytes across handover (document not handover lifetime)
         let snap = hub.export_session_state(session_id).expect("snapshot");
         let hub2 = TerminalOutputHub::new(64);
-        hub2.import_session_state("imported_session", snap).expect("import");
+        hub2.import_session_state("imported_session", snap)
+            .expect("import");
         assert_eq!(hub2.session_published_bytes("imported_session"), Some(0));
-        hub2.publish("imported_session", vec![b'c'; 15]).expect("publish after import");
+        hub2.publish("imported_session", vec![b'c'; 15])
+            .expect("publish after import");
         assert_eq!(hub2.session_published_bytes("imported_session"), Some(15));
     }
 
@@ -4243,7 +4518,12 @@ mod tests {
         let _output = std::thread::spawn(move || registering.register_session("compressed"))
             .join()
             .expect("register off the runtime");
-        let session = hub.sessions.read().get("compressed").cloned().expect("session hub");
+        let session = hub
+            .sessions
+            .read()
+            .get("compressed")
+            .cloned()
+            .expect("session hub");
         // No output yet, so nothing is scheduled and the driver waits on the activity signal,
         // which only the mirror's drop can wake.
         let scheduled = session
@@ -4294,11 +4574,15 @@ mod tests {
         // 1 MiB budget / 256 KiB floor = 4 sessions, and the fifth is refused by name.
         let hub = budgeted_hub(1024 * 1024, 256 * 1024);
         for index in 0..4 {
-            hub.admit_session(&format!("s{index}")).expect("admit within limit");
+            hub.admit_session(&format!("s{index}"))
+                .expect("admit within limit");
         }
         let error = hub.admit_session("s4").expect_err("session 5 is refused");
         assert!(
-            matches!(error, crate::terminal::PtyError::SessionCapacityExhausted { limit: 4, .. }),
+            matches!(
+                error,
+                crate::terminal::PtyError::SessionCapacityExhausted { limit: 4, .. }
+            ),
             "expected a typed capacity refusal, got: {error:?}"
         );
         // The refusal names the limit in its message, so a log reader never has to guess.
@@ -4332,14 +4616,22 @@ mod tests {
         hub.register_session("focused");
         hub.note_session_focus("focused");
 
-        assert!(hub.eviction_count() > before, "the lowered ceiling must force trims");
+        assert!(
+            hub.eviction_count() > before,
+            "the lowered ceiling must force trims"
+        );
         // The inactive pane is the first candidate; the focused pane is never first.
-        let first = events.try_recv().expect("scrollback_budget_exhausted event");
+        let first = events
+            .try_recv()
+            .expect("scrollback_budget_exhausted event");
         assert_eq!(first.session_id, "inactive");
         assert_eq!(first.ceiling_bytes, 4 * 1024 * 1024 / 3);
         assert!(first.released_bytes > 0);
         assert!(first.eviction_count >= 1);
-        assert_ne!(first.session_id, "focused", "the focused pane is evicted last");
+        assert_ne!(
+            first.session_id, "focused",
+            "the focused pane is evicted last"
+        );
     }
 
     #[test]
@@ -4379,7 +4671,11 @@ mod tests {
         for session in ["a", "b"] {
             fill_to_ceiling(&hub, session);
         }
-        assert_eq!(hub.eviction_count(), 0, "at the floor nothing needs to go yet");
+        assert_eq!(
+            hub.eviction_count(),
+            0,
+            "at the floor nothing needs to go yet"
+        );
 
         // The focused pane writes past every bound it could hope for and is still held to its own
         // ceiling: the floor is what stops it, for the focused pane exactly as for the others.
@@ -4411,9 +4707,18 @@ mod tests {
         hub.register_session("d");
 
         assert_eq!(hub.session_ceiling_bytes(), 6 * 1024 * 1024 / 4);
-        assert_eq!(hub.eviction_count(), 3, "every survivor above the new share is trimmed");
-        let first = events.try_recv().expect("scrollback_budget_exhausted event");
-        assert_eq!(first.session_id, "a", "the least recently focused survivor gives first");
+        assert_eq!(
+            hub.eviction_count(),
+            3,
+            "every survivor above the new share is trimmed"
+        );
+        let first = events
+            .try_recv()
+            .expect("scrollback_budget_exhausted event");
+        assert_eq!(
+            first.session_id, "a",
+            "the least recently focused survivor gives first"
+        );
         assert!(first.released_bytes > 0);
         for session in ["a", "b", "c"] {
             assert!(hub.retained_bytes(session) <= hub.session_ceiling_bytes());
@@ -4448,7 +4753,8 @@ mod tests {
         );
 
         for index in 0..4 {
-            hub.admit_session(&format!("s{index}")).expect("admit within limit");
+            hub.admit_session(&format!("s{index}"))
+                .expect("admit within limit");
         }
         assert_eq!(hub.session_ceiling_bytes(), 256 * 1024);
         let error = hub.admit_session("s4").expect_err("the fifth is refused");
@@ -4477,7 +4783,10 @@ mod tests {
         for (budget, min) in [
             (0usize, 256 * 1024usize),
             (1024 * 1024, 0),
-            (1024 * 1024, crate::terminal::preferences::LIBGHOSTTY_DEFAULT_SCROLLBACK_BYTES),
+            (
+                1024 * 1024,
+                crate::terminal::preferences::LIBGHOSTTY_DEFAULT_SCROLLBACK_BYTES,
+            ),
             (1024 * 1024, 1024 * 1024 + 1),
         ] {
             let hub = TerminalOutputHub::for_daemon_with_budget(budget, min);
@@ -4496,7 +4805,10 @@ mod tests {
         let hub = TerminalOutputHub::for_daemon_with_budget(1024 * 1024, 1024 * 1024);
         assert_eq!(hub.budget_bytes(), Some(1024 * 1024));
         assert_eq!(hub.min_session_bytes(), Some(1024 * 1024));
-        assert_eq!(hub.admission_ceiling().map(|ceiling| ceiling.limit), Some(1));
+        assert_eq!(
+            hub.admission_ceiling().map(|ceiling| ceiling.limit),
+            Some(1)
+        );
     }
 
     #[test]
@@ -4520,7 +4832,8 @@ mod tests {
         assert_eq!(hub.min_session_bytes(), None);
         assert_eq!(hub.admission_ceiling(), None);
         for index in 0..64 {
-            hub.admit_session(&format!("s{index}")).expect("no budget, no limit");
+            hub.admit_session(&format!("s{index}"))
+                .expect("no budget, no limit");
         }
     }
 
@@ -4531,19 +4844,27 @@ mod tests {
         std::fs::write(&path, b"not a reservation log at all").expect("damage");
 
         let hub = TerminalOutputHub::for_daemon_with_budget(4 * 1024 * 1024, 1024 * 1024);
-        let error = hub.open_durable_admission(&path).expect_err("must fail closed");
+        let error = hub
+            .open_durable_admission(&path)
+            .expect_err("must fail closed");
         assert!(matches!(
             error,
             crate::terminal::admission_store::StoreError::BadMagic
         ));
         assert_eq!(hub.admission_refusal(), Some(error));
-        assert!(hub.admission().is_none(), "no empty ledger may stand in for it");
+        assert!(
+            hub.admission().is_none(),
+            "no empty ledger may stand in for it"
+        );
 
         let refusal = hub
             .admit_durably("pane-a")
             .expect_err("creates are refused while the log is unusable");
         assert!(
-            matches!(refusal, crate::terminal::admission_store::AdmissionRefusal::StoreUnusable(_)),
+            matches!(
+                refusal,
+                crate::terminal::admission_store::AdmissionRefusal::StoreUnusable(_)
+            ),
             "the refusal names the store, not a transient capacity limit: {refusal:?}"
         );
         assert!(matches!(
@@ -4567,13 +4888,21 @@ mod tests {
             .expect("reserve");
         // The acknowledged spawn is bound; the other keeps no acknowledgement, as a crash mid-spawn
         // would leave it.
-        first.admission().expect("ledger").bind("pane-acked").expect("bind");
+        first
+            .admission()
+            .expect("ledger")
+            .bind("pane-acked")
+            .expect("bind");
         drop(first);
 
         let restarted = TerminalOutputHub::for_daemon_with_budget(4 * 1024 * 1024, 1024 * 1024);
         let ledger = restarted.open_durable_admission(&path).expect("reopen");
         assert_eq!(ledger.charged(), 2, "both records occupy a slot");
-        assert_eq!(ledger.pending(), 1, "only the unanswered one may still fork");
+        assert_eq!(
+            ledger.pending(),
+            1,
+            "only the unanswered one may still fork"
+        );
         assert_eq!(
             restarted.admission_request_id("pane-lost").as_deref(),
             Some("spawn-lost"),
@@ -4594,7 +4923,10 @@ mod tests {
         // consulted; a restart must not deny the panes that are already running.
         let hub = TerminalOutputHub::for_daemon_with_budget(2 * 1024 * 1024, 1024 * 1024);
         hub.open_durable_admission(&path).expect("open");
-        assert_eq!(hub.admission_ceiling().map(|ceiling| ceiling.limit), Some(2));
+        assert_eq!(
+            hub.admission_ceiling().map(|ceiling| ceiling.limit),
+            Some(2)
+        );
         let recovered = vec![
             "pane-a".to_string(),
             "pane-b".to_string(),
@@ -4616,7 +4948,9 @@ mod tests {
         ));
 
         // A second pass over the same list (a retried startup) charges nothing new.
-        let again = hub.note_recovered_sessions(&recovered).expect("recover again");
+        let again = hub
+            .note_recovered_sessions(&recovered)
+            .expect("recover again");
         assert_eq!(again.counted, 0);
         assert_eq!(hub.admission().expect("ledger").charged(), 3);
     }
@@ -4644,9 +4978,11 @@ mod tests {
         );
         assert_eq!(
             ledger.store().state_of("pane-a"),
-            Some(crate::terminal::admission_store::ReservationState::Abandoned {
-                detail: "refused by the in-memory ceiling".to_string()
-            })
+            Some(
+                crate::terminal::admission_store::ReservationState::Abandoned {
+                    detail: "refused by the in-memory ceiling".to_string()
+                }
+            )
         );
     }
 
@@ -4665,7 +5001,10 @@ mod tests {
             refusal,
             crate::terminal::admission_store::AdmissionRefusal::Capacity(_)
         ));
-        assert!(!ledger.is_charged("pane-c"), "a refused create is charged nothing");
+        assert!(
+            !ledger.is_charged("pane-c"),
+            "a refused create is charged nothing"
+        );
         assert_eq!(ledger.charged(), 2);
         assert_eq!(ledger.store().state_of("pane-c"), None);
     }
@@ -4678,7 +5017,10 @@ mod tests {
         hub.open_durable_admission(&path).expect("open");
         hub.admit_durably_with_request("pane-a", Some("spawn-1"))
             .expect("reserve");
-        assert_eq!(hub.admission_request_id("pane-a").as_deref(), Some("spawn-1"));
+        assert_eq!(
+            hub.admission_request_id("pane-a").as_deref(),
+            Some("spawn-1")
+        );
 
         // The retry reads the id back rather than minting a new one.
         let retry_id = hub
@@ -4686,7 +5028,10 @@ mod tests {
             .expect("the retry must reuse this id");
         hub.admit_durably_with_request("pane-a", Some(&retry_id))
             .expect("retry");
-        assert_eq!(hub.admission_request_id("pane-a").as_deref(), Some("spawn-1"));
+        assert_eq!(
+            hub.admission_request_id("pane-a").as_deref(),
+            Some("spawn-1")
+        );
         assert_eq!(hub.admission().expect("ledger").charged(), 1);
     }
 
@@ -4725,7 +5070,11 @@ mod tests {
             ],
             next_sequence: 3,
             bracketed_paste_enabled: true,
-            resize_ledger: vec![ResizePoint { sequence: 2, cols: 120, rows: 40 }],
+            resize_ledger: vec![ResizePoint {
+                sequence: 2,
+                cols: 120,
+                rows: 40,
+            }],
             initial_size: None,
             replay_gap: None,
             gap_floor: 0,

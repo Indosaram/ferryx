@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use fxsh::types::{
-    Cell, Color, Cursor, CursorStyle, Delta, ExitInfo, Hyperlink, Modes, MouseEncoding, MouseMode, Palette, RowData,
-    SBody, UiEvent, UiEventKind,
+    Cell, Color, Cursor, CursorStyle, Delta, ExitInfo, Hyperlink, Modes, MouseEncoding, MouseMode,
+    Palette, RowData, SBody, UiEvent, UiEventKind,
 };
 use fxsh::wire::Digest;
 
@@ -15,19 +15,37 @@ pub fn normalize_size(cols: u16, rows: u16) -> (u16, u16) {
 }
 
 pub fn blank_row(cols: u16) -> RowData {
-    RowData { wrapped: false, cells: vec![Cell::BLANK; cols as usize] }
+    RowData {
+        wrapped: false,
+        cells: vec![Cell::BLANK; cols as usize],
+    }
 }
 
 pub fn default_cursor() -> Cursor {
-    Cursor { row: 0, col: 0, style: CursorStyle::Block, blinking: false, visible: true }
+    Cursor {
+        row: 0,
+        col: 0,
+        style: CursorStyle::Block,
+        blinking: false,
+        visible: true,
+    }
 }
 
 pub fn default_modes() -> Modes {
-    Modes { flags: (1 << 6) | (1 << 9), mouse_mode: MouseMode::Off, mouse_encoding: MouseEncoding::Default }
+    Modes {
+        flags: (1 << 6) | (1 << 9),
+        mouse_mode: MouseMode::Off,
+        mouse_encoding: MouseEncoding::Default,
+    }
 }
 
 pub fn default_palette() -> Palette {
-    Palette { default_fg: Color::Default, default_bg: Color::Default, cursor_color: None, overrides: Vec::new() }
+    Palette {
+        default_fg: Color::Default,
+        default_bg: Color::Default,
+        cursor_color: None,
+        overrides: Vec::new(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,15 +108,27 @@ impl Replica {
             modes: self.modes.clone(),
             palette: self.palette.clone(),
             title: self.title.clone(),
-            hyperlinks: self.hyperlinks.iter().map(|(id, uri)| Hyperlink { id: *id, uri: uri.clone() }).collect(),
+            hyperlinks: self
+                .hyperlinks
+                .iter()
+                .map(|(id, uri)| Hyperlink {
+                    id: *id,
+                    uri: uri.clone(),
+                })
+                .collect(),
             scrollback: self.scrollback.iter().cloned().collect(),
             exit_info: self.exit_info.clone(),
         }
     }
 
     pub fn referenced_links(&self) -> BTreeSet<u32> {
-        let rows = self.screen.iter().chain(self.scrollback.iter().map(|(_, r)| r));
-        rows.flat_map(|r| r.cells.iter().map(|c| c.hyperlink_id)).filter(|id| *id != 0).collect()
+        let rows = self
+            .screen
+            .iter()
+            .chain(self.scrollback.iter().map(|(_, r)| r));
+        rows.flat_map(|r| r.cells.iter().map(|c| c.hyperlink_id))
+            .filter(|id| *id != 0)
+            .collect()
     }
 
     pub fn prune_hyperlinks(&mut self) {
@@ -164,7 +194,11 @@ impl Replica {
         // Matches `SBody::enc` byte-for-byte without cloning or allocating.
         let screen: usize = self.screen.iter().map(row_encoded_len).sum();
         let links: usize = self.hyperlinks.values().map(|uri| 8 + uri.len()).sum();
-        let scrollback: usize = self.scrollback.iter().map(|(_, r)| 8 + row_encoded_len(r)).sum();
+        let scrollback: usize = self
+            .scrollback
+            .iter()
+            .map(|(_, r)| 8 + row_encoded_len(r))
+            .sum();
         let exit = match &self.exit_info {
             None => 1,
             Some(e) => 1 + exit_info_encoded_len(e),
@@ -220,7 +254,9 @@ impl Replica {
         let mut total = self.encoded_len();
         let mut evicted = None;
         while total > limit {
-            let Some((id, row)) = self.scrollback.pop_front() else { break };
+            let Some((id, row)) = self.scrollback.pop_front() else {
+                break;
+            };
             total -= 8 + row_encoded_len(&row);
             evicted = Some(id + 1);
         }
@@ -231,9 +267,19 @@ impl Replica {
     }
 }
 
-pub fn diff(prev: &Replica, next: &Replica, subscription_id: u64, base: u64, new: u64) -> Result<Delta, DiffError> {
-    let scroll_common = prev.scrollback.iter().filter(|(id, _)| next.first_line_id().is_some_and(|f| *id >= f));
-    let next_by_id: BTreeMap<u64, &RowData> = next.scrollback.iter().map(|(id, r)| (*id, r)).collect();
+pub fn diff(
+    prev: &Replica,
+    next: &Replica,
+    subscription_id: u64,
+    base: u64,
+    new: u64,
+) -> Result<Delta, DiffError> {
+    let scroll_common = prev
+        .scrollback
+        .iter()
+        .filter(|(id, _)| next.first_line_id().is_some_and(|f| *id >= f));
+    let next_by_id: BTreeMap<u64, &RowData> =
+        next.scrollback.iter().map(|(id, r)| (*id, r)).collect();
     for (id, row) in scroll_common {
         match next_by_id.get(id) {
             Some(r) if *r == row => {}
@@ -241,8 +287,12 @@ pub fn diff(prev: &Replica, next: &Replica, subscription_id: u64, base: u64, new
         }
     }
     let prev_last = prev.last_line_id();
-    let appended: Vec<(u64, RowData)> =
-        next.scrollback.iter().filter(|(id, _)| prev_last.map_or(true, |l| *id > l)).cloned().collect();
+    let appended: Vec<(u64, RowData)> = next
+        .scrollback
+        .iter()
+        .filter(|(id, _)| prev_last.map_or(true, |l| *id > l))
+        .cloned()
+        .collect();
     if let (Some(pl), Some(nf)) = (prev_last, next.first_line_id()) {
         if nf <= pl && !prev.scrollback.iter().any(|(id, _)| *id == nf) {
             return Err(DiffError::ScrollbackRewritten);
@@ -250,7 +300,11 @@ pub fn diff(prev: &Replica, next: &Replica, subscription_id: u64, base: u64, new
     }
     let evicted_before = match (prev.first_line_id(), next.first_line_id()) {
         (Some(pf), Some(nf)) if nf > pf => Some(nf),
-        (Some(_), None) => Some(prev_last.map_or(0, |l| l + 1).max(next.last_line_id().map_or(0, |l| l + 1))),
+        (Some(_), None) => Some(
+            prev_last
+                .map_or(0, |l| l + 1)
+                .max(next.last_line_id().map_or(0, |l| l + 1)),
+        ),
         _ => None,
     };
     let size_changed = prev.cols != next.cols || prev.rows != next.rows;
@@ -265,7 +319,10 @@ pub fn diff(prev: &Replica, next: &Replica, subscription_id: u64, base: u64, new
         .hyperlinks
         .iter()
         .filter(|(id, uri)| prev.hyperlinks.get(id) != Some(uri))
-        .map(|(id, uri)| Hyperlink { id: *id, uri: uri.clone() })
+        .map(|(id, uri)| Hyperlink {
+            id: *id,
+            uri: uri.clone(),
+        })
         .collect();
     Ok(Delta {
         subscription_id,
@@ -280,7 +337,9 @@ pub fn diff(prev: &Replica, next: &Replica, subscription_id: u64, base: u64, new
         hyperlinks_added,
         scrollback_appended: appended,
         scrollback_evicted_before: evicted_before,
-        exit_info: (prev.exit_info != next.exit_info).then(|| next.exit_info.clone()).flatten(),
+        exit_info: (prev.exit_info != next.exit_info)
+            .then(|| next.exit_info.clone())
+            .flatten(),
         ui_events: Vec::new(),
     })
 }
@@ -331,11 +390,13 @@ pub fn merge(deltas: &[Delta]) -> Option<Delta> {
         for h in &d.hyperlinks_added {
             links.insert(h.id, h.uri.clone());
         }
-        out.scrollback_appended.extend(d.scrollback_appended.iter().cloned());
-        out.scrollback_evicted_before = match (out.scrollback_evicted_before, d.scrollback_evicted_before) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
+        out.scrollback_appended
+            .extend(d.scrollback_appended.iter().cloned());
+        out.scrollback_evicted_before =
+            match (out.scrollback_evicted_before, d.scrollback_evicted_before) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
         out.ui_events.extend(d.ui_events.iter().cloned());
     }
     if let Some((_, final_rows)) = out.size {
@@ -345,7 +406,10 @@ pub fn merge(deltas: &[Delta]) -> Option<Delta> {
         out.scrollback_appended.retain(|(id, _)| *id >= before);
     }
     out.dirty_rows = rows.into_iter().collect();
-    out.hyperlinks_added = links.into_iter().map(|(id, uri)| Hyperlink { id, uri }).collect();
+    out.hyperlinks_added = links
+        .into_iter()
+        .map(|(id, uri)| Hyperlink { id, uri })
+        .collect();
     Some(out)
 }
 
@@ -368,7 +432,11 @@ pub fn merge_owned<I: IntoIterator<Item = Delta>>(deltas: I) -> Option<Delta> {
             return Some(out);
         }
         let mut rows: BTreeMap<u16, RowData> = first.dirty_rows.into_iter().collect();
-        let links: BTreeMap<u32, String> = first.hyperlinks_added.into_iter().map(|h| (h.id, h.uri)).collect();
+        let links: BTreeMap<u32, String> = first
+            .hyperlinks_added
+            .into_iter()
+            .map(|h| (h.id, h.uri))
+            .collect();
         if let Some((_, final_rows)) = first.size {
             rows.retain(|r, _| *r < final_rows);
         }
@@ -378,7 +446,10 @@ pub fn merge_owned<I: IntoIterator<Item = Delta>>(deltas: I) -> Option<Delta> {
         }
         return Some(Delta {
             dirty_rows: rows.into_iter().collect(),
-            hyperlinks_added: links.into_iter().map(|(id, uri)| Hyperlink { id, uri }).collect(),
+            hyperlinks_added: links
+                .into_iter()
+                .map(|(id, uri)| Hyperlink { id, uri })
+                .collect(),
             scrollback_appended,
             ..first
         });
@@ -429,10 +500,11 @@ pub fn merge_owned<I: IntoIterator<Item = Delta>>(deltas: I) -> Option<Delta> {
             links.insert(h.id, h.uri);
         }
         out.scrollback_appended.extend(d.scrollback_appended);
-        out.scrollback_evicted_before = match (out.scrollback_evicted_before, d.scrollback_evicted_before) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
+        out.scrollback_evicted_before =
+            match (out.scrollback_evicted_before, d.scrollback_evicted_before) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
         out.ui_events.extend(d.ui_events);
     }
     if let Some((_, final_rows)) = out.size {
@@ -442,7 +514,10 @@ pub fn merge_owned<I: IntoIterator<Item = Delta>>(deltas: I) -> Option<Delta> {
         out.scrollback_appended.retain(|(id, _)| *id >= before);
     }
     out.dirty_rows = rows.into_iter().collect();
-    out.hyperlinks_added = links.into_iter().map(|(id, uri)| Hyperlink { id, uri }).collect();
+    out.hyperlinks_added = links
+        .into_iter()
+        .map(|(id, uri)| Hyperlink { id, uri })
+        .collect();
     Some(out)
 }
 
@@ -504,8 +579,16 @@ pub fn ui_event_encoded_len(e: &UiEvent) -> usize {
 pub fn delta_encoded_len(d: &Delta) -> usize {
     let mut len = 24; // subscription_id(8) + base_revision(8) + new_revision(8)
     len += if d.size.is_some() { 5 } else { 1 };
-    len += if d.cursor.is_some() { 1 + CURSOR_ENCODED_LEN } else { 1 };
-    len += if d.modes.is_some() { 1 + MODES_ENCODED_LEN } else { 1 };
+    len += if d.cursor.is_some() {
+        1 + CURSOR_ENCODED_LEN
+    } else {
+        1
+    };
+    len += if d.modes.is_some() {
+        1 + MODES_ENCODED_LEN
+    } else {
+        1
+    };
     len += match &d.palette {
         None => 1,
         Some(p) => 1 + palette_encoded_len(p),
@@ -514,10 +597,26 @@ pub fn delta_encoded_len(d: &Delta) -> usize {
         None => 1,
         Some(t) => 5 + t.len(),
     };
-    len += 4 + d.dirty_rows.iter().map(|(_, r)| 2 + row_encoded_len(r)).sum::<usize>();
-    len += 4 + d.hyperlinks_added.iter().map(|h| 8 + h.uri.len()).sum::<usize>();
-    len += 4 + d.scrollback_appended.iter().map(|(_, r)| 8 + row_encoded_len(r)).sum::<usize>();
-    len += if d.scrollback_evicted_before.is_some() { 9 } else { 1 };
+    len += 4 + d
+        .dirty_rows
+        .iter()
+        .map(|(_, r)| 2 + row_encoded_len(r))
+        .sum::<usize>();
+    len += 4 + d
+        .hyperlinks_added
+        .iter()
+        .map(|h| 8 + h.uri.len())
+        .sum::<usize>();
+    len += 4 + d
+        .scrollback_appended
+        .iter()
+        .map(|(_, r)| 8 + row_encoded_len(r))
+        .sum::<usize>();
+    len += if d.scrollback_evicted_before.is_some() {
+        9
+    } else {
+        1
+    };
     len += match &d.exit_info {
         None => 1,
         Some(e) => 1 + exit_info_encoded_len(e),
@@ -740,14 +839,26 @@ mod tests {
             title: Some("ferryx-session-\u{2693}".to_owned()),
             dirty_rows: vec![(0, sample_row(false)), (5, sample_row(true))],
             hyperlinks_added: vec![
-                Hyperlink { id: 7, uri: "https://example.com/a".to_owned() },
-                Hyperlink { id: 9, uri: "https://example.com/b?x=1".to_owned() },
+                Hyperlink {
+                    id: 7,
+                    uri: "https://example.com/a".to_owned(),
+                },
+                Hyperlink {
+                    id: 9,
+                    uri: "https://example.com/b?x=1".to_owned(),
+                },
             ],
             scrollback_appended: vec![(100, sample_row(true)), (101, sample_row(false))],
             scrollback_evicted_before: Some(50),
-            exit_info: Some(ExitInfo { exit_code: Some(130), posix_signal: Some(2) }),
+            exit_info: Some(ExitInfo {
+                exit_code: Some(130),
+                posix_signal: Some(2),
+            }),
             ui_events: vec![
-                UiEvent { event_id: 1, kind: UiEventKind::Bell },
+                UiEvent {
+                    event_id: 1,
+                    kind: UiEventKind::Bell,
+                },
                 UiEvent {
                     event_id: 2,
                     kind: UiEventKind::ClipboardWrite {
@@ -765,7 +876,10 @@ mod tests {
             ],
         };
         let partial_exit = Delta {
-            exit_info: Some(ExitInfo { exit_code: None, posix_signal: Some(9) }),
+            exit_info: Some(ExitInfo {
+                exit_code: None,
+                posix_signal: Some(9),
+            }),
             palette: Some(default_palette()),
             ..empty.clone()
         };
@@ -782,8 +896,18 @@ mod tests {
         let mut r = Replica::new(3, 2);
         r.screen[0] = sample_row(false);
         r.screen[1] = sample_row(true);
-        r.cursor = Cursor { row: 1, col: 2, style: CursorStyle::Underline, blinking: true, visible: true };
-        r.modes = Modes { flags: 7, mouse_mode: MouseMode::Normal, mouse_encoding: MouseEncoding::Sgr };
+        r.cursor = Cursor {
+            row: 1,
+            col: 2,
+            style: CursorStyle::Underline,
+            blinking: true,
+            visible: true,
+        };
+        r.modes = Modes {
+            flags: 7,
+            mouse_mode: MouseMode::Normal,
+            mouse_encoding: MouseEncoding::Sgr,
+        };
         r.palette = Palette {
             default_fg: Color::Rgb(1, 2, 3),
             default_bg: Color::Default,
@@ -794,7 +918,10 @@ mod tests {
         r.hyperlinks.insert(7, "https://example.com/a".to_owned());
         r.scrollback.push_back((1, sample_row(true)));
         r.scrollback.push_back((2, sample_row(false)));
-        r.exit_info = Some(ExitInfo { exit_code: Some(0), posix_signal: None });
+        r.exit_info = Some(ExitInfo {
+            exit_code: Some(0),
+            posix_signal: None,
+        });
 
         let body = r.to_body();
         let mut encoded = Vec::new();
@@ -824,11 +951,17 @@ mod tests {
             palette: None,
             title: Some("first".to_owned()),
             dirty_rows: vec![(0, sample_row(false)), (1, sample_row(true))],
-            hyperlinks_added: vec![Hyperlink { id: 1, uri: "https://a".to_owned() }],
+            hyperlinks_added: vec![Hyperlink {
+                id: 1,
+                uri: "https://a".to_owned(),
+            }],
             scrollback_appended: vec![(1, sample_row(false)), (2, sample_row(true))],
             scrollback_evicted_before: None,
             exit_info: None,
-            ui_events: vec![UiEvent { event_id: 1, kind: UiEventKind::Bell }],
+            ui_events: vec![UiEvent {
+                event_id: 1,
+                kind: UiEventKind::Bell,
+            }],
         };
         let d2 = Delta {
             subscription_id: 3,
@@ -840,11 +973,20 @@ mod tests {
             palette: None,
             title: Some("second".to_owned()),
             dirty_rows: vec![(0, sample_row(true))],
-            hyperlinks_added: vec![Hyperlink { id: 2, uri: "https://b".to_owned() }],
+            hyperlinks_added: vec![Hyperlink {
+                id: 2,
+                uri: "https://b".to_owned(),
+            }],
             scrollback_appended: vec![(3, sample_row(false))],
             scrollback_evicted_before: Some(2),
-            exit_info: Some(ExitInfo { exit_code: Some(0), posix_signal: None }),
-            ui_events: vec![UiEvent { event_id: 2, kind: UiEventKind::Bell }],
+            exit_info: Some(ExitInfo {
+                exit_code: Some(0),
+                posix_signal: None,
+            }),
+            ui_events: vec![UiEvent {
+                event_id: 2,
+                kind: UiEventKind::Bell,
+            }],
         };
 
         assert_eq!(merge_owned(std::iter::empty()), None);

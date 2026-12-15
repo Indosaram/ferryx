@@ -289,9 +289,11 @@ mod tests {
     fn non_portal_connect_error_falls_back_to_x11() {
         let order = RefCell::new(Vec::new());
         fallback(
-            || Err(WlrError::Connect(CaptureError::OutputNotFound(Some(
-                "HDMI-A-2".into(),
-            )))),
+            || {
+                Err(WlrError::Connect(CaptureError::OutputNotFound(Some(
+                    "HDMI-A-2".into(),
+                ))))
+            },
             || false,
             |_| panic!("a non-protocol connect error must not open the portal"),
             |error| {

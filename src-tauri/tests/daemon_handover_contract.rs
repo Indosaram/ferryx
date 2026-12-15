@@ -1070,7 +1070,9 @@ async fn a_failed_transfer_leaves_every_predecessor_session_readable_and_writabl
         .await
         .expect("PrepareHandover")
     {
-        DaemonResponse::PrepareHandoverOk { legacy_socket_path, .. } => legacy_socket_path,
+        DaemonResponse::PrepareHandoverOk {
+            legacy_socket_path, ..
+        } => legacy_socket_path,
         other => panic!("Expected PrepareHandoverOk, got {other:?}"),
     };
     daemons.private_socket(Path::new(&legacy_socket_path));
@@ -1086,22 +1088,35 @@ async fn a_failed_transfer_leaves_every_predecessor_session_readable_and_writabl
         "a transfer to a missing successor socket must not report a transfer: {transfer:?}"
     );
     assert!(matches!(
-        client.send_request(&DaemonRequest::AbortHandover).await.expect("AbortHandover"),
+        client
+            .send_request(&DaemonRequest::AbortHandover)
+            .await
+            .expect("AbortHandover"),
         DaemonResponse::AbortHandoverOk
     ));
     assert!(
-        !Path::new(&legacy_socket_path).with_extension("transaction").exists()
-            || std::fs::read_to_string(Path::new(&legacy_socket_path).with_extension("transaction"))
-                .map(|text| !text.contains("\"Retired\""))
-                .unwrap_or(true),
+        !Path::new(&legacy_socket_path)
+            .with_extension("transaction")
+            .exists()
+            || std::fs::read_to_string(
+                Path::new(&legacy_socket_path).with_extension("transaction")
+            )
+            .map(|text| !text.contains("\"Retired\""))
+            .unwrap_or(true),
         "no Retired decision may exist after a failed transfer"
     );
     // AbortHandoverOk is sent only after the predecessor resumed every paused reader, so it is
     // the resume signal. This describe is not a synchronization point (the session never
     // stopped); it only guards against an abort that ended the child, which the write below
     // would otherwise report as a vague output timeout.
-    let resumed = client.describe_session(&session).await.expect("describe after AbortHandover");
-    assert!(resumed.running, "the predecessor still runs the session after the abort: {resumed:?}");
+    let resumed = client
+        .describe_session(&session)
+        .await
+        .expect("describe after AbortHandover");
+    assert!(
+        resumed.running,
+        "the predecessor still runs the session after the abort: {resumed:?}"
+    );
 
     let mut attach = TestAttachStream::attach(&socket_path, pid_d1, &session, None)
         .await

@@ -16,6 +16,7 @@ use crate::agent_control::{
     pty_run_id, AgentControl, AgentOp, Delivery, FixedLauncher, ReceiptScript, RecordingControl,
     StartReceipt, WorkerSend, LOCAL_HOST_ID, OBSERVER_CAPABILITY_MISSING, RECEIPT_MISMATCH,
 };
+use crate::goals::contract::RequirementSpec;
 use crate::goals::types::SendOutcome;
 use crate::meta::mhc_stdio::StdioClient;
 use crate::supervisor::admission::{
@@ -25,15 +26,13 @@ use crate::supervisor::dispatcher::{
     DispatchResult, Dispatcher, MHC_WORKER_UNAVAILABLE, START_NOT_RECORDED,
 };
 use crate::supervisor::receipts::{
-    mhc_run_id, record_pty_settle, settle_after_start, IdleLedger, MhcWorker, PtySettle,
-    PtyWorker, SettleReport, SettleWatch, StdioEngine, MHC_PROMPT_QUEUED,
-    PAIRED_SETTLE_UNOBSERVED,
+    mhc_run_id, record_pty_settle, settle_after_start, IdleLedger, MhcWorker, PtySettle, PtyWorker,
+    SettleReport, SettleWatch, StdioEngine, MHC_PROMPT_QUEUED, PAIRED_SETTLE_UNOBSERVED,
 };
 use crate::supervisor::{
     attach_session, bind_project_host, create_project, ensure_identity, execution_binding_of,
     goal_of, ChannelProvider, DispatchState, ExecutionKind, RunState,
 };
-use crate::goals::contract::RequirementSpec;
 
 const OWNER: &str = "slack:T1:U-owner";
 const HOST: &str = "host-a";
@@ -94,15 +93,33 @@ fn work(kind: Option<ExecutionKind>, instruction: &str) -> SubmitWork {
 }
 
 /// Admits one goal and returns (goal id, dispatch request id).
-async fn admit(pool: &SqlitePool, kind: Option<ExecutionKind>, instruction: &str) -> (String, String) {
-    match submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-1"), &work(kind, instruction)).await.unwrap() {
+async fn admit(
+    pool: &SqlitePool,
+    kind: Option<ExecutionKind>,
+    instruction: &str,
+) -> (String, String) {
+    match submit_work(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-1"),
+        &work(kind, instruction),
+    )
+    .await
+    .unwrap()
+    {
         SubmitOutcome::Admitted(work) => (work.receipt.goal_id, work.receipt.dispatch_request_id),
         other => panic!("expected an admitted goal, got {other:?}"),
     }
 }
 
 fn pty_dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
-    Dispatcher::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), control, Arc::new(FixedLauncher::new(PANE)), HOST)
+    Dispatcher::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        control,
+        Arc::new(FixedLauncher::new(PANE)),
+        HOST,
+    )
 }
 
 fn send_count(control: &RecordingControl) -> usize {
@@ -114,7 +131,10 @@ fn send_count(control: &RecordingControl) -> usize {
 }
 
 /// (state, uncertain code, run id) of one dispatch.
-async fn dispatch_row(pool: &SqlitePool, request_id: &str) -> (String, Option<String>, Option<String>) {
+async fn dispatch_row(
+    pool: &SqlitePool,
+    request_id: &str,
+) -> (String, Option<String>, Option<String>) {
     sqlx::query_as(
         "SELECT state, uncertain_code, run_id FROM supervisor_dispatches WHERE request_id = ?",
     )
@@ -129,7 +149,11 @@ async fn run_state(pool: &SqlitePool, goal_id: &str) -> RunState {
 }
 
 async fn bound_run(pool: &SqlitePool, goal_id: &str) -> Option<String> {
-    execution_binding_of(pool, goal_id).await.unwrap().unwrap().run_id
+    execution_binding_of(pool, goal_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .run_id
 }
 
 #[tokio::test]
@@ -176,7 +200,11 @@ async fn a_missing_start_receipt_stays_uncertain_and_is_not_resent() {
     );
     assert_eq!(
         dispatch_row(&pool, &request_id).await,
-        ("uncertain".to_owned(), Some("TURN_NOT_OBSERVED".to_owned()), None)
+        (
+            "uncertain".to_owned(),
+            Some("TURN_NOT_OBSERVED".to_owned()),
+            None
+        )
     );
     let accepted_at: Option<String> =
         sqlx::query_scalar("SELECT accepted_at FROM supervisor_dispatches WHERE request_id = ?")
@@ -184,9 +212,15 @@ async fn a_missing_start_receipt_stays_uncertain_and_is_not_resent() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert!(accepted_at.is_some(), "acceptance is recorded as its own fact");
+    assert!(
+        accepted_at.is_some(),
+        "acceptance is recorded as its own fact"
+    );
     assert_eq!(bound_run(&pool, &goal_id).await, None, "nothing started");
-    assert_eq!(run_state(&pool, &goal_id).await, RunState::DeliveryUncertain);
+    assert_eq!(
+        run_state(&pool, &goal_id).await,
+        RunState::DeliveryUncertain
+    );
     // The next drain finds nothing to send: an uncertain delivery waits for the owner.
     assert!(dispatcher.drain().await.is_empty());
     assert_eq!(send_count(&control), 1, "never resent");
@@ -223,10 +257,17 @@ async fn a_receipt_for_another_request_or_session_never_starts_the_run() {
         );
         assert_eq!(
             dispatch_row(&pool, &request_id).await,
-            ("uncertain".to_owned(), Some(RECEIPT_MISMATCH.to_owned()), None)
+            (
+                "uncertain".to_owned(),
+                Some(RECEIPT_MISMATCH.to_owned()),
+                None
+            )
         );
         assert_eq!(bound_run(&pool, &goal_id).await, None);
-        assert_eq!(run_state(&pool, &goal_id).await, RunState::DeliveryUncertain);
+        assert_eq!(
+            run_state(&pool, &goal_id).await,
+            RunState::DeliveryUncertain
+        );
         assert!(dispatcher.drain().await.is_empty());
         assert_eq!(send_count(&control), 1, "never resent");
     }
@@ -279,7 +320,10 @@ async fn a_failure_code_that_may_follow_a_write_is_uncertain_and_never_released(
         ("uncertain".to_owned(), Some("INTERNAL".to_owned()), None),
         "the row is not released: bytes may have been typed"
     );
-    assert_eq!(run_state(&pool, &goal_id).await, RunState::DeliveryUncertain);
+    assert_eq!(
+        run_state(&pool, &goal_id).await,
+        RunState::DeliveryUncertain
+    );
     assert!(dispatcher.drain().await.is_empty());
     assert_eq!(send_count(&control), 1, "never resent");
 }
@@ -293,16 +337,38 @@ async fn only_a_later_idle_reading_of_the_bound_pane_settles_a_pty_run() {
     let run = pty_run_id(PANE, EPOCH, 1);
     assert_eq!(bound_run(&pool, &goal_id).await, Some(run.clone()));
     // The start reading itself, another host's pane and another pane settle nothing.
-    for (host, pane, sequence) in [(HOST, PANE, 1), ("host-b", PANE, 9), (HOST, "pane-other", 9)] {
+    for (host, pane, sequence) in [
+        (HOST, PANE, 1),
+        ("host-b", PANE, 9),
+        (HOST, "pane-other", 9),
+    ] {
         assert_eq!(
-            record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), host, pane, EPOCH, sequence).await.unwrap(),
+            record_pty_settle(
+                &pool,
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                host,
+                pane,
+                EPOCH,
+                sequence
+            )
+            .await
+            .unwrap(),
             PtySettle::Ignored
         );
     }
     // A reading of another observer epoch (the daemon restarted) cannot be ordered against
     // the start: nothing is recorded, restart reconciliation decides.
     assert_eq!(
-        record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, PANE, "rc1", 9).await.unwrap(),
+        record_pty_settle(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            HOST,
+            PANE,
+            "rc1",
+            9
+        )
+        .await
+        .unwrap(),
         PtySettle::OtherEpoch {
             request_id: request_id.clone(),
             run_id: run.clone()
@@ -310,8 +376,16 @@ async fn only_a_later_idle_reading_of_the_bound_pane_settles_a_pty_run() {
     );
     assert_eq!(dispatch_row(&pool, &request_id).await.0, "started");
 
-    let PtySettle::Settled(settled) = record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, PANE, EPOCH, 2).await.unwrap()
-    else {
+    let PtySettle::Settled(settled) = record_pty_settle(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        HOST,
+        PANE,
+        EPOCH,
+        2,
+    )
+    .await
+    .unwrap() else {
         panic!("the next idle reading of the run's epoch settles it");
     };
     assert_eq!(settled.state, DispatchState::Settled);
@@ -319,7 +393,16 @@ async fn only_a_later_idle_reading_of_the_bound_pane_settles_a_pty_run() {
     assert_eq!(bound_run(&pool, &goal_id).await, None, "the live run ended");
     // A second idle reading has no live run to settle.
     assert_eq!(
-        record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, PANE, EPOCH, 3).await.unwrap(),
+        record_pty_settle(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            HOST,
+            PANE,
+            EPOCH,
+            3
+        )
+        .await
+        .unwrap(),
         PtySettle::Ignored
     );
 }
@@ -341,9 +424,16 @@ impl AgentControl for IdleBeforeCommit {
 
     async fn deliver(&self, send: &WorkerSend) -> Delivery {
         self.idle.note_idle(&send.session_id, EPOCH, 2);
-        let observed = record_pty_settle(&self.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, &send.session_id, EPOCH, 2)
-            .await
-            .unwrap();
+        let observed = record_pty_settle(
+            &self.pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            HOST,
+            &send.session_id,
+            EPOCH,
+            2,
+        )
+        .await
+        .unwrap();
         *self.observed.lock().unwrap() = Some(observed);
         Delivery::Started(StartReceipt {
             request_id: send.request_id.clone(),
@@ -365,7 +455,8 @@ async fn an_idle_reading_before_the_start_commits_still_settles_the_run() {
     });
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
     let dispatcher = Dispatcher::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new(PANE)),
         HOST,
@@ -391,7 +482,10 @@ async fn an_idle_reading_before_the_start_commits_still_settles_the_run() {
     );
     assert_eq!(bound_run(&pool, &goal_id).await, None);
     assert_eq!(run_state(&pool, &goal_id).await, RunState::Running);
-    assert_eq!(probe_rx.try_recv().ok().as_deref(), Some(request_id.as_str()));
+    assert_eq!(
+        probe_rx.try_recv().ok().as_deref(),
+        Some(request_id.as_str())
+    );
 }
 
 #[tokio::test]
@@ -399,16 +493,24 @@ async fn a_settle_right_after_the_start_never_strands_the_goal_in_dispatching() 
     let pool = owner_pool().await;
     let (goal_id, request_id) = admit(&pool, None, "Create result.txt containing READY.").await;
     let idle = Arc::new(IdleLedger::default());
-    let dispatcher =
-        pty_dispatcher(&pool, Arc::new(RecordingControl::observing())).with_idle_ledger(idle.clone());
+    let dispatcher = pty_dispatcher(&pool, Arc::new(RecordingControl::observing()))
+        .with_idle_ledger(idle.clone());
     dispatcher.drain().await;
     // The start and the move to running committed together.
     assert_eq!(run_state(&pool, &goal_id).await, RunState::Running);
     assert_eq!(dispatch_row(&pool, &request_id).await.0, "started");
     // The run ends at once: the observer's idle reading arrives after that commit.
     idle.note_idle(PANE, EPOCH, 2);
-    let PtySettle::Settled(settled) = record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), HOST, PANE, EPOCH, 2).await.unwrap()
-    else {
+    let PtySettle::Settled(settled) = record_pty_settle(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        HOST,
+        PANE,
+        EPOCH,
+        2,
+    )
+    .await
+    .unwrap() else {
         panic!("the idle reading after the start settles the run");
     };
     assert_eq!(settled.request_id, request_id);
@@ -442,11 +544,18 @@ async fn a_start_that_cannot_commit_with_its_running_goal_writes_no_start_and_is
     );
     assert_eq!(
         dispatch_row(&pool, &request_id).await,
-        ("uncertain".to_owned(), Some(START_NOT_RECORDED.to_owned()), None),
+        (
+            "uncertain".to_owned(),
+            Some(START_NOT_RECORDED.to_owned()),
+            None
+        ),
         "the start rolled back with the failed move: no run is recorded"
     );
     assert_eq!(bound_run(&pool, &goal_id).await, None);
-    assert_eq!(run_state(&pool, &goal_id).await, RunState::DeliveryUncertain);
+    assert_eq!(
+        run_state(&pool, &goal_id).await,
+        RunState::DeliveryUncertain
+    );
     assert!(dispatcher.drain().await.is_empty());
     assert_eq!(send_count(&control), 1, "never resent");
 }
@@ -497,7 +606,8 @@ async fn a_paired_host_run_settles_from_a_wait_on_that_host() {
     });
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
     let dispatcher = Dispatcher::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new(PANE)),
         LOCAL_HOST_ID,
@@ -510,7 +620,9 @@ async fn a_paired_host_run_settles_from_a_wait_on_that_host() {
             outcome: SendOutcome::Started,
         }]
     );
-    let noticed = timeout(DEADLINE, probe_rx.recv()).await.expect("settle probe");
+    let noticed = timeout(DEADLINE, probe_rx.recv())
+        .await
+        .expect("settle probe");
     assert_eq!(noticed.as_deref(), Some(request_id.as_str()));
     assert_eq!(
         dispatch_row(&pool, &request_id).await,
@@ -519,7 +631,13 @@ async fn a_paired_host_run_settles_from_a_wait_on_that_host() {
     assert_eq!(bound_run(&pool, &goal_id).await, None);
     assert_eq!(
         host_waits(&control),
-        vec![(Some(HOST.to_owned()), PANE.to_owned(), "idle".to_owned(), Some(EPOCH.to_owned()), 1)],
+        vec![(
+            Some(HOST.to_owned()),
+            PANE.to_owned(),
+            "idle".to_owned(),
+            Some(EPOCH.to_owned()),
+            1
+        )],
         "one wait on the host, for an idle reading after the start reading"
     );
 }
@@ -535,7 +653,8 @@ async fn a_dropped_dispatcher_ends_its_paired_settle_watches() {
     let control = Arc::new(RecordingControl::observing());
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
     let dispatcher = Dispatcher::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new(PANE)),
         LOCAL_HOST_ID,
@@ -551,8 +670,13 @@ async fn a_dropped_dispatcher_ends_its_paired_settle_watches() {
 
     drop(dispatcher);
 
-    let report = timeout(DEADLINE, probe_rx.recv()).await.expect("the watches ended with the dispatcher");
-    assert_eq!(report, None, "no settle was recorded after the dispatcher was dropped");
+    let report = timeout(DEADLINE, probe_rx.recv())
+        .await
+        .expect("the watches ended with the dispatcher");
+    assert_eq!(
+        report, None,
+        "no settle was recorded after the dispatcher was dropped"
+    );
     assert_eq!(dispatch_row(&pool, &request_id).await.0, "started");
 }
 
@@ -562,7 +686,11 @@ async fn a_paired_host_run_whose_end_cannot_be_observed_holds_its_goal() {
     let (goal_id, request_id) = paired_goal(&pool).await;
     // The default result is no wait reply at all.
     let control = Arc::new(RecordingControl::observing());
-    let worker = PtyWorker::new(control.clone(), Arc::clone(crate::supervisor::SupervisorRuntime::of_test_thread().revocations())).with_settle_watch(SettleWatch {
+    let worker = PtyWorker::new(
+        control.clone(),
+        Arc::clone(crate::supervisor::SupervisorRuntime::of_test_thread().revocations()),
+    )
+    .with_settle_watch(SettleWatch {
         wait: Duration::from_millis(10),
         backoff: Duration::ZERO,
         failures: 3,
@@ -570,7 +698,8 @@ async fn a_paired_host_run_whose_end_cannot_be_observed_holds_its_goal() {
     });
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
     let dispatcher = Dispatcher::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new(PANE)),
         LOCAL_HOST_ID,
@@ -584,7 +713,9 @@ async fn a_paired_host_run_whose_end_cannot_be_observed_holds_its_goal() {
             outcome: SendOutcome::Started,
         }]
     );
-    let noticed = timeout(DEADLINE, probe_rx.recv()).await.expect("unobserved probe");
+    let noticed = timeout(DEADLINE, probe_rx.recv())
+        .await
+        .expect("unobserved probe");
     assert_eq!(noticed.as_deref(), Some(request_id.as_str()));
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
     assert_eq!(goal.run_state, RunState::Degraded);
@@ -609,7 +740,10 @@ async fn a_paired_host_run_whose_end_cannot_be_observed_holds_its_goal() {
 async fn an_mhc_goal_without_a_worker_engine_is_held() {
     let pool = owner_pool().await;
     let (goal_id, request_id) = admit(&pool, Some(ExecutionKind::Mhc), "Create result.txt.").await;
-    let binding = execution_binding_of(&pool, &goal_id).await.unwrap().unwrap();
+    let binding = execution_binding_of(&pool, &goal_id)
+        .await
+        .unwrap()
+        .unwrap();
     attach_session(&pool, &goal_id, binding.generation, MHC_SESSION)
         .await
         .unwrap();
@@ -664,7 +798,11 @@ async fn mhc_peer(stream: DuplexStream, mut settle: mpsc::UnboundedReceiver<Stri
             }
         };
         for value in out {
-            if write.write_all(format!("{value}\n").as_bytes()).await.is_err() {
+            if write
+                .write_all(format!("{value}\n").as_bytes())
+                .await
+                .is_err()
+            {
                 return;
             }
         }
@@ -696,7 +834,8 @@ async fn mhc_fixture(
     let worker = MhcWorker::new(Arc::new(StdioEngine(client)), DEADLINE);
     let (probe_tx, probe_rx) = mpsc::unbounded_channel();
     let dispatcher = Dispatcher::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         Arc::new(RecordingControl::observing()),
         Arc::new(FixedLauncher::new(PANE)),
         HOST,
@@ -726,7 +865,9 @@ async fn an_mhc_started_prompt_starts_and_its_own_turn_settles_the_run() {
     assert_eq!(run_state(&pool, &goal_id).await, RunState::Running);
 
     settle.send(MHC_SESSION.to_owned()).unwrap();
-    let noticed = timeout(DEADLINE, settled.recv()).await.expect("settle probe");
+    let noticed = timeout(DEADLINE, settled.recv())
+        .await
+        .expect("settle probe");
     assert_eq!(noticed.as_deref(), Some(request_id.as_str()));
     assert_eq!(
         dispatch_row(&pool, &request_id).await,
@@ -751,9 +892,16 @@ async fn an_mhc_queued_prompt_is_accepted_but_not_started() {
     );
     assert_eq!(
         dispatch_row(&pool, &request_id).await,
-        ("uncertain".to_owned(), Some(MHC_PROMPT_QUEUED.to_owned()), None)
+        (
+            "uncertain".to_owned(),
+            Some(MHC_PROMPT_QUEUED.to_owned()),
+            None
+        )
     );
-    assert_eq!(run_state(&pool, &goal_id).await, RunState::DeliveryUncertain);
+    assert_eq!(
+        run_state(&pool, &goal_id).await,
+        RunState::DeliveryUncertain
+    );
     assert!(dispatcher.drain().await.is_empty(), "never resent");
 }
 
@@ -798,7 +946,12 @@ async fn an_mhc_settle_before_the_runs_start_never_ends_it() {
     // The settle after this run's start is the one reported.
     let (events_tx, events) = mpsc::unbounded_channel();
     let (notice, noticed) = oneshot::channel();
-    for kind in ["agent_settled", "agent_start", "message_end", "agent_settled"] {
+    for kind in [
+        "agent_settled",
+        "agent_start",
+        "message_end",
+        "agent_settled",
+    ] {
         events_tx.send(json!({"type": kind})).unwrap();
     }
     timeout(DEADLINE, settle_after_start(events, receipt(), notice))

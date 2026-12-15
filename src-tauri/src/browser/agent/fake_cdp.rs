@@ -40,7 +40,10 @@ pub struct FakeCdp {
 
 impl FakeCdp {
     /// Starts an engine for the tab `name` (unique per test: engine state is process wide).
-    pub fn start(name: &str, respond: impl Fn(&str, &Value) -> Reply + Send + Sync + 'static) -> Self {
+    pub fn start(
+        name: &str,
+        respond: impl Fn(&str, &Value) -> Reply + Send + Sync + 'static,
+    ) -> Self {
         Self::start_in_sessions(name, move |_, method, params| respond(method, params))
     }
 
@@ -58,43 +61,78 @@ impl FakeCdp {
             &[tab.as_str()],
             Arc::new(move |line: &str| {
                 let (tab, id, session, method, params) = match EngineCommand::parse(line) {
-                    Some(EngineCommand::Devtools { tab, id, method, params }) => (tab, id, None, method, params),
-                    Some(EngineCommand::SessionDevtools { tab, id, session, method, params }) => {
-                        (tab, id, Some(session), method, params)
-                    }
+                    Some(EngineCommand::Devtools {
+                        tab,
+                        id,
+                        method,
+                        params,
+                    }) => (tab, id, None, method, params),
+                    Some(EngineCommand::SessionDevtools {
+                        tab,
+                        id,
+                        session,
+                        method,
+                        params,
+                    }) => (tab, id, Some(session), method, params),
                     _ => return Some(Vec::new()),
                 };
                 let params: Value = serde_json::from_str(&params).expect("CDP params are JSON");
-                recorded.lock().push((session.clone(), method.clone(), params.clone()));
+                recorded
+                    .lock()
+                    .push((session.clone(), method.clone(), params.clone()));
                 let mut lines = Vec::new();
                 let mut reply = respond(session.as_deref(), &method, &params);
                 while let Reply::Events(events, next) = reply {
                     for (session, method, params) in events {
                         lines.push(
-                            Event::DevtoolsEvent { tab: tab.clone(), session, method, params: params.to_string() }
-                                .to_line(),
+                            Event::DevtoolsEvent {
+                                tab: tab.clone(),
+                                session,
+                                method,
+                                params: params.to_string(),
+                            }
+                            .to_line(),
                         );
                     }
                     reply = *next;
                 }
                 let (ok, result) = match reply {
                     Reply::Ok(result) => (true, result.to_string()),
-                    Reply::Fail(message) => (false, json!({ "code": -32000, "message": message }).to_string()),
+                    Reply::Fail(message) => (
+                        false,
+                        json!({ "code": -32000, "message": message }).to_string(),
+                    ),
                     Reply::Raw(text) => (true, text.to_string()),
                     Reply::Silent => return Some(lines),
                     Reply::Exit => return None,
                     Reply::Events(..) => unreachable!("unwrapped above"),
                 };
-                lines.push(Event::Devtools { tab, id, ok, result }.to_line());
+                lines.push(
+                    Event::Devtools {
+                        tab,
+                        id,
+                        ok,
+                        result,
+                    }
+                    .to_line(),
+                );
                 Some(lines)
             }),
         );
-        Self { tab, profile, calls }
+        Self {
+            tab,
+            profile,
+            calls,
+        }
     }
 
     /// Every call so far: method and params.
     pub fn calls(&self) -> Vec<(String, Value)> {
-        self.calls.lock().iter().map(|(_, method, params)| (method.clone(), params.clone())).collect()
+        self.calls
+            .lock()
+            .iter()
+            .map(|(_, method, params)| (method.clone(), params.clone()))
+            .collect()
     }
 
     /// Every call so far with the child session it went to.
@@ -104,7 +142,11 @@ impl FakeCdp {
 
     /// The methods called so far, in order.
     pub fn methods(&self) -> Vec<String> {
-        self.calls.lock().iter().map(|(_, method, _)| method.clone()).collect()
+        self.calls
+            .lock()
+            .iter()
+            .map(|(_, method, _)| method.clone())
+            .collect()
     }
 
     /// Makes this stand-in announce `features` only, as an engine build that predates the rest.
@@ -118,7 +160,12 @@ impl FakeCdp {
             .lock()
             .iter()
             .filter(|(_, method, _)| method == "Runtime.evaluate")
-            .map(|(_, _, params)| params["expression"].as_str().unwrap_or_default().to_string())
+            .map(|(_, _, params)| {
+                params["expression"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
             .collect()
     }
 }
@@ -139,7 +186,9 @@ pub fn evaluated(value: Value) -> Reply {
 /// `None` for any other method.
 pub fn world(method: &str, context: i64) -> Option<Reply> {
     match method {
-        "Page.getFrameTree" => Some(Reply::Ok(json!({ "frameTree": { "frame": { "id": "main-frame" } } }))),
+        "Page.getFrameTree" => Some(Reply::Ok(
+            json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
+        )),
         "Page.createIsolatedWorld" => Some(Reply::Ok(json!({ "executionContextId": context }))),
         // The frame pass of an observe; a page with no out-of-process frames attaches nothing.
         "Target.setAutoAttach" => Some(Reply::Ok(json!({}))),

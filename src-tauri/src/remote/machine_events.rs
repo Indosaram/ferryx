@@ -24,12 +24,12 @@ pub struct MachineEvents {
 #[cfg(test)]
 #[path = "machine_event_cancellation_tests.rs"]
 mod machine_event_cancellation_tests;
-#[cfg(test)]
-#[path = "machine_event_snapshot_race_tests.rs"]
-mod machine_event_snapshot_race_tests;
 #[cfg(all(test, unix))]
 #[path = "machine_event_prompt_push_tests.rs"]
 mod machine_event_prompt_push_tests;
+#[cfg(test)]
+#[path = "machine_event_snapshot_race_tests.rs"]
+mod machine_event_snapshot_race_tests;
 
 /// Test-only: every panel-channel frame a socket finished handling (sent or withheld), per
 /// device, so a test knows a frame was decided before it publishes the next event.
@@ -45,7 +45,10 @@ pub(crate) mod panel_frame_probe {
     /// Starts recording the panel frames `device` handles from now on.
     pub(crate) fn watch(device: &str) -> mpsc::UnboundedReceiver<Value> {
         let (sender, receiver) = mpsc::unbounded_channel();
-        HANDLED.lock().get_or_insert_with(HashMap::new).insert(device.to_owned(), sender);
+        HANDLED
+            .lock()
+            .get_or_insert_with(HashMap::new)
+            .insert(device.to_owned(), sender);
         receiver
     }
 
@@ -97,8 +100,7 @@ pub(crate) fn panel_session_removed_frame(host_id: &str, session_id: &str) -> St
 
 /// Whether `text` is a peer's heartbeat, which the host answers itself on the socket.
 fn is_heartbeat_ping(text: &str) -> bool {
-    serde_json::from_str::<Value>(text)
-        .is_ok_and(|frame| frame["type"] == "heartbeat.ping")
+    serde_json::from_str::<Value>(text).is_ok_and(|frame| frame["type"] == "heartbeat.ping")
 }
 
 /// Sessions removed while this socket ran, each with the agent bus head at its removal.
@@ -118,7 +120,10 @@ impl PanelTombstones {
         self.removed.insert(session_id.to_owned(), sequence);
     }
 
-    pub(crate) fn admits(&self, observation: &crate::agent_control::events::AgentObservation) -> bool {
+    pub(crate) fn admits(
+        &self,
+        observation: &crate::agent_control::events::AgentObservation,
+    ) -> bool {
         self.removed
             .get(&observation.session_id)
             .is_none_or(|floor| observation.sequence > *floor)
@@ -182,7 +187,11 @@ fn panel_work_frame(host_id: &str, work: &PanelWork, owner: bool) -> String {
             )),
         );
     }
-    panel_session_frame(host_id, &work.observation, work.session.as_ref().filter(|_| owner))
+    panel_session_frame(
+        host_id,
+        &work.observation,
+        work.session.as_ref().filter(|_| owner),
+    )
 }
 
 /// The text of an owner-channel frame for this device right now: `None` unless the device
@@ -206,7 +215,15 @@ async fn push_text(socket: &mut axum::extract::ws::WebSocket, text: String) -> b
 /// An acknowledgement on an unchanged screen flips only `read`, and still makes one.
 #[derive(Default)]
 pub(crate) struct PanelTransitions {
-    seen: std::collections::HashMap<String, (crate::agent_control::AgentControlState, Option<String>, bool, Option<i64>)>,
+    seen: std::collections::HashMap<
+        String,
+        (
+            crate::agent_control::AgentControlState,
+            Option<String>,
+            bool,
+            Option<i64>,
+        ),
+    >,
 }
 
 /// Sessions remembered at once; past it the memory restarts and one spare frame per session is sent.
@@ -222,12 +239,22 @@ impl PanelTransitions {
         self.seen.clear();
     }
 
-    pub(crate) fn moved(&mut self, observation: &crate::agent_control::events::AgentObservation) -> bool {
-        let reading = (observation.state, observation.prompt_id.clone(), observation.read, observation.lease_expires_at_ms);
+    pub(crate) fn moved(
+        &mut self,
+        observation: &crate::agent_control::events::AgentObservation,
+    ) -> bool {
+        let reading = (
+            observation.state,
+            observation.prompt_id.clone(),
+            observation.read,
+            observation.lease_expires_at_ms,
+        );
         if self.seen.get(&observation.session_id) == Some(&reading) {
             return false;
         }
-        if self.seen.len() >= PANEL_TRANSITIONS_MAX && !self.seen.contains_key(&observation.session_id) {
+        if self.seen.len() >= PANEL_TRANSITIONS_MAX
+            && !self.seen.contains_key(&observation.session_id)
+        {
             self.seen.clear();
         }
         self.seen.insert(observation.session_id.clone(), reading);
@@ -435,7 +462,9 @@ pub(crate) async fn serve(
     let host_id = super::reference_chat::files::reference_host_id();
     // The owner's fleet read can take a second; it runs on this worker so the socket loop keeps
     // forwarding other events. Dropping the set on exit aborts the worker.
-    let (work_tx, mut work_rx) = tokio::sync::mpsc::channel::<crate::agent_control::events::AgentObservation>(PANEL_WORK_QUEUE);
+    let (work_tx, mut work_rx) = tokio::sync::mpsc::channel::<
+        crate::agent_control::events::AgentObservation,
+    >(PANEL_WORK_QUEUE);
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<PanelWork>(PANEL_WORK_QUEUE);
     let mut panel_worker = tokio::task::JoinSet::new();
     panel_worker.spawn({
@@ -456,7 +485,15 @@ pub(crate) async fn serve(
                 } else {
                     (None, false)
                 };
-                if out_tx.send(PanelWork { observation, session, failed }).await.is_err() {
+                if out_tx
+                    .send(PanelWork {
+                        observation,
+                        session,
+                        failed,
+                    })
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -510,7 +547,9 @@ pub(crate) async fn serve(
                     .machine_sessions_routed(epoch)
                     .await
                     .map_err(crate::ipc::IpcError::internal)?;
-                sessions.merge_legacy_peer_sessions(&mut inventory, &token).await;
+                sessions
+                    .merge_legacy_peer_sessions(&mut inventory, &token)
+                    .await;
                 for session in &inventory.sessions {
                     if sessions
                         .router()
@@ -809,12 +848,18 @@ mod panel_frame_tests {
         older.sequence = 5;
         assert!(tombstones.admits(&older));
         tombstones.removed("s1", 6);
-        assert!(!tombstones.admits(&older), "queued before the removal: dropped");
+        assert!(
+            !tombstones.admits(&older),
+            "queued before the removal: dropped"
+        );
         older.sequence = 6;
         assert!(!tombstones.admits(&older));
         let mut later = observation();
         later.sequence = 7;
-        assert!(tombstones.admits(&later), "a reused id after the removal passes");
+        assert!(
+            tombstones.admits(&later),
+            "a reused id after the removal passes"
+        );
         later.session_id = "s2".into();
         later.sequence = 1;
         assert!(tombstones.admits(&later), "other sessions are untouched");
@@ -911,7 +956,8 @@ mod panel_frame_tests {
 
     #[test]
     fn a_non_owner_panel_frame_names_the_transition_and_carries_no_prompt_body() {
-        let frame: Value = serde_json::from_str(&panel_session_frame("mac", &observation(), None)).unwrap();
+        let frame: Value =
+            serde_json::from_str(&panel_session_frame("mac", &observation(), None)).unwrap();
         assert_eq!(frame["type"], PANEL_SESSION_EVENT);
         assert_eq!(frame["sessionRef"], "mac:s1");
         assert_eq!(frame["state"], "blocked");
@@ -924,34 +970,55 @@ mod panel_frame_tests {
     fn an_owner_panel_frame_carries_the_fleet_session_with_its_question() {
         let session = session();
         let frame: Value =
-            serde_json::from_str(&panel_session_frame("mac", &observation(), Some(&session))).unwrap();
+            serde_json::from_str(&panel_session_frame("mac", &observation(), Some(&session)))
+                .unwrap();
         assert_eq!(frame["type"], PANEL_SESSION_EVENT);
-        assert_eq!(frame["session"]["pendingPrompt"]["question"], "Run the migration?");
+        assert_eq!(
+            frame["session"]["pendingPrompt"]["question"],
+            "Run the migration?"
+        );
         assert_eq!(frame["session"]["sessionRef"], "mac:s1");
     }
 
     #[test]
     fn an_owner_frame_without_its_session_is_a_resync_never_a_session_less_panel_session() {
-        let failed = PanelWork { observation: observation(), session: None, failed: true };
+        let failed = PanelWork {
+            observation: observation(),
+            session: None,
+            failed: true,
+        };
         let frame: Value = serde_json::from_str(&panel_work_frame("mac", &failed, true)).unwrap();
         assert_eq!(frame["type"], PANEL_RESYNC_EVENT);
         assert_eq!(frame["reason"], "sessionUnavailable");
         assert_eq!(frame["sessionRef"], "mac:s1");
-        assert!(frame.get("session").is_none() && !frame.to_string().contains("Run the migration?"));
+        assert!(
+            frame.get("session").is_none() && !frame.to_string().contains("Run the migration?")
+        );
     }
 
     #[test]
     fn a_device_that_lost_agent_control_during_the_read_gets_the_slim_frame_without_a_body() {
-        let read = PanelWork { observation: observation(), session: Some(session()), failed: false };
+        let read = PanelWork {
+            observation: observation(),
+            session: Some(session()),
+            failed: false,
+        };
         let owner: Value = serde_json::from_str(&panel_work_frame("mac", &read, true)).unwrap();
-        assert_eq!(owner["session"]["pendingPrompt"]["question"], "Run the migration?");
+        assert_eq!(
+            owner["session"]["pendingPrompt"]["question"],
+            "Run the migration?"
+        );
         let demoted = panel_work_frame("mac", &read, false);
         let demoted: Value = serde_json::from_str(&demoted).unwrap();
         assert_eq!(demoted["type"], PANEL_SESSION_EVENT);
         assert!(demoted.get("session").is_none(), "{demoted}");
         assert!(!demoted.to_string().contains("Run the migration?"));
         // A non-owner never sees a failed read either: it is just a slim transition.
-        let failed = PanelWork { observation: observation(), session: None, failed: true };
+        let failed = PanelWork {
+            observation: observation(),
+            session: None,
+            failed: true,
+        };
         let slim: Value = serde_json::from_str(&panel_work_frame("mac", &failed, false)).unwrap();
         assert_eq!(slim["type"], PANEL_SESSION_EVENT);
     }
@@ -959,13 +1026,16 @@ mod panel_frame_tests {
     #[test]
     fn owner_channel_frames_are_text_for_an_owner_and_nothing_otherwise() {
         let frame = json!({"type": "panel.decision", "decision": {"prompt": {"question": "Run the migration?"}}});
-        assert!(owner_panel_frame(true, &frame).is_some_and(|text| text.contains("Run the migration?")));
+        assert!(
+            owner_panel_frame(true, &frame).is_some_and(|text| text.contains("Run the migration?"))
+        );
         assert_eq!(owner_panel_frame(false, &frame), None);
     }
 
     #[test]
     fn a_resync_frame_names_its_reason_and_the_frames_lost() {
-        let frame: Value = serde_json::from_str(&panel_resync_frame("lagged", Some(12), None)).unwrap();
+        let frame: Value =
+            serde_json::from_str(&panel_resync_frame("lagged", Some(12), None)).unwrap();
         assert_eq!(frame["type"], PANEL_RESYNC_EVENT);
         assert_eq!(frame["reason"], "lagged");
         assert_eq!(frame["skipped"], 12);
@@ -978,7 +1048,10 @@ mod panel_frame_tests {
         assert!(transitions.moved(&observation()));
         assert!(!transitions.moved(&observation()));
         transitions.clear();
-        assert!(transitions.moved(&observation()), "a lag resync re-announces every session");
+        assert!(
+            transitions.moved(&observation()),
+            "a lag resync re-announces every session"
+        );
     }
 
     #[test]
@@ -988,7 +1061,10 @@ mod panel_frame_tests {
         assert!(transitions.moved(&first));
         let mut revision_only = first.clone();
         revision_only.screen_revision = Some("r2".into());
-        assert!(!transitions.moved(&revision_only), "a screen change alone is not a transition");
+        assert!(
+            !transitions.moved(&revision_only),
+            "a screen change alone is not a transition"
+        );
         let mut working = first.clone();
         working.state = AgentControlState::Working;
         working.prompt_id = None;
@@ -1014,12 +1090,25 @@ mod panel_frame_tests {
         });
         assert!(transitions.moved(&open));
         let acked = bus.acknowledge("s1").expect("a reading exists");
-        assert_eq!((acked.state, acked.prompt_id.as_deref(), acked.screen_revision.as_deref()), (open.state, Some("p1"), Some("r1")));
-        assert!(transitions.moved(&acked), "only read flipped, and that is a transition");
+        assert_eq!(
+            (
+                acked.state,
+                acked.prompt_id.as_deref(),
+                acked.screen_revision.as_deref()
+            ),
+            (open.state, Some("p1"), Some("r1"))
+        );
+        assert!(
+            transitions.moved(&acked),
+            "only read flipped, and that is a transition"
+        );
         let frame: Value = serde_json::from_str(&panel_session_frame("mac", &acked, None)).unwrap();
         assert_eq!(frame["type"], PANEL_SESSION_EVENT);
         assert_eq!(frame["sessionRef"], "mac:s1");
         assert_eq!(frame["read"], true);
-        assert!(!transitions.moved(&acked), "the same read reading is not news twice");
+        assert!(
+            !transitions.moved(&acked),
+            "the same read reading is not news twice"
+        );
     }
 }

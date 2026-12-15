@@ -18,7 +18,9 @@ impl Gateway {
         let addr = listener.local_addr().unwrap();
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(async move {
-            axum::serve(listener, create_remote_router(state)).await.unwrap();
+            axum::serve(listener, create_remote_router(state))
+                .await
+                .unwrap();
         });
         Self { addr, tasks }
     }
@@ -63,7 +65,9 @@ fn pair_and_age(state: &RemoteGatewayState, day: u64) -> String {
     let auth = &state.auth_manager;
     auth.set_test_clock(T0);
     let code = auth.create_pairing_code(DevicePermission::Control);
-    let (token, _) = auth.exchange_pairing_code(&code, "lifetime fixture").unwrap();
+    let (token, _) = auth
+        .exchange_pairing_code(&code, "lifetime fixture")
+        .unwrap();
     let mut at = 0;
     while at + 25 < day {
         at += 25;
@@ -157,7 +161,9 @@ fn a_legacy_token_without_issue_time_starts_its_lifetime_on_first_use() {
     assert!(!auth.token_near_expiry("legacy-token"));
     let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert!(
-        stored["tokenMeta"]["legacy-token"]["issuedAt"].as_u64().is_some(),
+        stored["tokenMeta"]["legacy-token"]["issuedAt"]
+            .as_u64()
+            .is_some(),
         "the first use durably stamps the legacy token: {stored}"
     );
 }

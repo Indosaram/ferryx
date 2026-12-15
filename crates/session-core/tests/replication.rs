@@ -1,14 +1,17 @@
 mod common;
 
+use fxsh::types::{Cell, ExitInfo, RowData};
+use fxsh::Uuid;
 use proptest::prelude::*;
 use session_core::budget::{Allocator, RequestKey};
 use session_core::replica::{diff, merge, Replica};
 use session_core::subscription::{BudgetState, Effect, Subscription};
-use fxsh::types::{Cell, ExitInfo, RowData};
-use fxsh::Uuid;
 
 fn row(cols: u16, tag: u32) -> RowData {
-    let mut r = RowData { wrapped: tag % 2 == 1, cells: vec![Cell::BLANK; cols as usize] };
+    let mut r = RowData {
+        wrapped: tag % 2 == 1,
+        cells: vec![Cell::BLANK; cols as usize],
+    };
     r.cells[0].codepoint = 'a' as u32 + tag % 26;
     r
 }
@@ -59,7 +62,12 @@ fn step(s: &mut Replica, next_line: &mut u64, o: &Op) {
             s.hyperlinks.insert(*l as u32, format!("https://e/{l}"));
             s.screen[*r as usize].cells[1].hyperlink_id = *l as u32;
         }
-        Op::Exit => s.exit_info = Some(ExitInfo { exit_code: Some(0), posix_signal: None }),
+        Op::Exit => {
+            s.exit_info = Some(ExitInfo {
+                exit_code: Some(0),
+                posix_signal: None,
+            })
+        }
     }
     s.prune_hyperlinks();
 }
@@ -169,26 +177,48 @@ impl World {
         for e in fx {
             match e {
                 Effect::RequestReservation { request_seq, .. } => {
-                    let g = self.alloc.request(RequestKey { session: [0; 16], subscription_id: i as u64, request_seq });
+                    let g = self.alloc.request(RequestKey {
+                        session: [0; 16],
+                        subscription_id: i as u64,
+                        request_seq,
+                    });
                     self.route(g);
                 }
                 Effect::CancelRequest { request_seq, .. } => {
-                    let g = self.alloc.cancel(RequestKey { session: [0; 16], subscription_id: i as u64, request_seq });
+                    let g = self.alloc.cancel(RequestKey {
+                        session: [0; 16],
+                        subscription_id: i as u64,
+                        request_seq,
+                    });
                     self.route(g);
                 }
                 Effect::ReturnReservation { reservation_id } => {
                     let g = self.alloc.give_back(reservation_id);
                     self.route(g);
                 }
-                Effect::BuildSnapshot { snapshot_id, reservation_id, .. } => self.written.push((i, reservation_id, snapshot_id)),
+                Effect::BuildSnapshot {
+                    snapshot_id,
+                    reservation_id,
+                    ..
+                } => self.written.push((i, reservation_id, snapshot_id)),
                 Effect::DropPending { snapshot_id, .. } => {
-                    let found: Vec<_> = self.written.iter().filter(|(j, _, s)| *j == i && *s == snapshot_id).cloned().collect();
-                    self.written.retain(|(j, _, s)| !(*j == i && *s == snapshot_id));
+                    let found: Vec<_> = self
+                        .written
+                        .iter()
+                        .filter(|(j, _, s)| *j == i && *s == snapshot_id)
+                        .cloned()
+                        .collect();
+                    self.written
+                        .retain(|(j, _, s)| !(*j == i && *s == snapshot_id));
                     for (j, r, s) in found {
                         self.released.push((j, r, s));
                     }
                 }
-                Effect::ArmDeadline { reservation_id, snapshot_id, .. } => self.deadlines.push((i, reservation_id, snapshot_id)),
+                Effect::ArmDeadline {
+                    reservation_id,
+                    snapshot_id,
+                    ..
+                } => self.deadlines.push((i, reservation_id, snapshot_id)),
                 Effect::CancelDeadline { .. } => self.deadlines.retain(|(j, _, _)| *j != i),
                 Effect::CloseSlowConsumer { .. } | Effect::SendAck(_) | Effect::SendDelta(_) => {}
             }
@@ -197,7 +227,11 @@ impl World {
 
     fn route(&mut self, grants: Vec<session_core::budget::Grant>) {
         for g in grants {
-            self.grants.push((g.key.subscription_id as usize, g.key.request_seq, g.reservation_id));
+            self.grants.push((
+                g.key.subscription_id as usize,
+                g.key.request_seq,
+                g.reservation_id,
+            ));
         }
     }
 }

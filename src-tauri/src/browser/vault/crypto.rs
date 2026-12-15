@@ -126,7 +126,9 @@ where
     deserializer.deserialize_seq(BoundedBytesVisitor::<MAX>)
 }
 
-fn deserialize_nonce<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+fn deserialize_nonce<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<u8>, D::Error> {
     bounded::<D, MAX_VAULT_ENVELOPE_NONCE_LEN>(deserializer)
 }
 
@@ -261,7 +263,11 @@ pub fn encrypt_record(
     let metadata_aad = record_aad(purpose, key.version, aad);
     let cipher = Aes256Gcm::new_from_slice(&key.bytes).map_err(|_| VaultCryptoError::Encryption)?;
     let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &metadata_aad, buffer.as_mut_slice())
+        .encrypt_in_place_detached(
+            Nonce::from_slice(&nonce),
+            &metadata_aad,
+            buffer.as_mut_slice(),
+        )
         .map_err(|_| VaultCryptoError::Encryption)?;
     Ok(VaultCiphertextEnvelope {
         schema_version: VaultSchemaVersion::V1,
@@ -335,7 +341,11 @@ fn random_nonce() -> Result<[u8; NONCE_LEN], VaultCryptoError> {
     Ok(nonce)
 }
 
-fn record_aad(purpose: VaultCiphertextPurpose, key_version: VaultKeyVersion, aad: &[u8]) -> Vec<u8> {
+fn record_aad(
+    purpose: VaultCiphertextPurpose,
+    key_version: VaultKeyVersion,
+    aad: &[u8],
+) -> Vec<u8> {
     let purpose_byte = match purpose {
         VaultCiphertextPurpose::VaultItem => 1,
         VaultCiphertextPurpose::TotpSeed => 2,

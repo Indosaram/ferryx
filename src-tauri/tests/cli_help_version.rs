@@ -100,7 +100,9 @@ fn vault_mcp_stdio_answers_initialize_and_tools_list_with_pure_json() {
         .expect("write initialize");
     stdin.flush().expect("flush initialize");
     let mut init_line = String::new();
-    reader.read_line(&mut init_line).expect("read initialize reply");
+    reader
+        .read_line(&mut init_line)
+        .expect("read initialize reply");
 
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
@@ -110,7 +112,9 @@ fn vault_mcp_stdio_answers_initialize_and_tools_list_with_pure_json() {
         .expect("write tools/list");
     stdin.flush().expect("flush tools/list");
     let mut tools_line = String::new();
-    reader.read_line(&mut tools_line).expect("read tools/list reply");
+    reader
+        .read_line(&mut tools_line)
+        .expect("read tools/list reply");
 
     let _ = child.kill();
     let _ = child.wait();

@@ -124,7 +124,12 @@ fn disk_scan_merges_dirty_locked_prunable_and_detached_metadata() {
     let detached_arg = git::normalize_path_for_git(&detached);
     git::run_git(
         manager.repo_root(),
-        &["worktree", "add", "--detach", detached_arg.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            detached_arg.to_str().unwrap(),
+        ],
     )
     .unwrap();
     fs::write(locked.join("scratch"), b"dirty").unwrap();

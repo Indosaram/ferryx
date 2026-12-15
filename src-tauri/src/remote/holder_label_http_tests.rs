@@ -28,7 +28,10 @@ async fn refusal_body_for_holder_named_with(
     let outcome = std::panic::AssertUnwindSafe(async {
         let session = fixture.create().await;
         let id = session["target"]["sessionId"].as_str().unwrap().to_string();
-        let epoch = session["target"]["daemonEpoch"].as_str().unwrap().to_string();
+        let epoch = session["target"]["daemonEpoch"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let code = fixture
             .state
             .auth_manager
@@ -72,7 +75,9 @@ async fn refusal_body_for_holder_named_with(
             format!("Bearer {}", fixture.token).parse().unwrap(),
         );
         if json_refusal {
-            request.headers_mut().insert("x-ferryx-refusal-format", "json".parse().unwrap());
+            request
+                .headers_mut()
+                .insert("x-ferryx-refusal-format", "json".parse().unwrap());
         }
         let result = tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(request))
             .await
@@ -134,7 +139,11 @@ async fn control_conflict_names_the_pairing_registered_holder() {
         Some(requested),
         "the detail line is the holder's registered name: {body:?}"
     );
-    assert_eq!(lines.next(), None, "nothing follows the holder name: {body:?}");
+    assert_eq!(
+        lines.next(),
+        None,
+        "nothing follows the holder name: {body:?}"
+    );
 }
 
 #[tokio::test]
@@ -154,7 +163,11 @@ async fn control_conflict_names_remote_device_when_pairing_carried_no_name() {
 async fn control_conflict_names_at_most_the_registration_name_limit() {
     let requested = "Holder ".repeat(50);
     let (registered, body) = refusal_body_for_holder_named(&requested).await;
-    assert_eq!(registered.chars().count(), 100, "registered: {registered:?}");
+    assert_eq!(
+        registered.chars().count(),
+        100,
+        "registered: {registered:?}"
+    );
     assert_eq!(body, format!("CONTROL_CONFLICT\n{registered}"));
     assert_eq!(body.lines().count(), 2, "one code line plus one name line");
 }
@@ -166,8 +179,7 @@ async fn a_holder_name_cannot_forge_the_typed_code_line() {
     // refusal folds it out, and the code line stays the one the gateway wrote.
     assert_eq!(registered, "Evil\nFAKE_CODE");
     assert_eq!(
-        body,
-        "CONTROL_CONFLICT\nEvilFAKE_CODE",
+        body, "CONTROL_CONFLICT\nEvilFAKE_CODE",
         "an injected line break must not create a second code line: {body:?}"
     );
     assert_eq!(body.lines().count(), 2, "one code line plus one name line");
@@ -220,7 +232,8 @@ async fn owner_hop_preserves_negotiated_conflict() {
 
     const ID: &str = "held-by-predecessor";
     const PLAIN: &str = "CONTROL_CONFLICT\nOther phone";
-    const JSON: &str = r#"{"code":"CONTROL_CONFLICT","details":{"holder":"Other phone","takeover":false}}"#;
+    const JSON: &str =
+        r#"{"code":"CONTROL_CONFLICT","details":{"holder":"Other phone","takeover":false}}"#;
     let fixture = Fixture::new().await;
     let outcome = std::panic::AssertUnwindSafe(async {
         let path = fixture.root.path().join("owner.sock");
@@ -288,5 +301,7 @@ async fn owner_hop_preserves_negotiated_conflict() {
         }
     }).catch_unwind().await;
     fixture.cleanup().await;
-    if let Err(panic) = outcome { std::panic::resume_unwind(panic); }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }

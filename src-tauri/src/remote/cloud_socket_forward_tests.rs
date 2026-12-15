@@ -169,20 +169,16 @@ impl Harness {
             "an opaque session must be issuable for the registered machine"
         );
 
-        let gateway_addr = fixture
-            .base
-            .trim_start_matches("http://")
-            .to_owned();
+        let gateway_addr = fixture.base.trim_start_matches("http://").to_owned();
         let ws_origin = relay_origin.replace("http://", "ws://");
         tasks.push(tokio::spawn({
             let session = session.clone();
             let machine_attach = machine_attach.clone();
             async move {
-                let (ws, _) = tokio_tungstenite::connect_async(format!(
-                    "{ws_origin}/tunnel/data/{session}"
-                ))
-                .await
-                .expect("machine data half");
+                let (ws, _) =
+                    tokio_tungstenite::connect_async(format!("{ws_origin}/tunnel/data/{session}"))
+                        .await
+                        .expect("machine data half");
                 let transport = establish_session(
                     WebSocketByteStream::new(ws),
                     true,
@@ -225,16 +221,16 @@ impl Harness {
         &self,
         token: &str,
     ) -> Result<
-        tokio_tungstenite::WebSocketStream<MaybeTlsStream<crate::paired_host::secure_http::PairedStream>>,
+        tokio_tungstenite::WebSocketStream<
+            MaybeTlsStream<crate::paired_host::secure_http::PairedStream>,
+        >,
         WsError,
     > {
         let ws_origin = self.relay_origin.replace("http://", "ws://");
-        let (ws, _) = tokio_tungstenite::connect_async(format!(
-            "{ws_origin}/tunnel/opaque/{}",
-            self.session
-        ))
-        .await
-        .expect("client data half");
+        let (ws, _) =
+            tokio_tungstenite::connect_async(format!("{ws_origin}/tunnel/opaque/{}", self.session))
+                .await
+                .expect("client data half");
 
         let secure = attach_opaque_session(
             ws,

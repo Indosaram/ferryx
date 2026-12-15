@@ -243,7 +243,9 @@ unsafe extern "C" fn terminal_program_status_callback(
             owned_string(raw.message),
         )
     };
-    let progress = u8::try_from(raw.progress).ok().filter(|value| *value <= 100);
+    let progress = u8::try_from(raw.progress)
+        .ok()
+        .filter(|value| *value <= 100);
     deliver(
         ctx,
         ProgramStatusEvent::Report(ProgramStatusReport {
@@ -298,8 +300,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        ProgramStatusEvent, ProgramStatusKind, ProgramStatusReport, ProgramStatusState,
-        PromptKind,
+        ProgramStatusEvent, ProgramStatusKind, ProgramStatusReport, ProgramStatusState, PromptKind,
     };
     use crate::native_terminal::engine::TerminalEngine;
     use crate::native_terminal::NativeTerminal;

@@ -425,7 +425,10 @@ mod tests {
 
         // Late creation attempt is rejected:
         let linked = link("popup-late", "opener-race", "p_fast_close");
-        assert!(!linked, "link must return false when handle was already pending close");
+        assert!(
+            !linked,
+            "link must return false when handle was already pending close"
+        );
         assert_eq!(lookup("popup-late"), None);
         assert_eq!(popup_for_handle("opener-race", "p_fast_close"), None);
         assert!(!is_pending_close("opener-race", "p_fast_close"));
@@ -647,8 +650,14 @@ mod tests {
         assert!(target_origin_permits(None, None));
         assert!(target_origin_permits(None, Some("*")));
         assert!(!target_origin_permits(None, Some("https://a.com")));
-        assert!(target_origin_permits(Some("https://a.com"), Some("https://a.com")));
-        assert!(!target_origin_permits(Some("https://b.com"), Some("https://a.com")));
+        assert!(target_origin_permits(
+            Some("https://a.com"),
+            Some("https://a.com")
+        ));
+        assert!(!target_origin_permits(
+            Some("https://b.com"),
+            Some("https://a.com")
+        ));
         assert!(target_origin_permits(Some("https://b.com"), None));
     }
 

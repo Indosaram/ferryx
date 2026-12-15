@@ -444,7 +444,9 @@ fn ensure_pairing_record(
 pub struct WorkerControlClient;
 
 impl WorkerControlClient {
-    pub fn status(endpoint: &WorkerControlEndpoint) -> Result<WorkerControlStatus, WorkerControlError> {
+    pub fn status(
+        endpoint: &WorkerControlEndpoint,
+    ) -> Result<WorkerControlStatus, WorkerControlError> {
         match Self::call(endpoint, WorkerControlOp::Status)? {
             WorkerControlPayload::Status(status) => Ok(status),
             _ => Err(WorkerControlError {
@@ -559,10 +561,12 @@ impl WorkerControlClient {
             message: error.to_string(),
         })?;
         wire.push(b'\n');
-        stream.write_all(&wire).map_err(|error| WorkerControlError {
-            code: "IO_ERROR".into(),
-            message: error.to_string(),
-        })?;
+        stream
+            .write_all(&wire)
+            .map_err(|error| WorkerControlError {
+                code: "IO_ERROR".into(),
+                message: error.to_string(),
+            })?;
         stream.flush().map_err(|error| WorkerControlError {
             code: "IO_ERROR".into(),
             message: error.to_string(),
@@ -691,8 +695,8 @@ mod tests {
         assert_eq!(status.udp_port, 19731);
         assert!(status.allow_input && status.allow_clipboard);
 
-        let updated = WorkerControlClient::set_policy(&endpoint, false, true, false)
-            .expect("set_policy");
+        let updated =
+            WorkerControlClient::set_policy(&endpoint, false, true, false).expect("set_policy");
         assert!(!updated.allow_input);
         assert!(updated.allow_clipboard);
         assert!(!allow_input.load(Ordering::SeqCst));
@@ -715,7 +719,10 @@ mod tests {
             WorkerControlClient::revoke_pairing(&endpoint, "FERRYX-TEST1").expect("revoke");
         assert!(revoked);
         assert_eq!(kicked, 0);
-        assert!(store.load("FERRYX-TEST1").expect("load after revoke").is_none());
+        assert!(store
+            .load("FERRYX-TEST1")
+            .expect("load after revoke")
+            .is_none());
 
         let (answered, _) =
             WorkerControlClient::respond(&endpoint, "missing-req", true).expect("respond");
@@ -751,7 +758,8 @@ mod tests {
         assert!(allow_input.load(Ordering::SeqCst));
         assert!(allow_clipboard.load(Ordering::SeqCst));
 
-        let err = WorkerControlClient::ensure_pairing(&wrong, "FERRYX-BAD", "Attacker").unwrap_err();
+        let err =
+            WorkerControlClient::ensure_pairing(&wrong, "FERRYX-BAD", "Attacker").unwrap_err();
         assert_eq!(err.code, "UNAUTHORIZED");
         assert!(store.load("FERRYX-BAD").expect("load").is_none());
 
@@ -776,9 +784,8 @@ mod tests {
         .expect("bind");
         let ep = server.endpoint();
 
-        let mut raw =
-            TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, ep.control_port)))
-                .expect("connect");
+        let mut raw = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, ep.control_port)))
+            .expect("connect");
         let mut big = vec![b'a'; MAX_REQUEST_BYTES + 128];
         big.push(b'\n');
         let _ = raw.write_all(&big);

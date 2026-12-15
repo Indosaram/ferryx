@@ -85,8 +85,9 @@ pub(crate) fn kitty_storage_in_use(terminal: GhosttyTerminal) -> Result<bool, Na
     let mut graphics: Graphics = std::ptr::null_mut();
     // SAFETY: The caller holds the live terminal exclusively; the out pointer has the exact
     // header-documented type and the handle does not escape this call.
-    let result =
-        unsafe { ghostty_terminal_get(terminal, GRAPHICS, (&mut graphics as *mut Graphics).cast()) };
+    let result = unsafe {
+        ghostty_terminal_get(terminal, GRAPHICS, (&mut graphics as *mut Graphics).cast())
+    };
     if result == GHOSTTY_NO_VALUE {
         return Ok(false);
     }
@@ -218,11 +219,15 @@ impl ImageCache {
                 let rgba = match channels {
                     4 => data.to_vec(),
                     3 => data
-                        .as_chunks::<3>().0.iter()
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
                         .flat_map(|p| [p[0], p[1], p[2], 255])
                         .collect(),
                     2 => data
-                        .as_chunks::<2>().0.iter()
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .flat_map(|p| [p[0], p[0], p[0], p[1]])
                         .collect(),
                     _ => data.iter().flat_map(|&p| [p, p, p, 255]).collect(),

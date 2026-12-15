@@ -20,11 +20,11 @@ use super::renderer::font_manager;
 use super::renderer::{NativeTerminalRenderer, RendererConfig, RendererTheme, SelectionSnapshot};
 use super::scroll::ScrollbarOverlayState;
 use super::snapshot::{CellSnapshot, CellWide, RenderSnapshot};
+use super::snapshot_slot::SnapshotSlot;
 use super::surface_error::{classify_surface_error, SurfaceFrameAction};
 pub use super::surface_snapshot::snapshot_for_layout;
 use super::terminal::NativeTerminal;
 use super::thread_ownership::{GpuThread, GpuWorker, LentSlot};
-use super::snapshot_slot::SnapshotSlot;
 use crate::daemon::{DaemonAttachment, DaemonStreamMessage};
 use crate::terminal::output_hub::HistorySegment;
 use crate::terminal::preferences::cached_terminal_preferences;
@@ -383,19 +383,31 @@ mod bench_first_frame_marker_tests {
     #[test]
     fn marker_prints_once_for_the_first_presented_frame_with_the_variable_set() {
         let emitted = AtomicBool::new(false);
-        assert_eq!(bench_first_frame_marker(true, &emitted, &receipt(false)), None);
+        assert_eq!(
+            bench_first_frame_marker(true, &emitted, &receipt(false)),
+            None
+        );
         assert_eq!(
             bench_first_frame_marker(true, &emitted, &receipt(true)),
             Some(BENCH_FIRST_FRAME_MARKER)
         );
-        assert_eq!(bench_first_frame_marker(true, &emitted, &receipt(true)), None);
+        assert_eq!(
+            bench_first_frame_marker(true, &emitted, &receipt(true)),
+            None
+        );
     }
 
     #[test]
     fn marker_never_prints_without_the_variable() {
         let emitted = AtomicBool::new(false);
-        assert_eq!(bench_first_frame_marker(false, &emitted, &receipt(true)), None);
-        assert_eq!(bench_first_frame_marker(false, &emitted, &receipt(true)), None);
+        assert_eq!(
+            bench_first_frame_marker(false, &emitted, &receipt(true)),
+            None
+        );
+        assert_eq!(
+            bench_first_frame_marker(false, &emitted, &receipt(true)),
+            None
+        );
         assert!(!bench_markers_enabled_from(None));
         assert!(!bench_markers_enabled_from(Some("0".into())));
         assert!(!bench_markers_enabled_from(Some("".into())));
@@ -695,7 +707,10 @@ mod render_schedule_coordinator_tests {
         let coordinator = RenderScheduleCoordinator::new();
         assert!(coordinator.schedule_render());
         let owner = coordinator.begin_owned_render().unwrap();
-        assert!(!coordinator.schedule_render(), "marks a coalesced follow-up");
+        assert!(
+            !coordinator.schedule_render(),
+            "marks a coalesced follow-up"
+        );
         assert!(coordinator.abandon_render(owner));
         assert!(!coordinator.is_render_pending());
     }
@@ -710,14 +725,23 @@ mod render_schedule_coordinator_tests {
         let owner = coordinator.begin_owned_render().unwrap();
         assert!(coordinator.finish_owned_render(owner, true));
         let follow_up = coordinator.begin_owned_render();
-        assert!(follow_up.is_some(), "the newest generation must get a frame");
+        assert!(
+            follow_up.is_some(),
+            "the newest generation must get a frame"
+        );
         assert!(!coordinator.finish_owned_render(follow_up.unwrap(), false));
-        assert!(!coordinator.is_render_pending(), "only one follow-up is scheduled");
+        assert!(
+            !coordinator.is_render_pending(),
+            "only one follow-up is scheduled"
+        );
 
         let coalesced = RenderScheduleCoordinator::new();
         assert!(coalesced.schedule_render());
         let owner = coalesced.begin_owned_render().unwrap();
-        assert!(!coalesced.schedule_render(), "newer publish coalesces into the frame");
+        assert!(
+            !coalesced.schedule_render(),
+            "newer publish coalesces into the frame"
+        );
         assert!(coalesced.finish_owned_render(owner, true));
         assert!(coalesced.begin_owned_render().is_some());
     }
@@ -796,7 +820,9 @@ impl NativeTerminalSession {
     fn owns_replay_request(&self, token: &ReplayRequestToken) -> bool {
         self.pump_generation == token.generation
             && self.active_attach_tuple.as_ref() == token.attach_tuple.as_ref()
-            && token.attempt_generation.is_none_or(|generation| self.attempt_generation == generation)
+            && token
+                .attempt_generation
+                .is_none_or(|generation| self.attempt_generation == generation)
     }
 
     pub fn publish_frame(&self) {
@@ -855,7 +881,9 @@ fn viewer_host_mut<'a>(
 }
 
 fn session_has_any_host(hosts: &HostMap, session_id: &str) -> bool {
-    hosts.get(session_id).is_some_and(|viewers| !viewers.hosts.is_empty())
+    hosts
+        .get(session_id)
+        .is_some_and(|viewers| !viewers.hosts.is_empty())
 }
 
 /// Installs `host` as the viewer of `session_id` in window `label`. The first viewer of a session
@@ -910,7 +938,11 @@ fn viewer_labels(hosts: &HostMap, session_id: &str) -> Vec<String> {
 /// True when the viewer in `label` drives the session's PTY size (or is its only viewer).
 fn is_size_driver(hosts: &HostMap, session_id: &str, label: &str) -> bool {
     hosts.get(session_id).is_none_or(|viewers| {
-        viewers.hosts.len() <= 1 || viewers.size_driver.as_deref().is_none_or(|driver| driver == label)
+        viewers.hosts.len() <= 1
+            || viewers
+                .size_driver
+                .as_deref()
+                .is_none_or(|driver| driver == label)
     })
 }
 
@@ -918,16 +950,26 @@ fn is_size_driver(hosts: &HostMap, session_id: &str, label: &str) -> bool {
 /// window when it presents the session (or when the session has no viewer yet, so the first frame
 /// lazily creates the surface there as before), else the size driver, else the first viewer.
 fn coordinator_leg_label(hosts: &HostMap, session_id: &str, requested: &str) -> String {
-    let Some(viewers) = hosts.get(session_id).filter(|viewers| !viewers.hosts.is_empty()) else {
+    let Some(viewers) = hosts
+        .get(session_id)
+        .filter(|viewers| !viewers.hosts.is_empty())
+    else {
         return requested.to_string();
     };
     if viewers.hosts.contains_key(requested) {
         return requested.to_string();
     }
-    if let Some(driver) = viewers.size_driver.as_ref().filter(|driver| viewers.hosts.contains_key(*driver)) {
+    if let Some(driver) = viewers
+        .size_driver
+        .as_ref()
+        .filter(|driver| viewers.hosts.contains_key(*driver))
+    {
         return driver.clone();
     }
-    viewer_labels(hosts, session_id).into_iter().next().unwrap_or_else(|| requested.to_string())
+    viewer_labels(hosts, session_id)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| requested.to_string())
 }
 
 /// Geometry a non-driving viewer presents a shared frame at: the session's grid (cols/rows) inside
@@ -981,7 +1023,8 @@ impl NativeTerminalSurfaceHostState {
     /// The flag is shared by every clone of this state so the AppKit wheel monitor
     /// observes the frontend's current owner instead of its own copy.
     pub fn set_dom_overlay_owns_input(&self, owns_input: bool) {
-        self.dom_overlay_owns_input.store(owns_input, Ordering::Relaxed);
+        self.dom_overlay_owns_input
+            .store(owns_input, Ordering::Relaxed);
     }
 
     pub fn dom_overlay_owns_input(&self) -> bool {
@@ -1003,7 +1046,10 @@ impl NativeTerminalSurfaceHostState {
         let handle = self.session(session_id)?;
         let session = handle.lock();
         session.surface_attached.then(|| {
-            (Arc::clone(&session.render_coordinator), Arc::clone(&session.snapshot_slot))
+            (
+                Arc::clone(&session.render_coordinator),
+                Arc::clone(&session.snapshot_slot),
+            )
         })
     }
 
@@ -1226,7 +1272,10 @@ fn emit_native_presentation_receipt_qa(
     fields.insert("frameSubmitted".into(), serde_json::json!(true));
     fields.insert("cols".into(), serde_json::json!(receipt.cols));
     fields.insert("rows".into(), serde_json::json!(receipt.rows));
-    fields.insert("rebuiltRows".into(), serde_json::json!(receipt.rebuilt_rows));
+    fields.insert(
+        "rebuiltRows".into(),
+        serde_json::json!(receipt.rebuilt_rows),
+    );
     fields.insert("reusedRows".into(), serde_json::json!(receipt.reused_rows));
     fields.insert("cursorCol".into(), serde_json::json!(receipt.cursor_col));
     fields.insert("cursorRow".into(), serde_json::json!(receipt.cursor_row));
@@ -1531,7 +1580,8 @@ struct GuiMutationState {
 }
 
 #[cfg(feature = "local-split-qa")]
-static GUI_MUTATIONS: std::sync::OnceLock<std::sync::Mutex<GuiMutationState>> = std::sync::OnceLock::new();
+static GUI_MUTATIONS: std::sync::OnceLock<std::sync::Mutex<GuiMutationState>> =
+    std::sync::OnceLock::new();
 
 #[cfg(feature = "local-split-qa")]
 fn gui_mutations() -> &'static std::sync::Mutex<GuiMutationState> {
@@ -1558,22 +1608,29 @@ pub fn ensure_gui_owner_control_started() {}
 
 #[cfg(feature = "local-split-qa")]
 fn run_gui_owner_control(channel: Arc<crate::ipc::qa_barrier::QaBarrierChannel>) {
-    let Ok(dir) = std::env::var("FERRYX_QA_BARRIER_DIR") else { return; };
-    if dir.trim().is_empty() { return; }
+    let Ok(dir) = std::env::var("FERRYX_QA_BARRIER_DIR") else {
+        return;
+    };
+    if dir.trim().is_empty() {
+        return;
+    }
     let dir = std::path::PathBuf::from(dir);
     let mut baseline_seq: u64 = 0;
     let mut last_command_seq: u64 = 0;
 
     loop {
         std::thread::sleep(std::time::Duration::from_millis(25));
-        let Some(op_id) = channel.operation_id() else { continue; };
+        let Some(op_id) = channel.operation_id() else {
+            continue;
+        };
 
         // Process gui-owner-open command independently of frame arrival
         let open_path = dir.join("gui-owner-open.request.json");
         if let Ok(text) = std::fs::read_to_string(&open_path) {
             if let Ok(req) = serde_json::from_str::<serde_json::Value>(&text) {
                 if req.get("runId").and_then(|v| v.as_str()) == Some(channel.run_id())
-                    && req.get("operationId").and_then(|v| v.as_str()) == Some(op_id.as_str()) {
+                    && req.get("operationId").and_then(|v| v.as_str()) == Some(op_id.as_str())
+                {
                     let cmd_seq = req.get("commandSeq").and_then(|v| v.as_u64()).unwrap_or(1);
                     if cmd_seq > last_command_seq {
                         last_command_seq = cmd_seq;
@@ -1583,7 +1640,11 @@ fn run_gui_owner_control(channel: Arc<crate::ipc::qa_barrier::QaBarrierChannel>)
                             "accepted": true,
                             "commandSeq": cmd_seq
                         });
-                        let _ = crate::ipc::qa_barrier::write_json_atomic(&dir, &format!("gui-owner-open.ack.{cmd_seq}.json"), &ack);
+                        let _ = crate::ipc::qa_barrier::write_json_atomic(
+                            &dir,
+                            &format!("gui-owner-open.ack.{cmd_seq}.json"),
+                            &ack,
+                        );
                     }
                 }
             }
@@ -1594,28 +1655,50 @@ fn run_gui_owner_control(channel: Arc<crate::ipc::qa_barrier::QaBarrierChannel>)
         if let Ok(text) = std::fs::read_to_string(&read_path) {
             if let Ok(req) = serde_json::from_str::<serde_json::Value>(&text) {
                 if req.get("runId").and_then(|v| v.as_str()) == Some(channel.run_id())
-                    && req.get("operationId").and_then(|v| v.as_str()) == Some(op_id.as_str()) {
+                    && req.get("operationId").and_then(|v| v.as_str()) == Some(op_id.as_str())
+                {
                     let cmd_seq = req.get("commandSeq").and_then(|v| v.as_u64()).unwrap_or(2);
                     if cmd_seq > last_command_seq {
                         last_command_seq = cmd_seq;
-                        let audit_id = req.get("auditId").and_then(|v| v.as_str()).unwrap_or("audit-gui");
+                        let audit_id = req
+                            .get("auditId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("audit-gui");
                         let (interval_requests, interval_deliveries) = {
                             let state = gui_mutations().lock().unwrap();
-                            let reqs: Vec<serde_json::Value> = state.requests.iter()
+                            let reqs: Vec<serde_json::Value> = state
+                                .requests
+                                .iter()
                                 .filter(|r| r["seq"].as_u64().unwrap_or(0) > baseline_seq)
-                                .cloned().collect();
-                            let dels: Vec<serde_json::Value> = state.deliveries.iter()
+                                .cloned()
+                                .collect();
+                            let dels: Vec<serde_json::Value> = state
+                                .deliveries
+                                .iter()
                                 .filter(|d| d["seq"].as_u64().unwrap_or(0) > baseline_seq)
-                                .cloned().collect();
+                                .cloned()
+                                .collect();
                             (reqs, dels)
                         };
-                        let _ = write_gui_presentation_audit_packet(&channel, audit_id, &op_id, baseline_seq, interval_requests, interval_deliveries, false);
+                        let _ = write_gui_presentation_audit_packet(
+                            &channel,
+                            audit_id,
+                            &op_id,
+                            baseline_seq,
+                            interval_requests,
+                            interval_deliveries,
+                            false,
+                        );
                         let ack = serde_json::json!({
                             "commandId": format!("ack-gui-read-{cmd_seq}"),
                             "accepted": true,
                             "commandSeq": cmd_seq
                         });
-                        let _ = crate::ipc::qa_barrier::write_json_atomic(&dir, &format!("gui-owner-read.ack.{cmd_seq}.json"), &ack);
+                        let _ = crate::ipc::qa_barrier::write_json_atomic(
+                            &dir,
+                            &format!("gui-owner-read.ack.{cmd_seq}.json"),
+                            &ack,
+                        );
                     }
                 }
             }
@@ -1626,28 +1709,50 @@ fn run_gui_owner_control(channel: Arc<crate::ipc::qa_barrier::QaBarrierChannel>)
         if let Ok(text) = std::fs::read_to_string(&close_path) {
             if let Ok(req) = serde_json::from_str::<serde_json::Value>(&text) {
                 if req.get("runId").and_then(|v| v.as_str()) == Some(channel.run_id())
-                    && req.get("operationId").and_then(|v| v.as_str()) == Some(op_id.as_str()) {
+                    && req.get("operationId").and_then(|v| v.as_str()) == Some(op_id.as_str())
+                {
                     let cmd_seq = req.get("commandSeq").and_then(|v| v.as_u64()).unwrap_or(3);
                     if cmd_seq > last_command_seq {
                         last_command_seq = cmd_seq;
-                        let audit_id = req.get("auditId").and_then(|v| v.as_str()).unwrap_or("audit-gui");
+                        let audit_id = req
+                            .get("auditId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("audit-gui");
                         let (interval_requests, interval_deliveries) = {
                             let state = gui_mutations().lock().unwrap();
-                            let reqs: Vec<serde_json::Value> = state.requests.iter()
+                            let reqs: Vec<serde_json::Value> = state
+                                .requests
+                                .iter()
                                 .filter(|r| r["seq"].as_u64().unwrap_or(0) > baseline_seq)
-                                .cloned().collect();
-                            let dels: Vec<serde_json::Value> = state.deliveries.iter()
+                                .cloned()
+                                .collect();
+                            let dels: Vec<serde_json::Value> = state
+                                .deliveries
+                                .iter()
                                 .filter(|d| d["seq"].as_u64().unwrap_or(0) > baseline_seq)
-                                .cloned().collect();
+                                .cloned()
+                                .collect();
                             (reqs, dels)
                         };
-                        let _ = write_gui_presentation_audit_packet(&channel, audit_id, &op_id, baseline_seq, interval_requests, interval_deliveries, true);
+                        let _ = write_gui_presentation_audit_packet(
+                            &channel,
+                            audit_id,
+                            &op_id,
+                            baseline_seq,
+                            interval_requests,
+                            interval_deliveries,
+                            true,
+                        );
                         let ack = serde_json::json!({
                             "commandId": format!("ack-gui-close-{cmd_seq}"),
                             "accepted": true,
                             "commandSeq": cmd_seq
                         });
-                        let _ = crate::ipc::qa_barrier::write_json_atomic(&dir, &format!("gui-owner-close.ack.{cmd_seq}.json"), &ack);
+                        let _ = crate::ipc::qa_barrier::write_json_atomic(
+                            &dir,
+                            &format!("gui-owner-close.ack.{cmd_seq}.json"),
+                            &ack,
+                        );
                     }
                 }
             }
@@ -1785,14 +1890,16 @@ pub fn write_gui_presentation_audit_packet(
     let dir = std::path::PathBuf::from(dir);
     let owner_id = format!("gui:{}:{}", channel.run_id(), std::process::id());
     let end_seq = baseline_seq + (requests.len() + deliveries.len()) as u64;
-    let complete = complete && requests.iter().all(|req| {
-        req.get("mutationId").is_some_and(|token| {
-            deliveries.iter().any(|del| {
-                del.get("mutationId") == Some(token)
-                    && (req.get("channel").is_none() || del.get("channel") == req.get("channel"))
+    let complete = complete
+        && requests.iter().all(|req| {
+            req.get("mutationId").is_some_and(|token| {
+                deliveries.iter().any(|del| {
+                    del.get("mutationId") == Some(token)
+                        && (req.get("channel").is_none()
+                            || del.get("channel") == req.get("channel"))
+                })
             })
-        })
-    });
+        });
     let packet = serde_json::json!({
         "auditId": audit_id,
         "owner": {
@@ -1824,7 +1931,15 @@ fn dispatch_scheduled_render<R: Runtime>(
     gpu_worker: Arc<GpuWorker>,
 ) {
     let owner = *coordinator.ownership.lock();
-    dispatch_owned_render(window, hosts, slot, session_id, coordinator, gpu_worker, owner);
+    dispatch_owned_render(
+        window,
+        hosts,
+        slot,
+        session_id,
+        coordinator,
+        gpu_worker,
+        owner,
+    );
 }
 
 fn dispatch_owned_render<R: Runtime>(
@@ -1895,7 +2010,10 @@ async fn dispatch_armed_presentation_barrier<R: Runtime>(
     // that conflicts with a target the product already bound, is reported
     // instead of being overwritten.
     let mut target_backend_session_id = spec.target_backend_session_id.clone();
-    if target_backend_session_id.as_deref().map_or(true, str::is_empty) {
+    if target_backend_session_id
+        .as_deref()
+        .map_or(true, str::is_empty)
+    {
         match crate::ipc::qa_barrier::adopt_runner_bind_off_runtime(
             &channel,
             crate::ipc::qa_barrier::PRESENTATION_BARRIER,
@@ -1948,7 +2066,8 @@ async fn dispatch_armed_presentation_barrier<R: Runtime>(
     let target = match target_backend_session_id.as_deref() {
         Some(target) if !target.is_empty() => target,
         _ => {
-            schedule_native_qa_receipt(&channel,
+            schedule_native_qa_receipt(
+                &channel,
                 crate::ipc::qa_barrier::PRESENTATION_BARRIER,
                 &spec.operation_id,
                 serde_json::json!({
@@ -2071,23 +2190,20 @@ async fn dispatch_armed_presentation_barrier<R: Runtime>(
                     gpu_worker_clone,
                     dispatch_owner,
                 );
-                let frame_presented = tokio::time::timeout(
-                    PRESENTATION_SETTLE_TIMEOUT,
-                    async {
-                        loop {
-                            if presentations.changed().await.is_err() {
-                                return false;
-                            }
-                            if presentations
-                                .borrow_and_update()
-                                .as_ref()
-                                .is_some_and(|frame| frame.receipt.presented)
-                            {
-                                return true;
-                            }
+                let frame_presented = tokio::time::timeout(PRESENTATION_SETTLE_TIMEOUT, async {
+                    loop {
+                        if presentations.changed().await.is_err() {
+                            return false;
                         }
-                    },
-                )
+                        if presentations
+                            .borrow_and_update()
+                            .as_ref()
+                            .is_some_and(|frame| frame.receipt.presented)
+                        {
+                            return true;
+                        }
+                    }
+                })
                 .await
                 .unwrap_or(false);
                 let channel_settle = Arc::clone(&channel_clone);
@@ -2101,11 +2217,8 @@ async fn dispatch_armed_presentation_barrier<R: Runtime>(
                 // keeps its honest non-pass.
                 let daemon_facts = match crate::ipc::qa_barrier::qa_daemon_client() {
                     Some(client) => Some(
-                        crate::ipc::qa_barrier::observe_daemon_liveness(
-                            &client,
-                            &session_settle,
-                        )
-                        .await,
+                        crate::ipc::qa_barrier::observe_daemon_liveness(&client, &session_settle)
+                            .await,
                     ),
                     None => None,
                 };
@@ -2225,7 +2338,12 @@ fn dispatch_owned_render_inner<R: Runtime>(
         } else {
             {
                 match NativeTerminalSurfaceHost::new(&surface_window, logical_bounds.scale_factor) {
-                    Ok(new_host) => Some(insert_viewer_host(&mut hosts_guard, &session_id, &leg_label, new_host)),
+                    Ok(new_host) => Some(insert_viewer_host(
+                        &mut hosts_guard,
+                        &session_id,
+                        &leg_label,
+                        new_host,
+                    )),
                     Err(err) => {
                         tracing::warn!(
                             session_id = %session_id,
@@ -2316,10 +2434,11 @@ fn dispatch_owned_render_inner<R: Runtime>(
                 // frame really covers, written to the terminal layer's sidecar
                 // once the submission actually happened.
                 #[cfg(feature = "local-split-qa")]
-                let qa_frame_submission = crate::ipc::qa_barrier::active_channel().and_then(|channel| {
-                    let covered_sequence = slot.consume()?.covered_sequence?;
-                    Some((channel, session_id.clone(), covered_sequence))
-                });
+                let qa_frame_submission =
+                    crate::ipc::qa_barrier::active_channel().and_then(|channel| {
+                        let covered_sequence = slot.consume()?.covered_sequence?;
+                        Some((channel, session_id.clone(), covered_sequence))
+                    });
                 let submission_coordinator = Arc::clone(&coordinator);
                 let worker_snapshot_slot = Arc::clone(&slot);
                 if !gpu_worker.enqueue(move |gpu| {
@@ -2575,9 +2694,16 @@ fn dispatch_owned_render_inner<R: Runtime>(
                         // Mirrors the native GPU completion.
                         slot.set_render_suspended(receipt.render_suspended);
                         if receipt.presented
-                            && slot.publish_presentation(frame_generation, frame_epoch, frame_attach_tuple.as_ref(), receipt)
+                            && slot.publish_presentation(
+                                frame_generation,
+                                frame_epoch,
+                                frame_attach_tuple.as_ref(),
+                                receipt,
+                            )
                         {
-                            if let Some(receipt) = pane_liveness_presentation_receipt(frame_attach_tuple, true) {
+                            if let Some(receipt) =
+                                pane_liveness_presentation_receipt(frame_attach_tuple, true)
+                            {
                                 if let Err(error) = emit_to_session_owner(
                                     surface_window.app_handle(),
                                     &session_id,
@@ -2636,9 +2762,13 @@ fn gpu_completion_requires_retry(
     }
 }
 
-fn run_gpu_frame<T>(render: impl FnOnce() -> Result<T, NativeTerminalError>) -> Result<T, NativeTerminalError> {
+fn run_gpu_frame<T>(
+    render: impl FnOnce() -> Result<T, NativeTerminalError>,
+) -> Result<T, NativeTerminalError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(render)).unwrap_or_else(|_| {
-        Err(NativeTerminalError::GpuPipelineError("Native terminal GPU frame panicked".into()))
+        Err(NativeTerminalError::GpuPipelineError(
+            "Native terminal GPU frame panicked".into(),
+        ))
     })
 }
 
@@ -2838,7 +2968,8 @@ fn dispatch_viewer_frame<R: Runtime>(
         let Some(host) = viewer_host_mut(&mut hosts_guard, &session_id, &label) else {
             return;
         };
-        let (layout, effective_bounds) = viewer_frame_geometry(host, frame.layout, frame.logical_bounds);
+        let (layout, effective_bounds) =
+            viewer_frame_geometry(host, frame.layout, frame.logical_bounds);
         host.presentation_slot = Some(Arc::downgrade(&slot));
         host.update_viewport(Some(effective_bounds));
         let frame_generation = frame.generation;
@@ -2858,14 +2989,16 @@ fn dispatch_viewer_frame<R: Runtime>(
                 if !gpu_worker.clone().enqueue(move |gpu| {
                     let mut loan = loan;
                     let receipt = if worker_slot.is_attached_with_epoch(frame_epoch) {
-                        run_gpu_frame(|| loan.render_snapshot(
-                            gpu,
-                            Some(effective_bounds),
-                            layout,
-                            &render_frame.input,
-                            &session_id,
-                            frame_generation,
-                        ))
+                        run_gpu_frame(|| {
+                            loan.render_snapshot(
+                                gpu,
+                                Some(effective_bounds),
+                                layout,
+                                &render_frame.input,
+                                &session_id,
+                                frame_generation,
+                            )
+                        })
                     } else {
                         Err(NativeTerminalError::SessionDetached(session_id.clone()))
                     };
@@ -2881,14 +3014,17 @@ fn dispatch_viewer_frame<R: Runtime>(
                             if let Ok(receipt) = &receipt {
                                 emit_bench_first_frame_marker(receipt);
                             }
-                            if let Some(host) = viewer_host_mut(&mut hosts.lock(), &session_id, &label) {
+                            if let Some(host) =
+                                viewer_host_mut(&mut hosts.lock(), &session_id, &label)
+                            {
                                 host.finish_presentation(&completion_window);
                             }
                         }
                         let newer = worker_slot
                             .consume()
                             .is_some_and(|latest| latest.generation > frame_generation);
-                        let still_viewing = viewer_host(&hosts.lock(), &session_id, &label).is_some();
+                        let still_viewing =
+                            viewer_host(&hosts.lock(), &session_id, &label).is_some();
                         if still_viewing && (newer || gpu_completion_requires_retry(&receipt)) {
                             let delay = coordinator.delay_before_retry();
                             spawn_viewer_render(
@@ -2935,7 +3071,15 @@ fn defer_scheduled_render<R: Runtime>(
     // Wry runs main-thread dispatch inline; enqueue off-thread to avoid recursive retries.
     let _task = tauri::async_runtime::spawn(async move {
         tokio::time::sleep(retry_delay).await;
-        dispatch_owned_render(window, hosts, slot, session_id, coordinator, gpu_worker, owner);
+        dispatch_owned_render(
+            window,
+            hosts,
+            slot,
+            session_id,
+            coordinator,
+            gpu_worker,
+            owner,
+        );
     });
     #[cfg(test)]
     if let Some(dispatch) = test_window.try_state::<tests::RenderDispatch>() {
@@ -3000,7 +3144,10 @@ pub fn dispatch_main_thread_receipt<R: Runtime>(
 ) -> tauri::Result<()> {
     #[cfg(test)]
     if let Some(dispatch) = window.try_state::<tests::RenderDispatch>() {
-        dispatch.dispatch_windows.lock().push(window.label().to_string());
+        dispatch
+            .dispatch_windows
+            .lock()
+            .push(window.label().to_string());
         dispatch.submit_receipt(Box::new(task));
         return Ok(());
     }
@@ -3013,7 +3160,10 @@ fn dispatch_render_on_main_thread<R: Runtime>(
 ) -> tauri::Result<()> {
     #[cfg(test)]
     if let Some(dispatch) = window.try_state::<tests::RenderDispatch>() {
-        dispatch.dispatch_windows.lock().push(window.label().to_string());
+        dispatch
+            .dispatch_windows
+            .lock()
+            .push(window.label().to_string());
         dispatch.submit(Box::new(task));
         return Ok(());
     }
@@ -3189,7 +3339,10 @@ fn session_render_snapshot(
     // Kitty animations advance once per prepared frame, before the image capture below, and
     // only for a visible pane. The tick invalidates image handles; the capture looks every
     // image up again.
-    if kitty_animation_active(session.surface_attached, session.snapshot_slot.render_suspended()) {
+    if kitty_animation_active(
+        session.surface_attached,
+        session.snapshot_slot.render_suspended(),
+    ) {
         match session.terminal.advance_animations() {
             // A frame prepared outside the pump (focus, visibility, reattach) may have armed a
             // deadline the pump is not waiting on; let it re-read.
@@ -3253,7 +3406,10 @@ fn read_session<T>(
 /// Whether `handle` is still the session registered under `session_id`. Close removes a session
 /// while holding its lock, so a caller holding that lock gets a stable answer.
 fn session_is_registered(sessions: &SessionMap, session_id: &str, handle: &SessionHandle) -> bool {
-    sessions.lock().get(session_id).is_some_and(|current| Arc::ptr_eq(current, handle))
+    sessions
+        .lock()
+        .get(session_id)
+        .is_some_and(|current| Arc::ptr_eq(current, handle))
 }
 
 /// Runs `f` on a session only while `pump_generation` still owns it.
@@ -3297,9 +3453,15 @@ fn trace_compressed_memory(session_id: &str, terminal: &NativeTerminal) {
     }
 }
 
-fn lock_replay_to_bottom(sessions: &SessionMap, session_id: &str, owner: (u64, &Arc<SnapshotSlot>)) {
+fn lock_replay_to_bottom(
+    sessions: &SessionMap,
+    session_id: &str,
+    owner: (u64, &Arc<SnapshotSlot>),
+) {
     with_session_owned_by(sessions, session_id, owner, |session| {
-        let _ = session.terminal.scroll_viewport(crate::native_terminal::ScrollViewport::Bottom);
+        let _ = session
+            .terminal
+            .scroll_viewport(crate::native_terminal::ScrollViewport::Bottom);
         session.publish_frame();
     });
 }
@@ -3390,7 +3552,10 @@ impl ReplayRequestToken {
     /// epoch. The resident grid is still exact, so a continuation must not reset it: resetting
     /// would replay a ring that starts mid-frame and lose everything above the first cursor-up.
     pub fn continues_pty_lifetime(&self) -> bool {
-        let incoming = self.attach_tuple.as_ref().and_then(|tuple| tuple.incarnation.as_ref());
+        let incoming = self
+            .attach_tuple
+            .as_ref()
+            .and_then(|tuple| tuple.incarnation.as_ref());
         matches!((self.resident_incarnation.as_ref(), incoming), (Some(resident), Some(incoming)) if resident == incoming)
     }
 }
@@ -3492,7 +3657,10 @@ mod pane_liveness_native_binding_tests {
         let receipt = super::pane_liveness_presentation_receipt(Some(tuple.clone()), true)
             .expect("presented native frame has receipt");
         assert!(receipt.presented);
-        assert!(super::pane_liveness_tuple_matches(&tuple, &receipt.attach_tuple));
+        assert!(super::pane_liveness_tuple_matches(
+            &tuple,
+            &receipt.attach_tuple
+        ));
         assert!(super::pane_liveness_presentation_receipt(None, true).is_none());
     }
 
@@ -3511,7 +3679,10 @@ mod pane_liveness_native_binding_tests {
         stale.daemon_epoch = "8".into();
         let receipt = super::pane_liveness_presentation_receipt(Some(stale), true)
             .expect("observed presentation forms receipt");
-        assert!(!super::pane_liveness_tuple_matches(&active, &receipt.attach_tuple));
+        assert!(!super::pane_liveness_tuple_matches(
+            &active,
+            &receipt.attach_tuple
+        ));
     }
 
     #[test]
@@ -3519,37 +3690,88 @@ mod pane_liveness_native_binding_tests {
         assert!(super::pane_liveness_presentation_receipt(Some(tuple()), false).is_none());
     }
 
-    fn attachment(session_id: &str) -> (crate::daemon::DaemonAttachment, tokio::sync::mpsc::Sender<crate::daemon::DaemonStreamMessage<'static>>) {
+    fn attachment(
+        session_id: &str,
+    ) -> (
+        crate::daemon::DaemonAttachment,
+        tokio::sync::mpsc::Sender<crate::daemon::DaemonStreamMessage<'static>>,
+    ) {
         let (output, messages) = tokio::sync::mpsc::channel(1);
-        (crate::daemon::DaemonAttachment {
-            session_id: session_id.into(), epoch: 7,
-            start_sequence: None, end_sequence: None, gap: None,
-            history: bytes::Bytes::new(), history_segments: Vec::new(),
-            pty_cols: Some(80), pty_rows: Some(24), remote_generation: None,
-            messages, stream_task: tokio::spawn(std::future::pending()),
-        }, output)
+        (
+            crate::daemon::DaemonAttachment {
+                session_id: session_id.into(),
+                epoch: 7,
+                start_sequence: None,
+                end_sequence: None,
+                gap: None,
+                history: bytes::Bytes::new(),
+                history_segments: Vec::new(),
+                pty_cols: Some(80),
+                pty_rows: Some(24),
+                remote_generation: None,
+                messages,
+                stream_task: tokio::spawn(std::future::pending()),
+            },
+            output,
+        )
     }
 
     #[tokio::test]
     async fn pane_liveness_native_binding_new_completion_before_old_preserves_stream() {
         let state = super::NativeTerminalSurfaceHostState::default();
         let old = tuple();
-        state.attach_test_session_for_liveness(&old.backend_session_id, 7, None).unwrap();
-        let old_token = state.begin_replay_request_with_tuple(&old.backend_session_id, Some(old.clone())).unwrap();
+        state
+            .attach_test_session_for_liveness(&old.backend_session_id, 7, None)
+            .unwrap();
+        let old_token = state
+            .begin_replay_request_with_tuple(&old.backend_session_id, Some(old.clone()))
+            .unwrap();
         let mut new = old.clone();
         new.attempt_generation += 1;
-        let new_token = state.begin_replay_request_with_tuple(&new.backend_session_id, Some(new.clone())).unwrap();
+        let new_token = state
+            .begin_replay_request_with_tuple(&new.backend_session_id, Some(new.clone()))
+            .unwrap();
         let (new_attachment, _new_output) = attachment(&new.backend_session_id);
-        state.attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
-            &new.backend_session_id, new_attachment, None, None, Some(new_token),
-        ).unwrap();
-        let stream_id = state.test_session(&new.backend_session_id).lock().stream_task.as_ref().unwrap().id();
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                &new.backend_session_id,
+                new_attachment,
+                None,
+                None,
+                Some(new_token),
+            )
+            .unwrap();
+        let stream_id = state
+            .test_session(&new.backend_session_id)
+            .lock()
+            .stream_task
+            .as_ref()
+            .unwrap()
+            .id();
         let (old_attachment, _old_output) = attachment(&old.backend_session_id);
-        assert!(state.attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
-            &old.backend_session_id, old_attachment, None, None, Some(old_token),
-        ).is_err());
-        assert_eq!(state.session_attach_tuple(&new.backend_session_id), Some(new.clone()));
-        assert_eq!(state.test_session(&new.backend_session_id).lock().stream_task.as_ref().unwrap().id(), stream_id);
+        assert!(state
+            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                &old.backend_session_id,
+                old_attachment,
+                None,
+                None,
+                Some(old_token),
+            )
+            .is_err());
+        assert_eq!(
+            state.session_attach_tuple(&new.backend_session_id),
+            Some(new.clone())
+        );
+        assert_eq!(
+            state
+                .test_session(&new.backend_session_id)
+                .lock()
+                .stream_task
+                .as_ref()
+                .unwrap()
+                .id(),
+            stream_id
+        );
         state.teardown();
     }
 
@@ -3557,38 +3779,96 @@ mod pane_liveness_native_binding_tests {
     async fn pane_liveness_native_binding_old_teardown_preserves_new_pump_and_receipt() {
         let state = super::NativeTerminalSurfaceHostState::default();
         let old = tuple();
-        state.attach_test_session_for_liveness(&old.backend_session_id, 7, None).unwrap();
+        state
+            .attach_test_session_for_liveness(&old.backend_session_id, 7, None)
+            .unwrap();
         let mut new = old.clone();
         new.attempt_generation += 1;
-        let token = state.begin_replay_request_with_tuple(&new.backend_session_id, Some(new.clone())).unwrap();
+        let token = state
+            .begin_replay_request_with_tuple(&new.backend_session_id, Some(new.clone()))
+            .unwrap();
         let (attachment, _output) = attachment(&new.backend_session_id);
-        state.attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
-            &new.backend_session_id, attachment, None, None, Some(token),
-        ).unwrap();
-        let mut detached = state.subscribe_session_detach(&new.backend_session_id).unwrap();
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                &new.backend_session_id,
+                attachment,
+                None,
+                None,
+                Some(token),
+            )
+            .unwrap();
+        let mut detached = state
+            .subscribe_session_detach(&new.backend_session_id)
+            .unwrap();
         detached.borrow_and_update();
-        let pump_id = state.test_session(&new.backend_session_id).lock().pump_task.as_ref().unwrap().id();
-        let bounds = super::LogicalBounds { x: 0.0, y: 0.0, width: 800.0, height: 480.0, scale_factor: 1.0 };
-        let layout = state.prepare_session_layout(super::NativeTerminalBoundsRequest {
-            session_id: new.backend_session_id.clone(), bounds,
-        }, super::font_manager::derived_cell_metrics()).unwrap();
-        let slot = state.session_snapshot_slot(&new.backend_session_id).unwrap();
+        let pump_id = state
+            .test_session(&new.backend_session_id)
+            .lock()
+            .pump_task
+            .as_ref()
+            .unwrap()
+            .id();
+        let bounds = super::LogicalBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 480.0,
+            scale_factor: 1.0,
+        };
+        let layout = state
+            .prepare_session_layout(
+                super::NativeTerminalBoundsRequest {
+                    session_id: new.backend_session_id.clone(),
+                    bounds,
+                },
+                super::font_manager::derived_cell_metrics(),
+            )
+            .unwrap();
+        let slot = state
+            .session_snapshot_slot(&new.backend_session_id)
+            .unwrap();
         let mut presentations = slot.subscribe_presentations();
-        let snapshot = state.snapshot_for_session(&new.backend_session_id).unwrap().unwrap();
+        let snapshot = state
+            .snapshot_for_session(&new.backend_session_id)
+            .unwrap()
+            .unwrap();
         let receipt = super::NativeTerminalSurfaceReceipt {
             presented: true,
-            ..super::NativeTerminalSurfaceReceipt::from_snapshot(layout, &snapshot, 0, 0,
-                super::font_manager::derived_cell_metrics(), Some(bounds))
+            ..super::NativeTerminalSurfaceReceipt::from_snapshot(
+                layout,
+                &snapshot,
+                0,
+                0,
+                super::font_manager::derived_cell_metrics(),
+                Some(bounds),
+            )
         };
-        assert!(slot.publish_presentation(slot.generation(), slot.current_epoch(), Some(&new), receipt));
+        assert!(slot.publish_presentation(
+            slot.generation(),
+            slot.current_epoch(),
+            Some(&new),
+            receipt
+        ));
         presentations.borrow_and_update();
         assert!(!state.detach_session_fenced(&new.backend_session_id, Some(&old)));
         assert!(!state.close_session_fenced(&new.backend_session_id, Some(&old)));
         assert!(!detached.has_changed().unwrap());
         assert!(!presentations.has_changed().unwrap());
         assert!(presentations.borrow().as_ref().unwrap().receipt.presented);
-        assert_eq!(state.test_session(&new.backend_session_id).lock().pump_task.as_ref().unwrap().id(), pump_id);
-        assert_eq!(state.session_attach_tuple(&new.backend_session_id), Some(new));
+        assert_eq!(
+            state
+                .test_session(&new.backend_session_id)
+                .lock()
+                .pump_task
+                .as_ref()
+                .unwrap()
+                .id(),
+            pump_id
+        );
+        assert_eq!(
+            state.session_attach_tuple(&new.backend_session_id),
+            Some(new)
+        );
         state.teardown();
     }
 
@@ -3596,30 +3876,64 @@ mod pane_liveness_native_binding_tests {
     async fn pane_liveness_native_binding_epoch_handover_rebind_accepts_same_incarnation() {
         let state = super::NativeTerminalSurfaceHostState::default();
         let old = tuple();
-        state.attach_test_session_for_liveness(&old.backend_session_id, 7, None).unwrap();
-        let old_token = state.begin_replay_request_with_tuple(&old.backend_session_id, Some(old.clone())).unwrap();
+        state
+            .attach_test_session_for_liveness(&old.backend_session_id, 7, None)
+            .unwrap();
+        let old_token = state
+            .begin_replay_request_with_tuple(&old.backend_session_id, Some(old.clone()))
+            .unwrap();
         let mut new = old.clone();
         new.daemon_epoch = "8".into();
-        let new_token = state.begin_replay_request_with_tuple(&new.backend_session_id, Some(new.clone())).expect("same lifetime accepts new owner epoch");
+        let new_token = state
+            .begin_replay_request_with_tuple(&new.backend_session_id, Some(new.clone()))
+            .expect("same lifetime accepts new owner epoch");
         let (mut offer, _output) = attachment(&new.backend_session_id);
         offer.epoch = 8;
-        state.attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
-            &new.backend_session_id, offer, None, None, Some(new_token),
-        ).unwrap();
-        assert_eq!(state.session_attach_tuple(&new.backend_session_id), Some(new.clone()));
-        assert_eq!(state.test_session(&new.backend_session_id).lock().daemon_epoch, 8);
-        assert!(!state.test_session(&new.backend_session_id).lock().owns_replay_request(&old_token));
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                &new.backend_session_id,
+                offer,
+                None,
+                None,
+                Some(new_token),
+            )
+            .unwrap();
+        assert_eq!(
+            state.session_attach_tuple(&new.backend_session_id),
+            Some(new.clone())
+        );
+        assert_eq!(
+            state
+                .test_session(&new.backend_session_id)
+                .lock()
+                .daemon_epoch,
+            8
+        );
+        assert!(!state
+            .test_session(&new.backend_session_id)
+            .lock()
+            .owns_replay_request(&old_token));
         assert!(!state.detach_session_fenced(&new.backend_session_id, Some(&old)));
         let mut foreign = new.clone();
         foreign.incarnation = Some("foreign-lifetime".into());
-        assert!(state.begin_replay_request_with_tuple(&new.backend_session_id, Some(foreign)).is_none());
-        assert_eq!(state.session_attach_tuple(&new.backend_session_id), Some(new));
+        assert!(state
+            .begin_replay_request_with_tuple(&new.backend_session_id, Some(foreign))
+            .is_none());
+        assert_eq!(
+            state.session_attach_tuple(&new.backend_session_id),
+            Some(new)
+        );
         state.teardown();
     }
 
-    fn visible_text(state: &super::NativeTerminalSurfaceHostState, session_id: &str) -> Vec<String> {
+    fn visible_text(
+        state: &super::NativeTerminalSurfaceHostState,
+        session_id: &str,
+    ) -> Vec<String> {
         let snapshot = state.snapshot_for_session(session_id).unwrap().unwrap();
-        (0..24).map(|row| snapshot.row_text(row).trim_end().to_string()).collect()
+        (0..24)
+            .map(|row| snapshot.row_text(row).trim_end().to_string())
+            .collect()
     }
 
     fn resident_offer(
@@ -3628,7 +3942,10 @@ mod pane_liveness_native_binding_tests {
         start: u64,
         end: u64,
         history: &'static [u8],
-    ) -> (crate::daemon::DaemonAttachment, tokio::sync::mpsc::Sender<crate::daemon::DaemonStreamMessage<'static>>) {
+    ) -> (
+        crate::daemon::DaemonAttachment,
+        tokio::sync::mpsc::Sender<crate::daemon::DaemonStreamMessage<'static>>,
+    ) {
         let (mut offer, output) = attachment(session_id);
         offer.epoch = epoch;
         offer.start_sequence = Some(start);
@@ -3641,29 +3958,69 @@ mod pane_liveness_native_binding_tests {
     async fn handover_rebind_of_same_pty_lifetime_keeps_resident_grid() {
         let state = super::NativeTerminalSurfaceHostState::default();
         let old = tuple();
-        state.attach_test_session_for_liveness(&old.backend_session_id, 7, None).unwrap();
-        let token = state.begin_replay_request_with_tuple(&old.backend_session_id, Some(old.clone())).unwrap();
-        let (offer, _first) = resident_offer(&old.backend_session_id, 7, 1, 10, b"top line\r\nmiddle line\r\n");
-        state.attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
-            &old.backend_session_id, offer, None, None, Some(token),
-        ).unwrap();
+        state
+            .attach_test_session_for_liveness(&old.backend_session_id, 7, None)
+            .unwrap();
+        let token = state
+            .begin_replay_request_with_tuple(&old.backend_session_id, Some(old.clone()))
+            .unwrap();
+        let (offer, _first) = resident_offer(
+            &old.backend_session_id,
+            7,
+            1,
+            10,
+            b"top line\r\nmiddle line\r\n",
+        );
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                &old.backend_session_id,
+                offer,
+                None,
+                None,
+                Some(token),
+            )
+            .unwrap();
 
         // The successor daemon serves the same PTY under a new epoch; its tail starts mid-frame
         // with a cursor-up that only lands correctly on top of the resident grid.
         let mut new = old.clone();
         new.daemon_epoch = "8".into();
         new.attempt_generation += 1;
-        let token = state.begin_replay_request_with_tuple(&new.backend_session_id, Some(new.clone())).unwrap();
+        let token = state
+            .begin_replay_request_with_tuple(&new.backend_session_id, Some(new.clone()))
+            .unwrap();
         assert_eq!(token.last_sequence, Some(10));
         assert!(token.continues_pty_lifetime());
-        let (offer, _second) = resident_offer(&new.backend_session_id, 8, 11, 12, b"\x1b[1A\rrewritten\x1b[K");
-        state.attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
-            &new.backend_session_id, offer, None, None, Some(token),
-        ).unwrap();
+        let (offer, _second) = resident_offer(
+            &new.backend_session_id,
+            8,
+            11,
+            12,
+            b"\x1b[1A\rrewritten\x1b[K",
+        );
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                &new.backend_session_id,
+                offer,
+                None,
+                None,
+                Some(token),
+            )
+            .unwrap();
 
         let rows = visible_text(&state, &new.backend_session_id);
-        assert_eq!(&rows[..2], ["top line", "rewritten"], "resident grid must survive a handover rebind");
-        assert_eq!(state.test_session(&new.backend_session_id).lock().last_sequence, Some(12));
+        assert_eq!(
+            &rows[..2],
+            ["top line", "rewritten"],
+            "resident grid must survive a handover rebind"
+        );
+        assert_eq!(
+            state
+                .test_session(&new.backend_session_id)
+                .lock()
+                .last_sequence,
+            Some(12)
+        );
         state.teardown();
     }
 
@@ -3678,11 +4035,17 @@ mod pane_liveness_native_binding_tests {
         active.daemon_epoch = "1794525374973".into();
         let id = &active.backend_session_id;
         state.attach_test_session_for_liveness(id, 7, None).unwrap();
-        let token = state.begin_replay_request_with_tuple(id, Some(active.clone())).unwrap();
+        let token = state
+            .begin_replay_request_with_tuple(id, Some(active.clone()))
+            .unwrap();
         let (offer, _output) = resident_offer(id, 7, 1, 2, b"warm\r\n");
         state
             .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
-                id, offer, None, None, Some(token),
+                id,
+                offer,
+                None,
+                None,
+                Some(token),
             )
             .unwrap();
         let handle = state.test_session(id);
@@ -3696,7 +4059,10 @@ mod pane_liveness_native_binding_tests {
         let reattached = state
             .reattach_existing_session_with_bounds_and_tuple(id, None, Some(&active))
             .expect("warm reattach must not be refused");
-        assert!(reattached, "a live session with its own binding must reattach warm");
+        assert!(
+            reattached,
+            "a live session with its own binding must reattach warm"
+        );
         state.teardown();
     }
 
@@ -3706,28 +4072,54 @@ mod pane_liveness_native_binding_tests {
         let active = tuple();
         let id = &active.backend_session_id;
         state.attach_test_session_for_liveness(id, 7, None).unwrap();
-        let token = state.begin_replay_request_with_tuple(id, Some(active.clone())).unwrap();
+        let token = state
+            .begin_replay_request_with_tuple(id, Some(active.clone()))
+            .unwrap();
         let (mut offer, _first) = resident_offer(id, 7, 1, 30, b"");
         offer.history = bytes::Bytes::from(
-            (0..30).map(|line| format!("before-gap-{line}\r\n")).collect::<String>(),
+            (0..30)
+                .map(|line| format!("before-gap-{line}\r\n"))
+                .collect::<String>(),
         );
-        state.attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
-            id, offer, None, None, Some(token),
-        ).unwrap();
-        let token = state.begin_replay_request_with_tuple(id, Some(active.clone())).unwrap();
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                id,
+                offer,
+                None,
+                None,
+                Some(token),
+            )
+            .unwrap();
+        let token = state
+            .begin_replay_request_with_tuple(id, Some(active.clone()))
+            .unwrap();
         let (mut offer, _second) = resident_offer(id, 7, 40, 41, b"after-gap\r\n");
         offer.gap = Some(crate::terminal::ReplayGap {
             requested_after_sequence: 30,
             available_from_sequence: 40,
         });
-        state.attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
-            id, offer, None, None, Some(token),
-        ).unwrap();
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                id,
+                offer,
+                None,
+                None,
+                Some(token),
+            )
+            .unwrap();
         {
             let handle = state.test_session(id);
             let session = handle.lock();
-            assert!(!session.terminal.search_grid("before-gap-0", false).unwrap().is_empty());
-            assert!(!session.terminal.search_grid("after-gap", false).unwrap().is_empty());
+            assert!(!session
+                .terminal
+                .search_grid("before-gap-0", false)
+                .unwrap()
+                .is_empty());
+            assert!(!session
+                .terminal
+                .search_grid("after-gap", false)
+                .unwrap()
+                .is_empty());
             assert_eq!(session.last_sequence, Some(41));
         }
         state.teardown();
@@ -3737,28 +4129,56 @@ mod pane_liveness_native_binding_tests {
     async fn new_pty_lifetime_under_new_epoch_rebuilds_from_offer() {
         let state = super::NativeTerminalSurfaceHostState::default();
         let old = tuple();
-        state.attach_test_session_for_liveness(&old.backend_session_id, 7, None).unwrap();
-        let token = state.begin_replay_request_with_tuple(&old.backend_session_id, Some(old.clone())).unwrap();
-        let (offer, _first) = resident_offer(&old.backend_session_id, 7, 1, 10, b"stale output\r\n");
-        state.attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
-            &old.backend_session_id, offer, None, None, Some(token),
-        ).unwrap();
-        state.test_session(&old.backend_session_id).lock().incarnation = Some("previous-lifetime".into());
+        state
+            .attach_test_session_for_liveness(&old.backend_session_id, 7, None)
+            .unwrap();
+        let token = state
+            .begin_replay_request_with_tuple(&old.backend_session_id, Some(old.clone()))
+            .unwrap();
+        let (offer, _first) =
+            resident_offer(&old.backend_session_id, 7, 1, 10, b"stale output\r\n");
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                &old.backend_session_id,
+                offer,
+                None,
+                None,
+                Some(token),
+            )
+            .unwrap();
+        state
+            .test_session(&old.backend_session_id)
+            .lock()
+            .incarnation = Some("previous-lifetime".into());
 
         let mut new = old.clone();
         new.daemon_epoch = "8".into();
         new.attempt_generation += 1;
-        let token = state.begin_replay_request_with_tuple(&new.backend_session_id, Some(new.clone())).unwrap();
+        let token = state
+            .begin_replay_request_with_tuple(&new.backend_session_id, Some(new.clone()))
+            .unwrap();
         assert!(!token.continues_pty_lifetime());
         let (offer, _second) = resident_offer(&new.backend_session_id, 8, 1, 3, b"fresh output");
-        state.attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
-            &new.backend_session_id, offer, None, None, Some(token),
-        ).unwrap();
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                &new.backend_session_id,
+                offer,
+                None,
+                None,
+                Some(token),
+            )
+            .unwrap();
 
         let rows = visible_text(&state, &new.backend_session_id);
         assert_eq!(rows[0], "fresh output");
         assert!(rows.iter().all(|row| !row.contains("stale output")));
-        assert_eq!(state.test_session(&new.backend_session_id).lock().last_sequence, Some(3));
+        assert_eq!(
+            state
+                .test_session(&new.backend_session_id)
+                .lock()
+                .last_sequence,
+            Some(3)
+        );
         state.teardown();
     }
 
@@ -3766,27 +4186,69 @@ mod pane_liveness_native_binding_tests {
     async fn pane_liveness_native_binding_bounds_response_carries_observed_tuple() {
         let state = super::NativeTerminalSurfaceHostState::default();
         let active = tuple();
-        state.attach_test_session_for_liveness(&active.backend_session_id, 7, None).unwrap();
-        state.test_session(&active.backend_session_id).lock().active_attach_tuple = Some(active.clone());
-        let bounds = super::LogicalBounds { x: 0.0, y: 0.0, width: 800.0, height: 480.0, scale_factor: 1.0 };
-        let layout = state.prepare_session_layout(super::NativeTerminalBoundsRequest {
-            session_id: active.backend_session_id.clone(), bounds,
-        }, super::font_manager::derived_cell_metrics()).unwrap();
-        let snapshot = state.snapshot_for_session(&active.backend_session_id).unwrap().unwrap();
+        state
+            .attach_test_session_for_liveness(&active.backend_session_id, 7, None)
+            .unwrap();
+        state
+            .test_session(&active.backend_session_id)
+            .lock()
+            .active_attach_tuple = Some(active.clone());
+        let bounds = super::LogicalBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 480.0,
+            scale_factor: 1.0,
+        };
+        let layout = state
+            .prepare_session_layout(
+                super::NativeTerminalBoundsRequest {
+                    session_id: active.backend_session_id.clone(),
+                    bounds,
+                },
+                super::font_manager::derived_cell_metrics(),
+            )
+            .unwrap();
+        let snapshot = state
+            .snapshot_for_session(&active.backend_session_id)
+            .unwrap()
+            .unwrap();
         let receipt = super::NativeTerminalSurfaceReceipt {
             presented: true,
-            ..super::NativeTerminalSurfaceReceipt::from_snapshot(layout, &snapshot, 0, 0,
-                super::font_manager::derived_cell_metrics(), Some(bounds))
+            ..super::NativeTerminalSurfaceReceipt::from_snapshot(
+                layout,
+                &snapshot,
+                0,
+                0,
+                super::font_manager::derived_cell_metrics(),
+                Some(bounds),
+            )
         };
-        assert_eq!(state.bound_presentation_observation(&active.backend_session_id, &receipt), (Some(active.clone()), false));
-        let slot = state.session_snapshot_slot(&active.backend_session_id).unwrap();
+        assert_eq!(
+            state.bound_presentation_observation(&active.backend_session_id, &receipt),
+            (Some(active.clone()), false)
+        );
+        let slot = state
+            .session_snapshot_slot(&active.backend_session_id)
+            .unwrap();
         let mut presentations = slot.subscribe_presentations();
-        assert!(slot.publish_presentation(slot.generation(), slot.current_epoch(), Some(&active), receipt));
+        assert!(slot.publish_presentation(
+            slot.generation(),
+            slot.current_epoch(),
+            Some(&active),
+            receipt
+        ));
         assert!(presentations.has_changed().unwrap());
         presentations.borrow_and_update();
-        assert_eq!(state.bound_presentation_observation(&active.backend_session_id, &receipt), (Some(active.clone()), true));
+        assert_eq!(
+            state.bound_presentation_observation(&active.backend_session_id, &receipt),
+            (Some(active.clone()), true)
+        );
         assert!(state.detach_session_fenced(&active.backend_session_id, Some(&active)));
-        assert_eq!(state.bound_presentation_observation(&active.backend_session_id, &receipt), (Some(active), false));
+        assert_eq!(
+            state.bound_presentation_observation(&active.backend_session_id, &receipt),
+            (Some(active), false)
+        );
         state.teardown();
     }
 
@@ -3800,7 +4262,9 @@ mod pane_liveness_native_binding_tests {
             "backendSessionId": "backend-1", "incarnation": "incarnation-1", "daemonEpoch": "7",
             "frontendSessionId": "front-1", "paneIdentity": "pane-1", "bindingKey": "bk-2", "attemptGeneration": 2
         })).unwrap();
-        assert!(super::pane_liveness_registration_matches(&active, &incoming));
+        assert!(super::pane_liveness_registration_matches(
+            &active, &incoming
+        ));
     }
 
     #[test]
@@ -3813,15 +4277,21 @@ mod pane_liveness_native_binding_tests {
             "backendSessionId": "backend-1", "incarnation": "incarnation-1", "daemonEpoch": "7",
             "frontendSessionId": "front-1", "paneIdentity": "pane-1", "bindingKey": "bk-1", "attemptGeneration": 1
         })).unwrap();
-        assert!(!super::pane_liveness_registration_matches(&active, &incoming));
+        assert!(!super::pane_liveness_registration_matches(
+            &active, &incoming
+        ));
     }
 
     #[tokio::test]
     async fn daemon_stream_exit_sets_output_stream_ended_and_finishes_output() {
         let state = super::NativeTerminalSurfaceHostState::default();
         let session_id = "test-exit-session";
-        state.attach_test_session_for_liveness(session_id, 7, None).unwrap();
-        let token = state.begin_replay_request_with_tuple(session_id, None).unwrap();
+        state
+            .attach_test_session_for_liveness(session_id, 7, None)
+            .unwrap();
+        let token = state
+            .begin_replay_request_with_tuple(session_id, None)
+            .unwrap();
         let (output, messages) = tokio::sync::mpsc::channel(10);
         let attachment = crate::daemon::DaemonAttachment {
             session_id: session_id.into(),
@@ -3837,28 +4307,44 @@ mod pane_liveness_native_binding_tests {
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
-        state.attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
-            session_id, attachment, None, None, Some(token),
-        ).unwrap();
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                session_id,
+                attachment,
+                None,
+                None,
+                Some(token),
+            )
+            .unwrap();
 
         assert!(!state.test_session(session_id).lock().output_stream_ended);
 
-        output.send(crate::daemon::DaemonStreamMessage::Exit {
-            session_id: session_id.into(),
-            exit_code: Some(0),
-            incarnation: None,
-        }).await.unwrap();
+        output
+            .send(crate::daemon::DaemonStreamMessage::Exit {
+                session_id: session_id.into(),
+                exit_code: Some(0),
+                incarnation: None,
+            })
+            .await
+            .unwrap();
 
-        let mut pump_task = state.test_session(session_id).lock()
-            .pump_task.take().expect("attached output pump");
-        let completed = tokio::time::timeout(std::time::Duration::from_secs(3), &mut pump_task).await;
+        let mut pump_task = state
+            .test_session(session_id)
+            .lock()
+            .pump_task
+            .take()
+            .expect("attached output pump");
+        let completed =
+            tokio::time::timeout(std::time::Duration::from_secs(3), &mut pump_task).await;
         if completed.is_err() {
             pump_task.abort();
             let _ = pump_task.await;
         }
         let ended = state.test_session(session_id).lock().output_stream_ended;
         state.teardown();
-        completed.expect("Exit must complete the subscribed output pump").expect("output pump task");
+        completed
+            .expect("Exit must complete the subscribed output pump")
+            .expect("output pump task");
         assert!(ended);
     }
 
@@ -3887,11 +4373,18 @@ mod pane_liveness_native_binding_tests {
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
-        state.attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
-            session_id, attachment, None, None, None,
-        ).unwrap();
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                session_id, attachment, None, None, None,
+            )
+            .unwrap();
 
-        let dims = state.test_session(session_id).lock().terminal.dimensions().unwrap();
+        let dims = state
+            .test_session(session_id)
+            .lock()
+            .terminal
+            .dimensions()
+            .unwrap();
         assert_eq!(dims, (140, 50));
         state.teardown();
     }
@@ -4099,7 +4592,9 @@ impl NativeTerminalSurfaceHostState {
         visible: bool,
     ) -> Result<(), NativeTerminalError> {
         validate_session_id(session_id)?;
-        let handle = self.session(session_id).ok_or(NativeTerminalError::NoValue)?;
+        let handle = self
+            .session(session_id)
+            .ok_or(NativeTerminalError::NoValue)?;
         let mut session = handle.lock();
         session.scrollbar_overlay.visible = visible;
         if visible {
@@ -4116,7 +4611,9 @@ impl NativeTerminalSurfaceHostState {
         attention: bool,
     ) -> Result<(), NativeTerminalError> {
         validate_session_id(session_id)?;
-        let handle = self.session(session_id).ok_or(NativeTerminalError::NoValue)?;
+        let handle = self
+            .session(session_id)
+            .ok_or(NativeTerminalError::NoValue)?;
         let mut session = handle.lock();
         session.attention_frame = attention;
         Ok(())
@@ -4137,16 +4634,18 @@ impl NativeTerminalSurfaceHostState {
         ly: f64,
         accept: impl Fn(&str) -> bool,
     ) -> Option<String> {
-        self.session_handles().into_iter().find_map(|(id, session)| {
-            let under_point = {
-                let session = session.lock();
-                session.surface_attached
-                    && session
-                        .logical_bounds
-                        .is_some_and(|bounds| bounds.contains(lx, ly))
-            };
-            (under_point && accept(&id)).then_some(id)
-        })
+        self.session_handles()
+            .into_iter()
+            .find_map(|(id, session)| {
+                let under_point = {
+                    let session = session.lock();
+                    session.surface_attached
+                        && session
+                            .logical_bounds
+                            .is_some_and(|bounds| bounds.contains(lx, ly))
+                };
+                (under_point && accept(&id)).then_some(id)
+            })
     }
 
     pub fn with_session_terminal_and_context<T>(
@@ -4155,7 +4654,9 @@ impl NativeTerminalSurfaceHostState {
         f: impl FnOnce(&mut NativeTerminal, bool) -> Result<T, NativeTerminalError>,
     ) -> Result<T, NativeTerminalError> {
         validate_session_id(session_id)?;
-        let handle = self.session(session_id).ok_or(NativeTerminalError::NoValue)?;
+        let handle = self
+            .session(session_id)
+            .ok_or(NativeTerminalError::NoValue)?;
         let mut session = handle.lock();
         let is_agent = session.last_agent_activity.is_some() || session.agent_reports_own_state;
         let bracketed_effective = session.bracketed_paste_seen || is_agent;
@@ -4179,7 +4680,9 @@ impl NativeTerminalSurfaceHostState {
         f: impl FnOnce(&mut NativeTerminal) -> Result<T, NativeTerminalError>,
     ) -> Result<T, NativeTerminalError> {
         validate_session_id(session_id)?;
-        let handle = self.session(session_id).ok_or(NativeTerminalError::NoValue)?;
+        let handle = self
+            .session(session_id)
+            .ok_or(NativeTerminalError::NoValue)?;
         let mut session = handle.lock();
         let result = f(&mut session.terminal);
         session.snapshot_slot.mark_history_read();
@@ -4203,7 +4706,10 @@ impl NativeTerminalSurfaceHostState {
     pub fn reapply_scrollback_to_sessions(&self) {
         let scrollback = cached_terminal_preferences().scrollback;
         for (session_id, session) in self.session_handles() {
-            let applied = session.lock().terminal.set_scrollback_limit_lines(Some(scrollback));
+            let applied = session
+                .lock()
+                .terminal
+                .set_scrollback_limit_lines(Some(scrollback));
             if let Err(error) = applied {
                 tracing::warn!(
                     session_id = %session_id,
@@ -4250,10 +4756,7 @@ impl NativeTerminalSurfaceHostState {
     fn lock_attached_hosts(
         &self,
         session_id: &str,
-    ) -> Result<
-        parking_lot::MutexGuard<'_, HostMap>,
-        NativeTerminalError,
-    > {
+    ) -> Result<parking_lot::MutexGuard<'_, HostMap>, NativeTerminalError> {
         let hosts = self.hosts.lock();
         self.ensure_surface_attached(session_id)?;
         Ok(hosts)
@@ -4314,40 +4817,40 @@ impl NativeTerminalSurfaceHostState {
                 let (update_sender, _) = tokio::sync::watch::channel(());
                 let render_coordinator = Arc::new(RenderScheduleCoordinator::new());
                 let handle = Arc::new(Mutex::new(NativeTerminalSession {
-                        terminal,
-                        focused: false,
-                        preedit: None,
-                        layout: None,
-                        logical_bounds: None,
-                        cell_metrics: None,
-                        stream_task: None,
-                        pump_task: None,
-                        pty_write_task: None,
-                        is_remote: false,
-                        remote_generation: None,
-                        last_sequence: None,
-                        daemon_epoch: 0,
-                        pump_generation: 0,
-                        active_attach_tuple: None,
-                        attempt_generation: 0,
-                        incarnation: None,
-                        update_sender,
-                        detach_sender: tokio::sync::watch::channel(()).0,
-                        render_coordinator,
-                        last_agent_activity: None,
-                        last_provider_session: None,
-                        last_agent_identity: None,
-                        screen_agent: None,
-                        last_scrollbar: None,
-                        scrollbar_overlay: ScrollbarOverlayState::default(),
-                        attention_frame: false,
-                        agent_reports_own_state: false,
-                        surface_attached: true,
-                        output_stream_ended: false,
-                        bracketed_paste_seen: false,
-                        snapshot_slot: Arc::new(SnapshotSlot::new()),
-                        pty_resized_at: None,
-                    }));
+                    terminal,
+                    focused: false,
+                    preedit: None,
+                    layout: None,
+                    logical_bounds: None,
+                    cell_metrics: None,
+                    stream_task: None,
+                    pump_task: None,
+                    pty_write_task: None,
+                    is_remote: false,
+                    remote_generation: None,
+                    last_sequence: None,
+                    daemon_epoch: 0,
+                    pump_generation: 0,
+                    active_attach_tuple: None,
+                    attempt_generation: 0,
+                    incarnation: None,
+                    update_sender,
+                    detach_sender: tokio::sync::watch::channel(()).0,
+                    render_coordinator,
+                    last_agent_activity: None,
+                    last_provider_session: None,
+                    last_agent_identity: None,
+                    screen_agent: None,
+                    last_scrollbar: None,
+                    scrollbar_overlay: ScrollbarOverlayState::default(),
+                    attention_frame: false,
+                    agent_reports_own_state: false,
+                    surface_attached: true,
+                    output_stream_ended: false,
+                    bracketed_paste_seen: false,
+                    snapshot_slot: Arc::new(SnapshotSlot::new()),
+                    pty_resized_at: None,
+                }));
                 sessions.insert(request.session_id.clone(), Arc::clone(&handle));
                 drop(sessions);
                 (handle, true)
@@ -4565,8 +5068,13 @@ impl NativeTerminalSurfaceHostState {
         if !stream_is_live || !pump_is_live || session.output_stream_ended {
             return Ok(false);
         }
-        if tuple.is_some_and(|tuple| tuple.backend_session_id != session_id
-            || session.incarnation.as_ref().is_some_and(|incarnation| tuple.incarnation.as_ref() != Some(incarnation))) {
+        if tuple.is_some_and(|tuple| {
+            tuple.backend_session_id != session_id
+                || session
+                    .incarnation
+                    .as_ref()
+                    .is_some_and(|incarnation| tuple.incarnation.as_ref() != Some(incarnation))
+        }) {
             return Err(NativeTerminalError::SessionDetached(session_id.to_string()));
         }
 
@@ -4576,11 +5084,7 @@ impl NativeTerminalSurfaceHostState {
                     // The older attempt cannot install itself over the live
                     // binding; the rejection is settled at the real fence.
                     #[cfg(feature = "local-split-qa")]
-                    emit_stale_registration_rejected_qa(
-                        session_id,
-                        Some(active),
-                        tuple,
-                    );
+                    emit_stale_registration_rejected_qa(session_id, Some(active), tuple);
                     return Err(NativeTerminalError::SessionDetached(session_id.to_string()));
                 }
             } else if session.attempt_generation > tuple.attempt_generation {
@@ -4772,9 +5276,10 @@ impl NativeTerminalSurfaceHostState {
                 return Err(NativeTerminalError::SessionDetached(session_id.to_string()));
             }
             let existing = existing_handle.as_ref().map(|handle| handle.lock());
-            if existing_handle.as_ref().is_some_and(|handle| {
-                !session_is_registered(&self.sessions, session_id, handle)
-            }) {
+            if existing_handle
+                .as_ref()
+                .is_some_and(|handle| !session_is_registered(&self.sessions, session_id, handle))
+            {
                 attachment.stream_task.abort();
                 return Err(NativeTerminalError::SessionDetached(session_id.to_string()));
             }
@@ -4805,7 +5310,9 @@ impl NativeTerminalSurfaceHostState {
                                 && !pane_liveness_tuple_matches(active_tuple, token_tuple))
                         {
                             attachment.stream_task.abort();
-                            return Err(NativeTerminalError::SessionDetached(session_id.to_string()));
+                            return Err(NativeTerminalError::SessionDetached(
+                                session_id.to_string(),
+                            ));
                         }
                     } else if session.attempt_generation > token_tuple.attempt_generation {
                         attachment.stream_task.abort();
@@ -4813,7 +5320,11 @@ impl NativeTerminalSurfaceHostState {
                     }
                 }
             }
-            if token.is_none() && existing.as_ref().is_some_and(|session| session.active_attach_tuple.is_some()) {
+            if token.is_none()
+                && existing
+                    .as_ref()
+                    .is_some_and(|session| session.active_attach_tuple.is_some())
+            {
                 attachment.stream_task.abort();
                 return Err(NativeTerminalError::SessionDetached(session_id.to_string()));
             }
@@ -4877,8 +5388,10 @@ impl NativeTerminalSurfaceHostState {
                 let epoch_changed = session.daemon_epoch != attachment.epoch;
                 // A handover keeps the PTY and its sequence space under a new epoch; only a new
                 // PTY lifetime invalidates the resident grid and its cursor.
-                let lifetime_changed =
-                    epoch_changed && !token.as_ref().is_some_and(ReplayRequestToken::continues_pty_lifetime);
+                let lifetime_changed = epoch_changed
+                    && !token
+                        .as_ref()
+                        .is_some_and(ReplayRequestToken::continues_pty_lifetime);
                 session.daemon_epoch = attachment.epoch;
                 let verdict = if is_fresh_startup || lifetime_changed {
                     ReplayVerdict::Rebuild
@@ -4901,7 +5414,10 @@ impl NativeTerminalSurfaceHostState {
                     session.terminal.discard_buffered_pty_writes();
                     session.terminal.set_pty_writes_suppressed(true);
                     if verdict == ReplayVerdict::Rebuild {
-                        if attachment.gap.is_some() && !lifetime_changed && session.last_sequence.is_some() {
+                        if attachment.gap.is_some()
+                            && !lifetime_changed
+                            && session.last_sequence.is_some()
+                        {
                             // A missing tail does not invalidate the same PTY's resident history.
                             // Leave the parser at ground before replaying across the missing bytes.
                             session.terminal.feed(b"\x18\x1b\\\x1b[0m")?;
@@ -5009,12 +5525,7 @@ impl NativeTerminalSurfaceHostState {
                 if let (Some(cols), Some(rows)) = (attachment.pty_cols, attachment.pty_rows) {
                     if terminal.dimensions()? != (cols, rows) {
                         let metrics = font_manager::derived_cell_metrics();
-                        terminal.resize(
-                            cols,
-                            rows,
-                            metrics.width_px,
-                            metrics.height_px,
-                        )?;
+                        terminal.resize(cols, rows, metrics.width_px, metrics.height_px)?;
                     }
                 }
                 let _ = terminal.scroll_viewport(crate::native_terminal::ScrollViewport::Bottom);
@@ -5025,53 +5536,52 @@ impl NativeTerminalSurfaceHostState {
                 // A fresh session created by an attach owns a surface by definition.
                 let (update_sender, _) = tokio::sync::watch::channel(());
                 let render_coordinator = Arc::new(RenderScheduleCoordinator::new());
-                let initial_pump_gen = token
-                    .as_ref()
-                    .map(|token| token.generation)
-                    .unwrap_or(0);
+                let initial_pump_gen = token.as_ref().map(|token| token.generation).unwrap_or(0);
                 let (tuple, attempt_gen, incarnation) = match &token {
                     Some(t) => (
                         t.attach_tuple.clone(),
                         t.attempt_generation.unwrap_or(0),
-                        t.attach_tuple.as_ref().and_then(|at| at.incarnation.clone()),
+                        t.attach_tuple
+                            .as_ref()
+                            .and_then(|at| at.incarnation.clone()),
                     ),
                     None => (None, 0, None),
                 };
                 created_handle = Arc::new(Mutex::new(NativeTerminalSession {
-                        terminal,
-                        focused: false,
-                        preedit: None,
-                        layout: None,
-                        logical_bounds: None,
-                        cell_metrics: None,
-                        stream_task: None,
-                        pump_task: None,
-                        pty_write_task: None,
-                        is_remote,
-                        remote_generation: initial_generation,
-                        last_sequence: attachment.end_sequence,
-                        daemon_epoch: attachment.epoch,
-                        pump_generation: initial_pump_gen,
-                        active_attach_tuple: tuple,
-                        attempt_generation: attempt_gen,
-                        incarnation,
-                        update_sender: update_sender.clone(),
-                        detach_sender: tokio::sync::watch::channel(()).0,
-                        render_coordinator: Arc::clone(&render_coordinator),
-                        last_agent_activity: None,
-                        last_provider_session: None,
-                        last_agent_identity: None,
-                        screen_agent: None,
-                        last_scrollbar: None,
-                        scrollbar_overlay: ScrollbarOverlayState::default(),
-                        attention_frame: false,
-                        agent_reports_own_state: false,
-                        surface_attached: true,
-                        bracketed_paste_seen,
-                        output_stream_ended: false,
-                        snapshot_slot: Arc::new(SnapshotSlot::new()),
-                        pty_resized_at: None,
-                    }));
+                    terminal,
+                    focused: false,
+                    preedit: None,
+                    layout: None,
+                    logical_bounds: None,
+                    cell_metrics: None,
+                    stream_task: None,
+                    pump_task: None,
+                    pty_write_task: None,
+                    is_remote,
+                    remote_generation: initial_generation,
+                    last_sequence: attachment.end_sequence,
+                    daemon_epoch: attachment.epoch,
+                    pump_generation: initial_pump_gen,
+                    active_attach_tuple: tuple,
+                    attempt_generation: attempt_gen,
+                    incarnation,
+                    update_sender: update_sender.clone(),
+                    detach_sender: tokio::sync::watch::channel(()).0,
+                    render_coordinator: Arc::clone(&render_coordinator),
+                    last_agent_activity: None,
+                    last_provider_session: None,
+                    last_agent_identity: None,
+                    screen_agent: None,
+                    last_scrollbar: None,
+                    scrollbar_overlay: ScrollbarOverlayState::default(),
+                    attention_frame: false,
+                    agent_reports_own_state: false,
+                    surface_attached: true,
+                    bracketed_paste_seen,
+                    output_stream_ended: false,
+                    snapshot_slot: Arc::new(SnapshotSlot::new()),
+                    pty_resized_at: None,
+                }));
                 let session = created_handle.lock();
                 match self.sessions.lock().entry(session_id.to_string()) {
                     std::collections::hash_map::Entry::Vacant(entry) => {
@@ -5132,10 +5642,12 @@ impl NativeTerminalSurfaceHostState {
             // Runs on the main thread under the hosts lock, so it never waits: a busy session map
             // or session reports `false` and the render schedules a follow-up instead.
             slot.set_frame_builder(Arc::new(move || {
-                let (Some(sessions), Some(slot)) = (sessions.upgrade(), owner_slot.upgrade()) else {
+                let (Some(sessions), Some(slot)) = (sessions.upgrade(), owner_slot.upgrade())
+                else {
                     return true;
                 };
-                let Some(handle) = sessions.try_lock().map(|map| map.get(&session_id).cloned()) else {
+                let Some(handle) = sessions.try_lock().map(|map| map.get(&session_id).cloned())
+                else {
                     return false;
                 };
                 let Some(handle) = handle else {
@@ -5144,11 +5656,16 @@ impl NativeTerminalSurfaceHostState {
                 let Some(session) = handle.try_lock() else {
                     return false;
                 };
-                if session.pump_generation != pump_generation || !Arc::ptr_eq(&session.snapshot_slot, &slot) {
+                if session.pump_generation != pump_generation
+                    || !Arc::ptr_eq(&session.snapshot_slot, &slot)
+                {
                     return true;
                 }
                 match sessions.try_lock() {
-                    Some(map) if map.get(&session_id).is_some_and(|current| Arc::ptr_eq(current, &handle)) => {}
+                    Some(map)
+                        if map
+                            .get(&session_id)
+                            .is_some_and(|current| Arc::ptr_eq(current, &handle)) => {}
                     Some(_) => return true,
                     None => return false,
                 }
@@ -5211,18 +5728,19 @@ impl NativeTerminalSurfaceHostState {
             let mut carried: Option<DaemonStreamMessage<'static>> = None;
             loop {
                 if refresh_deadline {
-                    (deadline, animation_deadline) = read_session(&sessions, &session_id_owned, |session| {
-                        let animation = animation_pump_deadline(
-                            session.surface_attached,
-                            session.snapshot_slot.render_suspended(),
-                            session.terminal.animation_deadline(),
-                        );
-                        if animation.is_none() {
-                            session.terminal.forget_animation_deadline();
-                        }
-                        (session.terminal.synchronized_output_deadline(), animation)
-                    })
-                    .unwrap_or((None, None));
+                    (deadline, animation_deadline) =
+                        read_session(&sessions, &session_id_owned, |session| {
+                            let animation = animation_pump_deadline(
+                                session.surface_attached,
+                                session.snapshot_slot.render_suspended(),
+                                session.terminal.animation_deadline(),
+                            );
+                            if animation.is_none() {
+                                session.terminal.forget_animation_deadline();
+                            }
+                            (session.terminal.synchronized_output_deadline(), animation)
+                        })
+                        .unwrap_or((None, None));
                 }
                 refresh_deadline = true;
                 let received = if let Some(msg) = carried.take() {
@@ -5378,9 +5896,14 @@ impl NativeTerminalSurfaceHostState {
                         .is_some();
                         if owned_stream_ended {
                             if let Some(app) = app_handle.as_ref() {
-                                if let Err(error) = emit_to_session_owner(app, &session_id_owned, "native_terminal_stream_ended", NativeTerminalFocusPayload {
-                                    session_id: session_id_owned.clone(),
-                                }) {
+                                if let Err(error) = emit_to_session_owner(
+                                    app,
+                                    &session_id_owned,
+                                    "native_terminal_stream_ended",
+                                    NativeTerminalFocusPayload {
+                                        session_id: session_id_owned.clone(),
+                                    },
+                                ) {
                                     tracing::warn!(session_id = %session_id_owned, %error, "Failed to notify terminal stream disconnect");
                                 }
                             }
@@ -5391,7 +5914,8 @@ impl NativeTerminalSurfaceHostState {
                     }
                     Err(_) => {
                         refresh_deadline = false;
-                        if let Some((started_at, last_output_at, max, locks_bottom)) = replay_absorb {
+                        if let Some((started_at, last_output_at, max, locks_bottom)) = replay_absorb
+                        {
                             let now = std::time::Instant::now();
                             if !replay_absorb_continues(
                                 now.duration_since(started_at),
@@ -5410,16 +5934,22 @@ impl NativeTerminalSurfaceHostState {
                         let now = std::time::Instant::now();
                         if replay_absorb.is_none() && compression.is_due(now) {
                             let enabled = cached_terminal_preferences().scrollback_compression;
-                            match with_session_owned_by(&sessions, &session_id_owned, (pump_generation, &slot), |sess| {
-                                let step = compression.run_due_step(now, enabled, &mut sess.terminal);
-                                if matches!(step, Ok(Some(CompressionStep::Complete))) {
-                                    trace_compressed_memory(&session_id_owned, &sess.terminal);
-                                    if hidden_released && !sess.surface_attached {
-                                        sess.terminal.release_render_caches();
+                            match with_session_owned_by(
+                                &sessions,
+                                &session_id_owned,
+                                (pump_generation, &slot),
+                                |sess| {
+                                    let step =
+                                        compression.run_due_step(now, enabled, &mut sess.terminal);
+                                    if matches!(step, Ok(Some(CompressionStep::Complete))) {
+                                        trace_compressed_memory(&session_id_owned, &sess.terminal);
+                                        if hidden_released && !sess.surface_attached {
+                                            sess.terminal.release_render_caches();
+                                        }
                                     }
-                                }
-                                step
-                            }) {
+                                    step
+                                },
+                            ) {
                                 Some(Ok(_)) => {}
                                 Some(Err(error)) => {
                                     tracing::warn!(session_id = %session_id_owned, %error, "Scrollback compression step failed");
@@ -5436,24 +5966,32 @@ impl NativeTerminalSurfaceHostState {
                         carried = next;
                         let mut resized_at = None;
                         let mut consumed_sequence = None;
-                        let (session_exists, events) = with_session_owned_by(&sessions, &session_id_owned, (pump_generation, &slot), |sess| {
-                            consumed_sequence = feed_output_batch(sess, &session_id_owned, &batch);
-                            if consumed_sequence.is_none() {
-                                return (false, Vec::new());
-                            }
-                            resized_at = sess.pty_resized_at.take();
-                            // No frame is built per output batch: the render scheduled below
-                            // builds one from the grid when it actually runs, so a burst between
-                            // two renders costs one snapshot (see `SnapshotSlot::build_stale_frame`).
-                            sess.snapshot_slot.mark_stale();
-                            (true, take_native_terminal_events(sess, &session_id_owned))
-                        })
+                        let (session_exists, events) = with_session_owned_by(
+                            &sessions,
+                            &session_id_owned,
+                            (pump_generation, &slot),
+                            |sess| {
+                                consumed_sequence =
+                                    feed_output_batch(sess, &session_id_owned, &batch);
+                                if consumed_sequence.is_none() {
+                                    return (false, Vec::new());
+                                }
+                                resized_at = sess.pty_resized_at.take();
+                                // No frame is built per output batch: the render scheduled below
+                                // builds one from the grid when it actually runs, so a burst between
+                                // two renders costs one snapshot (see `SnapshotSlot::build_stale_frame`).
+                                sess.snapshot_slot.mark_stale();
+                                (true, take_native_terminal_events(sess, &session_id_owned))
+                            },
+                        )
                         .unwrap_or((false, Vec::new()));
 
                         if session_exists {
                             note_output_activity(&mut compression, &mut hidden_released, || {
-                                read_session(&sessions, &session_id_owned, |session| session.surface_attached)
-                                    .unwrap_or(true)
+                                read_session(&sessions, &session_id_owned, |session| {
+                                    session.surface_attached
+                                })
+                                .unwrap_or(true)
                             });
                         }
                         // The per-batch render receipt fires at output cadence; a build without
@@ -5523,16 +6061,13 @@ impl NativeTerminalSurfaceHostState {
                         let (session_exists, events) = {
                             let handle = session_handle(&sessions, &session_id_owned);
                             let mut session_guard = handle.as_ref().map(|handle| handle.lock());
-                            if let Some(sess) = session_guard
-                                .as_deref_mut()
-                                .filter(|sess| {
-                                    sess.pump_generation == pump_generation
-                                        && Arc::ptr_eq(&sess.snapshot_slot, &slot)
-                                        && handle.as_ref().is_some_and(|handle| {
-                                            session_is_registered(&sessions, &session_id_owned, handle)
-                                        })
-                                })
-                            {
+                            if let Some(sess) = session_guard.as_deref_mut().filter(|sess| {
+                                sess.pump_generation == pump_generation
+                                    && Arc::ptr_eq(&sess.snapshot_slot, &slot)
+                                    && handle.as_ref().is_some_and(|handle| {
+                                        session_is_registered(&sessions, &session_id_owned, handle)
+                                    })
+                            }) {
                                 let verdict = classify_replay(
                                     sess.last_sequence,
                                     start_sequence,
@@ -5543,8 +6078,9 @@ impl NativeTerminalSurfaceHostState {
                                     sess.terminal.scrollbar().ok().is_none_or(|sb| {
                                         let max_offset = sb.total.saturating_sub(sb.len);
                                         max_offset == 0
-                                            || sb.offset >= max_offset
-                                                .saturating_sub(BOTTOM_LOCK_TOLERANCE_ROWS)
+                                            || sb.offset
+                                                >= max_offset
+                                                    .saturating_sub(BOTTOM_LOCK_TOLERANCE_ROWS)
                                     });
                                 let was_bracketed = sess.bracketed_paste_seen
                                     || sess.terminal.bracketed_paste_enabled().unwrap_or(false);
@@ -5629,8 +6165,10 @@ impl NativeTerminalSurfaceHostState {
                             schedule_render();
                             update_sender.send_replace(());
                             note_output_activity(&mut compression, &mut hidden_released, || {
-                                read_session(&sessions, &session_id_owned, |session| session.surface_attached)
-                                    .unwrap_or(true)
+                                read_session(&sessions, &session_id_owned, |session| {
+                                    session.surface_attached
+                                })
+                                .unwrap_or(true)
                             });
                         }
                     }
@@ -5641,22 +6179,20 @@ impl NativeTerminalSurfaceHostState {
                         let (session_exists, events) = {
                             let handle = session_handle(&sessions, &session_id_owned);
                             let mut session_guard = handle.as_ref().map(|handle| handle.lock());
-                            if let Some(sess) = session_guard
-                                .as_deref_mut()
-                                .filter(|sess| {
-                                    sess.pump_generation == pump_generation
-                                        && Arc::ptr_eq(&sess.snapshot_slot, &slot)
-                                        && handle.as_ref().is_some_and(|handle| {
-                                            session_is_registered(&sessions, &session_id_owned, handle)
-                                        })
-                                })
-                            {
+                            if let Some(sess) = session_guard.as_deref_mut().filter(|sess| {
+                                sess.pump_generation == pump_generation
+                                    && Arc::ptr_eq(&sess.snapshot_slot, &slot)
+                                    && handle.as_ref().is_some_and(|handle| {
+                                        session_is_registered(&sessions, &session_id_owned, handle)
+                                    })
+                            }) {
                                 let was_at_bottom =
                                     sess.terminal.scrollbar().ok().is_none_or(|sb| {
                                         let max_offset = sb.total.saturating_sub(sb.len);
                                         max_offset == 0
-                                            || sb.offset >= max_offset
-                                                .saturating_sub(BOTTOM_LOCK_TOLERANCE_ROWS)
+                                            || sb.offset
+                                                >= max_offset
+                                                    .saturating_sub(BOTTOM_LOCK_TOLERANCE_ROWS)
                                     });
                                 let was_bracketed = sess.bracketed_paste_seen
                                     || sess.terminal.bracketed_paste_enabled().unwrap_or(false);
@@ -5684,12 +6220,11 @@ impl NativeTerminalSurfaceHostState {
                                         crate::native_terminal::ScrollViewport::Bottom,
                                     );
                                 }
-                                sess.last_sequence = Some(
-                                    sess.last_sequence
-                                        .map_or(available_from_sequence.saturating_sub(1), |last| {
-                                            last.max(available_from_sequence.saturating_sub(1))
-                                        }),
-                                );
+                                sess.last_sequence =
+                                    Some(sess.last_sequence.map_or(
+                                        available_from_sequence.saturating_sub(1),
+                                        |last| last.max(available_from_sequence.saturating_sub(1)),
+                                    ));
                                 sess.publish_frame();
                                 (true, take_native_terminal_events(sess, &session_id_owned))
                             } else {
@@ -5716,21 +6251,27 @@ impl NativeTerminalSurfaceHostState {
                         kind,
                         ..
                     } => {
-                        let origin = crate::daemon::protocol::AgentStateOrigin::from_wire(origin, state_source);
-                        if let Some(reported) = crate::agent_detect::AgentActivity::from_wire(&state) {
+                        let origin = crate::daemon::protocol::AgentStateOrigin::from_wire(
+                            origin,
+                            state_source,
+                        );
+                        if let Some(reported) =
+                            crate::agent_detect::AgentActivity::from_wire(&state)
+                        {
                             let (changed, resolved_agent) = {
                                 let handle = session_handle(&sessions, &session_id_owned);
                                 let mut session_guard = handle.as_ref().map(|handle| handle.lock());
-                                match session_guard
-                                    .as_deref_mut()
-                                    .filter(|sess| {
-                                        sess.pump_generation == pump_generation
-                                            && Arc::ptr_eq(&sess.snapshot_slot, &slot)
-                                            && handle.as_ref().is_some_and(|handle| {
-                                                session_is_registered(&sessions, &session_id_owned, handle)
-                                            })
-                                    })
-                                {
+                                match session_guard.as_deref_mut().filter(|sess| {
+                                    sess.pump_generation == pump_generation
+                                        && Arc::ptr_eq(&sess.snapshot_slot, &slot)
+                                        && handle.as_ref().is_some_and(|handle| {
+                                            session_is_registered(
+                                                &sessions,
+                                                &session_id_owned,
+                                                handle,
+                                            )
+                                        })
+                                }) {
                                     Some(sess) => {
                                         // Screen inference is the FALLBACK, not a tiebreaker, and
                                         // this flag suppresses it. Two producers claim the
@@ -5761,8 +6302,10 @@ impl NativeTerminalSurfaceHostState {
                                         // change; the reported state is the new baseline either
                                         // way: a released session that keeps its old activity here
                                         // would replay it from the exited agent's leftover screen.
-                                        let agent_changed = sess.last_agent_identity.as_deref() != agent.as_deref();
-                                        sess.last_agent_identity = agent.as_deref().map(str::to_owned);
+                                        let agent_changed =
+                                            sess.last_agent_identity.as_deref() != agent.as_deref();
+                                        sess.last_agent_identity =
+                                            agent.as_deref().map(str::to_owned);
                                         sess.last_agent_activity = Some(reported);
                                         // The reporting extension names the engine that hosts it,
                                         // never the agent running on top of it, so its id is only
@@ -5815,32 +6358,46 @@ impl NativeTerminalSurfaceHostState {
                             }
                         }
                     }
-                    DaemonStreamMessage::AgentScreen { state, agent, rule_id, .. } => {
+                    DaemonStreamMessage::AgentScreen {
+                        state,
+                        agent,
+                        rule_id,
+                        ..
+                    } => {
                         // The daemon's screen detection is the fallback inference: it never
                         // overrides a session whose agent (or a process release) owns its state,
                         // and only a changed activity is news, as with the pane's old detection.
-                        let event = with_session_owned_by(&sessions, &session_id_owned, (pump_generation, &slot), |sess| {
-                            sess.screen_agent = agent.as_deref().map(str::to_owned);
-                            let state = state.as_deref().and_then(crate::agent_detect::AgentActivity::from_wire)?;
-                            if sess.agent_reports_own_state || sess.last_agent_activity == Some(state) {
-                                return None;
-                            }
-                            sess.last_agent_activity = Some(state);
-                            Some(NativeTerminalAgentStatePayload {
-                                session_id: session_id_owned.clone(),
-                                state: state.as_str().to_string(),
-                                rule_id: rule_id.as_deref().unwrap_or_default().to_string(),
-                                manifest_id: agent.as_deref().unwrap_or_default().to_string(),
-                                agent: None,
-                                provider_session: None,
-                                detail: None,
-                                is_snapshot: false,
-                                state_source: None,
-                                outcome: None,
-                                kind: None,
-                                authoritative_identity: false,
-                            })
-                        })
+                        let event = with_session_owned_by(
+                            &sessions,
+                            &session_id_owned,
+                            (pump_generation, &slot),
+                            |sess| {
+                                sess.screen_agent = agent.as_deref().map(str::to_owned);
+                                let state = state
+                                    .as_deref()
+                                    .and_then(crate::agent_detect::AgentActivity::from_wire)?;
+                                if sess.agent_reports_own_state
+                                    || sess.last_agent_activity == Some(state)
+                                {
+                                    return None;
+                                }
+                                sess.last_agent_activity = Some(state);
+                                Some(NativeTerminalAgentStatePayload {
+                                    session_id: session_id_owned.clone(),
+                                    state: state.as_str().to_string(),
+                                    rule_id: rule_id.as_deref().unwrap_or_default().to_string(),
+                                    manifest_id: agent.as_deref().unwrap_or_default().to_string(),
+                                    agent: None,
+                                    provider_session: None,
+                                    detail: None,
+                                    is_snapshot: false,
+                                    state_source: None,
+                                    outcome: None,
+                                    kind: None,
+                                    authoritative_identity: false,
+                                })
+                            },
+                        )
                         .flatten();
                         if let Some(payload) = event {
                             emit_native_terminal_event(
@@ -5911,9 +6468,14 @@ impl NativeTerminalSurfaceHostState {
                         .is_some();
                         if owned_stream_ended {
                             if let Some(app) = app_handle.as_ref() {
-                                if let Err(error) = emit_to_session_owner(app, &session_id_owned, "native_terminal_stream_ended", NativeTerminalFocusPayload {
-                                    session_id: session_id_owned.clone(),
-                                }) {
+                                if let Err(error) = emit_to_session_owner(
+                                    app,
+                                    &session_id_owned,
+                                    "native_terminal_stream_ended",
+                                    NativeTerminalFocusPayload {
+                                        session_id: session_id_owned.clone(),
+                                    },
+                                ) {
                                     tracing::warn!(session_id = %session_id_owned, %error, "Failed to notify terminal stream disconnect");
                                 }
                             }
@@ -5984,8 +6546,10 @@ impl NativeTerminalSurfaceHostState {
                                         break Some(gen);
                                     }
                                     if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                                        break read_session(&sessions, &id, |s| s.remote_generation)
-                                            .flatten();
+                                        break read_session(&sessions, &id, |s| {
+                                            s.remote_generation
+                                        })
+                                        .flatten();
                                     }
                                 };
                                 let Some(gen) = resolved_gen else {
@@ -6010,7 +6574,8 @@ impl NativeTerminalSurfaceHostState {
                                 Ok(()) => break,
                                 Err(err) if is_busy_error(&err) => {
                                     let current =
-                                        read_session(&sessions, &id, |s| s.remote_generation).flatten();
+                                        read_session(&sessions, &id, |s| s.remote_generation)
+                                            .flatten();
                                     if current != Some(target_gen) {
                                         tracing::warn!(
                                             session_id = %id,
@@ -6085,7 +6650,8 @@ impl NativeTerminalSurfaceHostState {
             let owns = session.as_ref().is_some_and(|session| {
                 session.pump_generation == pump_generation
                     && Arc::ptr_eq(&session.snapshot_slot, &attachment_slot)
-                    && session.active_attach_tuple.as_ref() == token.as_ref().and_then(|token| token.attach_tuple.as_ref())
+                    && session.active_attach_tuple.as_ref()
+                        == token.as_ref().and_then(|token| token.attach_tuple.as_ref())
             }) && handle
                 .as_ref()
                 .is_some_and(|handle| session_is_registered(&self.sessions, session_id, handle));
@@ -6149,7 +6715,9 @@ impl NativeTerminalSurfaceHostState {
         if fenced != Some(true) {
             return false;
         }
-        let driver_before = hosts.get(session_id).and_then(|viewers| viewers.size_driver.clone());
+        let driver_before = hosts
+            .get(session_id)
+            .and_then(|viewers| viewers.size_driver.clone());
         remove_viewer_host(&mut hosts, session_id, label);
         // The departing viewer drove the PTY size: the promoted driver's own bounds resize it now.
         // Otherwise the next render presents the departed window's geometry in the survivor.
@@ -6157,7 +6725,9 @@ impl NativeTerminalSurfaceHostState {
             .get(session_id)
             .and_then(|viewers| viewers.size_driver.clone())
             .filter(|driver| driver_before.as_deref() != Some(driver.as_str()))
-            .and_then(|driver| viewer_host(&hosts, session_id, &driver).and_then(|host| host.logical_bounds));
+            .and_then(|driver| {
+                viewer_host(&hosts, session_id, &driver).and_then(|host| host.logical_bounds)
+            });
         drop(hosts);
         if let Some(bounds) = promoted {
             self.resize_to_driver_bounds(session_id, bounds);
@@ -6212,7 +6782,10 @@ impl NativeTerminalSurfaceHostState {
         self.clear_pending_session(session_id);
         if let (Some(handle), Some(session)) = (handle.as_ref(), session.as_deref_mut()) {
             let mut sessions = self.sessions.lock();
-            if sessions.get(session_id).is_some_and(|current| Arc::ptr_eq(current, handle)) {
+            if sessions
+                .get(session_id)
+                .is_some_and(|current| Arc::ptr_eq(current, handle))
+            {
                 sessions.remove(session_id);
             }
             drop(sessions);
@@ -6253,7 +6826,11 @@ impl NativeTerminalSurfaceHostState {
 
     pub fn target_descriptor(&self) -> PlatformCompositorDescriptor {
         let hosts = self.hosts.lock();
-        if let Some(host) = hosts.values().flat_map(|viewers| viewers.hosts.values()).next() {
+        if let Some(host) = hosts
+            .values()
+            .flat_map(|viewers| viewers.hosts.values())
+            .next()
+        {
             host.descriptor()
         } else {
             PlatformCompositorDescriptor::active_for_platform()
@@ -6271,7 +6848,11 @@ impl NativeTerminalSurfaceHostState {
 
     /// Number of (session, window) viewer hosts.
     pub fn session_host_count(&self) -> usize {
-        self.hosts.lock().values().map(|viewers| viewers.hosts.len()).sum()
+        self.hosts
+            .lock()
+            .values()
+            .map(|viewers| viewers.hosts.len())
+            .sum()
     }
 
     /// True when `session_id` is live in this process (stream and pump running, surface attached)
@@ -6284,8 +6865,14 @@ impl NativeTerminalSurfaceHostState {
         read_session(&self.sessions, session_id, |session| {
             session.surface_attached
                 && !session.output_stream_ended
-                && session.stream_task.as_ref().is_some_and(|task| !task.is_finished())
-                && session.pump_task.as_ref().is_some_and(|task| !task.is_finished())
+                && session
+                    .stream_task
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished())
+                && session
+                    .pump_task
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished())
         })
         .unwrap_or(false)
     }
@@ -6309,7 +6896,10 @@ impl NativeTerminalSurfaceHostState {
         window: &Window<R>,
         session_id: &str,
         bounds: Option<LogicalBounds>,
-        create_host: impl FnOnce(&Window<R>, f64) -> Result<NativeTerminalSurfaceHost, NativeTerminalError>,
+        create_host: impl FnOnce(
+            &Window<R>,
+            f64,
+        ) -> Result<NativeTerminalSurfaceHost, NativeTerminalError>,
     ) -> Result<Option<Option<crate::daemon::protocol::PaneAttachTuple>>, NativeTerminalError> {
         validate_session_id(session_id)?;
         if !self.session_is_shareable(session_id) {
@@ -6323,8 +6913,11 @@ impl NativeTerminalSurfaceHostState {
                 let mut host = create_host(window, scale)?;
                 if let Some(bounds) = bounds {
                     let metrics = font_manager::derived_cell_metrics_for_scale(bounds.scale_factor);
-                    let own = NativeTerminalBoundsRequest { session_id: session_id.to_string(), bounds }
-                        .layout(metrics)?;
+                    let own = NativeTerminalBoundsRequest {
+                        session_id: session_id.to_string(),
+                        bounds,
+                    }
+                    .layout(metrics)?;
                     host.layout = Some(own);
                     host.logical_bounds = Some(bounds);
                 }
@@ -6401,9 +6994,16 @@ impl NativeTerminalSurfaceHostState {
     /// Resizes the shared VT/PTY to the new size driver's own surface bounds.
     fn resize_to_driver_bounds(&self, session_id: &str, bounds: LogicalBounds) {
         let metrics = font_manager::derived_cell_metrics_for_scale(bounds.scale_factor);
-        let request = NativeTerminalBoundsRequest { session_id: session_id.to_string(), bounds };
+        let request = NativeTerminalBoundsRequest {
+            session_id: session_id.to_string(),
+            bounds,
+        };
         if let Err(error) = self.prepare_session_layout(request, metrics) {
-            tracing::debug!(session_id, ?error, "size driver change could not resize the session");
+            tracing::debug!(
+                session_id,
+                ?error,
+                "size driver change could not resize the session"
+            );
         }
     }
 
@@ -6423,7 +7023,10 @@ impl NativeTerminalSurfaceHostState {
 
     /// Window label driving the session's PTY size, if any viewer exists.
     pub fn size_driver(&self, session_id: &str) -> Option<String> {
-        self.hosts.lock().get(session_id).and_then(|viewers| viewers.size_driver.clone())
+        self.hosts
+            .lock()
+            .get(session_id)
+            .and_then(|viewers| viewers.size_driver.clone())
     }
 
     pub fn subscribe_session_update(
@@ -6431,7 +7034,9 @@ impl NativeTerminalSurfaceHostState {
         session_id: &str,
     ) -> Result<tokio::sync::watch::Receiver<()>, NativeTerminalError> {
         validate_session_id(session_id)?;
-        let session = self.session(session_id).ok_or(NativeTerminalError::NoValue)?;
+        let session = self
+            .session(session_id)
+            .ok_or(NativeTerminalError::NoValue)?;
         let receiver = session.lock().update_sender.subscribe();
         Ok(receiver)
     }
@@ -6441,7 +7046,9 @@ impl NativeTerminalSurfaceHostState {
         session_id: &str,
     ) -> Result<tokio::sync::watch::Receiver<()>, NativeTerminalError> {
         validate_session_id(session_id)?;
-        let session = self.session(session_id).ok_or(NativeTerminalError::NoValue)?;
+        let session = self
+            .session(session_id)
+            .ok_or(NativeTerminalError::NoValue)?;
         let receiver = session.lock().detach_sender.subscribe();
         Ok(receiver)
     }
@@ -6553,8 +7160,14 @@ impl NativeTerminalSurfaceHostState {
     }
 
     /// Authoritative 7-field attach tuple currently bound to the native session.
-    pub fn session_attach_tuple(&self, session_id: &str) -> Option<crate::daemon::protocol::PaneAttachTuple> {
-        read_session(&self.sessions, session_id, |s| s.active_attach_tuple.clone()).flatten()
+    pub fn session_attach_tuple(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::daemon::protocol::PaneAttachTuple> {
+        read_session(&self.sessions, session_id, |s| {
+            s.active_attach_tuple.clone()
+        })
+        .flatten()
     }
 
     /// Drives the runner's `trigger-stale-binding` control against the LIVE
@@ -6669,11 +7282,15 @@ impl NativeTerminalSurfaceHostState {
         let tuple = session.active_attach_tuple.clone();
         let presentations = session.snapshot_slot.subscribe_presentations();
         let observed = *presentations.borrow();
-        let presented = receipt.presented && !receipt.render_deferred && !receipt.render_suspended
+        let presented = receipt.presented
+            && !receipt.render_deferred
+            && !receipt.render_suspended
             && session.surface_attached
             && observed.is_some_and(|frame| {
                 frame.receipt == *receipt
-                    && session.snapshot_slot.is_attached_with_epoch(frame.attachment_epoch)
+                    && session
+                        .snapshot_slot
+                        .is_attached_with_epoch(frame.attachment_epoch)
                     && !session.snapshot_slot.is_stale()
                     && session.snapshot_slot.consume().is_some_and(|current| {
                         current.generation == frame.generation && current.attach_tuple == tuple
@@ -6981,40 +7598,40 @@ impl NativeTerminalSurfaceHostState {
                 let (update_sender, _) = tokio::sync::watch::channel(());
                 let render_coordinator = Arc::new(RenderScheduleCoordinator::new());
                 let handle = Arc::new(Mutex::new(NativeTerminalSession {
-                        terminal,
-                        focused: false,
-                        preedit: None,
-                        layout: None,
-                        logical_bounds: None,
-                        cell_metrics: None,
-                        stream_task: None,
-                        pump_task: None,
-                        pty_write_task: None,
-                        is_remote: false,
-                        remote_generation: None,
-                        last_sequence: None,
-                        daemon_epoch: 0,
-                        pump_generation: 0,
-                        active_attach_tuple: None,
-                        attempt_generation: 0,
-                        incarnation: None,
-                        update_sender,
-                        detach_sender: tokio::sync::watch::channel(()).0,
-                        render_coordinator,
-                        last_agent_activity: None,
-                        last_provider_session: None,
-                        last_agent_identity: None,
-                        screen_agent: None,
-                        last_scrollbar: None,
-                        scrollbar_overlay: ScrollbarOverlayState::default(),
-                        attention_frame: false,
-                        agent_reports_own_state: false,
-                        surface_attached: true,
-                        bracketed_paste_seen: false,
-                        output_stream_ended: false,
-                        snapshot_slot: Arc::new(SnapshotSlot::new()),
-                        pty_resized_at: None,
-                    }));
+                    terminal,
+                    focused: false,
+                    preedit: None,
+                    layout: None,
+                    logical_bounds: None,
+                    cell_metrics: None,
+                    stream_task: None,
+                    pump_task: None,
+                    pty_write_task: None,
+                    is_remote: false,
+                    remote_generation: None,
+                    last_sequence: None,
+                    daemon_epoch: 0,
+                    pump_generation: 0,
+                    active_attach_tuple: None,
+                    attempt_generation: 0,
+                    incarnation: None,
+                    update_sender,
+                    detach_sender: tokio::sync::watch::channel(()).0,
+                    render_coordinator,
+                    last_agent_activity: None,
+                    last_provider_session: None,
+                    last_agent_identity: None,
+                    screen_agent: None,
+                    last_scrollbar: None,
+                    scrollbar_overlay: ScrollbarOverlayState::default(),
+                    attention_frame: false,
+                    agent_reports_own_state: false,
+                    surface_attached: true,
+                    bracketed_paste_seen: false,
+                    output_stream_ended: false,
+                    snapshot_slot: Arc::new(SnapshotSlot::new()),
+                    pty_resized_at: None,
+                }));
                 sessions.insert(session_id.to_string(), Arc::clone(&handle));
                 handle
             }
@@ -7040,7 +7657,9 @@ impl NativeTerminalSurfaceHostState {
         session_id: &str,
     ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
         validate_session_id(session_id)?;
-        let handle = self.session(session_id).ok_or(NativeTerminalError::NoValue)?;
+        let handle = self
+            .session(session_id)
+            .ok_or(NativeTerminalError::NoValue)?;
         let session = handle.lock();
         let layout = session.layout.ok_or(NativeTerminalError::NoValue)?;
         let cell_metrics = session.cell_metrics.ok_or(NativeTerminalError::NoValue)?;
@@ -7077,7 +7696,10 @@ impl NativeTerminalSurfaceHostState {
             .sessions
             .try_lock()
             .and_then(|sessions| sessions.get(session_id).cloned());
-        let session_info = handle.as_ref().and_then(|handle| handle.try_lock()).map(|session| {
+        let session_info = handle
+            .as_ref()
+            .and_then(|handle| handle.try_lock())
+            .map(|session| {
                 let layout = session.layout;
                 let cell_metrics = session.cell_metrics;
                 let bounds = session.logical_bounds;
@@ -7180,7 +7802,9 @@ impl NativeTerminalSurfaceHostState {
                     rows: shared.rows,
                 }
             };
-            let handle = self.session(&session_id).ok_or(NativeTerminalError::NoValue)?;
+            let handle = self
+                .session(&session_id)
+                .ok_or(NativeTerminalError::NoValue)?;
             (scale_factor, cell_metrics, logical_bounds, layout, handle)
         };
         // Snapshot capture runs after releasing the global `hosts` mutex so unrelated panes
@@ -7295,15 +7919,13 @@ impl NativeTerminalSurfaceHostState {
             // The native host defers this frame to the GPU worker, which paints whatever the
             // slot holds. Publishing the snapshot that was just computed is what makes the
             // deferred pass paint THIS frame instead of the last one the pump happened to leave.
-            session
-                .snapshot_slot
-                .publish(
-                    layout,
-                    logical_bounds,
-                    render_input.clone(),
-                    session.active_attach_tuple.clone(),
-                    session.last_sequence,
-                );
+            session.snapshot_slot.publish(
+                layout,
+                logical_bounds,
+                render_input.clone(),
+                session.active_attach_tuple.clone(),
+                session.last_sequence,
+            );
             (layout, logical_bounds, cell_metrics, render_input)
         };
 
@@ -7326,11 +7948,7 @@ impl NativeTerminalSurfaceHostState {
             host.layout = Some(layout);
             host.logical_bounds = Some(logical_bounds);
             host.update_viewport(Some(logical_bounds));
-            let receipt = host.render_snapshot(
-                window,
-                layout,
-                &render_input,
-            )?;
+            let receipt = host.render_snapshot(window, layout, &render_input)?;
             drop(hosts);
             if receipt.render_deferred && !render_input.synchronized_output {
                 let schedule_info = self.attached_render_target(session_id);
@@ -7383,14 +8001,7 @@ impl NativeTerminalSurfaceHostState {
                 let gpu_worker = Arc::clone(&self.gpu_worker);
                 // All host/session guards are released. Wry can dispatch inline on the
                 // main thread, so use the same deferred boundary as scheduled completion.
-                defer_scheduled_render(
-                    window,
-                    hosts,
-                    slot,
-                    session_id,
-                    coordinator,
-                    gpu_worker,
-                );
+                defer_scheduled_render(window, hosts, slot, session_id, coordinator, gpu_worker);
             }
         }
     }
@@ -7403,7 +8014,9 @@ impl NativeTerminalSurfaceHostState {
     ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
         validate_session_id(session_id)?;
         let (render_coordinator, slot) = {
-            let handle = self.session(session_id).ok_or(NativeTerminalError::NoValue)?;
+            let handle = self
+                .session(session_id)
+                .ok_or(NativeTerminalError::NoValue)?;
             let mut session = handle.lock();
             if preedit.as_ref().is_some_and(|p| !p.is_empty()) {
                 let _ = session
@@ -7480,13 +8093,15 @@ impl NativeTerminalSurfaceHost {
     fn active_presentation_generation(&self) -> Option<u64> {
         let slot = self.presentation_slot.as_ref()?.upgrade()?;
         let frame = slot.consume()?;
-        slot.is_attached_with_epoch(frame.attachment_epoch).then_some(frame.generation)
+        slot.is_attached_with_epoch(frame.attachment_epoch)
+            .then_some(frame.generation)
     }
 
     fn active_presentation_epoch(&self) -> Option<u64> {
         let slot = self.presentation_slot.as_ref()?.upgrade()?;
         let frame = slot.consume()?;
-        slot.is_attached_with_epoch(frame.attachment_epoch).then_some(frame.attachment_epoch)
+        slot.is_attached_with_epoch(frame.attachment_epoch)
+            .then_some(frame.attachment_epoch)
     }
 
     /// Presentation geometry of the active frame target; injected test targets use the
@@ -7745,12 +8360,13 @@ impl NativeSurfaceFrameTarget {
         descriptor.validate_desktop_composition()?;
 
         let window_clone = window.clone();
-        let main_dispatcher: MainThreadDispatcher =
-            Arc::new(move |task| {
-                if dispatch_render_on_main_thread(&window_clone, task).is_err() {
-                    tracing::warn!("Failed to dispatch native target drop to main thread during shutdown");
-                }
-            });
+        let main_dispatcher: MainThreadDispatcher = Arc::new(move |task| {
+            if dispatch_render_on_main_thread(&window_clone, task).is_err() {
+                tracing::warn!(
+                    "Failed to dispatch native target drop to main thread during shutdown"
+                );
+            }
+        });
 
         let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
             scale_factor as f32
@@ -7773,7 +8389,8 @@ impl NativeSurfaceFrameTarget {
             Some(layer_ptr) => unsafe {
                 // The layer pointer stays valid for the whole surface lifetime: the target
                 // holding it is dropped strictly after this surface (drop-order invariant).
-                instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer_ptr))
+                instance
+                    .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer_ptr))
             },
             #[cfg(not(target_os = "macos"))]
             // `PlatformCompositorTarget::surface_layer_ptr` returns `None` on every non-macOS
@@ -7929,12 +8546,8 @@ impl GpuLeg {
 
         let mut render_suspended = false;
         let (frame, _texture_outcome) = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => {
-                (Some(frame), "Success")
-            }
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                (Some(frame), "Suboptimal")
-            }
+            wgpu::CurrentSurfaceTexture::Success(frame) => (Some(frame), "Success"),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (Some(frame), "Suboptimal"),
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 self.format = renderer.configure_surface(
                     &self.surface,
@@ -7949,9 +8562,7 @@ impl GpuLeg {
                         (Some(frame), "ReconfigureSuboptimal")
                     }
                     ref other => match classify_surface_error(other)? {
-                        SurfaceFrameAction::Retry => {
-                            (None, "ReconfigureRetry")
-                        }
+                        SurfaceFrameAction::Retry => (None, "ReconfigureRetry"),
                         SurfaceFrameAction::Suspend => {
                             render_suspended = true;
                             (None, "ReconfigureSuspend")
@@ -7960,9 +8571,7 @@ impl GpuLeg {
                 }
             }
             ref other => match classify_surface_error(other)? {
-                SurfaceFrameAction::Retry => {
-                    (None, "Retry")
-                }
+                SurfaceFrameAction::Retry => (None, "Retry"),
                 SurfaceFrameAction::Suspend => {
                     render_suspended = true;
                     (None, "Suspend")
@@ -8063,17 +8672,38 @@ mod tests {
     #[test]
     fn only_settled_daemon_identities_are_authoritative() {
         use crate::daemon::protocol::AgentStateOrigin as O;
-        assert!(agent_identity_is_authoritative(O::ProcessObserved, Some("codex")));
-        assert!(agent_identity_is_authoritative(O::ProcessReleased, Some("claude")));
-        assert!(agent_identity_is_authoritative(O::ProcessDiscovered, Some("kimi")));
+        assert!(agent_identity_is_authoritative(
+            O::ProcessObserved,
+            Some("codex")
+        ));
+        assert!(agent_identity_is_authoritative(
+            O::ProcessReleased,
+            Some("claude")
+        ));
+        assert!(agent_identity_is_authoritative(
+            O::ProcessDiscovered,
+            Some("kimi")
+        ));
         assert!(agent_identity_is_authoritative(O::Agent, Some("claude")));
         // An engine names its container, not the agent on top of it.
         assert!(!agent_identity_is_authoritative(O::Agent, Some("omo")));
-        assert!(!agent_identity_is_authoritative(O::ProcessReleased, Some("pi")));
-        assert!(agent_identity_is_authoritative(O::ProcessObserved, Some("omo")));
+        assert!(!agent_identity_is_authoritative(
+            O::ProcessReleased,
+            Some("pi")
+        ));
+        assert!(agent_identity_is_authoritative(
+            O::ProcessObserved,
+            Some("omo")
+        ));
         // An OSC 7501 app name is the program's own free text.
-        assert!(!agent_identity_is_authoritative(O::Protocol, Some("claude")));
-        assert!(!agent_identity_is_authoritative(O::ManualReset, Some("claude")));
+        assert!(!agent_identity_is_authoritative(
+            O::Protocol,
+            Some("claude")
+        ));
+        assert!(!agent_identity_is_authoritative(
+            O::ManualReset,
+            Some("claude")
+        ));
         assert!(!agent_identity_is_authoritative(O::Agent, None));
         assert!(!agent_identity_is_authoritative(O::Agent, Some("  ")));
     }
@@ -8132,7 +8762,10 @@ mod tests {
             )
             .unwrap();
             if still_suspended {
-                assert!(renderer.is_none(), "a suspended probe must not build the renderer");
+                assert!(
+                    renderer.is_none(),
+                    "a suspended probe must not build the renderer"
+                );
                 continue;
             }
             released = false;
@@ -8156,7 +8789,10 @@ mod tests {
             }
         }
         assert_eq!(releases, 1, "occlusion releases the renderer once");
-        assert_eq!(builds, 2, "one initial build and one rebuild on unocclusion");
+        assert_eq!(
+            builds, 2,
+            "one initial build and one rebuild on unocclusion"
+        );
         assert_eq!(presented, 3);
         assert!(renderer.is_some());
     }
@@ -8179,25 +8815,44 @@ mod tests {
         let state = NativeTerminalSurfaceHostState::default();
         let id = "retired-bottom-lock";
         let (_tx, messages) = tokio::sync::mpsc::channel(1);
-        state.attach_daemon_attachment::<tauri::Wry>(id, DaemonAttachment {
-            session_id: id.into(), epoch: 1, start_sequence: Some(1), end_sequence: Some(1),
-            gap: None, history: bytes::Bytes::from("history\r\n".repeat(100)),
-            history_segments: Vec::new(), pty_cols: None, pty_rows: None,
-            remote_generation: None, messages,
-            stream_task: tokio::spawn(std::future::pending()),
-        }, None).unwrap();
+        state
+            .attach_daemon_attachment::<tauri::Wry>(
+                id,
+                DaemonAttachment {
+                    session_id: id.into(),
+                    epoch: 1,
+                    start_sequence: Some(1),
+                    end_sequence: Some(1),
+                    gap: None,
+                    history: bytes::Bytes::from("history\r\n".repeat(100)),
+                    history_segments: Vec::new(),
+                    pty_cols: None,
+                    pty_rows: None,
+                    remote_generation: None,
+                    messages,
+                    stream_task: tokio::spawn(std::future::pending()),
+                },
+                None,
+            )
+            .unwrap();
         let handle = state.test_session(id);
         let mut session = handle.lock();
         let retired = session.pump_generation;
         session.pump_generation += 1;
         let current = session.pump_generation;
         let slot = Arc::clone(&session.snapshot_slot);
-        session.terminal.scroll_viewport(crate::native_terminal::ScrollViewport::Top).unwrap();
+        session
+            .terminal
+            .scroll_viewport(crate::native_terminal::ScrollViewport::Top)
+            .unwrap();
         let before = session.terminal.scrollbar().unwrap();
         assert!(before.total > before.len);
         drop(session);
         lock_replay_to_bottom(&state.sessions, id, (retired, &slot));
-        assert_eq!(handle.lock().terminal.scrollbar().unwrap().offset, before.offset);
+        assert_eq!(
+            handle.lock().terminal.scrollbar().unwrap().offset,
+            before.offset
+        );
         lock_replay_to_bottom(&state.sessions, id, (current, &slot));
         let after = handle.lock().terminal.scrollbar().unwrap();
         assert_eq!(after.offset, after.total.saturating_sub(after.len));
@@ -8239,7 +8894,10 @@ mod tests {
             .with_session_terminal(session_id, |term| term.scrollbar())
             .expect("read scrollbar");
         let max_offset = tail.total.saturating_sub(tail.len);
-        assert!(max_offset > 2, "the fixture needs scrollback to scroll within");
+        assert!(
+            max_offset > 2,
+            "the fixture needs scrollback to scroll within"
+        );
         state
             .scroll_attached_terminal(
                 session_id,
@@ -8289,7 +8947,10 @@ mod tests {
         });
         let ended = current.lock().output_stream_ended;
         state.close_session(id);
-        assert!(applied.is_none(), "retired pump mutated the recreated session");
+        assert!(
+            applied.is_none(),
+            "retired pump mutated the recreated session"
+        );
         assert!(!ended, "new session inherited the retired stream end");
     }
 
@@ -8316,8 +8977,12 @@ mod tests {
     #[test]
     fn input_on_another_session_completes_during_pump_mutation() {
         let state = NativeTerminalSurfaceHostState::default();
-        state.attach_test_session_for_liveness("pump-a", 1, None).unwrap();
-        state.attach_test_session_for_liveness("input-b", 1, None).unwrap();
+        state
+            .attach_test_session_for_liveness("pump-a", 1, None)
+            .unwrap();
+        state
+            .attach_test_session_for_liveness("input-b", 1, None)
+            .unwrap();
         let handle = state.test_session("pump-a");
         let generation = handle.lock().pump_generation;
         let slot = Arc::clone(&handle.lock().snapshot_slot);
@@ -8325,20 +8990,24 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let pump_state = state.clone();
         let pump = std::thread::spawn(move || {
-            with_session_owned_by(&pump_state.sessions, "pump-a", (generation, &slot), |session| {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                session.terminal.feed(b"output").unwrap();
-            })
+            with_session_owned_by(
+                &pump_state.sessions,
+                "pump-a",
+                (generation, &slot),
+                |session| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    session.terminal.feed(b"output").unwrap();
+                },
+            )
         });
         let bound = std::time::Duration::from_secs(5);
         let entered = entered_rx.recv_timeout(bound);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let input_state = state.clone();
         let input = std::thread::spawn(move || {
-            let result = input_state.encode_attached_input(
-                "input-b", &NativeTerminalInput::Text { text: "b".into() },
-            );
+            let result = input_state
+                .encode_attached_input("input-b", &NativeTerminalInput::Text { text: "b".into() });
             done_tx.send(result).unwrap();
         });
         let result = done_rx.recv_timeout(bound);
@@ -8350,24 +9019,31 @@ mod tests {
         released.unwrap();
         assert_eq!(pumped.unwrap(), Some(()));
         encoded.unwrap();
-        assert_eq!(result.expect("input must not wait on another session's pump").unwrap(), b"b");
+        assert_eq!(
+            result
+                .expect("input must not wait on another session's pump")
+                .unwrap(),
+            b"b"
+        );
     }
 
     #[test]
     fn input_on_session_b_completes_while_session_a_lock_is_held() {
         let state = NativeTerminalSurfaceHostState::default();
-        state.attach_test_session_for_liveness("lock-a", 1, None).unwrap();
-        state.attach_test_session_for_liveness("lock-b", 1, None).unwrap();
+        state
+            .attach_test_session_for_liveness("lock-a", 1, None)
+            .unwrap();
+        state
+            .attach_test_session_for_liveness("lock-b", 1, None)
+            .unwrap();
         let session_a = state.test_session("lock-a");
         let held_a = session_a.lock();
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = state.clone();
         let input = std::thread::spawn(move || {
-            let bytes = worker.encode_attached_input(
-                "lock-b",
-                &NativeTerminalInput::Text { text: "b".into() },
-            );
+            let bytes = worker
+                .encode_attached_input("lock-b", &NativeTerminalInput::Text { text: "b".into() });
             done_tx.send(bytes).unwrap();
         });
 
@@ -8384,11 +9060,18 @@ mod tests {
     #[test]
     fn session_a_lock_does_not_hold_the_sessions_map() {
         let state = NativeTerminalSurfaceHostState::default();
-        state.attach_test_session_for_liveness("map-a", 1, None).unwrap();
+        state
+            .attach_test_session_for_liveness("map-a", 1, None)
+            .unwrap();
         let session_a = state.test_session("map-a");
         let _held_a = session_a.lock();
-        assert!(state.sessions.try_lock().is_some(), "session A's lock must not hold the map");
-        state.attach_test_session_for_liveness("map-b", 1, None).unwrap();
+        assert!(
+            state.sessions.try_lock().is_some(),
+            "session A's lock must not hold the map"
+        );
+        state
+            .attach_test_session_for_liveness("map-b", 1, None)
+            .unwrap();
         assert_eq!(state.session_attempt_generation("map-b"), Some(0));
     }
 
@@ -8404,7 +9087,10 @@ mod tests {
         let compression = crate::native_terminal::compression::COMPRESSION_IDLE_DELAY;
         assert_eq!(pump_idle_wakeup(None, Some(compression)), Some(compression));
         let absorb = std::time::Duration::from_millis(40);
-        assert_eq!(pump_idle_wakeup(Some(absorb), Some(compression)), Some(absorb));
+        assert_eq!(
+            pump_idle_wakeup(Some(absorb), Some(compression)),
+            Some(absorb)
+        );
         let overdue = std::time::Duration::ZERO;
         assert_eq!(pump_idle_wakeup(Some(absorb), Some(overdue)), Some(overdue));
     }
@@ -8413,11 +9099,18 @@ mod tests {
     fn replay_absorb_wakes_when_its_window_closes() {
         let ms = std::time::Duration::from_millis;
         // A quiet gap ends the window first, unless the cap is nearer.
-        assert_eq!(replay_absorb_remaining(ms(10), ms(30), ms(3000)), REPLAY_ABSORB_IDLE - ms(30));
+        assert_eq!(
+            replay_absorb_remaining(ms(10), ms(30), ms(3000)),
+            REPLAY_ABSORB_IDLE - ms(30)
+        );
         assert_eq!(replay_absorb_remaining(ms(2990), ms(0), ms(3000)), ms(10));
         let remaining = replay_absorb_remaining(ms(10), ms(30), ms(3000));
         assert!(replay_absorb_continues(ms(10), ms(30), ms(3000)));
-        assert!(!replay_absorb_continues(ms(10) + remaining, ms(30) + remaining, ms(3000)));
+        assert!(!replay_absorb_continues(
+            ms(10) + remaining,
+            ms(30) + remaining,
+            ms(3000)
+        ));
     }
 
     fn output_message(sequence: u64, data: &'static [u8]) -> DaemonStreamMessage<'static> {
@@ -8446,7 +9139,10 @@ mod tests {
         let sequences: Vec<u64> = batch.iter().map(|(sequence, _)| *sequence).collect();
         assert_eq!(sequences, vec![1, 2, 3]);
         assert!(matches!(next, Some(DaemonStreamMessage::Exit { .. })));
-        assert!(matches!(rx.try_recv(), Ok(DaemonStreamMessage::Output { sequence: 4, .. })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DaemonStreamMessage::Output { sequence: 4, .. })
+        ));
     }
 
     #[test]
@@ -8458,25 +9154,41 @@ mod tests {
         let (batch, next) = drain_output_batch(1, b"x".as_slice().into(), &mut rx);
         assert_eq!(batch.len(), OUTPUT_BATCH_MAX);
         assert!(next.is_none());
-        assert!(matches!(rx.try_recv(), Ok(DaemonStreamMessage::Output { .. })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DaemonStreamMessage::Output { .. })
+        ));
     }
 
     #[test]
     fn output_batch_feeds_only_past_the_watermark_without_publishing_per_chunk() {
         let state = NativeTerminalSurfaceHostState::default();
-        state.attach_test_session_for_liveness("batch-feed", 1, Some(1)).unwrap();
+        state
+            .attach_test_session_for_liveness("batch-feed", 1, Some(1))
+            .unwrap();
         let handle = state.test_session("batch-feed");
         let mut session = handle.lock();
         session.layout = Some(
             NativeTerminalBoundsRequest {
                 session_id: "batch-feed".into(),
-                bounds: LogicalBounds { x: 0.0, y: 0.0, width: 640.0, height: 384.0, scale_factor: 1.0 },
+                bounds: LogicalBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 640.0,
+                    height: 384.0,
+                    scale_factor: 1.0,
+                },
             }
             .layout(font_manager::derived_cell_metrics())
             .unwrap(),
         );
-        session.logical_bounds =
-            Some(LogicalBounds { x: 0.0, y: 0.0, width: 640.0, height: 384.0, scale_factor: 1.0 });
+        session.logical_bounds = Some(LogicalBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 640.0,
+            height: 384.0,
+            scale_factor: 1.0,
+        });
         let batch: Vec<OutputChunk> = vec![
             (1, b"stale".as_slice().into()),
             (2, b"first ".as_slice().into()),
@@ -8484,13 +9196,24 @@ mod tests {
         ];
         let generation_before = session.snapshot_slot.generation();
 
-        assert_eq!(feed_output_batch(&mut session, "batch-feed", &batch), Some(3));
+        assert_eq!(
+            feed_output_batch(&mut session, "batch-feed", &batch),
+            Some(3)
+        );
         assert_eq!(session.snapshot_slot.generation(), generation_before);
         session.publish_frame();
         assert_eq!(session.snapshot_slot.generation(), generation_before + 1);
         assert_eq!(session.last_sequence, Some(3));
-        assert!(session.terminal.search_grid("stale", false).unwrap().is_empty());
-        assert!(!session.terminal.search_grid("first second", false).unwrap().is_empty());
+        assert!(session
+            .terminal
+            .search_grid("stale", false)
+            .unwrap()
+            .is_empty());
+        assert!(!session
+            .terminal
+            .search_grid("first second", false)
+            .unwrap()
+            .is_empty());
         assert_eq!(feed_output_batch(&mut session, "batch-feed", &batch), None);
     }
 
@@ -8922,7 +9645,9 @@ mod tests {
                 }),
                 layout: state.session_layout(&request.session_id),
                 logical_bounds: Some(request.bounds),
-                presentation_slot: state.session_snapshot_slot(&request.session_id).map(|slot| Arc::downgrade(&slot)),
+                presentation_slot: state
+                    .session_snapshot_slot(&request.session_id)
+                    .map(|slot| Arc::downgrade(&slot)),
             };
             insert_viewer_host(&mut state.hosts.lock(), &request.session_id, "main", host);
             assert!(!state.is_session_render_pending(&request.session_id));
@@ -9019,27 +9744,52 @@ mod tests {
     #[tokio::test]
     async fn pane_liveness_native_binding_real_render_emits_only_after_completion() {
         use tauri::Listener;
-        let mut harness = DirectRenderHarness::with_deferred_direct_frames(vec![SimulatedAcquisition::Frame]);
+        let mut harness =
+            DirectRenderHarness::with_deferred_direct_frames(vec![SimulatedAcquisition::Frame]);
         let tuple = crate::daemon::protocol::PaneAttachTuple {
-            backend_session_id: harness.request.session_id.clone(), incarnation: Some("incarnation".into()),
-            daemon_epoch: "1".into(), frontend_session_id: "frontend".into(), pane_identity: "pane".into(),
-            binding_key: "binding".into(), attempt_generation: 1,
+            backend_session_id: harness.request.session_id.clone(),
+            incarnation: Some("incarnation".into()),
+            daemon_epoch: "1".into(),
+            frontend_session_id: "frontend".into(),
+            pane_identity: "pane".into(),
+            binding_key: "binding".into(),
+            attempt_generation: 1,
         };
-        harness.state.test_session(&harness.request.session_id).lock().active_attach_tuple = Some(tuple.clone());
+        harness
+            .state
+            .test_session(&harness.request.session_id)
+            .lock()
+            .active_attach_tuple = Some(tuple.clone());
         let (sender, mut receipts) = tokio::sync::mpsc::unbounded_channel();
-        let listener = harness._app.listen(crate::ipc::native_terminal::NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT, move |event| {
-            sender.send(event.payload().to_string()).unwrap();
-        });
-        let submitted = harness.state.render(&harness.window, harness.request.clone()).unwrap();
+        let listener = harness._app.listen(
+            crate::ipc::native_terminal::NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT,
+            move |event| {
+                sender.send(event.payload().to_string()).unwrap();
+            },
+        );
+        let submitted = harness
+            .state
+            .render(&harness.window, harness.request.clone())
+            .unwrap();
         assert!(!submitted.presented);
         assert!(submitted.render_deferred);
-        assert!(matches!(receipts.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(
+            receipts.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
         harness.execute_dispatched().await;
-        let payload = tokio::time::timeout(std::time::Duration::from_secs(5), receipts.recv()).await.unwrap().unwrap();
-        let receipt: crate::daemon::protocol::PanePresentationReceipt = serde_json::from_str(&payload).unwrap();
+        let payload = tokio::time::timeout(std::time::Duration::from_secs(5), receipts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let receipt: crate::daemon::protocol::PanePresentationReceipt =
+            serde_json::from_str(&payload).unwrap();
         assert!(receipt.presented);
         assert_eq!(receipt.attach_tuple, tuple);
-        assert_eq!(*harness.events.lock(), vec![FrameEvent::Acquire, FrameEvent::Presented]);
+        assert_eq!(
+            *harness.events.lock(),
+            vec![FrameEvent::Acquire, FrameEvent::Presented]
+        );
         harness._app.unlisten(listener);
     }
 
@@ -9073,13 +9823,22 @@ mod tests {
             harness.dispatched.try_recv().is_err(),
             "a presented frame must dispatch no retry"
         );
-        let slot = harness.state.session_snapshot_slot(&harness.request.session_id).unwrap();
+        let slot = harness
+            .state
+            .session_snapshot_slot(&harness.request.session_id)
+            .unwrap();
         let frame = slot.consume().unwrap();
         {
             let hosts = harness.state.hosts.lock();
             let host = viewer_host(&hosts, &harness.request.session_id, "main").unwrap();
-            assert_eq!(host.active_presentation_generation(), Some(frame.generation));
-            assert_eq!(host.active_presentation_epoch(), Some(frame.attachment_epoch));
+            assert_eq!(
+                host.active_presentation_generation(),
+                Some(frame.generation)
+            );
+            assert_eq!(
+                host.active_presentation_epoch(),
+                Some(frame.attachment_epoch)
+            );
         }
         slot.set_attached(false);
         let hosts = harness.state.hosts.lock();
@@ -9235,7 +9994,11 @@ mod tests {
             "no waiter may observe a presentation for an attachment that is gone"
         );
 
-        harness.state.test_session(&harness.request.session_id).lock().publish_frame();
+        harness
+            .state
+            .test_session(&harness.request.session_id)
+            .lock()
+            .publish_frame();
         let live_generation = slot.generation();
         assert!(
             slot.publish_presentation(live_generation, live_epoch, None, stale_receipt),
@@ -9430,7 +10193,9 @@ mod tests {
     }
 
     /// Adds a managed window registry and a second app window `ws-test` to the harness app.
-    fn add_secondary_owner_window(harness: &DirectRenderHarness) -> Window<tauri::test::MockRuntime> {
+    fn add_secondary_owner_window(
+        harness: &DirectRenderHarness,
+    ) -> Window<tauri::test::MockRuntime> {
         harness
             ._app
             .manage(crate::window_registry::WindowRegistry::default());
@@ -9467,7 +10232,9 @@ mod tests {
             }),
             layout: None,
             logical_bounds: None,
-            presentation_slot: state.session_snapshot_slot(session_id).map(|slot| Arc::downgrade(&slot)),
+            presentation_slot: state
+                .session_snapshot_slot(session_id)
+                .map(|slot| Arc::downgrade(&slot)),
         }
     }
 
@@ -9500,18 +10267,27 @@ mod tests {
     }
 
     fn presented_count(events: &Arc<Mutex<Vec<FrameEvent>>>) -> usize {
-        events.lock().iter().filter(|event| **event == FrameEvent::Presented).count()
+        events
+            .lock()
+            .iter()
+            .filter(|event| **event == FrameEvent::Presented)
+            .count()
     }
 
     fn viewer_test_harness() -> (DirectRenderHarness, Window<tauri::test::MockRuntime>) {
-        let harness = DirectRenderHarness::new((0..16).map(|_| SimulatedAcquisition::Frame).collect());
+        let harness =
+            DirectRenderHarness::new((0..16).map(|_| SimulatedAcquisition::Frame).collect());
         harness
             .window
             .state::<RenderDispatch>()
             .require_deferred
             .store(false, Ordering::SeqCst);
         let secondary = add_secondary_owner_window(&harness);
-        crate::window_registry::record_viewer(harness._app.handle(), &harness.request.session_id, "main");
+        crate::window_registry::record_viewer(
+            harness._app.handle(),
+            &harness.request.session_id,
+            "main",
+        );
         (harness, secondary)
     }
 
@@ -9525,18 +10301,38 @@ mod tests {
 
         let adopted = join_as_viewer(&harness, &secondary, None, Arc::clone(&viewer_events));
 
-        assert_eq!(adopted, tuple_before, "the viewer adopts the active tuple verbatim");
-        assert_eq!(harness.state.session_attempt_generation(&session_id), generation_before);
-        assert_eq!(harness.state.session_attach_tuple(&session_id), tuple_before);
-        assert!(harness.state.session_is_shareable(&session_id), "pump and stream stay live");
-        assert_eq!(harness.state.viewer_windows(&session_id), vec!["main", "ws-test"]);
+        assert_eq!(
+            adopted, tuple_before,
+            "the viewer adopts the active tuple verbatim"
+        );
+        assert_eq!(
+            harness.state.session_attempt_generation(&session_id),
+            generation_before
+        );
+        assert_eq!(
+            harness.state.session_attach_tuple(&session_id),
+            tuple_before
+        );
+        assert!(
+            harness.state.session_is_shareable(&session_id),
+            "pump and stream stay live"
+        );
+        assert_eq!(
+            harness.state.viewer_windows(&session_id),
+            vec!["main", "ws-test"]
+        );
         // `register_viewer_with` schedules an initial paint for `ws-test`; drain it before
         // sending output so `execute_dispatched` below awaits the output frame rather than
         // consuming the initial viewer paint before the stream pump runs.
         drain_dispatched(&mut harness).await;
         harness.events.lock().clear();
         viewer_events.lock().clear();
-        harness.window.state::<RenderDispatch>().dispatch_windows.lock().clear();
+        harness
+            .window
+            .state::<RenderDispatch>()
+            .dispatch_windows
+            .lock()
+            .clear();
 
         harness
             ._output
@@ -9552,11 +10348,25 @@ mod tests {
         harness.execute_dispatched().await;
         drain_dispatched(&mut harness).await;
 
-        assert!(presented_count(&harness.events) >= 1, "the original window presents");
-        assert!(presented_count(&viewer_events) >= 1, "the viewer window presents too");
-        let windows = harness.window.state::<RenderDispatch>().dispatch_windows.lock().clone();
+        assert!(
+            presented_count(&harness.events) >= 1,
+            "the original window presents"
+        );
+        assert!(
+            presented_count(&viewer_events) >= 1,
+            "the viewer window presents too"
+        );
+        let windows = harness
+            .window
+            .state::<RenderDispatch>()
+            .dispatch_windows
+            .lock()
+            .clone();
         assert!(windows.iter().any(|label| label == "main"), "{windows:?}");
-        assert!(windows.iter().any(|label| label == "ws-test"), "{windows:?}");
+        assert!(
+            windows.iter().any(|label| label == "ws-test"),
+            "{windows:?}"
+        );
     }
 
     #[tokio::test]
@@ -9567,9 +10377,14 @@ mod tests {
         drain_dispatched(&mut harness).await;
         let tuple = harness.state.session_attach_tuple(&session_id);
 
-        assert!(harness.state.detach_viewer_fenced(&session_id, tuple.as_ref(), "ws-test"));
+        assert!(harness
+            .state
+            .detach_viewer_fenced(&session_id, tuple.as_ref(), "ws-test"));
         assert_eq!(harness.state.viewer_windows(&session_id), vec!["main"]);
-        assert!(harness.state.ensure_surface_attached(&session_id).is_ok(), "main keeps its surface");
+        assert!(
+            harness.state.ensure_surface_attached(&session_id).is_ok(),
+            "main keeps its surface"
+        );
         assert!(harness.state.session_is_shareable(&session_id));
 
         harness
@@ -9586,7 +10401,9 @@ mod tests {
         assert!(presented_count(&harness.events) >= 1);
 
         // The last viewer's detach is the ordinary background detach.
-        assert!(harness.state.detach_viewer_fenced(&session_id, tuple.as_ref(), "main"));
+        assert!(harness
+            .state
+            .detach_viewer_fenced(&session_id, tuple.as_ref(), "main"));
         assert!(!harness.state.has_session_host(&session_id));
         assert!(harness.state.ensure_surface_attached(&session_id).is_err());
     }
@@ -9596,19 +10413,42 @@ mod tests {
         let (mut harness, secondary) = viewer_test_harness();
         let session_id = harness.request.session_id.clone();
         let original = harness.state.session_layout(&session_id).unwrap();
-        let small = LogicalBounds { x: 0.0, y: 0.0, width: 400.0, height: 240.0, scale_factor: 1.0 };
-        join_as_viewer(&harness, &secondary, Some(small), Arc::new(Mutex::new(Vec::new())));
+        let small = LogicalBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 240.0,
+            scale_factor: 1.0,
+        };
+        join_as_viewer(
+            &harness,
+            &secondary,
+            Some(small),
+            Arc::new(Mutex::new(Vec::new())),
+        );
         drain_dispatched(&mut harness).await;
 
         // Joining never resizes the shared PTY: main still drives it.
-        assert_eq!(harness.state.size_driver(&session_id).as_deref(), Some("main"));
+        assert_eq!(
+            harness.state.size_driver(&session_id).as_deref(),
+            Some("main")
+        );
         let after_join = harness.state.session_layout(&session_id).unwrap();
-        assert_eq!((after_join.cols, after_join.rows), (original.cols, original.rows));
+        assert_eq!(
+            (after_join.cols, after_join.rows),
+            (original.cols, original.rows)
+        );
 
         assert!(harness.state.note_viewer_focused(&session_id, "ws-test"));
-        assert_eq!(harness.state.size_driver(&session_id).as_deref(), Some("ws-test"));
+        assert_eq!(
+            harness.state.size_driver(&session_id).as_deref(),
+            Some("ws-test")
+        );
         let driven = harness.state.session_layout(&session_id).unwrap();
-        assert!(driven.cols < original.cols && driven.rows < original.rows, "{driven:?} vs {original:?}");
+        assert!(
+            driven.cols < original.cols && driven.rows < original.rows,
+            "{driven:?} vs {original:?}"
+        );
         // Re-focusing the current driver is a no-op, so focus churn cannot ping-pong the PTY.
         assert!(!harness.state.note_viewer_focused(&session_id, "ws-test"));
 
@@ -9622,10 +10462,24 @@ mod tests {
         let (mut harness, secondary) = viewer_test_harness();
         let session_id = harness.request.session_id.clone();
         let original = harness.state.session_layout(&session_id).unwrap();
-        let small = LogicalBounds { x: 0.0, y: 0.0, width: 400.0, height: 240.0, scale_factor: 1.0 };
-        join_as_viewer(&harness, &secondary, Some(small), Arc::new(Mutex::new(Vec::new())));
+        let small = LogicalBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 240.0,
+            scale_factor: 1.0,
+        };
+        join_as_viewer(
+            &harness,
+            &secondary,
+            Some(small),
+            Arc::new(Mutex::new(Vec::new())),
+        );
         drain_dispatched(&mut harness).await;
-        assert_eq!(harness.state.size_driver(&session_id).as_deref(), Some("main"));
+        assert_eq!(
+            harness.state.size_driver(&session_id).as_deref(),
+            Some("main")
+        );
         let survivor_bounds = {
             let hosts = harness.state.hosts.lock();
             viewer_host(&hosts, &session_id, "ws-test").and_then(|host| host.logical_bounds)
@@ -9635,10 +10489,19 @@ mod tests {
         harness.state.forget_window_viewers("main");
 
         // The survivor now drives the PTY with its own geometry, not the closed window's.
-        assert_eq!(harness.state.size_driver(&session_id).as_deref(), Some("ws-test"));
-        assert_eq!(harness.state.session_logical_bounds(&session_id), Some(survivor_bounds));
+        assert_eq!(
+            harness.state.size_driver(&session_id).as_deref(),
+            Some("ws-test")
+        );
+        assert_eq!(
+            harness.state.session_logical_bounds(&session_id),
+            Some(survivor_bounds)
+        );
         let resized = harness.state.session_layout(&session_id).unwrap();
-        assert!(resized.cols < original.cols && resized.rows < original.rows, "{resized:?} vs {original:?}");
+        assert!(
+            resized.cols < original.cols && resized.rows < original.rows,
+            "{resized:?} vs {original:?}"
+        );
     }
 
     #[tokio::test]
@@ -9650,13 +10513,27 @@ mod tests {
         drain_dispatched(&mut harness).await;
         let presented_before = presented_count(&viewer_events);
 
-        assert_eq!(harness.state.forget_window_viewers("main"), vec![session_id.clone()]);
-        let registry = harness._app.state::<crate::window_registry::WindowRegistry>();
-        assert!(registry.forget_window("main").is_empty(), "a still-presented session is not orphaned");
+        assert_eq!(
+            harness.state.forget_window_viewers("main"),
+            vec![session_id.clone()]
+        );
+        let registry = harness
+            ._app
+            .state::<crate::window_registry::WindowRegistry>();
+        assert!(
+            registry.forget_window("main").is_empty(),
+            "a still-presented session is not orphaned"
+        );
         assert_eq!(registry.owner(&session_id).as_deref(), Some("ws-test"));
         assert_eq!(harness.state.viewer_windows(&session_id), vec!["ws-test"]);
-        assert_eq!(harness.state.size_driver(&session_id).as_deref(), Some("ws-test"));
-        assert!(harness.state.session_is_shareable(&session_id), "session and pump survive");
+        assert_eq!(
+            harness.state.size_driver(&session_id).as_deref(),
+            Some("ws-test")
+        );
+        assert!(
+            harness.state.session_is_shareable(&session_id),
+            "session and pump survive"
+        );
 
         harness
             ._output
@@ -9671,7 +10548,10 @@ mod tests {
         // The output publish schedules exactly one coordinator dispatch, now on ws-test; await it.
         harness.execute_dispatched().await;
         drain_dispatched(&mut harness).await;
-        assert!(presented_count(&viewer_events) > presented_before, "the clone keeps presenting");
+        assert!(
+            presented_count(&viewer_events) > presented_before,
+            "the clone keeps presenting"
+        );
     }
 
     #[tokio::test]
@@ -9732,9 +10612,12 @@ mod tests {
             .set_owner(&harness.request.session_id, "ws-test");
         let (main_sender, mut main_received) = tokio::sync::mpsc::unbounded_channel();
         let (ws_sender, mut ws_received) = tokio::sync::mpsc::unbounded_channel();
-        let main_listener = harness.window.listen(NATIVE_TERMINAL_AGENT_STATE_EVENT, move |event| {
-            let _ = main_sender.send(event.payload().to_string());
-        });
+        let main_listener =
+            harness
+                .window
+                .listen(NATIVE_TERMINAL_AGENT_STATE_EVENT, move |event| {
+                    let _ = main_sender.send(event.payload().to_string());
+                });
         let ws_listener = secondary.listen(NATIVE_TERMINAL_AGENT_STATE_EVENT, move |event| {
             let _ = ws_sender.send(event.payload().to_string());
         });
@@ -9781,16 +10664,20 @@ mod tests {
             )
             .await
         });
-        let task = tokio::time::timeout(std::time::Duration::from_secs(5), harness.dispatched.recv())
-            .await
-            .expect("the receipt must be dispatched to a window main thread")
-            .expect("dispatch channel open");
+        let task =
+            tokio::time::timeout(std::time::Duration::from_secs(5), harness.dispatched.recv())
+                .await
+                .expect("the receipt must be dispatched to a window main thread")
+                .expect("dispatch channel open");
         task();
         let receipt = tokio::time::timeout(std::time::Duration::from_secs(5), receipt)
             .await
             .expect("the receipt must resolve once its main-thread task ran")
             .unwrap();
-        assert!(receipt.is_ok(), "receipt for an attached session: {receipt:?}");
+        assert!(
+            receipt.is_ok(),
+            "receipt for an attached session: {receipt:?}"
+        );
         let dispatched = harness
             .window
             .state::<RenderDispatch>()
@@ -9818,7 +10705,10 @@ mod tests {
             let mut hosts = harness.state.hosts.lock();
             let session_id = harness.request.session_id.as_str();
             let viewers = hosts.get_mut(session_id).expect("harness installs a host");
-            let host = viewers.hosts.remove("main").expect("harness host is main's");
+            let host = viewers
+                .hosts
+                .remove("main")
+                .expect("harness host is main's");
             viewers.size_driver = None;
             insert_viewer_host(&mut hosts, session_id, "ws-test", host);
         }
@@ -9853,7 +10743,10 @@ mod tests {
             .dispatch_windows
             .lock()
             .clone();
-        assert!(!dispatched.is_empty(), "the deferred frame must be dispatched");
+        assert!(
+            !dispatched.is_empty(),
+            "the deferred frame must be dispatched"
+        );
         assert!(
             dispatched.iter().all(|label| label == "ws-test"),
             "bounds IPC from ws-test must render on ws-test, got {dispatched:?}"
@@ -9893,7 +10786,10 @@ mod tests {
             state.session_at_logical_point_matching(10.0, 10.0, |_| false),
             None
         );
-        assert_eq!(state.session_at_logical_point_matching(500.0, 10.0, |_| true), None);
+        assert_eq!(
+            state.session_at_logical_point_matching(500.0, 10.0, |_| true),
+            None
+        );
         state.teardown();
     }
 
@@ -10138,11 +11034,15 @@ mod tests {
                 900.0
             );
             assert_eq!(
-                viewer_host(&harness.state.hosts.lock(), &harness.request.session_id, "main")
-                    .unwrap()
-                    .logical_bounds
-                    .unwrap()
-                    .width,
+                viewer_host(
+                    &harness.state.hosts.lock(),
+                    &harness.request.session_id,
+                    "main"
+                )
+                .unwrap()
+                .logical_bounds
+                .unwrap()
+                .width,
                 900.0
             );
             assert_eq!(
@@ -10448,7 +11348,13 @@ mod tests {
             .set_focus(&harness.window, &harness.request.session_id, true)
             .unwrap();
         assert!(focused.presented);
-        assert!(harness.state.test_session(&harness.request.session_id).lock().focused);
+        assert!(
+            harness
+                .state
+                .test_session(&harness.request.session_id)
+                .lock()
+                .focused
+        );
         assert!(!harness
             .state
             .is_session_render_pending(&harness.request.session_id));
@@ -10656,7 +11562,13 @@ mod tests {
             .set_focus(&harness.window, &harness.request.session_id, true)
             .unwrap();
         assert!(!receipt.presented);
-        assert!(harness.state.test_session(&harness.request.session_id).lock().focused);
+        assert!(
+            harness
+                .state
+                .test_session(&harness.request.session_id)
+                .lock()
+                .focused
+        );
         harness.execute_dispatched().await;
         assert_eq!(
             *harness.events.lock(),
@@ -10819,15 +11731,24 @@ mod tests {
         let state = NativeTerminalSurfaceHostState::default();
         let redraws = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&redraws);
-        assert!(state.set_pty_redraw_sink_if_absent(Arc::new(move |id, cols, rows| {
-            observed.lock().push((id.to_string(), cols, rows));
-        })));
+        assert!(
+            state.set_pty_redraw_sink_if_absent(Arc::new(move |id, cols, rows| {
+                observed.lock().push((id.to_string(), cols, rows));
+            }))
+        );
 
         state.mark_pending_startup("fresh");
         state
-            .attach_daemon_attachment::<tauri::Wry>("fresh", redraw_test_attachment("fresh", 1), None)
+            .attach_daemon_attachment::<tauri::Wry>(
+                "fresh",
+                redraw_test_attachment("fresh", 1),
+                None,
+            )
             .expect("fresh attach");
-        assert!(redraws.lock().is_empty(), "a freshly spawned program paints on its own");
+        assert!(
+            redraws.lock().is_empty(),
+            "a freshly spawned program paints on its own"
+        );
 
         // Window restart: no resident grid, history replayed into a new one.
         state
@@ -11167,7 +12088,10 @@ mod tests {
         assert!(coordinator.schedule_render());
         loan.return_to_slot();
         assert!(discard_retired_completion(&slot));
-        assert!(coordinator.begin_render(), "old completion cancelled replacement frame");
+        assert!(
+            coordinator.begin_render(),
+            "old completion cancelled replacement frame"
+        );
     }
 
     #[test]
@@ -11175,11 +12099,16 @@ mod tests {
         let coordinator = RenderScheduleCoordinator::new();
         assert!(coordinator.schedule_render());
         assert!(coordinator.begin_render());
-        let result = Err(NativeTerminalError::GpuPipelineError("surface recovery failed".into()));
+        let result = Err(NativeTerminalError::GpuPipelineError(
+            "surface recovery failed".into(),
+        ));
         if gpu_completion_requires_retry(&result) {
             coordinator.schedule_render();
         }
-        assert!(!coordinator.finish_render(), "fatal error created another GPU job");
+        assert!(
+            !coordinator.finish_render(),
+            "fatal error created another GPU job"
+        );
         assert!(!coordinator.is_render_pending());
     }
 
@@ -11259,7 +12188,9 @@ mod tests {
                 assert_host_locked: Box::new(|| {}),
             }),
             layout: state.session_layout(session_b),
-            presentation_slot: state.session_snapshot_slot(session_b).map(|slot| Arc::downgrade(&slot)),
+            presentation_slot: state
+                .session_snapshot_slot(session_b)
+                .map(|slot| Arc::downgrade(&slot)),
             logical_bounds: Some(LogicalBounds {
                 x: 0.0,
                 y: 0.0,
@@ -11308,7 +12239,10 @@ mod tests {
         let completed = done_rx.recv_timeout(std::time::Duration::from_millis(200));
         let _ = release_tx.send(());
         let _ = handle.join();
-        assert!(completed.is_ok(), "Pane B's render preparation must not block on Pane A's sessions lock");
+        assert!(
+            completed.is_ok(),
+            "Pane B's render preparation must not block on Pane A's sessions lock"
+        );
     }
 
     #[tokio::test]
@@ -11390,30 +12324,44 @@ mod tests {
         let state = NativeTerminalSurfaceHostState::default();
         let session_id = "ended-output-pump";
         let (output, messages) = tokio::sync::mpsc::channel(1);
-        state.attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
-            session_id,
-            DaemonAttachment {
-                session_id: session_id.into(),
-                epoch: 1,
-                start_sequence: None,
-                end_sequence: None,
-                gap: None,
-                history: Vec::new().into(),
-                history_segments: Vec::new(),
-                pty_cols: Some(80),
-                pty_rows: Some(24),
-                remote_generation: None,
-                messages,
-                stream_task: tokio::spawn(std::future::pending()),
-            },
-            None,
-            None,
-        ).unwrap();
-        let pump = state.test_session(session_id).lock().pump_task.take().unwrap();
+        state
+            .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+                session_id,
+                DaemonAttachment {
+                    session_id: session_id.into(),
+                    epoch: 1,
+                    start_sequence: None,
+                    end_sequence: None,
+                    gap: None,
+                    history: Vec::new().into(),
+                    history_segments: Vec::new(),
+                    pty_cols: Some(80),
+                    pty_rows: Some(24),
+                    remote_generation: None,
+                    messages,
+                    stream_task: tokio::spawn(std::future::pending()),
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let pump = state
+            .test_session(session_id)
+            .lock()
+            .pump_task
+            .take()
+            .unwrap();
         drop(output);
-        tokio::time::timeout(std::time::Duration::from_secs(3), pump).await.unwrap().unwrap();
-        let result = state.encode_attached_input(session_id, &NativeTerminalInput::Text { text: "x".into() });
-        assert!(matches!(result, Err(NativeTerminalError::SessionDetached(_))));
+        tokio::time::timeout(std::time::Duration::from_secs(3), pump)
+            .await
+            .unwrap()
+            .unwrap();
+        let result = state
+            .encode_attached_input(session_id, &NativeTerminalInput::Text { text: "x".into() });
+        assert!(matches!(
+            result,
+            Err(NativeTerminalError::SessionDetached(_))
+        ));
         state.teardown();
     }
 
@@ -11493,21 +12441,32 @@ mod tests {
             )
             .unwrap();
 
-        let slot = state.session_snapshot_slot(session_id).expect("slot exists");
+        let slot = state
+            .session_snapshot_slot(session_id)
+            .expect("slot exists");
         assert!(slot.is_attached(), "slot must be attached initially");
 
         // Detach
         state.detach_session(session_id);
         assert!(!slot.is_attached(), "slot must be inactive after detach");
-        assert!(slot.consume().is_none(), "detached slot cannot consume frame");
+        assert!(
+            slot.consume().is_none(),
+            "detached slot cannot consume frame"
+        );
 
         // Warm reattach
         let reattached = state
             .reattach_existing_session_with_bounds(session_id, Some(bounds))
             .expect("reattach succeeds");
         assert!(reattached, "session reattached");
-        assert!(slot.is_attached(), "warm reattach must restore slot attached state");
-        assert!(slot.consume().is_some(), "warm reattach must allow consuming newly published frame");
+        assert!(
+            slot.is_attached(),
+            "warm reattach must restore slot attached state"
+        );
+        assert!(
+            slot.consume().is_some(),
+            "warm reattach must allow consuming newly published frame"
+        );
 
         state.teardown();
     }
@@ -11525,9 +12484,10 @@ mod tests {
             })
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
-        let webview_window = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
-            .build()
-            .unwrap();
+        let webview_window =
+            tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
         let window = webview_window.as_ref().window().clone();
 
         let state = NativeTerminalSurfaceHostState::default();
@@ -11563,7 +12523,9 @@ mod tests {
             )
             .unwrap();
 
-        let slot = state.session_snapshot_slot(session_id).expect("slot exists");
+        let slot = state
+            .session_snapshot_slot(session_id)
+            .expect("slot exists");
         let coordinator = state.session_render_coordinator(session_id).expect("coord");
 
         // Schedule a render before detach
@@ -11609,9 +12571,10 @@ mod tests {
         let app = tauri::test::mock_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
-        let webview_window = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
-            .build()
-            .unwrap();
+        let webview_window =
+            tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
         let window = webview_window.as_ref().window().clone();
 
         let state = NativeTerminalSurfaceHostState::default();
@@ -11647,7 +12610,9 @@ mod tests {
             )
             .unwrap();
 
-        let slot = state.session_snapshot_slot(session_id).expect("slot exists");
+        let slot = state
+            .session_snapshot_slot(session_id)
+            .expect("slot exists");
 
         // Step 1: Consume a frame before detach (simulating Thread 1 having reached line 434)
         let frame = slot.consume().expect("frame available initially");
@@ -11681,8 +12646,14 @@ mod tests {
         };
         drop(hosts_guard);
 
-        assert!(!resurrected, "Blocker 1 check must prevent lazy host resurrection");
-        assert!(!state.has_session_host(session_id), "host must remain vacant");
+        assert!(
+            !resurrected,
+            "Blocker 1 check must prevent lazy host resurrection"
+        );
+        assert!(
+            !state.has_session_host(session_id),
+            "host must remain vacant"
+        );
 
         state.teardown();
     }
@@ -11722,7 +12693,9 @@ mod tests {
             )
             .unwrap();
 
-        let slot = state.session_snapshot_slot(session_id).expect("slot exists");
+        let slot = state
+            .session_snapshot_slot(session_id)
+            .expect("slot exists");
         let initial_frame = slot.consume().expect("initial frame exists");
         let initial_epoch = initial_frame.attachment_epoch;
 
@@ -11918,7 +12891,9 @@ mod tests {
             .get_receipt(&window.as_ref().window(), "receipt-scale")
             .expect("session receipt");
         assert_eq!(
-            state.test_session("receipt-scale").lock()
+            state
+                .test_session("receipt-scale")
+                .lock()
                 .logical_bounds
                 .unwrap()
                 .scale_factor,
@@ -12031,7 +13006,11 @@ mod tests {
         tx: &tokio::sync::mpsc::Sender<DaemonStreamMessage<'static>>,
         sequence: u64,
     ) {
-        let mut updates = state.test_session(session_id).lock().update_sender.subscribe();
+        let mut updates = state
+            .test_session(session_id)
+            .lock()
+            .update_sender
+            .subscribe();
         tx.send(DaemonStreamMessage::Output {
             session_id: session_id.to_string().into(),
             sequence,
@@ -12060,9 +13039,11 @@ mod tests {
         let observed_for_sink = Arc::clone(&observed);
         state.set_event_sink(Arc::new(move |event| {
             if let NativeTerminalEvent::AgentState(payload) = event {
-                observed_for_sink
-                    .lock()
-                    .push((payload.state, payload.manifest_id, payload.rule_id));
+                observed_for_sink.lock().push((
+                    payload.state,
+                    payload.manifest_id,
+                    payload.rule_id,
+                ));
             }
         }));
         let (tx, messages) = tokio::sync::mpsc::channel(8);
@@ -12075,7 +13056,10 @@ mod tests {
             )
             .expect("attach");
         output_barrier(&state, session_id, &tx, 2).await;
-        assert!(observed.lock().is_empty(), "the pane runs no screen detection of its own");
+        assert!(
+            observed.lock().is_empty(),
+            "the pane runs no screen detection of its own"
+        );
 
         for reading in [
             screen_reading(session_id, Some("working"), Some("claude")),
@@ -12114,7 +13098,11 @@ mod tests {
 
         let (tx, messages) = tokio::sync::mpsc::channel(4);
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, screen_test_attachment(session_id, b"", messages), None)
+            .attach_daemon_attachment::<tauri::Wry>(
+                session_id,
+                screen_test_attachment(session_id, b"", messages),
+                None,
+            )
             .expect("attach daemon history");
         tx.send(screen_reading(session_id, Some("working"), Some("claude")))
             .await
@@ -12463,7 +13451,8 @@ mod tests {
             state: "working".into(),
             agent: Some("omo".into()),
             detail: None,
-            provider_session: Some(crate::daemon::protocol::AgentProviderSession { launcher: None,
+            provider_session: Some(crate::daemon::protocol::AgentProviderSession {
+                launcher: None,
                 key: crate::daemon::protocol::AgentProviderSessionKey::SessionId,
                 id: conversation.to_string(),
                 transcript_path: None,
@@ -12499,7 +13488,11 @@ mod tests {
 
         // A repeat of the same conversation carries no news and must not be forwarded. The
         // following output frame is the barrier that proves the repeat was already processed.
-        let mut updates = state.test_session(session_id).lock().update_sender.subscribe();
+        let mut updates = state
+            .test_session(session_id)
+            .lock()
+            .update_sender
+            .subscribe();
         tx.send(report("conversation-after-new"))
             .await
             .expect("send repeated agent state report");
@@ -12967,10 +13960,11 @@ mod tests {
         );
 
         // Once the burst goes idle the finished redraw is painted exactly once.
-        let dispatched = tokio::time::timeout(std::time::Duration::from_secs(5), harness.dispatched.recv())
-            .await
-            .expect("the drained redraw must be painted")
-            .expect("dispatch channel open");
+        let dispatched =
+            tokio::time::timeout(std::time::Duration::from_secs(5), harness.dispatched.recv())
+                .await
+                .expect("the drained redraw must be painted")
+                .expect("dispatch channel open");
         drop(dispatched);
     }
 
@@ -12988,14 +13982,22 @@ mod tests {
         state.set_event_sink(Arc::new(move |event| {
             if let NativeTerminalEvent::AgentState(payload) = event {
                 observed_for_sink.lock().push(payload.state);
-                reported.send(std::time::Instant::now()).expect("report receiver alive");
+                reported
+                    .send(std::time::Instant::now())
+                    .expect("report receiver alive");
             }
         }));
         let (tx, messages) = tokio::sync::mpsc::channel(64);
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, screen_test_attachment(session_id, b"", messages), None)
+            .attach_daemon_attachment::<tauri::Wry>(
+                session_id,
+                screen_test_attachment(session_id, b"", messages),
+                None,
+            )
             .expect("attach");
-        let slot = state.session_snapshot_slot(session_id).expect("snapshot slot");
+        let slot = state
+            .session_snapshot_slot(session_id)
+            .expect("snapshot slot");
 
         for sequence in 2..40 {
             tx.send(DaemonStreamMessage::Output {
@@ -13020,7 +14022,10 @@ mod tests {
             armed.iter().all(|wakeup| *wakeup > compression / 2),
             "only the scrollback-compression idle timer may be armed after a burst: {armed:?}"
         );
-        assert!(observed.lock().is_empty(), "output alone produces no agent state in the pane");
+        assert!(
+            observed.lock().is_empty(),
+            "output alone produces no agent state in the pane"
+        );
 
         let sent = std::time::Instant::now();
         tx.send(screen_reading(session_id, Some("blocked"), Some("claude")))
@@ -13414,8 +14419,14 @@ mod tests {
         assert!(slot.is_stale());
 
         // The first batch scheduled the one render; the later batches coalesced into it.
-        let render = harness.dispatched.try_recv().expect("output scheduled a render");
-        assert!(harness.dispatched.try_recv().is_err(), "later batches coalesce into the scheduled render");
+        let render = harness
+            .dispatched
+            .try_recv()
+            .expect("output scheduled a render");
+        assert!(
+            harness.dispatched.try_recv().is_err(),
+            "later batches coalesce into the scheduled render"
+        );
         render();
 
         assert_eq!(
@@ -13434,8 +14445,14 @@ mod tests {
         );
         let presented = (*presentations.borrow_and_update()).expect("the render presented");
         assert!(presented.receipt.presented);
-        assert_eq!(presented.generation, frame.generation, "the presented frame is the one just built");
-        assert!(!harness.state.is_session_render_pending(&session_id), "no follow-up without new output");
+        assert_eq!(
+            presented.generation, frame.generation,
+            "the presented frame is the one just built"
+        );
+        assert!(
+            !harness.state.is_session_render_pending(&session_id),
+            "no follow-up without new output"
+        );
     }
 
     /// Sends one output batch through the real pump and waits until it is applied.
@@ -13464,20 +14481,34 @@ mod tests {
     fn pump_driven_harness(acquisitions: Vec<SimulatedAcquisition>) -> DirectRenderHarness {
         let harness = DirectRenderHarness::new(acquisitions);
         // The pump dispatches from this test's runtime thread; there is no retry to police here.
-        harness.window.state::<RenderDispatch>().require_deferred.store(false, Ordering::SeqCst);
+        harness
+            .window
+            .state::<RenderDispatch>()
+            .require_deferred
+            .store(false, Ordering::SeqCst);
         // Not a post-resize redraw: every batch takes the normal render path.
-        harness.state.test_session(&harness.request.session_id).lock().pty_resized_at = None;
+        harness
+            .state
+            .test_session(&harness.request.session_id)
+            .lock()
+            .pty_resized_at = None;
         harness
     }
 
-    fn frame_contains(frame: &crate::native_terminal::snapshot_slot::PublishedFrame, text: &str) -> bool {
-        (0..frame.input.snapshot.rows as usize).any(|row| frame.input.snapshot.row_text(row).contains(text))
+    fn frame_contains(
+        frame: &crate::native_terminal::snapshot_slot::PublishedFrame,
+        text: &str,
+    ) -> bool {
+        (0..frame.input.snapshot.rows as usize)
+            .any(|row| frame.input.snapshot.row_text(row).contains(text))
     }
 
     #[tokio::test]
     async fn a_render_never_waits_for_a_busy_session_and_its_follow_up_shows_the_output() {
-        let mut harness =
-            pump_driven_harness(vec![SimulatedAcquisition::Frame, SimulatedAcquisition::Frame]);
+        let mut harness = pump_driven_harness(vec![
+            SimulatedAcquisition::Frame,
+            SimulatedAcquisition::Frame,
+        ]);
         let session_id = harness.request.session_id.clone();
         let slot = harness.state.session_snapshot_slot(&session_id).unwrap();
         let handle = harness.state.test_session(&session_id);
@@ -13485,14 +14516,22 @@ mod tests {
             // The harness target asserts the session is free while it paints; here another thread
             // holds it on purpose.
             let mut hosts = harness.state.hosts.lock();
-            match &mut viewer_host_mut(&mut hosts, &session_id, "main").unwrap().frame_target {
+            match &mut viewer_host_mut(&mut hosts, &session_id, "main")
+                .unwrap()
+                .frame_target
+            {
                 HostFrameTarget::Injected(target) => target.assert_host_locked = Box::new(|| {}),
-                HostFrameTarget::Native(_) => unreachable!("harness installs an injected frame target"),
+                HostFrameTarget::Native(_) => {
+                    unreachable!("harness installs an injected frame target")
+                }
             }
         }
         let generation_before = slot.generation();
         send_applied_batch(&harness, 2, "busy-output").await;
-        let render = harness.dispatched.try_recv().expect("output scheduled a render");
+        let render = harness
+            .dispatched
+            .try_recv()
+            .expect("output scheduled a render");
 
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -13501,13 +14540,22 @@ mod tests {
             let _guard = holder_handle.lock();
             locked_tx.send(()).unwrap();
             // A render that waited for this guard could only return after this times out.
-            release_rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok()
         });
         locked_rx.recv().unwrap();
         render();
         release_tx.send(()).unwrap();
-        assert!(holder.join().unwrap(), "the render must not wait while another thread holds the session");
-        assert_eq!(slot.generation(), generation_before, "a busy session is skipped, not waited for");
+        assert!(
+            holder.join().unwrap(),
+            "the render must not wait while another thread holds the session"
+        );
+        assert_eq!(
+            slot.generation(),
+            generation_before,
+            "a busy session is skipped, not waited for"
+        );
         assert!(slot.is_stale());
 
         // The skipped build scheduled a follow-up render, which now builds the current frame.
@@ -13519,25 +14567,45 @@ mod tests {
 
     #[tokio::test]
     async fn the_first_frame_after_an_occluded_surface_turns_visible_shows_current_output() {
-        let mut harness =
-            pump_driven_harness(vec![SimulatedAcquisition::Occluded, SimulatedAcquisition::Frame]);
+        let mut harness = pump_driven_harness(vec![
+            SimulatedAcquisition::Occluded,
+            SimulatedAcquisition::Frame,
+        ]);
         let session_id = harness.request.session_id.clone();
         let slot = harness.state.session_snapshot_slot(&session_id).unwrap();
 
         send_applied_batch(&harness, 2, "before-hide").await;
-        harness.dispatched.try_recv().expect("output scheduled a render")();
-        assert!(slot.render_suspended(), "the surface reported occlusion through the completion path");
-        assert!(harness.dispatched.try_recv().is_err(), "an occluded surface arms no retry");
+        harness
+            .dispatched
+            .try_recv()
+            .expect("output scheduled a render")();
+        assert!(
+            slot.render_suspended(),
+            "the surface reported occlusion through the completion path"
+        );
+        assert!(
+            harness.dispatched.try_recv().is_err(),
+            "an occluded surface arms no retry"
+        );
 
         let mut presentations = slot.subscribe_presentations();
         presentations.borrow_and_update();
         send_applied_batch(&harness, 3, "while-hidden").await;
         // This render is the one that finds the surface visible again.
-        harness.dispatched.try_recv().expect("output scheduled a render")();
+        harness
+            .dispatched
+            .try_recv()
+            .expect("output scheduled a render")();
         let frame = slot.consume().expect("rendered frame");
-        assert!(frame_contains(&frame, "while-hidden"), "the first visible frame must show current output");
+        assert!(
+            frame_contains(&frame, "while-hidden"),
+            "the first visible frame must show current output"
+        );
         let presented = (*presentations.borrow_and_update()).expect("the frame presented");
-        assert_eq!(presented.generation, frame.generation, "the presented frame is the current one");
+        assert_eq!(
+            presented.generation, frame.generation,
+            "the presented frame is the current one"
+        );
         assert!(!slot.render_suspended());
     }
 
@@ -13547,7 +14615,8 @@ mod tests {
             vt_consumed_debug_entry(false, "s", Some(3u64)).is_none(),
             "without the debug opt-in the per-batch payload must not be built"
         );
-        let entry = vt_consumed_debug_entry(true, "s", Some(3u64)).expect("enabled builds the payload");
+        let entry =
+            vt_consumed_debug_entry(true, "s", Some(3u64)).expect("enabled builds the payload");
         assert_eq!(entry["event"], "terminal.render.vt_consumed");
         assert_eq!(entry["details"]["consumedSequence"], 3);
     }
@@ -13624,19 +14693,33 @@ mod tests {
             assert!(selection.is_some());
             selection
         };
-        let holds_caches =
-            || state.test_session(session_id).lock().terminal.holds_render_handles();
+        let holds_caches = || {
+            state
+                .test_session(session_id)
+                .lock()
+                .terminal
+                .holds_render_handles()
+        };
 
         // A visible pane keeps its caches however long it sits idle.
         tokio::time::sleep(HIDDEN_PANE_RELEASE_DELAY * 2).await;
-        assert!(holds_caches(), "an attached pane must keep its render caches");
+        assert!(
+            holds_caches(),
+            "an attached pane must keep its render caches"
+        );
 
         state.detach_session(session_id);
         tokio::time::sleep(HIDDEN_PANE_RELEASE_DELAY - std::time::Duration::from_secs(1)).await;
-        assert!(holds_caches(), "a briefly hidden pane keeps its caches for a quick switch back");
+        assert!(
+            holds_caches(),
+            "a briefly hidden pane keeps its caches for a quick switch back"
+        );
 
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        assert!(!holds_caches(), "a pane hidden past the delay releases its render caches");
+        assert!(
+            !holds_caches(),
+            "a pane hidden past the delay releases its render caches"
+        );
 
         let handle = state.test_session(session_id);
         let session = handle.lock();
@@ -13648,8 +14731,14 @@ mod tests {
                 .is_empty(),
             "the earliest scrollback line must survive the release"
         );
-        assert_eq!(session.terminal.selection_range().expect("selection range"), selection);
-        let snapshot = session.terminal.render_snapshot().expect("showing the pane renders again");
+        assert_eq!(
+            session.terminal.selection_range().expect("selection range"),
+            selection
+        );
+        let snapshot = session
+            .terminal
+            .render_snapshot()
+            .expect("showing the pane renders again");
         assert!(snapshot.rows > 0);
         assert!(session.terminal.holds_render_handles());
         drop(session);
@@ -13699,15 +14788,24 @@ mod tests {
         rounds: u64,
     ) -> Option<u64> {
         let compressed = || {
-            let memory = state.test_session(session_id).lock().terminal.memory_usage().expect("memory usage");
-            memory.compression_supported.then_some(memory.primary_compressed_pages)
+            let memory = state
+                .test_session(session_id)
+                .lock()
+                .terminal
+                .memory_usage()
+                .expect("memory usage");
+            memory
+                .compression_supported
+                .then_some(memory.primary_compressed_pages)
         };
         for round in 0..rounds {
             if let Some(tx) = output {
                 tx.send(DaemonStreamMessage::Output {
                     session_id: session_id.to_string().into(),
                     sequence: 2 + round,
-                    data: format!("busy hidden output {round}\r\n").into_bytes().into(),
+                    data: format!("busy hidden output {round}\r\n")
+                        .into_bytes()
+                        .into(),
                     metrics_read_unix_micros: None,
                 })
                 .await
@@ -13731,7 +14829,11 @@ mod tests {
         let tx = attach_long_history(&state, session_id);
         state.detach_session(session_id);
         tokio::time::sleep(HIDDEN_PANE_RELEASE_DELAY + std::time::Duration::from_secs(1)).await;
-        assert!(!state.test_session(session_id).lock().terminal.holds_render_handles());
+        assert!(!state
+            .test_session(session_id)
+            .lock()
+            .terminal
+            .holds_render_handles());
 
         // Output every half second never leaves the stream quiet for the 2 s idle delay, so only
         // the released state can compress this pane.
@@ -13756,7 +14858,12 @@ mod tests {
         state.detach_session(session_id);
         // Attach history alone never arms the idle pass; nothing compresses before the release.
         tokio::time::sleep(HIDDEN_PANE_RELEASE_DELAY - std::time::Duration::from_secs(1)).await;
-        let memory = state.test_session(session_id).lock().terminal.memory_usage().expect("memory usage");
+        let memory = state
+            .test_session(session_id)
+            .lock()
+            .terminal
+            .memory_usage()
+            .expect("memory usage");
         assert_eq!(memory.primary_compressed_pages, 0);
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         if let Some(pages) = run_hidden_compression(&state, session_id, None, 150).await {
@@ -13813,7 +14920,11 @@ mod tests {
         }
 
         // Deliver a gap message through the stream pump
-        let mut updates = state.test_session(session_id).lock().update_sender.subscribe();
+        let mut updates = state
+            .test_session(session_id)
+            .lock()
+            .update_sender
+            .subscribe();
         tx.send(DaemonStreamMessage::Gap {
             session_id: session_id.into(),
             requested_after_sequence: 1,
@@ -13824,12 +14935,22 @@ mod tests {
 
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                updates.changed().await.expect("pump publishes gap processing");
-                if state.test_session(session_id).lock().last_sequence.is_some_and(|seq| seq >= 99) {
+                updates
+                    .changed()
+                    .await
+                    .expect("pump publishes gap processing");
+                if state
+                    .test_session(session_id)
+                    .lock()
+                    .last_sequence
+                    .is_some_and(|seq| seq >= 99)
+                {
                     break;
                 }
             }
-        }).await.expect("pump task should have processed the gap message");
+        })
+        .await
+        .expect("pump task should have processed the gap message");
 
         // Assert earlier content and scrollback are STILL present!
         {
@@ -13928,7 +15049,11 @@ mod tests {
         };
 
         // Deliver a Lagged recovery that classify_replay must rebuild (replay_is_delta: None)
-        let mut updates = state.test_session(session_id).lock().update_sender.subscribe();
+        let mut updates = state
+            .test_session(session_id)
+            .lock()
+            .update_sender
+            .subscribe();
         tx.send(DaemonStreamMessage::Lagged {
             session_id: session_id.into(),
             requested_after_sequence: 1,
@@ -13944,12 +15069,22 @@ mod tests {
 
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                updates.changed().await.expect("pump publishes lagged recovery");
-                if state.test_session(session_id).lock().last_sequence.is_some_and(|seq| seq >= 60) {
+                updates
+                    .changed()
+                    .await
+                    .expect("pump publishes lagged recovery");
+                if state
+                    .test_session(session_id)
+                    .lock()
+                    .last_sequence
+                    .is_some_and(|seq| seq >= 60)
+                {
                     break;
                 }
             }
-        }).await.expect("pump task should have processed the lagged message");
+        })
+        .await
+        .expect("pump task should have processed the lagged message");
 
         // Assert scrollback survived, resync notice landed, replay content landed, and viewport did not jump
         {
@@ -13986,11 +15121,7 @@ mod tests {
                 "replayed content must be present in the terminal"
             );
 
-            let offset_after = session
-                .terminal
-                .scrollbar()
-                .expect("scrollbar")
-                .offset;
+            let offset_after = session.terminal.scrollbar().expect("scrollbar").offset;
             assert_eq!(
                 offset_after, offset_before,
                 "viewport scroll offset must not jump when user is scrolled up"
@@ -14012,8 +15143,8 @@ mod liveness_tests {
     mod qa_barrier_presentation_tests {
         use super::*;
         use crate::ipc::qa_barrier::{
-            active_channel, deactivate, install, QaBarrierChannel, PRODUCER_ID,
-            PRESENTATION_BARRIER,
+            active_channel, deactivate, install, QaBarrierChannel, PRESENTATION_BARRIER,
+            PRODUCER_ID,
         };
         use serde_json::Value;
 
@@ -14069,8 +15200,7 @@ mod liveness_tests {
                 .attach_test_session_for_liveness(session_id, 1, Some(42))
                 .expect("attach test session");
 
-            let hold_fut =
-                state.hold_presentation_barrier_qa(&coordinator, session_id, &channel);
+            let hold_fut = state.hold_presentation_barrier_qa(&coordinator, session_id, &channel);
             tokio::pin!(hold_fut);
 
             // Await prearmed exact held event
@@ -14096,10 +15226,15 @@ mod liveness_tests {
                 held["coordinatorEvidence"],
                 serde_json::json!("coordinator-pending")
             );
-            assert!(dir.join(format!("{PRESENTATION_BARRIER}.held.json")).exists());
+            assert!(dir
+                .join(format!("{PRESENTATION_BARRIER}.held.json"))
+                .exists());
 
             // Presentation emits its first receipt only after settlement.
-            assert!(coordinator.is_render_pending(), "held frame must remain pending");
+            assert!(
+                coordinator.is_render_pending(),
+                "held frame must remain pending"
+            );
 
             std::fs::write(
                 dir.join(format!("{PRESENTATION_BARRIER}.release.json")),
@@ -14366,8 +15501,14 @@ mod liveness_tests {
             .expect("attach test session");
 
         // 1. Prearm presentation dependency: schedule a pending frame
-        assert!(coordinator.schedule_render(), "schedule render must succeed");
-        assert!(coordinator.is_render_pending(), "coordinator frame must be pending");
+        assert!(
+            coordinator.schedule_render(),
+            "schedule render must succeed"
+        );
+        assert!(
+            coordinator.is_render_pending(),
+            "coordinator frame must be pending"
+        );
 
         // 2. Observe real surface-owner production state via session_liveness_observation
         let held_obs = state
@@ -14514,7 +15655,10 @@ mod qa_native_producer_tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("barriers");
         std::fs::create_dir_all(&dir).unwrap();
-        let channel = Arc::new(armed_channel(&dir, crate::ipc::qa_barrier::PRESENTATION_BARRIER));
+        let channel = Arc::new(armed_channel(
+            &dir,
+            crate::ipc::qa_barrier::PRESENTATION_BARRIER,
+        ));
         let mut receipts = channel.subscribe_receipts();
 
         let tuple = full_tuple();
@@ -14567,7 +15711,10 @@ mod qa_native_producer_tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("barriers");
         std::fs::create_dir_all(&dir).unwrap();
-        let channel = Arc::new(armed_channel(&dir, crate::ipc::qa_barrier::PRESENTATION_BARRIER));
+        let channel = Arc::new(armed_channel(
+            &dir,
+            crate::ipc::qa_barrier::PRESENTATION_BARRIER,
+        ));
 
         // A released frame really completed: the coordinator is idle again.
         let coordinator = RenderScheduleCoordinator::new();
@@ -14596,7 +15743,10 @@ mod qa_native_producer_tests {
             line["stageProgress"]["releaseOutcome"],
             serde_json::json!("released")
         );
-        assert_eq!(line["stageProgress"]["frameConsumed"], serde_json::json!(true));
+        assert_eq!(
+            line["stageProgress"]["frameConsumed"],
+            serde_json::json!(true)
+        );
         assert_eq!(
             line["stageProgress"]["renderPendingAfter"],
             serde_json::json!(false)
@@ -14619,13 +15769,17 @@ mod qa_native_producer_tests {
     // Producer 2b: the settlement reports a POSITIVE recovery only from the daemon
     // facts it really observed; an unobserved fact keeps the honest non-pass.
     #[test]
-    fn presentation_released_settlement_reports_positive_recovery_only_from_observed_daemon_facts() {
+    fn presentation_released_settlement_reports_positive_recovery_only_from_observed_daemon_facts()
+    {
         use crate::ipc::qa_barrier::QaDaemonLiveness;
 
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("barriers");
         std::fs::create_dir_all(&dir).unwrap();
-        let channel = Arc::new(armed_channel(&dir, crate::ipc::qa_barrier::PRESENTATION_BARRIER));
+        let channel = Arc::new(armed_channel(
+            &dir,
+            crate::ipc::qa_barrier::PRESENTATION_BARRIER,
+        ));
 
         let coordinator = RenderScheduleCoordinator::new();
         assert!(coordinator.schedule_render());
@@ -14657,8 +15811,14 @@ mod qa_native_producer_tests {
         assert_eq!(line["classifierVerdict"], serde_json::json!("Idle"));
         assert_eq!(line["evidenceMissing"], serde_json::json!(false));
         assert_eq!(line["daemonFacts"]["observed"], serde_json::json!(true));
-        assert_eq!(line["daemonFacts"]["readerPaused"], serde_json::json!(false));
-        assert_eq!(line["daemonFacts"]["kernelStopped"], serde_json::json!(false));
+        assert_eq!(
+            line["daemonFacts"]["readerPaused"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            line["daemonFacts"]["kernelStopped"],
+            serde_json::json!(false)
+        );
         assert_eq!(line["snapshot"]["readerPaused"], serde_json::json!(false));
         assert_eq!(line["snapshot"]["kernelStopped"], serde_json::json!(false));
         assert_eq!(line["snapshot"]["suspended"], serde_json::json!(false));
@@ -14718,7 +15878,10 @@ mod qa_native_producer_tests {
             .unwrap();
         for field in ["frontendSessionId", "paneIdentity", "bindingKey"] {
             let stale = mutate_attach_tuple_field(&active, field).expect("fenced field mutates");
-            assert!(!pane_liveness_registration_matches(&active, &stale), "{field}");
+            assert!(
+                !pane_liveness_registration_matches(&active, &stale),
+                "{field}"
+            );
             assert_eq!(stale.backend_session_id, active.backend_session_id);
             assert_eq!(stale.attempt_generation, active.attempt_generation);
         }
@@ -14728,7 +15891,10 @@ mod qa_native_producer_tests {
         // A field the fence does not compare is never mutated into a stale attempt
         // the fence could not reject.
         for field in ["incarnation", "backendSessionId", "daemonEpoch", "anything"] {
-            assert!(mutate_attach_tuple_field(&active, field).is_none(), "{field}");
+            assert!(
+                mutate_attach_tuple_field(&active, field).is_none(),
+                "{field}"
+            );
         }
         let mut zero = active.clone();
         zero.attempt_generation = 0;
@@ -14823,10 +15989,7 @@ mod qa_native_producer_tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("barriers");
         std::fs::create_dir_all(&dir).unwrap();
-        let channel = Arc::new(armed_channel(
-            &dir,
-            STALE_RECEIPT_REJECTED_BARRIER,
-        ));
+        let channel = Arc::new(armed_channel(&dir, STALE_RECEIPT_REJECTED_BARRIER));
         let mut receipts = channel.subscribe_receipts();
 
         let active = full_tuple();
@@ -14843,11 +16006,7 @@ mod qa_native_producer_tests {
 
         let settled = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            QaBarrierChannel::await_receipt_event(
-                &mut receipts,
-                STALE_RECEIPT_REJECTED_BARRIER,
-                1,
-            ),
+            QaBarrierChannel::await_receipt_event(&mut receipts, STALE_RECEIPT_REJECTED_BARRIER, 1),
         )
         .await
         .expect("the stale rejection must be settled");
@@ -14877,11 +16036,7 @@ mod qa_native_producer_tests {
         );
         let settled = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            QaBarrierChannel::await_receipt_event(
-                &mut receipts,
-                STALE_RECEIPT_REJECTED_BARRIER,
-                2,
-            ),
+            QaBarrierChannel::await_receipt_event(&mut receipts, STALE_RECEIPT_REJECTED_BARRIER, 2),
         )
         .await
         .expect("the superseded completion must be settled");
@@ -14908,11 +16063,7 @@ mod qa_native_producer_tests {
 
         let settled = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            QaBarrierChannel::await_receipt_event(
-                &mut receipts,
-                REATTACH_MARKER_BARRIER,
-                1,
-            ),
+            QaBarrierChannel::await_receipt_event(&mut receipts, REATTACH_MARKER_BARRIER, 1),
         )
         .await
         .expect("the reattach marker must be settled");
@@ -14943,7 +16094,10 @@ mod qa_native_producer_tests {
             "daemonEpoch"
         );
         assert_eq!(qa_tuple_mismatch_field(None, Some(&active)), "attachTuple");
-        assert_eq!(qa_tuple_mismatch_field(Some(&other_epoch), None), "attachTuple");
+        assert_eq!(
+            qa_tuple_mismatch_field(Some(&other_epoch), None),
+            "attachTuple"
+        );
 
         let mut other_pane = active.clone();
         other_pane.pane_identity = "pane-2".into();

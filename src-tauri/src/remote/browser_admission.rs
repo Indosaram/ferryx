@@ -139,11 +139,7 @@ impl DriverBroker {
             }
         }
 
-        let service_floor = self
-            .service_broker
-            .lock()
-            .as_ref()
-            .map(|b| b.epoch_floor());
+        let service_floor = self.service_broker.lock().as_ref().map(|b| b.epoch_floor());
         if let Some(floor) = service_floor {
             self.epoch_counter.fetch_max(floor, Ordering::SeqCst);
         }
@@ -1194,7 +1190,9 @@ pub mod tests {
     fn test_a8_busy_claim_is_a_typed_error() {
         let broker = DriverBroker::new();
         let now = Instant::now();
-        broker.claim_driver("dev1", "conn1", "sub1", "b1", now).unwrap();
+        broker
+            .claim_driver("dev1", "conn1", "sub1", "b1", now)
+            .unwrap();
         let err = broker
             .claim_driver("dev2", "conn2", "sub2", "b1", now)
             .unwrap_err();

@@ -483,7 +483,8 @@ impl InputInjector {
     fn create_unicode_text_events(
         &self,
         text: &str,
-    ) -> Result<Vec<(core_graphics::event::CGEvent, core_graphics::event::CGEvent)>, InputError> {
+    ) -> Result<Vec<(core_graphics::event::CGEvent, core_graphics::event::CGEvent)>, InputError>
+    {
         use core_graphics::event::{CGEvent, CGEventFlags};
 
         self.pending_surrogate.set(None);
@@ -1043,7 +1044,8 @@ impl Drop for InputInjector {
             return;
         }
         // Release every tracked button, key, and modifier. Errors are unactionable during drop.
-        if let Ok(events) = self.create_reset_events(core_graphics::geometry::CGPoint::new(0.0, 0.0))
+        if let Ok(events) =
+            self.create_reset_events(core_graphics::geometry::CGPoint::new(0.0, 0.0))
         {
             for release_event in events {
                 release_event.post(core_graphics::event::CGEventTapLocation::HID);

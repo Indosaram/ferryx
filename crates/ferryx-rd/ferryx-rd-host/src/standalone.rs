@@ -15,11 +15,11 @@
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc;
 
-use anyhow::{bail, Context, Result};
-use clap::Parser;
 #[cfg(target_os = "macos")]
 use crate::{accessibility_is_trusted, request_accessibility};
 use crate::{random_pin, ConsentPrompt, HostConfig, HostServer, PairingStore};
+use anyhow::{bail, Context, Result};
+use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -152,7 +152,10 @@ where
         .try_init()
         .ok();
 
-    let cli = Cli::parse_from(std::iter::once(std::ffi::OsString::from("ferryx rd-host")).chain(args.into_iter().map(Into::into)));
+    let cli = Cli::parse_from(
+        std::iter::once(std::ffi::OsString::from("ferryx rd-host"))
+            .chain(args.into_iter().map(Into::into)),
+    );
 
     #[cfg(target_os = "windows")]
     {
@@ -414,9 +417,7 @@ where
                 .filter(|value| !value.is_empty())
         });
         let host_id = host_id.unwrap_or_else(|| {
-            crate::relay::sanitize_host_id(
-                &hostname::get().unwrap_or_default().to_string_lossy(),
-            )
+            crate::relay::sanitize_host_id(&hostname::get().unwrap_or_default().to_string_lossy())
         });
         let connect_code = ferryx_rd_proto::RelayConnectCode {
             host_id: host_id.clone(),

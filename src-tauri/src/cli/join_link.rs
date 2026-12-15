@@ -79,11 +79,15 @@ impl JoinLink {
         let rest = trimmed
             .strip_prefix(JOIN_SCHEME)
             .and_then(|rest| rest.strip_prefix("://"))
-            .ok_or_else(|| format!("not a ferryx join link: expected {JOIN_SCHEME}://{JOIN_HOST}/..."))?;
+            .ok_or_else(|| {
+                format!("not a ferryx join link: expected {JOIN_SCHEME}://{JOIN_HOST}/...")
+            })?;
         let rest = rest
             .strip_prefix(JOIN_HOST)
             .and_then(|rest| rest.strip_prefix('/'))
-            .ok_or_else(|| format!("not a ferryx join link: expected {JOIN_SCHEME}://{JOIN_HOST}/..."))?;
+            .ok_or_else(|| {
+                format!("not a ferryx join link: expected {JOIN_SCHEME}://{JOIN_HOST}/...")
+            })?;
         let (origin_host, key) = rest
             .rsplit_once('/')
             .ok_or_else(|| "join link is missing the install key".to_string())?;
@@ -96,9 +100,15 @@ impl JoinLink {
         }
         let key = key.trim();
         if !key.starts_with(INSTALL_KEY_PREFIX) {
-            return Err(format!("join link key must start with {INSTALL_KEY_PREFIX}"));
+            return Err(format!(
+                "join link key must start with {INSTALL_KEY_PREFIX}"
+            ));
         }
-        let scheme = if is_loopback_host(origin_host) { "http" } else { "https" };
+        let scheme = if is_loopback_host(origin_host) {
+            "http"
+        } else {
+            "https"
+        };
         Ok(Self {
             origin: format!("{scheme}://{origin_host}"),
             key: key.to_string(),
@@ -142,7 +152,8 @@ pub async fn issue_join_key(
     if !(200..300).contains(&status) {
         return Err(format!("install key was rejected ({status}): {text}"));
     }
-    serde_json::from_str(&text).map_err(|error| format!("account service sent an unreadable response: {error}"))
+    serde_json::from_str(&text)
+        .map_err(|error| format!("account service sent an unreadable response: {error}"))
 }
 
 pub const JOIN_USAGE: &str = "expected `ferryx join <link>` or `ferryx join --create`\n  create: `ferryx join --create [--label <text>] [--ttl <secs>] [--origin <url>]`\n  redeem: `ferryx join 'ferryx://join/<host>/<key>' [--name <text>]`";
@@ -152,7 +163,10 @@ where
     I: IntoIterator<Item = T>,
     T: AsRef<str>,
 {
-    let args: Vec<String> = args.into_iter().map(|arg| arg.as_ref().to_string()).collect();
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_string())
+        .collect();
     // Same shape as `direct-trust`: the first element is the program, the second the group.
     if args.get(1).is_none_or(|arg| arg != "join") {
         return Err(JOIN_USAGE.to_string());
@@ -167,7 +181,8 @@ where
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         let mut take = |flag: &str| -> Result<String, String> {
-            iter.next().ok_or_else(|| format!("`{flag}` needs a value\n{JOIN_USAGE}"))
+            iter.next()
+                .ok_or_else(|| format!("`{flag}` needs a value\n{JOIN_USAGE}"))
         };
         match arg.as_str() {
             "--create" => {}
@@ -190,31 +205,49 @@ where
     match (create, positional.as_slice()) {
         (true, []) => {
             if name.is_some() {
-                return Err(format!("`--name` applies when redeeming a link, not creating one\n{JOIN_USAGE}"));
+                return Err(format!(
+                    "`--name` applies when redeeming a link, not creating one\n{JOIN_USAGE}"
+                ));
             }
-            Ok(JoinCliCommand::Create { label, ttl_secs, origin })
+            Ok(JoinCliCommand::Create {
+                label,
+                ttl_secs,
+                origin,
+            })
         }
         (false, [link]) => {
             if label.is_some() || ttl_secs.is_some() || origin.is_some() {
-                return Err(format!("`--label`, `--ttl` and `--origin` apply to `--create` only\n{JOIN_USAGE}"));
+                return Err(format!(
+                    "`--label`, `--ttl` and `--origin` apply to `--create` only\n{JOIN_USAGE}"
+                ));
             }
-            Ok(JoinCliCommand::Redeem { link: link.clone(), name })
+            Ok(JoinCliCommand::Redeem {
+                link: link.clone(),
+                name,
+            })
         }
         (true, _) => Err(format!("`--create` takes no link\n{JOIN_USAGE}")),
         (false, []) => Err(JOIN_USAGE.to_string()),
-        (false, _) => Err(format!("`ferryx join` takes exactly one link\n{JOIN_USAGE}")),
+        (false, _) => Err(format!(
+            "`ferryx join` takes exactly one link\n{JOIN_USAGE}"
+        )),
     }
 }
-
 
 /// Runs `ferryx join`: mint a link as the owner, or redeem one on the target machine.
 pub fn run_join_cli(command: JoinCliCommand, json: bool) -> Result<(), String> {
     match command {
-        JoinCliCommand::Create { label, ttl_secs, origin } => {
+        JoinCliCommand::Create {
+            label,
+            ttl_secs,
+            origin,
+        } => {
             let origin = match origin {
                 Some(value) => crate::account::origin::normalize_account_origin(&value)
                     .map_err(|error| error.to_string())?,
-                None => crate::account::origin::account_origin().map_err(|error| error.to_string())?,
+                None => {
+                    crate::account::origin::account_origin().map_err(|error| error.to_string())?
+                }
             };
             let stored = crate::account::enroll_client::load_account_session();
             let session_token = crate::cli::billing::resolve_session_token_or_stored(
@@ -227,9 +260,16 @@ pub fn run_join_cli(command: JoinCliCommand, json: bool) -> Result<(), String> {
                 .enable_all()
                 .build()
                 .map_err(|error| format!("cannot start the runtime: {error}"))?;
-            let issued =
-                runtime.block_on(issue_join_key(&origin, &session_token, label.as_deref(), ttl_secs))?;
-            let link = JoinLink { origin: origin.clone(), key: issued.key.clone() };
+            let issued = runtime.block_on(issue_join_key(
+                &origin,
+                &session_token,
+                label.as_deref(),
+                ttl_secs,
+            ))?;
+            let link = JoinLink {
+                origin: origin.clone(),
+                key: issued.key.clone(),
+            };
             if json {
                 println!(
                     "{}",
@@ -279,7 +319,10 @@ mod tests {
 
     #[test]
     fn link_round_trips_through_render_and_parse() {
-        let link = JoinLink { origin: "https://relay.ferryx.dev".into(), key: format!("{INSTALL_KEY_PREFIX}abc123") };
+        let link = JoinLink {
+            origin: "https://relay.ferryx.dev".into(),
+            key: format!("{INSTALL_KEY_PREFIX}abc123"),
+        };
         let rendered = link.render();
         assert_eq!(rendered, "ferryx://join/relay.ferryx.dev/fxk_abc123");
         assert_eq!(JoinLink::parse(&rendered).expect("parses"), link);
@@ -313,16 +356,24 @@ mod tests {
     #[test]
     fn create_rejects_a_link_and_redeem_rejects_create_flags() {
         assert!(parse_join_cli(["ferryx", "join", "--create", "ferryx://join/h/fxk_a"]).is_err());
-        assert!(parse_join_cli(["ferryx", "join", "ferryx://join/h/fxk_a", "--ttl", "60"]).is_err());
+        assert!(
+            parse_join_cli(["ferryx", "join", "ferryx://join/h/fxk_a", "--ttl", "60"]).is_err()
+        );
         assert!(parse_join_cli(["ferryx", "join"]).is_err());
     }
 
     #[test]
     fn create_parses_its_options() {
-        match parse_join_cli(["ferryx", "join", "--create", "--label", "ci", "--ttl", "900"])
-            .expect("parses")
+        match parse_join_cli([
+            "ferryx", "join", "--create", "--label", "ci", "--ttl", "900",
+        ])
+        .expect("parses")
         {
-            JoinCliCommand::Create { label, ttl_secs, origin } => {
+            JoinCliCommand::Create {
+                label,
+                ttl_secs,
+                origin,
+            } => {
                 assert_eq!(label.as_deref(), Some("ci"));
                 assert_eq!(ttl_secs, Some(900));
                 assert!(origin.is_none());
@@ -333,8 +384,14 @@ mod tests {
 
     #[test]
     fn redeem_parses_a_link_and_optional_name() {
-        match parse_join_cli(["ferryx", "join", "ferryx://join/h.example/fxk_a", "--name", "ci-1"])
-            .expect("parses")
+        match parse_join_cli([
+            "ferryx",
+            "join",
+            "ferryx://join/h.example/fxk_a",
+            "--name",
+            "ci-1",
+        ])
+        .expect("parses")
         {
             JoinCliCommand::Redeem { link, name } => {
                 assert_eq!(link, "ferryx://join/h.example/fxk_a");
@@ -353,15 +410,26 @@ mod tests {
     #[test]
     fn only_exact_loopback_hosts_get_http() {
         let key = format!("{INSTALL_KEY_PREFIX}abc");
-        let origin = |host: &str| JoinLink::parse(&format!("ferryx://join/{host}/{key}")).map(|link| link.origin);
+        let origin = |host: &str| {
+            JoinLink::parse(&format!("ferryx://join/{host}/{key}")).map(|link| link.origin)
+        };
         assert_eq!(origin("localhost:8787").unwrap(), "http://localhost:8787");
         assert_eq!(origin("127.0.0.1:8787").unwrap(), "http://127.0.0.1:8787");
         assert_eq!(origin("[::1]:8787").unwrap(), "http://[::1]:8787");
         // `*.localhost` is not loopback for the account origin normalizer, so it is not here.
         assert_eq!(origin("app.localhost").unwrap(), "https://app.localhost");
-        assert_eq!(origin("localhost.evil.tld").unwrap(), "https://localhost.evil.tld");
-        assert_eq!(origin("127.0.0.1.attacker.example").unwrap(), "https://127.0.0.1.attacker.example");
-        assert_eq!(origin("relay.ferryx.dev").unwrap(), "https://relay.ferryx.dev");
+        assert_eq!(
+            origin("localhost.evil.tld").unwrap(),
+            "https://localhost.evil.tld"
+        );
+        assert_eq!(
+            origin("127.0.0.1.attacker.example").unwrap(),
+            "https://127.0.0.1.attacker.example"
+        );
+        assert_eq!(
+            origin("relay.ferryx.dev").unwrap(),
+            "https://relay.ferryx.dev"
+        );
         assert!(origin("evil tld").is_err());
     }
 }

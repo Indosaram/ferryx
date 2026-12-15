@@ -1,8 +1,11 @@
 #![cfg(unix)]
-use ferryx_lib::terminal::{output_hub::{TerminalOutputHub, machine_output::*}, pty::PtyManager};
-use portable_pty::CommandBuilder;
+use ferryx_lib::terminal::{
+    output_hub::{machine_output::*, TerminalOutputHub},
+    pty::PtyManager,
+};
 use futures_util::FutureExt;
-use std::panic::{AssertUnwindSafe, panic_any, resume_unwind};
+use portable_pty::CommandBuilder;
+use std::panic::{panic_any, resume_unwind, AssertUnwindSafe};
 use tokio::time::{timeout, Duration};
 
 #[derive(Debug)]
@@ -24,7 +27,11 @@ async fn run_publisher(inject_failure: bool) {
     let hub = TerminalOutputHub::default();
     hub.register_session("publisher");
     let held = hub.subscribe_machine("publisher", None).unwrap().unwrap();
-    let MachineAttachment { snapshot, mut receiver, .. } = hub.subscribe_machine("publisher", None).unwrap().unwrap();
+    let MachineAttachment {
+        snapshot,
+        mut receiver,
+        ..
+    } = hub.subscribe_machine("publisher", None).unwrap().unwrap();
     drop(snapshot);
     let manager = PtyManager::new();
     let mut cmd = CommandBuilder::new("/bin/sh");
@@ -49,7 +56,9 @@ async fn run_publisher(inject_failure: bool) {
             peak = peak.max(held.receiver.pending_bytes());
         }
         (bytes, peak)
-    })).catch_unwind().await;
+    }))
+    .catch_unwind()
+    .await;
     // Catch assertion panics as well as watchdog expiry, then attempt both cleanups.
     // Keep the PTY reader draining while close signals/reaps the child. Dropping
     // its receiver here stops the reader before the PTY has shut down.
@@ -85,7 +94,10 @@ async fn run_publisher(inject_failure: bool) {
     let (bytes, peak) = result.unwrap();
     assert_eq!(bytes, 2 * 1024 * 1024);
     assert!(peak <= MACHINE_OUTPUT_BYTES);
-    assert_eq!(*held.receiver.termination().borrow(), Some(MachineOutputError::Overflow));
+    assert_eq!(
+        *held.receiver.termination().borrow(),
+        Some(MachineOutputError::Overflow)
+    );
     assert!(reaped && reader_finished);
     eprintln!("A10_HUB_PTY pid={pid} sibling_bytes={bytes} peak_charged={peak} ceiling={} reaped={reaped} reader_finished={reader_finished}", MACHINE_OUTPUT_BYTES);
 }

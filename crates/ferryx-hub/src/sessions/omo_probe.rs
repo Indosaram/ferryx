@@ -87,7 +87,10 @@ pub fn valid_host(host: &str) -> bool {
 /// invalid names are dropped.
 pub fn parse_hosts(configured: Option<&str>, seeded: Option<&str>) -> Vec<String> {
     let names: Vec<String> = match configured.filter(|value| !value.trim().is_empty()) {
-        Some(value) => value.split(',').map(|host| host.trim().to_owned()).collect(),
+        Some(value) => value
+            .split(',')
+            .map(|host| host.trim().to_owned())
+            .collect(),
         None => seeded
             .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
             .unwrap_or_default(),
@@ -108,7 +111,10 @@ pub fn parse_hosts(configured: Option<&str>, seeded: Option<&str>) -> Vec<String
 
 pub async fn configured_hosts() -> Vec<String> {
     let configured = crate::hub_env::var("OMON_SESSION_HOSTS").ok();
-    let seeded = match configured.as_deref().filter(|value| !value.trim().is_empty()) {
+    let seeded = match configured
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
         Some(_) => None,
         None => match crate::hub_env::var_os("HOME") {
             Some(home) => {
@@ -236,7 +242,12 @@ fn text_of(message: &Value) -> String {
         Some(Value::Array(blocks)) => blocks
             .iter()
             .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-            .map(|block| block.get("text").and_then(Value::as_str).unwrap_or_default())
+            .map(|block| {
+                block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            })
             .collect::<Vec<_>>()
             .join(" "),
         _ => String::new(),
@@ -272,8 +283,7 @@ pub fn pending_questions(messages: &[Value]) -> Vec<PendingQuestion> {
                 }
             }
             Some("toolResult")
-                if message.get("toolName").and_then(Value::as_str)
-                    == Some("ask_user_question") =>
+                if message.get("toolName").and_then(Value::as_str) == Some("ask_user_question") =>
             {
                 let status = message
                     .get("details")
@@ -451,11 +461,18 @@ mod local {
 
     #[derive(Default)]
     pub(super) struct IdleHostBackoff {
-        entries: std::sync::Mutex<std::collections::HashMap<PathBuf, (SocketIdentity, std::time::SystemTime)>>,
+        entries: std::sync::Mutex<
+            std::collections::HashMap<PathBuf, (SocketIdentity, std::time::SystemTime)>,
+        >,
     }
 
     impl IdleHostBackoff {
-        fn should_skip(&self, path: &Path, identity: &SocketIdentity, now: std::time::SystemTime) -> bool {
+        fn should_skip(
+            &self,
+            path: &Path,
+            identity: &SocketIdentity,
+            now: std::time::SystemTime,
+        ) -> bool {
             let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             match guard.get(path) {
                 Some((recorded, until)) if recorded == identity && now < *until => true,
@@ -628,7 +645,11 @@ mod local {
         if response.get("success") == Some(&Value::Bool(false)) {
             let error = response.get("error").map_or_else(
                 || "refused".to_owned(),
-                |error| error.as_str().map_or_else(|| error.to_string(), str::to_owned),
+                |error| {
+                    error
+                        .as_str()
+                        .map_or_else(|| error.to_string(), str::to_owned)
+                },
             );
             return Err(RpcError::Failed(error));
         }
@@ -746,7 +767,10 @@ mod local {
                     if ephemeral {
                         backoff.clear(&host);
                     }
-                    found.extend(ids.into_iter().map(|id| (host.clone(), Kind::RpcHost, Some(id))));
+                    found.extend(
+                        ids.into_iter()
+                            .map(|id| (host.clone(), Kind::RpcHost, Some(id))),
+                    );
                 }
                 ListedHost::EmptyOrInternal => {
                     if ephemeral {
@@ -766,7 +790,11 @@ mod local {
     }
 
     async fn updated_at(session_file: Option<&str>) -> Option<String> {
-        let modified = tokio::fs::metadata(session_file?).await.ok()?.modified().ok()?;
+        let modified = tokio::fs::metadata(session_file?)
+            .await
+            .ok()?
+            .modified()
+            .ok()?;
         Some(
             chrono::DateTime::<chrono::Utc>::from(modified)
                 .format("%Y-%m-%dT%H:%M:%SZ")
@@ -781,11 +809,21 @@ mod local {
         text_limit: usize,
     ) -> Result<LiveSession, RpcError> {
         let secret = kind == Kind::Tui;
-        let observe = match rpc(socket, json!({"type": "get_protocol_info"}), STATE_TIMEOUT, secret)
-            .await.and_then(data_of)
+        let observe = match rpc(
+            socket,
+            json!({"type": "get_protocol_info"}),
+            STATE_TIMEOUT,
+            secret,
+        )
+        .await
+        .and_then(data_of)
         {
-            Ok(info) => info.get("capabilities").and_then(Value::as_array)
-                .is_some_and(|capabilities| capabilities.iter().any(|name| name == "observe_reads")),
+            Ok(info) => info
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .is_some_and(|capabilities| {
+                    capabilities.iter().any(|name| name == "observe_reads")
+                }),
             Err(RpcError::Dead) => return Err(RpcError::Dead),
             Err(RpcError::Failed(_)) => false,
         };
@@ -815,14 +853,9 @@ mod local {
         if observe {
             request["observe"] = json!(true);
         }
-        let (messages, messages_error) = match rpc(
-            socket,
-            request,
-            MESSAGES_TIMEOUT,
-            secret,
-        )
-        .await
-        .and_then(data_of)
+        let (messages, messages_error) = match rpc(socket, request, MESSAGES_TIMEOUT, secret)
+            .await
+            .and_then(data_of)
         {
             Ok(data) => (
                 data.get("messages")
@@ -962,7 +995,10 @@ mod tests {
             parse_hosts(Some(" omarchy, local,box ,omarchy"), Some(r#"["seeded"]"#)),
             vec!["omarchy", "box"]
         );
-        assert_eq!(parse_hosts(Some("  "), Some(r#"["seeded"]"#)), vec!["seeded"]);
+        assert_eq!(
+            parse_hosts(Some("  "), Some(r#"["seeded"]"#)),
+            vec!["seeded"]
+        );
         assert_eq!(
             parse_hosts(None, Some(r#"["-oProxyCommand=x","ok"]"#)),
             vec!["ok"]
@@ -1018,7 +1054,10 @@ mod tests {
         // the normalized lowercase logical path, then the secret.
         let seven = [7u8; 32];
         let name = pipe_address("C:/Agent Dir/rpc.sock", &seven).unwrap();
-        assert_eq!(name, "\\\\.\\pipe\\senpi-rpc-e28e5394702989fdf0a5e7f2e3a58ebf");
+        assert_eq!(
+            name,
+            "\\\\.\\pipe\\senpi-rpc-e28e5394702989fdf0a5e7f2e3a58ebf"
+        );
         assert_eq!(
             pipe_address("C:\\Agent Dir\\.\\..\\Agent Dir\\rpc.sock", &seven).unwrap(),
             name
@@ -1169,8 +1208,10 @@ mod tests {
             let session_file = root.join("2026-10-29T00-00-00-000Z_durable-1.jsonl");
             std::fs::write(&session_file, "{}\n").unwrap();
 
-            let _tui = serve(&root.join("tui/t-1.sock"), Some("s3cr3t"), |request| {
-                match request["type"].as_str().unwrap() {
+            let _tui = serve(
+                &root.join("tui/t-1.sock"),
+                Some("s3cr3t"),
+                |request| match request["type"].as_str().unwrap() {
                     "get_protocol_info" => ok(json!({"capabilities": []})),
                     "get_state" => ok(json!({
                         "sessionId": "tui-1", "sessionName": "Release", "cwd": "/w",
@@ -1188,30 +1229,42 @@ mod tests {
                         ]}))
                     }
                     other => panic!("unexpected {other}"),
-                }
-            });
+                },
+            );
             let file = session_file.display().to_string();
-            let _host = serve(&root.join("p-0001.sock"), None, move |request| {
-                match request["type"].as_str().unwrap() {
+            let _host = serve(
+                &root.join("p-0001.sock"),
+                None,
+                move |request| match request["type"].as_str().unwrap() {
                     "get_protocol_info" => ok(json!({"capabilities": []})),
-                    "list_sessions" => ok(json!({"sessions": [{"sessionId": "route-1"}, {"cwd": "/no-id"}]})),
+                    "list_sessions" => {
+                        ok(json!({"sessions": [{"sessionId": "route-1"}, {"cwd": "/no-id"}]}))
+                    }
                     "get_state" => {
                         assert_eq!(request["sessionId"], "route-1");
-                        ok(json!({"sessionId": "route-1", "isStreaming": true, "isCompacting": false,
-                                  "sessionFile": file, "messageCount": 7}))
+                        ok(
+                            json!({"sessionId": "route-1", "isStreaming": true, "isCompacting": false,
+                                  "sessionFile": file, "messageCount": 7}),
+                        )
                     }
-                    "get_messages" => json!({"type": "response", "success": false, "error": "busy"}),
+                    "get_messages" => {
+                        json!({"type": "response", "success": false, "error": "busy"})
+                    }
                     other => panic!("unexpected {other}"),
-                }
-            });
+                },
+            );
             // An empty mhc host, a stale socket file, a TUI whose secret is gone, and a TUI
             // that refuses: only the last one is an error.
-            let _empty = serve(&root.join("p-0002.sock"), None, |_| ok(json!({"sessions": []})));
+            let _empty = serve(&root.join("p-0002.sock"), None, |_| {
+                ok(json!({"sessions": []}))
+            });
             drop(std::os::unix::net::UnixListener::bind(root.join("p-0003.sock")).unwrap());
             let _secretless = serve(&root.join("tui/t-2.sock"), None, |_| ok(json!({})));
-            let _refusing = serve(&root.join("tui/t-3.sock"), Some("x"), |_| {
-                json!({"type": "response", "success": false, "error": "not ready"})
-            });
+            let _refusing = serve(
+                &root.join("tui/t-3.sock"),
+                Some("x"),
+                |_| json!({"type": "response", "success": false, "error": "not ready"}),
+            );
 
             let snapshot = snapshot_local(&root, 5).await;
             assert_eq!(snapshot.sessions.len(), 2, "{snapshot:?}");
@@ -1220,7 +1273,10 @@ mod tests {
             assert_eq!(tui.routing_id, "tui-1");
             assert_eq!(tui.endpoint_kind, "tui");
             assert_eq!(tui.name.as_deref(), Some("Release"));
-            assert_eq!(tui.message_count, 2, "messageCount 0 falls back to the messages read");
+            assert_eq!(
+                tui.message_count, 2,
+                "messageCount 0 falls back to the messages read"
+            );
             assert_eq!(tui.pending_messages, 2);
             assert_eq!(tui.last_user, "oy it", "text is cut to its last characters");
             assert_eq!(tui.last_assistant, "ship.");
@@ -1236,7 +1292,10 @@ mod tests {
             assert!(hosted.streaming);
             assert_eq!(hosted.message_count, 7);
             assert_eq!(hosted.messages_error.as_deref(), Some("busy"));
-            assert!(hosted.updated_at.as_deref().is_some_and(|at| at.ends_with('Z')));
+            assert!(hosted
+                .updated_at
+                .as_deref()
+                .is_some_and(|at| at.ends_with('Z')));
 
             assert_eq!(snapshot.errors.len(), 1, "{:?}", snapshot.errors);
             assert!(snapshot.errors[0].endpoint.ends_with("tui/t-3.sock"));
@@ -1252,12 +1311,18 @@ mod tests {
                     "get_protocol_info" => ok(json!({"capabilities": ["observe_reads"]})),
                     "list_sessions" => ok(json!({"sessions": [{"sessionId": "route-obs"}]})),
                     "get_state" => {
-                        assert_eq!(request["observe"], true, "get_state must send observe: true");
+                        assert_eq!(
+                            request["observe"], true,
+                            "get_state must send observe: true"
+                        );
                         assert_eq!(request["sessionId"], "route-obs");
                         ok(json!({"sessionId": "route-obs", "messageCount": 1}))
                     }
                     "get_messages" => {
-                        assert_eq!(request["observe"], true, "get_messages must send observe: true");
+                        assert_eq!(
+                            request["observe"], true,
+                            "get_messages must send observe: true"
+                        );
                         assert_eq!(request["sessionId"], "route-obs");
                         ok(json!({"messages": []}))
                     }
@@ -1284,7 +1349,9 @@ mod tests {
             assert!(local::is_internal_reflection_cwd(
                 r"C:\Users\sook\.omo\memory\agents\bot-123\runtime\worktrees\run-1"
             ));
-            assert!(!local::is_internal_reflection_cwd("/Volumes/T9-Mac/project/ferryx"));
+            assert!(!local::is_internal_reflection_cwd(
+                "/Volumes/T9-Mac/project/ferryx"
+            ));
         }
 
         #[tokio::test]
@@ -1337,14 +1404,9 @@ mod tests {
             assert_eq!(refl_hits.load(Ordering::SeqCst), 1);
 
             // After cooldown expires (20 min), polling resumes once.
-            let snap3 = local::snapshot_local_with_backoff(
-                &root,
-                10,
-                &backoff,
-                t0 + cooldown,
-                cooldown,
-            )
-            .await;
+            let snap3 =
+                local::snapshot_local_with_backoff(&root, 10, &backoff, t0 + cooldown, cooldown)
+                    .await;
             assert!(snap3.sessions.is_empty());
             assert_eq!(empty_hits.load(Ordering::SeqCst), 2);
             assert_eq!(refl_hits.load(Ordering::SeqCst), 2);

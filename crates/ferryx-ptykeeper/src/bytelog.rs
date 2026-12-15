@@ -86,7 +86,8 @@ impl ByteLog {
     /// An in-process log, for tests and platforms without shared memory.
     pub fn heap(capacity: usize) -> Self {
         let mut log = RawLog::heap(capacity);
-        log.set_next_seq(0).expect("a fresh heap log is empty and written by this handle");
+        log.set_next_seq(0)
+            .expect("a fresh heap log is empty and written by this handle");
         Self::wrap(log)
     }
 
@@ -183,12 +184,18 @@ impl ByteLog {
     /// record when that writer had a `read()` in flight: those bytes left the PTY and may never have
     /// been published, so the loss is made explicit instead of silent. Returns whether a gap was
     /// written.
-    pub fn take_over(&mut self, expected: WriterRole, role: WriterRole) -> Result<bool, RawLogError> {
+    pub fn take_over(
+        &mut self,
+        expected: WriterRole,
+        role: WriterRole,
+    ) -> Result<bool, RawLogError> {
         match self.log.writer()?.0 {
             WriterRole::None => self.log.claim_writer(role)?,
             // A daemon writer reserves its slot for one direct read; fence that much in case it is
             // alive but fenced and still copying into the slot.
-            _ => self.log.take_over_writer(expected, role, crate::handoff::DIRECT_READ_BYTES)?,
+            _ => self
+                .log
+                .take_over_writer(expected, role, crate::handoff::DIRECT_READ_BYTES)?,
         };
         let published_end = self.published_end()?;
         if published_end > self.head() {
@@ -279,7 +286,10 @@ impl ByteLog {
         let mut pos = after;
         let mut cursor = self.start_cursor(after);
         loop {
-            let batch = match self.log.read(cursor, READ_STEP_BYTES.max(limit.min(1 << 20))) {
+            let batch = match self
+                .log
+                .read(cursor, READ_STEP_BYTES.max(limit.min(1 << 20)))
+            {
                 Ok(batch) => batch,
                 // A record header another process scribbled over: nothing past it can be trusted.
                 Err(_) => return finish(page, pos, head, gap),
@@ -304,7 +314,8 @@ impl ByteLog {
                 }
                 let skip = (pos - record.seq) as usize;
                 let take = (record.bytes.len() - skip).min(limit - page.data.len());
-                page.data.extend_from_slice(&record.bytes[skip..skip + take]);
+                page.data
+                    .extend_from_slice(&record.bytes[skip..skip + take]);
                 pos += take as u64;
                 self.hint.set((record.seq, record.offset));
                 if page.data.len() >= limit {
@@ -401,7 +412,10 @@ mod tests {
         let gap = log.read(0, 1024).unwrap_err();
         assert_eq!(gap.resumed_at_offset, start);
         assert_eq!(log.covered_len(0), None);
-        assert_eq!(log.read(start, usize::MAX).unwrap().data.len() as u64, log.head() - start);
+        assert_eq!(
+            log.read(start, usize::MAX).unwrap().data.len() as u64,
+            log.head() - start
+        );
     }
 
     #[cfg(unix)]
@@ -416,9 +430,17 @@ mod tests {
         daemon.push(b"daemon").unwrap();
         daemon.raw_mut().set_read_in_progress(true).unwrap();
         // The daemon dies here: the keeper takes over and must make the in-flight read explicit.
-        assert!(keeper.take_over(WriterRole::Daemon, WriterRole::Keeper).unwrap());
-        assert!(!daemon.raw().is_current_writer(), "the old writer is fenced");
-        assert!(matches!(daemon.push(b"late"), Err(RawLogError::Fenced { .. })));
+        assert!(keeper
+            .take_over(WriterRole::Daemon, WriterRole::Keeper)
+            .unwrap());
+        assert!(
+            !daemon.raw().is_current_writer(),
+            "the old writer is fenced"
+        );
+        assert!(matches!(
+            daemon.push(b"late"),
+            Err(RawLogError::Fenced { .. })
+        ));
         keeper.push(b"back").unwrap();
         assert_eq!(keeper.read(0, 1024).unwrap().data, b"keeperdaemon");
         let gap = keeper.read(12, 1024).unwrap_err();
@@ -436,11 +458,16 @@ mod tests {
         let mut daemon = ByteLog::open(fd).unwrap();
         daemon.raw_mut().claim_writer(WriterRole::Daemon).unwrap();
         // Publish a record but "die" before storing the new head.
-        let meta = RecordMeta { seq: Some(3), ..RecordMeta::default() };
+        let meta = RecordMeta {
+            seq: Some(3),
+            ..RecordMeta::default()
+        };
         let mut slot = daemon.raw_mut().begin_record(&meta, 2).unwrap();
         slot.payload_mut().copy_from_slice(b"de");
         slot.commit(2).unwrap();
-        assert!(!keeper.take_over(WriterRole::Daemon, WriterRole::Keeper).unwrap());
+        assert!(!keeper
+            .take_over(WriterRole::Daemon, WriterRole::Keeper)
+            .unwrap());
         assert_eq!(keeper.head(), 5);
         keeper.push(b"f").unwrap();
         assert_eq!(keeper.read(0, 64).unwrap().data, b"abcdef");

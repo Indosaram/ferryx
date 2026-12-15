@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use ferryx_lib::daemon::{DaemonAttachment, DaemonStreamMessage};
 use ferryx_lib::native_terminal::composition::{
     CellMetrics, CompositorTargetKind, LogicalBounds, PhysicalBounds, PlatformCompositorDescriptor,
@@ -10,7 +11,6 @@ use ferryx_lib::native_terminal::surface_host::{
 use ferryx_lib::native_terminal::{NativeTerminalError, NativeTerminalInput};
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
-use bytes::Bytes;
 
 #[test]
 fn native_surface_request_preserves_session_and_nonzero_viewport() {
@@ -89,7 +89,8 @@ async fn native_session_renders_bytes_from_daemon_attachment_history_and_live_st
         history: Bytes::from_static(b"prompt> daemon replay history\r\n"),
         history_segments: Vec::new(),
         pty_cols: None,
-        pty_rows: None, remote_generation: None,
+        pty_rows: None,
+        remote_generation: None,
         messages: rx,
         stream_task,
     };
@@ -154,7 +155,8 @@ async fn native_session_handles_replay_gaps_and_session_cleanup_deterministicall
         history: Bytes::from_static(b"initial output before gap\r\n"),
         history_segments: Vec::new(),
         pty_cols: None,
-        pty_rows: None, remote_generation: None,
+        pty_rows: None,
+        remote_generation: None,
         messages: rx,
         stream_task,
     };
@@ -379,7 +381,8 @@ async fn native_terminal_host_retains_independent_geometry_and_live_content_for_
                     history: Bytes::new(),
                     history_segments: Vec::new(),
                     pty_cols: None,
-                    pty_rows: None, remote_generation: None,
+                    pty_rows: None,
+                    remote_generation: None,
                     messages: rx,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -508,7 +511,8 @@ async fn native_terminal_daemon_pump_pushes_title_and_bell_and_detach_stops_even
                 history: Bytes::new(),
                 history_segments: Vec::new(),
                 pty_cols: None,
-                pty_rows: None, remote_generation: None,
+                pty_rows: None,
+                remote_generation: None,
                 messages: rx,
                 stream_task: tokio::spawn(std::future::pending()),
             },
@@ -654,7 +658,8 @@ async fn native_terminal_daemon_pump_emits_scrollbar_only_for_scrollback_state_c
                 history: Bytes::new(),
                 history_segments: Vec::new(),
                 pty_cols: None,
-                pty_rows: None, remote_generation: None,
+                pty_rows: None,
+                remote_generation: None,
                 messages: rx,
                 stream_task: tokio::spawn(std::future::pending()),
             },
@@ -743,7 +748,8 @@ async fn native_terminal_active_session_detach_resets_host_layout_and_preserves_
         history: Bytes::from_static(b"prompt-a> "),
         history_segments: Vec::new(),
         pty_cols: None,
-        pty_rows: None, remote_generation: None,
+        pty_rows: None,
+        remote_generation: None,
         messages: rx_a,
         stream_task: tokio::spawn(async {}),
     };
@@ -756,7 +762,8 @@ async fn native_terminal_active_session_detach_resets_host_layout_and_preserves_
         history: Bytes::from_static(b"prompt-b> "),
         history_segments: Vec::new(),
         pty_cols: None,
-        pty_rows: None, remote_generation: None,
+        pty_rows: None,
+        remote_generation: None,
         messages: rx_b,
         stream_task: tokio::spawn(async {}),
     };
@@ -808,7 +815,8 @@ async fn native_terminal_reattach_preserves_retained_output_without_replaying_hi
                 history: Bytes::copy_from_slice(startup_block),
                 history_segments: Vec::new(),
                 pty_cols: None,
-                pty_rows: None, remote_generation: None,
+                pty_rows: None,
+                remote_generation: None,
                 messages: rx,
                 stream_task: tokio::spawn(std::future::pending()),
             },
@@ -884,7 +892,8 @@ async fn native_terminal_recovery_attach_replaces_stale_terminal_history() {
                 history: Bytes::from_static(b"stale-native-history\r\n"),
                 history_segments: Vec::new(),
                 pty_cols: None,
-                pty_rows: None, remote_generation: None,
+                pty_rows: None,
+                remote_generation: None,
                 messages: old_rx,
                 stream_task: tokio::spawn(std::future::pending()),
             },
@@ -905,7 +914,8 @@ async fn native_terminal_recovery_attach_replaces_stale_terminal_history() {
                 history: Bytes::from_static(b"authoritative-daemon-history\r\n"),
                 history_segments: Vec::new(),
                 pty_cols: None,
-                pty_rows: None, remote_generation: None,
+                pty_rows: None,
+                remote_generation: None,
                 messages: fresh_rx,
                 stream_task: tokio::spawn(std::future::pending()),
             },
@@ -950,7 +960,8 @@ async fn native_terminal_geometry_update_after_detach_is_refused_until_reattach(
                 history: Bytes::from_static(b"prompt> "),
                 history_segments: Vec::new(),
                 pty_cols: None,
-                pty_rows: None, remote_generation: None,
+                pty_rows: None,
+                remote_generation: None,
                 messages: rx,
                 stream_task: tokio::spawn(async {}),
             },
@@ -992,7 +1003,8 @@ async fn native_terminal_geometry_update_after_detach_is_refused_until_reattach(
                 history: Bytes::new(),
                 history_segments: Vec::new(),
                 pty_cols: None,
-                pty_rows: None, remote_generation: None,
+                pty_rows: None,
+                remote_generation: None,
                 messages: rx2,
                 stream_task: tokio::spawn(async {}),
             },
@@ -1135,7 +1147,8 @@ async fn native_terminal_surface_host_state_coalescing_seam_tracks_session_lifec
                 history: Bytes::new(),
                 history_segments: Vec::new(),
                 pty_cols: None,
-                pty_rows: None, remote_generation: None,
+                pty_rows: None,
+                remote_generation: None,
                 messages: rx,
                 stream_task: tokio::spawn(async {}),
             },
@@ -1197,7 +1210,8 @@ async fn native_terminal_attach_with_target_geometry_replays_rprompt_at_target_c
         history: Bytes::copy_from_slice(&history),
         history_segments: Vec::new(),
         pty_cols: None,
-        pty_rows: None, remote_generation: None,
+        pty_rows: None,
+        remote_generation: None,
         messages: rx,
         stream_task,
     };
@@ -1273,7 +1287,8 @@ async fn native_terminal_legacy_attach_without_geometry_replays_at_default_80_co
         history: Bytes::copy_from_slice(&history),
         history_segments: Vec::new(),
         pty_cols: None,
-        pty_rows: None, remote_generation: None,
+        pty_rows: None,
+        remote_generation: None,
         messages: rx,
         stream_task,
     };
@@ -1329,7 +1344,8 @@ async fn native_terminal_hit_test_maps_exact_split_coordinates_with_half_open_bo
                     history: Bytes::new(),
                     history_segments: Vec::new(),
                     pty_cols: None,
-                    pty_rows: None, remote_generation: None,
+                    pty_rows: None,
+                    remote_generation: None,
                     messages: rx,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -1460,16 +1476,22 @@ async fn input_and_paste_while_scrolled_up_scrolls_viewport_to_bottom() {
 
     // Initialize session with enough lines to have scrollback
     state
-        .with_session_terminal(session_id, |term: &mut NativeTerminal| -> Result<(), NativeTerminalError> {
-            for i in 0..100 {
-                term.feed(format!("line {i}\r\n").as_bytes())?;
-            }
-            // Scroll to the top
-            term.scroll_viewport(ScrollViewport::Top)?;
-            let sb = term.scrollbar()?;
-            assert!(sb.offset < sb.total.saturating_sub(sb.len), "must be scrolled up");
-            Ok(())
-        })
+        .with_session_terminal(
+            session_id,
+            |term: &mut NativeTerminal| -> Result<(), NativeTerminalError> {
+                for i in 0..100 {
+                    term.feed(format!("line {i}\r\n").as_bytes())?;
+                }
+                // Scroll to the top
+                term.scroll_viewport(ScrollViewport::Top)?;
+                let sb = term.scrollbar()?;
+                assert!(
+                    sb.offset < sb.total.saturating_sub(sb.len),
+                    "must be scrolled up"
+                );
+                Ok(())
+            },
+        )
         .expect("setup session with scrollback");
 
     // Key release (action: Release) produces empty bytes and should NOT scroll to bottom
@@ -1497,14 +1519,17 @@ async fn input_and_paste_while_scrolled_up_scrolls_viewport_to_bottom() {
     assert!(keyup_encoded.is_empty());
 
     state
-        .with_session_terminal(session_id, |term: &mut NativeTerminal| -> Result<(), NativeTerminalError> {
-            let sb = term.scrollbar()?;
-            assert!(
-                sb.offset < sb.total.saturating_sub(sb.len),
-                "key release must NOT scroll to bottom"
-            );
-            Ok(())
-        })
+        .with_session_terminal(
+            session_id,
+            |term: &mut NativeTerminal| -> Result<(), NativeTerminalError> {
+                let sb = term.scrollbar()?;
+                assert!(
+                    sb.offset < sb.total.saturating_sub(sb.len),
+                    "key release must NOT scroll to bottom"
+                );
+                Ok(())
+            },
+        )
         .expect("verify scrollbar still scrolled up");
 
     // Sending non-empty text input should scroll to bottom
@@ -1519,25 +1544,34 @@ async fn input_and_paste_while_scrolled_up_scrolls_viewport_to_bottom() {
     assert_eq!(encoded, b"ls\n");
 
     state
-        .with_session_terminal(session_id, |term: &mut NativeTerminal| -> Result<(), NativeTerminalError> {
-            let sb = term.scrollbar()?;
-            let max_offset = sb.total.saturating_sub(sb.len);
-            assert_eq!(
-                sb.offset, max_offset,
-                "viewport must be scrolled to bottom after text input"
-            );
-            Ok(())
-        })
+        .with_session_terminal(
+            session_id,
+            |term: &mut NativeTerminal| -> Result<(), NativeTerminalError> {
+                let sb = term.scrollbar()?;
+                let max_offset = sb.total.saturating_sub(sb.len);
+                assert_eq!(
+                    sb.offset, max_offset,
+                    "viewport must be scrolled to bottom after text input"
+                );
+                Ok(())
+            },
+        )
         .expect("verify scrollbar at bottom");
 
     // Scroll back to top
     state
-        .with_session_terminal(session_id, |term: &mut NativeTerminal| -> Result<(), NativeTerminalError> {
-            term.scroll_viewport(ScrollViewport::Top)?;
-            let sb = term.scrollbar()?;
-            assert!(sb.offset < sb.total.saturating_sub(sb.len), "must be scrolled up");
-            Ok(())
-        })
+        .with_session_terminal(
+            session_id,
+            |term: &mut NativeTerminal| -> Result<(), NativeTerminalError> {
+                term.scroll_viewport(ScrollViewport::Top)?;
+                let sb = term.scrollbar()?;
+                assert!(
+                    sb.offset < sb.total.saturating_sub(sb.len),
+                    "must be scrolled up"
+                );
+                Ok(())
+            },
+        )
         .expect("scroll up again");
 
     // Paste text should also scroll to bottom
@@ -1550,15 +1584,18 @@ async fn input_and_paste_while_scrolled_up_scrolls_viewport_to_bottom() {
     assert!(!paste_encoded.is_empty());
 
     state
-        .with_session_terminal(session_id, |term: &mut NativeTerminal| -> Result<(), NativeTerminalError> {
-            let sb = term.scrollbar()?;
-            let max_offset = sb.total.saturating_sub(sb.len);
-            assert_eq!(
-                sb.offset, max_offset,
-                "viewport must be scrolled to bottom after paste"
-            );
-            Ok(())
-        })
+        .with_session_terminal(
+            session_id,
+            |term: &mut NativeTerminal| -> Result<(), NativeTerminalError> {
+                let sb = term.scrollbar()?;
+                let max_offset = sb.total.saturating_sub(sb.len);
+                assert_eq!(
+                    sb.offset, max_offset,
+                    "viewport must be scrolled to bottom after paste"
+                );
+                Ok(())
+            },
+        )
         .expect("verify scrollbar at bottom after paste");
 }
 

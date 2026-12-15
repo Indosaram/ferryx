@@ -564,16 +564,10 @@ impl UinputInputInjector {
                 KeyCode::KEY_LEFTCTRL.code(),
                 1,
             )])?;
-            self.keyboard.emit(&[InputEvent::new(
-                EventType::KEY.0,
-                KeyCode::KEY_V.code(),
-                1,
-            )])?;
-            self.keyboard.emit(&[InputEvent::new(
-                EventType::KEY.0,
-                KeyCode::KEY_V.code(),
-                0,
-            )])?;
+            self.keyboard
+                .emit(&[InputEvent::new(EventType::KEY.0, KeyCode::KEY_V.code(), 1)])?;
+            self.keyboard
+                .emit(&[InputEvent::new(EventType::KEY.0, KeyCode::KEY_V.code(), 0)])?;
             self.keyboard.emit(&[InputEvent::new(
                 EventType::KEY.0,
                 KeyCode::KEY_LEFTCTRL.code(),
@@ -620,9 +614,11 @@ impl UinputInputInjector {
                     Some(LinuxUnicodeBackend::X11Xdotool) => {
                         crate::clipboard_linux::ClipboardBackend::X11
                     }
-                    None => crate::clipboard_linux::ClipboardBackend::detect().map_err(|error| {
-                        io::Error::new(io::ErrorKind::NotFound, error.to_string())
-                    })?,
+                    None => {
+                        crate::clipboard_linux::ClipboardBackend::detect().map_err(|error| {
+                            io::Error::new(io::ErrorKind::NotFound, error.to_string())
+                        })?
+                    }
                 };
                 clipboard_paste_fallback(clip_backend, None, whole, || self.inject_ctrl_v())
             },
@@ -821,7 +817,9 @@ impl UinputInputInjector {
                 Ok(())
             }
             InputEventType::FlagsChanged => {
-                let actions = self.modifiers.flags_changed(event.key_code, event.modifiers);
+                let actions = self
+                    .modifiers
+                    .flags_changed(event.key_code, event.modifiers);
                 self.emit_modifiers(&actions)
             }
             InputEventType::UnicodeChar => {

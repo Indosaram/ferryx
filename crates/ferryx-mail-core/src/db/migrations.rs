@@ -138,7 +138,11 @@ fn normalize_backfill_email(raw: &str) -> Option<String> {
     } else {
         trimmed
     };
-    let cleaned = addr.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+    let cleaned = addr
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_ascii_lowercase();
     if cleaned.contains('@') && !cleaned.contains(char::is_whitespace) {
         Some(cleaned)
     } else {
@@ -201,7 +205,10 @@ pub(crate) fn migrate_v59(conn: &Connection) -> Result<(), AppError> {
         )?;
     }
 
-    if table_exists(conn, "emails") && table_exists(conn, "folders") && table_has_column(conn, "folders", "folder_type") {
+    if table_exists(conn, "emails")
+        && table_exists(conn, "folders")
+        && table_has_column(conn, "folders", "folder_type")
+    {
         conn.execute_batch(
             "INSERT OR IGNORE INTO sender_screening
                  (account_id, sender_email, sender_name, status, first_email_id, first_seen_at, decided_at)
@@ -238,13 +245,15 @@ pub(crate) fn migrate_v59(conn: &Connection) -> Result<(), AppError> {
                     if let Ok(list) = serde_json::from_str::<Vec<String>>(&field) {
                         for entry in list {
                             if let Some(addr) = normalize_backfill_email(&entry) {
-                                let _ = insert_approved.execute(rusqlite::params![&account_id, &addr]);
+                                let _ =
+                                    insert_approved.execute(rusqlite::params![&account_id, &addr]);
                             }
                         }
                     } else {
                         for part in field.split(',') {
                             if let Some(addr) = normalize_backfill_email(part) {
-                                let _ = insert_approved.execute(rusqlite::params![&account_id, &addr]);
+                                let _ =
+                                    insert_approved.execute(rusqlite::params![&account_id, &addr]);
                             }
                         }
                     }
@@ -255,8 +264,16 @@ pub(crate) fn migrate_v59(conn: &Connection) -> Result<(), AppError> {
 
     // Multi-provider calendar columns (idempotent checks; skip tables absent in partial fixtures).
     for (table, column, ddl) in [
-        ("accounts", "caldav_url", "ALTER TABLE accounts ADD COLUMN caldav_url TEXT;"),
-        ("accounts", "caldav_username", "ALTER TABLE accounts ADD COLUMN caldav_username TEXT;"),
+        (
+            "accounts",
+            "caldav_url",
+            "ALTER TABLE accounts ADD COLUMN caldav_url TEXT;",
+        ),
+        (
+            "accounts",
+            "caldav_username",
+            "ALTER TABLE accounts ADD COLUMN caldav_username TEXT;",
+        ),
         (
             "google_calendars",
             "provider",
@@ -2021,14 +2038,34 @@ mod tests {
 
         // Verify new columns exist
         assert!(super::table_has_column(&conn, "accounts", "caldav_url"));
-        assert!(super::table_has_column(&conn, "accounts", "caldav_username"));
-        assert!(super::table_has_column(&conn, "google_calendars", "provider"));
-        assert!(super::table_has_column(&conn, "google_calendars", "collection_url"));
+        assert!(super::table_has_column(
+            &conn,
+            "accounts",
+            "caldav_username"
+        ));
+        assert!(super::table_has_column(
+            &conn,
+            "google_calendars",
+            "provider"
+        ));
+        assert!(super::table_has_column(
+            &conn,
+            "google_calendars",
+            "collection_url"
+        ));
         assert!(super::table_has_column(&conn, "google_calendars", "ctag"));
-        assert!(super::table_has_column(&conn, "google_calendars", "can_edit"));
+        assert!(super::table_has_column(
+            &conn,
+            "google_calendars",
+            "can_edit"
+        ));
         assert!(super::table_has_column(&conn, "calendar_events", "etag"));
         assert!(super::table_has_column(&conn, "calendar_events", "raw_ics"));
-        assert!(super::table_has_column(&conn, "calendar_sync_state", "ctag"));
+        assert!(super::table_has_column(
+            &conn,
+            "calendar_sync_state",
+            "ctag"
+        ));
 
         // Seed existing account, inbox sender, spam sender, contact, and sent recipient then re-run migrate_v59
         conn.execute(

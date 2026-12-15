@@ -7,9 +7,9 @@
 //! run git and disk I/O and are always called through `crate::ipc::run_blocking`; the `cmd_*` Tauri
 //! commands are registered in the invoke handler separately.
 
-use crate::ipc::IpcError;
 #[cfg(feature = "desktop")]
 use crate::ipc::run_blocking;
+use crate::ipc::IpcError;
 use crate::worktree::checkpoint::{self, WorktreeCheckpoint};
 use crate::worktree::{
     RetirementPurgePreview, WorkspaceRegistry, Worktree, WorktreeError, WorktreeIdentity,
@@ -243,7 +243,9 @@ mod tests {
             .create_worktree(CreateWorktreeOptions::new("ws-ipc", "task", &path))
             .unwrap();
         let registry = WorkspaceRegistry::new();
-        registry.register("workspace-ipc", manager.repo_root()).unwrap();
+        registry
+            .register("workspace-ipc", manager.repo_root())
+            .unwrap();
         let identity = WorktreeIdentity {
             ws_id: "ws-ipc".into(),
             slug: "task".into(),
@@ -254,7 +256,9 @@ mod tests {
     #[test]
     fn checkpoint_wrappers_round_trip_through_the_identity_root_jail() {
         let (_temp, registry, identity) = registered();
-        let (_, worktree) = registry.resolve_worktree("workspace-ipc", &identity).unwrap();
+        let (_, worktree) = registry
+            .resolve_worktree("workspace-ipc", &identity)
+            .unwrap();
         std::fs::write(worktree.path.join("note.txt"), "v1\n").unwrap();
         let created = worktree_checkpoint_create(
             &registry,

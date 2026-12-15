@@ -84,7 +84,9 @@ impl ReaderLoop {
     /// a session whose output nobody delivers.
     pub(super) fn start(self, thread_name: &str) -> std::io::Result<()> {
         #[cfg(unix)]
-        let Some(this) = reactor::start(self) else { return Ok(()) };
+        let Some(this) = reactor::start(self) else {
+            return Ok(());
+        };
         #[cfg(not(unix))]
         let this = self;
         std::thread::Builder::new()
@@ -133,11 +135,13 @@ impl ReaderLoop {
     /// published: an export that accepts a send-blocked reader must already see the chunk as
     /// unpublished.
     fn chunk_read(&self, n: usize) {
-        self.phase.store(PtyReaderPhase::AfterRead.as_raw(), Ordering::Release);
+        self.phase
+            .store(PtyReaderPhase::AfterRead.as_raw(), Ordering::Release);
         record_output_millis(&self.last_output_at);
         crate::terminal::metrics::record_pty_read(&self.session_id, n);
         self.in_flight.fetch_add(1, Ordering::AcqRel);
-        self.phase.store(PtyReaderPhase::BeforeSend.as_raw(), Ordering::Release);
+        self.phase
+            .store(PtyReaderPhase::BeforeSend.as_raw(), Ordering::Release);
     }
 
     /// The output receiver is gone; the chunk will never be published.
@@ -155,7 +159,8 @@ impl ReaderLoop {
     fn finish(self) {
         self.finished.store(true, Ordering::Release);
         self.finished_notify.notify_waiters();
-        self.phase.store(PtyReaderPhase::Finished.as_raw(), Ordering::Release);
+        self.phase
+            .store(PtyReaderPhase::Finished.as_raw(), Ordering::Release);
         let _ = self.done_tx.send(());
     }
 
@@ -163,8 +168,11 @@ impl ReaderLoop {
     fn run_blocking(mut self) {
         let mut buf = vec![0u8; READ_BUFFER];
         loop {
-            let Gate::Read = self.gate_blocking() else { break };
-            self.phase.store(PtyReaderPhase::BeforeRead.as_raw(), Ordering::Release);
+            let Gate::Read = self.gate_blocking() else {
+                break;
+            };
+            self.phase
+                .store(PtyReaderPhase::BeforeRead.as_raw(), Ordering::Release);
             match self.reader.read(&mut buf) {
                 Ok(0) => {
                     tracing::info!(session_id = %self.session_id, "{} ended: EOF", self.label);
@@ -176,7 +184,8 @@ impl ReaderLoop {
                         self.send_failed();
                         break;
                     }
-                    self.phase.store(PtyReaderPhase::AfterSend.as_raw(), Ordering::Release);
+                    self.phase
+                        .store(PtyReaderPhase::AfterSend.as_raw(), Ordering::Release);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                     if self.stop_after_interrupt() {
@@ -194,8 +203,16 @@ impl ReaderLoop {
                     // A negative fd (no socketpair) is ignored by poll.
                     let wake_fd = self.wake.as_ref().map_or(-1, |wake| wake.as_raw_fd());
                     let mut poll = [
-                        libc::pollfd { fd: self.poll_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                        libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
+                        libc::pollfd {
+                            fd: self.poll_fd.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
                     ];
                     if unsafe { libc::poll(poll.as_mut_ptr(), 2, -1) } < 0
                         && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
@@ -286,9 +303,13 @@ mod reactor {
         let current = tokio::runtime::Handle::try_current()
             .ok()
             .filter(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-        let Some(handle) = current.as_ref().or_else(|| handle()) else { return Some(reader) };
+        let Some(handle) = current.as_ref().or_else(|| handle()) else {
+            return Some(reader);
+        };
         // Without a wake socket a parked or quiet reader could not observe its flags.
-        let Some(wake) = reader.wake.take() else { return Some(reader) };
+        let Some(wake) = reader.wake.take() else {
+            return Some(reader);
+        };
         let registered = {
             let _context = handle.enter();
             reader
@@ -320,7 +341,11 @@ mod reactor {
     }
 
     /// The reactor driver. Same order of checks as `run_blocking`; only the waits differ.
-    async fn run(mut this: ReaderLoop, mut master: AsyncFd<OwnedFd>, mut wake: AsyncFd<UnixStream>) {
+    async fn run(
+        mut this: ReaderLoop,
+        mut master: AsyncFd<OwnedFd>,
+        mut wake: AsyncFd<UnixStream>,
+    ) {
         let mut buf = vec![0u8; READ_BUFFER];
         'session: loop {
             let stopping = this.stop_requested.load(Ordering::Acquire);
@@ -353,7 +378,8 @@ mod reactor {
                 }
             }
 
-            this.phase.store(PtyReaderPhase::BeforeRead.as_raw(), Ordering::Release);
+            this.phase
+                .store(PtyReaderPhase::BeforeRead.as_raw(), Ordering::Release);
             match this.reader.read(&mut buf) {
                 Ok(0) => {
                     tracing::info!(session_id = %this.session_id, "{} ended: EOF", this.label);
@@ -367,7 +393,8 @@ mod reactor {
                         this.send_failed();
                         break;
                     }
-                    this.phase.store(PtyReaderPhase::AfterSend.as_raw(), Ordering::Release);
+                    this.phase
+                        .store(PtyReaderPhase::AfterSend.as_raw(), Ordering::Release);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                     if this.stop_after_interrupt() {
@@ -440,7 +467,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_parked_reactor_reader_resumes_on_resume_alone() {
         let manager = crate::terminal::PtyManager::new();
-        let (id, mut output) = manager.spawn(sh("stty -echo; printf READY; exec cat"), 80, 24).unwrap();
+        let (id, mut output) = manager
+            .spawn(sh("stty -echo; printf READY; exec cat"), 80, 24)
+            .unwrap();
         let session = manager.get_session(&id).unwrap();
         let ready = wait_for(&mut output, "READY").await;
         session.pause_reader();
@@ -458,7 +487,10 @@ mod tests {
         assert!(parked, "reader never parked after pause_reader");
         assert!(wrote.is_ok(), "input write failed: {wrote:?}");
         assert!(resumed, "resume found no pause to clear");
-        assert!(echoed, "a resumed reactor reader never delivered the output queued while parked");
+        assert!(
+            echoed,
+            "a resumed reactor reader never delivered the output queued while parked"
+        );
     }
 
     /// Unix sessions read on an event loop (the runtime they were spawned in, or the shared
@@ -477,7 +509,11 @@ mod tests {
         let mut sessions = Vec::new();
         for index in 0..24 {
             let (id, output) = manager
-                .spawn(sh(&format!("printf SESSION_{index}_UP; exec sleep 30")), 80, 24)
+                .spawn(
+                    sh(&format!("printf SESSION_{index}_UP; exec sleep 30")),
+                    80,
+                    24,
+                )
                 .unwrap();
             sessions.push((id, output, index));
         }
@@ -492,12 +528,28 @@ mod tests {
             manager.close_session(id).await.ok();
         }
         // `comm` is truncated to 15 bytes: "ferryx-pty-reader*" -> "ferryx-pty-read".
-        let reader_threads = names.iter().filter(|name| name.as_str() == "ferryx-pty-read").count();
-        let reactors = names.iter().filter(|name| name.as_str() == "ferryx-pty-reac").count();
-        assert_eq!(delivered, sessions.len(), "every reactor-driven session delivers its output");
-        assert_eq!(reader_threads, 0, "no per-session reader thread on unix: {names:?}");
+        let reader_threads = names
+            .iter()
+            .filter(|name| name.as_str() == "ferryx-pty-read")
+            .count();
+        let reactors = names
+            .iter()
+            .filter(|name| name.as_str() == "ferryx-pty-reac")
+            .count();
+        assert_eq!(
+            delivered,
+            sessions.len(),
+            "every reactor-driven session delivers its output"
+        );
+        assert_eq!(
+            reader_threads, 0,
+            "no per-session reader thread on unix: {names:?}"
+        );
         // Spawned inside a multi-thread runtime the readers run on its workers, so the shared reactor
         // thread is started only if some earlier session needed it.
-        assert!(reactors <= 1, "at most one shared PTY reactor thread: {names:?}");
+        assert!(
+            reactors <= 1,
+            "at most one shared PTY reactor thread: {names:?}"
+        );
     }
 }

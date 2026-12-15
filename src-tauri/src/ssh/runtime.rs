@@ -426,7 +426,11 @@ where
     let executors: &[RemoteExecutor] = match platform {
         Some(RemotePlatform::Windows) => &[RemoteExecutor::Powershell, RemoteExecutor::Pwsh],
         Some(RemotePlatform::Posix) => &[RemoteExecutor::Sh],
-        None => &[RemoteExecutor::Powershell, RemoteExecutor::Pwsh, RemoteExecutor::Sh],
+        None => &[
+            RemoteExecutor::Powershell,
+            RemoteExecutor::Pwsh,
+            RemoteExecutor::Sh,
+        ],
     };
     let mut last_error: Option<IpcError> = None;
     let mut attempts = Vec::new();
@@ -521,7 +525,9 @@ where
                 };
                 let mut environment = RemoteEnvironment {
                     os: match platform {
-                        RemotePlatform::Windows => Some(crate::remote::machine_protocol::Platform::Windows),
+                        RemotePlatform::Windows => {
+                            Some(crate::remote::machine_protocol::Platform::Windows)
+                        }
                         RemotePlatform::Posix => match fields[1] {
                             "Darwin" => Some(crate::remote::machine_protocol::Platform::Macos),
                             "Linux" => Some(crate::remote::machine_protocol::Platform::Linux),
@@ -635,7 +641,9 @@ where
                     last_error = Some(err);
                 }
                 if let Some(selected) = last_error.as_mut() {
-                    let details = selected.details.get_or_insert_with(|| serde_json::json!({}));
+                    let details = selected
+                        .details
+                        .get_or_insert_with(|| serde_json::json!({}));
                     details["attempts"] = serde_json::json!(attempts);
                 }
             }
@@ -710,12 +718,31 @@ mod tests {
     #[tokio::test]
     async fn posix_detection_distinguishes_os_without_guessing_unknown_uname() {
         use crate::remote::machine_protocol::Platform;
-        for (uname, os) in [("Darwin", Some(Platform::Macos)), ("Linux", Some(Platform::Linux)), ("FreeBSD", None)] {
-            let environment = detect_with(&probe_host(), Some(RemotePlatform::Posix), |executor, script, _| {
-                assert_eq!(executor, RemoteExecutor::Sh);
-                let marker = script.split("FERRYX_ENV_V1_").nth(1).unwrap().split('\\').next().unwrap();
-                std::future::ready(Ok(format!("FERRYX_ENV_V1_{marker}\0posix\0{uname}\0/home/u\0/tmp\01\0").into_bytes()))
-            }).await.unwrap();
+        for (uname, os) in [
+            ("Darwin", Some(Platform::Macos)),
+            ("Linux", Some(Platform::Linux)),
+            ("FreeBSD", None),
+        ] {
+            let environment = detect_with(
+                &probe_host(),
+                Some(RemotePlatform::Posix),
+                |executor, script, _| {
+                    assert_eq!(executor, RemoteExecutor::Sh);
+                    let marker = script
+                        .split("FERRYX_ENV_V1_")
+                        .nth(1)
+                        .unwrap()
+                        .split('\\')
+                        .next()
+                        .unwrap();
+                    std::future::ready(Ok(format!(
+                        "FERRYX_ENV_V1_{marker}\0posix\0{uname}\0/home/u\0/tmp\01\0"
+                    )
+                    .into_bytes()))
+                },
+            )
+            .await
+            .unwrap();
             assert_eq!(environment.os, os);
             assert_eq!(environment.platform, RemotePlatform::Posix);
         }
@@ -726,9 +753,13 @@ mod tests {
         let environment: RemoteEnvironment = serde_json::from_value(serde_json::json!({
             "platform": "posix", "executor": "sh", "version": "Linux",
             "home": "/home/u", "temp": "/tmp", "git": true,
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(environment.os, None);
-        assert!(serde_json::to_value(environment).unwrap().get("os").is_none());
+        assert!(serde_json::to_value(environment)
+            .unwrap()
+            .get("os")
+            .is_none());
     }
 
     #[tokio::test]
@@ -768,15 +799,29 @@ mod tests {
             std::future::ready(Ok(match executor {
                 RemoteExecutor::Powershell | RemoteExecutor::Pwsh => Vec::new(),
                 RemoteExecutor::Sh => {
-                    let marker = script.split("FERRYX_ENV_V1_").nth(1).unwrap().split('\\').next().unwrap();
-                    format!("FERRYX_ENV_V1_{marker}\0posix\0Darwin\0/Users/u\0/tmp\01\0").into_bytes()
+                    let marker = script
+                        .split("FERRYX_ENV_V1_")
+                        .nth(1)
+                        .unwrap()
+                        .split('\\')
+                        .next()
+                        .unwrap();
+                    format!("FERRYX_ENV_V1_{marker}\0posix\0Darwin\0/Users/u\0/tmp\01\0")
+                        .into_bytes()
                 }
             }))
         })
         .await
         .unwrap();
         assert_eq!(environment.platform, RemotePlatform::Posix);
-        assert_eq!(probed, [RemoteExecutor::Powershell, RemoteExecutor::Pwsh, RemoteExecutor::Sh]);
+        assert_eq!(
+            probed,
+            [
+                RemoteExecutor::Powershell,
+                RemoteExecutor::Pwsh,
+                RemoteExecutor::Sh
+            ]
+        );
     }
 
     #[tokio::test]
@@ -793,7 +838,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(calls, 1, "a refused connection must report its real failure at once");
+        assert_eq!(
+            calls, 1,
+            "a refused connection must report its real failure at once"
+        );
         assert_eq!(failure.details.unwrap()["exitCode"], 255);
     }
 
@@ -804,10 +852,19 @@ mod tests {
             Some(RemotePlatform::Windows),
             |executor, script, budget| async move {
                 assert_eq!(executor, RemoteExecutor::Powershell);
-                let marker = script.split("FERRYX_ENV_V1_").nth(1).unwrap().split('\'').next().unwrap();
+                let marker = script
+                    .split("FERRYX_ENV_V1_")
+                    .nth(1)
+                    .unwrap()
+                    .split('\'')
+                    .next()
+                    .unwrap();
                 tokio::time::timeout(budget, async {
                     tokio::time::sleep(Duration::from_millis(7000)).await;
-                    format!("FERRYX_ENV_V1_{marker}\0windows\05.1\0C:\\Users\\test\0C:\\Temp\01\0\0").into_bytes()
+                    format!(
+                        "FERRYX_ENV_V1_{marker}\0windows\05.1\0C:\\Users\\test\0C:\\Temp\01\0\0"
+                    )
+                    .into_bytes()
                 })
                 .await
                 .map_err(|_| error(IpcErrorCode::IoError, "transport", "probe deadline"))
@@ -817,7 +874,10 @@ mod tests {
         .unwrap();
         assert_eq!(environment.platform, RemotePlatform::Windows);
         assert!(environment.git);
-        assert_eq!(environment.os, Some(crate::remote::machine_protocol::Platform::Windows));
+        assert_eq!(
+            environment.os,
+            Some(crate::remote::machine_protocol::Platform::Windows)
+        );
     }
 
     #[tokio::test]
@@ -829,16 +889,23 @@ mod tests {
             |executor, _, _| {
                 executors.push(executor);
                 std::future::ready(Err(match executor {
-                    RemoteExecutor::Powershell => error(IpcErrorCode::IoError, "transport", "probe deadline"),
-                    RemoteExecutor::Pwsh => error(IpcErrorCode::IoError, "execution", "missing executor")
-                        .with_details(serde_json::json!({"exitCode": 1})),
+                    RemoteExecutor::Powershell => {
+                        error(IpcErrorCode::IoError, "transport", "probe deadline")
+                    }
+                    RemoteExecutor::Pwsh => {
+                        error(IpcErrorCode::IoError, "execution", "missing executor")
+                            .with_details(serde_json::json!({"exitCode": 1}))
+                    }
                     RemoteExecutor::Sh => panic!("Windows must not probe sh"),
                 }))
             },
         )
         .await
         .unwrap_err();
-        assert_eq!(executors, [RemoteExecutor::Powershell, RemoteExecutor::Pwsh]);
+        assert_eq!(
+            executors,
+            [RemoteExecutor::Powershell, RemoteExecutor::Pwsh]
+        );
         let details = failure.details.unwrap();
         assert_eq!(details["executor"], "powershell.exe");
         assert_eq!(details["attempts"].as_array().unwrap().len(), 2);
@@ -867,17 +934,22 @@ mod tests {
         .unwrap();
         assert_eq!(environment.platform, RemotePlatform::Windows);
         let marker = "FERRYX_LIVE_WORKTREE_PROBE";
-        let script = super::super::worktree::worktree_list_script(environment.platform, &root, marker);
+        let script =
+            super::super::worktree::worktree_list_script(environment.platform, &root, marker);
         let command = environment.executor.command(&script);
         let mut args = command.split_whitespace();
         let plan = crate::terminal::shell::ShellCommandPlan {
             program: args.next().unwrap().into(),
             args: args.map(String::from).collect(),
         };
-        let output = direct::bounded_output(&plan, Duration::from_secs(30)).await.unwrap();
+        let output = direct::bounded_output(&plan, Duration::from_secs(30))
+            .await
+            .unwrap();
         let fields = parse_fields(&output, marker, 1).unwrap();
         let worktrees = super::super::worktree::parse_worktree_porcelain(fields[0]);
-        assert!(worktrees.iter().any(|worktree| worktree.path.replace('\\', "/") == root.replace('\\', "/")));
+        assert!(worktrees
+            .iter()
+            .any(|worktree| worktree.path.replace('\\', "/") == root.replace('\\', "/")));
     }
 
     #[test]
@@ -962,22 +1034,18 @@ mod tests {
     #[tokio::test]
     async fn exit_code_255_aborts_detection_immediately_without_probing_other_executors() {
         let mut probed = Vec::new();
-        let failure = detect_with(
-            &probe_host(),
-            None,
-            |executor, _, _| {
-                probed.push(executor);
-                std::future::ready(Err(error(
-                    IpcErrorCode::IoError,
-                    "execution",
-                    "fatal transport error",
-                )
-                .with_details(serde_json::json!({
-                    "exitCode": 255,
-                    "stderr": "ssh: connect to host example.test port 22: Connection refused",
-                }))))
-            },
-        )
+        let failure = detect_with(&probe_host(), None, |executor, _, _| {
+            probed.push(executor);
+            std::future::ready(Err(error(
+                IpcErrorCode::IoError,
+                "execution",
+                "fatal transport error",
+            )
+            .with_details(serde_json::json!({
+                "exitCode": 255,
+                "stderr": "ssh: connect to host example.test port 22: Connection refused",
+            }))))
+        })
         .await
         .unwrap_err();
         assert_eq!(
@@ -1060,18 +1128,14 @@ mod tests {
     #[tokio::test]
     async fn transport_timeout_without_exit_code_falls_through_to_all_executors() {
         let mut probed = Vec::new();
-        let _ = detect_with(
-            &probe_host(),
-            None,
-            |executor, _, _| {
-                probed.push(executor);
-                std::future::ready(Err(error(
-                    IpcErrorCode::IoError,
-                    "transport",
-                    "SSH operation timed out",
-                )))
-            },
-        )
+        let _ = detect_with(&probe_host(), None, |executor, _, _| {
+            probed.push(executor);
+            std::future::ready(Err(error(
+                IpcErrorCode::IoError,
+                "transport",
+                "SSH operation timed out",
+            )))
+        })
         .await
         .unwrap_err();
         assert_eq!(

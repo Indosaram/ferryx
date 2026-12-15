@@ -71,7 +71,11 @@ pub struct HistoryPage {
 
 /// The per-session journal, one JSONL record per line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
 enum JournalRecord {
     Meta {
         session_id: String,
@@ -164,7 +168,9 @@ impl SessionInner {
     }
 
     fn visible_parts(&self) -> &[StructuredPart] {
-        let end = self.parts.partition_point(|part| part.seq <= self.published_seq);
+        let end = self
+            .parts
+            .partition_point(|part| part.seq <= self.published_seq);
         &self.parts[..end]
     }
 
@@ -227,10 +233,8 @@ impl SessionJournal {
         }
         let mut encoded = Vec::with_capacity(parts.len());
         for part in parts {
-            let line = serde_json::to_string(&JournalRecord::Part {
-                part: part.clone(),
-            })
-            .map_err(|error| StructuredChatError::Provider(error.to_string()))?;
+            let line = serde_json::to_string(&JournalRecord::Part { part: part.clone() })
+                .map_err(|error| StructuredChatError::Provider(error.to_string()))?;
             encoded.push((part.seq, line));
         }
         if self.writer.is_none() {
@@ -370,7 +374,10 @@ fn validate_cwd(raw: &str) -> Result<PathBuf, StructuredChatError> {
     validate_cwd_with_roots(raw, &[])
 }
 
-fn validate_cwd_with_roots(raw: &str, extra_roots: &[PathBuf]) -> Result<PathBuf, StructuredChatError> {
+fn validate_cwd_with_roots(
+    raw: &str,
+    extra_roots: &[PathBuf],
+) -> Result<PathBuf, StructuredChatError> {
     if std::env::var_os(CWD_ROOTS_ENV).is_some() {
         return validate_cwd_in(raw, &allowed_cwd_roots());
     }
@@ -456,7 +463,9 @@ fn validate_cwd_in(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, StructuredCh
         .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
         .collect();
     let directly_inside = roots.iter().any(|root| canonical.starts_with(root))
-        || canonical_roots.iter().any(|root| canonical.starts_with(root));
+        || canonical_roots
+            .iter()
+            .any(|root| canonical.starts_with(root));
     if !directly_inside {
         // A sibling/external linked Git worktree sits outside `repo_root` on disk, so verify that
         // its main repository root is trusted AND that the main repository's `git worktree list`
@@ -464,7 +473,9 @@ fn validate_cwd_in(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, StructuredCh
         let linked_ok = crate::worktree::manager::linked_worktree_main_repo_root(&canonical)
             .filter(|main_repo| {
                 roots.iter().any(|root| main_repo.starts_with(root))
-                    || canonical_roots.iter().any(|root| main_repo.starts_with(root))
+                    || canonical_roots
+                        .iter()
+                        .any(|root| main_repo.starts_with(root))
             })
             .and_then(|main_repo| crate::worktree::WorktreeManager::try_new(main_repo).ok())
             .and_then(|mgr| mgr.resolve_registered_worktree_ancestor(&canonical))
@@ -574,7 +585,8 @@ impl StructuredChatStore {
         let session_id = uuid::Uuid::new_v4().to_string();
         let journal_path = self.journal_dir.join(format!("{session_id}.jsonl"));
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let provider: Arc<dyn StructuredProvider> = spawn_provider(provider_id, cwd.clone(), events_tx, &settings)?;
+        let provider: Arc<dyn StructuredProvider> =
+            spawn_provider(provider_id, cwd.clone(), events_tx, &settings)?;
         let thread_id = provider.start(None).await?;
         let handle = Arc::new(SessionHandle {
             session_id: session_id.clone(),
@@ -643,8 +655,14 @@ impl StructuredChatStore {
             inner.turn_starting = true;
             (provider, inner.settings.clone())
         };
-        let pre_turn_snapshot = revert_files::capture_snapshot(&handle.cwd).await.ok().flatten();
-        let turn = match provider.turn(body.text.clone(), attachments, &settings).await {
+        let pre_turn_snapshot = revert_files::capture_snapshot(&handle.cwd)
+            .await
+            .ok()
+            .flatten();
+        let turn = match provider
+            .turn(body.text.clone(), attachments, &settings)
+            .await
+        {
             Ok(turn) => turn,
             Err(error) => {
                 handle.inner.lock().await.turn_starting = false;
@@ -789,7 +807,8 @@ impl StructuredChatStore {
                 let git_supports = revert_files::supports_revert(&handle.cwd);
                 if !provider_supports && !git_supports {
                     return Err(StructuredChatError::Unsupported(
-                        "REVERT_FILES_UNSUPPORTED: this provider reverts the conversation only".into(),
+                        "REVERT_FILES_UNSUPPORTED: this provider reverts the conversation only"
+                            .into(),
                     ));
                 }
             }
@@ -819,7 +838,8 @@ impl StructuredChatStore {
                     .unwrap_or(false);
                 if !provider_supports {
                     return Err(StructuredChatError::Unsupported(
-                        "REVERT_FILES_UNSUPPORTED: no workspace snapshot recorded for that turn".into(),
+                        "REVERT_FILES_UNSUPPORTED: no workspace snapshot recorded for that turn"
+                            .into(),
                     ));
                 }
             }
@@ -840,7 +860,9 @@ impl StructuredChatStore {
             let mut inner = handle.inner.lock().await;
             inner.thread_id = Some(reopened);
             inner.turn_ids.truncate(keep);
-            inner.turn_snapshots.retain(|turn_id, _| keep_ids.contains(turn_id));
+            inner
+                .turn_snapshots
+                .retain(|turn_id, _| keep_ids.contains(turn_id));
             inner.active_turn = None;
             // A part with no turn id (a divider, or an error the provider never stamped) belongs to
             // the current thread: only the parts stamped with a rolled-back turn go.
@@ -962,7 +984,8 @@ impl StructuredChatStore {
                 None => static_capabilities(&handle.provider_id),
             }
         };
-        let (models, slash_commands) = discover_models_with_commands(&handle.provider_id, &handle.cwd).await?;
+        let (models, slash_commands) =
+            discover_models_with_commands(&handle.provider_id, &handle.cwd).await?;
         let revert_files = capabilities.revert_files || revert_files::supports_revert(&handle.cwd);
         Ok(Capabilities {
             models,
@@ -1042,7 +1065,11 @@ impl StructuredChatStore {
                 .slash_commands
                 .into_iter()
                 .map(|name| SlashCommandItem {
-                    syntax: if name.starts_with('$') { "dollar".into() } else { "slash".into() },
+                    syntax: if name.starts_with('$') {
+                        "dollar".into()
+                    } else {
+                        "slash".into()
+                    },
                     name: name.trim_start_matches(['/', '$']).to_owned(),
                     description: None,
                     source: "builtin".into(),
@@ -1256,7 +1283,10 @@ impl StructuredChatStore {
         ensure_parts_loaded(&handle).await?;
         let inner = handle.inner.lock().await;
         let visible = inner.visible_parts();
-        let limit = query.limit.unwrap_or(HISTORY_PAGE_DEFAULT).clamp(1, HISTORY_PAGE_MAX);
+        let limit = query
+            .limit
+            .unwrap_or(HISTORY_PAGE_DEFAULT)
+            .clamp(1, HISTORY_PAGE_MAX);
         let start_idx = visible.partition_point(|part| part.seq <= query.after.unwrap_or(0));
         let end_idx = match query.before {
             Some(before) => visible.partition_point(|part| part.seq < before),
@@ -1409,7 +1439,9 @@ async fn discover_models_with_commands(
         "maho" | "omo" => {
             crate::structured_chat::maho_rpc::discover_models_with_commands(provider_id, cwd).await
         }
-        "antigravity" => crate::structured_chat::antigravity::discover_models_with_commands(cwd).await,
+        "antigravity" => {
+            crate::structured_chat::antigravity::discover_models_with_commands(cwd).await
+        }
         "opencode" | "cline" => {
             crate::structured_chat::acp::discover_models_with_commands(provider_id, cwd).await
         }
@@ -1420,7 +1452,11 @@ async fn discover_models_with_commands(
 /// Lightweight peek for startup reload so ended sessions do not parse or retain
 /// historical part payloads in memory until a caller reads or resumes them.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
 enum JournalHeaderPeek {
     Meta {
         session_id: String,
@@ -1443,7 +1479,14 @@ struct JournalPartSeq {
 
 /// A journal's last meta record: session id, provider, cwd, terminal session id, thread id and
 /// settings.
-type JournalMetaFields = (String, String, String, Option<String>, Option<String>, SessionSettings);
+type JournalMetaFields = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    SessionSettings,
+);
 
 fn scan_ended_sessions(journal_dir: &Path) -> Vec<(String, Arc<SessionHandle>)> {
     use std::io::BufRead;
@@ -1481,13 +1524,23 @@ fn scan_ended_sessions(journal_dir: &Path) -> Vec<(String, Arc<SessionHandle>)> 
                     terminal_session_id,
                     thread_id,
                     settings,
-                } => meta = Some((session_id, provider, cwd, terminal_session_id, thread_id, settings)),
+                } => {
+                    meta = Some((
+                        session_id,
+                        provider,
+                        cwd,
+                        terminal_session_id,
+                        thread_id,
+                        settings,
+                    ))
+                }
                 JournalHeaderPeek::Part { part } => {
                     latest_seq = latest_seq.max(part.seq);
                 }
             }
         }
-        let Some((session_id, provider, cwd, terminal_session_id, thread_id, settings)) = meta else {
+        let Some((session_id, provider, cwd, terminal_session_id, thread_id, settings)) = meta
+        else {
             continue;
         };
         let (events_tx, _events_rx) = watch::channel(latest_seq);
@@ -1587,8 +1640,12 @@ async fn ensure_running(handle: &Arc<SessionHandle>) -> Result<(), StructuredCha
             ));
         };
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let provider: Arc<dyn StructuredProvider> =
-            spawn_provider(&handle.provider_id, handle.cwd.clone(), events_tx, &inner.settings)?;
+        let provider: Arc<dyn StructuredProvider> = spawn_provider(
+            &handle.provider_id,
+            handle.cwd.clone(),
+            events_tx,
+            &inner.settings,
+        )?;
         let resumed = provider.start(Some(thread_id)).await?;
         inner.thread_id = Some(resumed);
         inner.state = SessionState::Running;
@@ -1602,7 +1659,10 @@ async fn ensure_running(handle: &Arc<SessionHandle>) -> Result<(), StructuredCha
 
 /// Pumps provider events into the session: stamps parts, journals them, tracks turn lifecycle,
 /// and marks the session `ended` when the provider process is gone.
-fn spawn_event_pump(handle: Arc<SessionHandle>, mut events: mpsc::UnboundedReceiver<ProviderEvent>) {
+fn spawn_event_pump(
+    handle: Arc<SessionHandle>,
+    mut events: mpsc::UnboundedReceiver<ProviderEvent>,
+) {
     tokio::spawn(async move {
         while let Some(first_event) = events.recv().await {
             #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1682,7 +1742,11 @@ fn spawn_event_pump(handle: Arc<SessionHandle>, mut events: mpsc::UnboundedRecei
                     }
                 }
                 PendingJournal::Rewrite => {
-                    if handle.rewrite_journal_snapshot_with_end(true).await.is_err() {
+                    if handle
+                        .rewrite_journal_snapshot_with_end(true)
+                        .await
+                        .is_err()
+                    {
                         let mut inner = handle.inner.lock().await;
                         inner.state = SessionState::Ended;
                         inner.provider = None;
@@ -1762,7 +1826,10 @@ mod tests {
             }
         }
 
-        async fn start(&self, resume_thread: Option<String>) -> Result<String, StructuredChatError> {
+        async fn start(
+            &self,
+            resume_thread: Option<String>,
+        ) -> Result<String, StructuredChatError> {
             Ok(resume_thread.unwrap_or_else(|| "th-fake".into()))
         }
 
@@ -1789,7 +1856,11 @@ mod tests {
             })
         }
 
-        async fn steer(&self, _expected_turn: &str, _text: String) -> Result<(), StructuredChatError> {
+        async fn steer(
+            &self,
+            _expected_turn: &str,
+            _text: String,
+        ) -> Result<(), StructuredChatError> {
             Ok(())
         }
 
@@ -1854,7 +1925,10 @@ mod tests {
             }
         }
 
-        async fn start(&self, resume_thread: Option<String>) -> Result<String, StructuredChatError> {
+        async fn start(
+            &self,
+            resume_thread: Option<String>,
+        ) -> Result<String, StructuredChatError> {
             Ok(resume_thread.unwrap_or_else(|| "th-fake".into()))
         }
 
@@ -1864,10 +1938,16 @@ mod tests {
             _attachments: Vec<String>,
             _settings: &SessionSettings,
         ) -> Result<crate::structured_chat::TurnRef, StructuredChatError> {
-            Ok(crate::structured_chat::TurnRef { turn_id: "turn-1".into() })
+            Ok(crate::structured_chat::TurnRef {
+                turn_id: "turn-1".into(),
+            })
         }
 
-        async fn steer(&self, _expected_turn: &str, _text: String) -> Result<(), StructuredChatError> {
+        async fn steer(
+            &self,
+            _expected_turn: &str,
+            _text: String,
+        ) -> Result<(), StructuredChatError> {
             Ok(())
         }
 
@@ -1915,10 +1995,7 @@ mod tests {
         })
     }
 
-    async fn insert_fake_session(
-        store: &StructuredChatStore,
-        temp: &Path,
-    ) -> Arc<SessionHandle> {
+    async fn insert_fake_session(store: &StructuredChatStore, temp: &Path) -> Arc<SessionHandle> {
         let session_id = "s-test".to_owned();
         let journal_path = temp.join(format!("{session_id}.jsonl"));
         let handle = Arc::new(SessionHandle {
@@ -1979,7 +2056,11 @@ mod tests {
     async fn wait_for_parts(store: &StructuredChatStore, count: usize) -> Vec<StructuredPart> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            let parts = store.history("s-test", &HistoryQuery::default()).await.unwrap().parts;
+            let parts = store
+                .history("s-test", &HistoryQuery::default())
+                .await
+                .unwrap()
+                .parts;
             if parts.len() >= count {
                 return parts;
             }
@@ -2012,10 +2093,15 @@ mod tests {
         let handle = insert_fake_session(&store, &temp).await;
         attach_fake_provider(&handle).await;
         handle.inner.lock().await.active_turn = Some("t1".into());
-        let body = TurnBody { text: "again".into(), attachments: None };
+        let body = TurnBody {
+            text: "again".into(),
+            attachments: None,
+        };
         let error = store.start_turn("s-test", &body).await.unwrap_err();
         assert_eq!(error.code(), "CONFLICT");
-        let steer = crate::structured_chat::types::SteerBody { text: "nudge".into() };
+        let steer = crate::structured_chat::types::SteerBody {
+            text: "nudge".into(),
+        };
         store.steer("s-test", &steer).await.unwrap();
         handle.inner.lock().await.active_turn = None;
         let error = store.steer("s-test", &steer).await.unwrap_err();
@@ -2038,7 +2124,13 @@ mod tests {
         let handle = insert_fake_session(&store, &temp).await;
         attach_fake_provider(&handle).await;
         store
-            .start_turn("s-test", &TurnBody { text: "one".into(), attachments: None })
+            .start_turn(
+                "s-test",
+                &TurnBody {
+                    text: "one".into(),
+                    attachments: None,
+                },
+            )
             .await
             .unwrap();
         wait_for_parts(&store, 2).await;
@@ -2046,11 +2138,19 @@ mod tests {
         let error = store.rollback_turns("s-test", 1, true).await.unwrap_err();
         assert_eq!(error.code(), "REVERT_FILES_UNSUPPORTED");
         assert!(error.message().contains("REVERT_FILES_UNSUPPORTED"));
-        let parts = store.history("s-test", &HistoryQuery::default()).await.unwrap().parts;
+        let parts = store
+            .history("s-test", &HistoryQuery::default())
+            .await
+            .unwrap()
+            .parts;
         assert_eq!(parts.len(), 2);
 
         store.rollback_turns("s-test", 1, false).await.unwrap();
-        let after = store.history("s-test", &HistoryQuery::default()).await.unwrap().parts;
+        let after = store
+            .history("s-test", &HistoryQuery::default())
+            .await
+            .unwrap()
+            .parts;
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].payload, PartKind::Rollback { turns: 1 });
         let _ = tokio::fs::remove_dir_all(&temp).await;
@@ -2064,19 +2164,34 @@ mod tests {
         let handle = insert_fake_session(&store, &temp).await;
         attach_fake_provider(&handle).await;
         let seq = store
-            .start_turn("s-test", &TurnBody { text: "hello".into(), attachments: None })
+            .start_turn(
+                "s-test",
+                &TurnBody {
+                    text: "hello".into(),
+                    attachments: None,
+                },
+            )
             .await
             .unwrap();
         assert_eq!(seq, 1);
         let parts = wait_for_parts(&store, 2).await;
-        assert_eq!(parts[0].payload, PartKind::UserMessage { text: "hello".into() });
+        assert_eq!(
+            parts[0].payload,
+            PartKind::UserMessage {
+                text: "hello".into()
+            }
+        );
         assert_eq!(
             parts[1].payload,
-            PartKind::AssistantMessage { text: "reply to hello".into() }
+            PartKind::AssistantMessage {
+                text: "reply to hello".into()
+            }
         );
         assert_eq!(parts[1].seq, 2);
         // The journal holds both parts.
-        let journal = tokio::fs::read_to_string(temp.join("s-test.jsonl")).await.unwrap();
+        let journal = tokio::fs::read_to_string(temp.join("s-test.jsonl"))
+            .await
+            .unwrap();
         assert!(journal.contains("reply to hello"));
         let _ = tokio::fs::remove_dir_all(&temp).await;
     }
@@ -2089,7 +2204,13 @@ mod tests {
         let handle = insert_fake_session(&store, &temp).await;
         attach_fake_provider(&handle).await;
         store
-            .start_turn("s-test", &TurnBody { text: "one".into(), attachments: None })
+            .start_turn(
+                "s-test",
+                &TurnBody {
+                    text: "one".into(),
+                    attachments: None,
+                },
+            )
             .await
             .unwrap();
         wait_for_parts(&store, 2).await;
@@ -2101,7 +2222,9 @@ mod tests {
             handle.inner.lock().await.thread_id.as_deref(),
             Some("th-fake-rolled")
         );
-        let journal = tokio::fs::read_to_string(temp.join("s-test.jsonl")).await.unwrap();
+        let journal = tokio::fs::read_to_string(temp.join("s-test.jsonl"))
+            .await
+            .unwrap();
         assert!(
             journal.contains("\"threadId\":\"th-fake-rolled\""),
             "the meta record must carry the reopened thread id: {journal}"
@@ -2118,24 +2241,38 @@ mod tests {
         attach_fake_provider(&handle).await;
         for text in ["one", "two"] {
             store
-                .start_turn("s-test", &TurnBody { text: text.into(), attachments: None })
+                .start_turn(
+                    "s-test",
+                    &TurnBody {
+                        text: text.into(),
+                        attachments: None,
+                    },
+                )
                 .await
                 .unwrap();
         }
         wait_for_parts(&store, 4).await;
         store.rollback("s-test", 1).await.unwrap();
-        let parts = store.history("s-test", &HistoryQuery::default()).await.unwrap().parts;
+        let parts = store
+            .history("s-test", &HistoryQuery::default())
+            .await
+            .unwrap()
+            .parts;
         // Two surviving parts plus the rollback marker the store appends: the marker is how `seq`
         // stays strictly increasing across a rollback instead of re-using numbers.
         assert_eq!(parts.len(), 3);
         assert_eq!(
             parts[1].payload,
-            PartKind::AssistantMessage { text: "reply to one".into() }
+            PartKind::AssistantMessage {
+                text: "reply to one".into()
+            }
         );
         assert_eq!(parts[2].payload, PartKind::Rollback { turns: 1 });
         // Strictly increasing across the rollback, marker included.
         assert!(parts.windows(2).all(|w| w[0].seq < w[1].seq));
-        let journal = tokio::fs::read_to_string(temp.join("s-test.jsonl")).await.unwrap();
+        let journal = tokio::fs::read_to_string(temp.join("s-test.jsonl"))
+            .await
+            .unwrap();
         assert!(!journal.contains("reply to two"));
         assert!(journal.contains("reply to one"));
         // The meta record survived the rewrite with its identity.
@@ -2169,12 +2306,18 @@ mod tests {
             .answer_approval("s-test", "900", ApprovalDecision::Decline)
             .await
             .unwrap();
-        let parts = store.history("s-test", &HistoryQuery::default()).await.unwrap().parts;
+        let parts = store
+            .history("s-test", &HistoryQuery::default())
+            .await
+            .unwrap()
+            .parts;
         match &parts[0].payload {
             PartKind::ApprovalRequest { answered, .. } => assert!(*answered),
             other => panic!("unexpected part {other:?}"),
         }
-        let journal = tokio::fs::read_to_string(temp.join("s-test.jsonl")).await.unwrap();
+        let journal = tokio::fs::read_to_string(temp.join("s-test.jsonl"))
+            .await
+            .unwrap();
         assert!(journal.contains("\"answered\":true"));
         let _ = tokio::fs::remove_dir_all(&temp).await;
     }
@@ -2187,7 +2330,11 @@ mod tests {
         let handle = insert_fake_session(&store, &temp).await;
         attach_fake_provider(&handle).await;
         let seq = store.clear("s-test").await.unwrap();
-        let parts = store.history("s-test", &HistoryQuery::default()).await.unwrap().parts;
+        let parts = store
+            .history("s-test", &HistoryQuery::default())
+            .await
+            .unwrap()
+            .parts;
         assert_eq!(parts.last().unwrap().seq, seq);
         assert_eq!(parts.last().unwrap().payload, PartKind::NewSession);
         let error = store.compact("s-test").await.unwrap_err();
@@ -2207,10 +2354,16 @@ mod tests {
             inner.thread_id = None;
             inner.state = SessionState::Ended;
         }
-        let body = TurnBody { text: "resume me".into(), attachments: None };
+        let body = TurnBody {
+            text: "resume me".into(),
+            attachments: None,
+        };
         let error = store.start_turn("s-test", &body).await.unwrap_err();
         assert!(matches!(error, StructuredChatError::Conflict(_)));
-        assert_eq!(error.message(), "SESSION_ENDED: the thread id was lost; start a new session");
+        assert_eq!(
+            error.message(),
+            "SESSION_ENDED: the thread id was lost; start a new session"
+        );
         let _ = tokio::fs::remove_dir_all(&temp).await;
     }
 
@@ -2259,7 +2412,10 @@ mod tests {
         tokio::fs::create_dir_all(&temp).await.unwrap();
         let store = store_in(&temp);
         assert_eq!(
-            store.history("missing", &HistoryQuery::default()).await.unwrap_err(),
+            store
+                .history("missing", &HistoryQuery::default())
+                .await
+                .unwrap_err(),
             StructuredChatError::NotFound
         );
         assert_eq!(
@@ -2270,7 +2426,9 @@ mod tests {
         attach_fake_provider(&handle).await;
         store.close_session("s-test").await.unwrap();
         assert!(store.list_sessions().await.is_empty());
-        let journal = tokio::fs::read_to_string(temp.join("s-test.jsonl")).await.unwrap();
+        let journal = tokio::fs::read_to_string(temp.join("s-test.jsonl"))
+            .await
+            .unwrap();
         assert!(journal.contains("\"state\":\"ended\""));
         let _ = tokio::fs::remove_dir_all(&temp).await;
     }
@@ -2283,7 +2441,13 @@ mod tests {
         let handle = insert_fake_session(&store, &temp).await;
         attach_fake_provider(&handle).await;
         store
-            .start_turn("s-test", &TurnBody { text: "kept".into(), attachments: None })
+            .start_turn(
+                "s-test",
+                &TurnBody {
+                    text: "kept".into(),
+                    attachments: None,
+                },
+            )
             .await
             .unwrap();
         wait_for_parts(&store, 2).await;
@@ -2294,18 +2458,24 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, "s-test");
         assert_eq!(sessions[0].state, SessionState::Ended);
-        let parts = reloaded.history("s-test", &HistoryQuery::default()).await.unwrap().parts;
+        let parts = reloaded
+            .history("s-test", &HistoryQuery::default())
+            .await
+            .unwrap()
+            .parts;
         assert_eq!(parts.len(), 2);
-        assert_eq!(parts[1].payload, PartKind::AssistantMessage { text: "reply to kept".into() });
+        assert_eq!(
+            parts[1].payload,
+            PartKind::AssistantMessage {
+                text: "reply to kept".into()
+            }
+        );
         let _ = tokio::fs::remove_dir_all(&temp).await;
     }
 
     #[test]
     fn events_long_poll_timeout_is_bounded() {
-        assert_eq!(
-            EVENTS_LONG_POLL_TIMEOUT,
-            std::time::Duration::from_secs(25)
-        );
+        assert_eq!(EVENTS_LONG_POLL_TIMEOUT, std::time::Duration::from_secs(25));
     }
 
     /// Gap item 3: `history` serves a bounded page and reports whether older rows exist, so the
@@ -2319,19 +2489,34 @@ mod tests {
         attach_fake_provider(&handle).await;
         for text in ["one", "two", "three"] {
             store
-                .start_turn("s-test", &TurnBody { text: text.into(), attachments: None })
+                .start_turn(
+                    "s-test",
+                    &TurnBody {
+                        text: text.into(),
+                        attachments: None,
+                    },
+                )
                 .await
                 .unwrap();
         }
         wait_for_parts(&store, 6).await;
 
         let first = store
-            .history("s-test", &HistoryQuery { limit: Some(4), ..Default::default() })
+            .history(
+                "s-test",
+                &HistoryQuery {
+                    limit: Some(4),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         assert_eq!(first.parts.len(), 4, "the newest window");
         assert!(first.truncated);
-        assert!(first.has_older, "the newest page has the session start below it");
+        assert!(
+            first.has_older,
+            "the newest page has the session start below it"
+        );
         let next_before = first.next_before.expect("an older page is addressable");
         // The first page is the newest window, so it ends at the newest part.
         let newest = store
@@ -2347,12 +2532,19 @@ mod tests {
         let older = store
             .history(
                 "s-test",
-                &HistoryQuery { before: Some(next_before), limit: Some(4), ..Default::default() },
+                &HistoryQuery {
+                    before: Some(next_before),
+                    limit: Some(4),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
         assert_eq!(older.parts.len(), 2, "the remainder of the journal");
-        assert!(!older.has_older, "the first part of the session is on this page");
+        assert!(
+            !older.has_older,
+            "the first part of the session is on this page"
+        );
         // The two pages are adjacent and non-overlapping.
         assert!(older.parts.iter().all(|part| part.seq < next_before));
         assert_eq!(older.parts.first().map(|part| part.seq), Some(1));
@@ -2370,7 +2562,13 @@ mod tests {
         attach_fake_provider(&handle).await;
         for text in ["one", "two"] {
             store
-                .start_turn("s-test", &TurnBody { text: text.into(), attachments: None })
+                .start_turn(
+                    "s-test",
+                    &TurnBody {
+                        text: text.into(),
+                        attachments: None,
+                    },
+                )
                 .await
                 .unwrap();
         }
@@ -2386,7 +2584,11 @@ mod tests {
         let highest = *before.last().expect("parts before the rollback");
 
         store.rollback("s-test", 1).await.unwrap();
-        let after = store.history("s-test", &HistoryQuery::default()).await.unwrap().parts;
+        let after = store
+            .history("s-test", &HistoryQuery::default())
+            .await
+            .unwrap()
+            .parts;
         let marker = after.last().expect("the rollback marker is appended");
         assert_eq!(marker.payload, PartKind::Rollback { turns: 1 });
         assert!(
@@ -2406,7 +2608,10 @@ mod tests {
         let store = store_in(&temp);
         let handle = insert_fake_session(&store, &temp).await;
         attach_fake_provider(&handle).await;
-        store.resume("s-test").await.expect("the fake provider resumes");
+        store
+            .resume("s-test")
+            .await
+            .expect("the fake provider resumes");
 
         // A provider without a continuation is a typed conflict, not a silent success: this is what
         // the route maps to 409 and the UI reads to fall back to sending a message.
@@ -2459,7 +2664,10 @@ mod tests {
     fn capabilities_advertise_resume_and_no_file_revert() {
         let capabilities = crate::structured_chat::codex::codex_capabilities();
         assert!(capabilities.resume, "codex has a native continuation");
-        assert!(!capabilities.revert_files, "thread/revert does not revert files");
+        assert!(
+            !capabilities.revert_files,
+            "thread/revert does not revert files"
+        );
         assert!(capabilities.history_paging, "history serves bounded pages");
     }
 
@@ -2618,7 +2826,10 @@ mod tests {
         // client looking for the chat it opened beside that terminal.
         let rows = reloaded.list_sessions().await;
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].terminal_session_id.as_deref(), Some("pty-unordered"));
+        assert_eq!(
+            rows[0].terminal_session_id.as_deref(),
+            Some("pty-unordered")
+        );
         let after_3 = reloaded
             .history(
                 "s-unordered",

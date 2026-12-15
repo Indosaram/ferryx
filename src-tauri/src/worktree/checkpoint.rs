@@ -70,7 +70,9 @@ pub fn create_checkpoint(
         index_run(&index, &root, &["read-tree", "HEAD"])?;
     }
     index_run(&index, &root, &["add", "-A", "--", "."])?;
-    let tree_oid = index_run(&index, &root, &["write-tree"])?.trim().to_string();
+    let tree_oid = index_run(&index, &root, &["write-tree"])?
+        .trim()
+        .to_string();
     if !is_tree_oid(&tree_oid) {
         return Err(WorktreeError::ParseError(
             "git write-tree did not return a tree id".into(),
@@ -251,8 +253,7 @@ pub fn validate_checkpoint_ref(ref_name: &str) -> Result<(), WorktreeError> {
     let invalid = || WorktreeError::InvalidNamespace {
         reason: format!("'{ref_name}' is not a Ferryx checkpoint ref"),
     };
-    if ref_name.is_empty() || ref_name.starts_with('-') || ref_name.chars().any(char::is_control)
-    {
+    if ref_name.is_empty() || ref_name.starts_with('-') || ref_name.chars().any(char::is_control) {
         return Err(invalid());
     }
     let id = ref_name
@@ -551,8 +552,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(untracked, "new file\n");
-        let readme = run_git(&root, &["show", &format!("{}:README.md", checkpoint.commit_oid)])
-            .unwrap();
+        let readme = run_git(
+            &root,
+            &["show", &format!("{}:README.md", checkpoint.commit_oid)],
+        )
+        .unwrap();
         assert_eq!(readme, "# unstaged edit on top\n");
         // The staged-but-not-committed state is still staged.
         let staged = run_git(&root, &["diff", "--cached", "--name-only"]).unwrap();
@@ -577,13 +581,23 @@ mod tests {
         fs::write(root.join("created-after.txt"), "drop me\n").unwrap();
         run_git(&root, &["reflog", "expire", "--expire=now", "--all"]).unwrap();
         run_git(&root, &["gc", "--prune=now", "--quiet"]).unwrap();
-        run_git(&root, &["cat-file", "-e", &format!("{}^{{commit}}", checkpoint.commit_oid)])
-            .unwrap();
+        run_git(
+            &root,
+            &[
+                "cat-file",
+                "-e",
+                &format!("{}^{{commit}}", checkpoint.commit_oid),
+            ],
+        )
+        .unwrap();
 
         let index_before = fs::read(real_index(&root)).unwrap();
         let restored = restore_checkpoint(&root, &checkpoint.ref_name).unwrap();
         assert_eq!(restored.commit_oid, checkpoint.commit_oid);
-        assert_eq!(fs::read_to_string(root.join("README.md")).unwrap(), "# checkpointed\n");
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            "# checkpointed\n"
+        );
         assert_eq!(
             fs::read_to_string(root.join("notes/deep/only-in-checkpoint.txt")).unwrap(),
             "keep me\n"
@@ -601,12 +615,18 @@ mod tests {
         let checkpoint = create_checkpoint(&root, "", 1_765_000_000_002).unwrap();
         assert_eq!(checkpoint.parent_oid, None);
         assert_eq!(checkpoint.label, "checkpoint");
-        let parents = run_git(&root, &["rev-list", "--parents", "-n", "1", &checkpoint.commit_oid])
-            .unwrap();
+        let parents = run_git(
+            &root,
+            &["rev-list", "--parents", "-n", "1", &checkpoint.commit_oid],
+        )
+        .unwrap();
         assert_eq!(parents.trim(), checkpoint.commit_oid);
         fs::write(root.join("first.txt"), "changed\n").unwrap();
         restore_checkpoint(&root, &checkpoint.ref_name).unwrap();
-        assert_eq!(fs::read_to_string(root.join("first.txt")).unwrap(), "draft\n");
+        assert_eq!(
+            fs::read_to_string(root.join("first.txt")).unwrap(),
+            "draft\n"
+        );
     }
 
     #[test]
@@ -649,7 +669,10 @@ mod tests {
         let primary = create_checkpoint(&root, "primary", 10).unwrap();
         let linked = create_checkpoint(&worktree.path, "linked", 20).unwrap();
 
-        assert_eq!(list_checkpoints(&root, Some(&root)).unwrap(), vec![primary.clone()]);
+        assert_eq!(
+            list_checkpoints(&root, Some(&root)).unwrap(),
+            vec![primary.clone()]
+        );
         assert_eq!(
             list_checkpoints(&root, Some(&worktree.path)).unwrap(),
             vec![linked.clone()]
@@ -664,7 +687,9 @@ mod tests {
         assert!(create_checkpoint(&root.join("sub"), "x", 1).is_err());
 
         delete_checkpoint(&root, &linked.ref_name).unwrap();
-        assert!(list_checkpoints(&root, Some(&worktree.path)).unwrap().is_empty());
+        assert!(list_checkpoints(&root, Some(&worktree.path))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -678,7 +703,10 @@ mod tests {
             sanitize_label("Bearer abc.def pin 123456 id 1234567"),
             "Bearer [redacted] pin [redacted] id 1234567"
         );
-        assert_eq!(sanitize_label(&"x".repeat(500)).chars().count(), MAX_LABEL_CHARS);
+        assert_eq!(
+            sanitize_label(&"x".repeat(500)).chars().count(),
+            MAX_LABEL_CHARS
+        );
         assert_eq!(sanitize_label("\u{7}\u{85}"), "checkpoint");
     }
 }

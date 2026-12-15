@@ -44,7 +44,12 @@ const MAX_FRAMES: usize = 64;
 /// Most frames up the owner chain an offset adds.
 const MAX_FRAME_DEPTH: usize = 16;
 
-async fn call_in(tab: &str, session: Option<&str>, method: &str, params: Value) -> Result<Value, BrowserError> {
+async fn call_in(
+    tab: &str,
+    session: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<Value, BrowserError> {
     cef_engine::devtools_in(tab, session, method, params, CALL_TIMEOUT).await
 }
 
@@ -62,7 +67,9 @@ fn require(tab: &str, feature: &str) -> Result<(), BrowserError> {
     if supports(tab, feature) {
         Ok(())
     } else {
-        Err(BrowserError::AutomationUnsupported(AutomationLimit::EngineUpdateRequired))
+        Err(BrowserError::AutomationUnsupported(
+            AutomationLimit::EngineUpdateRequired,
+        ))
     }
 }
 
@@ -111,10 +118,14 @@ pub fn forget(tab: &str) {
 /// A CDP event the engine forwarded for `tab` (see `FORWARDED_CDP_EVENTS`).
 pub fn on_devtools_event(tab: &str, session: Option<&str>, method: &str, params: &Value) {
     let mut tabs = TABS.lock();
-    let Some(state) = tabs.get_mut(tab) else { return };
+    let Some(state) = tabs.get_mut(tab) else {
+        return;
+    };
     match method {
         "Target.attachedToTarget" => {
-            let Some(child) = params.get("sessionId").and_then(Value::as_str) else { return };
+            let Some(child) = params.get("sessionId").and_then(Value::as_str) else {
+                return;
+            };
             let info = &params["targetInfo"];
             // Workers and other targets are not frames.
             if info.get("type").and_then(Value::as_str) != Some("iframe") {
@@ -126,20 +137,32 @@ pub fn on_devtools_event(tab: &str, session: Option<&str>, method: &str, params:
             state.sessions.insert(
                 child.to_string(),
                 ChildSession {
-                    target_id: info.get("targetId").and_then(Value::as_str).unwrap_or_default().to_string(),
-                    url: info.get("url").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    target_id: info
+                        .get("targetId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    url: info
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
                     parent: session.map(str::to_string),
                 },
             );
         }
         "Target.detachedFromTarget" => {
-            let Some(child) = params.get("sessionId").and_then(Value::as_str) else { return };
+            let Some(child) = params.get("sessionId").and_then(Value::as_str) else {
+                return;
+            };
             let mut gone = vec![child.to_string()];
             while let Some(session) = gone.pop() {
                 state.sessions.remove(&session);
                 state.auto_attached.remove(&Some(session.clone()));
                 state.network.enabled.remove(&Some(session.clone()));
-                state.worlds.retain(|_, (world_session, _)| world_session.as_deref() != Some(session.as_str()));
+                state.worlds.retain(|_, (world_session, _)| {
+                    world_session.as_deref() != Some(session.as_str())
+                });
                 gone.extend(
                     state
                         .sessions
@@ -149,7 +172,9 @@ pub fn on_devtools_event(tab: &str, session: Option<&str>, method: &str, params:
                 );
             }
         }
-        "Input.dragIntercepted" => state.drag = Some(params.get("data").cloned().unwrap_or(Value::Null)),
+        "Input.dragIntercepted" => {
+            state.drag = Some(params.get("data").cloned().unwrap_or(Value::Null))
+        }
         method if method.starts_with("Network.") => state.network.record(session, method, params),
         _ => {}
     }
@@ -158,7 +183,13 @@ pub fn on_devtools_event(tab: &str, session: Option<&str>, method: &str, params:
 /// Auto-attaches the out-of-process iframes of `session` (flattened), once per session.
 async fn ensure_auto_attach(tab: &str, session: Option<&str>) -> Result<(), BrowserError> {
     let key = session.map(str::to_string);
-    if TABS.lock().entry(tab.to_string()).or_default().auto_attached.contains(&key) {
+    if TABS
+        .lock()
+        .entry(tab.to_string())
+        .or_default()
+        .auto_attached
+        .contains(&key)
+    {
         return Ok(());
     }
     call_in(
@@ -195,26 +226,52 @@ fn frame_origin(frame: &Value) -> String {
         .map(str::to_string)
         .unwrap_or_else(|| {
             let url = frame.get("url").and_then(Value::as_str).unwrap_or_default();
-            url::Url::parse(url).map(|url| url.origin().ascii_serialization()).unwrap_or_default()
+            url::Url::parse(url)
+                .map(|url| url.origin().ascii_serialization())
+                .unwrap_or_default()
         })
 }
 
-fn collect_tree(node: &Value, session: Option<&str>, owner: Option<&str>, root: bool, out: &mut Vec<FrameInfo>) {
+fn collect_tree(
+    node: &Value,
+    session: Option<&str>,
+    owner: Option<&str>,
+    root: bool,
+    out: &mut Vec<FrameInfo>,
+) {
     if out.len() >= MAX_FRAMES {
         return;
     }
     let frame = &node["frame"];
-    let Some(id) = frame.get("id").and_then(Value::as_str) else { return };
+    let Some(id) = frame.get("id").and_then(Value::as_str) else {
+        return;
+    };
     out.push(FrameInfo {
         id: id.to_string(),
-        parent_id: frame.get("parentId").and_then(Value::as_str).map(str::to_string),
-        url: frame.get("url").and_then(Value::as_str).unwrap_or_default().to_string(),
+        parent_id: frame
+            .get("parentId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        url: frame
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         origin: frame_origin(frame),
         session: session.map(str::to_string),
-        owner_session: if root { owner.map(str::to_string) } else { session.map(str::to_string) },
+        owner_session: if root {
+            owner.map(str::to_string)
+        } else {
+            session.map(str::to_string)
+        },
         session_root: root && session.is_some(),
     });
-    for child in node.get("childFrames").and_then(Value::as_array).into_iter().flatten() {
+    for child in node
+        .get("childFrames")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         collect_tree(child, session, owner, false, out);
     }
 }
@@ -232,7 +289,13 @@ async fn frame_inventory(tab: &str) -> Result<Vec<FrameInfo>, BrowserError> {
         index += 1;
         let owner = session
             .as_ref()
-            .and_then(|session| TABS.lock().get(tab)?.sessions.get(session).map(|child| child.parent.clone()))
+            .and_then(|session| {
+                TABS.lock()
+                    .get(tab)?
+                    .sessions
+                    .get(session)
+                    .map(|child| child.parent.clone())
+            })
             .flatten();
         if session.is_some() {
             // A child session that cannot be walked (it detached meanwhile) is skipped.
@@ -245,7 +308,13 @@ async fn frame_inventory(tab: &str) -> Result<Vec<FrameInfo>, BrowserError> {
             Err(error) if session.is_none() => return Err(error),
             Err(_) => continue,
         };
-        collect_tree(&tree["frameTree"], session.as_deref(), owner.as_deref(), true, &mut frames);
+        collect_tree(
+            &tree["frameTree"],
+            session.as_deref(),
+            owner.as_deref(),
+            true,
+            &mut frames,
+        );
         let children: Vec<String> = TABS
             .lock()
             .get(tab)
@@ -324,9 +393,16 @@ pub struct FrameObservation {
 
 /// Enters each frame of another origin than its parent and observes it in its own isolated
 /// world. `max` bounds the elements added; `text` runs the text-mode observe with that budget.
-pub async fn observe_frames(tab: &str, max: u32, text: Option<u32>) -> Result<FrameObservation, BrowserError> {
+pub async fn observe_frames(
+    tab: &str,
+    max: u32,
+    text: Option<u32>,
+) -> Result<FrameObservation, BrowserError> {
     let inventory = frame_inventory(tab).await?;
-    let origins: HashMap<&str, &str> = inventory.iter().map(|frame| (frame.id.as_str(), frame.origin.as_str())).collect();
+    let origins: HashMap<&str, &str> = inventory
+        .iter()
+        .map(|frame| (frame.id.as_str(), frame.origin.as_str()))
+        .collect();
     let main_id = inventory.first().map(|frame| frame.id.clone());
     let mut out = FrameObservation::default();
     let mut remaining = max;
@@ -335,8 +411,14 @@ pub async fn observe_frames(tab: &str, max: u32, text: Option<u32>) -> Result<Fr
             continue;
         }
         // A frame of its parent's origin was entered by its parent's observe.
-        let parent_origin = frame.parent_id.as_deref().and_then(|parent| origins.get(parent).copied());
-        if !frame.session_root && parent_origin == Some(frame.origin.as_str()) && frame.origin != "null" {
+        let parent_origin = frame
+            .parent_id
+            .as_deref()
+            .and_then(|parent| origins.get(parent).copied());
+        if !frame.session_root
+            && parent_origin == Some(frame.origin.as_str())
+            && frame.origin != "null"
+        {
             continue;
         }
         let key = {
@@ -378,7 +460,10 @@ pub async fn observe_frames(tab: &str, max: u32, text: Option<u32>) -> Result<Fr
             None => observe::observe_script(true),
         };
         let route = route_by_id(tab, &frame.id)?;
-        let observation = match eval_in_frame(tab, &route, &script).await.and_then(|raw| observe::parse_observation(&raw)) {
+        let observation = match eval_in_frame(tab, &route, &script)
+            .await
+            .and_then(|raw| observe::parse_observation(&raw))
+        {
             Ok(observation) => observation,
             Err(error) => {
                 tracing::debug!(%tab, frame = %frame.id, %error, "a cross-origin frame could not be observed");
@@ -400,7 +485,10 @@ pub async fn observe_frames(tab: &str, max: u32, text: Option<u32>) -> Result<Fr
             out.elements.push(element);
         }
         if text.is_some() && !observation.text.is_empty() {
-            out.text.push(format!("[frame {key}]\n{}\n[/frame]", prefix_text_refs(&observation.text, &key)));
+            out.text.push(format!(
+                "[frame {key}]\n{}\n[/frame]",
+                prefix_text_refs(&observation.text, &key)
+            ));
         }
         out.frames.push(entry);
         // Same-origin frames inside it that its observe entered.
@@ -419,11 +507,16 @@ pub async fn observe_frames(tab: &str, max: u32, text: Option<u32>) -> Result<Fr
 /// frame key, so they can be acted on.
 fn prefix_text_refs(text: &str, key: &str) -> String {
     text.lines()
-        .map(|line| match line.strip_prefix('[').and_then(|rest| rest.split_once("] ")) {
-            Some((reference, rest)) if reference.contains('.') => {
-                format!("[{}] {rest}", observe::frame_ref(key, reference))
+        .map(|line| {
+            match line
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once("] "))
+            {
+                Some((reference, rest)) if reference.contains('.') => {
+                    format!("[{}] {rest}", observe::frame_ref(key, reference))
+                }
+                _ => line.to_string(),
             }
-            _ => line.to_string(),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -433,7 +526,9 @@ fn route_by_id(tab: &str, frame_id: &str) -> Result<FrameRoute, BrowserError> {
     TABS.lock()
         .get(tab)
         .and_then(|state| state.routes.get(frame_id).cloned())
-        .ok_or(BrowserError::AutomationUnsupported(AutomationLimit::FrameGone))
+        .ok_or(BrowserError::AutomationUnsupported(
+            AutomationLimit::FrameGone,
+        ))
 }
 
 fn route_by_key(tab: &str, key: &str) -> Result<FrameRoute, BrowserError> {
@@ -445,12 +540,22 @@ fn route_by_key(tab: &str, key: &str) -> Result<FrameRoute, BrowserError> {
         .find(|(_, number)| key_name(**number) == key)
         .map(|(id, _)| id.clone())
         .ok_or_else(|| BrowserError::AutomationTargetNotFound(format!("no frame {key}")))?;
-    state.routes.get(&frame_id).cloned().ok_or(BrowserError::AutomationUnsupported(AutomationLimit::FrameGone))
+    state
+        .routes
+        .get(&frame_id)
+        .cloned()
+        .ok_or(BrowserError::AutomationUnsupported(
+            AutomationLimit::FrameGone,
+        ))
 }
 
 /// The frame's isolated world, made once per document.
 async fn frame_context(tab: &str, route: &FrameRoute) -> Result<i64, BrowserError> {
-    if let Some((_, context)) = TABS.lock().get(tab).and_then(|state| state.worlds.get(&route.frame_id).cloned()) {
+    if let Some((_, context)) = TABS
+        .lock()
+        .get(tab)
+        .and_then(|state| state.worlds.get(&route.frame_id).cloned())
+    {
         return Ok(context);
     }
     let world = call_in(
@@ -470,16 +575,24 @@ async fn frame_context(tab: &str, route: &FrameRoute) -> Result<i64, BrowserErro
     let context = world
         .get("executionContextId")
         .and_then(Value::as_i64)
-        .ok_or_else(|| BrowserError::AutomationFailed("Page.createIsolatedWorld returned no context".into()))?;
+        .ok_or_else(|| {
+            BrowserError::AutomationFailed("Page.createIsolatedWorld returned no context".into())
+        })?;
     if let Some(state) = TABS.lock().get_mut(tab) {
-        state.worlds.insert(route.frame_id.clone(), (route.session.clone(), context));
+        state
+            .worlds
+            .insert(route.frame_id.clone(), (route.session.clone(), context));
     }
     Ok(context)
 }
 
 /// Evaluates an agent script in the frame's isolated world; a world the frame's last
 /// navigation destroyed is replaced once, anything else is returned (an act never runs twice).
-async fn eval_in_frame(tab: &str, route: &FrameRoute, script: &str) -> Result<String, BrowserError> {
+async fn eval_in_frame(
+    tab: &str,
+    route: &FrameRoute,
+    script: &str,
+) -> Result<String, BrowserError> {
     let mut replaced = false;
     loop {
         let context = frame_context(tab, route).await?;
@@ -487,7 +600,9 @@ async fn eval_in_frame(tab: &str, route: &FrameRoute, script: &str) -> Result<St
         params["contextId"] = json!(context);
         match call_in(tab, route.session.as_deref(), "Runtime.evaluate", params).await {
             Ok(result) => return cdp::evaluate_result(&result),
-            Err(BrowserError::AutomationFailed(message)) if !replaced && cdp::is_lost_context(&message) => {
+            Err(BrowserError::AutomationFailed(message))
+                if !replaced && cdp::is_lost_context(&message) =>
+            {
                 if let Some(state) = TABS.lock().get_mut(tab) {
                     state.worlds.remove(&route.frame_id);
                 }
@@ -514,52 +629,88 @@ async fn frame_offset(tab: &str, route: &FrameRoute) -> Result<(f64, f64), Brows
         let node = owner
             .get("backendNodeId")
             .and_then(Value::as_i64)
-            .ok_or_else(|| BrowserError::AutomationFailed("the frame has no owner element".into()))?;
-        let model = call_in(tab, current.owner_session.as_deref(), "DOM.getBoxModel", json!({ "backendNodeId": node })).await?;
+            .ok_or_else(|| {
+                BrowserError::AutomationFailed("the frame has no owner element".into())
+            })?;
+        let model = call_in(
+            tab,
+            current.owner_session.as_deref(),
+            "DOM.getBoxModel",
+            json!({ "backendNodeId": node }),
+        )
+        .await?;
         let content = model.pointer("/model/content").and_then(Value::as_array);
         let (Some(x), Some(y)) = (
-            content.and_then(|quad| quad.first()).and_then(Value::as_f64),
+            content
+                .and_then(|quad| quad.first())
+                .and_then(Value::as_f64),
             content.and_then(|quad| quad.get(1)).and_then(Value::as_f64),
         ) else {
-            return Err(BrowserError::AutomationFailed("the frame's owner element has no box".into()));
+            return Err(BrowserError::AutomationFailed(
+                "the frame's owner element has no box".into(),
+            ));
         };
         offset.0 += x;
         offset.1 += y;
         // Box coordinates are relative to the owner session's root frame; an out-of-process
         // root adds its own offset.
-        let Some(owner_session) = current.owner_session.clone() else { return Ok(offset) };
+        let Some(owner_session) = current.owner_session.clone() else {
+            return Ok(offset);
+        };
         let root_id = TABS
             .lock()
             .get(tab)
-            .and_then(|state| state.sessions.get(&owner_session).map(|child| child.target_id.clone()))
-            .ok_or(BrowserError::AutomationUnsupported(AutomationLimit::FrameGone))?;
+            .and_then(|state| {
+                state
+                    .sessions
+                    .get(&owner_session)
+                    .map(|child| child.target_id.clone())
+            })
+            .ok_or(BrowserError::AutomationUnsupported(
+                AutomationLimit::FrameGone,
+            ))?;
         current = route_by_id(tab, &root_id)?;
     }
-    Err(BrowserError::AutomationFailed("frames nest too deep".into()))
+    Err(BrowserError::AutomationFailed(
+        "frames nest too deep".into(),
+    ))
 }
 
 /// The frame a frame-qualified ref names, checked against the frame origin's own grant.
 fn frame_for_act(tab: &str, key: &str, scope: GrantScope) -> Result<FrameRoute, BrowserError> {
     let route = route_by_key(tab, key)?;
     if !frame_origin_granted(&grant_url(&route.origin, &route.url), scope) {
-        return Err(BrowserError::AutomationUnsupported(AutomationLimit::FrameGrantRequired));
+        return Err(BrowserError::AutomationUnsupported(
+            AutomationLimit::FrameGrantRequired,
+        ));
     }
     Ok(route)
 }
 
 /// The page viewport point a trusted click on `reference` lands on (`None` when its element
 /// has no box or something covers it), for a main-frame or frame-qualified ref.
-pub async fn point_for_ref(tab: &str, reference: &str, expect: &str) -> Result<Option<(f64, f64)>, BrowserError> {
+pub async fn point_for_ref(
+    tab: &str,
+    reference: &str,
+    expect: &str,
+) -> Result<Option<(f64, f64)>, BrowserError> {
     match observe::split_frame_ref(reference) {
         (Some(key), inner) => {
             let route = frame_for_act(tab, key, GrantScope::Interact)?;
-            let raw = eval_in_frame(tab, &route, &observe::point_script(inner, expect, true)).await?;
-            let Some((x, y)) = observe::parse_point(&raw)? else { return Ok(None) };
+            let raw =
+                eval_in_frame(tab, &route, &observe::point_script(inner, expect, true)).await?;
+            let Some((x, y)) = observe::parse_point(&raw)? else {
+                return Ok(None);
+            };
             let (dx, dy) = frame_offset(tab, &route).await?;
             Ok(Some((x + dx, y + dy)))
         }
         (None, _) => {
-            let raw = super::cef_backend::eval_isolated(tab, &observe::point_script(reference, expect, true)).await?;
+            let raw = super::cef_backend::eval_isolated(
+                tab,
+                &observe::point_script(reference, expect, true),
+            )
+            .await?;
             observe::parse_point(&raw)
         }
     }
@@ -595,9 +746,18 @@ pub async fn act_in_frame(
     }
     if let BrowserAutomationAction::Type { text, .. } = action {
         recheck_act(tab)?;
-        observe::parse_act(&eval_in_frame(tab, &route, &observe::credential_check_script(inner, expect)).await?)?;
+        observe::parse_act(
+            &eval_in_frame(
+                tab,
+                &route,
+                &observe::credential_check_script(inner, expect),
+            )
+            .await?,
+        )?;
         recheck_act(tab)?;
-        observe::parse_act(&eval_in_frame(tab, &route, &observe::focus_bind_script(inner, expect)).await?)?;
+        observe::parse_act(
+            &eval_in_frame(tab, &route, &observe::focus_bind_script(inner, expect)).await?,
+        )?;
         recheck_act(tab)?;
         call_in(tab, None, "Input.insertText", json!({ "text": text })).await?;
         return Ok(());
@@ -662,13 +822,18 @@ impl NetworkLog {
     }
 
     fn record(&mut self, session: Option<&str>, method: &str, params: &Value) {
-        let Some(id) = params.get("requestId").and_then(Value::as_str) else { return };
+        let Some(id) = params.get("requestId").and_then(Value::as_str) else {
+            return;
+        };
         match method {
             "Network.requestWillBeSent" => {
                 // A redirect reuses the id: the hop it ends is completed with its response.
                 if let Some(redirect) = params.get("redirectResponse") {
                     if let Some(previous) = self.find(session, id) {
-                        previous.status = redirect.get("status").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok());
+                        previous.status = redirect
+                            .get("status")
+                            .and_then(Value::as_u64)
+                            .and_then(|s| u16::try_from(s).ok());
                         previous.response_headers = headers(&redirect["headers"]);
                         previous.finished = true;
                     }
@@ -681,10 +846,24 @@ impl NetworkLog {
                 self.records.push_back(RequestRecord {
                     session: session.map(str::to_string),
                     id: id.to_string(),
-                    url: request.get("url").and_then(Value::as_str).unwrap_or_default().to_string(),
-                    method: request.get("method").and_then(Value::as_str).unwrap_or("GET").to_string(),
-                    resource_type: params.get("type").and_then(Value::as_str).map(str::to_string),
-                    wall_ms: params.get("wallTime").and_then(Value::as_f64).map(|seconds| seconds * 1000.0),
+                    url: request
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    method: request
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("GET")
+                        .to_string(),
+                    resource_type: params
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    wall_ms: params
+                        .get("wallTime")
+                        .and_then(Value::as_f64)
+                        .map(|seconds| seconds * 1000.0),
                     started: params.get("timestamp").and_then(Value::as_f64),
                     request_headers: headers(&request["headers"]),
                     ..RequestRecord::default()
@@ -693,8 +872,14 @@ impl NetworkLog {
             "Network.responseReceived" => {
                 if let Some(record) = self.find(session, id) {
                     let response = &params["response"];
-                    record.status = response.get("status").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok());
-                    record.mime_type = response.get("mimeType").and_then(Value::as_str).map(str::to_string);
+                    record.status = response
+                        .get("status")
+                        .and_then(Value::as_u64)
+                        .and_then(|s| u16::try_from(s).ok());
+                    record.mime_type = response
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
                     record.response_headers = headers(&response["headers"]);
                     if let Some(kind) = params.get("type").and_then(Value::as_str) {
                         record.resource_type = Some(kind.to_string());
@@ -704,14 +889,30 @@ impl NetworkLog {
             "Network.loadingFinished" | "Network.loadingFailed" => {
                 if let Some(record) = self.find(session, id) {
                     record.finished = true;
-                    if let (Some(start), Some(end)) = (record.started, params.get("timestamp").and_then(Value::as_f64)) {
+                    if let (Some(start), Some(end)) = (
+                        record.started,
+                        params.get("timestamp").and_then(Value::as_f64),
+                    ) {
                         record.duration_ms = Some(((end - start) * 1000.0).max(0.0));
                     }
-                    record.encoded_bytes = params.get("encodedDataLength").and_then(Value::as_f64).map(|bytes| bytes as u64);
+                    record.encoded_bytes = params
+                        .get("encodedDataLength")
+                        .and_then(Value::as_f64)
+                        .map(|bytes| bytes as u64);
                     if method == "Network.loadingFailed" {
-                        let error = params.get("errorText").and_then(Value::as_str).unwrap_or("failed");
-                        let canceled = params.get("canceled").and_then(Value::as_bool).unwrap_or(false);
-                        record.failed = Some(if canceled { "canceled".to_string() } else { error.to_string() });
+                        let error = params
+                            .get("errorText")
+                            .and_then(Value::as_str)
+                            .unwrap_or("failed");
+                        let canceled = params
+                            .get("canceled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        record.failed = Some(if canceled {
+                            "canceled".to_string()
+                        } else {
+                            error.to_string()
+                        });
                     }
                 }
             }
@@ -777,7 +978,10 @@ async fn ensure_network(tab: &str) -> Result<bool, BrowserError> {
     }
     let mut started_now = false;
     for session in sessions {
-        let enabled = TABS.lock().get(tab).is_some_and(|state| state.network.enabled.contains(&session));
+        let enabled = TABS
+            .lock()
+            .get(tab)
+            .is_some_and(|state| state.network.enabled.contains(&session));
         if enabled {
             continue;
         }
@@ -799,24 +1003,36 @@ async fn ensure_network(tab: &str) -> Result<bool, BrowserError> {
 /// The origin of the child session a request came from, for its grant check.
 fn session_grant_url(state: &TabState, session: &str) -> Option<String> {
     let child = state.sessions.get(session)?;
-    let origin = url::Url::parse(&child.url).ok()?.origin().ascii_serialization();
+    let origin = url::Url::parse(&child.url)
+        .ok()?
+        .origin()
+        .ascii_serialization();
     Some(grant_url(&origin, &child.url))
 }
 
 /// The most recent requests (`limit`, at most [`NETWORK_CAPACITY`]), oldest first. Recording
 /// starts with the first call on a tab; `clear` empties the log after reading it.
-pub async fn network_list(tab: &str, limit: Option<usize>, clear: bool) -> Result<NetworkListing, BrowserError> {
+pub async fn network_list(
+    tab: &str,
+    limit: Option<usize>,
+    clear: bool,
+) -> Result<NetworkListing, BrowserError> {
     let started_now = ensure_network(tab).await?;
-    let limit = limit.unwrap_or(DEFAULT_NETWORK_LIST).clamp(1, NETWORK_CAPACITY);
+    let limit = limit
+        .unwrap_or(DEFAULT_NETWORK_LIST)
+        .clamp(1, NETWORK_CAPACITY);
     let mut tabs = TABS.lock();
-    let state = tabs.get_mut(tab).ok_or_else(|| BrowserError::NotFound(tab.to_string()))?;
+    let state = tabs
+        .get_mut(tab)
+        .ok_or_else(|| BrowserError::NotFound(tab.to_string()))?;
     let mut withheld = 0;
     let mut granted: HashMap<String, bool> = HashMap::new();
     let mut entries = Vec::new();
     for record in state.network.records.iter() {
         if let Some(session) = record.session.as_deref() {
             let allowed = *granted.entry(session.to_string()).or_insert_with(|| {
-                session_grant_url(state, session).is_some_and(|url| frame_origin_granted(&url, GrantScope::Read))
+                session_grant_url(state, session)
+                    .is_some_and(|url| frame_origin_granted(&url, GrantScope::Read))
             });
             if !allowed {
                 withheld += 1;
@@ -847,7 +1063,12 @@ pub async fn network_list(tab: &str, limit: Option<usize>, clear: bool) -> Resul
         state.network.records.clear();
         state.network.dropped = 0;
     }
-    Ok(NetworkListing { entries, dropped, withheld, started_now })
+    Ok(NetworkListing {
+        entries,
+        dropped,
+        withheld,
+        started_now,
+    })
 }
 
 /// A response body `network body` returns, cut at the byte cap.
@@ -868,12 +1089,20 @@ pub struct NetworkBody {
 /// The body of a logged response, at most `max_bytes` (default [`DEFAULT_BODY_BYTES`], at most
 /// [`MAX_BODY_BYTES`]). A text body is redacted like observed text. A request of a frame in
 /// another process needs an eval grant on that frame's origin too.
-pub async fn network_body(tab: &str, request_id: &str, max_bytes: Option<usize>) -> Result<NetworkBody, BrowserError> {
+pub async fn network_body(
+    tab: &str,
+    request_id: &str,
+    max_bytes: Option<usize>,
+) -> Result<NetworkBody, BrowserError> {
     require(tab, FEATURE_CDP_EVENTS)?;
-    let max = max_bytes.unwrap_or(DEFAULT_BODY_BYTES).clamp(1, MAX_BODY_BYTES);
+    let max = max_bytes
+        .unwrap_or(DEFAULT_BODY_BYTES)
+        .clamp(1, MAX_BODY_BYTES);
     let (session, mime_type) = {
         let tabs = TABS.lock();
-        let state = tabs.get(tab).ok_or_else(|| BrowserError::AutomationTargetNotFound(request_id.to_string()))?;
+        let state = tabs
+            .get(tab)
+            .ok_or_else(|| BrowserError::AutomationTargetNotFound(request_id.to_string()))?;
         let record = state
             .network
             .records
@@ -882,16 +1111,31 @@ pub async fn network_body(tab: &str, request_id: &str, max_bytes: Option<usize>)
             .find(|record| record.id == request_id)
             .ok_or_else(|| BrowserError::AutomationTargetNotFound(request_id.to_string()))?;
         if let Some(session) = record.session.as_deref() {
-            let granted = session_grant_url(state, session).is_some_and(|url| frame_origin_granted(&url, GrantScope::Eval));
+            let granted = session_grant_url(state, session)
+                .is_some_and(|url| frame_origin_granted(&url, GrantScope::Eval));
             if !granted {
-                return Err(BrowserError::AutomationUnsupported(AutomationLimit::FrameGrantRequired));
+                return Err(BrowserError::AutomationUnsupported(
+                    AutomationLimit::FrameGrantRequired,
+                ));
             }
         }
         (record.session.clone(), record.mime_type.clone())
     };
-    let result = call_in(tab, session.as_deref(), "Network.getResponseBody", json!({ "requestId": request_id })).await?;
-    let body = result.get("body").and_then(Value::as_str).unwrap_or_default();
-    let base64 = result.get("base64Encoded").and_then(Value::as_bool).unwrap_or(false);
+    let result = call_in(
+        tab,
+        session.as_deref(),
+        "Network.getResponseBody",
+        json!({ "requestId": request_id }),
+    )
+    .await?;
+    let body = result
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let base64 = result
+        .get("base64Encoded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if base64 {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(body)
@@ -935,13 +1179,19 @@ async fn resolve_end(tab: &str, end: &DragEnd) -> Result<(f64, f64), BrowserErro
     match end {
         DragEnd::Point { x, y } => {
             if !x.is_finite() || !y.is_finite() || *x < 0.0 || *y < 0.0 {
-                return Err(BrowserError::AutomationFailed("drag points must be finite and non-negative".into()));
+                return Err(BrowserError::AutomationFailed(
+                    "drag points must be finite and non-negative".into(),
+                ));
             }
             Ok((*x, *y))
         }
-        DragEnd::Element { reference, expect } => point_for_ref(tab, reference, expect)
-            .await?
-            .ok_or_else(|| BrowserError::AutomationFailed(format!("{reference} has no visible point to drag to or from"))),
+        DragEnd::Element { reference, expect } => {
+            point_for_ref(tab, reference, expect).await?.ok_or_else(|| {
+                BrowserError::AutomationFailed(format!(
+                    "{reference} has no visible point to drag to or from"
+                ))
+            })
+        }
     }
 }
 
@@ -966,20 +1216,42 @@ pub async fn drag(tab: &str, from: &DragEnd, to: &DragEnd) -> Result<bool, Brows
     let start = resolve_end(tab, from).await?;
     TABS.lock().entry(tab.to_string()).or_default().drag = None;
     recheck_act(tab)?;
-    call_in(tab, None, "Input.setInterceptDrags", json!({ "enabled": true })).await?;
+    call_in(
+        tab,
+        None,
+        "Input.setInterceptDrags",
+        json!({ "enabled": true }),
+    )
+    .await?;
     let outcome = drag_input(tab, start, end).await;
     // Interception goes off whatever happened, so the person's own drags work again.
-    let restored = call_in(tab, None, "Input.setInterceptDrags", json!({ "enabled": false })).await;
+    let restored = call_in(
+        tab,
+        None,
+        "Input.setInterceptDrags",
+        json!({ "enabled": false }),
+    )
+    .await;
     let html5 = outcome?;
     restored?;
     Ok(html5)
 }
 
 async fn drag_input(tab: &str, start: (f64, f64), end: (f64, f64)) -> Result<bool, BrowserError> {
-    let mut events = vec![mouse("mouseMoved", start, 0), mouse("mousePressed", start, 1)];
+    let mut events = vec![
+        mouse("mouseMoved", start, 0),
+        mouse("mousePressed", start, 1),
+    ];
     for step in 1..=DRAG_STEPS {
         let t = f64::from(step) / f64::from(DRAG_STEPS);
-        events.push(mouse("mouseMoved", (start.0 + (end.0 - start.0) * t, start.1 + (end.1 - start.1) * t), 1));
+        events.push(mouse(
+            "mouseMoved",
+            (
+                start.0 + (end.0 - start.0) * t,
+                start.1 + (end.1 - start.1) * t,
+            ),
+            1,
+        ));
     }
     for event in events {
         recheck_act(tab)?;
@@ -1007,7 +1279,13 @@ async fn drag_input(tab: &str, start: (f64, f64), end: (f64, f64)) -> Result<boo
         }
     }
     recheck_act(tab)?;
-    call_in(tab, None, "Input.dispatchMouseEvent", mouse("mouseReleased", end, 0)).await?;
+    call_in(
+        tab,
+        None,
+        "Input.dispatchMouseEvent",
+        mouse("mouseReleased", end, 0),
+    )
+    .await?;
     Ok(html5)
 }
 
@@ -1028,7 +1306,9 @@ pub fn validate_viewport(viewport: &ViewportOverride) -> Result<(), BrowserError
     }
     if let Some(scale) = viewport.device_scale_factor {
         if !(scale.is_finite() && scale > 0.0 && scale <= 10.0) {
-            return Err(BrowserError::AutomationFailed("device scale factor must be above 0 and at most 10".into()));
+            return Err(BrowserError::AutomationFailed(
+                "device scale factor must be above 0 and at most 10".into(),
+            ));
         }
     }
     if let Some(agent) = &viewport.user_agent {
@@ -1069,8 +1349,17 @@ pub async fn viewport_set(tab: &str, viewport: &ViewportOverride) -> Result<(), 
     .await?;
     if let Some(agent) = &viewport.user_agent {
         recheck_act(tab)?;
-        call_in(tab, None, "Emulation.setUserAgentOverride", json!({ "userAgent": agent })).await?;
-        TABS.lock().entry(tab.to_string()).or_default().user_agent_overridden = true;
+        call_in(
+            tab,
+            None,
+            "Emulation.setUserAgentOverride",
+            json!({ "userAgent": agent }),
+        )
+        .await?;
+        TABS.lock()
+            .entry(tab.to_string())
+            .or_default()
+            .user_agent_overridden = true;
     }
     Ok(())
 }
@@ -1081,11 +1370,26 @@ pub async fn viewport_reset(tab: &str) -> Result<(), BrowserError> {
     recheck_act(tab)?;
     call_in(tab, None, "Emulation.clearDeviceMetricsOverride", json!({})).await?;
     recheck_act(tab)?;
-    call_in(tab, None, "Emulation.setTouchEmulationEnabled", json!({ "enabled": false })).await?;
-    let overridden = TABS.lock().get(tab).is_some_and(|state| state.user_agent_overridden);
+    call_in(
+        tab,
+        None,
+        "Emulation.setTouchEmulationEnabled",
+        json!({ "enabled": false }),
+    )
+    .await?;
+    let overridden = TABS
+        .lock()
+        .get(tab)
+        .is_some_and(|state| state.user_agent_overridden);
     if overridden {
         recheck_act(tab)?;
-        call_in(tab, None, "Emulation.setUserAgentOverride", json!({ "userAgent": "" })).await?;
+        call_in(
+            tab,
+            None,
+            "Emulation.setUserAgentOverride",
+            json!({ "userAgent": "" }),
+        )
+        .await?;
         if let Some(state) = TABS.lock().get_mut(tab) {
             state.user_agent_overridden = false;
         }

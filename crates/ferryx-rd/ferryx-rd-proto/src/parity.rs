@@ -700,7 +700,10 @@ mod tests {
         assert_eq!(ControlMessage::decode(&encoded).unwrap(), message);
         // Header + at least 1 payload byte required.
         for len in 0..=13 {
-            assert!(ControlMessage::decode(&encoded[..len]).is_err(), "prefix {len}");
+            assert!(
+                ControlMessage::decode(&encoded[..len]).is_err(),
+                "prefix {len}"
+            );
         }
         assert!(ClipboardTextChunk {
             transfer_id: 1,
@@ -726,8 +729,9 @@ mod tests {
             .supported_by(Capabilities::all(), Capabilities::all()));
         assert!(!ControlMessageType::ClipboardTextChunk
             .supported_by(Capabilities::all(), Capabilities::CLIPBOARD_SYNC));
-        assert!(ControlMessageType::UnicodeText
-            .supported_by(Capabilities::all(), Capabilities::all()));
+        assert!(
+            ControlMessageType::UnicodeText.supported_by(Capabilities::all(), Capabilities::all())
+        );
         assert!(!ControlMessageType::UnicodeText
             .supported_by(Capabilities::all(), Capabilities::empty()));
 

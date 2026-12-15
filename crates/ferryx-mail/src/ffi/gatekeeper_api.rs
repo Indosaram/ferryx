@@ -71,7 +71,10 @@ pub fn is_gatekeeper_enabled(conn: &rusqlite::Connection) -> bool {
         .ok()
         .flatten();
     matches!(
-        value.as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        value
+            .as_deref()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
         Some("true") | Some("1")
     )
 }
@@ -347,7 +350,9 @@ pub fn approve_sender(
 ) -> Result<ScreenedSender> {
     let normalized = normalize_sender_email(sender_email);
     if normalized.is_empty() {
-        return Err(MailFfiError::InvalidRequest("sender_email is required".into()));
+        return Err(MailFfiError::InvalidRequest(
+            "sender_email is required".into(),
+        ));
     }
     let sender = ctx.with_db(|conn| {
         conn.execute(
@@ -379,7 +384,9 @@ pub fn block_sender(
 ) -> Result<usize> {
     let normalized = normalize_sender_email(sender_email);
     if normalized.is_empty() {
-        return Err(MailFfiError::InvalidRequest("sender_email is required".into()));
+        return Err(MailFfiError::InvalidRequest(
+            "sender_email is required".into(),
+        ));
     }
     let moved_count = ctx.with_db(|conn| {
         conn.execute(
@@ -455,7 +462,9 @@ pub fn block_sender(
 pub fn unblock_sender(ctx: &AppCtx, account_id: &str, sender_email: &str) -> Result<()> {
     let normalized = normalize_sender_email(sender_email);
     if normalized.is_empty() {
-        return Err(MailFfiError::InvalidRequest("sender_email is required".into()));
+        return Err(MailFfiError::InvalidRequest(
+            "sender_email is required".into(),
+        ));
     }
     ctx.with_db(|conn| {
         conn.execute(
@@ -498,22 +507,58 @@ mod tests {
 
         // Self address auto-approved
         assert_eq!(
-            screen_incoming_sender(&conn, "acc1", "user@example.com", None, None, "e-self", false).unwrap(),
+            screen_incoming_sender(
+                &conn,
+                "acc1",
+                "user@example.com",
+                None,
+                None,
+                "e-self",
+                false
+            )
+            .unwrap(),
             ScreeningOutcome::Approved
         );
         // Contact auto-approved
         assert_eq!(
-            screen_incoming_sender(&conn, "acc1", "Friend <friend@example.com>", Some("Friend"), None, "e-ct", false).unwrap(),
+            screen_incoming_sender(
+                &conn,
+                "acc1",
+                "Friend <friend@example.com>",
+                Some("Friend"),
+                None,
+                "e-ct",
+                false
+            )
+            .unwrap(),
             ScreeningOutcome::Approved
         );
         // Reply to Sent message auto-approved
         assert_eq!(
-            screen_incoming_sender(&conn, "acc1", "replier@example.com", None, Some("<my-out@example.com>"), "e-rep", false).unwrap(),
+            screen_incoming_sender(
+                &conn,
+                "acc1",
+                "replier@example.com",
+                None,
+                Some("<my-out@example.com>"),
+                "e-rep",
+                false
+            )
+            .unwrap(),
             ScreeningOutcome::Approved
         );
         // Baseline rebuild auto-approved
         assert_eq!(
-            screen_incoming_sender(&conn, "acc1", "historical@example.com", None, None, "e-hist", true).unwrap(),
+            screen_incoming_sender(
+                &conn,
+                "acc1",
+                "historical@example.com",
+                None,
+                None,
+                "e-hist",
+                true
+            )
+            .unwrap(),
             ScreeningOutcome::Approved
         );
     }
@@ -543,7 +588,9 @@ mod tests {
             assert_eq!(outcome, ScreeningOutcome::Pending);
 
             // Hidden from inbox while pending
-            let inbox = ferryx_mail_core::services::email::list_emails(&conn, "acc1", "fold1", 50, 0).unwrap();
+            let inbox =
+                ferryx_mail_core::services::email::list_emails(&conn, "acc1", "fold1", 50, 0)
+                    .unwrap();
             assert!(
                 !inbox.iter().any(|e| e.id == "e-stranger"),
                 "pending sender must be filtered out of inbox"
@@ -557,10 +604,13 @@ mod tests {
 
         // Approving reveals message in Inbox
         approve_sender(&ctx, "acc1", "stranger@cold.test").unwrap();
-        assert!(list_gatekeeper_pending(&ctx, Some("acc1")).unwrap().is_empty());
+        assert!(list_gatekeeper_pending(&ctx, Some("acc1"))
+            .unwrap()
+            .is_empty());
 
         let conn = ctx.pool.get().unwrap();
-        let inbox = ferryx_mail_core::services::email::list_emails(&conn, "acc1", "fold1", 50, 0).unwrap();
+        let inbox =
+            ferryx_mail_core::services::email::list_emails(&conn, "acc1", "fold1", 50, 0).unwrap();
         assert!(inbox.iter().any(|e| e.id == "e-stranger"));
     }
 
@@ -587,13 +637,18 @@ mod tests {
 
         let conn = ctx.pool.get().unwrap();
         let folder_id: String = conn
-            .query_row("SELECT folder_id FROM emails WHERE id = 'e-bad'", [], |row| row.get(0))
+            .query_row(
+                "SELECT folder_id FROM emails WHERE id = 'e-bad'",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(folder_id, "spam1");
 
         // Future arrivals remain blocked
         assert_eq!(
-            screen_incoming_sender(&conn, "acc1", "bad@spam.test", None, None, "e-bad-2", false).unwrap(),
+            screen_incoming_sender(&conn, "acc1", "bad@spam.test", None, None, "e-bad-2", false)
+                .unwrap(),
             ScreeningOutcome::Blocked
         );
 
@@ -602,7 +657,8 @@ mod tests {
         unblock_sender(&ctx, "acc1", "bad@spam.test").unwrap();
         let conn = ctx.pool.get().unwrap();
         assert_eq!(
-            screen_incoming_sender(&conn, "acc1", "bad@spam.test", None, None, "e-bad-3", false).unwrap(),
+            screen_incoming_sender(&conn, "acc1", "bad@spam.test", None, None, "e-bad-3", false)
+                .unwrap(),
             ScreeningOutcome::Approved
         );
     }
@@ -620,14 +676,16 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                screen_incoming_sender(&conn, "acc1", "p@x.test", None, None, "e-pend", false).unwrap(),
+                screen_incoming_sender(&conn, "acc1", "p@x.test", None, None, "e-pend", false)
+                    .unwrap(),
                 ScreeningOutcome::Pending
             );
         }
 
         set_gatekeeper_enabled(&ctx, false).unwrap();
         let conn = ctx.pool.get().unwrap();
-        let inbox = ferryx_mail_core::services::email::list_emails(&conn, "acc1", "fold1", 50, 0).unwrap();
+        let inbox =
+            ferryx_mail_core::services::email::list_emails(&conn, "acc1", "fold1", 50, 0).unwrap();
         assert!(inbox.iter().any(|e| e.id == "e-pend"));
     }
 }

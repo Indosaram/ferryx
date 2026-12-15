@@ -127,7 +127,11 @@ impl CdpBridgeLifecycle {
     /// the tracked main-frame ferryx-bridge execution context at the time of the event; a
     /// downgrade disarms the broker there first. Events that do not fit the current stage are
     /// ignored, except a late broker registration after a downgrade, which is removed at once.
-    pub fn on(&mut self, event: CdpBridgeEvent, main_context: Option<i64>) -> Vec<CdpBridgeCommand> {
+    pub fn on(
+        &mut self,
+        event: CdpBridgeEvent,
+        main_context: Option<i64>,
+    ) -> Vec<CdpBridgeCommand> {
         use CdpBridgeCommand as C;
         use CdpBridgeStage as S;
         match (self.stage, event) {
@@ -201,7 +205,10 @@ mod tests {
         assert_eq!(life.on(E::SetupSucceeded, None), vec![C::RunLeakProbe]);
         assert_eq!(life.on(E::ProbePassed, None), vec![C::RegisterBroker]);
         assert!(!life.is_isolated());
-        assert_eq!(life.on(E::BrokerRegistered("7".into()), None), vec![C::BecomeIsolated]);
+        assert_eq!(
+            life.on(E::BrokerRegistered("7".into()), None),
+            vec![C::BecomeIsolated]
+        );
         assert!(life.is_isolated());
         assert_eq!(life.broker_script_id(), Some("7"));
     }
@@ -209,7 +216,10 @@ mod tests {
     #[test]
     fn no_broker_when_the_setup_chain_fails() {
         let mut life = CdpBridgeLifecycle::default();
-        assert_eq!(life.on(E::Failed, None), vec![C::RemoveBinding, C::MarkUnavailable]);
+        assert_eq!(
+            life.on(E::Failed, None),
+            vec![C::RemoveBinding, C::MarkUnavailable]
+        );
         assert!(life.is_downgraded());
         assert_eq!(life.on(E::SetupSucceeded, None), vec![]);
         assert_eq!(life.on(E::ProbePassed, None), vec![]);
@@ -234,7 +244,11 @@ mod tests {
         life.on(E::BrokerRegistered("42".into()), None);
         assert_eq!(
             life.on(E::Failed, None),
-            vec![C::RemoveBinding, C::RemoveBroker("42".into()), C::MarkUnavailable]
+            vec![
+                C::RemoveBinding,
+                C::RemoveBroker("42".into()),
+                C::MarkUnavailable
+            ]
         );
         assert!(life.is_downgraded());
         assert_eq!(life.on(E::Failed, None), vec![]);
@@ -246,13 +260,19 @@ mod tests {
         life.on(E::SetupSucceeded, None);
         life.on(E::ProbePassed, None);
         life.on(E::Failed, None);
-        assert_eq!(life.on(E::BrokerRegistered("9".into()), None), vec![C::RemoveBroker("9".into())]);
+        assert_eq!(
+            life.on(E::BrokerRegistered("9".into()), None),
+            vec![C::RemoveBroker("9".into())]
+        );
         assert!(!life.is_isolated());
     }
 
     #[test]
     fn script_identifier_parses() {
-        assert_eq!(parse_script_identifier(r#"{"identifier":"3"}"#).as_deref(), Some("3"));
+        assert_eq!(
+            parse_script_identifier(r#"{"identifier":"3"}"#).as_deref(),
+            Some("3")
+        );
         assert_eq!(parse_script_identifier(r#"{"identifier":""}"#), None);
         assert_eq!(parse_script_identifier("{}"), None);
         assert_eq!(parse_script_identifier("nope"), None);
@@ -280,8 +300,14 @@ mod tests {
                 C::MarkUnavailable,
             ]
         );
-        let disarm = commands.iter().position(|c| *c == C::DisarmBroker(17)).unwrap();
-        let unavailable = commands.iter().position(|c| *c == C::MarkUnavailable).unwrap();
+        let disarm = commands
+            .iter()
+            .position(|c| *c == C::DisarmBroker(17))
+            .unwrap();
+        let unavailable = commands
+            .iter()
+            .position(|c| *c == C::MarkUnavailable)
+            .unwrap();
         assert!(disarm < unavailable);
         assert!(life.is_downgraded());
     }
@@ -301,11 +327,18 @@ mod tests {
     fn disarm_is_skipped_before_any_broker_was_registered_or_without_a_tracked_world() {
         let mut probing = CdpBridgeLifecycle::default();
         probing.on(E::SetupSucceeded, None);
-        assert_eq!(probing.on(E::Failed, Some(5)), vec![C::RemoveBinding, C::MarkUnavailable]);
+        assert_eq!(
+            probing.on(E::Failed, Some(5)),
+            vec![C::RemoveBinding, C::MarkUnavailable]
+        );
         let mut life = isolated("42");
         assert_eq!(
             life.on(E::Failed, None),
-            vec![C::RemoveBinding, C::RemoveBroker("42".into()), C::MarkUnavailable]
+            vec![
+                C::RemoveBinding,
+                C::RemoveBroker("42".into()),
+                C::MarkUnavailable
+            ]
         );
     }
 
@@ -321,13 +354,19 @@ mod tests {
     #[test]
     fn disarm_reprobe_error_alone_keeps_an_isolated_tab_and_retries_once() {
         let mut life = isolated("42");
-        assert_eq!(life.on(E::MainWorldCreated, Some(17)), vec![C::RunLeakProbe]);
+        assert_eq!(
+            life.on(E::MainWorldCreated, Some(17)),
+            vec![C::RunLeakProbe]
+        );
         assert_eq!(life.on(E::ProbeErrored, Some(17)), vec![C::RunLeakProbe]);
         assert!(life.is_isolated());
         assert_eq!(life.on(E::ProbePassed, Some(17)), vec![]);
         assert!(life.is_isolated());
         // A later document gets its own retry budget.
-        assert_eq!(life.on(E::MainWorldCreated, Some(18)), vec![C::RunLeakProbe]);
+        assert_eq!(
+            life.on(E::MainWorldCreated, Some(18)),
+            vec![C::RunLeakProbe]
+        );
         assert_eq!(life.on(E::ProbeErrored, Some(18)), vec![C::RunLeakProbe]);
         assert!(life.is_isolated());
     }
@@ -351,13 +390,25 @@ mod tests {
 
     #[test]
     fn disarm_probe_outcome_counts_only_a_typeof_string_as_a_verdict() {
-        assert_eq!(leak_probe_outcome(Some("\"undefined\"")), ProbeOutcome::Passed);
-        assert_eq!(leak_probe_outcome(Some(" \"undefined\"\n")), ProbeOutcome::Passed);
-        assert_eq!(leak_probe_outcome(Some("\"function\"")), ProbeOutcome::Leaked);
+        assert_eq!(
+            leak_probe_outcome(Some("\"undefined\"")),
+            ProbeOutcome::Passed
+        );
+        assert_eq!(
+            leak_probe_outcome(Some(" \"undefined\"\n")),
+            ProbeOutcome::Passed
+        );
+        assert_eq!(
+            leak_probe_outcome(Some("\"function\"")),
+            ProbeOutcome::Leaked
+        );
         assert_eq!(leak_probe_outcome(Some("\"object\"")), ProbeOutcome::Leaked);
         assert_eq!(leak_probe_outcome(None), ProbeOutcome::Inconclusive);
         assert_eq!(leak_probe_outcome(Some("null")), ProbeOutcome::Inconclusive);
-        assert_eq!(leak_probe_outcome(Some("undefined")), ProbeOutcome::Inconclusive);
+        assert_eq!(
+            leak_probe_outcome(Some("undefined")),
+            ProbeOutcome::Inconclusive
+        );
         assert_eq!(leak_probe_outcome(Some("")), ProbeOutcome::Inconclusive);
     }
 }

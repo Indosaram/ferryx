@@ -309,7 +309,9 @@ mod tests {
     #[test]
     fn shipped_pins_are_well_formed() {
         assert!(!OMO_AI_VERSION.is_empty());
-        assert!(OMO_AI_VERSION.chars().all(|c| c.is_ascii_digit() || c == '.'));
+        assert!(OMO_AI_VERSION
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.'));
         // npm integrity of a sha512 digest: the prefix plus 88 base64 characters.
         let sri = OMO_AI_INTEGRITY
             .strip_prefix("sha512-")

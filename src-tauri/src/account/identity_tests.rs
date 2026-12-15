@@ -28,20 +28,36 @@ impl Fixture {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Self { _dir: dir, state, url, server }
+        Self {
+            _dir: dir,
+            state,
+            url,
+            server,
+        }
     }
 
     fn user(&self, id: &str, expires_at: u64) -> String {
         let token = random_token();
-        self.state.mutate(|store| {
-            store.users.insert(id.into(), UserRecord {
-                user_id: id.into(), email: format!("{id}@test.local"), created_at: 1,
-            });
-            store.sessions.insert(token_hash(&token), SessionRecord {
-                user_id: id.into(), expires_at,
-            });
-            Ok(())
-        }).unwrap();
+        self.state
+            .mutate(|store| {
+                store.users.insert(
+                    id.into(),
+                    UserRecord {
+                        user_id: id.into(),
+                        email: format!("{id}@test.local"),
+                        created_at: 1,
+                    },
+                );
+                store.sessions.insert(
+                    token_hash(&token),
+                    SessionRecord {
+                        user_id: id.into(),
+                        expires_at,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
         token
     }
 
@@ -54,7 +70,9 @@ impl Fixture {
             }
             let response = request.send().await.unwrap();
             (response.status().as_u16(), response.json().await.unwrap())
-        }).await.expect("bounded identity request")
+        })
+        .await
+        .expect("bounded identity request")
     }
 }
 
@@ -62,7 +80,13 @@ impl Fixture {
 async fn identity_refuses_missing_malformed_unknown_and_expired_bearers() {
     let fx = Fixture::new().await;
     let expired = format!("Bearer {}", fx.user("expired", now_secs() - 1));
-    for authorization in [None, Some("Basic invalid"), Some("Bearer "), Some("Bearer unknown"), Some(expired.as_str())] {
+    for authorization in [
+        None,
+        Some("Basic invalid"),
+        Some("Bearer "),
+        Some("Bearer unknown"),
+        Some(expired.as_str()),
+    ] {
         let (status, body) = fx.me(authorization, "").await;
         assert_eq!(status, 401, "{body}");
         assert_eq!(body["code"], "UNAUTHORIZED");
@@ -78,9 +102,15 @@ async fn identity_comes_only_from_the_authenticated_account() {
     for (authorization, query, account_id) in [
         (a.as_str(), "", "canonical-a"),
         (b.as_str(), "", "canonical-b"),
-        (a.as_str(), "?accountId=canonical-b&user_id=canonical-b", "canonical-a"),
+        (
+            a.as_str(),
+            "?accountId=canonical-b&user_id=canonical-b",
+            "canonical-a",
+        ),
     ] {
-        assert_eq!(fx.me(Some(authorization), query).await,
-            (200, json!({ "accountId": account_id })));
+        assert_eq!(
+            fx.me(Some(authorization), query).await,
+            (200, json!({ "accountId": account_id }))
+        );
     }
 }

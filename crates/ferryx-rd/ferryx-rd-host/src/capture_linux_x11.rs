@@ -726,7 +726,9 @@ impl X11InputInjector {
                 }
             }
             InputEventType::FlagsChanged => {
-                let actions = self.modifiers.flags_changed(event.key_code, event.modifiers);
+                let actions = self
+                    .modifiers
+                    .flags_changed(event.key_code, event.modifiers);
                 self.apply_modifiers(&actions);
             }
             InputEventType::UnicodeChar => {

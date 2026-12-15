@@ -1,5 +1,5 @@
-use libloading::Library;
 use ferryx_rd_proto::{InputEvent, InputEventType};
+use libloading::Library;
 use std::{collections::BTreeMap, ffi::c_void, io};
 
 #[repr(C)]

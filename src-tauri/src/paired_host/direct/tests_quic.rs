@@ -31,7 +31,9 @@ async fn test_quic_imposter_client_rejected() {
         let (notify_tx, notify_rx) = tokio::sync::oneshot::channel::<()>();
 
         let client_fut = async {
-            let connecting = endpoint_client.connect(server_addr, "ferryx-direct").expect("connect call");
+            let connecting = endpoint_client
+                .connect(server_addr, "ferryx-direct")
+                .expect("connect call");
             if let Ok(conn) = connecting.await {
                 tokio::select! {
                     _ = conn.closed() => {}
@@ -43,7 +45,10 @@ async fn test_quic_imposter_client_rejected() {
         let server_fut = async {
             let incoming = endpoint_server.accept().await.expect("incoming on server");
             let server_res = incoming.await;
-            assert!(server_res.is_err(), "server must reject imposter client certificate");
+            assert!(
+                server_res.is_err(),
+                "server must reject imposter client certificate"
+            );
             let err = server_res.unwrap_err();
             match err {
                 quinn::ConnectionError::TransportError(te) => {
@@ -98,9 +103,14 @@ async fn test_quic_imposter_server_rejected() {
         .expect("create client endpoint");
 
         let client_fut = async {
-            let connecting = endpoint_client.connect(server_addr, "ferryx-direct").expect("connect call");
+            let connecting = endpoint_client
+                .connect(server_addr, "ferryx-direct")
+                .expect("connect call");
             let res = connecting.await;
-            assert!(res.is_err(), "client must reject imposter server certificate");
+            assert!(
+                res.is_err(),
+                "client must reject imposter server certificate"
+            );
             let err = res.unwrap_err();
             match err {
                 quinn::ConnectionError::TransportError(te) => {
@@ -142,21 +152,13 @@ async fn test_quic_mutual_pinned_handshake_success() {
         let cert_server = generate_ephemeral_cert().expect("cert server");
         let cert_client = generate_ephemeral_cert().expect("cert client");
 
-        let endpoint_server = create_quic_endpoint(
-            std_sock_server,
-            &cert_server,
-            &cert_client.cert_der,
-            true,
-        )
-        .expect("create server endpoint");
+        let endpoint_server =
+            create_quic_endpoint(std_sock_server, &cert_server, &cert_client.cert_der, true)
+                .expect("create server endpoint");
 
-        let endpoint_client = create_quic_endpoint(
-            std_sock_client,
-            &cert_client,
-            &cert_server.cert_der,
-            false,
-        )
-        .expect("create client endpoint");
+        let endpoint_client =
+            create_quic_endpoint(std_sock_client, &cert_client, &cert_server.cert_der, false)
+                .expect("create client endpoint");
 
         let client_fut = async {
             endpoint_client
@@ -174,10 +176,14 @@ async fn test_quic_mutual_pinned_handshake_success() {
             incoming.await.map_err(|e| e.to_string())
         };
 
-        let (conn_client, conn_server) = tokio::try_join!(client_fut, server_fut).expect("handshake");
+        let (conn_client, conn_server) =
+            tokio::try_join!(client_fut, server_fut).expect("handshake");
 
         assert_eq!(conn_client.remote_address(), server_addr);
-        assert_eq!(conn_server.remote_address(), endpoint_client.local_addr().unwrap());
+        assert_eq!(
+            conn_server.remote_address(),
+            endpoint_client.local_addr().unwrap()
+        );
 
         endpoint_server.close(0u32.into(), b"done");
         endpoint_client.close(0u32.into(), b"done");

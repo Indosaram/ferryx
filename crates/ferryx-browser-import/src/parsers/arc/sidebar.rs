@@ -98,13 +98,17 @@ pub fn parse_arc_sidebar(arc_user_data_dir: &Path) -> ImportResult<ArcParseResul
     let mut spaces = parse_alternating_spaces(space_models);
 
     // Read StorableWindows.json if present to detect the active focused space
-    let windows_path = sidebar_path.parent().map(|p| p.join("StorableWindows.json"));
+    let windows_path = sidebar_path
+        .parent()
+        .map(|p| p.join("StorableWindows.json"));
     let mut last_focused_space_id: Option<String> = None;
     if let Some(ref win_file) = windows_path {
         if win_file.exists() {
             if let Ok(win_content) = std::fs::read_to_string(win_file) {
                 if let Ok(win_json) = serde_json::from_str::<Value>(&win_content) {
-                    if let Some(focused) = win_json.get("lastFocusedSpaceID").and_then(|v| v.as_str()) {
+                    if let Some(focused) =
+                        win_json.get("lastFocusedSpaceID").and_then(|v| v.as_str())
+                    {
                         last_focused_space_id = Some(focused.to_string());
                     }
                 }
@@ -216,7 +220,9 @@ pub fn parse_arc_sidebar(arc_user_data_dir: &Path) -> ImportResult<ArcParseResul
             if let Some(children) = find_children_ids(top_item) {
                 let mut fav_tabs = Vec::new();
                 for child in children {
-                    let Some(child_id) = child.as_str() else { continue; };
+                    let Some(child_id) = child.as_str() else {
+                        continue;
+                    };
                     if let Some(tab_item) = find_item_by_id(&all_items, child_id) {
                         if is_tab_item(tab_item) {
                             let url = extract_tab_url(tab_item);
@@ -857,7 +863,8 @@ mod tests {
         std::fs::write(
             tmp.join("StorableWindows.json"),
             serde_json::to_string(&win_fixture).unwrap(),
-        ).unwrap();
+        )
+        .unwrap();
 
         let res = parse_arc_sidebar(&tmp).unwrap();
         assert_eq!(res.workspaces.len(), 2);

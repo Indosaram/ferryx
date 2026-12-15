@@ -19,10 +19,17 @@ pub const PARENT_WATCH_TICK: std::time::Duration = std::time::Duration::from_sec
 
 fn facts_for(services: &crate::daemon::MachineServices, session_id: &str) -> Option<ChildFacts> {
     let lineage = services.sessions.lineage_for(session_id)?;
-    Some(ChildFacts { parent: lineage.parent, name: lineage.name, reason: None })
+    Some(ChildFacts {
+        parent: lineage.parent,
+        name: lineage.name,
+        reason: None,
+    })
 }
 
-fn presence_for(services: &crate::daemon::MachineServices, parent_session_id: &str) -> ParentPresence {
+fn presence_for(
+    services: &crate::daemon::MachineServices,
+    parent_session_id: &str,
+) -> ParentPresence {
     if !services.sessions.session_is_live(parent_session_id) {
         return ParentPresence::Gone;
     }
@@ -99,7 +106,10 @@ async fn deliver(state: &Arc<RemoteGatewayState>, notice: &ParentNotice) -> Resu
         state,
         notice.parent_session_id.clone(),
         notice.text.clone(),
-        Some(format!("parent-watch:{}:{}", notice.child_session_id, notice.episode)),
+        Some(format!(
+            "parent-watch:{}:{}",
+            notice.child_session_id, notice.episode
+        )),
         None,
         None,
     )
@@ -152,7 +162,9 @@ pub fn spawn(state: &Arc<RemoteGatewayState>) -> Option<tokio::task::JoinHandle<
             };
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX));
+                .map_or(0, |elapsed| {
+                    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+                });
             tick(&state, &mut driver, now_ms).await;
         }
     }))
@@ -167,7 +179,10 @@ mod tests {
         let server = crate::daemon::server::DaemonServer::new();
         let handle = spawn(server.remote_state()).expect("gateway with machine services");
         tokio::task::yield_now().await;
-        assert!(!handle.is_finished(), "watcher stays parked while gateway is alive");
+        assert!(
+            !handle.is_finished(),
+            "watcher stays parked while gateway is alive"
+        );
         drop(server);
         tokio::time::timeout(std::time::Duration::from_secs(5), handle)
             .await

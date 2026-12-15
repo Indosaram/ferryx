@@ -118,6 +118,9 @@ mod tests {
         secondary_events
             .recv_timeout(std::time::Duration::from_secs(1))
             .expect("focused window receives the shortcut");
-        assert!(main_events.try_recv().is_err(), "unfocused window must not act");
+        assert!(
+            main_events.try_recv().is_err(),
+            "unfocused window must not act"
+        );
     }
 }

@@ -1,7 +1,9 @@
 //! The one trait every calendar connector implements.
 use async_trait::async_trait;
 
-use crate::model::{busy_blocks, BusyBlock, CalendarEvent, EventDraft, ProviderKind, Result, TimeWindow};
+use crate::model::{
+    busy_blocks, BusyBlock, CalendarEvent, EventDraft, ProviderKind, Result, TimeWindow,
+};
 
 /// A calendar source. Reads are free to make; `create_event`, `update_event` and
 /// `delete_event` are only ever called for an action the owner approved (the caller enforces

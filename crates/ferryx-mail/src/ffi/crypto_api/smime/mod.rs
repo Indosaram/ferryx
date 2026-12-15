@@ -67,11 +67,11 @@ pub(crate) trait SmimeBackend: Sync {
 
 #[cfg(not(windows))]
 mod openssl;
-#[cfg(windows)]
-mod windows;
+pub(super) mod recipient;
 #[cfg(all(test, not(windows)))]
 mod recipient_review_tests;
-pub(super) mod recipient;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(not(windows))]
 pub(crate) fn backend() -> &'static dyn SmimeBackend {
@@ -205,8 +205,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    const FIXED_PKCS12: &[u8] =
-        include_bytes!("../../../../tests/fixtures/smime/client_1.p12");
+    const FIXED_PKCS12: &[u8] = include_bytes!("../../../../tests/fixtures/smime/client_1.p12");
     const FIXED_PKCS12_WITHOUT_KEY: &[u8] =
         include_bytes!("../../../../tests/fixtures/smime/client-nokey.p12");
     #[cfg(not(windows))]

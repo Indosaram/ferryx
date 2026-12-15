@@ -568,7 +568,9 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert_eq!(drop_day(evening), "2026-11-01", "a Seoul owner's day");
-        let utc = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || drop_day(evening));
+        let utc = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
+            drop_day(evening)
+        });
         assert_eq!(utc, "2026-10-31");
     }
 

@@ -86,10 +86,14 @@ pub struct Lineage {
 pub fn spawn_child_depth(parent: Option<&Lineage>, live_children: usize) -> Result<u32, String> {
     let depth = parent.map_or(0, |lineage| lineage.depth).saturating_add(1);
     if depth > SPAWN_MAX_DEPTH {
-        return Err(format!("a spawned pane may be at most {SPAWN_MAX_DEPTH} levels deep"));
+        return Err(format!(
+            "a spawned pane may be at most {SPAWN_MAX_DEPTH} levels deep"
+        ));
     }
     if live_children >= SPAWN_MAX_CHILDREN {
-        return Err(format!("a pane may have at most {SPAWN_MAX_CHILDREN} live spawned children"));
+        return Err(format!(
+            "a pane may have at most {SPAWN_MAX_CHILDREN} live spawned children"
+        ));
     }
     Ok(depth)
 }
@@ -220,16 +224,20 @@ impl AgentControlOp {
             | Self::Stop { .. }
             | Self::Deliver { .. }
             | Self::Spawn { .. } => true,
-            Self::List | Self::Read { .. } | Self::Wait { .. } | Self::Events { .. } | Self::Acknowledge { .. } => false,
+            Self::List
+            | Self::Read { .. }
+            | Self::Wait { .. }
+            | Self::Events { .. }
+            | Self::Acknowledge { .. } => false,
             Self::HostResources(_) => false,
             Self::Ask(_)
             | Self::InboxAnswer(_)
             | Self::InboxCancel(_)
             | Self::Triage(_)
             | Self::ScheduledSend(_)
-            | Self::ClearUnknownDraft(_) => {
-                self.team_machine_op().is_some_and(TeamMachineOp::is_input_mutation)
-            }
+            | Self::ClearUnknownDraft(_) => self
+                .team_machine_op()
+                .is_some_and(TeamMachineOp::is_input_mutation),
         }
     }
 
@@ -238,13 +246,17 @@ impl AgentControlOp {
             Self::Send { request_id, .. }
             | Self::Answer { request_id, .. }
             | Self::Stop { request_id, .. } => request_id.clone(),
-            Self::Deliver { request_id, .. } | Self::Spawn { request_id, .. } => Some(request_id.clone()),
+            Self::Deliver { request_id, .. } | Self::Spawn { request_id, .. } => {
+                Some(request_id.clone())
+            }
             Self::Ask(AskPayload { request_id, .. })
             | Self::InboxAnswer(InboxAnswerPayload { request_id, .. })
             | Self::InboxCancel(InboxCancelPayload { request_id, .. })
             | Self::Triage(TriagePayload { request_id, .. })
             | Self::ScheduledSend(ScheduledSendPayload { request_id, .. })
-            | Self::ClearUnknownDraft(ClearUnknownDraftPayload { request_id, .. }) => Some(request_id.clone()),
+            | Self::ClearUnknownDraft(ClearUnknownDraftPayload { request_id, .. }) => {
+                Some(request_id.clone())
+            }
             Self::List
             | Self::Read { .. }
             | Self::Wait { .. }
@@ -285,7 +297,9 @@ impl AgentControlOp {
             Self::Ask(AskPayload { session_id, .. })
             | Self::Triage(TriagePayload { session_id, .. })
             | Self::ScheduledSend(ScheduledSendPayload { session_id, .. })
-            | Self::ClearUnknownDraft(ClearUnknownDraftPayload { session_id, .. }) => Some(session_id),
+            | Self::ClearUnknownDraft(ClearUnknownDraftPayload { session_id, .. }) => {
+                Some(session_id)
+            }
             Self::InboxAnswer(_) | Self::InboxCancel(_) | Self::HostResources(_) => None,
             Self::List
             | Self::Read { .. }
@@ -370,7 +384,10 @@ impl std::fmt::Debug for InboxAnswerPayload {
             .field("ask_id", &self.ask_id)
             .field("answer", &self.answer)
             .field("option_index", &self.option_index)
-            .field("sealed_payload", &self.sealed_payload.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "sealed_payload",
+                &self.sealed_payload.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -505,7 +522,9 @@ impl TeamMachineOp {
 
     /// The capability a peer must advertise before this operation is sent to it.
     pub fn capability(self) -> &'static str {
-        use crate::daemon::protocol::{INBOX_ASK_V1, RESOURCE_PRESSURE_V1, SCHEDULED_SEND_V1, SESSION_TRIAGE_V1};
+        use crate::daemon::protocol::{
+            INBOX_ASK_V1, RESOURCE_PRESSURE_V1, SCHEDULED_SEND_V1, SESSION_TRIAGE_V1,
+        };
         match self {
             Self::Ask | Self::InboxAnswer | Self::InboxCancel => INBOX_ASK_V1,
             Self::Triage => SESSION_TRIAGE_V1,
@@ -539,14 +558,25 @@ pub fn required_capability(op: &AgentControlOp, host_id: Option<&str>) -> &'stat
         return AGENT_CONTROL_RECEIPTS_CAPABILITY;
     }
     if matches!(op, AgentControlOp::Acknowledge { .. }) {
-        return if matches!(op, AgentControlOp::Acknowledge { expected_episode: Some(_), .. }) {
+        return if matches!(
+            op,
+            AgentControlOp::Acknowledge {
+                expected_episode: Some(_),
+                ..
+            }
+        ) {
             AGENT_CONTROL_EPISODE_ACK_CAPABILITY
-        } else { AGENT_CONTROL_ACK_CAPABILITY };
+        } else {
+            AGENT_CONTROL_ACK_CAPABILITY
+        };
     }
     if matches!(op, AgentControlOp::Spawn { .. }) {
         return AGENT_CONTROL_SPAWN_CAPABILITY;
     }
-    if matches!(op, AgentControlOp::Wait { .. } | AgentControlOp::Events { .. }) {
+    if matches!(
+        op,
+        AgentControlOp::Wait { .. } | AgentControlOp::Events { .. }
+    ) {
         return AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY;
     }
     if host_id.is_some()
@@ -639,13 +669,29 @@ pub fn derive_status(
     if let Some(state) = native.and_then(|report| provider_state(&report.state)) {
         // The provider never said it is blocked: the prompt on the screen did, so that is the source.
         if pending_prompt {
-            return DerivedStatus { tier: AgentTier::Native, state: AgentControlState::Blocked, source: AgentStateSource::Screen };
+            return DerivedStatus {
+                tier: AgentTier::Native,
+                state: AgentControlState::Blocked,
+                source: AgentStateSource::Screen,
+            };
         }
-        return DerivedStatus { tier: AgentTier::Native, state, source: AgentStateSource::Provider };
+        return DerivedStatus {
+            tier: AgentTier::Native,
+            state,
+            source: AgentStateSource::Provider,
+        };
     }
-    let tier = if native.is_some() { AgentTier::Native } else { AgentTier::Screen };
+    let tier = if native.is_some() {
+        AgentTier::Native
+    } else {
+        AgentTier::Screen
+    };
     if pending_prompt {
-        return DerivedStatus { tier, state: AgentControlState::Blocked, source: AgentStateSource::Screen };
+        return DerivedStatus {
+            tier,
+            state: AgentControlState::Blocked,
+            source: AgentStateSource::Screen,
+        };
     }
     match screen {
         Some(activity) => DerivedStatus {
@@ -657,7 +703,11 @@ pub fn derive_status(
             },
             source: AgentStateSource::Screen,
         },
-        None => DerivedStatus { tier, state: AgentControlState::Unknown, source: AgentStateSource::None },
+        None => DerivedStatus {
+            tier,
+            state: AgentControlState::Unknown,
+            source: AgentStateSource::None,
+        },
     }
 }
 
@@ -666,9 +716,18 @@ pub fn exit_code_for(code: &str) -> i32 {
     match code {
         "INVALID_REQUEST" | "PAYLOAD_TOO_LARGE" => EXIT_INVALID,
         "NOT_FOUND" | "TARGET_EXPIRED" => EXIT_NOT_FOUND,
-        "UNAUTHORIZED" | "FORBIDDEN" | "CONTROL_CONFLICT" | "REQUEST_CONFLICT" | "PROVIDER_OWNED"
-        | "UNSUPPORTED" | "CAPTURE_UNSUPPORTED" | "SPAWN_LIMIT" | "AGENT_NOT_INSTALLED"
-        | "DAEMON_DRAINING" | "DAEMON_RETIRING" | "HANDOVER_BUSY" => EXIT_REFUSED,
+        "UNAUTHORIZED"
+        | "FORBIDDEN"
+        | "CONTROL_CONFLICT"
+        | "REQUEST_CONFLICT"
+        | "PROVIDER_OWNED"
+        | "UNSUPPORTED"
+        | "CAPTURE_UNSUPPORTED"
+        | "SPAWN_LIMIT"
+        | "AGENT_NOT_INSTALLED"
+        | "DAEMON_DRAINING"
+        | "DAEMON_RETIRING"
+        | "HANDOVER_BUSY" => EXIT_REFUSED,
         _ => EXIT_OTHER,
     }
 }
@@ -692,7 +751,9 @@ fn take_flag(args: &mut Vec<String>, name: &str) -> Result<Option<String>, Usage
 }
 
 fn session_arg(args: &[String]) -> Result<String, UsageError> {
-    let session = args.first().ok_or_else(|| UsageError("a session id is required".into()))?;
+    let session = args
+        .first()
+        .ok_or_else(|| UsageError("a session id is required".into()))?;
     if !crate::agent_transcript::is_valid_session_id(session) {
         return Err(UsageError(format!("not a session id: {session}")));
     }
@@ -711,32 +772,58 @@ pub fn parse_agents_cli(args: &[String]) -> Result<ParsedAgents, UsageError> {
     if args.get(1).map(String::as_str) != Some("agents") {
         return Err(UsageError(AGENTS_USAGE.into()));
     }
-    let command = args.get(2).cloned().ok_or_else(|| UsageError(AGENTS_USAGE.into()))?;
+    let command = args
+        .get(2)
+        .cloned()
+        .ok_or_else(|| UsageError(AGENTS_USAGE.into()))?;
     // JSON is the only output format; --json is accepted so callers can state it explicitly.
-    let mut rest: Vec<String> = args.iter().skip(3).filter(|arg| *arg != "--json").cloned().collect();
+    let mut rest: Vec<String> = args
+        .iter()
+        .skip(3)
+        .filter(|arg| *arg != "--json")
+        .cloned()
+        .collect();
     let request_id = take_flag(&mut rest, "--request-id")?;
     let host_id = take_flag(&mut rest, "--host")?;
     let op = match command.as_str() {
         "list" => AgentControlOp::List,
-        "read" => AgentControlOp::Read { session_id: session_arg(&rest)? },
-        "ack" => AgentControlOp::Acknowledge { session_id: session_arg(&rest)?, expected_episode: None },
+        "read" => AgentControlOp::Read {
+            session_id: session_arg(&rest)?,
+        },
+        "ack" => AgentControlOp::Acknowledge {
+            session_id: session_arg(&rest)?,
+            expected_episode: None,
+        },
         "send" => {
             let session_id = session_arg(&rest)?;
-            let text = rest.get(1..).map(|words| words.join(" ")).unwrap_or_default();
+            let text = rest
+                .get(1..)
+                .map(|words| words.join(" "))
+                .unwrap_or_default();
             if text.trim().is_empty() || text.contains('\0') {
                 return Err(UsageError("text must not be empty or contain NUL".into()));
             }
-            AgentControlOp::Send { session_id, text, request_id: request_id.clone() }
+            AgentControlOp::Send {
+                session_id,
+                text,
+                request_id: request_id.clone(),
+            }
         }
         "answer" => {
-            let prompt_id = take_flag(&mut rest, "--prompt")?.ok_or_else(|| UsageError("--prompt is required".into()))?;
-            let screen_revision = take_flag(&mut rest, "--revision")?.ok_or_else(|| UsageError("--revision is required".into()))?;
+            let prompt_id = take_flag(&mut rest, "--prompt")?
+                .ok_or_else(|| UsageError("--prompt is required".into()))?;
+            let screen_revision = take_flag(&mut rest, "--revision")?
+                .ok_or_else(|| UsageError("--revision is required".into()))?;
             let option = take_flag(&mut rest, "--option")?;
             let options = take_flag(&mut rest, "--options")?;
             let text = take_flag(&mut rest, "--text")?;
             let answer = match (option, options, text) {
                 (Some(index), None, None) => ReferencePromptAnswer {
-                    option_index: Some(index.parse().map_err(|_| UsageError("--option must be a number".into()))?),
+                    option_index: Some(
+                        index
+                            .parse()
+                            .map_err(|_| UsageError("--option must be a number".into()))?,
+                    ),
                     ..Default::default()
                 },
                 (None, Some(list), None) => ReferencePromptAnswer {
@@ -744,16 +831,29 @@ pub fn parse_agents_cli(args: &[String]) -> Result<ParsedAgents, UsageError> {
                         list.split(',')
                             .map(|item| item.trim().parse::<u32>())
                             .collect::<Result<Vec<_>, _>>()
-                            .map_err(|_| UsageError("--options must be comma-separated numbers".into()))?,
+                            .map_err(|_| {
+                                UsageError("--options must be comma-separated numbers".into())
+                            })?,
                     ),
                     ..Default::default()
                 },
-                (None, None, Some(text)) if !text.trim().is_empty() => {
-                    ReferencePromptAnswer { custom_text: Some(text), ..Default::default() }
+                (None, None, Some(text)) if !text.trim().is_empty() => ReferencePromptAnswer {
+                    custom_text: Some(text),
+                    ..Default::default()
+                },
+                _ => {
+                    return Err(UsageError(
+                        "give exactly one of --option, --options or a non-empty --text".into(),
+                    ))
                 }
-                _ => return Err(UsageError("give exactly one of --option, --options or a non-empty --text".into())),
             };
-            AgentControlOp::Answer { session_id: session_arg(&rest)?, prompt_id, screen_revision, answer, request_id: request_id.clone() }
+            AgentControlOp::Answer {
+                session_id: session_arg(&rest)?,
+                prompt_id,
+                screen_revision,
+                answer,
+                request_id: request_id.clone(),
+            }
         }
         "stop" => AgentControlOp::Stop {
             session_id: session_arg(&rest)?,
@@ -819,8 +919,13 @@ pub fn parse_agents_cli(args: &[String]) -> Result<ParsedAgents, UsageError> {
             let workspace_id = take_flag(&mut rest, "--workspace")?;
             let name = take_flag(&mut rest, "--name")?;
             let prompt = take_flag(&mut rest, "--prompt")?;
-            if prompt.as_deref().is_some_and(|text| text.trim().is_empty() || text.contains('\0')) {
-                return Err(UsageError("--prompt must not be empty or contain NUL".into()));
+            if prompt
+                .as_deref()
+                .is_some_and(|text| text.trim().is_empty() || text.contains('\0'))
+            {
+                return Err(UsageError(
+                    "--prompt must not be empty or contain NUL".into(),
+                ));
             }
             let command = take_flag(&mut rest, "--command")?;
             let mut args = Vec::new();
@@ -877,12 +982,19 @@ fn cli_timeout(op: &AgentControlOp, remote: bool) -> std::time::Duration {
     };
     budget
         .max(std::time::Duration::from_secs(60))
-        .min(std::time::Duration::from_secs(if remote { 360 } else { 310 }))
+        .min(std::time::Duration::from_secs(if remote {
+            360
+        } else {
+            310
+        }))
 }
 
 /// The JSON a failed command prints, and its exit code.
 pub fn failure(code: &str, message: &str) -> (Value, i32) {
-    (serde_json::json!({ "ok": false, "code": code, "message": message }), exit_code_for(code))
+    (
+        serde_json::json!({ "ok": false, "code": code, "message": message }),
+        exit_code_for(code),
+    )
 }
 
 #[cfg(unix)]
@@ -892,16 +1004,24 @@ async fn connect_daemon() -> Result<tokio::net::UnixStream, (Value, i32)> {
     let path = crate::daemon::server::legacy_owner_socket_path()
         .unwrap_or_else(crate::daemon::server::get_socket_path);
     let not_running = || {
-        let (value, _) = failure("NOT_FOUND", &format!("no Ferryx daemon is listening at {}", path.display()));
+        let (value, _) = failure(
+            "NOT_FOUND",
+            &format!("no Ferryx daemon is listening at {}", path.display()),
+        );
         (value, EXIT_NOT_FOUND)
     };
     let metadata = std::fs::symlink_metadata(&path).map_err(|_| not_running())?;
     // SAFETY: getuid takes no arguments, dereferences nothing and cannot fail.
     let uid = unsafe { libc::getuid() };
     if !metadata.file_type().is_socket() || metadata.uid() != uid {
-        return Err(failure("FORBIDDEN", "the daemon socket is not a socket owned by this user"));
+        return Err(failure(
+            "FORBIDDEN",
+            "the daemon socket is not a socket owned by this user",
+        ));
     }
-    tokio::net::UnixStream::connect(&path).await.map_err(|_| not_running())
+    tokio::net::UnixStream::connect(&path)
+        .await
+        .map_err(|_| not_running())
 }
 
 #[cfg(not(unix))]
@@ -916,7 +1036,9 @@ async fn connect_daemon() -> Result<tokio::net::TcpStream, (Value, i32)> {
         .ok()
         .and_then(|text| text.trim().parse().ok())
         .ok_or_else(not_running)?;
-    tokio::net::TcpStream::connect(("127.0.0.1", port)).await.map_err(|_| not_running())
+    tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|_| not_running())
 }
 
 /// Send one operation to the running daemon. Connect-only: never spawns, upgrades or retries.
@@ -948,20 +1070,33 @@ pub async fn request_daemon_value(request: Value, required: &str) -> (Value, i32
     };
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
-    async fn exchange<R, W>(reader: &mut BufReader<R>, writer: &mut W, request: &impl Serialize) -> Result<DaemonResponse, String>
+    async fn exchange<R, W>(
+        reader: &mut BufReader<R>,
+        writer: &mut W,
+        request: &impl Serialize,
+    ) -> Result<DaemonResponse, String>
     where
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         let mut line = serde_json::to_string(request).map_err(|error| error.to_string())?;
         line.push('\n');
-        writer.write_all(line.as_bytes()).await.map_err(|error| error.to_string())?;
+        writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
         writer.flush().await.map_err(|error| error.to_string())?;
         let mut response = String::new();
-        if reader.read_line(&mut response).await.map_err(|error| error.to_string())? == 0 {
+        if reader
+            .read_line(&mut response)
+            .await
+            .map_err(|error| error.to_string())?
+            == 0
+        {
             return Err("the daemon closed the connection".into());
         }
-        serde_json::from_str(response.trim()).map_err(|error| format!("unreadable daemon response: {error}"))
+        serde_json::from_str(response.trim())
+            .map_err(|error| format!("unreadable daemon response: {error}"))
     }
     let handshake = DaemonRequest::Handshake {
         version: DAEMON_PROTOCOL_VERSION,
@@ -969,8 +1104,15 @@ pub async fn request_daemon_value(request: Value, required: &str) -> (Value, i32
     };
     match exchange(&mut reader, &mut write_half, &handshake).await {
         Ok(DaemonResponse::HandshakeOk { .. }) => {}
-        Ok(DaemonResponse::ProtocolMismatch { .. }) => return failure("UNSUPPORTED", "the daemon speaks another protocol version"),
-        Ok(other) => return failure("UNSUPPORTED", &format!("unexpected handshake response: {other:?}")),
+        Ok(DaemonResponse::ProtocolMismatch { .. }) => {
+            return failure("UNSUPPORTED", "the daemon speaks another protocol version")
+        }
+        Ok(other) => {
+            return failure(
+                "UNSUPPORTED",
+                &format!("unexpected handshake response: {other:?}"),
+            )
+        }
         Err(message) => return failure("INTERNAL", &message),
     }
     // Gate on the advertised capability: an older daemon never sees a request it cannot parse.
@@ -1009,7 +1151,10 @@ pub async fn request_daemon_value(request: Value, required: &str) -> (Value, i32
             let code = code.unwrap_or_default();
             failure(if code.is_empty() { "INTERNAL" } else { &code }, &message)
         }
-        Ok(other) => failure("INTERNAL", &format!("unexpected daemon response: {other:?}")),
+        Ok(other) => failure(
+            "INTERNAL",
+            &format!("unexpected daemon response: {other:?}"),
+        ),
         Err(message) => failure("OPERATION_OUTCOME_UNKNOWN", &message),
     }
 }
@@ -1049,17 +1194,32 @@ mod tests {
 
     #[test]
     fn remote_cli_budget_outlasts_the_capability_check_and_the_forwarded_request() {
-        let send = AgentControlOp::Stop { session_id: "s".into(), request_id: Some("r".into()) };
+        let send = AgentControlOp::Stop {
+            session_id: "s".into(),
+            request_id: Some("r".into()),
+        };
         assert!(cli_timeout(&send, true) >= std::time::Duration::from_secs(95));
-        assert_eq!(cli_timeout(&send, false), std::time::Duration::from_secs(60));
+        assert_eq!(
+            cli_timeout(&send, false),
+            std::time::Duration::from_secs(60)
+        );
     }
 
     fn argv(words: &[&str]) -> Vec<String> {
-        std::iter::once("ferryx-cli").chain(words.iter().copied()).map(String::from).collect()
+        std::iter::once("ferryx-cli")
+            .chain(words.iter().copied())
+            .map(String::from)
+            .collect()
     }
 
     fn report(state: &str, self_reported: bool) -> ProviderReport {
-        ProviderReport { agent: Some("omo".into()), state: state.into(), self_reported, detail: None, outcome: None }
+        ProviderReport {
+            agent: Some("omo".into()),
+            state: state.into(),
+            self_reported,
+            detail: None,
+            outcome: None,
+        }
     }
 
     #[test]
@@ -1075,7 +1235,10 @@ mod tests {
             supervisor_account: None,
         };
         let json = serde_json::to_string(&request).unwrap();
-        assert_eq!(json, r#"{"type":"agentControl","request":{"op":"send","sessionId":"s-1","text":"hi","requestId":"r"}}"#);
+        assert_eq!(
+            json,
+            r#"{"type":"agentControl","request":{"op":"send","sessionId":"s-1","text":"hi","requestId":"r"}}"#
+        );
         let back: crate::daemon::protocol::DaemonRequest = serde_json::from_str(&json).unwrap();
         assert!(
             matches!(back, crate::daemon::protocol::DaemonRequest::AgentControl { request, host_id: None, .. } if request == AgentControlOp::Send { session_id: "s-1".into(), text: "hi".into(), request_id: Some("r".into()) })
@@ -1087,7 +1250,11 @@ mod tests {
         // An older hub's request carries no fence and is never fenced; a supervisor's carries both.
         assert!(matches!(
             &remote,
-            crate::daemon::protocol::DaemonRequest::AgentControl { supervisor_fence: None, supervisor_account: None, .. }
+            crate::daemon::protocol::DaemonRequest::AgentControl {
+                supervisor_fence: None,
+                supervisor_account: None,
+                ..
+            }
         ));
         assert!(
             matches!(remote, crate::daemon::protocol::DaemonRequest::AgentControl { host_id: Some(host), .. } if host == "host-a")
@@ -1125,8 +1292,30 @@ mod tests {
         assert!(parse_agents_cli(&argv(&["agents", "read", "../x"])).is_err());
         assert!(parse_agents_cli(&argv(&["agents", "frobnicate"])).is_err());
         assert!(parse_agents_cli(&argv(&["agents", "list", "--request-id", "x"])).is_err());
-        assert!(parse_agents_cli(&argv(&["agents", "answer", "s-1", "--prompt", "p", "--revision", "r"])).is_err());
-        assert!(parse_agents_cli(&argv(&["agents", "answer", "s-1", "--prompt", "p", "--revision", "r", "--option", "1", "--text", "x"])).is_err());
+        assert!(parse_agents_cli(&argv(&[
+            "agents",
+            "answer",
+            "s-1",
+            "--prompt",
+            "p",
+            "--revision",
+            "r"
+        ]))
+        .is_err());
+        assert!(parse_agents_cli(&argv(&[
+            "agents",
+            "answer",
+            "s-1",
+            "--prompt",
+            "p",
+            "--revision",
+            "r",
+            "--option",
+            "1",
+            "--text",
+            "x"
+        ]))
+        .is_err());
     }
 
     #[test]
@@ -1173,7 +1362,10 @@ mod tests {
                 session_id: "s-1".into(),
                 prompt_id: "p".into(),
                 screen_revision: "r".into(),
-                answer: ReferencePromptAnswer { option_indices: Some(vec![0, 2]), ..Default::default() },
+                answer: ReferencePromptAnswer {
+                    option_indices: Some(vec![0, 2]),
+                    ..Default::default()
+                },
                 request_id: None,
             }
         );
@@ -1215,10 +1407,20 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_agents_cli(&argv(&["agents", "events", "--instance", "epoch-1", "--after", "9"]))
-                .unwrap()
-                .op,
-            AgentControlOp::Events { instance: Some("epoch-1".into()), after: 9 }
+            parse_agents_cli(&argv(&[
+                "agents",
+                "events",
+                "--instance",
+                "epoch-1",
+                "--after",
+                "9"
+            ]))
+            .unwrap()
+            .op,
+            AgentControlOp::Events {
+                instance: Some("epoch-1".into()),
+                after: 9
+            }
         );
     }
 
@@ -1249,34 +1451,78 @@ mod tests {
         ));
         assert!(!capability_advertised(
             &[AGENT_CONTROL_REMOTE_CAPABILITY.to_string()],
-            required_capability(&AgentControlOp::Events { instance: None, after: 0 }, None)
+            required_capability(
+                &AgentControlOp::Events {
+                    instance: None,
+                    after: 0
+                },
+                None
+            )
         ));
         assert!(capability_advertised(
             &[AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY.to_string()],
-            required_capability(&AgentControlOp::Events { instance: None, after: 0 }, None)
+            required_capability(
+                &AgentControlOp::Events {
+                    instance: None,
+                    after: 0
+                },
+                None
+            )
         ));
     }
 
     #[test]
     fn ack_parses_and_needs_the_ack_capability_locally_and_remotely() {
         let parsed = parse_agents_cli(&argv(&["agents", "ack", "s-1", "--host", "hub"])).unwrap();
-        assert_eq!(parsed.op, AgentControlOp::Acknowledge { session_id: "s-1".into(), expected_episode: None });
+        assert_eq!(
+            parsed.op,
+            AgentControlOp::Acknowledge {
+                session_id: "s-1".into(),
+                expected_episode: None
+            }
+        );
         assert_eq!(parsed.host_id.as_deref(), Some("hub"));
         assert!(parse_agents_cli(&argv(&["agents", "ack"])).is_err());
         assert!(parse_agents_cli(&argv(&["agents", "ack", "s-1", "--request-id", "r"])).is_err());
-        assert!(!parsed.op.is_input_mutation(), "an ack never types into the pane");
-        assert_eq!(required_capability(&parsed.op, None), AGENT_CONTROL_ACK_CAPABILITY);
-        assert_eq!(required_capability(&parsed.op, Some("hub")), AGENT_CONTROL_ACK_CAPABILITY);
-        let older = vec![AGENT_CONTROL_CAPABILITY.to_string(), AGENT_CONTROL_REMOTE_CAPABILITY.to_string()];
-        assert!(!capability_advertised(&older, required_capability(&parsed.op, None)));
+        assert!(
+            !parsed.op.is_input_mutation(),
+            "an ack never types into the pane"
+        );
+        assert_eq!(
+            required_capability(&parsed.op, None),
+            AGENT_CONTROL_ACK_CAPABILITY
+        );
+        assert_eq!(
+            required_capability(&parsed.op, Some("hub")),
+            AGENT_CONTROL_ACK_CAPABILITY
+        );
+        let older = vec![
+            AGENT_CONTROL_CAPABILITY.to_string(),
+            AGENT_CONTROL_REMOTE_CAPABILITY.to_string(),
+        ];
+        assert!(!capability_advertised(
+            &older,
+            required_capability(&parsed.op, None)
+        ));
         let json = serde_json::to_string(&parsed.op).unwrap();
         assert_eq!(json, r#"{"op":"acknowledge","sessionId":"s-1"}"#);
     }
 
     #[test]
     fn a_self_reported_provider_state_wins_over_the_screen() {
-        let status = derive_status(Some(&report("working", true)), Some(AgentActivity::Idle), false);
-        assert_eq!(status, DerivedStatus { tier: AgentTier::Native, state: AgentControlState::Working, source: AgentStateSource::Provider });
+        let status = derive_status(
+            Some(&report("working", true)),
+            Some(AgentActivity::Idle),
+            false,
+        );
+        assert_eq!(
+            status,
+            DerivedStatus {
+                tier: AgentTier::Native,
+                state: AgentControlState::Working,
+                source: AgentStateSource::Provider
+            }
+        );
         let waiting = derive_status(Some(&report("waiting", true)), None, false);
         assert_eq!(waiting.state, AgentControlState::Blocked);
     }
@@ -1286,49 +1532,121 @@ mod tests {
         use crate::daemon::protocol::AgentStateOrigin;
         let protocol = report("working", AgentStateOrigin::Protocol.is_provider_report());
         let status = derive_status(Some(&protocol), Some(AgentActivity::Idle), false);
-        assert_eq!(status, DerivedStatus { tier: AgentTier::Native, state: AgentControlState::Working, source: AgentStateSource::Provider });
-        let released = report("working", AgentStateOrigin::ProcessReleased.is_provider_report());
-        assert_eq!(derive_status(Some(&released), Some(AgentActivity::Idle), false).source, AgentStateSource::Screen);
+        assert_eq!(
+            status,
+            DerivedStatus {
+                tier: AgentTier::Native,
+                state: AgentControlState::Working,
+                source: AgentStateSource::Provider
+            }
+        );
+        let released = report(
+            "working",
+            AgentStateOrigin::ProcessReleased.is_provider_report(),
+        );
+        assert_eq!(
+            derive_status(Some(&released), Some(AgentActivity::Idle), false).source,
+            AgentStateSource::Screen
+        );
     }
 
     #[test]
     fn a_released_report_falls_back_to_the_screen() {
-        let status = derive_status(Some(&report("idle", false)), Some(AgentActivity::Working), false);
-        assert_eq!(status, DerivedStatus { tier: AgentTier::Screen, state: AgentControlState::Working, source: AgentStateSource::Screen });
+        let status = derive_status(
+            Some(&report("idle", false)),
+            Some(AgentActivity::Working),
+            false,
+        );
+        assert_eq!(
+            status,
+            DerivedStatus {
+                tier: AgentTier::Screen,
+                state: AgentControlState::Working,
+                source: AgentStateSource::Screen
+            }
+        );
     }
 
     #[test]
     fn a_pending_prompt_is_always_blocked() {
         assert_eq!(
             derive_status(Some(&report("working", true)), None, true),
-            DerivedStatus { tier: AgentTier::Native, state: AgentControlState::Blocked, source: AgentStateSource::Screen },
+            DerivedStatus {
+                tier: AgentTier::Native,
+                state: AgentControlState::Blocked,
+                source: AgentStateSource::Screen
+            },
             "the block was read from the screen, not reported by the provider"
         );
         let screen_only = derive_status(None, Some(AgentActivity::Idle), true);
-        assert_eq!((screen_only.state, screen_only.source), (AgentControlState::Blocked, AgentStateSource::Screen));
+        assert_eq!(
+            (screen_only.state, screen_only.source),
+            (AgentControlState::Blocked, AgentStateSource::Screen)
+        );
     }
 
     #[test]
     fn spawn_parses_its_flags_and_mints_a_request_id() {
         let parsed = parse_agents_cli(&argv(&[
-            "agents", "spawn", "--agent", "claude", "--cwd", "/tmp/w", "--parent", "s-1", "--name", "helper",
-            "--prompt", "fix it", "--command", "claude", "--arg", "--model", "--arg", "opus", "--json",
+            "agents",
+            "spawn",
+            "--agent",
+            "claude",
+            "--cwd",
+            "/tmp/w",
+            "--parent",
+            "s-1",
+            "--name",
+            "helper",
+            "--prompt",
+            "fix it",
+            "--command",
+            "claude",
+            "--arg",
+            "--model",
+            "--arg",
+            "opus",
+            "--json",
         ]))
         .unwrap();
-        let AgentControlOp::Spawn { agent, cwd, parent_session_id, name, prompt, command, args, request_id, workspace_id } =
-            parsed.op
+        let AgentControlOp::Spawn {
+            agent,
+            cwd,
+            parent_session_id,
+            name,
+            prompt,
+            command,
+            args,
+            request_id,
+            workspace_id,
+        } = parsed.op
         else {
             panic!("not a spawn");
         };
         assert_eq!((agent.as_str(), cwd.as_str()), ("claude", "/tmp/w"));
         assert_eq!(parent_session_id.as_deref(), Some("s-1"));
-        assert_eq!((name.as_deref(), prompt.as_deref()), (Some("helper"), Some("fix it")));
+        assert_eq!(
+            (name.as_deref(), prompt.as_deref()),
+            (Some("helper"), Some("fix it"))
+        );
         assert_eq!(command.as_deref(), Some("claude"));
         assert_eq!(args, vec!["--model".to_string(), "opus".to_string()]);
         assert!(request_id.starts_with("agent-spawn-"));
         assert_eq!(workspace_id, None);
-        let explicit = parse_agents_cli(&argv(&["agents", "spawn", "--agent", "codex", "--cwd", "/w", "--request-id", "r9"])).unwrap();
-        assert!(matches!(explicit.op, AgentControlOp::Spawn { ref request_id, .. } if request_id == "r9"));
+        let explicit = parse_agents_cli(&argv(&[
+            "agents",
+            "spawn",
+            "--agent",
+            "codex",
+            "--cwd",
+            "/w",
+            "--request-id",
+            "r9",
+        ]))
+        .unwrap();
+        assert!(
+            matches!(explicit.op, AgentControlOp::Spawn { ref request_id, .. } if request_id == "r9")
+        );
         assert!(explicit.op.is_input_mutation());
     }
 
@@ -1336,10 +1654,22 @@ mod tests {
     fn spawn_refuses_bad_flags_before_contacting_a_daemon() {
         assert!(parse_agents_cli(&argv(&["agents", "spawn", "--cwd", "/w"])).is_err());
         assert!(parse_agents_cli(&argv(&["agents", "spawn", "--agent", "claude"])).is_err());
-        assert!(parse_agents_cli(&argv(&["agents", "spawn", "--agent", "claude", "--cwd", "/w", "--parent", "../x"])).is_err());
-        assert!(parse_agents_cli(&argv(&["agents", "spawn", "--agent", "claude", "--cwd", "/w", "--arg", "x"])).is_err());
-        assert!(parse_agents_cli(&argv(&["agents", "spawn", "--agent", "claude", "--cwd", "/w", "--prompt", " "])).is_err());
-        assert!(parse_agents_cli(&argv(&["agents", "spawn", "--agent", "claude", "--cwd", "/w", "stray"])).is_err());
+        assert!(parse_agents_cli(&argv(&[
+            "agents", "spawn", "--agent", "claude", "--cwd", "/w", "--parent", "../x"
+        ]))
+        .is_err());
+        assert!(parse_agents_cli(&argv(&[
+            "agents", "spawn", "--agent", "claude", "--cwd", "/w", "--arg", "x"
+        ]))
+        .is_err());
+        assert!(parse_agents_cli(&argv(&[
+            "agents", "spawn", "--agent", "claude", "--cwd", "/w", "--prompt", " "
+        ]))
+        .is_err());
+        assert!(parse_agents_cli(&argv(&[
+            "agents", "spawn", "--agent", "claude", "--cwd", "/w", "stray"
+        ]))
+        .is_err());
     }
 
     #[test]
@@ -1355,25 +1685,48 @@ mod tests {
             args: Vec::new(),
             request_id: "r".into(),
         };
-        assert_eq!(required_capability(&op, None), AGENT_CONTROL_SPAWN_CAPABILITY);
-        assert_eq!(required_capability(&op, Some("host-a")), AGENT_CONTROL_SPAWN_CAPABILITY);
+        assert_eq!(
+            required_capability(&op, None),
+            AGENT_CONTROL_SPAWN_CAPABILITY
+        );
+        assert_eq!(
+            required_capability(&op, Some("host-a")),
+            AGENT_CONTROL_SPAWN_CAPABILITY
+        );
         let older = vec![
             AGENT_CONTROL_CAPABILITY.to_string(),
             AGENT_CONTROL_REMOTE_CAPABILITY.to_string(),
             AGENT_CONTROL_RECEIPTS_CAPABILITY.to_string(),
         ];
-        assert!(!capability_advertised(&older, required_capability(&op, Some("host-a"))));
+        assert!(!capability_advertised(
+            &older,
+            required_capability(&op, Some("host-a"))
+        ));
         let json = serde_json::to_value(&op).unwrap();
-        assert_eq!(json, serde_json::json!({ "op": "spawn", "agent": "claude", "cwd": "/w", "requestId": "r" }));
+        assert_eq!(
+            json,
+            serde_json::json!({ "op": "spawn", "agent": "claude", "cwd": "/w", "requestId": "r" })
+        );
     }
 
     #[test]
     fn spawn_depth_cap_refuses_a_third_level() {
         assert_eq!(spawn_child_depth(None, 0), Ok(1));
-        let first = Lineage { parent: "root".into(), depth: 1, name: None };
+        let first = Lineage {
+            parent: "root".into(),
+            depth: 1,
+            name: None,
+        };
         assert_eq!(spawn_child_depth(Some(&first), 0), Ok(2));
-        let second = Lineage { parent: "first".into(), depth: 2, name: None };
-        assert!(spawn_child_depth(Some(&second), 0).is_err(), "a third level is refused");
+        let second = Lineage {
+            parent: "first".into(),
+            depth: 2,
+            name: None,
+        };
+        assert!(
+            spawn_child_depth(Some(&second), 0).is_err(),
+            "a third level is refused"
+        );
     }
 
     #[test]
@@ -1391,7 +1744,11 @@ mod tests {
     fn nothing_known_is_unknown_not_idle() {
         assert_eq!(
             derive_status(None, None, false),
-            DerivedStatus { tier: AgentTier::Screen, state: AgentControlState::Unknown, source: AgentStateSource::None }
+            DerivedStatus {
+                tier: AgentTier::Screen,
+                state: AgentControlState::Unknown,
+                source: AgentStateSource::None
+            }
         );
     }
 
@@ -1408,7 +1765,10 @@ mod tests {
             json,
             serde_json::json!({"requestId":"r-1","sessionId":"s-1","text":"go on","mode":{"atMs":1_700_000_000_000_u64}})
         );
-        assert_eq!(serde_json::from_value::<ScheduledSendPayload>(json).unwrap(), send);
+        assert_eq!(
+            serde_json::from_value::<ScheduledSendPayload>(json).unwrap(),
+            send
+        );
         for (mode, wire) in [
             (SendMode::Interrupt, "interrupt"),
             (SendMode::AfterTurn, "afterTurn"),
@@ -1449,21 +1809,34 @@ mod tests {
         assert!(!TeamMachineOp::Ask.is_input_mutation());
         assert!(!TeamMachineOp::HostResources.is_input_mutation());
         assert!(TeamMachineOp::ScheduledSend.is_input_mutation());
-        for op in [TeamMachineOp::InboxAnswer, TeamMachineOp::Triage, TeamMachineOp::InboxCancel] {
+        for op in [
+            TeamMachineOp::InboxAnswer,
+            TeamMachineOp::Triage,
+            TeamMachineOp::InboxCancel,
+        ] {
             assert!(!op.is_input_mutation(), "{op:?}");
             assert!(op.is_state_mutation(), "{op:?}");
         }
         assert!(!TeamMachineOp::HostResources.is_state_mutation());
         for op in TeamMachineOp::ALL {
-            assert!(!(op.is_input_mutation() && op.is_state_mutation()), "{op:?}");
+            assert!(
+                !(op.is_input_mutation() && op.is_state_mutation()),
+                "{op:?}"
+            );
         }
     }
 
     #[test]
     fn host_resources_is_a_read_gated_by_resource_pressure() {
         let op: AgentControlOp =
-            serde_json::from_value(serde_json::json!({"op": "hostResources", "requestId": "r-1"})).unwrap();
-        assert_eq!(op, AgentControlOp::HostResources(HostResourcesPayload { request_id: "r-1".into() }));
+            serde_json::from_value(serde_json::json!({"op": "hostResources", "requestId": "r-1"}))
+                .unwrap();
+        assert_eq!(
+            op,
+            AgentControlOp::HostResources(HostResourcesPayload {
+                request_id: "r-1".into()
+            })
+        );
         assert_eq!(op.team_machine_op(), Some(TeamMachineOp::HostResources));
         assert!(!op.is_input_mutation());
         assert_eq!(op.mutation_request_id(), None);

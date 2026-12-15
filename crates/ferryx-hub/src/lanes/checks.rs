@@ -22,7 +22,16 @@ const QUESTION_MAX: usize = 500;
 
 /// Programs that are shells: their `-c` string is a script nobody admitted.
 const SHELLS: &[&str] = &[
-    "sh", "bash", "zsh", "dash", "fish", "ksh", "cmd", "cmd.exe", "powershell", "pwsh",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "ksh",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "pwsh",
 ];
 
 /// Programs whose success proves nothing about the work, or only that a file exists.
@@ -32,8 +41,20 @@ const VACUOUS: &[&str] = &[
 
 /// File names a worker writes to announce itself done.
 const MARKER_NAMES: &[&str] = &[
-    "done", "done.txt", "done.md", ".done", "ready", ".ready", "ready.txt", "complete",
-    ".complete", "completed", "finished", ".finished", "success", ".success",
+    "done",
+    "done.txt",
+    "done.md",
+    ".done",
+    "ready",
+    ".ready",
+    "ready.txt",
+    "complete",
+    ".complete",
+    "completed",
+    "finished",
+    ".finished",
+    "success",
+    ".success",
 ];
 
 /// The accepted forms, quoted in every refusal so the caller can fix its check in place. Kept
@@ -177,9 +198,16 @@ fn is_marker_name(name: &str) -> bool {
 
 fn is_temp_arg(arg: &str) -> bool {
     let lower = arg.to_ascii_lowercase();
-    ["/tmp", "/private/tmp", "/var/tmp", "/var/folders", "$tmpdir", "%temp%"]
-        .iter()
-        .any(|prefix| lower.starts_with(prefix) || lower.contains(&format!("={prefix}")))
+    [
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/var/folders",
+        "$tmpdir",
+        "%temp%",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix) || lower.contains(&format!("={prefix}")))
 }
 
 /// Whether `signal` is a check admission accepts. `Err` is the reason, worded for the caller to
@@ -275,7 +303,11 @@ pub fn admit_check(signal: &DoneSignal) -> Result<(), String> {
             }
             match (pr_number, branch.as_deref().map(str::trim)) {
                 (Some(number), _) if *number > 0 => Ok(()),
-                (None, Some(branch)) if !branch.is_empty() && !branch.contains(char::is_whitespace) => Ok(()),
+                (None, Some(branch))
+                    if !branch.is_empty() && !branch.contains(char::is_whitespace) =>
+                {
+                    Ok(())
+                }
                 _ => Err("pr_merged needs a pull request number or a branch".into()),
             }
         }
@@ -377,10 +409,14 @@ mod tests {
         assert!(refused(r#"command ["test","-f","out.txt"]"#).contains("without proving"));
         assert!(refused(r#"command ["cat","/tmp/result"]"#).contains("temp"));
         assert!(refused(r#"command ["grep","ok","done.txt"]"#).contains("marker"));
-        assert!(refused(r#"{"kind":"command","argv":["cargo","test"],"timeout_secs":600}"#)
-            .contains("timeout"));
-        assert!(refused(r#"{"kind":"command","argv":["cargo","test"],"cwd":"/etc"}"#)
-            .contains("outside"));
+        assert!(
+            refused(r#"{"kind":"command","argv":["cargo","test"],"timeout_secs":600}"#)
+                .contains("timeout")
+        );
+        assert!(
+            refused(r#"{"kind":"command","argv":["cargo","test"],"cwd":"/etc"}"#)
+                .contains("outside")
+        );
         assert!(refused("owner_confirms").contains("question"));
         assert!(refused("closed acme/app#3").contains("not checks"));
     }
@@ -393,7 +429,11 @@ mod tests {
             "requirement r12 ({}) has no check Ferryx can run, so it could never be verified. {CHECK_SYNTAX}",
             quoted_requirement(&"word ".repeat(100))
         );
-        assert!(refusal.chars().count() <= crate::meta::mhc_fault::FAULT_DETAIL_MAX_CHARS, "{}", refusal.chars().count());
+        assert!(
+            refusal.chars().count() <= crate::meta::mhc_fault::FAULT_DETAIL_MAX_CHARS,
+            "{}",
+            refusal.chars().count()
+        );
     }
 
     #[test]

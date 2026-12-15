@@ -30,11 +30,8 @@ pub fn parse_ssh_config_with_dir(text: &str, config_dir: Option<&Path>) -> Vec<C
 }
 
 fn dirs_fallback_ssh_dir() -> Option<PathBuf> {
-    preferred_ssh_home(
-        std::env::var_os("HOME"),
-        std::env::var_os("USERPROFILE"),
-    )
-    .map(|h| PathBuf::from(h).join(".ssh"))
+    preferred_ssh_home(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
+        .map(|h| PathBuf::from(h).join(".ssh"))
 }
 
 fn preferred_ssh_home(home: Option<OsString>, userprofile: Option<OsString>) -> Option<OsString> {
@@ -231,26 +228,25 @@ fn include_files(
     let matched_files = resolve_glob_files(&resolved_pattern);
 
     for file_path in matched_files {
-        let canonical = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
+        let canonical = file_path
+            .canonicalize()
+            .unwrap_or_else(|_| file_path.clone());
         if visited.contains(&canonical) {
             continue;
         }
         visited.push(canonical);
 
         if let Ok(content) = std::fs::read_to_string(&file_path) {
-            parse_ssh_config_internal(
-                &content,
-                file_path.parent(),
-                depth + 1,
-                visited,
-                hosts,
-            );
+            parse_ssh_config_internal(&content, file_path.parent(), depth + 1, visited, hosts);
         }
     }
 }
 
 fn expand_include_path(pattern: &str, config_dir: Option<&Path>) -> PathBuf {
-    if let Some(rest) = pattern.strip_prefix("~/").or_else(|| pattern.strip_prefix(r"~\")) {
+    if let Some(rest) = pattern
+        .strip_prefix("~/")
+        .or_else(|| pattern.strip_prefix(r"~\"))
+    {
         if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
             return PathBuf::from(home).join(rest);
         }
@@ -261,7 +257,8 @@ fn expand_include_path(pattern: &str, config_dir: Option<&Path>) -> PathBuf {
         p.to_path_buf()
     } else if let Some(base) = config_dir {
         base.join(pattern)
-    } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+    } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
         PathBuf::from(home).join(".ssh").join(pattern)
     } else {
         PathBuf::from("~/.ssh").join(pattern)

@@ -15,12 +15,12 @@
 use serde_json::Value;
 
 use super::history_parse::{
-    reference_bounded_tool_input, reference_native_model,
-    reference_finalize_work_status, reference_tool_input, reference_tool_summary,
-    reference_usage_from_object, ReferenceTurnLog,
+    reference_bounded_tool_input, reference_finalize_work_status, reference_native_model,
+    reference_tool_input, reference_tool_summary, reference_usage_from_object, ReferenceTurnLog,
 };
 use super::types::{
-    ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceTurn, ReferenceTurnRole,
+    ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceTurn,
+    ReferenceTurnRole,
 };
 
 /// The lane's parser: copilot-transcript only; any other kind is refused.
@@ -58,25 +58,44 @@ pub fn parse_copilot_transcript(text: &str) -> Vec<ReferenceTurn> {
         let data = entry.get("data");
         match entry.get("type").and_then(Value::as_str) {
             Some("user.message") => {
-                let Some(content) = field(data, "content").filter(|content| !content.trim().is_empty()) else {
+                let Some(content) =
+                    field(data, "content").filter(|content| !content.trim().is_empty())
+                else {
                     continue;
                 };
                 log.user(
                     at.map(str::to_string),
                     None,
-                    vec![ReferencePart::Text { text: content.to_string(), phase: None , id: None}],
+                    vec![ReferencePart::Text {
+                        text: content.to_string(),
+                        phase: None,
+                        id: None,
+                    }],
                 );
             }
             Some("assistant.message") => {
-                if let Some(content) = field(data, "content").filter(|content| !content.is_empty()) {
-                    log.part(at, ReferencePart::Text { text: content.to_string(), phase: None , id: None});
+                if let Some(content) = field(data, "content").filter(|content| !content.is_empty())
+                {
+                    log.part(
+                        at,
+                        ReferencePart::Text {
+                            text: content.to_string(),
+                            phase: None,
+                            id: None,
+                        },
+                    );
                 }
-                let requests = data.and_then(|data| data.get("toolRequests")).and_then(Value::as_array);
+                let requests = data
+                    .and_then(|data| data.get("toolRequests"))
+                    .and_then(Value::as_array);
                 for request in requests.into_iter().flatten() {
                     let Some(name) = request.get("name").and_then(Value::as_str) else {
                         continue;
                     };
-                    let key = request.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+                    let key = request
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     let arguments = request.get("arguments");
                     let payload = arguments.cloned().unwrap_or(Value::Null);
                     let summary = arguments
@@ -90,7 +109,11 @@ pub fn parse_copilot_transcript(text: &str) -> Vec<ReferenceTurn> {
                         key,
                         name,
                         summary,
-                        reference_bounded_tool_input(name, &payload, reference_tool_input(arguments)),
+                        reference_bounded_tool_input(
+                            name,
+                            &payload,
+                            reference_tool_input(arguments),
+                        ),
                     );
                     if let Some(raw) = request.get("status").and_then(Value::as_str) {
                         log.tool_status(key, raw);
@@ -100,7 +123,8 @@ pub fn parse_copilot_transcript(text: &str) -> Vec<ReferenceTurn> {
                     ReferenceTurnRole::Assistant,
                     ReferenceNativeHistoryKind::Copilot,
                     reference_native_model(data.and_then(|data| data.get("model"))),
-                    data.and_then(|data| data.get("usage")).and_then(reference_usage_from_object),
+                    data.and_then(|data| data.get("usage"))
+                        .and_then(reference_usage_from_object),
                 );
             }
             Some("tool.execution_complete") => {
@@ -112,7 +136,9 @@ pub fn parse_copilot_transcript(text: &str) -> Vec<ReferenceTurn> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let success = data.and_then(|data| data.get("success")).and_then(Value::as_bool);
+                let success = data
+                    .and_then(|data| data.get("success"))
+                    .and_then(Value::as_bool);
                 let failed = success == Some(false);
                 log.tool_output(at, key, output, failed);
                 if let Some(success) = success {
@@ -123,10 +149,16 @@ pub fn parse_copilot_transcript(text: &str) -> Vec<ReferenceTurn> {
                 }
             }
             Some("session.error") => {
-                if let Some(message) = field(data, "message").filter(|message| !message.trim().is_empty()) {
+                if let Some(message) =
+                    field(data, "message").filter(|message| !message.trim().is_empty())
+                {
                     log.part(
                         at,
-                        ReferencePart::Notice { text: message.to_string(), source: Some("session.error".to_string()) , id: None},
+                        ReferencePart::Notice {
+                            text: message.to_string(),
+                            source: Some("session.error".to_string()),
+                            id: None,
+                        },
                     );
                 }
             }
@@ -165,14 +197,32 @@ mod tests {
                 ReferenceTurnRole::User,
             ]
         );
-        assert_eq!(turns[0].parts, [ReferencePart::Text { text: "run ls".into(), phase: None , id: None}]);
-        assert_eq!(turns[0].started_at.as_deref(), Some("2026-10-22T07:03:32.080Z"));
+        assert_eq!(
+            turns[0].parts,
+            [ReferencePart::Text {
+                text: "run ls".into(),
+                phase: None,
+                id: None
+            }]
+        );
+        assert_eq!(
+            turns[0].started_at.as_deref(),
+            Some("2026-10-22T07:03:32.080Z")
+        );
         assert!(matches!(
             &turns[1].parts[..],
             [ReferencePart::Notice { text, source: Some(source) , ..}]
                 if text.starts_with("Model call failed") && source == "session.error"
         ));
-        let ReferencePart::Tool { name, summary, input, output, error, .. } = &turns[3].parts[0] else {
+        let ReferencePart::Tool {
+            name,
+            summary,
+            input,
+            output,
+            error,
+            ..
+        } = &turns[3].parts[0]
+        else {
             panic!("the call comes first: {:?}", turns[3].parts);
         };
         assert_eq!(name, "bash");
@@ -182,25 +232,42 @@ mod tests {
         assert_eq!(*error, None);
         assert_eq!(
             turns[3].parts[1],
-            ReferencePart::Text { text: "README.md is the only file in the current directory.".into(), phase: None , id: None}
+            ReferencePart::Text {
+                text: "README.md is the only file in the current directory.".into(),
+                phase: None,
+                id: None
+            }
         );
         assert_eq!(
             turns[4].parts,
-            [ReferencePart::Text { text: "run the shell command: touch probe.txt".into(), phase: None , id: None}]
+            [ReferencePart::Text {
+                text: "run the shell command: touch probe.txt".into(),
+                phase: None,
+                id: None
+            }]
         );
     }
 
     #[test]
     fn copilot_turns_open_on_user_messages_only() {
-        let opening: Vec<&str> = SESSION.lines().filter(|line| copilot_line_opens_turn(line)).collect();
+        let opening: Vec<&str> = SESSION
+            .lines()
+            .filter(|line| copilot_line_opens_turn(line))
+            .collect();
         assert_eq!(opening.len(), 3);
-        assert!(!copilot_line_opens_turn(r#"{"type":"assistant.message","data":{"content":"user.message"}}"#));
+        assert!(!copilot_line_opens_turn(
+            r#"{"type":"assistant.message","data":{"content":"user.message"}}"#
+        ));
     }
 
     #[test]
     fn copilot_parser_refuses_another_family() {
-        assert!(parse_reference_copilot_history(ReferenceNativeHistoryKind::Claude, SESSION).is_err());
-        assert!(parse_reference_copilot_history(ReferenceNativeHistoryKind::Unavailable, "").is_err());
+        assert!(
+            parse_reference_copilot_history(ReferenceNativeHistoryKind::Claude, SESSION).is_err()
+        );
+        assert!(
+            parse_reference_copilot_history(ReferenceNativeHistoryKind::Unavailable, "").is_err()
+        );
     }
 
     #[test]
@@ -215,10 +282,28 @@ mod tests {
         );
         let turns = parse_copilot_transcript(text);
         assert!(turns[0].meta.is_none());
-        assert_eq!(turns[1].meta.as_ref().unwrap().model.as_deref(), Some("copilot-model"));
-        assert_eq!(turns[1].meta.as_ref().unwrap().usage.as_ref().unwrap().input_tokens, Some(1));
-        let ReferencePart::Tool { status, .. } = &turns[1].parts[0] else { panic!("{:?}", turns[1].parts) };
-        assert_eq!(*status, Some(crate::remote::reference_chat::types::ReferenceToolStatus::Cancelled));
+        assert_eq!(
+            turns[1].meta.as_ref().unwrap().model.as_deref(),
+            Some("copilot-model")
+        );
+        assert_eq!(
+            turns[1]
+                .meta
+                .as_ref()
+                .unwrap()
+                .usage
+                .as_ref()
+                .unwrap()
+                .input_tokens,
+            Some(1)
+        );
+        let ReferencePart::Tool { status, .. } = &turns[1].parts[0] else {
+            panic!("{:?}", turns[1].parts)
+        };
+        assert_eq!(
+            *status,
+            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Cancelled)
+        );
     }
 
     fn copilot_call(status: &str) -> String {
@@ -239,7 +324,9 @@ mod tests {
         )
     }
 
-    fn copilot_status(text: &str) -> Option<crate::remote::reference_chat::types::ReferenceToolStatus> {
+    fn copilot_status(
+        text: &str,
+    ) -> Option<crate::remote::reference_chat::types::ReferenceToolStatus> {
         parse_copilot_transcript(text).into_iter().find_map(|turn| {
             turn.parts.into_iter().find_map(|part| match part {
                 ReferencePart::Tool { status, .. } => status,
@@ -279,8 +366,13 @@ mod tests {
         );
         let mut turns = parse_copilot_transcript(&text);
         reference_finalize_work_status(&mut turns, true);
-        let ReferencePart::Tool { status, .. } = &turns[0].parts[0] else { panic!("{:?}", turns) };
-        assert_eq!(*status, Some(crate::remote::reference_chat::types::ReferenceToolStatus::Running));
+        let ReferencePart::Tool { status, .. } = &turns[0].parts[0] else {
+            panic!("{:?}", turns)
+        };
+        assert_eq!(
+            *status,
+            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Running)
+        );
     }
 
     #[test]

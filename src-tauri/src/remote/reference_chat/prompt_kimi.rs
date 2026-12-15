@@ -16,41 +16,63 @@
 //! The test screen is rendered from those strings, not captured; the panel's exact padding on a
 //! live terminal is unmeasured, so this reader keys on the strings only, not on columns.
 
-use super::prompts::{bare_screen_lines, screen_row_moves, ReferencePromptFamily, ScreenPromptCard};
+use super::prompts::{
+    bare_screen_lines, screen_row_moves, ReferencePromptFamily, ScreenPromptCard,
+};
 use super::types::{ReferenceKeyStep, ReferencePrompt, ReferencePromptKind};
 
 /// The registry id this family reads.
 pub const REFERENCE_KIMI_AGENT: &str = "kimi";
 
-const OPTIONS: [&str; 3] =
-    ["Approve once", "Approve for this session", "Reject, tell Kimi what to do instead"];
+const OPTIONS: [&str; 3] = [
+    "Approve once",
+    "Approve for this session",
+    "Reject, tell Kimi what to do instead",
+];
 const HEADER_MARK: &str = " is requesting approval to ";
 
 /// The frozen detector shape.
 pub fn detect_reference_kimi_prompt(agent: &str, screen: &str) -> Option<ReferencePrompt> {
-    (agent == REFERENCE_KIMI_AGENT).then(|| parse_kimi_prompt(screen)).flatten().map(|card| card.prompt)
+    (agent == REFERENCE_KIMI_AGENT)
+        .then(|| parse_kimi_prompt(screen))
+        .flatten()
+        .map(|card| card.prompt)
 }
 
 /// The approval panel, while only the status block is drawn under its options.
 pub fn parse_kimi_prompt(screen: &str) -> Option<ScreenPromptCard> {
     let lines = bare_screen_lines(screen);
-    let first = lines.iter().rposition(|line| option_label(line) == Some(OPTIONS[0]))?;
+    let first = lines
+        .iter()
+        .rposition(|line| option_label(line) == Some(OPTIONS[0]))?;
     let rows = lines.get(first..first + OPTIONS.len())?;
-    if rows.iter().map(|line| option_label(line)).collect::<Vec<_>>()
+    if rows
+        .iter()
+        .map(|line| option_label(line))
+        .collect::<Vec<_>>()
         != OPTIONS.iter().map(|label| Some(*label)).collect::<Vec<_>>()
     {
         return None;
     }
-    let selected: Vec<usize> =
-        rows.iter().enumerate().filter(|(_, line)| line.starts_with('→')).map(|(index, _)| index).collect();
+    let selected: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with('→'))
+        .map(|(index, _)| index)
+        .collect();
     if selected.len() != 1 {
         return None;
     }
     // Only the status block follows the panel (`compose`, visualize.py:541-543).
-    if lines[first + OPTIONS.len()..].iter().any(|line| !line.contains("context: ")) {
+    if lines[first + OPTIONS.len()..]
+        .iter()
+        .any(|line| !line.contains("context: "))
+    {
         return None;
     }
-    let header = lines[..first].iter().rposition(|line| line.contains(HEADER_MARK) && line.ends_with(':'))?;
+    let header = lines[..first]
+        .iter()
+        .rposition(|line| line.contains(HEADER_MARK) && line.ends_with(':'))?;
     let question = lines[header].trim_start_matches('⚠').trim().to_string();
     let body = lines[header + 1..first].join("\n");
     let option_keys = (0..OPTIONS.len())
@@ -98,7 +120,10 @@ mod tests {
             String::new(),
         ];
         for (index, label) in OPTIONS.iter().enumerate() {
-            lines.push(format!("{}{label}", if index == selected { "→ " } else { "  " }));
+            lines.push(format!(
+                "{}{label}",
+                if index == selected { "→ " } else { "  " }
+            ));
         }
         lines.push(String::new());
         lines.push("context: 0.0%".to_string());
@@ -106,7 +131,10 @@ mod tests {
     }
 
     fn pick(index: u32) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { option_index: Some(index), ..Default::default() }
+        ReferencePromptAnswer {
+            option_index: Some(index),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -114,11 +142,22 @@ mod tests {
         let card = parse_kimi_prompt(&panel(0)).expect("the source-rendered panel is a prompt");
         assert_eq!(card.prompt.agent, "kimi");
         assert_eq!(card.prompt.kind, ReferencePromptKind::Approval);
-        assert_eq!(card.prompt.question, "Shell is requesting approval to run command:");
+        assert_eq!(
+            card.prompt.question,
+            "Shell is requesting approval to run command:"
+        );
         assert_eq!(card.prompt.body.as_deref(), Some("touch probe.txt"));
-        let labels: Vec<&str> = card.prompt.options.iter().map(|o| o.label.as_str()).collect();
+        let labels: Vec<&str> = card
+            .prompt
+            .options
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect();
         assert_eq!(labels, OPTIONS.to_vec());
-        assert_eq!(card.answer_steps(&pick(0)).unwrap(), vec![ReferenceKeyStep::keys(["enter"])]);
+        assert_eq!(
+            card.answer_steps(&pick(0)).unwrap(),
+            vec![ReferenceKeyStep::keys(["enter"])]
+        );
         assert_eq!(
             card.answer_steps(&pick(2)).unwrap(),
             vec![
@@ -129,11 +168,21 @@ mod tests {
         );
         assert_eq!(card.selected_index, Some(0));
         let moved = parse_kimi_prompt(&panel(1)).unwrap();
-        assert_eq!(moved.prompt.id, card.prompt.id, "the cursor is not part of the id");
-        assert_eq!(moved.selected_index, Some(1), "the `→` row is the highlighted one");
+        assert_eq!(
+            moved.prompt.id, card.prompt.id,
+            "the cursor is not part of the id"
+        );
+        assert_eq!(
+            moved.selected_index,
+            Some(1),
+            "the `→` row is the highlighted one"
+        );
         assert_eq!(
             moved.answer_steps(&pick(0)).unwrap(),
-            vec![ReferenceKeyStep::keys(["up"]), ReferenceKeyStep::keys(["enter"])]
+            vec![
+                ReferenceKeyStep::keys(["up"]),
+                ReferenceKeyStep::keys(["enter"])
+            ]
         );
     }
 

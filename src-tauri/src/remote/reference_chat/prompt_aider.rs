@@ -38,7 +38,10 @@ const CHOICES: [(&str, &str, &str); 5] = [
 
 /// The frozen detector shape.
 pub fn detect_reference_aider_prompt(agent: &str, screen: &str) -> Option<ReferencePrompt> {
-    (agent == REFERENCE_AIDER_AGENT).then(|| parse_aider_prompt(screen)).flatten().map(|card| card.prompt)
+    (agent == REFERENCE_AIDER_AGENT)
+        .then(|| parse_aider_prompt(screen))
+        .flatten()
+        .map(|card| card.prompt)
 }
 
 /// The confirm line, while it is still the bottom line of the screen (an answered one is
@@ -54,7 +57,10 @@ pub fn parse_aider_prompt(screen: &str) -> Option<ScreenPromptCard> {
     for (marker, label, key) in CHOICES {
         if shown.contains(&marker) {
             labels.push(label.to_string());
-            option_keys.push(Some(vec![ReferenceKeyStep::typed(key), ReferenceKeyStep::keys(["enter"])]));
+            option_keys.push(Some(vec![
+                ReferenceKeyStep::typed(key),
+                ReferenceKeyStep::keys(["enter"]),
+            ]));
         }
     }
     let subject = lines.len().checked_sub(2).map(|index| lines[index].clone());
@@ -84,11 +90,18 @@ mod tests {
     const WORKING: &str = include_str!("fixtures/aider/prompt/working.screen");
 
     fn pick(index: u32) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { option_index: Some(index), ..Default::default() }
+        ReferencePromptAnswer {
+            option_index: Some(index),
+            ..Default::default()
+        }
     }
 
     fn labels(card: &ScreenPromptCard) -> Vec<&str> {
-        card.prompt.options.iter().map(|o| o.label.as_str()).collect()
+        card.prompt
+            .options
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect()
     }
 
     #[test]
@@ -102,14 +115,20 @@ mod tests {
             Some(r#"python3 -c "import calc; print(calc.sub(5,3))""#)
         );
         assert_eq!(labels(&shell), vec!["Yes", "No", "Don't ask again"]);
-        assert_eq!(shell.selected_index, None, "a confirm line has no highlighted row");
+        assert_eq!(
+            shell.selected_index, None,
+            "a confirm line has no highlighted row"
+        );
 
         let add = parse_aider_prompt(ADD_FILE).expect("the add-file confirm is a prompt");
         assert_eq!(add.prompt.question, "Add file to the chat?");
         assert_eq!(add.prompt.body.as_deref(), Some("calc.py"));
 
         let gitignore = parse_aider_prompt(GITIGNORE).expect("the gitignore confirm is a prompt");
-        assert_eq!(gitignore.prompt.question, "Add .aider* to .gitignore (recommended)?");
+        assert_eq!(
+            gitignore.prompt.question,
+            "Add .aider* to .gitignore (recommended)?"
+        );
         assert_eq!(labels(&gitignore), vec!["Yes", "No"]);
     }
 
@@ -118,11 +137,17 @@ mod tests {
         let card = parse_aider_prompt(RUN_SHELL).unwrap();
         assert_eq!(
             card.answer_steps(&pick(0)).unwrap(),
-            vec![ReferenceKeyStep::typed("y"), ReferenceKeyStep::keys(["enter"])]
+            vec![
+                ReferenceKeyStep::typed("y"),
+                ReferenceKeyStep::keys(["enter"])
+            ]
         );
         assert_eq!(
             card.answer_steps(&pick(2)).unwrap(),
-            vec![ReferenceKeyStep::typed("d"), ReferenceKeyStep::keys(["enter"])]
+            vec![
+                ReferenceKeyStep::typed("d"),
+                ReferenceKeyStep::keys(["enter"])
+            ]
         );
     }
 
@@ -132,7 +157,10 @@ mod tests {
         assert!(parse_aider_prompt(WORKING).is_none());
         // The add-file capture still shows the answered gitignore confirm above: only the live
         // bottom line is a prompt.
-        assert_eq!(parse_aider_prompt(ADD_FILE).unwrap().prompt.question, "Add file to the chat?");
+        assert_eq!(
+            parse_aider_prompt(ADD_FILE).unwrap().prompt.question,
+            "Add file to the chat?"
+        );
         assert!(detect_reference_aider_prompt("grok", RUN_SHELL).is_none());
     }
 }

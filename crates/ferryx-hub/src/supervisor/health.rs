@@ -202,7 +202,10 @@ mod tests {
     }
 
     fn quiet(ago_secs: i64) -> TypedReading {
-        TypedReading { fresh_fault: false, quiet_since_ms: Some(NOW - ago_secs * 1000) }
+        TypedReading {
+            fresh_fault: false,
+            quiet_since_ms: Some(NOW - ago_secs * 1000),
+        }
     }
 
     fn classify(session: &FleetSession, typed: TypedReading) -> HealthKind {
@@ -223,14 +226,19 @@ mod tests {
         for (state, source, typed, ago, stalled) in cases {
             let got = classify(&session(state, source, typed), quiet(ago));
             let want = if stalled {
-                HealthKind::Stalled { since_ms: NOW - ago * 1000 }
+                HealthKind::Stalled {
+                    since_ms: NOW - ago * 1000,
+                }
             } else {
                 HealthKind::Healthy
             };
             assert_eq!(got, want, "{state}/{source}/{typed}/{ago}s");
         }
         assert_eq!(
-            classify(&session("working", "provider", true), TypedReading::default()),
+            classify(
+                &session("working", "provider", true),
+                TypedReading::default()
+            ),
             HealthKind::Healthy,
             "no typed clock yet"
         );
@@ -247,7 +255,9 @@ mod tests {
         let working = session("working", "provider", true);
         assert_eq!(
             SessionHealthClassifier.classify(&working, &quiet(90), &rules, NOW),
-            HealthKind::Stalled { since_ms: NOW - 90_000 }
+            HealthKind::Stalled {
+                since_ms: NOW - 90_000
+            }
         );
         assert_eq!(
             SessionHealthClassifier.classify(&working, &quiet(90), &[], NOW),
@@ -257,9 +267,14 @@ mod tests {
 
     #[test]
     fn only_a_fresh_typed_fault_is_a_fault() {
-        let fresh = TypedReading { fresh_fault: true, quiet_since_ms: Some(NOW) };
+        let fresh = TypedReading {
+            fresh_fault: true,
+            quiet_since_ms: Some(NOW),
+        };
         for fault in [
-            HealthKind::Quota { reset_at_ms: Some(NOW + 180_000) },
+            HealthKind::Quota {
+                reset_at_ms: Some(NOW + 180_000),
+            },
             HealthKind::Quota { reset_at_ms: None },
             HealthKind::UpstreamError { status: Some(502) },
             HealthKind::UpstreamError { status: None },
@@ -268,7 +283,10 @@ mod tests {
             typed.health = Some(fault.clone());
             assert_eq!(classify(&typed, fresh), fault, "{fault:?}");
             // An already-consumed fault is not news.
-            assert_eq!(classify(&typed, TypedReading::default()), HealthKind::Healthy);
+            assert_eq!(
+                classify(&typed, TypedReading::default()),
+                HealthKind::Healthy
+            );
             // The same report without typed provenance is observe-only.
             let mut blind = typed.clone();
             blind.event_sequence = None;
@@ -283,18 +301,28 @@ mod tests {
     fn screen_text_alone_is_never_a_fault() {
         // The session's screen-derived lines name a 429 and a 502; nothing typed reported one.
         let typed = session("idle", "provider", true);
-        let fresh = TypedReading { fresh_fault: true, quiet_since_ms: Some(NOW) };
+        let fresh = TypedReading {
+            fresh_fault: true,
+            quiet_since_ms: Some(NOW),
+        };
         assert_eq!(classify(&typed, fresh), HealthKind::Healthy);
-        assert_eq!(classify(&session("idle", "screen", false), fresh), HealthKind::Healthy);
+        assert_eq!(
+            classify(&session("idle", "screen", false), fresh),
+            HealthKind::Healthy
+        );
     }
 
     #[test]
     fn failed_comes_from_daemon_telemetry() {
         let mut failed = session("unknown", "provider", true);
-        failed.health = Some(HealthKind::Failed { reason: "the agent exited".into() });
+        failed.health = Some(HealthKind::Failed {
+            reason: "the agent exited".into(),
+        });
         assert_eq!(
             classify(&failed, TypedReading::default()),
-            HealthKind::Failed { reason: "the agent exited".into() }
+            HealthKind::Failed {
+                reason: "the agent exited".into()
+            }
         );
     }
 
@@ -308,7 +336,10 @@ mod tests {
             reset_at_from_text("retry-after: 120\nTry again in 1 hour", NOW),
             Some(NOW + 3_600_000)
         );
-        assert_eq!(reset_at_from_text("quota exceeded\nno time given", NOW), None);
+        assert_eq!(
+            reset_at_from_text("quota exceeded\nno time given", NOW),
+            None
+        );
         assert_eq!(reset_at_from_text("", NOW), None);
         // A wall-clock reset is the next such time in UTC.
         assert_eq!(

@@ -49,11 +49,18 @@ impl LegacyStore {
                 (file, key)
             }
         };
-        let mut store =
-            Self { path, file, key, usernames: HashMap::new(), readonly_fallback: false };
+        let mut store = Self {
+            path,
+            file,
+            key,
+            usernames: HashMap::new(),
+            readonly_fallback: false,
+        };
         for item in &store.file.items {
             let payload = decrypt_item(item, &store.key)?;
-            store.usernames.insert(item.id.clone(), payload.username.clone());
+            store
+                .usernames
+                .insert(item.id.clone(), payload.username.clone());
         }
         if !store.path.exists() {
             store.persist()?;
@@ -74,7 +81,13 @@ impl LegacyStore {
                 usernames.insert(item.id.clone(), payload.username.clone());
             }
         }
-        Ok(Self { path, file, key, usernames, readonly_fallback: true })
+        Ok(Self {
+            path,
+            file,
+            key,
+            usernames,
+            readonly_fallback: true,
+        })
     }
 
     fn persist(&self) -> Result<(), VaultError> {
@@ -113,7 +126,10 @@ impl LegacyStore {
     }
 
     pub(crate) fn list(&self, query: Option<&str>) -> Vec<VaultItemSummary> {
-        let query = query.map(str::trim).filter(|q| !q.is_empty()).map(str::to_lowercase);
+        let query = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_lowercase);
         let mut items: Vec<VaultItemSummary> = self
             .file
             .items
@@ -127,12 +143,18 @@ impl LegacyStore {
                 })
             })
             .collect();
-        items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+        items.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         items
     }
 
     pub(crate) fn matches(&self, page_url: &str) -> Vec<VaultItemSummary> {
-        let Ok(origin) = origin_of_page(page_url) else { return Vec::new(); };
+        let Ok(origin) = origin_of_page(page_url) else {
+            return Vec::new();
+        };
         let mut items: Vec<VaultItemSummary> = self
             .file
             .items
@@ -140,7 +162,11 @@ impl LegacyStore {
             .filter(|item| item.origin == origin && self.is_readable(item))
             .map(|item| self.summary(item))
             .collect();
-        items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+        items.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         items
     }
 
@@ -160,13 +186,20 @@ impl LegacyStore {
         username: &str,
         password: &str,
     ) -> Result<SaveKind, VaultError> {
-        for item in self.file.items.iter().filter(|i| &i.origin == origin && self.is_readable(i)) {
+        for item in self
+            .file
+            .items
+            .iter()
+            .filter(|i| &i.origin == origin && self.is_readable(i))
+        {
             let payload = decrypt_item(item, &self.key)?;
             if payload.username == username {
                 return Ok(if payload.password == password {
                     SaveKind::Unchanged
                 } else {
-                    SaveKind::Update { id: item.id.clone() }
+                    SaveKind::Update {
+                        id: item.id.clone(),
+                    }
                 });
             }
         }
@@ -189,17 +222,29 @@ impl LegacyStore {
                     .file
                     .items
                     .iter()
-                    .find(|i| i.origin == origin && self.usernames.get(&i.id).map(String::as_str) == Some(username))
+                    .find(|i| {
+                        i.origin == origin
+                            && self.usernames.get(&i.id).map(String::as_str) == Some(username)
+                    })
                     .map(|i| i.id.clone())
                     .ok_or_else(|| VaultError::NotFound(username.to_string()))?;
                 Ok(self.summary(self.item(&id)?))
             }
             SaveKind::New => {
                 let id = uuid::Uuid::new_v4().to_string();
-                let payload = LoginPayload { username: username.to_string(), password: password.to_string() };
+                let payload = LoginPayload {
+                    username: username.to_string(),
+                    password: password.to_string(),
+                };
                 let record = seal_item(&self.key, (&id, &origin), &payload)?;
                 let now = now_ms();
-                self.file.items.push(StoredItem { id: id.clone(), origin, created_at: now, updated_at: now, record });
+                self.file.items.push(StoredItem {
+                    id: id.clone(),
+                    origin,
+                    created_at: now,
+                    updated_at: now,
+                    record,
+                });
                 self.usernames.insert(id.clone(), username.to_string());
                 if let Err(error) = self.persist() {
                     self.file.items.retain(|item| item.id != id);
@@ -221,7 +266,10 @@ impl LegacyStore {
         let current = decrypt_item(&item, &self.key)?;
         let password = password.unwrap_or(&current.password).to_string();
         validate(username, &password)?;
-        let payload = LoginPayload { username: username.to_string(), password };
+        let payload = LoginPayload {
+            username: username.to_string(),
+            password,
+        };
         let record = seal_item(&self.key, (id, &item.origin), &payload)?;
         let previous = (item.clone(), self.usernames.get(id).cloned());
         let index = self

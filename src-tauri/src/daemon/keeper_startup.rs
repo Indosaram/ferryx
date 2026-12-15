@@ -376,15 +376,17 @@ pub fn ensure_keeper(
     lock: &StartupLock,
     probe: &dyn Fn() -> bool,
 ) -> Result<KeeperStartupReport, KeeperStartupError> {
-    let payload = bundle_keeper_dir(executable).ok_or_else(|| KeeperStartupError::PayloadAbsent {
-        checked: executable.to_path_buf(),
-    })?;
+    let payload =
+        bundle_keeper_dir(executable).ok_or_else(|| KeeperStartupError::PayloadAbsent {
+            checked: executable.to_path_buf(),
+        })?;
     let service = keeper_launchd::keeper_service_for(
         crate::daemon::server::is_dev_runtime(),
         runtime_is_isolated(),
         &|key| std::env::var_os(key),
     )?;
-    let root = keeper_launchd::get_keeper_install_root().ok_or(KeeperServiceError::NoInstallRoot)?;
+    let root =
+        keeper_launchd::get_keeper_install_root().ok_or(KeeperServiceError::NoInstallRoot)?;
     let pass = KeeperInstallPass {
         service: &service,
         root: &root,
@@ -429,7 +431,13 @@ pub(crate) fn run_keeper_install_pass(
         .join(pass.version)
         .join(keeper_launchd::BINARY_NAME);
     let activation = if pass.may_activate {
-        activate_keeper(pass.service, &target_binary, pass.uid, pass.launchctl, probe)
+        activate_keeper(
+            pass.service,
+            &target_binary,
+            pass.uid,
+            pass.launchctl,
+            probe,
+        )
     } else {
         KeeperActivation::Skipped {
             reason: "a dev or isolated runtime never mutates a launchd job".to_string(),
@@ -626,12 +634,14 @@ pub fn start_production(
     terminal_service: std::sync::Arc<crate::terminal::TerminalService>,
     vault: std::sync::Arc<crate::vault::VaultBrokerSlot>,
 ) -> Result<KeeperStartupReport, KeeperStartupError> {
-    let store = crate::daemon::keeper_session::OwnershipStore::for_runtime()
-        .map_err(|error| KeeperStartupError::PayloadUnusable {
+    let store = crate::daemon::keeper_session::OwnershipStore::for_runtime().map_err(|error| {
+        KeeperStartupError::PayloadUnusable {
             detail: error.to_string(),
-        })?;
+        }
+    })?;
     let host = KeeperSessionHost::for_runtime();
-    let root = keeper_launchd::get_keeper_install_root().ok_or(KeeperServiceError::NoInstallRoot)?;
+    let root =
+        keeper_launchd::get_keeper_install_root().ok_or(KeeperServiceError::NoInstallRoot)?;
     let service = keeper_launchd::keeper_service_for(
         crate::daemon::server::is_dev_runtime(),
         runtime_is_isolated(),
@@ -713,9 +723,11 @@ pub fn start_production(
         true
     }));
     let service_for_restore = std::sync::Arc::clone(&terminal_service);
-    runtime.set_restore(std::sync::Arc::new(move |session_id: &str, bytes: &[u8]| {
-        service_for_restore.restore_checkpoint(session_id, bytes)
-    }));
+    runtime.set_restore(std::sync::Arc::new(
+        move |session_id: &str, bytes: &[u8]| {
+            service_for_restore.restore_checkpoint(session_id, bytes)
+        },
+    ));
     let runtime = std::sync::Arc::new(runtime);
     terminal_service.install_keeper(std::sync::Arc::clone(&runtime));
 
@@ -999,13 +1011,15 @@ fn apply_policy(
     // proves live and the flag is off, so an unchanged launch is never asked to decide.
     match policy.routes_new_sessions_to_keeper() {
         Some(false) => suppress_new_sessions()
-            .map(|()| {
-                crate::daemon::keeper_session::ActivationOutcome::Suppressed {
+            .map(
+                |()| crate::daemon::keeper_session::ActivationOutcome::Suppressed {
                     keeper_sessions: attached,
-                }
-            })
+                },
+            )
             .map_err(|error| KeeperStartupError::OwnershipWriteRefused { detail: error }),
-        _ => activate().map_err(|error| KeeperStartupError::OwnershipWriteRefused { detail: error }),
+        _ => {
+            activate().map_err(|error| KeeperStartupError::OwnershipWriteRefused { detail: error })
+        }
     }
 }
 
@@ -1104,7 +1118,7 @@ mod tests {
         assert_eq!(bundle_keeper_dir(&temp.path().join("bin/ferryx")), None);
     }
     use crate::daemon::keeper_session::{
-        OwnershipRecord, OwnershipStore, SessionOwner, KeeperSessionView,
+        KeeperSessionView, OwnershipRecord, OwnershipStore, SessionOwner,
     };
     use crate::daemon::launchd::generation::{Launchctl, LaunchctlOutput};
     use std::cell::RefCell;
@@ -1404,9 +1418,11 @@ mod tests {
             },
             &|| {
                 order.borrow_mut().push("activate".to_string());
-                Ok(crate::daemon::keeper_session::ActivationOutcome::Activated {
-                    keeper_pid: Some(1),
-                })
+                Ok(
+                    crate::daemon::keeper_session::ActivationOutcome::Activated {
+                        keeper_pid: Some(1),
+                    },
+                )
             },
             &|| {
                 order.borrow_mut().push("disable".to_string());
@@ -1432,9 +1448,7 @@ mod tests {
         assert!(attachment.unserved.is_empty());
         assert_eq!(
             outcome.expect("disable is a success"),
-            crate::daemon::keeper_session::ActivationOutcome::Suppressed {
-                keeper_sessions: 3
-            }
+            crate::daemon::keeper_session::ActivationOutcome::Suppressed { keeper_sessions: 3 }
         );
     }
 
@@ -1461,9 +1475,7 @@ mod tests {
         // The suppression count is what is actually served, not what was discovered.
         assert_eq!(
             outcome.expect("still a success"),
-            crate::daemon::keeper_session::ActivationOutcome::Suppressed {
-                keeper_sessions: 1
-            }
+            crate::daemon::keeper_session::ActivationOutcome::Suppressed { keeper_sessions: 1 }
         );
     }
 
@@ -1545,10 +1557,7 @@ mod tests {
         ]);
         assert_eq!(
             classify_occupancy(discovered, &evidence).expect("known occupancy"),
-            OccupancyState::Known(vec![
-                ("9.9.8".to_string(), 1),
-                ("9.9.9".to_string(), 2),
-            ])
+            OccupancyState::Known(vec![("9.9.8".to_string(), 1), ("9.9.9".to_string(), 2),])
         );
     }
 
@@ -1557,13 +1566,18 @@ mod tests {
         let fixture = Fixture::new();
         let store = fixture.store();
         let _lock = StartupLock::acquire(&fixture.root()).expect("startup lock");
-        let occupancy = classify_occupancy(Err(io_error(io::ErrorKind::NotFound)), &fixture.evidence(&store))
-            .expect("fresh install");
+        let occupancy = classify_occupancy(
+            Err(io_error(io::ErrorKind::NotFound)),
+            &fixture.evidence(&store),
+        )
+        .expect("fresh install");
         let service = fixture.service();
         let payload = fixture.payload();
         let launchctl = FakeLaunchctl::not_registered();
         let root = fixture.root();
-        let install = pass(&service, &root, &payload, &occupancy, &launchctl, true, &_lock);
+        let install = pass(
+            &service, &root, &payload, &occupancy, &launchctl, true, &_lock,
+        );
         let report = run_keeper_install_pass(&install, &|| false).expect("install pass");
 
         assert_eq!(report.generation.as_deref(), Some("9.9.9"));
@@ -1576,7 +1590,10 @@ mod tests {
         assert_eq!(mutations[0][2], fixture.plist().to_string_lossy());
 
         let plist = std::fs::read_to_string(fixture.plist()).expect("plist");
-        assert!(plist.contains(&fixture.target("9.9.9").to_string_lossy().into_owned()), "{plist}");
+        assert!(
+            plist.contains(&fixture.target("9.9.9").to_string_lossy().into_owned()),
+            "{plist}"
+        );
     }
 
     #[test]
@@ -1588,7 +1605,9 @@ mod tests {
         let launchctl = FakeLaunchctl::not_registered();
         let root = fixture.root();
         let lock = StartupLock::acquire(&root).expect("startup lock");
-        let install = pass(&service, &root, &payload, &occupancy, &launchctl, true, &lock);
+        let install = pass(
+            &service, &root, &payload, &occupancy, &launchctl, true, &lock,
+        );
         let report = run_keeper_install_pass(&install, &|| true).expect("install pass");
         assert_eq!(report.activation, KeeperActivation::AlreadyLive);
         assert!(report.keeper_live);
@@ -1604,9 +1623,14 @@ mod tests {
         let launchctl = FakeLaunchctl::not_registered();
         let root = fixture.root();
         let lock = StartupLock::acquire(&root).expect("startup lock");
-        let install = pass(&service, &root, &payload, &occupancy, &launchctl, false, &lock);
+        let install = pass(
+            &service, &root, &payload, &occupancy, &launchctl, false, &lock,
+        );
         let report = run_keeper_install_pass(&install, &|| false).expect("install pass");
-        assert!(matches!(report.activation, KeeperActivation::Skipped { .. }));
+        assert!(matches!(
+            report.activation,
+            KeeperActivation::Skipped { .. }
+        ));
         assert!(!report.activation.start_issued());
         assert!(launchctl.calls().is_empty(), "{:?}", launchctl.calls());
     }
@@ -1690,7 +1714,9 @@ mod tests {
         let fixture = Fixture::new();
         std::fs::write(
             fixture.plist(),
-            fixture.service().render(Path::new("/opt/other/keeper"), true),
+            fixture
+                .service()
+                .render(Path::new("/opt/other/keeper"), true),
         )
         .expect("plist");
         let launchctl = FakeLaunchctl::not_registered();
@@ -1723,7 +1749,9 @@ mod tests {
         let launchctl = FakeLaunchctl::not_registered();
         let root = fixture.root();
         let lock = StartupLock::acquire(&root).expect("startup lock");
-        let install = pass(&service, &root, &payload, &occupancy, &launchctl, true, &lock);
+        let install = pass(
+            &service, &root, &payload, &occupancy, &launchctl, true, &lock,
+        );
         let error = run_keeper_install_pass(&install, &|| false)
             .expect_err("an occupied generation must refuse the repoint");
         assert!(

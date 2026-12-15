@@ -67,7 +67,9 @@ pub extern "C" fn MahoMessagesExtractOtp(
                 serde_json::to_string(&value).map_err(crate::error::MailFfiError::from)
             })
             .await
-            .map_err(|e| crate::error::MailFfiError::Internal(format!("messages join error: {e}")))?
+            .map_err(|e| {
+                crate::error::MailFfiError::Internal(format!("messages join error: {e}"))
+            })?
         });
         spawn_read_task(rt, callback, AtomicPtr::new(user_data), fut);
         true
@@ -151,14 +153,17 @@ fn best_messages_candidate(
          ORDER BY m.date DESC
          LIMIT ?2",
     )?;
-    let rows = stmt.query_map(rusqlite::params![cutoff_apple_ns, MAX_SCANNED_MESSAGES], |row| {
-        Ok((
-            row.get::<_, Option<String>>(0)?,
-            row.get::<_, Option<Vec<u8>>>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, Option<String>>(3)?,
-        ))
-    })?;
+    let rows = stmt.query_map(
+        rusqlite::params![cutoff_apple_ns, MAX_SCANNED_MESSAGES],
+        |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<Vec<u8>>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        },
+    )?;
 
     let mut best: Option<OtpCandidate> = None;
     for row in rows {
@@ -185,7 +190,10 @@ fn best_messages_candidate(
         };
         if let Some(cand) = best_otp_candidate(&msg) {
             // Rows are newest first, so a tie keeps the most recent code.
-            if best.as_ref().is_none_or(|cur| cand.confidence > cur.confidence) {
+            if best
+                .as_ref()
+                .is_none_or(|cur| cand.confidence > cur.confidence)
+            {
                 best = Some(cand);
             }
         }

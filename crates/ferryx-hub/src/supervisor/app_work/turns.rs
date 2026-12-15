@@ -39,8 +39,13 @@ impl TurnRegistry {
 
     /// The sessions the live turn `turn` addressed with @; none without such a turn.
     pub(super) fn mentions(&self, turn: Option<u64>) -> Vec<SessionRef> {
-        turn.and_then(|token| self.lock().live.get(&token).map(|live| live.mentions.clone()))
-            .unwrap_or_default()
+        turn.and_then(|token| {
+            self.lock()
+                .live
+                .get(&token)
+                .map(|live| live.mentions.clone())
+        })
+        .unwrap_or_default()
     }
 
     /// Records one submit's outcome on the live turn `turn`.
@@ -65,15 +70,18 @@ impl AppTurnGuard {
         owner_text: &str,
         question_id: &str,
     ) -> Self {
-        Self::register(turns, AppTurn {
-            channel: APP_TURNS,
-            binding_id: None,
-            request_id: request_id.to_owned(),
-            text: owner_text.to_owned(),
-            question: Some(QuestionAnswer::Named(question_id.to_owned())),
-            mentions: Vec::new(),
-            outcomes: Vec::new(),
-        })
+        Self::register(
+            turns,
+            AppTurn {
+                channel: APP_TURNS,
+                binding_id: None,
+                request_id: request_id.to_owned(),
+                text: owner_text.to_owned(),
+                question: Some(QuestionAnswer::Named(question_id.to_owned())),
+                mentions: Vec::new(),
+                outcomes: Vec::new(),
+            },
+        )
     }
 
     /// Registers one turn of `channel` whose message is `text`.
@@ -108,15 +116,18 @@ impl AppTurnGuard {
         binding_id: Option<String>,
         question: Option<QuestionAnswer>,
     ) -> Self {
-        Self::register(turns, AppTurn {
-            channel,
-            binding_id,
-            request_id: request_id.to_owned(),
-            text: text.to_owned(),
-            question,
-            mentions: Vec::new(),
-            outcomes: Vec::new(),
-        })
+        Self::register(
+            turns,
+            AppTurn {
+                channel,
+                binding_id,
+                request_id: request_id.to_owned(),
+                text: text.to_owned(),
+                question,
+                mentions: Vec::new(),
+                outcomes: Vec::new(),
+            },
+        )
     }
 
     pub(super) fn register(turns: &Arc<TurnRegistry>, turn: AppTurn) -> Self {
@@ -137,15 +148,18 @@ impl AppTurnGuard {
         owner_text: &str,
         mentions: Vec<SessionRef>,
     ) -> Self {
-        Self::register(turns, AppTurn {
-            channel: APP_TURNS,
-            binding_id: None,
-            request_id: request_id.to_owned(),
-            text: owner_text.to_owned(),
-            question: None,
-            mentions,
-            outcomes: Vec::new(),
-        })
+        Self::register(
+            turns,
+            AppTurn {
+                channel: APP_TURNS,
+                binding_id: None,
+                request_id: request_id.to_owned(),
+                text: owner_text.to_owned(),
+                question: None,
+                mentions,
+                outcomes: Vec::new(),
+            },
+        )
     }
 
     /// The turn token to pass to `MhcSupervisor::converse_in_turn`.
@@ -198,12 +212,8 @@ pub async fn converse_for_question(
     question_id: &str,
     message: &str,
 ) -> Result<String, SupervisorFault> {
-    let turn = AppTurnGuard::begin_for_question(
-        &supervisor.turns(),
-        request_id,
-        owner_text,
-        question_id,
-    );
+    let turn =
+        AppTurnGuard::begin_for_question(&supervisor.turns(), request_id, owner_text, question_id);
     supervisor
         .converse_in_turn(&app_scope(), Some(turn.token()), message)
         .await
@@ -211,7 +221,11 @@ pub async fn converse_for_question(
 
 /// Whether `turn` may act: no token (an untracked caller) or the token of a live turn of
 /// `channel`.
-pub(super) fn turn_current(turns: &TurnRegistry, channel: &OwnerChannel, turn: Option<u64>) -> bool {
+pub(super) fn turn_current(
+    turns: &TurnRegistry,
+    channel: &OwnerChannel,
+    turn: Option<u64>,
+) -> bool {
     match turn {
         None => true,
         Some(token) => turns
@@ -226,7 +240,11 @@ pub(super) fn turn_current(turns: &TurnRegistry, channel: &OwnerChannel, turn: O
 /// with more than one kind of turn on one channel key (a Telegram chat's own words and the
 /// messages its owner forwards) reads which kind the request belongs to from here.
 pub(crate) fn live_turn_channel(turns: &TurnRegistry, turn: Option<u64>) -> Option<OwnerChannel> {
-    turns.lock().live.get(&turn?).map(|live| live.channel.clone())
+    turns
+        .lock()
+        .live
+        .get(&turn?)
+        .map(|live| live.channel.clone())
 }
 
 /// The actor of the live `channel` turn `turn` acts in, for the installation's `owner`; `None`

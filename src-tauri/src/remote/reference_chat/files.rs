@@ -58,7 +58,7 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use crate::scoped_contracts::{
-    AttachmentReceipt, ScopeErrorCode, ATTACHMENT_MAX_FILE_BYTES, ATTACHMENT_MAX_FILES_PER_TURN,
+    AttachmentReceipt, ScopeErrorCode, ATTACHMENT_MAX_FILES_PER_TURN, ATTACHMENT_MAX_FILE_BYTES,
     ATTACHMENT_MAX_TURN_BYTES, ATTACHMENT_UNREFERENCED_TTL_MS,
 };
 
@@ -108,7 +108,8 @@ impl ReferencePreviewLease {
                     lease.retained.lock().take();
                 }
                 Ok::<_, crate::ipc::error::IpcError>(())
-            }).await;
+            })
+            .await;
         });
         let _ = lease.expiry.set(task.abort_handle());
         lease
@@ -204,8 +205,7 @@ pub fn reference_mention_path_is_safe(relative: &str) -> bool {
     if relative.chars().any(char::is_control) {
         return false;
     }
-    if relative.starts_with('/') || relative.contains(char::from(92)) || relative.starts_with('~')
-    {
+    if relative.starts_with('/') || relative.contains(char::from(92)) || relative.starts_with('~') {
         return false;
     }
     if reference_has_drive_prefix(relative) {
@@ -319,7 +319,11 @@ pub fn read_reference_staged_file(
 ) -> Result<Vec<u8>, ScopeErrorCode> {
     use std::io::{Read as _, Seek as _};
 
-    if !file.metadata().map_err(|_| ScopeErrorCode::NotFound)?.is_file() {
+    if !file
+        .metadata()
+        .map_err(|_| ScopeErrorCode::NotFound)?
+        .is_file()
+    {
         return Err(ScopeErrorCode::NotFound);
     }
     file.seek(std::io::SeekFrom::Start(0))
@@ -718,17 +722,17 @@ fn write_reference_staged_file(path: &Path, bytes: &[u8]) -> std::io::Result<std
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use crate::scoped_contracts::AttachmentMediaType;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use sha2::{Digest, Sha256};
 
     // rs-files-routes-r6-1
     #[test]
     fn a_staged_handle_read_refuses_an_oversized_file_and_a_size_mismatch() {
         let root = scratch_dir();
-        let (mut receipt, mut file) = stage_reference_file_with_preview_in(
-            "host-test", &root, &payload("shot.png", b"png!"),
-        ).expect("stage");
+        let (mut receipt, mut file) =
+            stage_reference_file_with_preview_in("host-test", &root, &payload("shot.png", b"png!"))
+                .expect("stage");
         assert_eq!(
             read_reference_staged_file(&mut file, &receipt.receipt).expect("the staged file reads"),
             b"png!".to_vec()
@@ -741,7 +745,8 @@ mod tests {
         );
 
         let big = vec![0u8; (ATTACHMENT_MAX_FILE_BYTES + 1) as usize];
-        let mut big_file = write_reference_staged_file(&root.join("big.png"), &big).expect("write big");
+        let mut big_file =
+            write_reference_staged_file(&root.join("big.png"), &big).expect("write big");
         assert_eq!(
             read_reference_staged_file(&mut big_file, &receipt.receipt),
             Err(ScopeErrorCode::PayloadTooLarge),
@@ -754,13 +759,19 @@ mod tests {
     #[test]
     fn staging_cleanup_removes_a_directory_while_its_preview_handle_is_retained() {
         let root = scratch_dir();
-        let (receipt, mut file) = stage_reference_file_with_preview_in(
-            "host-test", &root, &payload("held.txt", b"held"),
-        ).expect("stage");
+        let (receipt, mut file) =
+            stage_reference_file_with_preview_in("host-test", &root, &payload("held.txt", b"held"))
+                .expect("stage");
         let dir = staged_dir(&root, &receipt.receipt.attachment_id);
         assert!(reference_cancel_staged_file(&dir));
-        assert!(!dir.exists(), "the cleanup used by cancellation must remove the directory");
-        assert_eq!(read_reference_staged_file(&mut file, &receipt.receipt).expect("retained file"), b"held");
+        assert!(
+            !dir.exists(),
+            "the cleanup used by cancellation must remove the directory"
+        );
+        assert_eq!(
+            read_reference_staged_file(&mut file, &receipt.receipt).expect("retained file"),
+            b"held"
+        );
         drop(file);
         std::fs::remove_dir_all(root).expect("cleanup root");
     }
@@ -886,7 +897,10 @@ mod tests {
     #[test]
     fn mention_paths_must_be_relative_and_free_of_parent_components() {
         for good in ["shot.png", "sub/dir/shot.png", "a-b_c.1.png"] {
-            assert!(reference_mention_path_is_safe(good), "{good} must be accepted");
+            assert!(
+                reference_mention_path_is_safe(good),
+                "{good} must be accepted"
+            );
         }
 
         let mut windows_absolute = String::new();
@@ -913,7 +927,10 @@ mod tests {
             "C:/windows",
             "sub/./shot.png",
         ] {
-            assert!(!reference_mention_path_is_safe(bad), "{bad} must be refused");
+            assert!(
+                !reference_mention_path_is_safe(bad),
+                "{bad} must be refused"
+            );
         }
         assert!(!reference_mention_path_is_safe(&windows_absolute));
         assert!(!reference_mention_path_is_safe(&backslash_relative));
@@ -1078,8 +1095,14 @@ mod tests {
     #[test]
     fn append_mention_is_whitespace_aware() {
         assert_eq!(reference_append_mention("", "shot.png"), "@shot.png ");
-        assert_eq!(reference_append_mention("hello", "shot.png"), "hello @shot.png ");
-        assert_eq!(reference_append_mention("hello ", "shot.png"), "hello @shot.png ");
+        assert_eq!(
+            reference_append_mention("hello", "shot.png"),
+            "hello @shot.png "
+        );
+        assert_eq!(
+            reference_append_mention("hello ", "shot.png"),
+            "hello @shot.png "
+        );
 
         let mut with_newline = String::from("hello");
         with_newline.push(char::from(10));
@@ -1199,7 +1222,10 @@ mod tests {
         let survived = victim.exists();
         let _ = std::fs::remove_dir_all(&worktree);
         let _ = std::fs::remove_dir_all(&outside);
-        assert!(survived, "a prune must not delete through a symlinked staging base");
+        assert!(
+            survived,
+            "a prune must not delete through a symlinked staging base"
+        );
         assert_eq!(removed, 0);
     }
 
@@ -1218,7 +1244,9 @@ mod tests {
             "a staging base that is a symlink must be refused"
         );
         assert_eq!(
-            std::fs::read_dir(&elsewhere).expect("read elsewhere").count(),
+            std::fs::read_dir(&elsewhere)
+                .expect("read elsewhere")
+                .count(),
             0,
             "nothing may be written through a planted symlink"
         );
@@ -1282,9 +1310,16 @@ mod tests {
         });
         let mode = base_mode(&base);
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(result, Ok(()), "an existing base on a modeless filesystem must be accepted");
+        assert_eq!(
+            result,
+            Ok(()),
+            "an existing base on a modeless filesystem must be accepted"
+        );
         assert_eq!(chmod_calls, 1, "the base is tightened before it is judged");
-        assert_eq!(mode, 0o777, "the simulated modeless filesystem kept reporting 0777");
+        assert_eq!(
+            mode, 0o777,
+            "the simulated modeless filesystem kept reporting 0777"
+        );
     }
 
     /// rs-files-routes-rfinal2-1: the TTL sweep still reaches a staging base on a filesystem
@@ -1337,7 +1372,10 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&prune_root);
-        assert!(staged.is_ok(), "a later stage into an existing base must succeed: {staged:?}");
+        assert!(
+            staged.is_ok(),
+            "a later stage into an existing base must succeed: {staged:?}"
+        );
         assert_eq!(staged_mode, 0o700, "the staging base is tightened to 0700");
         assert_eq!(removed, 1, "the sweep reaches a tightened base");
         assert_eq!(pruned_mode, 0o700);
@@ -1378,12 +1416,21 @@ mod tests {
 
     #[test]
     fn routes_and_ttl_reuse_the_frozen_contract() {
-        assert_eq!(reference_files_route("sess-1"), "/api/v1/reference-chat/sess-1/files");
+        assert_eq!(
+            reference_files_route("sess-1"),
+            "/api/v1/reference-chat/sess-1/files"
+        );
         assert_eq!(
             reference_file_route("sess-1", "att-9"),
             "/api/v1/reference-chat/sess-1/files/att-9"
         );
-        assert_eq!(reference_unreferenced_ttl_ms(), ATTACHMENT_UNREFERENCED_TTL_MS);
-        assert_eq!(reference_staging_failure_code(), ScopeErrorCode::Unsupported);
+        assert_eq!(
+            reference_unreferenced_ttl_ms(),
+            ATTACHMENT_UNREFERENCED_TTL_MS
+        );
+        assert_eq!(
+            reference_staging_failure_code(),
+            ScopeErrorCode::Unsupported
+        );
     }
 }

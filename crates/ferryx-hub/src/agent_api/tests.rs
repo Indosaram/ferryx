@@ -57,9 +57,14 @@ async fn lanes_carry_status_pause_brief_and_notifying_transitions() {
     )
     .await
     .unwrap();
-    crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "bb", "session:lead")
-        .await
-        .unwrap();
+    crate::lanes::pause::pause(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        "bb",
+        "session:lead",
+    )
+    .await
+    .unwrap();
     let app = router_with(pool.clone(), None);
     let (status, body) = call(&app, "GET", "/lanes", "").await;
     assert_eq!(status, StatusCode::OK);
@@ -226,12 +231,18 @@ async fn requests_list_bot_items_of_each_requester_with_the_locale() {
     insert_item(&pool, "c", "여신님😍", "owner", "2026-10-21T10:00:00+00:00").await;
     insert_item(&pool, "d", "다른사람", "bot", "2026-10-21T10:00:00+00:00").await;
     let value = requests_value(&pool, &["여신님".to_owned()]).await.unwrap();
-    assert_eq!(value["requesters"], json!([{"name": "여신님", "label": "여신님"}]));
+    assert_eq!(
+        value["requesters"],
+        json!([{"name": "여신님", "label": "여신님"}])
+    );
     assert_eq!(value["locale"]["korean"], true);
     assert_eq!(value["locale"]["timezone"], "Asia/Seoul");
     let items = value["items"].as_array().unwrap();
     assert_eq!(
-        items.iter().map(|i| i["item_id"].as_str().unwrap()).collect::<Vec<_>>(),
+        items
+            .iter()
+            .map(|i| i["item_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
         vec!["a", "b"]
     );
     assert_eq!(items[0]["requester"], "여신님");
@@ -308,7 +319,9 @@ async fn sessions_list_snapshots_and_the_board_and_actions_reach_the_pane() {
     assert_eq!(body["board"]["sessions"][0]["session_id"], "a");
     assert_eq!(body["board"]["machines"][0]["machine"], "local");
     let lists = |ops: &[(Option<String>, AgentOp)]| {
-        ops.iter().filter(|(_, op)| matches!(op, AgentOp::List)).count()
+        ops.iter()
+            .filter(|(_, op)| matches!(op, AgentOp::List))
+            .count()
     };
     assert_eq!(lists(&control.ops()), 1);
     // Without refresh the last snapshot is served; nothing is mirrored into tracker issues.
@@ -320,7 +333,13 @@ async fn sessions_list_snapshots_and_the_board_and_actions_reach_the_pane() {
         .unwrap();
     assert_eq!(issues, 0);
 
-    let (status, body) = call(&app, "POST", "/sessions/local/a/send", r#"{"text":" hello "}"#).await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/sessions/local/a/send",
+        r#"{"text":" hello "}"#,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);
     assert!(body["result"].is_object());
@@ -346,11 +365,15 @@ async fn sessions_list_snapshots_and_the_board_and_actions_reach_the_pane() {
         .filter(|(_, op)| !matches!(op, AgentOp::List))
         .map(|(_, op)| op)
         .collect();
-    assert!(matches!(&ops[0], AgentOp::Send { session_id, text, .. } if session_id == "a" && text == "hello"));
+    assert!(
+        matches!(&ops[0], AgentOp::Send { session_id, text, .. } if session_id == "a" && text == "hello")
+    );
     assert!(matches!(&ops[1], AgentOp::Stop { session_id, .. } if session_id == "a"));
     assert!(matches!(&ops[2], AgentOp::Read { .. }));
-    assert!(matches!(&ops[3], AgentOp::Answer { prompt_id, screen_revision, answer, .. }
-        if prompt_id == "prompt-1" && screen_revision == "r9" && answer == &json!({"optionIndex": 1})));
+    assert!(
+        matches!(&ops[3], AgentOp::Answer { prompt_id, screen_revision, answer, .. }
+        if prompt_id == "prompt-1" && screen_revision == "r9" && answer == &json!({"optionIndex": 1}))
+    );
     assert!(matches!(&ops[5], AgentOp::Answer { prompt_id, answer, .. }
         if prompt_id == "prompt-7" && answer == &json!({"customText": "use main"})));
 }
@@ -394,12 +417,22 @@ async fn lane_detail_serves_the_panel_row_history_transcript_and_events() {
         .execute(&pool)
         .await
         .unwrap();
-    crate::lanes::state::transition(&pool, "a", crate::lanes::state::LaneStatus::Blocked, Some("stuck"))
-        .await
-        .unwrap();
-    crate::lanes::state::transition(&pool, "a", crate::lanes::state::LaneStatus::Working, Some("unstuck"))
-        .await
-        .unwrap();
+    crate::lanes::state::transition(
+        &pool,
+        "a",
+        crate::lanes::state::LaneStatus::Blocked,
+        Some("stuck"),
+    )
+    .await
+    .unwrap();
+    crate::lanes::state::transition(
+        &pool,
+        "a",
+        crate::lanes::state::LaneStatus::Working,
+        Some("unstuck"),
+    )
+    .await
+    .unwrap();
     for n in 0..205 {
         sqlx::query("INSERT INTO lane_transcript(lane_key, at, role, text) VALUES('a', '2020', 'assistant', ?)")
             .bind(format!("t{n}"))
@@ -430,7 +463,10 @@ async fn lane_detail_serves_the_panel_row_history_transcript_and_events() {
     }
     let history = body["history"].as_array().unwrap();
     assert_eq!(
-        history.iter().map(|h| h["to_status"].as_str().unwrap()).collect::<Vec<_>>(),
+        history
+            .iter()
+            .map(|h| h["to_status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
         vec!["blocked", "working"]
     );
     assert_eq!(history[1]["reason"], "unstuck");
@@ -484,7 +520,15 @@ async fn a_supervisor_owned_lane_is_refused_before_the_transition_is_judged() {
         operations: OperationClass::BASELINE.to_vec(),
         turn_limit: None,
     };
-    let key = match submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() {
+    let key = match submit_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor,
+        &work,
+    )
+    .await
+    .unwrap()
+    {
         SubmitOutcome::Admitted(work) => work.receipt.lane_key,
         other => panic!("expected an admitted goal, got {other:?}"),
     };
@@ -508,7 +552,10 @@ async fn a_supervisor_owned_lane_is_refused_before_the_transition_is_judged() {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{action}");
         assert!(
-            body["error"].as_str().unwrap().starts_with("SUPERVISOR_OWNED:"),
+            body["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("SUPERVISOR_OWNED:"),
             "{action}: {body}"
         );
     }

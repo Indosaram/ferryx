@@ -260,11 +260,7 @@ pub fn resolve_installed_browser_profile_dir(
     }
     let mut base = match home_dir {
         Some(path) => path.to_path_buf(),
-        None => {
-            return Err(BrowserError::CookieImport(
-                "home directory unknown".into(),
-            ))
-        }
+        None => return Err(BrowserError::CookieImport("home directory unknown".into())),
     };
 
     #[cfg(target_os = "macos")]

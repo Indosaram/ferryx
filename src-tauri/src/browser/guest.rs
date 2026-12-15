@@ -79,8 +79,9 @@ pub fn parse_browser_guest_action(url: &Url, expected_nonce: &str) -> Option<Bro
             }
         }
         // A bare popupclose (the old popup self-close) is gone: it closed any tab.
-        POPUP_CLOSE_HOST => query_value(url, "handle")
-            .map(|handle| BrowserGuestAction::PopupCloseHandle { handle }),
+        POPUP_CLOSE_HOST => {
+            query_value(url, "handle").map(|handle| BrowserGuestAction::PopupCloseHandle { handle })
+        }
         OPENER_HOST => {
             query_value(url, "msg").map(|message| BrowserGuestAction::OpenerMessage { message })
         }
@@ -208,7 +209,11 @@ pub fn browser_guest_bridge_script(nonce: &str, is_popup: bool) -> String {
         )
         .replace(
             WINDOW_CLOSE_BODY_PLACEHOLDER,
-            if is_popup { POPUP_WINDOW_CLOSE_BODY } else { TAB_WINDOW_CLOSE_BODY },
+            if is_popup {
+                POPUP_WINDOW_CLOSE_BODY
+            } else {
+                TAB_WINDOW_CLOSE_BODY
+            },
         )
         .replace(
             BRIDGE_HARD_RELOAD_PLACEHOLDER,
@@ -903,17 +908,28 @@ pub fn parse_dialog_envelope(raw: &str) -> Option<Option<(String, String)>> {
     if !envelope.open {
         return Some(None);
     }
-    let kind = envelope.dialog_type.filter(|kind| matches!(kind.as_str(), "alert" | "confirm" | "prompt"))?;
-    let message: String = envelope.message.unwrap_or_default().chars().take(1024).collect();
+    let kind = envelope
+        .dialog_type
+        .filter(|kind| matches!(kind.as_str(), "alert" | "confirm" | "prompt"))?;
+    let message: String = envelope
+        .message
+        .unwrap_or_default()
+        .chars()
+        .take(1024)
+        .collect();
     Some(Some((kind, message)))
 }
 
-pub fn parse_dialog_entry(raw_json: &str) -> Result<crate::browser::model::BrowserDialogEntry, String> {
+pub fn parse_dialog_entry(
+    raw_json: &str,
+) -> Result<crate::browser::model::BrowserDialogEntry, String> {
     if let Ok(entry) = serde_json::from_str::<crate::browser::model::BrowserDialogEntry>(raw_json) {
         return Ok(entry);
     }
     if let Ok(unquoted) = serde_json::from_str::<String>(raw_json) {
-        if let Ok(entry) = serde_json::from_str::<crate::browser::model::BrowserDialogEntry>(&unquoted) {
+        if let Ok(entry) =
+            serde_json::from_str::<crate::browser::model::BrowserDialogEntry>(&unquoted)
+        {
             return Ok(entry);
         }
     }
@@ -1143,7 +1159,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             parse_browser_guest_action(&notify, TEST_NONCE),
-            Some(BrowserGuestAction::PageNotification { message: r#"{"op":"request"}"#.into() })
+            Some(BrowserGuestAction::PageNotification {
+                message: r#"{"op":"request"}"#.into()
+            })
         );
         let wrong_nonce =
             Url::parse("https://notify.ferryx.invalid/?msg=%7B%7D&nonce=other").unwrap();
@@ -1190,7 +1208,10 @@ mod tests {
             "https://popup.ferryx.invalid/?url=https%3A%2F%2Fapp.example.com&op=navigate&nonce={TEST_NONCE}"
         ))
         .unwrap();
-        assert_eq!(parse_browser_guest_action(&missing_handle, TEST_NONCE), None);
+        assert_eq!(
+            parse_browser_guest_action(&missing_handle, TEST_NONCE),
+            None
+        );
 
         // `window.opener.postMessage(data, targetOrigin)` from the popup.
         let message = Url::parse(&format!(
@@ -1218,7 +1239,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             parse_browser_guest_action(&handle_close, TEST_NONCE),
-            Some(BrowserGuestAction::PopupCloseHandle { handle: "p1".into() })
+            Some(BrowserGuestAction::PopupCloseHandle {
+                handle: "p1".into()
+            })
         );
 
         // `handle.close()` carried via popup.ferryx.invalid with op=close.
@@ -1228,7 +1251,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             parse_browser_guest_action(&op_close, TEST_NONCE),
-            Some(BrowserGuestAction::PopupCloseHandle { handle: "p2".into() })
+            Some(BrowserGuestAction::PopupCloseHandle {
+                handle: "p2".into()
+            })
         );
 
         // `handle.postMessage(msg)` from opener to child popup.
@@ -1260,19 +1285,31 @@ mod tests {
             "https://opener.ferryx.invalid/?msg=%7B%22data%22%3A%22steal%22%7D&nonce=attacker-guess",
         )
         .unwrap();
-        assert_eq!(parse_browser_guest_action(&forged_message, TEST_NONCE), None);
+        assert_eq!(
+            parse_browser_guest_action(&forged_message, TEST_NONCE),
+            None
+        );
 
         let forged_close =
             Url::parse("https://popupclose.ferryx.invalid/?nonce=attacker-guess").unwrap();
         assert_eq!(parse_browser_guest_action(&forged_close, TEST_NONCE), None);
 
         let forged_handle_close =
-            Url::parse("https://popupclose.ferryx.invalid/?handle=p1&nonce=attacker-guess").unwrap();
-        assert_eq!(parse_browser_guest_action(&forged_handle_close, TEST_NONCE), None);
+            Url::parse("https://popupclose.ferryx.invalid/?handle=p1&nonce=attacker-guess")
+                .unwrap();
+        assert_eq!(
+            parse_browser_guest_action(&forged_handle_close, TEST_NONCE),
+            None
+        );
 
-        let forged_popup_msg =
-            Url::parse("https://popup.ferryx.invalid/?op=message&handle=p1&msg=%7B%7D&nonce=attacker-guess").unwrap();
-        assert_eq!(parse_browser_guest_action(&forged_popup_msg, TEST_NONCE), None);
+        let forged_popup_msg = Url::parse(
+            "https://popup.ferryx.invalid/?op=message&handle=p1&msg=%7B%7D&nonce=attacker-guess",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_browser_guest_action(&forged_popup_msg, TEST_NONCE),
+            None
+        );
 
         // Missing nonce is the legacy shape any page can produce, so it is refused too.
         let legacy_open = Url::parse(
@@ -1283,7 +1320,10 @@ mod tests {
         let legacy_close = Url::parse("https://popupclose.ferryx.invalid/").unwrap();
         assert_eq!(parse_browser_guest_action(&legacy_close, TEST_NONCE), None);
         let legacy_message = Url::parse("https://opener.ferryx.invalid/?msg=%7B%7D").unwrap();
-        assert_eq!(parse_browser_guest_action(&legacy_message, TEST_NONCE), None);
+        assert_eq!(
+            parse_browser_guest_action(&legacy_message, TEST_NONCE),
+            None
+        );
     }
 
     #[test]
@@ -1314,7 +1354,10 @@ mod tests {
             .find(start_marker)
             .expect("the bridge must install its own window.close")
             + start_marker.len();
-        let end = start + script[start..].find("\n  };").expect("window.close body must end");
+        let end = start
+            + script[start..]
+                .find("\n  };")
+                .expect("window.close body must end");
         &script[start..end]
     }
 
@@ -1327,9 +1370,22 @@ mod tests {
             "Object.defineProperty(window, 'close', {\n      value: ferryxWindowClose,\n      writable: false,\n      configurable: false,"
         ));
         let body = window_close_body(&normal);
-        assert!(body.contains("pushConsoleEntry('warn'"), "a blocked close should say so");
-        for forbidden in ["postIntent", "route", "assign", "selfClose", "popupclose", "originalClose"] {
-            assert!(!body.contains(forbidden), "non-popup window.close must route nothing: {forbidden}");
+        assert!(
+            body.contains("pushConsoleEntry('warn'"),
+            "a blocked close should say so"
+        );
+        for forbidden in [
+            "postIntent",
+            "route",
+            "assign",
+            "selfClose",
+            "popupclose",
+            "originalClose",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "non-popup window.close must route nothing: {forbidden}"
+            );
         }
         assert!(!normal.contains("op: 'selfClose'"));
     }
@@ -1342,7 +1398,10 @@ mod tests {
         ));
         let body = window_close_body(&popup);
         assert!(body.contains("postIntent({ op: 'selfClose' })"));
-        assert!(!body.contains("route"), "the self-close stays a broker intent, never a page route");
+        assert!(
+            !body.contains("route"),
+            "the self-close stays a broker intent, never a page route"
+        );
     }
 
     #[test]
@@ -1413,7 +1472,8 @@ mod tests {
         for is_popup in [false, true] {
             let script = browser_guest_bridge_script(TEST_NONCE, is_popup);
             assert!(
-                !script.contains("Object.getOwnPropertyDescriptor(Event.prototype, 'isTrusted').get;"),
+                !script
+                    .contains("Object.getOwnPropertyDescriptor(Event.prototype, 'isTrusted').get;"),
                 "instantiated script must not contain unguarded prototype getter"
             );
             assert!(
@@ -1445,7 +1505,10 @@ mod tests {
         // frame-confusion filter now, but there is still no reason to publish it.
         for is_popup in [false, true] {
             let script = browser_guest_bridge_script(TEST_NONCE, is_popup);
-            assert!(!script.contains("__ferryxRoute"), "the nonce router must not be published");
+            assert!(
+                !script.contains("__ferryxRoute"),
+                "the nonce router must not be published"
+            );
             for line in script.lines() {
                 let trimmed = line.trim();
                 let assigns_router = trimmed.contains("= route;")
@@ -1454,7 +1517,10 @@ mod tests {
                     || trimmed.contains("value: route,")
                     || trimmed.contains("value: routeParams,")
                     || trimmed.contains("value: postIntent,");
-                assert!(!assigns_router, "bridge must not hand the router to page script: {trimmed}");
+                assert!(
+                    !assigns_router,
+                    "bridge must not hand the router to page script: {trimmed}"
+                );
             }
             assert!(!script.contains("__ferryxPickReady"));
         }
@@ -1553,15 +1619,26 @@ mod tests {
                 "click.ferryx.invalid",
                 "modclick.ferryx.invalid",
             ] {
-                assert!(!script.contains(&format!("'{host}'")), "{host} must be gone");
+                assert!(
+                    !script.contains(&format!("'{host}'")),
+                    "{host} must be gone"
+                );
             }
             assert!(!script.contains("__ferryxPickReady"));
             // No op=open route parameter: popup open is only a broker intent now.
             assert!(!script.contains("handle: handleId, op: 'open'"));
             assert!(!script.contains("routeParams('popup.ferryx.invalid', { url: initial"));
             assert!(!script.contains("routeHost('popupclose.ferryx.invalid')"));
-            for action in ["tab-close", "tab-new-browser", "command-palette", "workspace-select-"] {
-                assert!(!script.contains(&format!("'{action}")), "{action} must not be page-sourced");
+            for action in [
+                "tab-close",
+                "tab-new-browser",
+                "command-palette",
+                "workspace-select-",
+            ] {
+                assert!(
+                    !script.contains(&format!("'{action}")),
+                    "{action} must not be page-sourced"
+                );
             }
         }
     }

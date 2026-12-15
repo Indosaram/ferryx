@@ -25,8 +25,9 @@ fn load_device_principals(
         .get_meta(DEVICE_PRINCIPALS_KEY)
         .map_err(|_| DeviceSyncError::Store)?
     {
-        Some(bytes) if !bytes.is_empty() => serde_json::from_slice(&bytes)
-            .map_err(|_| DeviceSyncError::InvalidRecord),
+        Some(bytes) if !bytes.is_empty() => {
+            serde_json::from_slice(&bytes).map_err(|_| DeviceSyncError::InvalidRecord)
+        }
         _ => Ok(BTreeMap::new()),
     }
 }
@@ -94,8 +95,7 @@ pub fn request_device_join(
     join: VaultDeviceJoinV1,
     existing_pubkeys: &DevicePubkeys,
 ) -> Result<String, DeviceSyncError> {
-    let _lock = super::super::store_lock::acquire(home)
-        .map_err(|_| DeviceSyncError::Store)?;
+    let _lock = super::super::store_lock::acquire(home).map_err(|_| DeviceSyncError::Store)?;
     request_device_join_with_lock(store, join, existing_pubkeys, &_lock)
 }
 
@@ -135,7 +135,9 @@ pub fn request_device_join_with_lock(
 ///
 /// # Errors
 /// Returns [`DeviceSyncError::Store`] or [`DeviceSyncError::InvalidRecord`] on malformed metadata.
-pub fn pending_device_join(store: &Store<'_>) -> Result<Option<PendingDeviceJoin>, DeviceSyncError> {
+pub fn pending_device_join(
+    store: &Store<'_>,
+) -> Result<Option<PendingDeviceJoin>, DeviceSyncError> {
     let Some(bytes) = store
         .get_meta(PENDING_JOIN_KEY)
         .map_err(|_| DeviceSyncError::Store)?
@@ -200,8 +202,7 @@ pub(crate) fn reject_device_join_with_sink(
     store: &mut Store<'_>,
     sink: &dyn AuditSink,
 ) -> Result<(), DeviceSyncError> {
-    let _lock = super::super::store_lock::acquire(home)
-        .map_err(|_| DeviceSyncError::Store)?;
+    let _lock = super::super::store_lock::acquire(home).map_err(|_| DeviceSyncError::Store)?;
     reject_device_join_with_lock(store, sink, &_lock)
 }
 
@@ -251,8 +252,8 @@ pub(crate) fn approve_device_join_with_sink(
     join_id: &str,
     confirmed_sas: &str,
 ) -> Result<EnrollmentResult, DeviceSyncError> {
-    let _lock = super::super::store_lock::acquire(context.home)
-        .map_err(|_| DeviceSyncError::Store)?;
+    let _lock =
+        super::super::store_lock::acquire(context.home).map_err(|_| DeviceSyncError::Store)?;
     approve_device_join_with_lock(store, sink, context, join_id, confirmed_sas, &_lock)
 }
 
@@ -288,7 +289,12 @@ pub(crate) fn approve_device_join_with_lock(
         return Err(DeviceSyncError::SasMismatch);
     }
     let devices = store.list_devices().map_err(|_| DeviceSyncError::Store)?;
-    if devices.iter().filter(|entry| entry.revoked_at.is_none()).count() >= MAX_DEVICES {
+    if devices
+        .iter()
+        .filter(|entry| entry.revoked_at.is_none())
+        .count()
+        >= MAX_DEVICES
+    {
         return Err(DeviceSyncError::DeviceLimitReached);
     }
     let device_id = parse_device_id(&pending.join.device_id)?;
@@ -385,8 +391,8 @@ pub(crate) fn remove_device_with_sink(
     context: &SyncContext<'_>,
     device_id: &str,
 ) -> Result<RemovalResult, DeviceSyncError> {
-    let _lock = super::super::store_lock::acquire(context.home)
-        .map_err(|_| DeviceSyncError::Store)?;
+    let _lock =
+        super::super::store_lock::acquire(context.home).map_err(|_| DeviceSyncError::Store)?;
     remove_device_with_lock(store, sink, context, device_id, &_lock)
 }
 

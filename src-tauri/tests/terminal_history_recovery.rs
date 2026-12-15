@@ -21,10 +21,15 @@ fn multipart_recovery_matches_live_after_interleaved_text_and_resize() {
     let middle = b"INTERLEAVED-TEXT-WRAPS-PAST-TWENTY\r\n\x1b[5;4H";
     live.feed(middle).unwrap();
     hub.publish("multipart-order", middle.to_vec()).unwrap();
-    let snapshot = hub.subscribe_with_sequence("multipart-order", None).unwrap().snapshot;
+    let snapshot = hub
+        .subscribe_with_sequence("multipart-order", None)
+        .unwrap()
+        .snapshot;
     let mut restored = NativeTerminal::new(40, 24).unwrap();
     for segment in snapshot.history_segments {
-        restored.resize(segment.cols.unwrap(), segment.rows.unwrap(), 8, 16).unwrap();
+        restored
+            .resize(segment.cols.unwrap(), segment.rows.unwrap(), 8, 16)
+            .unwrap();
         restored.feed(&segment.bytes).unwrap();
     }
     let tail = b"\x1b_Gm=0;AP8A\x1b\\AFTER";
@@ -37,8 +42,14 @@ fn multipart_recovery_matches_live_after_interleaved_text_and_resize() {
     }
     assert_eq!(actual.images.len(), 1);
     assert_eq!(expected.images.len(), 1);
-    assert_eq!(actual.images[0].viewport_col, expected.images[0].viewport_col);
-    assert_eq!(actual.images[0].viewport_row, expected.images[0].viewport_row);
+    assert_eq!(
+        actual.images[0].viewport_col,
+        expected.images[0].viewport_col
+    );
+    assert_eq!(
+        actual.images[0].viewport_row,
+        expected.images[0].viewport_row
+    );
     assert_eq!(actual.images[0].image.rgba, expected.images[0].image.rgba);
 }
 
@@ -59,7 +70,11 @@ fn fresh_terminal_recovers_old_text_and_image_after_large_image_output() {
             format!("m={more}")
         };
         stream.extend_from_slice(
-            format!("\x1b_G{header};{}\x1b\\", base64::prelude::BASE64_STANDARD.encode(part)).as_bytes(),
+            format!(
+                "\x1b_G{header};{}\x1b\\",
+                base64::prelude::BASE64_STANDARD.encode(part)
+            )
+            .as_bytes(),
         );
     }
     stream.extend_from_slice(b"\x1b[7B\r\n");
@@ -69,16 +84,21 @@ fn fresh_terminal_recovers_old_text_and_image_after_large_image_output() {
     assert!(stream.len() > 512 * 1024);
     for chunk in stream.chunks(8191) {
         live.feed(chunk).expect("live output");
-        hub.publish("image-history", chunk.to_vec()).expect("publish");
+        hub.publish("image-history", chunk.to_vec())
+            .expect("publish");
     }
 
     // When: a new GUI terminal reconstructs itself from the surviving daemon.
-    let attachment = hub.subscribe_with_sequence("image-history", None).expect("attach");
+    let attachment = hub
+        .subscribe_with_sequence("image-history", None)
+        .expect("attach");
     let mut restored = NativeTerminal::new(80, 24).expect("new GUI terminal");
     restored.resize(80, 24, 8, 16).expect("restored metrics");
     restored.feed(&attachment.snapshot.history).expect("replay");
     live.scroll_viewport(ScrollViewport::Top).expect("live top");
-    restored.scroll_viewport(ScrollViewport::Top).expect("restored top");
+    restored
+        .scroll_viewport(ScrollViewport::Top)
+        .expect("restored top");
     let expected = live.render_snapshot().expect("live snapshot");
     let actual = restored.render_snapshot().expect("restored snapshot");
 
@@ -92,12 +112,16 @@ fn fresh_terminal_recovers_old_text_and_image_after_large_image_output() {
         cell_width_px: 8,
         cell_height_px: 16,
         ..Default::default()
-    }).expect("GPU renderer");
-    let frame = renderer.render_snapshot(&actual, None).expect("render restored image");
+    })
+    .expect("GPU renderer");
+    let frame = renderer
+        .render_snapshot(&actual, None)
+        .expect("render restored image");
     let offset = ((32 * frame.width_px + 8) * 4) as usize;
     assert_eq!(&frame.pixels[offset..offset + 4], &[255, 0, 0, 255]);
     if let Some(directory) = std::env::var_os("FERRYX_IMAGE_EVIDENCE_DIR") {
-        frame.save_png(std::path::PathBuf::from(directory).join("history-recovered.png"))
+        frame
+            .save_png(std::path::PathBuf::from(directory).join("history-recovered.png"))
             .expect("save recovery evidence");
     }
 }
@@ -106,9 +130,16 @@ fn fresh_terminal_recovers_old_text_and_image_after_large_image_output() {
 fn reconnect_inside_discarded_osc_consumes_live_payload_without_visible_base64() {
     let hub = TerminalOutputHub::new(64);
     drop(hub.register_session("oversized-osc"));
-    hub.publish("oversized-osc", b"BEFORE\r\n\x1b]1337;File=inline=1:".to_vec()).unwrap();
+    hub.publish(
+        "oversized-osc",
+        b"BEFORE\r\n\x1b]1337;File=inline=1:".to_vec(),
+    )
+    .unwrap();
     hub.publish("oversized-osc", vec![b'Q'; 4096]).unwrap();
-    let snapshot = hub.subscribe_with_sequence("oversized-osc", None).unwrap().snapshot;
+    let snapshot = hub
+        .subscribe_with_sequence("oversized-osc", None)
+        .unwrap()
+        .snapshot;
     let mut restored = NativeTerminal::new(80, 24).unwrap();
     restored.feed(&snapshot.history).unwrap();
     restored.feed(b"QUJDQUJDQUJD\x07AFTER\r\n").unwrap();

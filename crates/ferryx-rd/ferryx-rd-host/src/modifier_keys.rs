@@ -199,7 +199,10 @@ mod tests {
             [KeyAction::Tap(57)]
         );
         assert!(keys.sync(Modifiers::CAPS_LOCK).is_empty());
-        assert_eq!(keys.flags_changed(57, Modifiers::empty()), [KeyAction::Tap(57)]);
+        assert_eq!(
+            keys.flags_changed(57, Modifiers::empty()),
+            [KeyAction::Tap(57)]
+        );
         keys.flags_changed(62, Modifiers::CONTROL);
         keys.flags_changed(54, Modifiers::CONTROL | Modifiers::COMMAND);
         let mut released = keys.release_all();

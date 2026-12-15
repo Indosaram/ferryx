@@ -313,15 +313,26 @@ pub(crate) async fn apply_frame_routed(
         if let (Some(pool), Some(payload)) = (pool, frame_value.get("payload")) {
             if !crate::report_mutation::click_is_current(pool, payload).await? {
                 let target = click_target(payload, None);
-                let user = payload.pointer("/user/id").and_then(Value::as_str).unwrap_or("");
-                let _ = post_ephemeral(&target, user, "This card is out of date. Please try again after it refreshes.").await;
+                let user = payload
+                    .pointer("/user/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let _ = post_ephemeral(
+                    &target,
+                    user,
+                    "This card is out of date. Please try again after it refreshes.",
+                )
+                .await;
                 return Ok(SlackFrame::Ignore);
             }
             if let Some(reply) =
                 crate::inbox_cards::approval::handle_click(pool, payload, owner_id).await?
             {
                 let target = click_target(payload, None);
-                let user = payload.pointer("/user/id").and_then(Value::as_str).unwrap_or("");
+                let user = payload
+                    .pointer("/user/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 if let Some(line) = &reply.card_line {
                     let _ = update_card(&target, line).await;
                 }
@@ -401,14 +412,16 @@ pub(crate) async fn apply_frame_routed(
             Some(pool) if turns.is_some() => {
                 let pane = super::router::inbound_pane(inbound, profiles, meta_session_id);
                 if pane != meta_session_id {
-                    super::slack_supervisor::begin_lane_message(pool, &frame_value, inbound, &pane).await
+                    super::slack_supervisor::begin_lane_message(pool, &frame_value, inbound, &pane)
+                        .await
                 } else {
                     None
                 }
             }
             _ => None,
         };
-        let routed = super::router::route_inbound(inbound, profiles, meta_session_id, control).await;
+        let routed =
+            super::router::route_inbound(inbound, profiles, meta_session_id, control).await;
         #[cfg(feature = "hub-slack")]
         if let (Some(lane), Some(pool)) = (&lane, pool) {
             let error = routed.as_ref().err().map(ToString::to_string);
@@ -895,7 +908,10 @@ async fn post_message_posted(
             .and_then(Value::as_str)
             .unwrap_or(session.channel_id.as_str())
             .to_owned(),
-        ts: response.get("ts").and_then(Value::as_str).map(str::to_owned),
+        ts: response
+            .get("ts")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }))
 }
 
@@ -944,52 +960,54 @@ pub async fn upload_external(
     // Uploading bytes alone does not publish a message. Only completion below
     // can leave an ambiguous channel-visible result.
     let file_id = async {
-    let ticket = slack_form(
-        "files.getUploadURLExternal",
-        &[("filename", filename), ("length", &bytes.len().to_string())],
-    )
-    .await?;
-    if ticket.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(HubError::message(format!(
-            "slack files.getUploadURLExternal failed: {ticket}"
-        )));
+        let ticket = slack_form(
+            "files.getUploadURLExternal",
+            &[("filename", filename), ("length", &bytes.len().to_string())],
+        )
+        .await?;
+        if ticket.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(HubError::message(format!(
+                "slack files.getUploadURLExternal failed: {ticket}"
+            )));
+        }
+        let upload_url = ticket
+            .get("upload_url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| HubError::message("slack upload ticket has no upload_url"))?;
+        if !upload_host_allowed(upload_url) {
+            return Err(HubError::message(
+                "slack upload_url host is not slack or loopback",
+            ));
+        }
+        let file_id = ticket
+            .get("file_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        refuse_live_endpoint(upload_url)?;
+        let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60));
+        if is_loopback_api(upload_url) {
+            builder = builder.no_proxy();
+        }
+        let client = builder
+            .build()
+            .map_err(|error| HubError::message(error.to_string()))?;
+        let uploaded = client
+            .post(upload_url)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|error| HubError::message(error.to_string()))?;
+        if !uploaded.status().is_success() {
+            return Err(HubError::message(format!(
+                "slack file bytes failed: {}",
+                uploaded.status()
+            )));
+        }
+        Ok::<_, HubError>(file_id)
     }
-    let upload_url = ticket
-        .get("upload_url")
-        .and_then(Value::as_str)
-        .ok_or_else(|| HubError::message("slack upload ticket has no upload_url"))?;
-    if !upload_host_allowed(upload_url) {
-        return Err(HubError::message(
-            "slack upload_url host is not slack or loopback",
-        ));
-    }
-    let file_id = ticket
-        .get("file_id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    refuse_live_endpoint(upload_url)?;
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60));
-    if is_loopback_api(upload_url) {
-        builder = builder.no_proxy();
-    }
-    let client = builder
-        .build()
-        .map_err(|error| HubError::message(error.to_string()))?;
-    let uploaded = client
-        .post(upload_url)
-        .body(bytes)
-        .send()
-        .await
-        .map_err(|error| HubError::message(error.to_string()))?;
-    if !uploaded.status().is_success() {
-        return Err(HubError::message(format!(
-            "slack file bytes failed: {}",
-            uploaded.status()
-        )));
-    }
-    Ok::<_, HubError>(file_id)
-    }.await.map_err(|error| HubError::SlackNotShared(error.to_string()))?;
+    .await
+    .map_err(|error| HubError::SlackNotShared(error.to_string()))?;
     let mut body = json!({
         "files": [{ "id": file_id, "title": title }],
         "channel_id": channel,
@@ -1086,26 +1104,70 @@ async fn fetch_own(channel: &str, ts: &str, root: Option<&str>) -> Result<OwnMes
         return Ok(OwnMessage::Unconfigured);
     }
     let auth = slack_form("auth.test", &[]).await?;
-    let user = auth.get("user_id").and_then(Value::as_str).filter(|_| auth["ok"] == true)
-        .ok_or_else(|| HubError::message(format!("slack auth.test failed: {}",
-            auth.get("error").and_then(Value::as_str).unwrap_or("no bot identity"))))?;
+    let user = auth
+        .get("user_id")
+        .and_then(Value::as_str)
+        .filter(|_| auth["ok"] == true)
+        .ok_or_else(|| {
+            HubError::message(format!(
+                "slack auth.test failed: {}",
+                auth.get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("no bot identity")
+            ))
+        })?;
     let bot = auth.get("bot_id").and_then(Value::as_str);
     let (method, history) = match root {
         // replies always lists the root first, so the page must hold the root and the target.
-        Some(root) => ("conversations.replies", slack_form("conversations.replies", &[("channel", channel),
-            ("ts", root), ("latest", ts), ("oldest", ts), ("inclusive", "true"), ("limit", "2")]).await?),
-        None => ("conversations.history", slack_form("conversations.history", &[("channel", channel),
-            ("latest", ts), ("oldest", ts), ("inclusive", "true"), ("limit", "1")]).await?),
+        Some(root) => (
+            "conversations.replies",
+            slack_form(
+                "conversations.replies",
+                &[
+                    ("channel", channel),
+                    ("ts", root),
+                    ("latest", ts),
+                    ("oldest", ts),
+                    ("inclusive", "true"),
+                    ("limit", "2"),
+                ],
+            )
+            .await?,
+        ),
+        None => (
+            "conversations.history",
+            slack_form(
+                "conversations.history",
+                &[
+                    ("channel", channel),
+                    ("latest", ts),
+                    ("oldest", ts),
+                    ("inclusive", "true"),
+                    ("limit", "1"),
+                ],
+            )
+            .await?,
+        ),
     };
     if history.get("ok").and_then(Value::as_bool) != Some(true) {
         return match history.get("error").and_then(Value::as_str) {
-            Some("channel_not_found" | "not_in_channel" | "message_not_found" | "thread_not_found") => Ok(OwnMessage::NotFound),
-            error => Err(HubError::message(format!("slack {method} failed: {}",
-                error.unwrap_or("unknown_error")))),
+            Some(
+                "channel_not_found" | "not_in_channel" | "message_not_found" | "thread_not_found",
+            ) => Ok(OwnMessage::NotFound),
+            error => Err(HubError::message(format!(
+                "slack {method} failed: {}",
+                error.unwrap_or("unknown_error")
+            ))),
         };
     }
-    let Some(message) = history.get("messages").and_then(Value::as_array)
-        .and_then(|messages| messages.iter().find(|m| m.get("ts").and_then(Value::as_str) == Some(ts)))
+    let Some(message) = history
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|messages| {
+            messages
+                .iter()
+                .find(|m| m.get("ts").and_then(Value::as_str) == Some(ts))
+        })
     else {
         return Ok(OwnMessage::NotFound);
     };
@@ -1117,8 +1179,16 @@ async fn fetch_own(channel: &str, ts: &str, root: Option<&str>) -> Result<OwnMes
     Ok(OwnMessage::Found(SlackMessage {
         channel: channel.to_owned(),
         ts: ts.to_owned(),
-        text: message.get("text").and_then(Value::as_str).unwrap_or_default().to_owned(),
-        blocks: message.get("blocks").and_then(Value::as_array).filter(|b| !b.is_empty()).cloned(),
+        text: message
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        blocks: message
+            .get("blocks")
+            .and_then(Value::as_array)
+            .filter(|b| !b.is_empty())
+            .cloned(),
     }))
 }
 
@@ -1236,7 +1306,9 @@ const POSSIBLY_APPLIED_ERRORS: &[&str] = &["fatal_error", "internal_error"];
 /// One Slack Web API call; the `ok` response, or `None` when no token is configured.
 #[cfg(feature = "hub-slack")]
 async fn slack_call(method: &str, body: Value) -> Result<Option<Value>> {
-    slack_call_checked(method, body).await.map_err(CallFailure::into_error)
+    slack_call_checked(method, body)
+        .await
+        .map_err(CallFailure::into_error)
 }
 
 /// [`slack_call`] that says whether a failed call may still have taken effect.
@@ -1273,7 +1345,11 @@ async fn slack_call_checked(
             // Only a failed connection or an unbuildable request certainly never reached Slack.
             let definite = error.is_connect() || error.is_builder();
             let error = HubError::message(error.to_string());
-            if definite { CallFailure::Definite(error) } else { CallFailure::Uncertain(error) }
+            if definite {
+                CallFailure::Definite(error)
+            } else {
+                CallFailure::Uncertain(error)
+            }
         })?;
     let value: Value = response
         .json()
@@ -1281,7 +1357,11 @@ async fn slack_call_checked(
         .map_err(|error| CallFailure::Uncertain(HubError::message(error.to_string())))?;
     if value.get("ok").and_then(Value::as_bool) != Some(true) {
         if value.get("ok").and_then(Value::as_bool) == Some(false) {
-            let code = value.get("error").and_then(Value::as_str).unwrap_or("unknown").to_owned();
+            let code = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
             if POSSIBLY_APPLIED_ERRORS.contains(&code.as_str()) {
                 return Err(CallFailure::Uncertain(HubError::message(format!(
                     "slack {method} outcome unknown: {code}"
@@ -1341,7 +1421,10 @@ pub async fn post_chunk(
                     .and_then(Value::as_str)
                     .unwrap_or(session.channel_id.as_str())
                     .to_owned(),
-                ts: response.get("ts").and_then(Value::as_str).map(str::to_owned),
+                ts: response
+                    .get("ts")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             }),
             Err(CallFailure::Definite(error)) => SlackSend::Rejected(error),
             Err(CallFailure::Uncertain(error)) => SlackSend::Uncertain(error),
@@ -1987,40 +2070,83 @@ mod tests {
     #[cfg(feature = "hub-slack")]
     #[tokio::test]
     async fn table_upload_failure_preserves_the_posted_report_receipt() {
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
         let posts = Arc::new(AtomicUsize::new(0));
         let uploads = Arc::new(AtomicUsize::new(0));
         let app = axum::Router::new()
-            .route("/chat.postMessage", axum::routing::post({
-                let posts = posts.clone();
-                move || { let posts = posts.clone(); async move {
-                    posts.fetch_add(1, Ordering::SeqCst);
-                    axum::Json(json!({"ok":true,"channel":"C1","ts":"1.0"}))
-                }}
-            }))
-            .route("/files.getUploadURLExternal", axum::routing::post({
-                let uploads = uploads.clone();
-                move || { let uploads = uploads.clone(); async move {
-                    uploads.fetch_add(1, Ordering::SeqCst);
-                    axum::Json(json!({"ok":false,"error":"missing_scope"}))
-                }}
-            }));
+            .route(
+                "/chat.postMessage",
+                axum::routing::post({
+                    let posts = posts.clone();
+                    move || {
+                        let posts = posts.clone();
+                        async move {
+                            posts.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(json!({"ok":true,"channel":"C1","ts":"1.0"}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/files.getUploadURLExternal",
+                axum::routing::post({
+                    let uploads = uploads.clone();
+                    move || {
+                        let uploads = uploads.clone();
+                        async move {
+                            uploads.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(json!({"ok":false,"error":"missing_scope"}))
+                        }
+                    }
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
         let pool = crate::storage::memory().await.unwrap();
-        let session = super::super::session::SessionKey::new("slack", None::<String>, "C1", None::<String>, "owner");
+        let session = super::super::session::SessionKey::new(
+            "slack",
+            None::<String>,
+            "C1",
+            None::<String>,
+            "owner",
+        );
         let key = session.storage_key();
         let text = "승인이 필요합니다.\n\n| 항목 | 값 |\n|---|---|\n| 요청 | 확인 |";
-        let report = crate::report_gate::Report::new("table-report", "fixture", "table",
-            crate::report_gate::Salience::Decision, text);
-        let id = crate::report_gate::queue(&pool, &key, &report, false).await.unwrap().1.unwrap();
+        let report = crate::report_gate::Report::new(
+            "table-report",
+            "fixture",
+            "table",
+            crate::report_gate::Salience::Decision,
+            text,
+        );
+        let id = crate::report_gate::queue(&pool, &key, &report, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         with_test_api(base, "test-token".into(), async {
-            assert!(super::super::reply::deliver_stored_posted(&pool, id, &key, text).await.unwrap().is_some());
+            assert!(
+                super::super::reply::deliver_stored_posted(&pool, id, &key, text)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
             let sent = posts.load(Ordering::SeqCst);
-            assert!(super::super::reply::deliver_stored_posted(&pool, id, &key, text).await.unwrap().is_none());
+            assert!(
+                super::super::reply::deliver_stored_posted(&pool, id, &key, text)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             assert_eq!(posts.load(Ordering::SeqCst), sent);
-        }).await;
+        })
+        .await;
         assert_eq!(uploads.load(Ordering::SeqCst), 1);
         assert_eq!(posts.load(Ordering::SeqCst), 2); // report plus plain-text table fallback
         server.abort();
@@ -2034,24 +2160,54 @@ mod tests {
             {"ts": "100.2", "user": "UBOT", "text": "card", "blocks": [{"type": "section", "block_id": "m1"}]},
             {"ts": "100.3", "user": "USOMEONE", "text": "owner"},
         ]});
-        let (base, calls) = super::super::slack_web::mock::serve_scripted("UBOT", vec![
-            ("auth.test", vec![json!({"ok": true, "user_id": "UBOT", "bot_id": "B1"})]),
-            ("conversations.replies", vec![replies]),
-        ]).await;
+        let (base, calls) = super::super::slack_web::mock::serve_scripted(
+            "UBOT",
+            vec![
+                (
+                    "auth.test",
+                    vec![json!({"ok": true, "user_id": "UBOT", "bot_id": "B1"})],
+                ),
+                ("conversations.replies", vec![replies]),
+            ],
+        )
+        .await;
         let (own, other, missing) = with_test_api(base, "xoxb-test".into(), async {
-            (read_own_thread_message("C1", "100.1", "100.2").await.unwrap(),
-             read_own_thread_message("C1", "100.1", "100.3").await.unwrap(),
-             read_own_thread_message("C1", "100.1", "100.9").await.unwrap())
-        }).await;
-        assert_eq!(own, OwnMessage::Found(SlackMessage { channel: "C1".into(), ts: "100.2".into(),
-            text: "card".into(), blocks: Some(vec![json!({"type": "section", "block_id": "m1"})]) }));
+            (
+                read_own_thread_message("C1", "100.1", "100.2")
+                    .await
+                    .unwrap(),
+                read_own_thread_message("C1", "100.1", "100.3")
+                    .await
+                    .unwrap(),
+                read_own_thread_message("C1", "100.1", "100.9")
+                    .await
+                    .unwrap(),
+            )
+        })
+        .await;
+        assert_eq!(
+            own,
+            OwnMessage::Found(SlackMessage {
+                channel: "C1".into(),
+                ts: "100.2".into(),
+                text: "card".into(),
+                blocks: Some(vec![json!({"type": "section", "block_id": "m1"})])
+            })
+        );
         assert_eq!(other, OwnMessage::NotOwn);
         assert_eq!(missing, OwnMessage::NotFound);
         let calls = calls.lock().unwrap();
-        let reads: Vec<_> = calls.iter().filter(|(method, _)| method == "conversations.replies").collect();
+        let reads: Vec<_> = calls
+            .iter()
+            .filter(|(method, _)| method == "conversations.replies")
+            .collect();
         assert_eq!(reads.len(), 3);
-        assert!(reads.iter().all(|(_, body)| body["ts"] == "100.1" && body["channel"] == "C1"));
-        assert!(calls.iter().all(|(method, _)| matches!(method.as_str(), "auth.test" | "conversations.replies")));
+        assert!(reads
+            .iter()
+            .all(|(_, body)| body["ts"] == "100.1" && body["channel"] == "C1"));
+        assert!(calls
+            .iter()
+            .all(|(method, _)| matches!(method.as_str(), "auth.test" | "conversations.replies")));
     }
     use crate::agent_control::RecordingControl;
 
@@ -2196,9 +2352,18 @@ mod tests {
     #[tokio::test]
     async fn stale_report_card_cannot_execute_an_approval() {
         let pool = crate::storage::memory().await.unwrap();
-        let report = crate::report_gate::Report::new("card", "producer", "card:stale",
-            crate::report_gate::Salience::Decision, "Choose an action");
-        let id = crate::report_gate::queue(&pool, "owner", &report, false).await.unwrap().1.unwrap();
+        let report = crate::report_gate::Report::new(
+            "card",
+            "producer",
+            "card:stale",
+            crate::report_gate::Salience::Decision,
+            "Choose an action",
+        );
+        let id = crate::report_gate::queue(&pool, "owner", &report, false)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         sqlx::query("UPDATE chat_outbox SET delivered_at='receipt',posted_channel='C1',posted_ts='1.0' WHERE id=?")
             .bind(id).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO report_cards(outbox_id,desired_gen,desired_mutation_id) VALUES(?,2,'new-card')")
@@ -2206,16 +2371,34 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            axum::serve(listener, axum::Router::new().route("/chat.postEphemeral",
-                axum::routing::post(|| async { axum::Json(serde_json::json!({"ok":true})) }))).await.unwrap();
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/chat.postEphemeral",
+                    axum::routing::post(|| async { axum::Json(serde_json::json!({"ok":true})) }),
+                ),
+            )
+            .await
+            .unwrap();
         });
         let control = RecordingControl::default();
         let frame = r#"{"envelope_id":"stale","type":"interactive","payload":{"type":"block_actions","container":{"channel_id":"C1","message_ts":"1.0"},"user":{"id":"UOWNER"},"actions":[{"block_id":"old-card","value":"ferryx:approval:pane-1:prompt-9:rev-42:0:once"}]}}"#;
         with_test_api(base, "isolated".into(), async {
-            let result = apply_frame_routed(frame, "UOWNER", "meta",
-                &crate::chat::router::ProfileRouter::new(vec![]), &control, Some(&pool), None, None).await.unwrap();
+            let result = apply_frame_routed(
+                frame,
+                "UOWNER",
+                "meta",
+                &crate::chat::router::ProfileRouter::new(vec![]),
+                &control,
+                Some(&pool),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             assert!(matches!(result, SlackFrame::Ignore));
-        }).await;
+        })
+        .await;
         assert!(control.ops().is_empty());
         server.abort();
     }
@@ -2379,13 +2562,16 @@ mod tests {
     #[tokio::test]
     async fn e2e_a_slack_message_becomes_an_omo_turn_answered_in_its_thread() {
         use crate::chat::slack_turn::SlackTurnConfig;
-        use crate::meta::rpc_mock::{serve, Script};
         use crate::meta::omo_client::OmoClientConfig;
+        use crate::meta::rpc_mock::{serve, Script};
         use std::sync::{Arc, Mutex};
 
         // Mock Slack Web API: records every method call and answers ok.
         #[derive(Clone)]
-        struct Calls(Arc<Mutex<Vec<(String, Value)>>>, tokio::sync::watch::Sender<u64>);
+        struct Calls(
+            Arc<Mutex<Vec<(String, Value)>>>,
+            tokio::sync::watch::Sender<u64>,
+        );
         async fn record(
             axum::extract::State(calls): axum::extract::State<Calls>,
             axum::extract::Path(method): axum::extract::Path<String>,
@@ -2395,7 +2581,10 @@ mod tests {
             calls.1.send_modify(|version| *version += 1);
             axum::Json(json!({"ok": true, "ts": "999.1"}))
         }
-        let calls = Calls(Arc::new(Mutex::new(Vec::new())), tokio::sync::watch::channel(0).0);
+        let calls = Calls(
+            Arc::new(Mutex::new(Vec::new())),
+            tokio::sync::watch::channel(0).0,
+        );
         let app = axum::Router::new()
             .route("/{method}", axum::routing::post(record))
             .with_state(calls.clone());
@@ -2411,7 +2600,8 @@ mod tests {
             approval: true,
             live: false,
             silent_prompt: false,
-        }).await;
+        })
+        .await;
         let config: &'static SlackTurnConfig = Box::leak(Box::new(SlackTurnConfig {
             omo: OmoClientConfig::new(binary),
             // UOWNER is the hub's owner (the first allowed user); UTEAM is an allowed teammate.
@@ -2454,12 +2644,25 @@ mod tests {
             async move {
                 tokio::time::timeout(std::time::Duration::from_secs(10), async {
                     loop {
-                        if posts(&calls).len() >= n && calls.0.lock().unwrap().iter()
-                            .filter(|(m, b)| m == "reactions.add" && b["name"] == "white_check_mark")
-                            .count() >= n { return; }
+                        if posts(&calls).len() >= n
+                            && calls
+                                .0
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .filter(|(m, b)| {
+                                    m == "reactions.add" && b["name"] == "white_check_mark"
+                                })
+                                .count()
+                                >= n
+                        {
+                            return;
+                        }
                         changed.changed().await.unwrap();
                     }
-                }).await.expect("Slack replies and completion reactions arrived");
+                })
+                .await
+                .expect("Slack replies and completion reactions arrived");
             }
         };
 
@@ -2571,7 +2774,10 @@ mod tests {
 
         let replies = posts(&calls);
         assert_eq!(replies.len(), 3, "{replies:?}");
-        assert_eq!(replies[2]["text"], crate::chat::slack_supervisor::OWNER_NOT_SET_UP_NOTICE);
+        assert_eq!(
+            replies[2]["text"],
+            crate::chat::slack_supervisor::OWNER_NOT_SET_UP_NOTICE
+        );
         assert_eq!(replies[2]["thread_ts"], "100.7");
         assert!(
             control.ops().is_empty(),
@@ -2579,11 +2785,20 @@ mod tests {
             control.ops()
         );
         let frames = omo.frames.lock().unwrap().clone();
-        assert_eq!(frames.iter().filter(|f| f["type"] == "get_state").count(), 2);
-        let launches: Vec<_> = frames.iter().filter(|f| f["type"] == "fixture_launch").collect();
+        assert_eq!(
+            frames.iter().filter(|f| f["type"] == "get_state").count(),
+            2
+        );
+        let launches: Vec<_> = frames
+            .iter()
+            .filter(|f| f["type"] == "fixture_launch")
+            .collect();
         let args = launches[1]["args"].as_array().unwrap();
         let resume = args.iter().position(|arg| arg == "--session").unwrap();
-        assert_eq!(args[resume + 1], omo.session_file.to_string_lossy().as_ref());
+        assert_eq!(
+            args[resume + 1],
+            omo.session_file.to_string_lossy().as_ref()
+        );
         assert!(frames.iter().all(|frame| frame.get("sessionId").is_none()));
         let prompts: Vec<_> = frames.iter().filter(|f| f["type"] == "prompt").collect();
         assert_eq!(prompts.len(), 2);
@@ -2597,8 +2812,14 @@ mod tests {
             f["type"].as_str(),
             Some("set_model" | "set_thinking_level" | "set_auto_retry")
         )));
-        assert_eq!(prompts[0]["message"], "[Thu 1970-01-01 00:01:40 UTC] how are things?");
-        let approval = frames.iter().find(|f| f["type"] == "extension_ui_response").unwrap();
+        assert_eq!(
+            prompts[0]["message"],
+            "[Thu 1970-01-01 00:01:40 UTC] how are things?"
+        );
+        let approval = frames
+            .iter()
+            .find(|f| f["type"] == "extension_ui_response")
+            .unwrap();
         assert_eq!(approval["id"], "77");
         assert_eq!(approval["confirmed"], true);
         let state: String = sqlx::query_scalar(
@@ -3378,14 +3599,22 @@ mod tests {
             .await;
         assert!(!uploaded.unwrap(), "a standby uploads nothing");
         assert_eq!(dm, None, "a standby opens no DM");
-        assert_eq!(hits.load(Ordering::SeqCst), 0, "zero calls reached the fake Slack");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "zero calls reached the fake Slack"
+        );
 
         let holder: crate::holder::HolderGate = std::sync::Arc::new(|| true);
         let dm = SLACK_API_TEST
             .scope(api, crate::holder::scope(holder, open_owner_dm("U-owner")))
             .await;
         assert_eq!(dm, Some(("D1".to_owned(), "UBOT".to_owned())));
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "the holder reaches the same fake Slack");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "the holder reaches the same fake Slack"
+        );
     }
 
     #[test]

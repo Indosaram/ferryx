@@ -6,17 +6,19 @@
 //! would also compile out `windows_arms_refuse_before_store`, leaving it compiled
 //! nowhere.
 use crate::daemon::protocol::*;
-use crate::ssh::tunnel::registry::{
-    ProcessSpawner, Signal, SpawnedTunnel, TunnelSpawner,
+use crate::ssh::tunnel::registry::{ProcessSpawner, Signal, SpawnedTunnel, TunnelSpawner};
+use crate::ssh::tunnel::runtime_records::{
+    OwnerIdentity, RecordIntent, RuntimeRecord, RuntimeRecords,
 };
-use crate::ssh::tunnel::runtime_records::{OwnerIdentity, RecordIntent, RuntimeRecord, RuntimeRecords};
+use crate::ssh::tunnel::{
+    TunnelFailureCode, TunnelRuntimeId, TunnelSpec, TunnelSpecId, TunnelState,
+};
 use crate::ssh::tunnel_store::Clock;
 /// The wall clock the Windows-only refusal table needs. Imported by name rather than through a
 /// `super::*` glob: the glob resolved nothing on the unix target this module mostly runs on, so
 /// every darwin build carried an unused-import warning that no code path could ever consume.
 #[cfg(windows)]
 use crate::ssh::tunnel_store::SystemClock;
-use crate::ssh::tunnel::{TunnelFailureCode, TunnelRuntimeId, TunnelSpec, TunnelSpecId, TunnelState};
 
 use super::tunnel_dispatch::{TunnelDispatch, TunnelPaths};
 use crate::ssh::tunnel_store::TestClock;
@@ -70,7 +72,11 @@ impl Fixture {
             serde_json::to_vec(&json!({ "hosts": hosts, "tombstones": [] })).unwrap(),
         )
         .unwrap();
-        Self { _dir: dir, definitions, hosts: hosts_path }
+        Self {
+            _dir: dir,
+            definitions,
+            hosts: hosts_path,
+        }
     }
 
     fn default_host() -> Self {
@@ -89,7 +95,11 @@ impl Fixture {
         Arc::new(TunnelDispatch::with_clock(self.paths(), clock))
     }
 
-    fn dispatch_with(&self, clock: Arc<dyn Clock>, spawner: Arc<dyn TunnelSpawner>) -> Arc<TunnelDispatch> {
+    fn dispatch_with(
+        &self,
+        clock: Arc<dyn Clock>,
+        spawner: Arc<dyn TunnelSpawner>,
+    ) -> Arc<TunnelDispatch> {
         Arc::new(TunnelDispatch::with_spawner(self.paths(), clock, spawner))
     }
 
@@ -114,7 +124,11 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-fn start_request(spec: Option<TunnelSpec>, spec_id: Option<&str>, revision: Option<u64>) -> TunnelStartRequest {
+fn start_request(
+    spec: Option<TunnelSpec>,
+    spec_id: Option<&str>,
+    revision: Option<u64>,
+) -> TunnelStartRequest {
     TunnelStartRequest {
         host_id: HOST.into(),
         spec,
@@ -135,7 +149,11 @@ fn save_request(specs: Vec<TunnelSpec>, expected_revision: Option<u64>) -> Tunne
 
 fn error_of(response: DaemonResponse) -> (String, serde_json::Value) {
     match response {
-        DaemonResponse::Error { code, details, message } => (
+        DaemonResponse::Error {
+            code,
+            details,
+            message,
+        } => (
             code.unwrap_or_else(|| panic!("error response without a code: {message}")),
             details.unwrap_or(serde_json::Value::Null),
         ),
@@ -184,7 +202,12 @@ impl RealChildSpawner {
     }
 
     fn last_argv(&self) -> Vec<String> {
-        self.argv.lock().unwrap().last().cloned().unwrap_or_default()
+        self.argv
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -232,7 +255,10 @@ fn spawn_python(program: &str) -> std::io::Result<SpawnedTunnel> {
         .process_group(0);
     let mut child = command.spawn()?;
     let stderr = child.stderr.take().expect("piped stderr");
-    Ok(SpawnedTunnel { child: Box::new(child), stderr: Box::pin(stderr) })
+    Ok(SpawnedTunnel {
+        child: Box::new(child),
+        stderr: Box::pin(stderr),
+    })
 }
 
 /// Counts spawn attempts and never creates a child, so a refusal case proves
@@ -243,7 +269,9 @@ struct NullSpawner {
 
 impl NullSpawner {
     fn new() -> Arc<Self> {
-        Arc::new(Self { calls: AtomicUsize::new(0) })
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+        })
     }
 }
 
@@ -269,8 +297,13 @@ async fn all_seven_requests_round_trip_over_in_process_pair() {
     let dispatch = fixture.dispatch_with(clock, RealChildSpawner::new());
 
     // SpecsSave answers its own revision...
-    let saved = dispatch.specs_save(save_request(fixture.specs(free_port()), Some(0)), true).await;
-    assert!(matches!(saved, DaemonResponse::SshTunnelSpecsSave { .. }), "{saved:?}");
+    let saved = dispatch
+        .specs_save(save_request(fixture.specs(free_port()), Some(0)), true)
+        .await;
+    assert!(
+        matches!(saved, DaemonResponse::SshTunnelSpecsSave { .. }),
+        "{saved:?}"
+    );
 
     // ...Start answers a view. An ad-hoc start mints an id that no definition has.
     let adhoc = dispatch
@@ -302,12 +335,25 @@ async fn all_seven_requests_round_trip_over_in_process_pair() {
     );
 
     // Stop is idempotent: an unknown runtime is Ok with stopped == false.
-    match dispatch.stop(TunnelStopRequest { runtime_id: "no-such-runtime".into() }, true).await {
+    match dispatch
+        .stop(
+            TunnelStopRequest {
+                runtime_id: "no-such-runtime".into(),
+            },
+            true,
+        )
+        .await
+    {
         DaemonResponse::SshTunnelStop { response } => assert!(!response.stopped),
         other => panic!("idempotent stop failed: {other:?}"),
     }
     match dispatch
-        .stop(TunnelStopRequest { runtime_id: view.runtime_id.clone().unwrap().0 }, true)
+        .stop(
+            TunnelStopRequest {
+                runtime_id: view.runtime_id.clone().unwrap().0,
+            },
+            true,
+        )
         .await
     {
         DaemonResponse::SshTunnelStop { response } => assert!(response.stopped),
@@ -338,8 +384,7 @@ async fn all_seven_requests_round_trip_over_in_process_pair() {
     }));
     let failing_spawner = RealChildSpawner::new();
     failing_spawner.fail_first.store(true, Ordering::SeqCst);
-    let dispatch_failing =
-        failing.dispatch_with(Arc::new(TestClock::new(2_000)), failing_spawner);
+    let dispatch_failing = failing.dispatch_with(Arc::new(TestClock::new(2_000)), failing_spawner);
     let first = start_view(
         dispatch_failing
             .start(start_request(None, Some("restore"), Some(0)), true)
@@ -348,7 +393,11 @@ async fn all_seven_requests_round_trip_over_in_process_pair() {
     .view;
     // MH-6: an initial host_unreachable is NOT terminal and starts on the same
     // backoff, so a first start reports reconnecting, never failed.
-    assert_eq!(first.state, TunnelState::Reconnecting, "MH-6: a first host_unreachable is not terminal");
+    assert_eq!(
+        first.state,
+        TunnelState::Reconnecting,
+        "MH-6: a first host_unreachable is not terminal"
+    );
     assert_eq!(first.failure, Some(TunnelFailureCode::HostUnreachable));
     let restored = start_view(
         dispatch_failing
@@ -356,17 +405,28 @@ async fn all_seven_requests_round_trip_over_in_process_pair() {
             .await,
     )
     .view;
-    assert_eq!(restored.runtime_id, first.runtime_id, "Restore reuses the retained entry");
+    assert_eq!(
+        restored.runtime_id, first.runtime_id,
+        "Restore reuses the retained entry"
+    );
     // MH-6 again on the restore leg: the retained entry is still recovering, so
     // it is never reported terminal. Whether it currently shows reconnecting or
     // has already reached listening depends on the retry clock, so only the
     // non-terminal invariant is asserted here.
-    assert_ne!(restored.state, TunnelState::Failed, "a restored entry never reports terminal for host_unreachable");
+    assert_ne!(
+        restored.state,
+        TunnelState::Failed,
+        "a restored entry never reports terminal for host_unreachable"
+    );
 
     // InvalidateHost, ForgetHost and SpecsReset each answer their own body.
     match dispatch
         .invalidate_host(
-            TunnelInvalidateHostRequest { host_id: HOST.into(), host_revision: 0, identity: None },
+            TunnelInvalidateHostRequest {
+                host_id: HOST.into(),
+                host_revision: 0,
+                identity: None,
+            },
             true,
         )
         .await
@@ -374,7 +434,15 @@ async fn all_seven_requests_round_trip_over_in_process_pair() {
         DaemonResponse::SshTunnelInvalidateHost { response } => assert_eq!(response.revision, 1),
         other => panic!("invalidate failed: {other:?}"),
     }
-    match dispatch.forget_host(TunnelForgetHostRequest { host_id: HOST.into() }, true).await {
+    match dispatch
+        .forget_host(
+            TunnelForgetHostRequest {
+                host_id: HOST.into(),
+            },
+            true,
+        )
+        .await
+    {
         DaemonResponse::SshTunnelForgetHost { response } => assert_eq!(response.removed, 1),
         other => panic!("forget failed: {other:?}"),
     }
@@ -395,7 +463,9 @@ async fn unknown_spec_id_is_typed_not_found() {
     let fixture = Fixture::default_host();
     let dispatch = fixture.dispatch(Arc::new(TestClock::new(100)));
     let (code, details) = error_of(
-        dispatch.start(start_request(None, Some("missing"), Some(0)), true).await,
+        dispatch
+            .start(start_request(None, Some("missing"), Some(0)), true)
+            .await,
     );
     assert_eq!(code, "NOT_FOUND");
     assert_eq!(details["reason"], "tunnel_spec_not_found");
@@ -403,8 +473,14 @@ async fn unknown_spec_id_is_typed_not_found() {
     // (i) A missing host revision is refused with zero spawns.
     let spawner = NullSpawner::new();
     let dispatch = fixture.dispatch_with(Arc::new(TestClock::new(101)), spawner.clone());
-    let (code, details) =
-        error_of(dispatch.start(start_request(Some(fixture.spec(free_port())), None, None), true).await);
+    let (code, details) = error_of(
+        dispatch
+            .start(
+                start_request(Some(fixture.spec(free_port())), None, None),
+                true,
+            )
+            .await,
+    );
     assert_eq!(code, "REQUEST_CONFLICT");
     assert_eq!(details["reason"], "host_revision_stale");
     assert_eq!(spawner.calls.load(Ordering::SeqCst), 0);
@@ -412,7 +488,11 @@ async fn unknown_spec_id_is_typed_not_found() {
     // (ii) A revision older than the one invalidate accepted is refused.
     let revision = match dispatch
         .invalidate_host(
-            TunnelInvalidateHostRequest { host_id: HOST.into(), host_revision: 0, identity: None },
+            TunnelInvalidateHostRequest {
+                host_id: HOST.into(),
+                host_revision: 0,
+                identity: None,
+            },
             true,
         )
         .await
@@ -422,7 +502,10 @@ async fn unknown_spec_id_is_typed_not_found() {
     };
     let (code, details) = error_of(
         dispatch
-            .start(start_request(Some(fixture.spec(free_port())), None, Some(revision - 1)), true)
+            .start(
+                start_request(Some(fixture.spec(free_port())), None, Some(revision - 1)),
+                true,
+            )
             .await,
     );
     assert_eq!(code, "REQUEST_CONFLICT");
@@ -432,7 +515,12 @@ async fn unknown_spec_id_is_typed_not_found() {
     // revision is stale, and only a MATCHING revision reaches corrupt_store.
     std::fs::write(&fixture.definitions, b"{ not json").unwrap();
     let (code, details) = error_of(
-        dispatch.start(start_request(Some(fixture.spec(free_port())), None, Some(0)), true).await,
+        dispatch
+            .start(
+                start_request(Some(fixture.spec(free_port())), None, Some(0)),
+                true,
+            )
+            .await,
     );
     assert_eq!(code, "REQUEST_CONFLICT");
     assert_eq!(details["reason"], "host_revision_stale");
@@ -448,12 +536,22 @@ async fn unknown_spec_id_is_typed_not_found() {
         .expect("the floored host is still reported");
     assert!(floor > 0, "a corrupt boot must report a floored revision");
     let (code, details) = error_of(
-        dispatch.start(start_request(Some(fixture.spec(free_port())), None, Some(0)), true).await,
+        dispatch
+            .start(
+                start_request(Some(fixture.spec(free_port())), None, Some(0)),
+                true,
+            )
+            .await,
     );
     assert_eq!(code, "REQUEST_CONFLICT");
     assert_eq!(details["reason"], "host_revision_stale");
     let (code, details) = error_of(
-        dispatch.start(start_request(Some(fixture.spec(free_port())), None, Some(floor)), true).await,
+        dispatch
+            .start(
+                start_request(Some(fixture.spec(free_port())), None, Some(floor)),
+                true,
+            )
+            .await,
     );
     assert_eq!(code, "REQUEST_CONFLICT");
     assert_eq!(details["reason"], "corrupt_store");
@@ -466,7 +564,12 @@ async fn unknown_spec_id_is_typed_not_found() {
         "version": 1, "definitions_revision": 0, "host_revisions": { HOST: 4 }, "hosts": {}
     }));
     let (code, details) = error_of(
-        dispatch.start(start_request(Some(fixture.spec(free_port())), None, Some(0)), true).await,
+        dispatch
+            .start(
+                start_request(Some(fixture.spec(free_port())), None, Some(0)),
+                true,
+            )
+            .await,
     );
     assert_eq!(code, "REQUEST_CONFLICT");
     assert_eq!(details["reason"], "host_revision_stale");
@@ -480,7 +583,12 @@ async fn unknown_spec_id_is_typed_not_found() {
         "version": 1, "definitions_revision": 0, "host_revisions": { HOST: 1 }, "hosts": {}
     }));
     let accepted = start_view(
-        dispatch.start(start_request(Some(fixture.spec(free_port())), None, Some(1)), true).await,
+        dispatch
+            .start(
+                start_request(Some(fixture.spec(free_port())), None, Some(1)),
+                true,
+            )
+            .await,
     );
     assert_eq!(accepted.accepted_revision, 1);
     dispatch.shutdown().await.unwrap();
@@ -490,7 +598,12 @@ async fn unknown_spec_id_is_typed_not_found() {
     let spawner = NullSpawner::new();
     let dispatch = fixture.dispatch_with(Arc::new(TestClock::new(400)), spawner.clone());
     let (code, details) = error_of(
-        dispatch.start(start_request(Some(fixture.spec(free_port())), None, Some(0)), true).await,
+        dispatch
+            .start(
+                start_request(Some(fixture.spec(free_port())), None, Some(0)),
+                true,
+            )
+            .await,
     );
     assert_eq!(code, "NOT_FOUND");
     assert_eq!(details["reason"], "host_not_found");
@@ -504,12 +617,22 @@ async fn disabled_host_refuses_and_spawns_nothing() {
     let spawner = NullSpawner::new();
     let dispatch = fixture.dispatch_with(Arc::new(TestClock::new(50)), spawner.clone());
     let (code, details) = error_of(
-        dispatch.start(start_request(Some(fixture.spec(free_port())), None, Some(0)), true).await,
+        dispatch
+            .start(
+                start_request(Some(fixture.spec(free_port())), None, Some(0)),
+                true,
+            )
+            .await,
     );
     assert_eq!(code, "INVALID_ARGUMENT");
     assert_eq!(details["reason"], "host_disabled");
     assert_eq!(spawner.calls.load(Ordering::SeqCst), 0);
-    assert!(dispatch.registry().unwrap().list(&HashMap::new()).unwrap().is_empty());
+    assert!(dispatch
+        .registry()
+        .unwrap()
+        .list(&HashMap::new())
+        .unwrap()
+        .is_empty());
 }
 
 #[cfg(unix)]
@@ -522,7 +645,9 @@ async fn shutdown_reaps_child_and_releases_port() {
     spawner_attach(&dispatch);
     let port = free_port();
     let view = start_view(
-        dispatch.start(start_request(Some(fixture.spec(port)), None, Some(0)), true).await,
+        dispatch
+            .start(start_request(Some(fixture.spec(port)), None, Some(0)), true)
+            .await,
     )
     .view;
     assert_eq!(view.state, TunnelState::Listening);
@@ -562,16 +687,33 @@ async fn paired_route_refuses_all_seven_locally() {
         (
             "start",
             dispatch
-                .start(start_request(Some(fixture.spec(free_port())), None, Some(0)), false)
+                .start(
+                    start_request(Some(fixture.spec(free_port())), None, Some(0)),
+                    false,
+                )
                 .await,
         ),
-        ("stop", dispatch.stop(TunnelStopRequest { runtime_id: "r".into() }, false).await),
+        (
+            "stop",
+            dispatch
+                .stop(
+                    TunnelStopRequest {
+                        runtime_id: "r".into(),
+                    },
+                    false,
+                )
+                .await,
+        ),
         ("list", dispatch.list(false).await),
         (
             "invalidateHost",
             dispatch
                 .invalidate_host(
-                    TunnelInvalidateHostRequest { host_id: HOST.into(), host_revision: 0, identity: None },
+                    TunnelInvalidateHostRequest {
+                        host_id: HOST.into(),
+                        host_revision: 0,
+                        identity: None,
+                    },
                     false,
                 )
                 .await,
@@ -585,7 +727,14 @@ async fn paired_route_refuses_all_seven_locally() {
         ("specsReset", dispatch.specs_reset(false).await),
         (
             "forgetHost",
-            dispatch.forget_host(TunnelForgetHostRequest { host_id: HOST.into() }, false).await,
+            dispatch
+                .forget_host(
+                    TunnelForgetHostRequest {
+                        host_id: HOST.into(),
+                    },
+                    false,
+                )
+                .await,
         ),
     ];
     assert_eq!(cases.len(), 7);
@@ -595,7 +744,10 @@ async fn paired_route_refuses_all_seven_locally() {
         assert_eq!(details["reason"], "local_only", "{name}");
     }
     // A peer's request reached no writer on any platform.
-    assert!(!fixture.definitions.exists(), "no peer request may create the definitions file");
+    assert!(
+        !fixture.definitions.exists(),
+        "no peer request may create the definitions file"
+    );
 }
 
 #[cfg(unix)]
@@ -614,18 +766,34 @@ async fn boot_sweep_skips_records_of_live_lock_holder() {
     // its own instance lock, so its record must be skipped even though this
     // sweep is a different instance.
     let predecessor = RuntimeRecords::open(data.clone(), Arc::new(PsProcessIdentity)).unwrap();
-    let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
     let predecessor_id = TunnelRuntimeId("predecessor-runtime".into());
     predecessor
-        .record_pid(&predecessor_id, 1, free_port(), child.id(), -(child.id() as i32))
+        .record_pid(
+            &predecessor_id,
+            1,
+            free_port(),
+            child.id(),
+            -(child.id() as i32),
+        )
         .unwrap();
     dispatch.sweep_once();
     assert!(
-        records.load().unwrap().values().any(|record| record.runtime_id == "predecessor-runtime"),
+        records
+            .load()
+            .unwrap()
+            .values()
+            .any(|record| record.runtime_id == "predecessor-runtime"),
         "a live lock holder's records must survive the sweep"
     );
     // The child is untouched: `try_wait` reports it still running.
-    assert!(child.try_wait().unwrap().is_none(), "a skipped record must not be signalled");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "a skipped record must not be signalled"
+    );
 
     // (2) An `intent: "spawning"` record of a dead owner releases the claim and
     // kills NOTHING: it has no identity, and the repo forbids killing whoever
@@ -652,25 +820,35 @@ async fn boot_sweep_skips_records_of_live_lock_holder() {
     dispatch.sweep_once();
     let live = records.load().unwrap();
     assert!(
-        !live.values().any(|record| record.runtime_id == "intent-runtime"),
+        !live
+            .values()
+            .any(|record| record.runtime_id == "intent-runtime"),
         "the claim of a dead owner's intent record is released"
     );
     assert!(
-        live.values().any(|record| record.runtime_id == "predecessor-runtime"),
+        live.values()
+            .any(|record| record.runtime_id == "predecessor-runtime"),
         "and the live predecessor is still skipped"
     );
 
     // (3) The single rule does not eat this daemon's own live tunnels.
     let port = free_port();
     let view = start_view(
-        dispatch.start(start_request(Some(fixture.spec(port)), None, Some(0)), true).await,
+        dispatch
+            .start(start_request(Some(fixture.spec(port)), None, Some(0)), true)
+            .await,
     )
     .view;
     let id = view.runtime_id.clone().unwrap();
     dispatch.sweep_once();
     let after = records.load().unwrap();
-    let record = after.get(&id.0).expect("this daemon's own record survives its own sweep");
-    assert_eq!(record.owner.owner_instance_id, records.owner().owner_instance_id);
+    let record = after
+        .get(&id.0)
+        .expect("this daemon's own record survives its own sweep");
+    assert_eq!(
+        record.owner.owner_instance_id,
+        records.owner().owner_instance_id
+    );
     assert_eq!(record.local_port, port);
     assert_eq!(
         dispatch.registry().unwrap().list(&HashMap::new()).unwrap()[0].state,
@@ -695,7 +873,9 @@ async fn spawn_writes_intent_before_pid() {
         let dispatch = fixture.dispatch_with(Arc::new(TestClock::new(40)), spawner.clone());
         spawner.attach(dispatch.records().unwrap());
         let view = start_view(
-            dispatch.start(start_request(Some(fixture.spec(port)), None, Some(0)), true).await,
+            dispatch
+                .start(start_request(Some(fixture.spec(port)), None, Some(0)), true)
+                .await,
         )
         .view;
         // The guard is scoped to the spawn observations it reads: `shutdown` below awaits, and a
@@ -712,16 +892,31 @@ async fn spawn_writes_intent_before_pid() {
                 RecordIntent::Spawning,
                 "the sidecar must name the port before the child exists"
             );
-            assert_eq!(intent.pid, None, "an intent record carries no identity to kill");
+            assert_eq!(
+                intent.pid, None,
+                "an intent record carries no identity to kill"
+            );
         }
         // The pid record replaces it, killable and with a process group.
         let after = dispatch.records().unwrap().load().unwrap();
-        let record = after.values().find(|record| record.local_port == port).unwrap();
+        let record = after
+            .values()
+            .find(|record| record.local_port == port)
+            .unwrap();
         assert_eq!(record.intent, RecordIntent::Running);
         assert!(record.pid.is_some(), "the pid record is killable");
-        assert!(record.pgid.is_some(), "the pid record names its process group");
-        assert!(record.process_start_time.is_some(), "liveness is verified by start time");
-        assert_eq!(record.owner.owner_instance_id, dispatch.records().unwrap().owner().owner_instance_id);
+        assert!(
+            record.pgid.is_some(),
+            "the pid record names its process group"
+        );
+        assert!(
+            record.process_start_time.is_some(),
+            "liveness is verified by start time"
+        );
+        assert_eq!(
+            record.owner.owner_instance_id,
+            dispatch.records().unwrap().owner().owner_instance_id
+        );
         dispatch.shutdown().await.unwrap();
         view
     };
@@ -738,7 +933,9 @@ async fn reconnect_rewrites_runtime_record() {
     let records = dispatch.records().unwrap();
     let port = free_port();
     let view = start_view(
-        dispatch.start(start_request(Some(fixture.spec(port)), None, Some(0)), true).await,
+        dispatch
+            .start(start_request(Some(fixture.spec(port)), None, Some(0)), true)
+            .await,
     )
     .view;
     let id = view.runtime_id.clone().unwrap();
@@ -751,9 +948,17 @@ async fn reconnect_rewrites_runtime_record() {
     })
     .await
     .expect("the reconnected runtime must report listening");
-    let record = records.load().unwrap().get(&id.0).cloned().expect("a live record");
+    let record = records
+        .load()
+        .unwrap()
+        .get(&id.0)
+        .cloned()
+        .expect("a live record");
     assert_eq!(record.intent, RecordIntent::Running);
-    assert!(record.generation >= 2, "the reconnect wrote a newer generation");
+    assert!(
+        record.generation >= 2,
+        "the reconnect wrote a newer generation"
+    );
     let generation = record.generation;
     // An old generation's delayed post-`wait` removal must never delete the live
     // child's newer record.
@@ -780,7 +985,10 @@ async fn credential_unavailable_after_clear() {
     // answer is Ok with a Failed view, never an Err: Todo 3 classifies it as a
     // first-attempt terminal failure and an error here would contradict that.
     let response = dispatch
-        .start(start_request(Some(fixture.spec(free_port())), None, Some(0)), true)
+        .start(
+            start_request(Some(fixture.spec(free_port())), None, Some(0)),
+            true,
+        )
         .await;
     let view = start_view(response).view;
     assert_eq!(view.state, TunnelState::Failed);
@@ -800,10 +1008,20 @@ async fn start_by_spec_id_rereads_after_save() {
     dispatch
         .specs_save(save_request(fixture.specs(first_port), Some(0)), true)
         .await;
-    let view = start_view(dispatch.start(start_request(None, Some("spec-1"), Some(0)), true).await).view;
+    let view = start_view(
+        dispatch
+            .start(start_request(None, Some("spec-1"), Some(0)), true)
+            .await,
+    )
+    .view;
     assert_eq!(view.local_port, first_port);
     dispatch
-        .stop(TunnelStopRequest { runtime_id: view.runtime_id.unwrap().0 }, true)
+        .stop(
+            TunnelStopRequest {
+                runtime_id: view.runtime_id.unwrap().0,
+            },
+            true,
+        )
         .await;
 
     // A GUI save does not notify the daemon, so the start-by-id must re-read the
@@ -812,15 +1030,26 @@ async fn start_by_spec_id_rereads_after_save() {
     dispatch
         .specs_save(save_request(fixture.specs(second_port), None), true)
         .await;
-    let view = start_view(dispatch.start(start_request(None, Some("spec-1"), Some(0)), true).await).view;
-    assert_eq!(view.local_port, second_port, "the post-save port must be picked up");
+    let view = start_view(
+        dispatch
+            .start(start_request(None, Some("spec-1"), Some(0)), true)
+            .await,
+    )
+    .view;
+    assert_eq!(
+        view.local_port, second_port,
+        "the post-save port must be picked up"
+    );
     let argv = spawner.last_argv();
     assert!(
-        argv.iter().any(|arg| arg == &format!("-L127.0.0.1:{second_port}:127.0.0.1:5432")),
+        argv.iter()
+            .any(|arg| arg == &format!("-L127.0.0.1:{second_port}:127.0.0.1:5432")),
         "the child argv carries the saved port: {argv:?}"
     );
     assert!(
-        !argv.iter().any(|arg| arg.contains(&format!("127.0.0.1:{first_port}:"))),
+        !argv
+            .iter()
+            .any(|arg| arg.contains(&format!("127.0.0.1:{first_port}:"))),
         "the pre-save port must not survive: {argv:?}"
     );
     dispatch.shutdown().await.unwrap();
@@ -839,13 +1068,21 @@ async fn list_prunes_absent_host_definitions() {
     let dispatch = fixture.dispatch(Arc::new(TestClock::new(90)));
     let listed = list_response(dispatch.list(true).await);
     assert!(
-        listed.definitions.iter().all(|definitions| definitions.host_id != "gone-host"),
+        listed
+            .definitions
+            .iter()
+            .all(|definitions| definitions.host_id != "gone-host"),
         "a host removed from the host store must lose its definitions"
     );
     let written: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&fixture.definitions).unwrap()).unwrap();
-    assert!(written["hosts"].get("gone-host").is_none(), "the hosts row is gone: {written}");
-    assert!(written["invalidRows"].get("gone-host").is_none() || written.get("invalidRows").is_none());
+    assert!(
+        written["hosts"].get("gone-host").is_none(),
+        "the hosts row is gone: {written}"
+    );
+    assert!(
+        written["invalidRows"].get("gone-host").is_none() || written.get("invalidRows").is_none()
+    );
     assert_eq!(
         written["host_revisions"]["gone-host"], 1,
         "the revision row deliberately stays, so a re-created host cannot accept a stale start"
@@ -857,14 +1094,22 @@ async fn list_prunes_absent_host_definitions() {
     let before = std::fs::read(&fixture.definitions).unwrap();
     dispatch.list(true).await;
     dispatch.sweep_once();
-    assert_eq!(std::fs::read(&fixture.definitions).unwrap(), before, "a malformed host file must not rewrite definitions");
+    assert_eq!(
+        std::fs::read(&fixture.definitions).unwrap(),
+        before,
+        "a malformed host file must not rewrite definitions"
+    );
 
     // The same gate for an absent host file.
     std::fs::remove_file(&fixture.hosts).unwrap();
     let before = std::fs::read(&fixture.definitions).unwrap();
     dispatch.list(true).await;
     dispatch.sweep_once();
-    assert_eq!(std::fs::read(&fixture.definitions).unwrap(), before, "an absent host file must not wipe definitions");
+    assert_eq!(
+        std::fs::read(&fixture.definitions).unwrap(),
+        before,
+        "an absent host file must not wipe definitions"
+    );
 
     // A corrupt definitions file is never re-serialised or downgraded.
     std::fs::write(&fixture.definitions, b"{ not json").unwrap();
@@ -874,7 +1119,11 @@ async fn list_prunes_absent_host_definitions() {
     assert_eq!(std::fs::read(&fixture.definitions).unwrap(), before);
 
     // A newer-version file is protected the same way.
-    std::fs::write(&fixture.definitions, serde_json::to_vec(&json!({ "version": 2, "hosts": {} })).unwrap()).unwrap();
+    std::fs::write(
+        &fixture.definitions,
+        serde_json::to_vec(&json!({ "version": 2, "hosts": {} })).unwrap(),
+    )
+    .unwrap();
     let before = std::fs::read(&fixture.definitions).unwrap();
     dispatch.list(true).await;
     dispatch.sweep_once();
@@ -901,7 +1150,11 @@ async fn list_prunes_absent_host_definitions() {
     );
     assert_eq!(code, "NOT_FOUND");
     assert_eq!(details["reason"], "host_not_found");
-    assert_eq!(std::fs::read(&fixture.hosts).unwrap(), before, "a refused save writes nothing");
+    assert_eq!(
+        std::fs::read(&fixture.hosts).unwrap(),
+        before,
+        "a refused save writes nothing"
+    );
 
     std::fs::write(&fixture.hosts, b"{ not json").unwrap();
     assert!(
@@ -970,13 +1223,27 @@ async fn reset_quarantines_corrupt_and_refuses_valid_store() {
         }
         other => panic!("reset failed: {other:?}"),
     };
-    assert!(std::path::Path::new(&quarantined).exists(), "the corrupt file is kept, not deleted");
-    assert!(quarantined.contains("ssh_tunnels.corrupt-"), "{quarantined}");
-    assert!(fixture.definitions.exists(), "a fresh store replaces the quarantined one");
+    assert!(
+        std::path::Path::new(&quarantined).exists(),
+        "the corrupt file is kept, not deleted"
+    );
+    assert!(
+        quarantined.contains("ssh_tunnels.corrupt-"),
+        "{quarantined}"
+    );
+    assert!(
+        fixture.definitions.exists(),
+        "a fresh store replaces the quarantined one"
+    );
     // The fresh store seeds every host it can still see at or above the floor, so
     // the pre-reset revision can never be accepted again.
     let (code, details) = error_of(
-        dispatch.start(start_request(Some(fixture.spec(free_port())), None, Some(7)), true).await,
+        dispatch
+            .start(
+                start_request(Some(fixture.spec(free_port())), None, Some(7)),
+                true,
+            )
+            .await,
     );
     assert_eq!(code, "REQUEST_CONFLICT");
     assert_eq!(details["reason"], "host_revision_stale");
@@ -1018,11 +1285,22 @@ async fn windows_arms_refuse_before_store() {
                 true,
             )
             .await,
-        dispatch.stop(TunnelStopRequest { runtime_id: "r".into() }, true).await,
+        dispatch
+            .stop(
+                TunnelStopRequest {
+                    runtime_id: "r".into(),
+                },
+                true,
+            )
+            .await,
         dispatch.list(true).await,
         dispatch
             .invalidate_host(
-                TunnelInvalidateHostRequest { host_id: "host-1".into(), host_revision: 0, identity: None },
+                TunnelInvalidateHostRequest {
+                    host_id: "host-1".into(),
+                    host_revision: 0,
+                    identity: None,
+                },
                 true,
             )
             .await,
@@ -1039,7 +1317,14 @@ async fn windows_arms_refuse_before_store() {
             )
             .await,
         dispatch.specs_reset(true).await,
-        dispatch.forget_host(TunnelForgetHostRequest { host_id: "host-1".into() }, true).await,
+        dispatch
+            .forget_host(
+                TunnelForgetHostRequest {
+                    host_id: "host-1".into(),
+                },
+                true,
+            )
+            .await,
     ];
     assert_eq!(cases.len(), 7);
     for (index, response) in cases.into_iter().enumerate() {
@@ -1047,7 +1332,10 @@ async fn windows_arms_refuse_before_store() {
         assert_eq!(code, "UNSUPPORTED", "arm {index}");
         assert_eq!(details["reason"], "unsupported_platform", "arm {index}");
     }
-    assert!(!definitions.exists(), "no arm may create the definitions file");
+    assert!(
+        !definitions.exists(),
+        "no arm may create the definitions file"
+    );
 }
 
 /// Inode and mtime of a file: a temp-file-and-rename write always changes the
@@ -1090,27 +1378,44 @@ async fn sweep_writes_the_sidecar_only_when_it_reaps() {
     let data = data_dir(&fixture);
 
     // Only this instance's own record: the sweep never evaluates it.
-    records.record_intent(&TunnelRuntimeId("own".into()), 1, free_port()).unwrap();
+    records
+        .record_intent(&TunnelRuntimeId("own".into()), 1, free_port())
+        .unwrap();
     let own = file_identity(records.path());
-    assert!(!dispatch.sweep_once(), "no foreign record leaves nothing to re-sweep");
+    assert!(
+        !dispatch.sweep_once(),
+        "no foreign record leaves nothing to re-sweep"
+    );
     assert!(!dispatch.sweep_once());
-    assert_eq!(file_identity(records.path()), own, "a sweep that changed nothing must not rewrite the sidecar");
+    assert_eq!(
+        file_identity(records.path()),
+        own,
+        "a sweep that changed nothing must not rewrite the sidecar"
+    );
     // A removal that matches no generation is not a change either.
     records.remove(&TunnelRuntimeId("own".into()), 2).unwrap();
     assert_eq!(file_identity(records.path()), own);
 
     // A live foreign owner keeps the sweep armed without a rewrite.
     let predecessor = RuntimeRecords::open(data.clone(), Arc::new(PsProcessIdentity)).unwrap();
-    predecessor.record_intent(&TunnelRuntimeId("live".into()), 1, free_port()).unwrap();
+    predecessor
+        .record_intent(&TunnelRuntimeId("live".into()), 1, free_port())
+        .unwrap();
     let live = file_identity(records.path());
-    assert!(dispatch.sweep_once(), "a live foreign record keeps the sweep armed");
+    assert!(
+        dispatch.sweep_once(),
+        "a live foreign record keeps the sweep armed"
+    );
     assert_eq!(file_identity(records.path()), live);
-    predecessor.remove(&TunnelRuntimeId("live".into()), 1).unwrap();
+    predecessor
+        .remove(&TunnelRuntimeId("live".into()), 1)
+        .unwrap();
     drop(predecessor);
 
     // A dead owner's record is reaped once, by exactly one rewrite.
     seed_dead_owner(&data, |dead| {
-        dead.record_intent(&TunnelRuntimeId("dead".into()), 1, free_port()).unwrap();
+        dead.record_intent(&TunnelRuntimeId("dead".into()), 1, free_port())
+            .unwrap();
     });
     let seeded = file_identity(records.path());
     assert!(!dispatch.sweep_once(), "the only foreign record was reaped");
@@ -1119,11 +1424,20 @@ async fn sweep_writes_the_sidecar_only_when_it_reaps() {
     assert!(!records.load().unwrap().contains_key("dead"));
     assert!(records.load().unwrap().contains_key("own"));
     assert!(!dispatch.sweep_once());
-    assert_eq!(file_identity(records.path()), reaped, "and nothing rewrote it again");
+    assert_eq!(
+        file_identity(records.path()),
+        reaped,
+        "and nothing rewrote it again"
+    );
     let temps: Vec<_> = std::fs::read_dir(&data)
         .unwrap()
         .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".ssh-tunnel-runtimes."))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ssh-tunnel-runtimes.")
+        })
         .collect();
     assert!(temps.is_empty(), "no temp file is left behind");
 }
@@ -1139,16 +1453,30 @@ async fn sweep_under_sidecar_lock_contention_stays_armed_and_writes_nothing() {
     let records = dispatch.records().unwrap();
     let data = data_dir(&fixture);
     seed_dead_owner(&data, |dead| {
-        dead.record_intent(&TunnelRuntimeId("dead".into()), 1, free_port()).unwrap();
+        dead.record_intent(&TunnelRuntimeId("dead".into()), 1, free_port())
+            .unwrap();
     });
     let seeded = file_identity(records.path());
 
-    let held = std::fs::OpenOptions::new().read(true).write(true).open(data.join(RUNTIMES_LOCK)).unwrap();
-    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
-    assert!(dispatch.sweep_once(), "a pass that could not judge anything stays armed");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(data.join(RUNTIMES_LOCK))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    assert!(
+        dispatch.sweep_once(),
+        "a pass that could not judge anything stays armed"
+    );
     assert_eq!(file_identity(records.path()), seeded);
     drop(held);
-    assert!(!dispatch.sweep_once(), "the next pass reaps once the lock is free");
+    assert!(
+        !dispatch.sweep_once(),
+        "the next pass reaps once the lock is free"
+    );
     assert!(!records.load().unwrap().contains_key("dead"));
 }
 
@@ -1171,12 +1499,25 @@ impl TunnelSpawner for ThreadProbeSpawner {
 async fn background_sweep_runs_off_the_runtime_thread() {
     let fixture = Fixture::default_host();
     let (sender, mut kills) = tokio::sync::mpsc::unbounded_channel();
-    let dispatch = fixture.dispatch_with(Arc::new(TestClock::new(30)), Arc::new(ThreadProbeSpawner(sender)));
+    let dispatch = fixture.dispatch_with(
+        Arc::new(TestClock::new(30)),
+        Arc::new(ThreadProbeSpawner(sender)),
+    );
     let data = data_dir(&fixture);
-    let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
     let pid = child.id();
     seed_dead_owner(&data, |dead| {
-        dead.record_pid(&TunnelRuntimeId("dead-child".into()), 1, free_port(), pid, -(pid as i32)).unwrap();
+        dead.record_pid(
+            &TunnelRuntimeId("dead-child".into()),
+            1,
+            free_port(),
+            pid,
+            -(pid as i32),
+        )
+        .unwrap();
     });
 
     // `#[tokio::test]` is a current-thread runtime on this very thread: a sweep
@@ -1187,9 +1528,18 @@ async fn background_sweep_runs_off_the_runtime_thread() {
         .await
         .expect("the boot sweep reaps the dead owner's child")
         .unwrap();
-    assert_ne!(killed_on, std::thread::current().id(), "the sweep ran on a runtime thread");
+    assert_ne!(
+        killed_on,
+        std::thread::current().id(),
+        "the sweep ran on a runtime thread"
+    );
     dispatch.stop_background_tasks().await;
-    assert!(!dispatch.records().unwrap().load().unwrap().contains_key("dead-child"));
+    assert!(!dispatch
+        .records()
+        .unwrap()
+        .load()
+        .unwrap()
+        .contains_key("dead-child"));
     child.kill().unwrap();
     child.wait().unwrap();
 }
@@ -1212,7 +1562,8 @@ async fn stale_instance_locks_are_reaped_and_shutdown_retires_its_own() {
     let holder = RuntimeRecords::open(data.clone(), Arc::new(PsProcessIdentity)).unwrap();
     // Free but named by a record: left to the reap rule.
     let named = seed_dead_owner(&data, |dead| {
-        dead.record_intent(&TunnelRuntimeId("named".into()), 1, free_port()).unwrap();
+        dead.record_intent(&TunnelRuntimeId("named".into()), 1, free_port())
+            .unwrap();
     });
     std::fs::write(lock(&named), b"").unwrap();
     let own = records.owner().owner_instance_id.clone();
@@ -1222,15 +1573,24 @@ async fn stale_instance_locks_are_reaped_and_shutdown_retires_its_own() {
     assert!(lock(&holder.owner().owner_instance_id).exists());
     assert!(lock(&named).exists());
     assert!(lock(&own).exists());
-    assert_eq!(records.reap_stale_instance_locks(), 0, "a second pass finds nothing");
+    assert_eq!(
+        records.reap_stale_instance_locks(),
+        0,
+        "a second pass finds nothing"
+    );
     drop(holder);
 
     // A record of this instance keeps its lock: the successor decides by it.
-    records.record_intent(&TunnelRuntimeId("mine".into()), 1, free_port()).unwrap();
+    records
+        .record_intent(&TunnelRuntimeId("mine".into()), 1, free_port())
+        .unwrap();
     assert!(!records.retire().unwrap());
     assert!(lock(&own).exists());
     // A clean shutdown removes this instance's records, then its lock.
     dispatch.shutdown().await.unwrap();
-    assert!(!lock(&own).exists(), "a clean shutdown leaves no instance lock behind");
+    assert!(
+        !lock(&own).exists(),
+        "a clean shutdown leaves no instance lock behind"
+    );
     assert!(!records.load().unwrap().contains_key("mine"));
 }

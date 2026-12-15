@@ -303,7 +303,10 @@ pub(crate) fn current_generation_key() -> String {
             std::env::var_os("APPIMAGE").as_deref(),
             &exe,
         );
-        generation_key_for(crate::daemon::server::daemon_runtime_root().as_deref(), &exe)
+        generation_key_for(
+            crate::daemon::server::daemon_runtime_root().as_deref(),
+            &exe,
+        )
     })
     .clone()
 }
@@ -366,7 +369,9 @@ pub(crate) fn write_record_atomic<T: Serialize>(path: &Path, record: &T) -> Resu
 }
 
 /// Reads a JSON record. A missing file is Ok(None); an unreadable or malformed file is Err.
-pub(crate) fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+pub(crate) fn read_record<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, String> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
@@ -378,7 +383,11 @@ pub(crate) fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result
 
 /// Called by the daemon right after it holds its locks: publishes owner.json and clears the
 /// launcher's starting.json. owner.json is never deleted; a stale one is judged by identity.
-pub(crate) fn publish_owner(paths: &AdmissionPaths, generation_key: &str, epoch: u64) -> Result<(), String> {
+pub(crate) fn publish_owner(
+    paths: &AdmissionPaths,
+    generation_key: &str,
+    epoch: u64,
+) -> Result<(), String> {
     let pid = std::process::id();
     let start_time = process_start_time(pid)
         .ok_or_else(|| format!("Cannot read the start time of daemon pid {pid}"))?;
@@ -645,7 +654,8 @@ impl OwnerProbe for RuntimeProbe<'_> {
         // Every classification reads the lock first, so this is where the one-shot QA fault
         // (if any) is taken for the classification that follows.
         #[cfg(feature = "local-split-qa")]
-        if qa_probe_fault::begin_classification() == Some(qa_probe_fault::ProbeFault::InspectDenied) {
+        if qa_probe_fault::begin_classification() == Some(qa_probe_fault::ProbeFault::InspectDenied)
+        {
             return LockState::Error;
         }
         let persistent = match &self.paths.persistent_lock {
@@ -663,7 +673,10 @@ impl OwnerProbe for RuntimeProbe<'_> {
     fn read_record(&self) -> Result<Option<OwnerRecord>, String> {
         #[cfg(feature = "local-split-qa")]
         if qa_probe_fault::active() == Some(qa_probe_fault::ProbeFault::RecordUnreadable) {
-            return Err(format!("{}=record-unreadable", qa_probe_fault::PROBE_FAULT_ENV));
+            return Err(format!(
+                "{}=record-unreadable",
+                qa_probe_fault::PROBE_FAULT_ENV
+            ));
         }
         read_record(&self.paths.owner)
     }
@@ -692,9 +705,7 @@ impl OwnerProbe for RuntimeProbe<'_> {
 
 fn frame_or_silence(read: std::io::Result<usize>) -> Endpoint {
     match read {
-        Err(error)
-            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-        {
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
             Endpoint::Silent
         }
         // Data, EOF, or a reset all mean a live process answered the connection.
@@ -772,13 +783,17 @@ pub(crate) struct AdmissionGuard {
 
 /// Takes admission.lock, retrying until `deadline` passes. Every call opens its own handle, so
 /// threads of one process contend exactly like separate processes.
-pub(crate) fn acquire_admission_lock(path: &Path, deadline: Duration) -> Result<AdmissionGuard, AdmissionError> {
+pub(crate) fn acquire_admission_lock(
+    path: &Path,
+    deadline: Duration,
+) -> Result<AdmissionGuard, AdmissionError> {
     if let Some(parent) = path.parent() {
         crate::daemon::server::ensure_runtime_directory(parent).map_err(AdmissionError::Io)?;
     }
     let until = Instant::now() + deadline;
     loop {
-        let file = crate::daemon::server::open_secure_lock_file(path).map_err(AdmissionError::Io)?;
+        let file =
+            crate::daemon::server::open_secure_lock_file(path).map_err(AdmissionError::Io)?;
         if let Ok(lock) = crate::daemon::server::DaemonLockFile::try_lock(file) {
             return Ok(AdmissionGuard { _lock: lock });
         }
@@ -934,8 +949,8 @@ pub(crate) fn ensure_if_absent_with(
     lock_deadline: Duration,
     ready_timeout: Duration,
 ) -> Result<bool, String> {
-    let guard =
-        acquire_admission_lock(&paths.admission_lock, lock_deadline).map_err(|error| error.to_string())?;
+    let guard = acquire_admission_lock(&paths.admission_lock, lock_deadline)
+        .map_err(|error| error.to_string())?;
     let state = classify_owner(probe);
     // A legacy daemon shares the runtime dir, locks and endpoint, so this classification is the
     // legacy owner's too; migrating under the same lock keeps it consistent with the start below.
@@ -976,7 +991,10 @@ pub(crate) fn withdraw_pending_start(paths: &AdmissionPaths) -> Result<(), Strin
     match fs::remove_file(&paths.starting) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("Failed to remove {}: {error}", paths.starting.display())),
+        Err(error) => Err(format!(
+            "Failed to remove {}: {error}",
+            paths.starting.display()
+        )),
     }
 }
 
@@ -1143,8 +1161,17 @@ mod tests {
         let held_alive = FakeProbe::new(LockState::Held, Endpoint::Silent)
             .with_record(10, 100)
             .with_process(10, 100);
-        assert_eq!(classify_owner(&held_alive), OwnerState::Alive { pid: 10, start_time: 100 });
-        assert!(is_unknown(&classify_owner(&FakeProbe::new(LockState::Held, Endpoint::Silent))));
+        assert_eq!(
+            classify_owner(&held_alive),
+            OwnerState::Alive {
+                pid: 10,
+                start_time: 100
+            }
+        );
+        assert!(is_unknown(&classify_owner(&FakeProbe::new(
+            LockState::Held,
+            Endpoint::Silent
+        ))));
         let free_alive_record = FakeProbe::new(LockState::Free, Endpoint::Silent)
             .with_record(10, 100)
             .with_process(10, 100);
@@ -1157,10 +1184,22 @@ mod tests {
     /// a probe error: a probe error is row 1 Unknown and blocks every start for good.
     #[test]
     fn timed_out_connect_is_silent_and_refused_is_missing() {
-        assert_eq!(unanswered_connect(ErrorKind::TimedOut), Some(Endpoint::Silent));
-        assert_eq!(unanswered_connect(ErrorKind::WouldBlock), Some(Endpoint::Silent));
-        assert_eq!(unanswered_connect(ErrorKind::ConnectionRefused), Some(Endpoint::Missing));
-        assert_eq!(unanswered_connect(ErrorKind::NotFound), Some(Endpoint::Missing));
+        assert_eq!(
+            unanswered_connect(ErrorKind::TimedOut),
+            Some(Endpoint::Silent)
+        );
+        assert_eq!(
+            unanswered_connect(ErrorKind::WouldBlock),
+            Some(Endpoint::Silent)
+        );
+        assert_eq!(
+            unanswered_connect(ErrorKind::ConnectionRefused),
+            Some(Endpoint::Missing)
+        );
+        assert_eq!(
+            unanswered_connect(ErrorKind::NotFound),
+            Some(Endpoint::Missing)
+        );
         assert_eq!(unanswered_connect(ErrorKind::PermissionDenied), None);
     }
 
@@ -1277,7 +1316,10 @@ mod tests {
             .with_process(20, 200);
         assert_eq!(
             classify_owner_with(&probe, true),
-            OwnerState::Alive { pid: 10, start_time: 100 }
+            OwnerState::Alive {
+                pid: 10,
+                start_time: 100
+            }
         );
     }
 
@@ -1298,7 +1340,8 @@ mod tests {
     #[test]
     fn owner_record_without_watchdog_fields_still_parses() {
         let record: OwnerRecord =
-            serde_json::from_str(r#"{"pid":1,"startTime":2,"generationKey":"g","epoch":3}"#).unwrap();
+            serde_json::from_str(r#"{"pid":1,"startTime":2,"generationKey":"g","epoch":3}"#)
+                .unwrap();
         assert_eq!(record.supervisor_pid, None);
         assert_eq!(record.supervisor_start_time, None);
         let written = serde_json::to_string(&record).unwrap();
@@ -1315,7 +1358,10 @@ mod tests {
         let exe = root.join("2026.1013.2-0a1b2c3d").join("ferryx");
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::write(&exe, b"staged").unwrap();
-        assert_eq!(generation_key_for(Some(&root), &exe), "2026.1013.2-0a1b2c3d");
+        assert_eq!(
+            generation_key_for(Some(&root), &exe),
+            "2026.1013.2-0a1b2c3d"
+        );
     }
 
     /// An unstaged single-file build (Linux, Windows, an AppImage) is keyed like the generation it
@@ -1329,8 +1375,12 @@ mod tests {
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::write(&exe, b"unstaged build").unwrap();
         let hash: [u8; 32] = Sha256::digest(b"unstaged build").into();
-        let expected = crate::daemon::runtime_stage::generation_key(env!("CARGO_PKG_VERSION"), &hash);
-        assert_eq!(generation_key_for(Some(&dir.path().join("daemon-runtime")), &exe), expected);
+        let expected =
+            crate::daemon::runtime_stage::generation_key(env!("CARGO_PKG_VERSION"), &hash);
+        assert_eq!(
+            generation_key_for(Some(&dir.path().join("daemon-runtime")), &exe),
+            expected
+        );
     }
 
     /// With no stage source to hash (a dev build without the macOS helper bundle, an unreadable
@@ -1339,14 +1389,21 @@ mod tests {
     fn generation_key_without_a_stage_source_falls_back_to_the_version() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("gone").join("ferryx");
-        assert_eq!(generation_key_for(None, &missing), env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            generation_key_for(None, &missing),
+            env!("CARGO_PKG_VERSION")
+        );
     }
 
     fn paths_in(dir: &Path) -> AdmissionPaths {
         AdmissionPaths {
             persistent_lock: None,
             legacy_lock: dir.join("daemon.lock"),
-            endpoint: dir.join(if cfg!(unix) { "daemon.sock" } else { "daemon.port" }),
+            endpoint: dir.join(if cfg!(unix) {
+                "daemon.sock"
+            } else {
+                "daemon.port"
+            }),
             owner: dir.join(OWNER_FILE),
             starting: dir.join(STARTING_FILE),
             admission_lock: dir.join(ADMISSION_LOCK_FILE),
@@ -1444,7 +1501,11 @@ mod tests {
         /// the one classification it was applied to.
         #[test]
         fn each_fault_yields_unknown_once_then_clears() {
-            for fault in [ProbeFault::InspectDenied, ProbeFault::StartTimeMismatch, ProbeFault::RecordUnreadable] {
+            for fault in [
+                ProbeFault::InspectDenied,
+                ProbeFault::StartTimeMismatch,
+                ProbeFault::RecordUnreadable,
+            ] {
                 let dir = tempfile::tempdir().unwrap();
                 let (paths, _held) = held_alive_owner(dir.path());
                 let probe = RuntimeProbe { paths: &paths };
@@ -1453,7 +1514,13 @@ mod tests {
                     OwnerState::Unknown { reason } => {
                         let tag = format!("{PROBE_FAULT_ENV}={}", fault.as_str());
                         assert!(reason.contains(&tag), "{reason}");
-                        assert!(format!("{:?}", OwnerState::Unknown { reason: reason.clone() }).contains(fault.as_str()));
+                        assert!(format!(
+                            "{:?}",
+                            OwnerState::Unknown {
+                                reason: reason.clone()
+                            }
+                        )
+                        .contains(fault.as_str()));
                     }
                     other => panic!("{fault:?} must classify Unknown, got {other:?}"),
                 }
@@ -1468,7 +1535,10 @@ mod tests {
         fn no_fault_leaves_classification_unchanged() {
             let dir = tempfile::tempdir().unwrap();
             let (paths, _held) = held_alive_owner(dir.path());
-            assert!(matches!(classify_owner(&RuntimeProbe { paths: &paths }), OwnerState::Alive { .. }));
+            assert!(matches!(
+                classify_owner(&RuntimeProbe { paths: &paths }),
+                OwnerState::Alive { .. }
+            ));
         }
     }
 
@@ -1476,7 +1546,10 @@ mod tests {
     fn runtime_probe_on_empty_dir_is_absent() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_in(dir.path());
-        assert_eq!(classify_owner(&RuntimeProbe { paths: &paths }), OwnerState::Absent);
+        assert_eq!(
+            classify_owner(&RuntimeProbe { paths: &paths }),
+            OwnerState::Absent
+        );
     }
 
     #[test]
@@ -1516,7 +1589,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_in(dir.path());
         let _held = acquire_admission_lock(&paths.admission_lock, Duration::ZERO).unwrap();
-        let runner = CountingRunner { starts: Cell::new(0) };
+        let runner = CountingRunner {
+            starts: Cell::new(0),
+        };
         let probe = FakeProbe::new(LockState::Free, Endpoint::Missing);
         let result = admit_and_start(
             &paths,
@@ -1534,30 +1609,50 @@ mod tests {
     fn c_admit_starts_exactly_once_for_reused_pid() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_in(dir.path());
-        let runner = CountingRunner { starts: Cell::new(0) };
+        let runner = CountingRunner {
+            starts: Cell::new(0),
+        };
         let probe = FakeProbe::new(LockState::Free, Endpoint::Missing)
             .with_record(10, 100)
             .with_process(10, 555);
-        let result = admit_and_start(&paths, &probe, &runner, "gen", Duration::ZERO, Duration::ZERO)
-            .unwrap();
+        let result = admit_and_start(
+            &paths,
+            &probe,
+            &runner,
+            "gen",
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
         assert_eq!(result, Admission::Started { ready: false });
         assert_eq!(runner.starts.get(), 1);
-        assert!(paths.starting.exists(), "a timed-out start leaves starting.json");
+        assert!(
+            paths.starting.exists(),
+            "a timed-out start leaves starting.json"
+        );
     }
 
     #[test]
     fn b_admit_never_starts_for_unknown_or_alive_owner() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_in(dir.path());
-        let runner = CountingRunner { starts: Cell::new(0) };
+        let runner = CountingRunner {
+            starts: Cell::new(0),
+        };
         let unknown = FakeProbe::new(LockState::Held, Endpoint::Answers).with_record(10, 100);
         let alive = FakeProbe::new(LockState::Held, Endpoint::Answers)
             .with_record(10, 100)
             .with_process(10, 100);
         for probe in [&unknown, &alive] {
-            let result =
-                admit_and_start(&paths, probe, &runner, "gen", Duration::ZERO, Duration::ZERO)
-                    .unwrap();
+            let result = admit_and_start(
+                &paths,
+                probe,
+                &runner,
+                "gen",
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .unwrap();
             assert!(matches!(result, Admission::NotStarted(_)));
         }
         assert_eq!(runner.starts.get(), 0);
@@ -1576,7 +1671,11 @@ mod tests {
     fn wait_for_file(path: &Path) {
         let until = Instant::now() + BARRIER_WAIT;
         while !path.exists() {
-            assert!(Instant::now() < until, "timed out waiting for {}", path.display());
+            assert!(
+                Instant::now() < until,
+                "timed out waiting for {}",
+                path.display()
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -1631,7 +1730,9 @@ mod tests {
         fs::write(dir.join(format!("ready-{caller}")), b"").unwrap();
         // Barrier immediately before admission-lock acquisition.
         wait_for_file(&dir.join("go"));
-        let runner = FakeDaemonRunner { dir: dir.to_path_buf() };
+        let runner = FakeDaemonRunner {
+            dir: dir.to_path_buf(),
+        };
         let outcome = admit_and_start(
             &paths,
             &RuntimeProbe { paths: &paths },
@@ -1697,7 +1798,10 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        let started = outcomes.iter().filter(|text| text.starts_with("started")).count();
+        let started = outcomes
+            .iter()
+            .filter(|text| text.starts_with("started"))
+            .count();
         assert_eq!(started, 1, "outcomes: {outcomes:?}");
         let other = outcomes
             .iter()
@@ -1717,8 +1821,14 @@ mod tests {
             .with_record(10, 100)
             .with_process(10, 100);
         let admitted = admit(&paths, &probe, "gen", Duration::ZERO).unwrap();
-        assert!(matches!(admitted, Admit::Refuse(OwnerState::Alive { pid: 10, .. })));
-        assert!(!paths.starting.exists(), "a refused admission records no pending start");
+        assert!(matches!(
+            admitted,
+            Admit::Refuse(OwnerState::Alive { pid: 10, .. })
+        ));
+        assert!(
+            !paths.starting.exists(),
+            "a refused admission records no pending start"
+        );
     }
 
     #[test]
@@ -1781,7 +1891,9 @@ mod tests {
                         let _ = attempt_tx.send(attempt);
                         let mut left = failures.load(std::sync::atomic::Ordering::SeqCst);
                         let failing = loop {
-                            let Some(next) = left.checked_sub(1) else { break false };
+                            let Some(next) = left.checked_sub(1) else {
+                                break false;
+                            };
                             match failures.compare_exchange_weak(
                                 left,
                                 next,
@@ -1821,7 +1933,11 @@ mod tests {
             );
             let ops = RecordingOps::default();
             ensure_if_absent_with(&paths, &probe, &ops, Duration::ZERO, Duration::ZERO).unwrap();
-            assert_eq!(ops.starts.get(), 0, "attempt {failed}: a start was admitted");
+            assert_eq!(
+                ops.starts.get(),
+                0,
+                "attempt {failed}: a start was admitted"
+            );
             tick_tx.send(()).unwrap();
         }
         assert_eq!(attempts.recv().await, Some(4));
@@ -1860,11 +1976,18 @@ mod tests {
         let started =
             ensure_if_absent_with(&paths, &probe, &ops, Duration::ZERO, Duration::ZERO).unwrap();
         assert!(!started);
-        assert_eq!(ops.starts.get(), 0, "an alive owner's job is never started or reloaded");
+        assert_eq!(
+            ops.starts.get(),
+            0,
+            "an alive owner's job is never started or reloaded"
+        );
         assert_eq!(ops.registrations.get(), 1);
         assert_eq!(
             *ops.migrations.borrow(),
-            [OwnerState::Alive { pid: 10, start_time: 100 }],
+            [OwnerState::Alive {
+                pid: 10,
+                start_time: 100
+            }],
             "the legacy job is migrated once, for the alive owner"
         );
         assert!(!paths.starting.exists());
@@ -1876,7 +1999,9 @@ mod tests {
         let paths = paths_in(dir.path());
         let ops = RecordingOps::default();
         let probe = FakeProbe::new(LockState::Free, Endpoint::Answers);
-        assert!(!ensure_if_absent_with(&paths, &probe, &ops, Duration::ZERO, Duration::ZERO).unwrap());
+        assert!(
+            !ensure_if_absent_with(&paths, &probe, &ops, Duration::ZERO, Duration::ZERO).unwrap()
+        );
         assert_eq!(ops.starts.get(), 0);
         assert_eq!(ops.registrations.get(), 1);
     }
@@ -1887,7 +2012,9 @@ mod tests {
         let paths = paths_in(dir.path());
         let ops = RecordingOps::default();
         let probe = FakeProbe::new(LockState::Free, Endpoint::Missing);
-        assert!(ensure_if_absent_with(&paths, &probe, &ops, Duration::ZERO, Duration::ZERO).unwrap());
+        assert!(
+            ensure_if_absent_with(&paths, &probe, &ops, Duration::ZERO, Duration::ZERO).unwrap()
+        );
         assert_eq!(ops.starts.get(), 1);
         assert_eq!(ops.registrations.get(), 1);
     }
@@ -1896,11 +2023,23 @@ mod tests {
     fn a_silent_endpoint_with_held_lock_issues_no_start() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_in(dir.path());
-        let runner = CountingRunner { starts: Cell::new(0) };
+        let runner = CountingRunner {
+            starts: Cell::new(0),
+        };
         let probe = FakeProbe::new(LockState::Held, Endpoint::Silent);
-        let result =
-            admit_and_start(&paths, &probe, &runner, "gen", Duration::ZERO, Duration::ZERO).unwrap();
-        assert!(matches!(result, Admission::NotStarted(OwnerState::Unknown { .. })));
+        let result = admit_and_start(
+            &paths,
+            &probe,
+            &runner,
+            "gen",
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(matches!(
+            result,
+            Admission::NotStarted(OwnerState::Unknown { .. })
+        ));
         assert_eq!(runner.starts.get(), 0);
     }
 
@@ -1975,7 +2114,11 @@ mod tests {
                     ensure_if_absent_with(&paths, probe, &ops, Duration::ZERO, Duration::ZERO)
                         .unwrap();
                 assert_eq!(started, expected.contains(&"start"));
-                assert_eq!(*ops.events.borrow(), *expected, "fail_migration={fail_migration}");
+                assert_eq!(
+                    *ops.events.borrow(),
+                    *expected,
+                    "fail_migration={fail_migration}"
+                );
                 assert!(
                     acquire_admission_lock(&paths.admission_lock, Duration::ZERO).is_ok(),
                     "admission.lock is released after GUI setup"

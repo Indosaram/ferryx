@@ -42,7 +42,12 @@ pub fn acp_capabilities(provider_id: &str) -> Capabilities {
             history_paging: true,
             permission_modes: vec![PermissionMode::Supervised, PermissionMode::FullAccess],
             models: Vec::new(),
-            slash_commands: vec!["/clear".into(), "/compact".into(), "/plan".into(), "/act".into()],
+            slash_commands: vec![
+                "/clear".into(),
+                "/compact".into(),
+                "/plan".into(),
+                "/act".into(),
+            ],
             execution_modes: vec!["act".into(), "plan".into()],
             thinking_levels: vec![
                 "none".into(),
@@ -475,7 +480,8 @@ async fn handle_session_update(
                         .iter()
                         .filter_map(|e| {
                             let content = e.get("content").and_then(Value::as_str)?;
-                            let status = e.get("status").and_then(Value::as_str).unwrap_or("pending");
+                            let status =
+                                e.get("status").and_then(Value::as_str).unwrap_or("pending");
                             Some(format!("[{status}] {content}"))
                         })
                         .collect::<Vec<_>>()
@@ -536,7 +542,11 @@ impl AcpProvider {
         events: mpsc::UnboundedSender<ProviderEvent>,
         settings: &SessionSettings,
     ) -> Result<Self, StructuredChatError> {
-        let static_id: &'static str = if provider_id == "cline" { "cline" } else { "opencode" };
+        let static_id: &'static str = if provider_id == "cline" {
+            "cline"
+        } else {
+            "opencode"
+        };
         Ok(Self {
             provider_id: static_id,
             cwd,
@@ -584,12 +594,14 @@ impl AcpProvider {
         let mut child = cmd.spawn().map_err(|err| {
             StructuredChatError::Provider(format!("failed to spawn {program} ACP: {err}"))
         })?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            StructuredChatError::Provider("failed to capture acp stdin".into())
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            StructuredChatError::Provider("failed to capture acp stdout".into())
-        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| StructuredChatError::Provider("failed to capture acp stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| StructuredChatError::Provider("failed to capture acp stdout".into()))?;
         let transport = AcpTransport::from_io(stdout, stdin, Some(child), self.events.clone());
         *guard = Some(Arc::clone(&transport));
         Ok(transport)
@@ -912,10 +924,13 @@ mod tests {
     impl AcpServer {
         async fn recv(&mut self) -> Value {
             let mut line = String::new();
-            tokio::time::timeout(Duration::from_secs(5), self.server_reader.read_line(&mut line))
-                .await
-                .expect("acp server recv timed out")
-                .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                self.server_reader.read_line(&mut line),
+            )
+            .await
+            .expect("acp server recv timed out")
+            .unwrap();
             serde_json::from_str(line.trim()).unwrap()
         }
 
@@ -994,40 +1009,46 @@ mod tests {
     #[tokio::test]
     async fn start_runs_initialize_then_session_new() {
         let mut h = AcpHarness::new("opencode");
-        let (res, ()) = tokio::join!(h.provider.start(None), async {
-            let r1 = h.srv.recv().await;
-            assert_eq!(r1["method"], "initialize");
-            h.srv.send(&json!({
+        let (res, ()) =
+            tokio::join!(h.provider.start(None), async {
+                let r1 = h.srv.recv().await;
+                assert_eq!(r1["method"], "initialize");
+                h.srv.send(&json!({
                 "jsonrpc": "2.0",
                 "id": r1["id"],
                 "result": { "protocolVersion": 1, "agentCapabilities": { "loadSession": true } }
             })).await;
-            let r2 = h.srv.recv().await;
-            assert_eq!(r2["method"], "session/new");
-            h.srv.send(&json!({
-                "jsonrpc": "2.0",
-                "id": r2["id"],
-                "result": { "sessionId": "acp-s-1" }
-            })).await;
-        });
+                let r2 = h.srv.recv().await;
+                assert_eq!(r2["method"], "session/new");
+                h.srv
+                    .send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": r2["id"],
+                        "result": { "sessionId": "acp-s-1" }
+                    }))
+                    .await;
+            });
         assert_eq!(res.unwrap(), "acp-s-1");
     }
 
     #[tokio::test]
     async fn start_uses_session_load_when_resuming_and_supported() {
         let mut h = AcpHarness::new("opencode");
-        let (res, ()) = tokio::join!(h.provider.start(Some("existing-s".into())), async {
-            let r1 = h.srv.recv().await;
-            h.srv.send(&json!({
+        let (res, ()) =
+            tokio::join!(h.provider.start(Some("existing-s".into())), async {
+                let r1 = h.srv.recv().await;
+                h.srv.send(&json!({
                 "jsonrpc": "2.0",
                 "id": r1["id"],
                 "result": { "protocolVersion": 1, "agentCapabilities": { "loadSession": true } }
             })).await;
-            let r2 = h.srv.recv().await;
-            assert_eq!(r2["method"], "session/load");
-            assert_eq!(r2["params"]["sessionId"], "existing-s");
-            h.srv.send(&json!({ "jsonrpc": "2.0", "id": r2["id"], "result": {} })).await;
-        });
+                let r2 = h.srv.recv().await;
+                assert_eq!(r2["method"], "session/load");
+                assert_eq!(r2["params"]["sessionId"], "existing-s");
+                h.srv
+                    .send(&json!({ "jsonrpc": "2.0", "id": r2["id"], "result": {} }))
+                    .await;
+            });
         assert_eq!(res.unwrap(), "existing-s");
     }
 
@@ -1038,7 +1059,9 @@ mod tests {
             let r1 = h.srv.recv().await;
             h.srv.send(&json!({ "jsonrpc": "2.0", "id": r1["id"], "result": { "protocolVersion": 1 } })).await;
             let r2 = h.srv.recv().await;
-            h.srv.send(&json!({ "jsonrpc": "2.0", "id": r2["id"], "result": { "sessionId": "s1" } })).await;
+            h.srv
+                .send(&json!({ "jsonrpc": "2.0", "id": r2["id"], "result": { "sessionId": "s1" } }))
+                .await;
         });
         sres.unwrap();
 
@@ -1048,17 +1071,22 @@ mod tests {
             ..SessionSettings::default()
         };
         let (tref_res, ()) = tokio::join!(
-            h.provider.turn("fix bug".into(), vec!["src/a.rs".into()], &settings),
+            h.provider
+                .turn("fix bug".into(), vec!["src/a.rs".into()], &settings),
             async {
                 let rm = h.srv.recv().await;
                 assert_eq!(rm["method"], "session/set_mode");
                 assert_eq!(rm["params"]["modeId"], "plan");
-                h.srv.send(&json!({ "jsonrpc": "2.0", "id": rm["id"], "result": {} })).await;
+                h.srv
+                    .send(&json!({ "jsonrpc": "2.0", "id": rm["id"], "result": {} }))
+                    .await;
 
                 let rmod = h.srv.recv().await;
                 assert_eq!(rmod["method"], "session/set_model");
                 assert_eq!(rmod["params"]["modelId"], "openai/gpt-5");
-                h.srv.send(&json!({ "jsonrpc": "2.0", "id": rmod["id"], "result": {} })).await;
+                h.srv
+                    .send(&json!({ "jsonrpc": "2.0", "id": rmod["id"], "result": {} }))
+                    .await;
             }
         );
         let tref = tref_res.unwrap();
@@ -1113,7 +1141,10 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(seen, vec!["start", "thought", "msg", "tool", "diff", "plan", "end"]);
+        assert_eq!(
+            seen,
+            vec!["start", "thought", "msg", "tool", "diff", "plan", "end"]
+        );
         let cmds = h.provider.commands().await.unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].name, "review");
@@ -1122,25 +1153,33 @@ mod tests {
     #[tokio::test]
     async fn permission_request_maps_accept_session_and_decline() {
         let mut h = AcpHarness::new("cline");
-        h.srv.send(&json!({
-            "jsonrpc": "2.0",
-            "id": 77,
-            "method": "session/request_permission",
-            "params": {
-                "toolCall": { "title": "run rm", "kind": "command" },
-                "options": [
-                    { "optionId": "opt-once", "kind": "allow_once" },
-                    { "optionId": "opt-always", "kind": "allow_always" },
-                    { "optionId": "opt-deny", "kind": "reject_once" }
-                ]
-            }
-        })).await;
+        h.srv
+            .send(&json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": { "title": "run rm", "kind": "command" },
+                    "options": [
+                        { "optionId": "opt-once", "kind": "allow_once" },
+                        { "optionId": "opt-always", "kind": "allow_always" },
+                        { "optionId": "opt-deny", "kind": "reject_once" }
+                    ]
+                }
+            }))
+            .await;
         let ev = h.events_rx.recv().await.unwrap();
         let req_id = match ev {
-            ProviderEvent::Part(PartDraft { payload: PartKind::ApprovalRequest { request_id, .. }, .. }) => request_id,
+            ProviderEvent::Part(PartDraft {
+                payload: PartKind::ApprovalRequest { request_id, .. },
+                ..
+            }) => request_id,
             other => panic!("unexpected: {other:?}"),
         };
-        h.provider.answer_approval(&req_id, ApprovalDecision::AcceptForSession).await.unwrap();
+        h.provider
+            .answer_approval(&req_id, ApprovalDecision::AcceptForSession)
+            .await
+            .unwrap();
         let reply = h.srv.recv().await;
         assert_eq!(reply["id"], 77);
         assert_eq!(reply["result"]["outcome"]["optionId"], "opt-always");
@@ -1178,11 +1217,19 @@ mod tests {
     #[tokio::test]
     async fn invalid_utf8_and_malformed_json_survive() {
         let mut h = AcpHarness::new("opencode");
-        h.srv.server_writer.write_all(b"\xff\xfe\nbad json\n").await.unwrap();
+        h.srv
+            .server_writer
+            .write_all(b"\xff\xfe\nbad json\n")
+            .await
+            .unwrap();
         h.srv.server_writer.flush().await.unwrap();
         let (res, ()) = tokio::join!(h.provider.clear(), async {
             let req = h.srv.recv().await;
-            h.srv.send(&json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "sessionId": "ok" } })).await;
+            h.srv
+                .send(
+                    &json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "sessionId": "ok" } }),
+                )
+                .await;
         });
         assert_eq!(res.unwrap(), "ok");
     }
@@ -1198,7 +1245,11 @@ mod tests {
         });
         sres.unwrap();
 
-        let tref = h.provider.turn("hi".into(), vec![], &SessionSettings::default()).await.unwrap();
+        let tref = h
+            .provider
+            .turn("hi".into(), vec![], &SessionSettings::default())
+            .await
+            .unwrap();
         let _ = h.srv.recv().await;
         let _ = h.events_rx.recv().await.unwrap();
         drop(h.srv.server_writer);
@@ -1207,7 +1258,10 @@ mod tests {
         let mut got_ended = false;
         while let Some(ev) = h.events_rx.recv().await {
             match ev {
-                ProviderEvent::TurnCompleted { turn_id, error: Some(_) } if turn_id == tref.turn_id => {
+                ProviderEvent::TurnCompleted {
+                    turn_id,
+                    error: Some(_),
+                } if turn_id == tref.turn_id => {
                     got_err = true;
                 }
                 ProviderEvent::Ended { .. } => {
@@ -1223,32 +1277,52 @@ mod tests {
     #[tokio::test]
     async fn unsupported_verbs_return_typed_errors() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let p = AcpProvider::spawn("opencode", PathBuf::from("/tmp"), tx, &SessionSettings::default()).unwrap();
-        assert_eq!(p.steer("t", "x".into()).await.unwrap_err().code(), "STEER_UNSUPPORTED");
+        let p = AcpProvider::spawn(
+            "opencode",
+            PathBuf::from("/tmp"),
+            tx,
+            &SessionSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            p.steer("t", "x".into()).await.unwrap_err().code(),
+            "STEER_UNSUPPORTED"
+        );
         assert_eq!(p.compact().await.unwrap_err().code(), "COMPACT_UNSUPPORTED");
-        assert_eq!(p.rollback("t").await.unwrap_err().code(), "UNSUPPORTED_METHOD");
+        assert_eq!(
+            p.rollback("t").await.unwrap_err().code(),
+            "UNSUPPORTED_METHOD"
+        );
     }
 
     #[tokio::test]
     async fn permission_decline_sends_reject_option_id() {
         let mut h = AcpHarness::new("opencode");
-        h.srv.send(&json!({
-            "jsonrpc": "2.0",
-            "id": 99,
-            "method": "session/request_permission",
-            "params": {
-                "toolCall": { "title": "delete", "kind": "command" },
-                "options": [
-                    { "optionId": "deny-custom", "kind": "reject_once" }
-                ]
-            }
-        })).await;
+        h.srv
+            .send(&json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": { "title": "delete", "kind": "command" },
+                    "options": [
+                        { "optionId": "deny-custom", "kind": "reject_once" }
+                    ]
+                }
+            }))
+            .await;
         let ev = h.events_rx.recv().await.unwrap();
         let req_id = match ev {
-            ProviderEvent::Part(PartDraft { payload: PartKind::ApprovalRequest { request_id, .. }, .. }) => request_id,
+            ProviderEvent::Part(PartDraft {
+                payload: PartKind::ApprovalRequest { request_id, .. },
+                ..
+            }) => request_id,
             other => panic!("unexpected: {other:?}"),
         };
-        h.provider.answer_approval(&req_id, ApprovalDecision::Decline).await.unwrap();
+        h.provider
+            .answer_approval(&req_id, ApprovalDecision::Decline)
+            .await
+            .unwrap();
         let reply = h.srv.recv().await;
         assert_eq!(reply["result"]["outcome"]["optionId"], "deny-custom");
     }

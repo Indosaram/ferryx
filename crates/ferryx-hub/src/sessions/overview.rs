@@ -382,7 +382,9 @@ pub fn format_overview(overview: &Overview, now: DateTime<Utc>, max_chars: usize
         }
     }
     if lines.is_empty() {
-        return locale.pick("실행 중인 세션 없음", "no running sessions").into();
+        return locale
+            .pick("실행 중인 세션 없음", "no running sessions")
+            .into();
     }
     apply_max_chars(lines, max_chars)
 }
@@ -478,13 +480,25 @@ mod tests {
         let now = DateTime::parse_from_rfc3339("2026-10-21T03:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        assert_eq!(activity(Some("2026-10-21T02:57:00Z"), now), "3분 전 (11:57 KST)");
+        assert_eq!(
+            activity(Some("2026-10-21T02:57:00Z"), now),
+            "3분 전 (11:57 KST)"
+        );
         assert_eq!(activity(None, now), "활동 미상");
         crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
-            assert_eq!(activity(Some("2026-10-21T02:57:00Z"), now), "3 min ago (02:57 UTC)");
-            assert_eq!(activity(Some("2026-10-19T02:57:00Z"), now), "2 d ago (02:57 UTC)");
+            assert_eq!(
+                activity(Some("2026-10-21T02:57:00Z"), now),
+                "3 min ago (02:57 UTC)"
+            );
+            assert_eq!(
+                activity(Some("2026-10-19T02:57:00Z"), now),
+                "2 d ago (02:57 UTC)"
+            );
             assert_eq!(activity(None, now), "activity unknown");
-            let empty = Overview { list: SessionList::default(), snapshots: Vec::new() };
+            let empty = Overview {
+                list: SessionList::default(),
+                snapshots: Vec::new(),
+            };
             assert_eq!(
                 format_overview(&empty, now, 400),
                 "🖥\u{fe0f} local — working 0 · awaiting answer 0 · idle 0"

@@ -11,8 +11,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use webkit2gtk::glib::object::{Cast, ObjectExt, ObjectType};
 use webkit2gtk::{
-    GeolocationPermissionRequest, NotificationPermissionRequest, PermissionRequest, PermissionRequestExt,
-    UserMediaPermissionRequest, UserMediaPermissionRequestExt, WebViewExt,
+    GeolocationPermissionRequest, NotificationPermissionRequest, PermissionRequest,
+    PermissionRequestExt, UserMediaPermissionRequest, UserMediaPermissionRequestExt, WebViewExt,
 };
 
 thread_local! {
@@ -28,7 +28,11 @@ fn request_kinds(request: &PermissionRequest) -> Vec<PermissionKind> {
         let display = unsafe {
             webkit2gtk::ffi::webkit_user_media_permission_is_for_display_device(media.as_ptr()) != 0
         };
-        return media_kinds(media.is_for_video_device(), media.is_for_audio_device(), display);
+        return media_kinds(
+            media.is_for_video_device(),
+            media.is_for_audio_device(),
+            display,
+        );
     }
     if request.is::<NotificationPermissionRequest>() {
         return vec![PermissionKind::Notifications];
@@ -70,19 +74,21 @@ fn complete(token: u64, allow: bool) {
 pub fn install<R: tauri::Runtime>(webview: &tauri::Webview<R>, browser_id: &str) {
     let browser_id = browser_id.to_string();
     let result = webview.with_webview(move |platform| {
-        platform.inner().connect_permission_request(move |view, request| {
-            let token = NEXT.get();
-            NEXT.set(token + 1);
-            let kinds = request_kinds(request);
-            HELD.with_borrow_mut(|held| held.insert(token, request.clone()));
-            let answer = Answer::new(Box::new(move |allow| {
-                super::run_on_main(Box::new(move || complete(token, allow)));
-            }));
-            let origin = view.uri().map(|uri| uri.to_string());
-            super::request_for_browser(&browser_id, origin, kinds, answer);
-            // Handled: WebKitGTK's default (deny) does not run.
-            true
-        });
+        platform
+            .inner()
+            .connect_permission_request(move |view, request| {
+                let token = NEXT.get();
+                NEXT.set(token + 1);
+                let kinds = request_kinds(request);
+                HELD.with_borrow_mut(|held| held.insert(token, request.clone()));
+                let answer = Answer::new(Box::new(move |allow| {
+                    super::run_on_main(Box::new(move || complete(token, allow)));
+                }));
+                let origin = view.uri().map(|uri| uri.to_string());
+                super::request_for_browser(&browser_id, origin, kinds, answer);
+                // Handled: WebKitGTK's default (deny) does not run.
+                true
+            });
     });
     if let Err(error) = result {
         tracing::warn!(%error, "could not route the browser tab's permission requests");
@@ -95,9 +101,18 @@ mod tests {
 
     #[test]
     fn user_media_requests_name_camera_microphone_and_screen() {
-        assert_eq!(media_kinds(true, true, false), vec![PermissionKind::Camera, PermissionKind::Microphone]);
+        assert_eq!(
+            media_kinds(true, true, false),
+            vec![PermissionKind::Camera, PermissionKind::Microphone]
+        );
         assert_eq!(media_kinds(true, false, true), vec![PermissionKind::Screen]);
-        assert_eq!(media_kinds(false, true, false), vec![PermissionKind::Microphone]);
-        assert_eq!(media_kinds(false, false, false), vec![PermissionKind::Other]);
+        assert_eq!(
+            media_kinds(false, true, false),
+            vec![PermissionKind::Microphone]
+        );
+        assert_eq!(
+            media_kinds(false, false, false),
+            vec![PermissionKind::Other]
+        );
     }
 }

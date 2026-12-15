@@ -152,8 +152,12 @@ pub(crate) async fn release_driver(
     browser_id: String,
     lease: crate::daemon::browser_command::BrowserLeaseFields,
 ) -> DaemonResponse {
-    forward_browser_context(hosts, host_id, driver_context(browser_id, "driverRelease", lease))
-        .await
+    forward_browser_context(
+        hosts,
+        host_id,
+        driver_context(browser_id, "driverRelease", lease),
+    )
+    .await
 }
 
 /// Keeps the driver lease `lease` names alive on a paired host (15 s TTL per beat).
@@ -163,8 +167,12 @@ pub(crate) async fn heartbeat_driver(
     browser_id: String,
     lease: crate::daemon::browser_command::BrowserLeaseFields,
 ) -> DaemonResponse {
-    forward_browser_context(hosts, host_id, driver_context(browser_id, "driverHeartbeat", lease))
-        .await
+    forward_browser_context(
+        hosts,
+        host_id,
+        driver_context(browser_id, "driverHeartbeat", lease),
+    )
+    .await
 }
 
 /// A lease call on the browser channel: the command names the action, the lease fields name
@@ -302,7 +310,10 @@ mod tests {
             panic!("expected an error response");
         };
         assert_eq!(code.as_deref(), Some("BROWSER_DIALOG_BLOCKING"));
-        assert_eq!(details, Some(serde_json::json!({ "type": "prompt", "message": "Name?" })));
+        assert_eq!(
+            details,
+            Some(serde_json::json!({ "type": "prompt", "message": "Name?" }))
+        );
     }
 
     fn host(

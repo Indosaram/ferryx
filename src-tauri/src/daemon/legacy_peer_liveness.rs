@@ -142,10 +142,13 @@ impl LegacyPeer {
                     Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
                     Err(error) => return Err(crate::ipc::IpcError::internal(error.to_string())),
                 };
-                value.trim().parse::<u16>()
+                value
+                    .trim()
+                    .parse::<u16>()
                     .map(Some)
                     .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
-            }).await;
+            })
+            .await;
             let port = match port {
                 Ok(Some(port)) => port,
                 Ok(None) => return true,
@@ -154,7 +157,8 @@ impl LegacyPeer {
             tokio::time::timeout(
                 std::time::Duration::from_secs(3),
                 tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
-            ).await
+            )
+            .await
         };
         matches!(connected, Ok(Err(error)) if matches!(error.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound))
     }
@@ -257,7 +261,10 @@ fn tasklist_liveness(pid: u32) -> Liveness {
     };
     let mut count = 0;
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let Some(found) = line.split("\",\"").nth(1).and_then(|value| value.parse::<u32>().ok())
+        let Some(found) = line
+            .split("\",\"")
+            .nth(1)
+            .and_then(|value| value.parse::<u32>().ok())
         else {
             return Liveness::Unknown;
         };
@@ -266,7 +273,11 @@ fn tasklist_liveness(pid: u32) -> Liveness {
         }
         count += 1;
     }
-    if count > 0 { Liveness::Absent } else { Liveness::Unknown }
+    if count > 0 {
+        Liveness::Absent
+    } else {
+        Liveness::Unknown
+    }
 }
 
 #[cfg(test)]
@@ -285,21 +296,41 @@ mod tests {
         };
         assert_eq!(cache.liveness(41, base, probe).await, Liveness::Present);
         assert_eq!(
-            cache.liveness(41, base + Duration::from_secs(2), probe).await,
+            cache
+                .liveness(41, base + Duration::from_secs(2), probe)
+                .await,
             Liveness::Present
         );
-        assert_eq!(probes.load(Ordering::SeqCst), 1, "a fresh present answer is reused");
-        assert_eq!(cache.liveness(41, base + PRESENT_TTL, probe).await, Liveness::Present);
-        assert_eq!(probes.load(Ordering::SeqCst), 2, "an expired present answer is re-probed");
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            1,
+            "a fresh present answer is reused"
+        );
+        assert_eq!(
+            cache.liveness(41, base + PRESENT_TTL, probe).await,
+            Liveness::Present
+        );
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            2,
+            "an expired present answer is re-probed"
+        );
     }
 
     #[tokio::test]
     async fn absence_is_permanent_and_unknown_is_never_absence() {
         let cache = LivenessCache::default();
         let base = Instant::now();
-        assert_eq!(cache.liveness(7, base, || async { Liveness::Unknown }).await, Liveness::Unknown);
         assert_eq!(
-            cache.liveness(7, base + PRESENT_TTL, || async { Liveness::Absent }).await,
+            cache
+                .liveness(7, base, || async { Liveness::Unknown })
+                .await,
+            Liveness::Unknown
+        );
+        assert_eq!(
+            cache
+                .liveness(7, base + PRESENT_TTL, || async { Liveness::Absent })
+                .await,
             Liveness::Absent
         );
         let probes = &AtomicUsize::new(0);
@@ -309,7 +340,11 @@ mod tests {
             Liveness::Present
         };
         assert_eq!(cache.liveness(7, later, probe).await, Liveness::Absent);
-        assert_eq!(probes.load(Ordering::SeqCst), 0, "absence is never re-probed");
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            0,
+            "absence is never re-probed"
+        );
     }
 
     #[tokio::test]

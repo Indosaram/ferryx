@@ -18,13 +18,22 @@ use crate::storage::{now_rfc3339, WriteTx};
 
 pub const PREFIX: &str = "omon:inbox:";
 /// The owner-facing click replies, (Korean, English); [`say`] picks the owner's language.
-pub const NOT_AUTHORIZED: (&str, &str) = ("이 승인 요청에 답할 권한이 없습니다.", "You are not allowed to answer this approval request.");
-pub const MALFORMED: (&str, &str) = ("승인 버튼 값을 읽을 수 없습니다.", "This approval button could not be read.");
+pub const NOT_AUTHORIZED: (&str, &str) = (
+    "이 승인 요청에 답할 권한이 없습니다.",
+    "You are not allowed to answer this approval request.",
+);
+pub const MALFORMED: (&str, &str) = (
+    "승인 버튼 값을 읽을 수 없습니다.",
+    "This approval button could not be read.",
+);
 pub const STALE: (&str, &str) = (
     "이 승인 요청은 이미 처리됐거나 만료됐어요. 다시 누르지 않으셔도 돼요.",
     "This approval request was already handled or has expired. No need to press it again.",
 );
-pub const EXPIRED: (&str, &str) = ("⌛ 항목이 이미 닫혀 승인 요청이 만료됐습니다.", "⌛ The item is already closed, so this approval request expired.");
+pub const EXPIRED: (&str, &str) = (
+    "⌛ 항목이 이미 닫혀 승인 요청이 만료됐습니다.",
+    "⌛ The item is already closed, so this approval request expired.",
+);
 pub const ALWAYS_REFUSED: (&str, &str) = (
     "외부로 나가는 발송은 매번 직접 승인해야 합니다. '승인'을 눌러 주세요.",
     "Anything sent outside must be approved each time. Please press 'Approve'.",
@@ -121,11 +130,23 @@ pub fn card_blocks(id: i64, command: &str, reason: &str, allow_always: bool) -> 
         button
     };
     let locale = crate::locale::current();
-    let mut elements = vec![button(locale.pick("승인", "Approve"), Choice::Once, Some("primary"))];
+    let mut elements = vec![button(
+        locale.pick("승인", "Approve"),
+        Choice::Once,
+        Some("primary"),
+    )];
     if allow_always {
-        elements.push(button(locale.pick("항상 승인", "Always approve"), Choice::Always, None));
+        elements.push(button(
+            locale.pick("항상 승인", "Always approve"),
+            Choice::Always,
+            None,
+        ));
     }
-    elements.push(button(locale.pick("거절", "Decline"), Choice::Deny, Some("danger")));
+    elements.push(button(
+        locale.pick("거절", "Decline"),
+        Choice::Deny,
+        Some("danger"),
+    ));
     let heading = locale.pick("승인 필요", "Approval needed");
     vec![
         json!({"type": "section", "text": {"type": "mrkdwn", "text": format!("*{heading}*\n{reason}")}}),
@@ -137,7 +158,9 @@ pub fn card_blocks(id: i64, command: &str, reason: &str, allow_always: bool) -> 
 /// What one click did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolution {
-    Approved { lane_event_id: i64 },
+    Approved {
+        lane_event_id: i64,
+    },
     Declined,
     /// The proposal was already answered (its current state). Nothing changed.
     AlreadyAnswered(String),
@@ -208,7 +231,12 @@ pub async fn handle_click(
         }));
     };
     let resolution = resolve(pool, id, choice, user).await?;
-    tracing::info!(proposal = id, choice = choice.as_str(), ?resolution, "inbox approval click");
+    tracing::info!(
+        proposal = id,
+        choice = choice.as_str(),
+        ?resolution,
+        "inbox approval click"
+    );
     Ok(Some(match resolution {
         Resolution::Approved { .. } | Resolution::Declined => ClickReply {
             card_line: Some(choice.label(user)),
@@ -216,10 +244,14 @@ pub async fn handle_click(
         },
         Resolution::AlreadyAnswered(state) => ClickReply {
             card_line: None,
-            ephemeral: Some(crate::locale::current().pick(
-                &format!("이미 처리된 승인 요청입니다 ({state})."),
-                &format!("This approval request was already handled ({state})."),
-            ).to_owned()),
+            ephemeral: Some(
+                crate::locale::current()
+                    .pick(
+                        &format!("이미 처리된 승인 요청입니다 ({state})."),
+                        &format!("This approval request was already handled ({state})."),
+                    )
+                    .to_owned(),
+            ),
         },
         Resolution::AlwaysRefused => ClickReply {
             card_line: None,
@@ -262,8 +294,7 @@ fn parse_created(raw: &str) -> Option<DateTime<Utc>> {
 
 /// True when `created_at <= now - 30 days`; an unreadable stamp never ages out.
 pub fn is_aged(created_at: &str, now: DateTime<Utc>) -> bool {
-    parse_created(created_at)
-        .is_some_and(|at| at <= now - chrono::Duration::days(AGE_EXPIRY_DAYS))
+    parse_created(created_at).is_some_and(|at| at <= now - chrono::Duration::days(AGE_EXPIRY_DAYS))
 }
 
 /// Expires every pending inbox proposal that has aged out at `now`. Idempotent: a second pass
@@ -459,7 +490,10 @@ async fn settle_proposal(
     .bind(&item_id)
     .execute(&mut *tx)
     .await?;
-    let route = payload.get("action").map(Value::to_string).unwrap_or_default();
+    let route = payload
+        .get("action")
+        .map(Value::to_string)
+        .unwrap_or_default();
     let line = format!(
         "Owner-approved inbox task inbox-proposal:{id} (item inbox:{item_id}, route {route}, effect {})",
         effect.as_str()
@@ -509,7 +543,13 @@ mod tests {
 
     const LEAD: &str = "lead-session";
 
-    async fn seed(pool: &SqlitePool, item: &str, status: &str, effect: &str, signature: &str) -> i64 {
+    async fn seed(
+        pool: &SqlitePool,
+        item: &str,
+        status: &str,
+        effect: &str,
+        signature: &str,
+    ) -> i64 {
         sqlx::query(
             "INSERT INTO inbox_items(id, source, source_ref, author, title, snippet, link, received_at, raw_hash, collected_at)
              VALUES(?, 'kakao', ?, 'bob@example.com', 'notes', 'body', 'https://example.com/item', ?, ?, ?)",
@@ -522,7 +562,8 @@ mod tests {
         )
         .bind(item).bind(status).bind(now_rfc3339())
         .execute(pool).await.unwrap();
-        let payload = json!({"item_id": item, "action": {"kind": "draft"}, "lead": LEAD}).to_string();
+        let payload =
+            json!({"item_id": item, "action": {"kind": "draft"}, "lead": LEAD}).to_string();
         sqlx::query(
             "INSERT INTO action_proposals(origin, session_key, signature, effect, target, summary, payload_json, tainted, state, created_at)
              VALUES('inbox', 'C1', ?, ?, 'bob@example.com', 'prepare summary note', ?, 1, 'pending', ?)",
@@ -540,7 +581,10 @@ mod tests {
 
     async fn state(pool: &SqlitePool, id: i64) -> String {
         sqlx::query_scalar("SELECT state FROM action_proposals WHERE id = ?")
-            .bind(id).fetch_one(pool).await.unwrap()
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     async fn count(pool: &SqlitePool, sql: &str) -> i64 {
@@ -549,77 +593,179 @@ mod tests {
 
     #[test]
     fn button_values_round_trip_and_a_tainted_send_has_no_always_button() {
-        assert_eq!(parse_value(&button_value(7, Choice::Always)), Some((7, Choice::Always)));
+        assert_eq!(
+            parse_value(&button_value(7, Choice::Always)),
+            Some((7, Choice::Always))
+        );
         assert_eq!(parse_value("omon:inbox:0:once"), None);
         assert_eq!(parse_value("omon:inbox:7:session"), None);
         let values = |blocks: Vec<Value>| -> Vec<String> {
-            blocks[2]["elements"].as_array().unwrap().iter()
-                .map(|element| element["value"].as_str().unwrap().to_owned()).collect()
+            blocks[2]["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|element| element["value"].as_str().unwrap().to_owned())
+                .collect()
         };
-        assert_eq!(values(card_blocks(7, "reply", "why", false)),
-            vec!["omon:inbox:7:once".to_owned(), "omon:inbox:7:deny".to_owned()]);
+        assert_eq!(
+            values(card_blocks(7, "reply", "why", false)),
+            vec![
+                "omon:inbox:7:once".to_owned(),
+                "omon:inbox:7:deny".to_owned()
+            ]
+        );
         assert_eq!(values(card_blocks(7, "draft", "why", true)).len(), 3);
     }
 
     #[tokio::test]
     async fn an_owner_approval_hands_the_item_to_the_lead_once() {
         let pool = crate::storage::memory().await.unwrap();
-        let id = seed(&pool, "item-a", "proposed", "draft", "draft:inbox_draft:bob@example.com").await;
+        let id = seed(
+            &pool,
+            "item-a",
+            "proposed",
+            "draft",
+            "draft:inbox_draft:bob@example.com",
+        )
+        .await;
         let action_loop = crate::autonomy::ActionLoop::new(pool.clone(), LEAD);
-        assert!(action_loop.flush(chrono::Utc::now()).await.unwrap().is_none());
+        assert!(action_loop
+            .flush(chrono::Utc::now())
+            .await
+            .unwrap()
+            .is_none());
         let value = button_value(id, Choice::Once);
-        let reply = handle_click(&pool, &click("UOWNER", &value), "UOWNER").await.unwrap().unwrap();
+        let reply = handle_click(&pool, &click("UOWNER", &value), "UOWNER")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(reply.card_line.unwrap().contains("UOWNER"));
         assert_eq!(state(&pool, id).await, "approved");
-        let replay = handle_click(&pool, &click("UOWNER", &value), "UOWNER").await.unwrap().unwrap();
+        let replay = handle_click(&pool, &click("UOWNER", &value), "UOWNER")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(replay.card_line.is_none());
         assert!(replay.ephemeral.unwrap().contains("approved"));
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE kind = 'action_loop' AND lead_session_key = 'lead-session'").await, 1);
         let (status, event): (String, i64) = sqlx::query_as(
-            "SELECT status, lane_event_id FROM action_loop_outcomes WHERE item_key = ?")
-            .bind(format!("proposal:{id}")).fetch_one(&pool).await.unwrap();
+            "SELECT status, lane_event_id FROM action_loop_outcomes WHERE item_key = ?",
+        )
+        .bind(format!("proposal:{id}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(status, "enqueued");
         let body: String = sqlx::query_scalar("SELECT body FROM lane_events WHERE id = ?")
-            .bind(event).fetch_one(&pool).await.unwrap();
+            .bind(event)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert!(body.contains("```untrusted"));
-        let decision: String = sqlx::query_scalar("SELECT status FROM inbox_decisions WHERE item_id = 'item-a'")
-            .fetch_one(&pool).await.unwrap();
+        let decision: String =
+            sqlx::query_scalar("SELECT status FROM inbox_decisions WHERE item_id = 'item-a'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(decision, "approved");
-        assert!(action_loop.flush(chrono::Utc::now()).await.unwrap().is_none());
+        assert!(action_loop
+            .flush(chrono::Utc::now())
+            .await
+            .unwrap()
+            .is_none());
         // The approved row carries no command, so the ledger executor never runs it as a shell command.
-        assert_eq!(crate::autonomy::ActionLoop::new(pool.clone(), LEAD).execute_ready(true).await.unwrap(), 0);
+        assert_eq!(
+            crate::autonomy::ActionLoop::new(pool.clone(), LEAD)
+                .execute_ready(true)
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]
     async fn a_stranger_click_changes_nothing() {
         let pool = crate::storage::memory().await.unwrap();
-        let id = seed(&pool, "item-b", "proposed", "draft", "draft:inbox_draft:bob@example.com").await;
-        let reply = handle_click(&pool, &click("USTRANGER", &button_value(id, Choice::Once)), "UOWNER")
-            .await.unwrap().unwrap();
+        let id = seed(
+            &pool,
+            "item-b",
+            "proposed",
+            "draft",
+            "draft:inbox_draft:bob@example.com",
+        )
+        .await;
+        let reply = handle_click(
+            &pool,
+            &click("USTRANGER", &button_value(id, Choice::Once)),
+            "UOWNER",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(reply.ephemeral.as_deref(), Some(NOT_AUTHORIZED.0));
         let english = crate::locale::scope(crate::locale::OwnerLocale::english_utc(), async {
-            handle_click(&pool, &click("USTRANGER", &button_value(id, Choice::Once)), "UOWNER")
-                .await.unwrap().unwrap()
-        }).await;
+            handle_click(
+                &pool,
+                &click("USTRANGER", &button_value(id, Choice::Once)),
+                "UOWNER",
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        })
+        .await;
         assert_eq!(english.ephemeral.as_deref(), Some(NOT_AUTHORIZED.1));
         assert!(reply.card_line.is_none());
         assert_eq!(state(&pool, id).await, "pending");
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events").await, 0);
         let other = json!({"type": "block_actions", "user": {"id": "UOWNER"},
             "actions": [{"value": "omon:approval:x:once"}]});
-        assert!(handle_click(&pool, &other, "UOWNER").await.unwrap().is_none());
+        assert!(handle_click(&pool, &other, "UOWNER")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
     async fn always_is_refused_for_a_tainted_outward_send_and_recorded_for_a_draft() {
         let pool = crate::storage::memory().await.unwrap();
-        let send = seed(&pool, "item-send", "proposed", "external_send", "external_send:inbox_draft:bob@example.com").await;
-        assert_eq!(resolve(&pool, send, Choice::Always, "UOWNER").await.unwrap(), Resolution::AlwaysRefused);
+        let send = seed(
+            &pool,
+            "item-send",
+            "proposed",
+            "external_send",
+            "external_send:inbox_draft:bob@example.com",
+        )
+        .await;
+        assert_eq!(
+            resolve(&pool, send, Choice::Always, "UOWNER")
+                .await
+                .unwrap(),
+            Resolution::AlwaysRefused
+        );
         assert_eq!(state(&pool, send).await, "pending");
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM action_precedents").await, 0);
-        assert!(matches!(resolve(&pool, send, Choice::Once, "UOWNER").await.unwrap(), Resolution::Approved { .. }));
-        let draft = seed(&pool, "item-draft", "proposed", "draft", "draft:inbox_draft:carol@example.com").await;
-        assert!(matches!(resolve(&pool, draft, Choice::Always, "UOWNER").await.unwrap(), Resolution::Approved { .. }));
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM action_precedents").await,
+            0
+        );
+        assert!(matches!(
+            resolve(&pool, send, Choice::Once, "UOWNER").await.unwrap(),
+            Resolution::Approved { .. }
+        ));
+        let draft = seed(
+            &pool,
+            "item-draft",
+            "proposed",
+            "draft",
+            "draft:inbox_draft:carol@example.com",
+        )
+        .await;
+        assert!(matches!(
+            resolve(&pool, draft, Choice::Always, "UOWNER")
+                .await
+                .unwrap(),
+            Resolution::Approved { .. }
+        ));
         let (decision, scope): (String, String) = sqlx::query_as(
             "SELECT decision, scope FROM action_precedents WHERE signature = 'draft:inbox_draft:carol@example.com'")
             .fetch_one(&pool).await.unwrap();
@@ -629,42 +775,102 @@ mod tests {
     #[tokio::test]
     async fn deny_declines_and_a_closed_item_expires() {
         let pool = crate::storage::memory().await.unwrap();
-        let denied = seed(&pool, "item-deny", "proposed", "draft", "draft:inbox_draft:bob@example.com").await;
-        assert_eq!(resolve(&pool, denied, Choice::Deny, "UOWNER").await.unwrap(), Resolution::Declined);
+        let denied = seed(
+            &pool,
+            "item-deny",
+            "proposed",
+            "draft",
+            "draft:inbox_draft:bob@example.com",
+        )
+        .await;
+        assert_eq!(
+            resolve(&pool, denied, Choice::Deny, "UOWNER")
+                .await
+                .unwrap(),
+            Resolution::Declined
+        );
         assert_eq!(state(&pool, denied).await, "declined");
-        let closed = seed(&pool, "item-done", "done", "draft", "draft:inbox_draft:bob@example.com").await;
-        assert_eq!(resolve(&pool, closed, Choice::Once, "UOWNER").await.unwrap(), Resolution::Expired);
+        let closed = seed(
+            &pool,
+            "item-done",
+            "done",
+            "draft",
+            "draft:inbox_draft:bob@example.com",
+        )
+        .await;
+        assert_eq!(
+            resolve(&pool, closed, Choice::Once, "UOWNER")
+                .await
+                .unwrap(),
+            Resolution::Expired
+        );
         assert_eq!(state(&pool, closed).await, "expired");
-        assert_eq!(resolve(&pool, 9999, Choice::Once, "UOWNER").await.unwrap(), Resolution::Unknown);
+        assert_eq!(
+            resolve(&pool, 9999, Choice::Once, "UOWNER").await.unwrap(),
+            Resolution::Unknown
+        );
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events").await, 0);
     }
 
     fn fixed_now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-11-12T00:00:00Z").unwrap().with_timezone(&Utc)
+        DateTime::parse_from_rfc3339("2026-11-12T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
     async fn age(pool: &SqlitePool, id: i64, by: chrono::Duration) {
         sqlx::query("UPDATE action_proposals SET created_at = ? WHERE id = ?")
-            .bind((fixed_now() - by).to_rfc3339()).bind(id).execute(pool).await.unwrap();
+            .bind((fixed_now() - by).to_rfc3339())
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     async fn snapshot(pool: &SqlitePool, id: i64) -> (String, Option<String>, i64, i64, i64) {
         let (state, decided): (String, Option<String>) =
             sqlx::query_as("SELECT state, decided_at FROM action_proposals WHERE id = ?")
-                .bind(id).fetch_one(pool).await.unwrap();
-        (state, decided,
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        (
+            state,
+            decided,
             count(pool, "SELECT COUNT(*) FROM action_precedents").await,
             count(pool, "SELECT COUNT(*) FROM lane_events").await,
-            count(pool, "SELECT COUNT(*) FROM action_loop_outcomes").await)
+            count(pool, "SELECT COUNT(*) FROM action_loop_outcomes").await,
+        )
     }
 
     #[tokio::test]
     async fn age_expiry_cutoff_is_thirty_days_inclusive() {
         let pool = crate::storage::memory().await.unwrap();
         let day = chrono::Duration::days(1);
-        let young = seed(&pool, "age-29", "proposed", "draft", "draft:inbox_draft:a@example.com").await;
-        let exact = seed(&pool, "age-30", "proposed", "draft", "draft:inbox_draft:b@example.com").await;
-        let older = seed(&pool, "age-30s", "proposed", "draft", "draft:inbox_draft:c@example.com").await;
+        let young = seed(
+            &pool,
+            "age-29",
+            "proposed",
+            "draft",
+            "draft:inbox_draft:a@example.com",
+        )
+        .await;
+        let exact = seed(
+            &pool,
+            "age-30",
+            "proposed",
+            "draft",
+            "draft:inbox_draft:b@example.com",
+        )
+        .await;
+        let older = seed(
+            &pool,
+            "age-30s",
+            "proposed",
+            "draft",
+            "draft:inbox_draft:c@example.com",
+        )
+        .await;
         age(&pool, young, day * 29).await;
         age(&pool, exact, day * 30).await;
         age(&pool, older, day * 30 + chrono::Duration::seconds(1)).await;
@@ -678,11 +884,23 @@ mod tests {
     #[tokio::test]
     async fn a_young_closed_item_still_expires_through_the_click_path() {
         let pool = crate::storage::memory().await.unwrap();
-        let closed = seed(&pool, "age-closed", "done", "draft", "draft:inbox_draft:bob@example.com").await;
+        let closed = seed(
+            &pool,
+            "age-closed",
+            "done",
+            "draft",
+            "draft:inbox_draft:bob@example.com",
+        )
+        .await;
         age(&pool, closed, chrono::Duration::days(1)).await;
         assert_eq!(sweep_aged_proposals(&pool, fixed_now()).await.unwrap(), 0);
         assert_eq!(state(&pool, closed).await, "pending");
-        assert_eq!(resolve_at(&pool, closed, Choice::Once, "UOWNER", fixed_now()).await.unwrap(), Resolution::Expired);
+        assert_eq!(
+            resolve_at(&pool, closed, Choice::Once, "UOWNER", fixed_now())
+                .await
+                .unwrap(),
+            Resolution::Expired
+        );
         assert_eq!(state(&pool, closed).await, "expired");
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events").await, 0);
     }
@@ -691,21 +909,66 @@ mod tests {
     async fn the_age_sweep_skips_other_origins_and_settled_rows_and_is_idempotent() {
         let pool = crate::storage::memory().await.unwrap();
         let old = chrono::Duration::days(40);
-        let aged = seed(&pool, "age-a", "proposed", "draft", "draft:inbox_draft:a@example.com").await;
-        let approved = seed(&pool, "age-b", "proposed", "draft", "draft:inbox_draft:b@example.com").await;
-        let declined = seed(&pool, "age-c", "proposed", "draft", "draft:inbox_draft:c@example.com").await;
-        let github = seed(&pool, "age-d", "proposed", "draft", "draft:inbox_draft:d@example.com").await;
+        let aged = seed(
+            &pool,
+            "age-a",
+            "proposed",
+            "draft",
+            "draft:inbox_draft:a@example.com",
+        )
+        .await;
+        let approved = seed(
+            &pool,
+            "age-b",
+            "proposed",
+            "draft",
+            "draft:inbox_draft:b@example.com",
+        )
+        .await;
+        let declined = seed(
+            &pool,
+            "age-c",
+            "proposed",
+            "draft",
+            "draft:inbox_draft:c@example.com",
+        )
+        .await;
+        let github = seed(
+            &pool,
+            "age-d",
+            "proposed",
+            "draft",
+            "draft:inbox_draft:d@example.com",
+        )
+        .await;
         sqlx::query("UPDATE action_proposals SET origin = 'github' WHERE id = ?")
-            .bind(github).execute(&pool).await.unwrap();
-        assert!(matches!(resolve_at(&pool, approved, Choice::Once, "UOWNER", fixed_now()).await.unwrap(), Resolution::Approved { .. }));
-        assert_eq!(resolve_at(&pool, declined, Choice::Deny, "UOWNER", fixed_now()).await.unwrap(), Resolution::Declined);
+            .bind(github)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            resolve_at(&pool, approved, Choice::Once, "UOWNER", fixed_now())
+                .await
+                .unwrap(),
+            Resolution::Approved { .. }
+        ));
+        assert_eq!(
+            resolve_at(&pool, declined, Choice::Deny, "UOWNER", fixed_now())
+                .await
+                .unwrap(),
+            Resolution::Declined
+        );
         for id in [aged, approved, declined, github] {
             age(&pool, id, old).await;
         }
         let before = |pool: SqlitePool| async move {
             sqlx::query_as::<_, (i64, String, Option<String>)>(
-                "SELECT id, state, decided_at FROM action_proposals WHERE id <> ? ORDER BY id")
-                .bind(aged).fetch_all(&pool).await.unwrap()
+                "SELECT id, state, decided_at FROM action_proposals WHERE id <> ? ORDER BY id",
+            )
+            .bind(aged)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
         };
         let untouched = before(pool.clone()).await;
         assert_eq!(sweep_aged_proposals(&pool, fixed_now()).await.unwrap(), 1);
@@ -723,24 +986,64 @@ mod tests {
         let cutoff = chrono::Duration::days(AGE_EXPIRY_DAYS);
         for choice in [Choice::Once, Choice::Always, Choice::Deny] {
             let click_first = crate::storage::memory().await.unwrap();
-            let a = seed(&click_first, "age-x", "proposed", "draft", "draft:inbox_draft:bob@example.com").await;
+            let a = seed(
+                &click_first,
+                "age-x",
+                "proposed",
+                "draft",
+                "draft:inbox_draft:bob@example.com",
+            )
+            .await;
             age(&click_first, a, cutoff).await;
-            assert_eq!(resolve_at(&click_first, a, choice, "UOWNER", fixed_now()).await.unwrap(), Resolution::Expired);
-            assert_eq!(sweep_aged_proposals(&click_first, fixed_now()).await.unwrap(), 0);
+            assert_eq!(
+                resolve_at(&click_first, a, choice, "UOWNER", fixed_now())
+                    .await
+                    .unwrap(),
+                Resolution::Expired
+            );
+            assert_eq!(
+                sweep_aged_proposals(&click_first, fixed_now())
+                    .await
+                    .unwrap(),
+                0
+            );
 
             let sweep_first = crate::storage::memory().await.unwrap();
-            let b = seed(&sweep_first, "age-x", "proposed", "draft", "draft:inbox_draft:bob@example.com").await;
+            let b = seed(
+                &sweep_first,
+                "age-x",
+                "proposed",
+                "draft",
+                "draft:inbox_draft:bob@example.com",
+            )
+            .await;
             age(&sweep_first, b, cutoff).await;
-            assert_eq!(sweep_aged_proposals(&sweep_first, fixed_now()).await.unwrap(), 1);
-            assert_eq!(resolve_at(&sweep_first, b, choice, "UOWNER", fixed_now()).await.unwrap(),
-                Resolution::AlreadyAnswered("expired".into()));
+            assert_eq!(
+                sweep_aged_proposals(&sweep_first, fixed_now())
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                resolve_at(&sweep_first, b, choice, "UOWNER", fixed_now())
+                    .await
+                    .unwrap(),
+                Resolution::AlreadyAnswered("expired".into())
+            );
 
             let left = snapshot(&click_first, a).await;
             assert_eq!(left, snapshot(&sweep_first, b).await);
             assert_eq!(left.0, "expired");
-            assert_eq!((left.2, left.3, left.4), (0, 0, 0), "expiry records no approval, precedent or event");
-            let decision: String = sqlx::query_scalar("SELECT status FROM inbox_decisions WHERE item_id = 'age-x'")
-                .fetch_one(&click_first).await.unwrap();
+            assert_eq!(
+                (left.2, left.3, left.4),
+                (0, 0, 0),
+                "expiry records no approval, precedent or event"
+            );
+            let decision: String =
+                sqlx::query_scalar("SELECT status FROM inbox_decisions WHERE item_id = 'age-x'")
+                    .fetch_one(&click_first)
+                    .await
+                    .unwrap();
             assert_eq!(decision, "proposed");
         }
     }
@@ -750,13 +1053,26 @@ mod tests {
         let path = std::env::temp_dir().join(format!("inbox-approval-{}.db", uuid::Uuid::new_v4()));
         let id = {
             let pool = crate::storage::connect(&path).await.unwrap();
-            let id = seed(&pool, "item-r", "proposed", "draft", "draft:inbox_draft:bob@example.com").await;
+            let id = seed(
+                &pool,
+                "item-r",
+                "proposed",
+                "draft",
+                "draft:inbox_draft:bob@example.com",
+            )
+            .await;
             pool.close().await;
             id
         };
         let pool = crate::storage::connect(&path).await.unwrap();
-        let reply = handle_click(&pool, &click("UOWNER", &button_value(id, Choice::Once)), "UOWNER")
-            .await.unwrap().unwrap();
+        let reply = handle_click(
+            &pool,
+            &click("UOWNER", &button_value(id, Choice::Once)),
+            "UOWNER",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(reply.card_line.is_some());
         assert_eq!(state(&pool, id).await, "approved");
         pool.close().await;
@@ -767,4 +1083,3 @@ mod tests {
         }
     }
 }
-

@@ -67,12 +67,19 @@ fn test_key_encode_plain_and_mode_sensitive_arrow_keys() {
         utf8: None,
     };
     let bytes_ctrl_l = term.encode_key(&key_ctrl_l).expect("encode Ctrl+L");
-    assert_eq!(bytes_ctrl_l, b"\x0c", "Ctrl+L must encode to \\x0c in legacy mode");
+    assert_eq!(
+        bytes_ctrl_l, b"\x0c",
+        "Ctrl+L must encode to \\x0c in legacy mode"
+    );
 
     // 9. Ctrl+L with Kitty keyboard protocol: \x1b[108;5u
     let mut term_kitty = NativeTerminal::new(80, 24).expect("create terminal");
-    term_kitty.feed_str("\x1b[>1u").expect("enable kitty keyboard protocol");
-    let bytes_ctrl_l_kitty = term_kitty.encode_key(&key_ctrl_l).expect("encode Ctrl+L in kitty mode");
+    term_kitty
+        .feed_str("\x1b[>1u")
+        .expect("enable kitty keyboard protocol");
+    let bytes_ctrl_l_kitty = term_kitty
+        .encode_key(&key_ctrl_l)
+        .expect("encode Ctrl+L in kitty mode");
     assert_eq!(
         bytes_ctrl_l_kitty, b"\x1b[108;5u",
         "Ctrl+L must encode to \\x1b[108;5u in Kitty keyboard mode"
@@ -85,10 +92,16 @@ fn test_key_encode_legacy_ctrl_backslash_without_utf8() {
     let event = KeyEvent {
         key: KeyCode::Character('\\'),
         action: KeyAction::Press,
-        modifiers: KeyModifiers { ctrl: true, ..Default::default() },
+        modifiers: KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        },
         utf8: None,
     };
-    assert_eq!(term.encode_key(&event).expect("encode Ctrl+backslash"), [28]);
+    assert_eq!(
+        term.encode_key(&event).expect("encode Ctrl+backslash"),
+        [28]
+    );
 }
 
 #[test]
@@ -97,7 +110,10 @@ fn test_key_encode_legacy_ctrl_right_bracket_without_utf8() {
     let event = KeyEvent {
         key: KeyCode::Character(']'),
         action: KeyAction::Press,
-        modifiers: KeyModifiers { ctrl: true, ..Default::default() },
+        modifiers: KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        },
         utf8: None,
     };
     assert_eq!(term.encode_key(&event).expect("encode Ctrl+]"), [29]);
@@ -112,23 +128,48 @@ fn test_key_encode_punctuation_preserves_escape_fixterms_and_kitty() {
     let mut bracket = KeyEvent {
         key: KeyCode::Character('['),
         action: KeyAction::Press,
-        modifiers: KeyModifiers { ctrl: true, ..Default::default() },
+        modifiers: KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        },
         utf8: Some("[".into()),
     };
     // Ghostty deliberately distinguishes Ctrl+[ from Escape via fixterms.
-    assert_eq!(term.encode_key(&bracket).expect("encode fixterms Ctrl+["), b"\x1b[91;5u");
+    assert_eq!(
+        term.encode_key(&bracket).expect("encode fixterms Ctrl+["),
+        b"\x1b[91;5u"
+    );
     bracket.utf8 = None;
     // Without text, the existing legacy Ctrl+[ path emits nothing, not ESC.
-    assert_eq!(term.encode_key(&bracket).expect("encode legacy Ctrl+[ without text"), b"");
+    assert_eq!(
+        term.encode_key(&bracket)
+            .expect("encode legacy Ctrl+[ without text"),
+        b""
+    );
 
-    term.feed_str("\x1b[>1u").expect("enable Kitty disambiguation");
-    for (character, expected) in [('\\', &b"\x1b[92;5u"[..]), (']', &b"\x1b[93;5u"[..]), ('[', &b"\x1b[91;5u"[..])] {
+    term.feed_str("\x1b[>1u")
+        .expect("enable Kitty disambiguation");
+    for (character, expected) in [
+        ('\\', &b"\x1b[92;5u"[..]),
+        (']', &b"\x1b[93;5u"[..]),
+        ('[', &b"\x1b[91;5u"[..]),
+    ] {
         bracket.key = KeyCode::Character(character);
-        assert_eq!(term.encode_key(&bracket).expect("encode Kitty punctuation"), expected);
+        assert_eq!(
+            term.encode_key(&bracket).expect("encode Kitty punctuation"),
+            expected
+        );
     }
-    assert_eq!(term.encode_key(&escape).expect("encode Kitty Escape"), b"\x1b[27u");
-    term.feed_str("\x1b[<u").expect("restore legacy keyboard mode");
-    assert_eq!(term.encode_key(&escape).expect("encode restored Escape"), b"\x1b");
+    assert_eq!(
+        term.encode_key(&escape).expect("encode Kitty Escape"),
+        b"\x1b[27u"
+    );
+    term.feed_str("\x1b[<u")
+        .expect("restore legacy keyboard mode");
+    assert_eq!(
+        term.encode_key(&escape).expect("encode restored Escape"),
+        b"\x1b"
+    );
 }
 
 #[test]

@@ -257,4 +257,3 @@ fn register_callbacks_reject_none() {
     assert!(!MahoMailRegisterEventCallback(None));
     assert!(!MahoMailRegisterNewMailCallback(None));
 }
-

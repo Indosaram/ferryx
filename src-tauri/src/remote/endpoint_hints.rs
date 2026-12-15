@@ -95,7 +95,12 @@ pub fn published_origins_for(sources: &EndpointHintSources<'_>) -> Vec<EndpointH
             hints.push(EndpointHint { kind, origin });
         }
     };
-    for addr in sources.tailnet_addrs.iter().copied().filter(|addr| is_tailnet_ip(*addr)) {
+    for addr in sources
+        .tailnet_addrs
+        .iter()
+        .copied()
+        .filter(|addr| is_tailnet_ip(*addr))
+    {
         let origin = ip_origin(addr, sources.port);
         push(EndpointHintKind::Tailnet, origin, MAX_TAILNET_HINTS);
     }
@@ -103,7 +108,12 @@ pub fn published_origins_for(sources: &EndpointHintSources<'_>) -> Vec<EndpointH
         let origin = format!("http://{host}:{}", sources.port);
         push(EndpointHintKind::Mdns, origin, MAX_MDNS_HINTS);
     }
-    for addr in sources.lan_addrs.iter().copied().filter(|addr| is_rfc1918_ip(*addr)) {
+    for addr in sources
+        .lan_addrs
+        .iter()
+        .copied()
+        .filter(|addr| is_rfc1918_ip(*addr))
+    {
         let origin = ip_origin(addr, sources.port);
         push(EndpointHintKind::Lan, origin, MAX_LAN_HINTS);
     }

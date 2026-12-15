@@ -223,15 +223,10 @@ pub enum DeliveryOutcome {
     },
     /// The pane refused the answer before anything was typed (the screen moved, the card was
     /// replaced, the pane went busy). The request stays pending.
-    NotTyped {
-        request_id: String,
-        code: String,
-    },
+    NotTyped { request_id: String, code: String },
     /// The write may have happened and the caller could not learn what it did. The request stays
     /// pending, and a retry is refused by the answer path if bytes did land.
-    OutcomeUnknown {
-        request_id: String,
-    },
+    OutcomeUnknown { request_id: String },
 }
 
 /// What the journal holds for one public prompt id, as one pane asks about it.
@@ -384,9 +379,13 @@ fn claim_one(
     // row, so no receipt recorded later can certify a digest nobody wrote.
     if let Some(attempt) = record.attempt.as_ref() {
         let finishable = admit_held_attempt
-            && same_attempt(&attempt.request_id, &attempt.answer_digest, request_id, digest)
-            && (attempt.outcome.is_none()
-                || attempt.outcome.as_deref() == Some("outcomeUnknown"));
+            && same_attempt(
+                &attempt.request_id,
+                &attempt.answer_digest,
+                request_id,
+                digest,
+            )
+            && (attempt.outcome.is_none() || attempt.outcome.as_deref() == Some("outcomeUnknown"));
         return if finishable {
             Claim::Claimed
         } else {
@@ -415,15 +414,17 @@ fn outstanding_attempt_mut<'a>(
     }
     record.attempt.as_mut().filter(|attempt| {
         attempt.request_id == request_id
-            && (attempt.outcome.is_none()
-                || attempt.outcome.as_deref() == Some("outcomeUnknown"))
+            && (attempt.outcome.is_none() || attempt.outcome.as_deref() == Some("outcomeUnknown"))
     })
 }
 
 /// Store what the delivery did. Returns whether the record changed.
 fn record_one(record: &mut PendingInput, outcome: DeliveryOutcome, now: u64) -> bool {
     match outcome {
-        DeliveryOutcome::Accepted { request_id, receipt } => {
+        DeliveryOutcome::Accepted {
+            request_id,
+            receipt,
+        } => {
             // A receipt certifies the answer the matching request claimed. An outcome that names no
             // outstanding request is a late report: adopting it would overwrite another caller's
             // in-flight attempt, reopen a card a person already settled, or pair the receipt with
@@ -494,11 +495,7 @@ fn unavailable() -> String {
 
 /// Record that `request` is open. Idempotent on `prompt_id`; the row already there wins, except
 /// that the newest screen revision is adopted so an answer names the screen the person sees.
-pub fn open(
-    journal: &Journal,
-    request: NewPendingInput,
-    now: u64,
-) -> Result<PendingInput, String> {
+pub fn open(journal: &Journal, request: NewPendingInput, now: u64) -> Result<PendingInput, String> {
     let prompt_id = request.prompt_id.clone();
     journal.update_pending_input(&prompt_id, move |existing| {
         let before = existing.clone();
@@ -588,7 +585,10 @@ pub fn unresolved_ambiguous_for_session(
         .filter(|input| input.session_id == session_id)
         .filter(|input| {
             input.is_in_crash_window()
-                || input.attempt.as_ref().is_some_and(|attempt| attempt.outcome.as_deref() == Some("outcomeUnknown"))
+                || input
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.outcome.as_deref() == Some("outcomeUnknown"))
         })
         .min_by_key(|input| (input.opened_at, input.prompt_id.clone())))
 }
@@ -619,7 +619,14 @@ fn claim_locked(
         if record.session_id != session_id {
             return (None, false, Claim::AlreadyAnswered);
         }
-        let claim = claim_one(&mut record, request_id, &digest, &answer, now, admit_held_attempt);
+        let claim = claim_one(
+            &mut record,
+            request_id,
+            &digest,
+            &answer,
+            now,
+            admit_held_attempt,
+        );
         let changed = claim == Claim::Claimed;
         (Some(record), changed, claim)
     })
@@ -639,7 +646,9 @@ pub fn claim(
     answer: &serde_json::Value,
     now: u64,
 ) -> Result<Claim, String> {
-    claim_locked(journal, prompt_id, session_id, request_id, answer, now, true)
+    claim_locked(
+        journal, prompt_id, session_id, request_id, answer, now, true,
+    )
 }
 
 /// The narrow write admission a parallel delivery worker asks for before typing.
@@ -657,13 +666,20 @@ pub fn claim_for_delivery(
     answer: &serde_json::Value,
     now: u64,
 ) -> Result<Claim, String> {
-    claim_locked(journal, prompt_id, session_id, request_id, answer, now, false)
+    claim_locked(
+        journal, prompt_id, session_id, request_id, answer, now, false,
+    )
 }
 
 /// Store what the delivery did. A write that fails is reported, and the caller must not treat the
 /// delivery as un-typed: the bytes may already be in the pane, and the row then stays in the crash
 /// window, which is exactly the ambiguity a restart surfaces instead of retrying.
-pub fn record(journal: &Journal, prompt_id: &str, outcome: DeliveryOutcome, now: u64) -> Result<(), String> {
+pub fn record(
+    journal: &Journal,
+    prompt_id: &str,
+    outcome: DeliveryOutcome,
+    now: u64,
+) -> Result<(), String> {
     journal.update_pending_input(prompt_id, move |existing| {
         let Some(mut record) = existing else {
             return (None, false, Err(unavailable()));
@@ -709,12 +725,9 @@ pub fn resolve_gone(journal: &Journal, prompt_id: &str, now: u64) -> Result<(), 
 /// Whether this row records a delivery nobody can vouch for: a claimed attempt with no outcome, or
 /// one whose outcome is unknown. Settled or not, that is what a person is asked to dismiss.
 fn attempted_ambiguously(record: &PendingInput) -> bool {
-    record
-        .attempt
-        .as_ref()
-        .is_some_and(|attempt| {
-            attempt.outcome.is_none() || attempt.outcome.as_deref() == Some("outcomeUnknown")
-        })
+    record.attempt.as_ref().is_some_and(|attempt| {
+        attempt.outcome.is_none() || attempt.outcome.as_deref() == Some("outcomeUnknown")
+    })
 }
 
 /// Settle one ambiguous occurrence for a person. Returns whether the row changed.

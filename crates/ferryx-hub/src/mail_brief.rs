@@ -113,7 +113,10 @@ pub fn parse_brief(reply: &str) -> Option<Brief> {
     Some(Brief {
         summary: field("summary")?,
         action: field("action").filter(|action| {
-            !matches!(action.trim_end_matches('.').to_ascii_lowercase().as_str(), "none" | "null")
+            !matches!(
+                action.trim_end_matches('.').to_ascii_lowercase().as_str(),
+                "none" | "null"
+            )
         }),
     })
 }
@@ -180,12 +183,14 @@ fn endpoint_from_home() -> Option<Endpoint> {
 
 /// The hub's default model (`OMON_DEFAULT_MODEL`, then `DEFAULT_MODEL`), as Slack turns use it.
 fn default_model() -> Option<String> {
-    ["OMON_DEFAULT_MODEL", "DEFAULT_MODEL"].into_iter().find_map(|key| {
-        crate::hub_env::var(key)
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-    })
+    ["OMON_DEFAULT_MODEL", "DEFAULT_MODEL"]
+        .into_iter()
+        .find_map(|key| {
+            crate::hub_env::var(key)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        })
 }
 
 #[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
@@ -277,7 +282,11 @@ mod tests {
         let fenced = fenced_email(&hostile, &a);
         assert!(fenced.starts_with(&format!("<{a}>\n")));
         assert!(fenced.ends_with(&format!("\n</{a}>")));
-        assert_eq!(fenced.matches(&format!("</{a}>")).count(), 1, "only the real closing tag");
+        assert_eq!(
+            fenced.matches(&format!("</{a}>")).count(),
+            1,
+            "only the real closing tag"
+        );
         assert!(!fenced.contains("</email>"));
     }
 

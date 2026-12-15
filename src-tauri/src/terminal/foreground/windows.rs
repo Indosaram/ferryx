@@ -59,7 +59,9 @@ pub(super) fn sample() -> std::io::Result<Vec<Process>> {
     let mut offset = 0usize;
     loop {
         if offset + std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>() > total {
-            return Err(std::io::Error::other("process table entry past the end of the buffer"));
+            return Err(std::io::Error::other(
+                "process table entry past the end of the buffer",
+            ));
         }
         // SAFETY: the entry lies inside `buffer` (checked above); its ImageName points into the
         // same buffer, which outlives this read.
@@ -122,12 +124,14 @@ pub(super) fn command_line(pid: u32, created: Option<i64>) -> Option<String> {
     }
     let process = Handle(process);
     if let Some(created) = created {
-        let zero = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let zero = || FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
         let (mut creation, mut exit, mut kernel, mut user) = (zero(), zero(), zero(), zero());
         // SAFETY: four FILETIME out-parameters on a handle opened with query rights.
-        let read = unsafe {
-            GetProcessTimes(process.0, &mut creation, &mut exit, &mut kernel, &mut user)
-        };
+        let read =
+            unsafe { GetProcessTimes(process.0, &mut creation, &mut exit, &mut kernel, &mut user) };
         if read == 0 {
             return None;
         }
@@ -193,7 +197,9 @@ mod tests {
         assert_eq!(row.parent, std::process::id());
         assert!(row.name.eq_ignore_ascii_case("cmd.exe"), "{}", row.name);
         assert_eq!(row.session, own.session);
-        assert!(row.created.is_some_and(|created| created >= own.created.unwrap()));
+        assert!(row
+            .created
+            .is_some_and(|created| created >= own.created.unwrap()));
         let command = command_line(child.id(), row.created).expect("command line");
         assert!(command.contains("ping -n 30 127.0.0.1"), "{command}");
         assert_eq!(

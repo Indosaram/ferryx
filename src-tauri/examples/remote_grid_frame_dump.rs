@@ -53,14 +53,19 @@ fn golden(shared: bool) {
         ("wide", "한국 東京 🦀 e\u{301}\r\n"),
         ("color", "\x1b[38;2;15;30;45mCOLOR\x1b[0m"),
     ] {
-        hub.publish("golden", bytes.as_bytes().to_vec()).expect("publish");
+        hub.publish("golden", bytes.as_bytes().to_vec())
+            .expect("publish");
         let old_frame = old.feed(bytes.as_bytes()).expect("old feed");
-        let new_frame = hub.grid_frame("golden", &mut subscriber).expect("shared frame");
+        let new_frame = hub
+            .grid_frame("golden", &mut subscriber)
+            .expect("shared frame");
         emit(name, if shared { &new_frame } else { &old_frame });
     }
     hub.record_resize("golden", 60, 12).expect("resize");
     subscriber.resize(60, 12);
     let old_frame = old.resize(60, 12).expect("old resize");
-    let new_frame = hub.grid_frame("golden", &mut subscriber).expect("new resize");
+    let new_frame = hub
+        .grid_frame("golden", &mut subscriber)
+        .expect("new resize");
     emit("resize", if shared { &new_frame } else { &old_frame });
 }

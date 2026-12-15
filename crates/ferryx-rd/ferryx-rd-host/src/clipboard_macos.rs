@@ -143,7 +143,8 @@ fn tiff_to_png(tiff: &[u8]) -> Option<Vec<u8>> {
             unsafe { msg_send![class!(NSBitmapImageRep), imageRepWithData: &*data] };
         let rep = rep?;
         // SAFETY: `+[NSDictionary dictionary]` returns an empty autoreleased dictionary.
-        let empty_props: Retained<AnyObject> = unsafe { msg_send![class!(NSDictionary), dictionary] };
+        let empty_props: Retained<AnyObject> =
+            unsafe { msg_send![class!(NSDictionary), dictionary] };
         // `NSBitmapImageFileTypePNG` == 4 (`NSUInteger`).
         const NS_BITMAP_IMAGE_FILE_TYPE_PNG: usize = 4;
         // SAFETY: `representationUsingType:properties:` returns an autoreleased `NSData *` or nil.

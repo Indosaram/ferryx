@@ -330,17 +330,23 @@ pub(super) async fn authorize_async(
 }
 fn replay(r: Record) -> Response {
     match r.operation {
-        Operation::Completed { request_id, outcome } => match *outcome {
+        Operation::Completed {
+            request_id,
+            outcome,
+        } => match *outcome {
             OperationOutcome::Project { project } => response(r.status, project),
             OperationOutcome::Worktree { worktree } => response(r.status, worktree),
             OperationOutcome::NoContent => {
                 (StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response()
             }
             OperationOutcome::Error { error } => response(r.status, ErrorEnvelope { error }),
-            outcome => response(r.status, Operation::Completed {
-                request_id,
-                outcome: Box::new(outcome),
-            }),
+            outcome => response(
+                r.status,
+                Operation::Completed {
+                    request_id,
+                    outcome: Box::new(outcome),
+                },
+            ),
         },
         Operation::OutcomeUnknown { request_id } => {
             failure("OPERATION_OUTCOME_UNKNOWN", &request_id)
@@ -693,11 +699,7 @@ fn resolve_rev_parse_paths(
     let top = lines.next()?;
     let git_dir = lines.next()?;
     let common_dir = lines.next()?;
-    if lines.next().is_some()
-        || top.is_empty()
-        || git_dir.is_empty()
-        || common_dir.is_empty()
-    {
+    if lines.next().is_some() || top.is_empty() || git_dir.is_empty() || common_dir.is_empty() {
         return None;
     }
     let top = resolve_git_path(root, top);
@@ -709,7 +711,10 @@ fn resolve_rev_parse_paths(
 }
 
 fn is_git_oid(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn read_small_text(path: &std::path::Path, max_bytes: u64) -> Option<String> {
@@ -934,11 +939,7 @@ fn project(
                     };
                     let common = git(root, &["rev-parse", "--git-common-dir"], context)?
                         .filter(|raw| !raw.is_empty())
-                        .map(|raw| {
-                            resolve_git_path(root, &raw)
-                                .to_string_lossy()
-                                .into_owned()
-                        })
+                        .map(|raw| resolve_git_path(root, &raw).to_string_lossy().into_owned())
                         .unwrap_or_default();
                     (resolve_git_path(root, &top), PathBuf::new(), common)
                 }
@@ -1038,15 +1039,32 @@ fn project_inventory(
     let mut projects = Vec::new();
     let mut completeness = if desktop_local && c.desktop_local_projects.is_none() {
         Completeness::Partial
-    } else { Completeness::Complete };
+    } else {
+        Completeness::Complete
+    };
     let mut failed = std::collections::BTreeSet::new();
-    let mut probed = std::collections::HashMap::<std::path::PathBuf, Result<Project, String>>::new();
-    let scoped_rows: std::collections::BTreeMap<_, _> = c.desktop_local_projects.iter().flatten()
-        .map(|member| (member.workspace_id.clone(), super::workspace_catalog::CatalogRow {
-            repo_root: member.repo_root.clone(), mirror_exposed: true,
-            availability: Availability::Invalid,
-        })).collect();
-    let rows = if desktop_local { &scoped_rows } else { &c.workspaces };
+    let mut probed =
+        std::collections::HashMap::<std::path::PathBuf, Result<Project, String>>::new();
+    let scoped_rows: std::collections::BTreeMap<_, _> = c
+        .desktop_local_projects
+        .iter()
+        .flatten()
+        .map(|member| {
+            (
+                member.workspace_id.clone(),
+                super::workspace_catalog::CatalogRow {
+                    repo_root: member.repo_root.clone(),
+                    mirror_exposed: true,
+                    availability: Availability::Invalid,
+                },
+            )
+        })
+        .collect();
+    let rows = if desktop_local {
+        &scoped_rows
+    } else {
+        &c.workspaces
+    };
     // Distinct roots are probed in parallel (up to 6 workers); deterministic output order
     // is preserved by iterating `rows` (a `BTreeMap`) after probing completes.
     let mut roots: Vec<(&String, &std::path::PathBuf)> = Vec::new();
@@ -1066,9 +1084,14 @@ fn project_inventory(
             for _ in 0..roots.len().min(6) {
                 scope.spawn(|| loop {
                     let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((id, root)) = roots.get(index) else { break };
+                    let Some((id, root)) = roots.get(index) else {
+                        break;
+                    };
                     let res = project(id, root, c.revision, context);
-                    results.lock().unwrap_or_else(|e| e.into_inner()).push(((*root).clone(), res));
+                    results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(((*root).clone(), res));
                 });
             }
         });
@@ -1101,7 +1124,11 @@ fn project_inventory(
                     git_remote: None,
                     git_branch: None,
                     git_head: None,
-                    availability: if desktop_local { Availability::Invalid } else { row.availability.clone() },
+                    availability: if desktop_local {
+                        Availability::Invalid
+                    } else {
+                        row.availability.clone()
+                    },
                     revision: c.revision,
                 });
             }
@@ -1123,8 +1150,12 @@ fn project_inventory(
     }
     let changed: Vec<_> = projects
         .iter()
-        .filter(|p| current.workspaces.get(&p.workspace_id)
-            .is_some_and(|row| row.availability != p.availability))
+        .filter(|p| {
+            current
+                .workspaces
+                .get(&p.workspace_id)
+                .is_some_and(|row| row.availability != p.availability)
+        })
         .cloned()
         .collect();
     if !changed.is_empty() {
@@ -1209,21 +1240,28 @@ pub async fn list(state: State<Arc<RemoteGatewayState>>, headers: HeaderMap) -> 
 /// Lifecycle state cannot depend on a desktop being connected to republish its cached snapshot.
 pub async fn sidebar(State(state): State<Arc<RemoteGatewayState>>, headers: HeaderMap) -> Response {
     // The same owner permission as `panel.lanes`; other sidebar readers retain the old shape.
-    let lifecycle = if super::server::agent_control_service::http_device_async(&state, &headers, true).await.is_ok() {
-        match crate::hub_runtime::lane_lifecycle_local("read", serde_json::Value::Null).await {
-            Ok((200, model)) => Some(model),
-            Ok((status, error)) => {
-                tracing::warn!(status, %error, "sidebar lifecycle read failed");
-                None
+    let lifecycle =
+        if super::server::agent_control_service::http_device_async(&state, &headers, true)
+            .await
+            .is_ok()
+        {
+            match crate::hub_runtime::lane_lifecycle_local("read", serde_json::Value::Null).await {
+                Ok((200, model)) => Some(model),
+                Ok((status, error)) => {
+                    tracing::warn!(status, %error, "sidebar lifecycle read failed");
+                    None
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        ?error,
+                        "sidebar lifecycle unavailable without a serving hub"
+                    );
+                    None
+                }
             }
-            Err(error) => {
-                tracing::debug!(?error, "sidebar lifecycle unavailable without a serving hub");
-                None
-            }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let id = uuid::Uuid::new_v4().to_string();
     execute(
         state,
@@ -1453,31 +1491,38 @@ async fn mutate(
                             p.workspace_id = existing.clone();
                             p.repo_root = row.repo_root.to_str().ok_or("INVALID_PATH")?.into();
                             p.revision = c.revision;
-                            if c.ownership.get(&p.workspace_id).is_some_and(|owner| owner.machine) {
+                            if c.ownership
+                                .get(&p.workspace_id)
+                                .is_some_and(|owner| owner.machine)
+                            {
                                 return Ok((200, OperationOutcome::Project { project: p }));
                             }
-                            c.ownership.entry(p.workspace_id.clone()).or_default().machine = true;
-                            if super::workspace_catalog::persist(&service.catalog_path, &c).is_err() {
+                            c.ownership
+                                .entry(p.workspace_id.clone())
+                                .or_default()
+                                .machine = true;
+                            if super::workspace_catalog::persist(&service.catalog_path, &c).is_err()
+                            {
                                 *service.catalog.lock() = Err("MACHINE_SERVICE_UNAVAILABLE".into());
                                 return Err("OPERATION_OUTCOME_UNKNOWN".into());
                             }
                             *service.catalog.lock() = Ok(c.clone());
                             return Ok((200, OperationOutcome::Project { project: p }));
                         } else {
-                        c.ownership.entry(resource.clone()).or_default().machine = true;
-                        authorize(state, headers)?;
-                        c.workspaces.insert(
-                            resource.clone(),
-                            super::workspace_catalog::CatalogRow {
-                                repo_root: root.to_owned(),
-                                mirror_exposed: false,
-                                availability: Availability::Ready,
-                            },
-                        );
-                        p.revision = crate::scoped_contracts::Epoch(
-                            c.revision.0.checked_add(1).ok_or("CAPACITY_EXCEEDED")?,
-                        );
-                        (201, OperationOutcome::Project { project: p })
+                            c.ownership.entry(resource.clone()).or_default().machine = true;
+                            authorize(state, headers)?;
+                            c.workspaces.insert(
+                                resource.clone(),
+                                super::workspace_catalog::CatalogRow {
+                                    repo_root: root.to_owned(),
+                                    mirror_exposed: false,
+                                    availability: Availability::Ready,
+                                },
+                            );
+                            p.revision = crate::scoped_contracts::Epoch(
+                                c.revision.0.checked_add(1).ok_or("CAPACITY_EXCEEDED")?,
+                            );
+                            (201, OperationOutcome::Project { project: p })
                         }
                     };
                     c.revision.0 = c.revision.0.checked_add(1).ok_or("CAPACITY_EXCEEDED")?;
@@ -1694,7 +1739,9 @@ mod project_probe_tests {
             None
         );
         assert_eq!(
-            parse_remote_origin_url("[remote \"origin\"]\n\turl = https://a.test/1.git\n\turl = https://a.test/2.git\n"),
+            parse_remote_origin_url(
+                "[remote \"origin\"]\n\turl = https://a.test/1.git\n\turl = https://a.test/2.git\n"
+            ),
             None
         );
         assert_eq!(
@@ -1835,10 +1882,9 @@ mod project_probe_tests {
         // Without a desktop-local snapshot, scope=auto returns all projects with snapshot flag false.
         let resp = list_scoped(State(state.clone()), auto_query(), headers.clone()).await;
         assert_eq!(resp.status().as_u16(), 200);
-        let without_snapshot: Projects = serde_json::from_slice(
-            &axum::body::to_bytes(resp.into_body(), 65536).await.unwrap(),
-        )
-        .unwrap();
+        let without_snapshot: Projects =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap())
+                .unwrap();
         assert!(!without_snapshot.desktop_local_snapshot_exists);
         assert_eq!(without_snapshot.completeness, Completeness::Complete);
         assert_eq!(
@@ -1852,17 +1898,18 @@ mod project_probe_tests {
 
         // Once a desktop-local snapshot exists, scope=auto returns desktopLocal directly.
         service
-            .sync_desktop_local_projects(vec![super::super::workspace_catalog::DesktopLocalProject {
-                workspace_id: "desk-ws".into(),
-                repo_root: desktop_canon,
-            }])
+            .sync_desktop_local_projects(vec![
+                super::super::workspace_catalog::DesktopLocalProject {
+                    workspace_id: "desk-ws".into(),
+                    repo_root: desktop_canon,
+                },
+            ])
             .unwrap();
         let resp = list_scoped(State(state.clone()), auto_query(), headers.clone()).await;
         assert_eq!(resp.status().as_u16(), 200);
-        let with_snapshot: Projects = serde_json::from_slice(
-            &axum::body::to_bytes(resp.into_body(), 65536).await.unwrap(),
-        )
-        .unwrap();
+        let with_snapshot: Projects =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap())
+                .unwrap();
         assert!(with_snapshot.desktop_local_snapshot_exists);
         assert_eq!(with_snapshot.completeness, Completeness::Complete);
         assert_eq!(

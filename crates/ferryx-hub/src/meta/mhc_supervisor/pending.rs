@@ -29,9 +29,9 @@ impl PendingTurn {
         message: &str,
     ) -> Result<Arc<Self>, SupervisorFault> {
         let dir = root.join("mhc-supervisor-pending");
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|error| SupervisorFault::launch(&format!("pending turn directory: {error}")))?;
+        tokio::fs::create_dir_all(&dir).await.map_err(|error| {
+            SupervisorFault::launch(&format!("pending turn directory: {error}"))
+        })?;
         let pending = Arc::new(Self {
             path: dir.join(format!("{}.json", uuid::Uuid::new_v4())),
             scope: scope.clone(),
@@ -55,13 +55,18 @@ impl PendingTurn {
         options.create(true).truncate(true).write(true);
         #[cfg(unix)]
         options.mode(0o600);
-        let mut file = options.open(&temporary).await
+        let mut file = options
+            .open(&temporary)
+            .await
             .map_err(|e| SupervisorFault::launch(&format!("pending turn open: {e}")))?;
-        file.write_all(&bytes).await
+        file.write_all(&bytes)
+            .await
             .map_err(|e| SupervisorFault::launch(&format!("pending turn write: {e}")))?;
-        file.sync_all().await
+        file.sync_all()
+            .await
             .map_err(|e| SupervisorFault::launch(&format!("pending turn sync: {e}")))?;
-        tokio::fs::rename(&temporary, &self.path).await
+        tokio::fs::rename(&temporary, &self.path)
+            .await
             .map_err(|e| SupervisorFault::launch(&format!("pending turn rename: {e}")))
     }
 
@@ -80,7 +85,9 @@ impl PendingTurn {
         match tokio::fs::remove_file(&self.path).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(SupervisorFault::launch(&format!("pending turn remove: {error}"))),
+            Err(error) => Err(SupervisorFault::launch(&format!(
+                "pending turn remove: {error}"
+            ))),
         }
     }
 
@@ -148,7 +155,9 @@ impl ReconciledTurn {
         match tokio::fs::remove_file(self.path()).await {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(SupervisorFault::launch(&format!("pending turn remove: {e}"))),
+            Err(e) => Err(SupervisorFault::launch(&format!(
+                "pending turn remove: {e}"
+            ))),
         }
     }
 }
@@ -267,8 +276,12 @@ mod tests {
             channel_key: "test:scope".to_owned(),
         };
 
-        let _turn1 = PendingTurn::create(&root, &scope, "unwritten message").await.unwrap();
-        let turn2 = PendingTurn::create(&root, &scope, "written message").await.unwrap();
+        let _turn1 = PendingTurn::create(&root, &scope, "unwritten message")
+            .await
+            .unwrap();
+        let turn2 = PendingTurn::create(&root, &scope, "written message")
+            .await
+            .unwrap();
         turn2.before_write().await.unwrap();
 
         let store = PendingStore::new(&root);

@@ -31,10 +31,19 @@ pub fn fall_back_to_system_webview<R: tauri::Runtime>(
     browser_id: &str,
     error: IpcError,
 ) -> Result<BrowserState, IpcError> {
-    if cfg!(target_os = "macos") && request.profile.as_ref().is_some_and(|profile| profile.is_named()) {
+    if cfg!(target_os = "macos")
+        && request
+            .profile
+            .as_ref()
+            .is_some_and(|profile| profile.is_named())
+    {
         return Err(error);
     }
-    tracing::warn!(browser_id, "Chromium engine failed, using the system webview: {}", error.message);
+    tracing::warn!(
+        browser_id,
+        "Chromium engine failed, using the system webview: {}",
+        error.message
+    );
     let state = match manager.get_state(browser_id) {
         Ok(state) => state,
         Err(_) => {
@@ -55,7 +64,9 @@ pub fn fall_back_to_system_webview<R: tauri::Runtime>(
 /// The fallback notice of a tab, once: the pane asks when it mounts, in case the event fired
 /// before it listened.
 #[tauri::command]
-pub async fn cmd_browser_engine_take_fallback(browser_id: String) -> Result<Option<EngineFallbackNotice>, IpcError> {
+pub async fn cmd_browser_engine_take_fallback(
+    browser_id: String,
+) -> Result<Option<EngineFallbackNotice>, IpcError> {
     Ok(engine_install::take_fallback(&browser_id))
 }
 
@@ -70,9 +81,13 @@ pub async fn cmd_browser_open_in_system_engine<R: tauri::Runtime>(
 ) -> Result<String, IpcError> {
     let state = manager.get_state(&browser_id)?;
     if state.engine != BrowserEngine::Chromium {
-        return Err(IpcError::new(IpcErrorCode::InvalidArgument, "the tab already uses the system engine"));
+        return Err(IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            "the tab already uses the system engine",
+        ));
     }
-    crate::browser::codec_fallback::set_site_engine(&app, &state.url, Some(BrowserEngine::System)).await?;
+    crate::browser::codec_fallback::set_site_engine(&app, &state.url, Some(BrowserEngine::System))
+        .await?;
     crate::ipc::browser::close_browser_session(&app, manager.inner(), &browser_id, None).await?;
     Ok(state.url)
 }
@@ -87,8 +102,8 @@ pub async fn cmd_browser_engine_rollback<R: tauri::Runtime>(
     let inactive = crate::ipc::browser::engine_inactive_reason(&app);
     crate::ipc::run_blocking(move || {
         let _guard = engine_install::InstallGuard::acquire().map_err(install_error)?;
-        let status =
-            engine_install::rollback(&data_dir, crate::ipc::browser::ENGINE_EXECUTABLE).map_err(install_error)?;
+        let status = engine_install::rollback(&data_dir, crate::ipc::browser::ENGINE_EXECUTABLE)
+            .map_err(install_error)?;
         Ok(engine_install::mark_inactive(status, inactive))
     })
     .await
@@ -102,10 +117,20 @@ mod tests {
     fn install_errors_carry_their_reason_in_details() {
         let error = install_error(InstallError::BadSignature);
         assert_eq!(error.code, IpcErrorCode::BrowserEngineInstallFailed);
-        assert_eq!(error.details, Some(serde_json::json!({ "reason": "badSignature" })));
-        let error = install_error(InstallError::DiskFull { detail: "no space".into() });
-        assert_eq!(error.details, Some(serde_json::json!({ "reason": "diskFull", "detail": "no space" })));
-        let error = install_error(InstallError::Unsupported { platform: "linux".into() });
+        assert_eq!(
+            error.details,
+            Some(serde_json::json!({ "reason": "badSignature" }))
+        );
+        let error = install_error(InstallError::DiskFull {
+            detail: "no space".into(),
+        });
+        assert_eq!(
+            error.details,
+            Some(serde_json::json!({ "reason": "diskFull", "detail": "no space" }))
+        );
+        let error = install_error(InstallError::Unsupported {
+            platform: "linux".into(),
+        });
         assert_eq!(error.code, IpcErrorCode::UnsupportedCapability);
     }
 
@@ -124,11 +149,15 @@ mod tests {
             visible: Some(false),
         };
         let failure = IpcError::new(IpcErrorCode::BrowserCreateFailed, "engine did not start");
-        let state = fall_back_to_system_webview(app.handle(), &manager, &request, "tab-fallback", failure)
-            .expect("fallback");
+        let state =
+            fall_back_to_system_webview(app.handle(), &manager, &request, "tab-fallback", failure)
+                .expect("fallback");
         assert_eq!(state.browser_id, "tab-fallback");
         assert_eq!(state.engine, BrowserEngine::System);
-        assert_eq!(manager.get_state("tab-fallback").map(|state| state.engine), Ok(BrowserEngine::System));
+        assert_eq!(
+            manager.get_state("tab-fallback").map(|state| state.engine),
+            Ok(BrowserEngine::System)
+        );
         assert_eq!(
             engine_install::take_fallback("tab-fallback").map(|notice| notice.message),
             Some("engine did not start".into())

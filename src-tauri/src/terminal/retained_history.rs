@@ -176,7 +176,11 @@ impl RetainedHistory {
         // The prelude re-establishes attributes and is never a query, so cleaning runs on the
         // body alone and cannot disturb it. Cleaning here - at the replay boundary - leaves the
         // stored records byte-exact for callers that address them by sequence.
-        let skip = if self.head_evicted { incomplete_utf8_head(&body) } else { 0 };
+        let skip = if self.head_evicted {
+            incomplete_utf8_head(&body)
+        } else {
+            0
+        };
         if skip > 0 {
             body.drain(..skip);
         }
@@ -188,22 +192,35 @@ impl RetainedHistory {
     }
 
     pub fn records_with_pending<'a>(&'a self, pending: &'a Pending) -> Vec<(u64, &'a [u8])> {
-        let mut records: Vec<_> = self.text.iter().chain(self.images.iter())
+        let mut records: Vec<_> = self
+            .text
+            .iter()
+            .chain(self.images.iter())
             .map(|record| (record.order, record.sequence, record.bytes.as_slice()))
             .collect();
         if pending.parts.is_empty() && !pending.bytes.is_empty() {
             let next_order = records.iter().map(|r| r.0).max().map_or(0, |m| m + 1);
-            records.push((next_order, pending.sequence.unwrap_or(0), &pending.bytes[..]));
+            records.push((
+                next_order,
+                pending.sequence.unwrap_or(0),
+                &pending.bytes[..],
+            ));
         } else {
             for (index, &(start, order, sequence)) in pending.parts.iter().enumerate() {
-                let end = pending.parts.get(index + 1).map_or(pending.bytes.len(), |part| part.0);
+                let end = pending
+                    .parts
+                    .get(index + 1)
+                    .map_or(pending.bytes.len(), |part| part.0);
                 if start < end {
                     records.push((order, sequence, &pending.bytes[start..end]));
                 }
             }
         }
         records.sort_by_key(|record| record.0);
-        records.into_iter().map(|(_, sequence, bytes)| (sequence, bytes)).collect()
+        records
+            .into_iter()
+            .map(|(_, sequence, bytes)| (sequence, bytes))
+            .collect()
     }
 
     pub fn push(&mut self, sequence: u64, bytes: &[u8]) {
@@ -350,12 +367,12 @@ impl RetainedHistory {
                 self.text_bytes += unit.bytes.len();
                 self.text_lines += lines;
                 let block_bytes = self.budget.text_block_bytes();
-                let coalesce = self
-                    .text
-                    .back()
-                    .is_some_and(|record| record.open && record.bytes.len() < block_bytes
+                let coalesce = self.text.back().is_some_and(|record| {
+                    record.open
+                        && record.bytes.len() < block_bytes
                         && record.sequence == unit.sequence
-                        && record.order + 1 == unit.order);
+                        && record.order + 1 == unit.order
+                });
                 if coalesce {
                     if let Some(record) = self.text.back_mut() {
                         record.bytes.extend_from_slice(&unit.bytes);
@@ -415,7 +432,11 @@ impl RetainedHistory {
                     // retain_unit appends all parts of a completed image group together.
                     // Only its consecutive front records can share this group: scanning
                     // every surviving image here makes steady-state eviction quadratic.
-                    while self.images.front().is_some_and(|part| part.image_group == group) {
+                    while self
+                        .images
+                        .front()
+                        .is_some_and(|part| part.image_group == group)
+                    {
                         let part = self.images.pop_front().expect("front image part exists");
                         self.image_bytes -= part.bytes.len();
                     }
@@ -473,7 +494,9 @@ pub fn query_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
                 while cursor < bytes.len() && !(0x40..=0x7e).contains(&bytes[cursor]) {
                     cursor += 1;
                 }
-                let Some(&final_byte) = bytes.get(cursor) else { break };
+                let Some(&final_byte) = bytes.get(cursor) else {
+                    break;
+                };
                 let region = &bytes[start..cursor];
                 // Each arm matches the query but not the reply, because replies are a
                 // program's own output and stripping them would corrupt the picture: a DSR
@@ -614,7 +637,9 @@ fn is_clipboard_osc(payload: &[u8]) -> bool {
 ///
 /// Returns 0 when the head starts on a character boundary, which is the usual case.
 pub fn incomplete_utf8_head(bytes: &[u8]) -> usize {
-    let Some(&first) = bytes.first() else { return 0 };
+    let Some(&first) = bytes.first() else {
+        return 0;
+    };
     if first & 0xc0 == 0x80 {
         // Orphaned continuation bytes: at most three, since a character is at most four bytes.
         return bytes
@@ -701,19 +726,28 @@ mod tests {
         retained.push(2, b"INTERLEAVED\r\n");
         retained.push(3, last);
         retained.push(4, second);
-        assert_eq!(retained.image_bytes(), first.len() + last.len() + second.len());
+        assert_eq!(
+            retained.image_bytes(),
+            first.len() + last.len() + second.len()
+        );
 
         // Exceeding the budget by one small command removes the entire first multipart
         // group, not merely its first part, and leaves both later groups in stream order.
         retained.push(5, third);
         assert_eq!(retained.image_bytes(), second.len() + third.len());
-        assert_eq!(retained.replay(), [b"INTERLEAVED\r\n".as_slice(), second, third].concat());
+        assert_eq!(
+            retained.replay(),
+            [b"INTERLEAVED\r\n".as_slice(), second, third].concat()
+        );
 
         // One push may evict several groups. The replacement image fits the budget alone.
         let replacement = kitty(retained.budget().image_bytes - kitty(0).len());
         retained.push(6, &replacement);
         assert_eq!(retained.image_bytes(), replacement.len());
-        assert_eq!(retained.replay(), [b"INTERLEAVED\r\n".as_slice(), &replacement].concat());
+        assert_eq!(
+            retained.replay(),
+            [b"INTERLEAVED\r\n".as_slice(), &replacement].concat()
+        );
     }
 
     #[test]
@@ -742,7 +776,10 @@ mod tests {
         original.push(5, later);
         assert_eq!(restored.image_bytes(), 2 * later.len());
         assert_eq!(restored.replay(), original.replay());
-        assert_eq!(restored.replay(), [b"BETWEEN".as_slice(), later, later].concat());
+        assert_eq!(
+            restored.replay(),
+            [b"BETWEEN".as_slice(), later, later].concat()
+        );
     }
 
     #[test]
@@ -756,11 +793,23 @@ mod tests {
         let last = b"\x1b_Gm=0;AP8A\x1b\\";
         retained.push(1, first);
         retained.push(2, middle);
-        assert_eq!(retained.replay(), [first.as_slice(), middle.as_slice()].concat());
+        assert_eq!(
+            retained.replay(),
+            [first.as_slice(), middle.as_slice()].concat()
+        );
         retained.push(3, last);
-        assert_eq!(retained.replay(), [first.as_slice(), middle.as_slice(), last.as_slice()].concat());
+        assert_eq!(
+            retained.replay(),
+            [first.as_slice(), middle.as_slice(), last.as_slice()].concat()
+        );
         retained.clear();
-        let stream = [b"BEFORE".as_slice(), first.as_slice(), middle.as_slice(), last.as_slice()].concat();
+        let stream = [
+            b"BEFORE".as_slice(),
+            first.as_slice(),
+            middle.as_slice(),
+            last.as_slice(),
+        ]
+        .concat();
         retained.push(1, &stream);
         assert_eq!(retained.replay(), stream);
     }
@@ -829,9 +878,7 @@ mod tests {
         for index in 0..8u64 {
             let marker = format!("INTERLEAVED-{index}");
             assert!(
-                bytes
-                    .windows(marker.len())
-                    .any(|w| w == marker.as_bytes()),
+                bytes.windows(marker.len()).any(|w| w == marker.as_bytes()),
                 "interleaved text {index} evicted with the image chain"
             );
         }
@@ -1055,15 +1102,28 @@ mod tests {
 
         // When: 100 one-character lines arrive, nowhere near the byte budget.
         for line in 0..100u32 {
-            retained.push(line as u64 + 1, format!("{}\r\n", (b'a' + (line % 26) as u8) as char).as_bytes());
+            retained.push(
+                line as u64 + 1,
+                format!("{}\r\n", (b'a' + (line % 26) as u8) as char).as_bytes(),
+            );
         }
 
         // Then: retention holds the newest lines only, and the byte budget never bound it.
         assert_eq!(retained.text_lines(), 10);
-        assert!(retained.text_bytes() < 100, "byte budget was never the binding constraint");
+        assert!(
+            retained.text_bytes() < 100,
+            "byte budget was never the binding constraint"
+        );
         let replayed = retained.replay();
-        assert!(replayed.ends_with(b"v\r\n"), "newest line must survive: {:?}", String::from_utf8_lossy(&replayed));
-        assert!(!replayed.starts_with(b"a\r\n"), "oldest line must be evicted");
+        assert!(
+            replayed.ends_with(b"v\r\n"),
+            "newest line must survive: {:?}",
+            String::from_utf8_lossy(&replayed)
+        );
+        assert!(
+            !replayed.starts_with(b"a\r\n"),
+            "oldest line must be evicted"
+        );
     }
 
     #[test]
@@ -1100,10 +1160,22 @@ mod tests {
 
         // Then: every query is gone, and the printed response stays.
         let replayed = retained.replay();
-        assert!(replayed.windows(4).any(|w| w == b"\x1b[6n"), "emulator cursor query stripped");
-        assert!(!replayed.windows(3).any(|w| w == b"\x1b[c"), "device attributes query replayed");
-        assert!(!replayed.windows(6).any(|w| w == b"\x1b]11;?"), "colour query replayed");
-        assert!(replayed.windows(6).any(|w| w == b"\x1b[1;1R"), "printed response was stripped");
+        assert!(
+            replayed.windows(4).any(|w| w == b"\x1b[6n"),
+            "emulator cursor query stripped"
+        );
+        assert!(
+            !replayed.windows(3).any(|w| w == b"\x1b[c"),
+            "device attributes query replayed"
+        );
+        assert!(
+            !replayed.windows(6).any(|w| w == b"\x1b]11;?"),
+            "colour query replayed"
+        );
+        assert!(
+            replayed.windows(6).any(|w| w == b"\x1b[1;1R"),
+            "printed response was stripped"
+        );
         assert!(replayed.windows(7).any(|w| w == b"visible"));
     }
 
@@ -1112,11 +1184,17 @@ mod tests {
         let bytes = b"\x82\xac\x1b[5n\x1b[6n\x1b[?6n";
         let delta = ReplayCleanup::for_request(Some(1), Some(2));
         assert_eq!(delta, ReplayCleanup::Delta);
-        assert_eq!(clean_replay_bytes(bytes, delta), (bytes.to_vec(), Vec::new()));
+        assert_eq!(
+            clean_replay_bytes(bytes, delta),
+            (bytes.to_vec(), Vec::new())
+        );
         let full = ReplayCleanup::for_request(None, Some(2));
         assert_eq!(full, ReplayCleanup::Full { head_evicted: true });
         assert_eq!(clean_replay_bytes(bytes, full).0, b"\x1b[6n\x1b[?6n");
-        assert_eq!(clean_replay_bytes(b"\xe2", ReplayCleanup::for_request(None, Some(1))).0, b"\xe2");
+        assert_eq!(
+            clean_replay_bytes(b"\xe2", ReplayCleanup::for_request(None, Some(1))).0,
+            b"\xe2"
+        );
     }
 
     #[test]
@@ -1190,7 +1268,12 @@ mod tests {
     #[test]
     fn full_replay_cleanup_reports_removed_clipboard_spans() {
         let bytes = b"a\x1b]52;c;SGVsbG8=\x07b\x1b[?5522hc";
-        let (cleaned, removed) = clean_replay_bytes(bytes, ReplayCleanup::Full { head_evicted: false });
+        let (cleaned, removed) = clean_replay_bytes(
+            bytes,
+            ReplayCleanup::Full {
+                head_evicted: false,
+            },
+        );
         assert_eq!(cleaned, b"abc");
         assert_eq!(removed, vec![(1, 16), (18, 8)]);
     }
@@ -1214,7 +1297,10 @@ mod tests {
         });
         retained.push(1, b"\xc3\xa9");
         retained.push(2, b"\xa9 tail\r\n");
-        assert!(retained.text_bytes() <= 8, "the eviction this test relies on did not happen");
+        assert!(
+            retained.text_bytes() <= 8,
+            "the eviction this test relies on did not happen"
+        );
 
         // Then: the replay opens on the surviving character, not on a replacement glyph.
         let replayed = retained.replay();
@@ -1223,20 +1309,40 @@ mod tests {
             "replay opens on an orphaned continuation byte: {:?}",
             replayed
         );
-        assert!(replayed.windows(6).any(|w| w == b" tail\r"), "body damaged: {:?}", replayed);
+        assert!(
+            replayed.windows(6).any(|w| w == b" tail\r"),
+            "body damaged: {:?}",
+            replayed
+        );
     }
 
     #[test]
     fn incomplete_utf8_head_only_skips_a_partial_character() {
         assert_eq!(incomplete_utf8_head(b"plain ascii"), 0);
-        assert_eq!(incomplete_utf8_head("é".as_bytes()), 0, "complete 2-byte char");
-        assert_eq!(incomplete_utf8_head("€".as_bytes()), 0, "complete 3-byte char");
-        assert_eq!(incomplete_utf8_head("😀".as_bytes()), 0, "complete 4-byte char");
+        assert_eq!(
+            incomplete_utf8_head("é".as_bytes()),
+            0,
+            "complete 2-byte char"
+        );
+        assert_eq!(
+            incomplete_utf8_head("€".as_bytes()),
+            0,
+            "complete 3-byte char"
+        );
+        assert_eq!(
+            incomplete_utf8_head("😀".as_bytes()),
+            0,
+            "complete 4-byte char"
+        );
         // Orphaned continuations, as left by a cut after the lead byte.
         assert_eq!(incomplete_utf8_head(&[0xa9, b'o', b'k']), 1);
         assert_eq!(incomplete_utf8_head(&[0x82, 0xac, b'o']), 2);
         // A lead byte whose continuations were cut off.
-        assert_eq!(incomplete_utf8_head(&[0xe2, 0x82]), 2, "truncated 3-byte sequence");
+        assert_eq!(
+            incomplete_utf8_head(&[0xe2, 0x82]),
+            2,
+            "truncated 3-byte sequence"
+        );
         assert_eq!(incomplete_utf8_head(&[0xf0]), 1, "lone 4-byte lead");
     }
 

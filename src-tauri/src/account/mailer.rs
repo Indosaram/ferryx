@@ -1,6 +1,6 @@
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
-use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MailerError {
@@ -102,7 +102,9 @@ impl FileMailer {
         }
         match std::env::var("FERRYX_MAIL_DIR") {
             Ok(val) if !val.trim().is_empty() => Ok(PathBuf::from(val.trim())),
-            _ => Err(MailerError::mail_failed("FERRYX_MAIL_DIR is not set or empty")),
+            _ => Err(MailerError::mail_failed(
+                "FERRYX_MAIL_DIR is not set or empty",
+            )),
         }
     }
 }
@@ -120,8 +122,9 @@ impl Mailer for FileMailer {
                     )));
                 }
             }
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| MailerError::mail_failed(format!("Failed to create mail directory: {e}")))?;
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                MailerError::mail_failed(format!("Failed to create mail directory: {e}"))
+            })?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -187,8 +190,9 @@ impl Mailer for FileMailer {
                     )));
                 }
             }
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| MailerError::mail_failed(format!("Failed to create mail directory: {e}")))?;
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                MailerError::mail_failed(format!("Failed to create mail directory: {e}"))
+            })?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -222,8 +226,9 @@ impl Mailer for FileMailer {
             options.mode(0o600);
         }
 
-        let json_bytes = serde_json::to_vec_pretty(message)
-            .map_err(|e| MailerError::mail_failed(format!("Failed to serialize billing message: {e}")))?;
+        let json_bytes = serde_json::to_vec_pretty(message).map_err(|e| {
+            MailerError::mail_failed(format!("Failed to serialize billing message: {e}"))
+        })?;
 
         use std::io::Write as _;
         let mut file = options
@@ -474,7 +479,8 @@ mod tests {
 
     #[test]
     fn file_mailer_writes_link() {
-        let temp_dir = std::env::temp_dir().join(format!("ferryx-test-mail-{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("ferryx-test-mail-{}", uuid::Uuid::new_v4()));
         let mailer = FileMailer::with_dir(&temp_dir);
 
         let test_url = "https://ferryx.dev/auth/magic?token=deadbeef12345678";
@@ -507,7 +513,8 @@ mod tests {
 
     #[test]
     fn file_mailer_writes_billing_notice() {
-        let temp_dir = std::env::temp_dir().join(format!("ferryx-test-mail-notice-{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("ferryx-test-mail-notice-{}", uuid::Uuid::new_v4()));
         let mailer = FileMailer::with_dir(&temp_dir);
 
         let msg = BillingMessage {
@@ -528,10 +535,17 @@ mod tests {
             .filter_map(|e| e.ok())
             .collect();
 
-        assert_eq!(entries.len(), 1, "Exactly one notice file should be created");
+        assert_eq!(
+            entries.len(),
+            1,
+            "Exactly one notice file should be created"
+        );
         let file_path = entries[0].path();
         let file_name = file_path.file_name().unwrap().to_string_lossy();
-        assert!(file_name.starts_with("billing-notice-grace_started-"), "File name must include notice type prefix");
+        assert!(
+            file_name.starts_with("billing-notice-grace_started-"),
+            "File name must include notice type prefix"
+        );
 
         let content = std::fs::read_to_string(&file_path).expect("read file");
         let parsed: serde_json::Value = serde_json::from_str(&content).expect("parse json");
@@ -557,7 +571,8 @@ mod tests {
     #[test]
     fn file_mailer_writes_link_env_dir() {
         let _guard = lock_mail_dir_env();
-        let temp_dir = std::env::temp_dir().join(format!("ferryx-test-mail-env-{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("ferryx-test-mail-env-{}", uuid::Uuid::new_v4()));
         std::env::set_var("FERRYX_MAIL_DIR", &temp_dir);
 
         let mailer = FileMailer::new();
@@ -588,7 +603,10 @@ mod tests {
         std::env::set_var("FERRYX_MAIL_DIR", &missing_parent);
 
         let mailer = FileMailer::new();
-        let res = mailer.send_magic_link("charlie@example.com", "https://ferryx.dev/auth/magic?token=fail");
+        let res = mailer.send_magic_link(
+            "charlie@example.com",
+            "https://ferryx.dev/auth/magic?token=fail",
+        );
         assert!(res.is_err(), "Must fail when parent directory is missing");
         let err = res.unwrap_err();
         assert_eq!(err.code(), "MAIL_FAILED", "Error code must be MAIL_FAILED");
@@ -622,8 +640,14 @@ mod tests {
             sessions_created: AtomicUsize::new(0),
         };
 
-        let result = service.request_login("dave@example.com", "https://ferryx.dev/auth/magic?token=xyz");
-        assert!(result.is_err(), "Service request_login should fail on failing mailer");
+        let result = service.request_login(
+            "dave@example.com",
+            "https://ferryx.dev/auth/magic?token=xyz",
+        );
+        assert!(
+            result.is_err(),
+            "Service request_login should fail on failing mailer"
+        );
         let err = result.unwrap_err();
         assert_eq!(err.code(), "MAIL_FAILED", "Error code must be MAIL_FAILED");
         assert_eq!(
@@ -656,14 +680,19 @@ mod tests {
 
     #[test]
     fn resend_approval_payload_is_not_sign_in_copy() {
-        let url = "https://relay.ferryx.dev/api/account/v1/device/approve?code=ABCD-EFGH&token=deadbeef";
-        let payload = resend_approval_payload("Ferryx <login@ferryx.dev>", "alice@example.com", url);
+        let url =
+            "https://relay.ferryx.dev/api/account/v1/device/approve?code=ABCD-EFGH&token=deadbeef";
+        let payload =
+            resend_approval_payload("Ferryx <login@ferryx.dev>", "alice@example.com", url);
 
         // Approving a machine never signs the browser in, so the copy must not promise a sign-in.
         assert_eq!(payload["subject"], "Approve this computer for Ferryx");
         let html = payload["html"].as_str().expect("html must be a string");
         assert!(html.contains(url), "html must embed the approval URL");
-        assert!(html.contains("Approve this computer"), "the button names the real action");
+        assert!(
+            html.contains("Approve this computer"),
+            "the button names the real action"
+        );
         assert!(
             html.contains("does not sign you in"),
             "the copy must say approving is not signing in"
@@ -676,7 +705,10 @@ mod tests {
 
     #[test]
     fn webhook_approval_payload_is_tagged_as_approval() {
-        let payload = webhook_approval_payload("bob@example.com", "https://relay.test/approve?code=ABCD-EFGH");
+        let payload = webhook_approval_payload(
+            "bob@example.com",
+            "https://relay.test/approve?code=ABCD-EFGH",
+        );
         assert_eq!(payload["kind"], "approval");
         assert_eq!(payload["to"], "bob@example.com");
     }
@@ -702,9 +734,15 @@ mod tests {
 
     #[test]
     fn webhook_payload_generation() {
-        let payload = webhook_payload("bob@example.com", "https://relay.ferryx.dev/auth/magic?token=xyz");
+        let payload = webhook_payload(
+            "bob@example.com",
+            "https://relay.ferryx.dev/auth/magic?token=xyz",
+        );
         assert_eq!(payload["to"], "bob@example.com");
-        assert_eq!(payload["url"], "https://relay.ferryx.dev/auth/magic?token=xyz");
+        assert_eq!(
+            payload["url"],
+            "https://relay.ferryx.dev/auth/magic?token=xyz"
+        );
     }
 
     #[test]
@@ -751,7 +789,9 @@ mod tests {
             }
         }
         let _restore = RestoreProviderEnv(
-            KEYS.iter().map(|&key| (key, std::env::var_os(key))).collect(),
+            KEYS.iter()
+                .map(|&key| (key, std::env::var_os(key)))
+                .collect(),
         );
         for key in KEYS {
             std::env::remove_var(key);

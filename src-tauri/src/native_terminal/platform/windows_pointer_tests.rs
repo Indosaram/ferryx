@@ -84,7 +84,10 @@ fn user_object_name(object: Hwnd) -> String {
     if ok == 0 {
         return format!("<error:{}>", std::io::Error::last_os_error());
     }
-    let length = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
+    let length = name
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(name.len());
     String::from_utf16_lossy(&name[..length])
 }
 
@@ -95,9 +98,8 @@ fn pointer_window_diagnostic(label: &str, hwnd: Hwnd) -> String {
     let mut process_id = 0;
     let thread_id = unsafe { GetWindowThreadProcessId(hwnd, &mut process_id) };
     let mut class_name = [0u16; 256];
-    let class_length = unsafe {
-        GetClassNameW(hwnd, class_name.as_mut_ptr(), class_name.len() as i32)
-    };
+    let class_length =
+        unsafe { GetClassNameW(hwnd, class_name.as_mut_ptr(), class_name.len() as i32) };
     let class_name = if class_length > 0 {
         String::from_utf16_lossy(&class_name[..class_length as usize])
     } else {
@@ -267,9 +269,10 @@ impl InputWindow {
         while std::time::Instant::now() < deadline {
             let mut msg = Msg::default();
             let mut drained = 0;
-            while drained < 64 && std::time::Instant::now() < deadline && unsafe {
-                PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE)
-            } != 0 {
+            while drained < 64
+                && std::time::Instant::now() < deadline
+                && unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0
+            {
                 drained += 1;
                 unsafe {
                     TranslateMessage(&msg);
@@ -373,8 +376,7 @@ fn presented_terminal_yields_cross_thread_pointer_hit_testing_to_input() {
     );
     let (_, actual_target) = window.pointer_target_from_other_thread();
     assert_eq!(
-        actual_target,
-        window.input as isize,
+        actual_target, window.input as isize,
         "the visible renderer must not become the pointer target above WebView2",
     );
 }

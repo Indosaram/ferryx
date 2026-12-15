@@ -238,9 +238,7 @@ impl RdTelemetry {
             host_encode_us: receiver.as_ref().and_then(|r| r.host_encode_us),
             network_us: receiver.as_ref().and_then(|r| r.network_us),
             capture_to_present_us: receiver.as_ref().and_then(|r| r.capture_to_present_us),
-            input_to_draw_submit_us: receiver
-                .as_ref()
-                .and_then(|r| r.input_to_draw_submit_us),
+            input_to_draw_submit_us: receiver.as_ref().and_then(|r| r.input_to_draw_submit_us),
             audio_video_source_offset_us: receiver
                 .as_ref()
                 .and_then(|r| r.audio_video_source_offset_us),
@@ -436,7 +434,10 @@ mod tests {
         assert_eq!(merged.host_encode_us, Some(stats_of(1, 2, 3, 4)));
         assert_eq!(merged.network_us, Some(stats_of(5, 6, 7, 8)));
         assert_eq!(merged.capture_to_present_us, Some(stats_of(9, 10, 11, 12)));
-        assert_eq!(merged.input_to_draw_submit_us, Some(stats_of(13, 14, 15, 16)));
+        assert_eq!(
+            merged.input_to_draw_submit_us,
+            Some(stats_of(13, 14, 15, 16))
+        );
         assert_eq!(merged.audio_video_source_offset_us, Some(-1_500));
 
         let absent = telemetry.snapshot(None, start);

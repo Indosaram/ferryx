@@ -71,7 +71,8 @@ pub(crate) fn maybe_emit_otp_for_email(ctx: &AppCtx, account_id: &str, email_id:
         Ok(fetched)
     });
 
-    let Ok(Some((subject, snippet, body_text, body_html, date_str, from_address, from_name))) = row else {
+    let Ok(Some((subject, snippet, body_text, body_html, date_str, from_address, from_name))) = row
+    else {
         return;
     };
 
@@ -86,7 +87,10 @@ pub(crate) fn maybe_emit_otp_for_email(ctx: &AppCtx, account_id: &str, email_id:
         .unwrap_or(now)
         .min(now);
 
-    let effective_text = body_text.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&snippet);
+    let effective_text = body_text
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&snippet);
     let msg = OtpMessage {
         sender_email: Some(&from_address),
         recipient_email: None,
@@ -223,9 +227,9 @@ pub extern "C" fn MahoMailExtractOtp(
 
                 sql.push_str(" ORDER BY julianday(date) DESC LIMIT 20");
 
-                let mut stmt = conn
-                    .prepare(&sql)
-                    .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
+                let mut stmt = conn.prepare(&sql).map_err(|e| {
+                    MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e))
+                })?;
 
                 let rows = stmt
                     .query_map(rusqlite::params_from_iter(params), |row| {
@@ -244,11 +248,15 @@ pub extern "C" fn MahoMailExtractOtp(
                             from_address,
                         ))
                     })
-                    .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
+                    .map_err(|e| {
+                        MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e))
+                    })?;
 
                 let mut best_candidate = None;
 
-                for (subject, snippet, body_text, body_html, date_str, from_address) in rows.flatten() {
+                for (subject, snippet, body_text, body_html, date_str, from_address) in
+                    rows.flatten()
+                {
                     // A future Date header is clamped to now, so it cannot look fresher
                     // than mail that really just arrived.
                     let parsed_date = DateTime::parse_from_rfc3339(&date_str)

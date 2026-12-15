@@ -379,7 +379,10 @@ async fn call_tool(
                             .and_then(Value::as_str)
                             .unwrap_or("any")
                             .to_owned(),
-                        instance: args.get("instance").and_then(Value::as_str).map(str::to_owned),
+                        instance: args
+                            .get("instance")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                         after_revision: args
                             .get("revision")
                             .and_then(Value::as_str)
@@ -472,9 +475,10 @@ async fn call_tool(
             let key = required(args, "key")?;
             // A supervisor lane, or an adopted one, is paused through the supervisor.
             refuse_supervisor_owned(context, &key, "pause it through the supervisor").await?;
-            let changed = crate::lanes::pause::pause(&context.pool, &context.runtime, &key, "session:lead")
-                .await
-                .map_err(|error| error.to_string())?;
+            let changed =
+                crate::lanes::pause::pause(&context.pool, &context.runtime, &key, "session:lead")
+                    .await
+                    .map_err(|error| error.to_string())?;
             Ok(json!({"key": key, "paused": true, "changed": changed}))
         }
         "lane.resume" => {
@@ -492,7 +496,8 @@ async fn call_tool(
             let key = required(args, "key")?;
             // A supervisor lane's status, and an adopted lane's worktree (where its supervisor
             // worker may run), change only through the supervisor.
-            refuse_supervisor_owned(context, &key, "change its state through the supervisor").await?;
+            refuse_supervisor_owned(context, &key, "change its state through the supervisor")
+                .await?;
             let to = required(args, "status")?;
             let status: LaneStatus = to
                 .parse()
@@ -583,7 +588,8 @@ async fn call_tool(
             let key = required(args, "key")?;
             // A supervisor goal's requirements, mode and budget change only through the
             // supervisor, which bumps the goal revision.
-            refuse_supervisor_owned(context, &key, "change its goal through the supervisor").await?;
+            refuse_supervisor_owned(context, &key, "change its goal through the supervisor")
+                .await?;
             let requirements: Vec<crate::goals::contract::RequirementSpec> =
                 serde_json::from_value(args.get("requirements").cloned().unwrap_or(Value::Null))
                     .map_err(|error| format!("requirements: {error}"))?;
@@ -723,28 +729,47 @@ async fn call_tool(
             let key = session.storage_key();
             let topic = required(args, "topic")?;
             let state = required(args, "state")?;
-            if [&topic, &state, &text].iter().any(|value| value.trim().is_empty()) {
+            if [&topic, &state, &text]
+                .iter()
+                .any(|value| value.trim().is_empty())
+            {
                 return Err("report topic, state and text must not be empty".into());
             }
             let report = crate::control::ReportRequest {
-                source: "mcp_reply".into(), topic,
+                source: "mcp_reply".into(),
+                topic,
                 salience: crate::report_gate::Salience::Result,
                 state,
-                body: text.clone(), quote: None, sender: None, origin: None,
-                thread: None, blocks: None, blocked_reason: None, incident: None,
+                body: text.clone(),
+                quote: None,
+                sender: None,
+                origin: None,
+                thread: None,
+                blocks: None,
+                blocked_reason: None,
+                incident: None,
             };
             let admitted = crate::control::report_reply(&context.pool, &key, &report).await;
             if admitted["status"] != "ok" {
-                return Err(admitted["error"].as_str().unwrap_or("report admission failed").to_owned());
+                return Err(admitted["error"]
+                    .as_str()
+                    .unwrap_or("report admission failed")
+                    .to_owned());
             }
             if let Some(id) = admitted["outbox_id"].as_i64() {
-                if let Some(posted) = crate::chat::reply::deliver_stored_posted(&context.pool, id, &key, &text)
-                    .await.map_err(|error| error.to_string())? {
+                if let Some(posted) =
+                    crate::chat::reply::deliver_stored_posted(&context.pool, id, &key, &text)
+                        .await
+                        .map_err(|error| error.to_string())?
+                {
                     crate::report_feedback::posted_from_outbox(&context.pool, id, &posted)
-                        .await.map_err(|error| error.to_string())?;
+                        .await
+                        .map_err(|error| error.to_string())?;
                 }
             }
-            Ok(json!({"id": admitted["outbox_id"], "decision": admitted["decision"], "sessionKey": key}))
+            Ok(
+                json!({"id": admitted["outbox_id"], "decision": admitted["decision"], "sessionKey": key}),
+            )
         }
         other => Err(format!("unknown tool {other}")),
     }
@@ -755,15 +780,20 @@ async fn call_tool(
 async fn lane_report(context: &McpContext, args: &Value) -> std::result::Result<Value, String> {
     use crate::lanes::evidence::{self, GitRemote, Receipt, ReportInput, ReportKind, Reporter};
     let key = required(args, "key")?;
-    let kind = ReportKind::parse(&required(args, "kind")?)
-        .ok_or_else(|| "INVALID_REQUEST: kind must be progress|stuck|waiting|stopped|finished".to_owned())?;
+    let kind = ReportKind::parse(&required(args, "kind")?).ok_or_else(|| {
+        "INVALID_REQUEST: kind must be progress|stuck|waiting|stopped|finished".to_owned()
+    })?;
     let text = required(args, "text")?;
     let strings = |field: &str| -> std::result::Result<Vec<String>, String> {
         match args.get(field) {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::Array(items)) => items
                 .iter()
-                .map(|item| item.as_str().map(str::to_owned).ok_or_else(|| format!("INVALID_REQUEST: {field} must be strings")))
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("INVALID_REQUEST: {field} must be strings"))
+                })
                 .collect(),
             Some(_) => Err(format!("INVALID_REQUEST: {field} must be an array")),
         }
@@ -779,8 +809,17 @@ async fn lane_report(context: &McpContext, args: &Value) -> std::result::Result<
         Some(_) => return Err("INVALID_REQUEST: receipts must be an array".into()),
     };
     let session_id = std::env::var("FERRYX_SESSION_ID").unwrap_or_default();
-    let reporter = Reporter { host_id: crate::agent_control::LOCAL_HOST_ID.to_owned(), session_id };
-    let input = ReportInput { lane_key: &key, kind, text: &text, files: &files, receipts: &receipts };
+    let reporter = Reporter {
+        host_id: crate::agent_control::LOCAL_HOST_ID.to_owned(),
+        session_id,
+    };
+    let input = ReportInput {
+        lane_key: &key,
+        kind,
+        text: &text,
+        files: &files,
+        receipts: &receipts,
+    };
     let now = chrono::Utc::now().timestamp_millis();
     let outcome = evidence::report(&context.pool, &reporter, &GitRemote, &input, now)
         .await
@@ -794,11 +833,15 @@ async fn lane_ask(context: &McpContext, args: &Value) -> std::result::Result<Val
     let key = required(args, "key")?;
     let question = required(args, "question")?;
     let session_id = std::env::var("FERRYX_SESSION_ID").unwrap_or_default();
-    let reporter = Reporter { host_id: crate::agent_control::LOCAL_HOST_ID.to_owned(), session_id };
+    let reporter = Reporter {
+        host_id: crate::agent_control::LOCAL_HOST_ID.to_owned(),
+        session_id,
+    };
     let now = chrono::Utc::now().timestamp_millis();
-    let outcome = crate::lanes::ask::ask(&context.pool, &reporter, &GitRemote, &key, &question, now)
-        .await
-        .map_err(|error| error.to_string())?;
+    let outcome =
+        crate::lanes::ask::ask(&context.pool, &reporter, &GitRemote, &key, &question, now)
+            .await
+            .map_err(|error| error.to_string())?;
     Ok(json!({"key": key, "asked": true, "run": outcome.run}))
 }
 
@@ -894,9 +937,14 @@ mod tests {
             .await
             .unwrap();
         set_pane(&pool, "ledger", "pane-1").await.unwrap();
-        crate::lanes::pause::pause(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "ledger", "desktop")
-            .await
-            .unwrap();
+        crate::lanes::pause::pause(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            "ledger",
+            "desktop",
+        )
+        .await
+        .unwrap();
         let context = McpContext {
             runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
@@ -957,13 +1005,27 @@ mod tests {
             "arguments":{"key":"ledger"}}});
         let refused = dispatch(&context, &drive).await;
         assert!(
-            refused.to_string().contains(crate::lanes::runner::LEGACY_LANE_HISTORICAL),
+            refused
+                .to_string()
+                .contains(crate::lanes::runner::LEGACY_LANE_HISTORICAL),
             "{refused}"
         );
-        assert!(control.ops.lock().unwrap().is_empty(), "nothing reached a pane");
-        assert!(launcher.launched.lock().unwrap().is_empty(), "nothing was launched");
-        assert!(launcher.lanes.lock().unwrap().is_empty(), "no lane was launched");
-        assert_eq!(status_of(&pool, "ledger").await.unwrap(), Some(LaneStatus::Queued));
+        assert!(
+            control.ops.lock().unwrap().is_empty(),
+            "nothing reached a pane"
+        );
+        assert!(
+            launcher.launched.lock().unwrap().is_empty(),
+            "nothing was launched"
+        );
+        assert!(
+            launcher.lanes.lock().unwrap().is_empty(),
+            "no lane was launched"
+        );
+        assert_eq!(
+            status_of(&pool, "ledger").await.unwrap(),
+            Some(LaneStatus::Queued)
+        );
     }
 
     #[tokio::test]
@@ -979,7 +1041,10 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
         };
-        let standby = Some(crate::holder::standby_failure(Some("mach-b"), Some("Laptop B")));
+        let standby = Some(crate::holder::standby_failure(
+            Some("mach-b"),
+            Some("Laptop B"),
+        ));
         let call = |name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name": name, "arguments": arguments}});
         crate::holder::scope_standby(standby, async {
             let chat = json!({"requestId": "mcp-chat", "action": "message", "payload": {"text": "status?"}});
@@ -1004,7 +1069,9 @@ mod tests {
             control: Arc::new(RecordingControl::default()),
             launcher: Arc::new(FixedLauncher::new("pane")),
             pool: crate::storage::memory().await.unwrap(),
-            meta_session_id: "meta".into(), tracker_token: "t".into(), owner_route: None,
+            meta_session_id: "meta".into(),
+            tracker_token: "t".into(),
+            owner_route: None,
         };
         let args = json!({"channelId":"C1", "text":"요청한 문서가 승인됐습니다.",
             "topic":"document:alpha", "state":"approved"});
@@ -1014,8 +1081,12 @@ mod tests {
         let first = call_tool(&context, "chat.reply", &args).await.unwrap();
         assert_eq!(first["decision"], "sent");
         let id = first["id"].as_i64().unwrap();
-        let part_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM report_delivery_parts WHERE outbox_id = ?")
-            .bind(id).fetch_one(&context.pool).await.unwrap();
+        let part_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM report_delivery_parts WHERE outbox_id = ?")
+                .bind(id)
+                .fetch_one(&context.pool)
+                .await
+                .unwrap();
         assert_eq!(part_count, 1);
         let duplicate = call_tool(&context, "chat.reply", &args).await.unwrap();
         assert_eq!(duplicate["decision"], "duplicate");
@@ -1023,10 +1094,21 @@ mod tests {
         let mut internal = args.clone();
         internal["text"] = json!("[ERROR] private transport trace");
         internal["state"] = json!("trace");
-        assert_eq!(call_tool(&context, "chat.reply", &internal).await.unwrap()["decision"], "internal");
-        let scope = crate::report_rules::scope_from_alert("mcp_reply", None, None, Some("document:alpha"));
-        crate::report_rules::record(&context.pool, &scope, crate::report_rules::Effect::Mute, "stop", None)
-            .await.unwrap();
+        assert_eq!(
+            call_tool(&context, "chat.reply", &internal).await.unwrap()["decision"],
+            "internal"
+        );
+        let scope =
+            crate::report_rules::scope_from_alert("mcp_reply", None, None, Some("document:alpha"));
+        crate::report_rules::record(
+            &context.pool,
+            &scope,
+            crate::report_rules::Effect::Mute,
+            "stop",
+            None,
+        )
+        .await
+        .unwrap();
         let mut changed = args;
         changed["state"] = json!("published");
         changed["text"] = json!("문서가 게시됐습니다.");
@@ -1034,7 +1116,9 @@ mod tests {
         assert_eq!(muted["decision"], "muted");
         assert!(muted["id"].is_null());
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
-            .fetch_one(&context.pool).await.unwrap();
+            .fetch_one(&context.pool)
+            .await
+            .unwrap();
         assert_eq!(count, 1);
     }
 
@@ -1118,7 +1202,10 @@ mod tests {
             );
         }
         // The legacy goal loop that sent approved proposals is gone, and so is its approval.
-        assert!(!names.iter().any(|known| known == "lane_goal_approve"), "{names:?}");
+        assert!(
+            !names.iter().any(|known| known == "lane_goal_approve"),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -1136,7 +1223,11 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert_eq!(required, ["sessionId"], "every other argument stays optional");
+        assert_eq!(
+            required,
+            ["sessionId"],
+            "every other argument stays optional"
+        );
     }
 
     #[tokio::test]
@@ -1157,8 +1248,10 @@ mod tests {
         };
         let resumed = dispatch(
             &context,
-            &wait(json!({"sessionId": "pane-1", "until": "idle", "instance": "epoch-1",
-                "after": 7, "revision": "rev-2", "timeoutMs": 1500})),
+            &wait(
+                json!({"sessionId": "pane-1", "until": "idle", "instance": "epoch-1",
+                "after": 7, "revision": "rev-2", "timeoutMs": 1500}),
+            ),
         )
         .await;
         assert!(resumed.get("error").is_none(), "{resumed}");
@@ -1466,7 +1559,10 @@ mod tests {
         // Its pause is the supervisor's too.
         for tool in ["lane.pause", "lane.resume"] {
             let refused = dispatch(&context, &call(tool, json!({"key": lane_key}))).await;
-            assert!(refused.to_string().contains("SUPERVISOR_OWNED"), "{tool}: {refused}");
+            assert!(
+                refused.to_string().contains("SUPERVISOR_OWNED"),
+                "{tool}: {refused}"
+            );
         }
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM lane_pauses")
@@ -1516,7 +1612,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(injected.to_string().contains("INVALID_REQUEST"), "{injected}");
+        assert!(
+            injected.to_string().contains("INVALID_REQUEST"),
+            "{injected}"
+        );
         let chat = dispatch(
             &context,
             &call(

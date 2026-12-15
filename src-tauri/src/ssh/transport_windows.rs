@@ -358,8 +358,7 @@ impl TransportOwner {
         let mut inherited: Vec<OwnedHandle> = Vec::new();
         let (stdin_child, stdin_parent) =
             prepare_stdio(&spec.stdin, STD_INPUT_HANDLE, &mut inherited)?;
-        let (stdout_child, stdout_parent) =
-            prepare_stdout(&spec.stdout, &mut inherited)?;
+        let (stdout_child, stdout_parent) = prepare_stdout(&spec.stdout, &mut inherited)?;
         let (stderr_child, stderr_parent) =
             prepare_stdio(&spec.stderr, STD_ERROR_HANDLE, &mut inherited)?;
 
@@ -583,9 +582,7 @@ impl TransportChild {
         self.stdin.take()
     }
 
-    pub(super) fn take_stdout(
-        &mut self,
-    ) -> Option<TransportStdout> {
+    pub(super) fn take_stdout(&mut self) -> Option<TransportStdout> {
         self.stdout.take()
     }
 
@@ -732,7 +729,8 @@ fn prepare_stdout(
 ) -> io::Result<(HANDLE, Option<TransportStdout>)> {
     match stdio {
         ChildStdio::Piped => {
-            static PIPE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            static PIPE_COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
             let counter = PIPE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let pipe_name = format!(
                 r"\\.\pipe\ferryx-bridge-stdout-{}-{}",

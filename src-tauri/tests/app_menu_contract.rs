@@ -42,7 +42,10 @@ fn app_menu_never_claims_an_accelerator_without_a_frontend_listener() {
             LIB_SOURCE.contains(event) && FRONTEND_BRIDGE.contains(event),
             "{event} must be forwarded to its frontend listener"
         );
-        assert!(APP_SOURCE.contains(&format!("void {handler}(")), "{event} must have an active App handler");
+        assert!(
+            APP_SOURCE.contains(&format!("void {handler}(")),
+            "{event} must have an active App handler"
+        );
     }
     for event in LIVE_MENU_EVENTS {
         assert!(

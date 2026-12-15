@@ -51,8 +51,9 @@ pub fn install_git_shims(dir: &Path, bypass_log: &Path) -> std::io::Result<usize
 pub async fn stage_git_shims(data_dir: PathBuf, runtime_dir: PathBuf) -> Result<PathBuf, IpcError> {
     crate::ipc::run_blocking(move || {
         let dir = git_shims_dir(&data_dir);
-        install_git_shims(&dir, &bypass_log_path(&runtime_dir))
-            .map_err(|error| IpcError::internal(format!("cannot stage the git shim: {}", error.kind())))?;
+        install_git_shims(&dir, &bypass_log_path(&runtime_dir)).map_err(|error| {
+            IpcError::internal(format!("cannot stage the git shim: {}", error.kind()))
+        })?;
         Ok(dir)
     })
     .await
@@ -66,7 +67,9 @@ fn same_dir(left: &Path, right: &Path) -> bool {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else { return false };
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -115,7 +118,11 @@ pub enum ShimPathStatus {
 
 fn looks_absolute(line: &str, windows: bool) -> bool {
     if windows {
-        line.starts_with("\\\\") || line.as_bytes().get(1..3).is_some_and(|s| s == b":\\" || s == b":/")
+        line.starts_with("\\\\")
+            || line
+                .as_bytes()
+                .get(1..3)
+                .is_some_and(|s| s == b":\\" || s == b":/")
     } else {
         line.starts_with('/')
     }
@@ -123,7 +130,9 @@ fn looks_absolute(line: &str, windows: bool) -> bool {
 
 fn normalized_dir(path: &str, windows: bool) -> String {
     if windows {
-        path.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+        path.replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
     } else {
         path.trim_end_matches('/').to_string()
     }
@@ -133,23 +142,49 @@ fn normalized_dir(path: &str, windows: bool) -> String {
 /// absolute line is the `command -v git` answer; `where git` lists matches in order, so the first
 /// absolute line wins on Windows.
 pub fn classify_login_shell_git(output: &str, shim_dir: &Path, windows: bool) -> ShimPathStatus {
-    let mut lines = output.lines().map(str::trim).filter(|line| looks_absolute(line, windows));
+    let mut lines = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| looks_absolute(line, windows));
     let found = if windows { lines.next() } else { lines.last() };
-    let Some(line) = found else { return ShimPathStatus::NotFound };
-    let separator = if windows { &['\\', '/'][..] } else { &['/'][..] };
-    let parent = line.rsplit_once(separator).map(|(parent, _)| parent).unwrap_or("");
+    let Some(line) = found else {
+        return ShimPathStatus::NotFound;
+    };
+    let separator = if windows {
+        &['\\', '/'][..]
+    } else {
+        &['/'][..]
+    };
+    let parent = line
+        .rsplit_once(separator)
+        .map(|(parent, _)| parent)
+        .unwrap_or("");
     let shim = shim_dir.to_string_lossy();
     if normalized_dir(parent, windows) == normalized_dir(&shim, windows) {
-        return ShimPathStatus::InOrder { path: PathBuf::from(line) };
+        return ShimPathStatus::InOrder {
+            path: PathBuf::from(line),
+        };
     }
-    let shim_name = if windows { git_shim_stage::WINDOWS_CMD_SHIM_NAME } else { git_shim_stage::POSIX_SHIM_NAME };
-    ShimPathStatus::Reordered { expected: shim_dir.join(shim_name), actual: PathBuf::from(line) }
+    let shim_name = if windows {
+        git_shim_stage::WINDOWS_CMD_SHIM_NAME
+    } else {
+        git_shim_stage::POSIX_SHIM_NAME
+    };
+    ShimPathStatus::Reordered {
+        expected: shim_dir.join(shim_name),
+        actual: PathBuf::from(line),
+    }
 }
 
 /// Asks `shell` (as a login shell, `-lc 'command -v git'`) or, on Windows, `where git` which `git`
 /// a pane with environment `env` runs. Only reads: the profiles the login shell sources are never
 /// written. Blocking, bounded by `timeout`.
-pub fn probe_login_shell_git(shell: &Path, env: &[(String, String)], shim_dir: &Path, timeout: Duration) -> ShimPathStatus {
+pub fn probe_login_shell_git(
+    shell: &Path,
+    env: &[(String, String)],
+    shim_dir: &Path,
+    timeout: Duration,
+) -> ShimPathStatus {
     let mut command = if cfg!(windows) {
         let mut command = crate::util::no_window_command("where.exe");
         command.arg("git");
@@ -166,12 +201,16 @@ pub fn probe_login_shell_git(shell: &Path, env: &[(String, String)], shim_dir: &
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let Ok(mut child) = command.spawn() else {
-        return ShimPathStatus::Unavailable { reason: ProbeFailure::Spawn };
+        return ShimPathStatus::Unavailable {
+            reason: ProbeFailure::Spawn,
+        };
     };
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return ShimPathStatus::Unavailable { reason: ProbeFailure::Spawn };
+        return ShimPathStatus::Unavailable {
+            reason: ProbeFailure::Spawn,
+        };
     };
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -184,8 +223,12 @@ pub fn probe_login_shell_git(shell: &Path, env: &[(String, String)], shim_dir: &
     let _ = child.kill();
     let _ = child.wait();
     match answer {
-        Ok(output) => classify_login_shell_git(&String::from_utf8_lossy(&output), shim_dir, cfg!(windows)),
-        Err(_) => ShimPathStatus::Unavailable { reason: ProbeFailure::TimedOut },
+        Ok(output) => {
+            classify_login_shell_git(&String::from_utf8_lossy(&output), shim_dir, cfg!(windows))
+        }
+        Err(_) => ShimPathStatus::Unavailable {
+            reason: ProbeFailure::TimedOut,
+        },
     }
 }
 
@@ -197,18 +240,30 @@ pub async fn check_login_shell_path_order(
     inputs: PaneEnvInputs,
 ) -> ShimPathStatus {
     let Some(shim_dir) = inputs.git_shim_dir.clone() else {
-        return ShimPathStatus::Unavailable { reason: ProbeFailure::NotConfigured };
+        return ShimPathStatus::Unavailable {
+            reason: ProbeFailure::NotConfigured,
+        };
     };
     let env = compose_pane_env(&inherited, &inputs, cfg!(windows)).env;
-    crate::ipc::run_blocking(move || Ok(probe_login_shell_git(&shell, &env, &shim_dir, PATH_CHECK_TIMEOUT)))
-        .await
-        .unwrap_or(ShimPathStatus::Unavailable { reason: ProbeFailure::Spawn })
+    crate::ipc::run_blocking(move || {
+        Ok(probe_login_shell_git(
+            &shell,
+            &env,
+            &shim_dir,
+            PATH_CHECK_TIMEOUT,
+        ))
+    })
+    .await
+    .unwrap_or(ShimPathStatus::Unavailable {
+        reason: ProbeFailure::Spawn,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::git_shim_stage::{
-        is_ferryx_shim, render_windows_cmd_shim, render_windows_ps1_shim, stage_git_shims as stage_for, SCRIPT_MARKER,
+        is_ferryx_shim, render_windows_cmd_shim, render_windows_ps1_shim,
+        stage_git_shims as stage_for, SCRIPT_MARKER,
     };
     use super::*;
 
@@ -221,7 +276,10 @@ mod tests {
         assert_eq!(install_git_shims(&shims, &log).unwrap(), files);
         assert_eq!(install_git_shims(&shims, &log).unwrap(), 0);
         // A shim rendered for another runtime directory is ours and is refreshed.
-        assert_eq!(install_git_shims(&shims, &root.path().join("other.log")).unwrap(), files);
+        assert_eq!(
+            install_git_shims(&shims, &root.path().join("other.log")).unwrap(),
+            files
+        );
 
         let foreign = git_shims_dir(&root.path().join("foreign"));
         std::fs::create_dir_all(&foreign).unwrap();
@@ -229,20 +287,35 @@ mod tests {
             std::fs::write(foreign.join(name), "#!/bin/sh\nexec /usr/bin/git \"$@\"\n").unwrap();
         }
         assert_eq!(stage_for(&foreign, "", false).unwrap(), 0);
-        assert_eq!(stage_for(&foreign, "", true).unwrap(), 1, "only git.ps1 is new");
+        assert_eq!(
+            stage_for(&foreign, "", true).unwrap(),
+            1,
+            "only git.ps1 is new"
+        );
         for name in ["git", "git.cmd"] {
-            assert_eq!(std::fs::read_to_string(foreign.join(name)).unwrap(), "#!/bin/sh\nexec /usr/bin/git \"$@\"\n");
+            assert_eq!(
+                std::fs::read_to_string(foreign.join(name)).unwrap(),
+                "#!/bin/sh\nexec /usr/bin/git \"$@\"\n"
+            );
         }
-        assert!(is_ferryx_shim(&std::fs::read_to_string(foreign.join("git.ps1")).unwrap()));
+        assert!(is_ferryx_shim(
+            &std::fs::read_to_string(foreign.join("git.ps1")).unwrap()
+        ));
         let leftovers = std::fs::read_dir(&foreign).unwrap().filter(|entry| {
-            entry.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp")
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
         });
         assert_eq!(leftovers.count(), 0);
     }
 
     #[test]
     fn windows_shims_carry_the_same_contract() {
-        let cmd = render_windows_cmd_shim(r"C:\Users\dev\AppData\Local\Ferryx\git-guard-bypass.log");
+        let cmd =
+            render_windows_cmd_shim(r"C:\Users\dev\AppData\Local\Ferryx\git-guard-bypass.log");
         for needle in [
             "setlocal EnableExtensions DisableDelayedExpansion\r\n",
             "if %FERRYX_GIT_SHIM_DEPTH% GTR 8 (\r\n",
@@ -257,9 +330,14 @@ mod tests {
         ] {
             assert!(cmd.contains(needle), "git.cmd lacks {needle:?}");
         }
-        assert_eq!(cmd.matches('(').count(), cmd.matches(')').count(), "unbalanced cmd blocks");
+        assert_eq!(
+            cmd.matches('(').count(),
+            cmd.matches(')').count(),
+            "unbalanced cmd blocks"
+        );
 
-        let ps1 = render_windows_ps1_shim(r"C:\Users\dev\AppData\Local\Ferryx\git-guard-bypass.log");
+        let ps1 =
+            render_windows_ps1_shim(r"C:\Users\dev\AppData\Local\Ferryx\git-guard-bypass.log");
         assert!(ps1.starts_with(SCRIPT_MARKER));
         for needle in [
             "'ferryx git shim: recursion depth limit (8) exceeded'",
@@ -276,9 +354,20 @@ mod tests {
         ] {
             assert!(ps1.contains(needle), "git.ps1 lacks {needle:?}");
         }
-        assert_eq!(ps1.matches('{').count(), ps1.matches('}').count(), "unbalanced ps1 braces");
+        assert_eq!(
+            ps1.matches('{').count(),
+            ps1.matches('}').count(),
+            "unbalanced ps1 braces"
+        );
         for script in [&cmd, &ps1] {
-            for dotfile in ["$PROFILE", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".profile"] {
+            for dotfile in [
+                "$PROFILE",
+                ".zshenv",
+                ".zprofile",
+                ".zlogin",
+                ".bashrc",
+                ".profile",
+            ] {
                 assert!(!script.contains(dotfile), "shim mentions {dotfile}");
             }
         }
@@ -289,15 +378,26 @@ mod tests {
         let shims = Path::new("/home/dev/.local/share/ferryx/shims");
         assert_eq!(
             classify_login_shell_git("/home/dev/.local/share/ferryx/shims/git\n", shims, false),
-            ShimPathStatus::InOrder { path: "/home/dev/.local/share/ferryx/shims/git".into() }
+            ShimPathStatus::InOrder {
+                path: "/home/dev/.local/share/ferryx/shims/git".into()
+            }
         );
         // macOS path_helper put /usr/bin first; profile noise before the answer is ignored.
         assert_eq!(
             classify_login_shell_git("Welcome back\n/usr/bin/git\n", shims, false),
-            ShimPathStatus::Reordered { expected: shims.join("git"), actual: "/usr/bin/git".into() }
+            ShimPathStatus::Reordered {
+                expected: shims.join("git"),
+                actual: "/usr/bin/git".into()
+            }
         );
-        assert_eq!(classify_login_shell_git("", shims, false), ShimPathStatus::NotFound);
-        assert_eq!(classify_login_shell_git("alias git=hub\n", shims, false), ShimPathStatus::NotFound);
+        assert_eq!(
+            classify_login_shell_git("", shims, false),
+            ShimPathStatus::NotFound
+        );
+        assert_eq!(
+            classify_login_shell_git("alias git=hub\n", shims, false),
+            ShimPathStatus::NotFound
+        );
 
         let windows_shims = Path::new("C:/Users/Dev/AppData/Local/Ferryx/shims");
         assert_eq!(
@@ -309,15 +409,32 @@ mod tests {
             ShimPathStatus::InOrder { path: "C:\\Users\\dev\\AppData\\Local\\Ferryx\\Shims\\git.cmd".into() }
         );
         assert_eq!(
-            classify_login_shell_git("C:\\Program Files\\Git\\cmd\\git.exe\r\n", windows_shims, true),
-            ShimPathStatus::Reordered { expected: windows_shims.join("git.cmd"), actual: "C:\\Program Files\\Git\\cmd\\git.exe".into() }
+            classify_login_shell_git(
+                "C:\\Program Files\\Git\\cmd\\git.exe\r\n",
+                windows_shims,
+                true
+            ),
+            ShimPathStatus::Reordered {
+                expected: windows_shims.join("git.cmd"),
+                actual: "C:\\Program Files\\Git\\cmd\\git.exe".into()
+            }
         );
     }
 
     #[tokio::test]
     async fn the_self_check_needs_a_shim_directory() {
-        let status = check_login_shell_path_order(PathBuf::from("/bin/sh"), Vec::new(), PaneEnvInputs::default()).await;
-        assert_eq!(status, ShimPathStatus::Unavailable { reason: ProbeFailure::NotConfigured });
+        let status = check_login_shell_path_order(
+            PathBuf::from("/bin/sh"),
+            Vec::new(),
+            PaneEnvInputs::default(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            ShimPathStatus::Unavailable {
+                reason: ProbeFailure::NotConfigured
+            }
+        );
     }
 }
 
@@ -327,7 +444,14 @@ mod repo_tests {
     use super::*;
     use std::process::{Command, Output};
 
-    const DOTFILES: [&str; 6] = [".zshenv", ".zprofile", ".zlogin", ".bashrc", ".profile", ".bash_profile"];
+    const DOTFILES: [&str; 6] = [
+        ".zshenv",
+        ".zprofile",
+        ".zlogin",
+        ".bashrc",
+        ".profile",
+        ".bash_profile",
+    ];
 
     fn quoted(path: &Path) -> String {
         format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
@@ -353,7 +477,8 @@ mod repo_tests {
             }
             let system_path = std::env::var_os("PATH").unwrap_or_default();
             let fixture = Self {
-                system_git: resolve_real_git(&system_path, &root.path().join("data/shims")).expect("git on PATH"),
+                system_git: resolve_real_git(&system_path, &root.path().join("data/shims"))
+                    .expect("git on PATH"),
                 system_path,
                 root,
             };
@@ -361,7 +486,11 @@ mod repo_tests {
             // The pane's FERRYX_REAL_GIT: records every call, then runs the system git.
             write_script(
                 &fixture.real_git(),
-                &format!("printf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"\n", quoted(&fixture.path("bin/calls")), quoted(&fixture.system_git)),
+                &format!(
+                    "printf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"\n",
+                    quoted(&fixture.path("bin/calls")),
+                    quoted(&fixture.system_git)
+                ),
             );
             fixture
         }
@@ -397,7 +526,13 @@ mod repo_tests {
         }
 
         fn pane_path(&self, first: &[PathBuf]) -> std::ffi::OsString {
-            std::env::join_paths(first.iter().cloned().chain(std::env::split_paths(&self.system_path))).unwrap()
+            std::env::join_paths(
+                first
+                    .iter()
+                    .cloned()
+                    .chain(std::env::split_paths(&self.system_path)),
+            )
+            .unwrap()
         }
 
         /// A clean pane-like environment: no inherited git config, profile or Ferryx variables.
@@ -423,13 +558,24 @@ mod repo_tests {
         /// Runs the shim as an agent tool would: non-terminal stdin, `FERRYX_REAL_GIT` set.
         fn shim_run(&self, dir: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
             let mut command = self.command(&self.shim(), dir);
-            command.env("FERRYX_REAL_GIT", self.real_git()).envs(extra.iter().copied()).args(args);
+            command
+                .env("FERRYX_REAL_GIT", self.real_git())
+                .envs(extra.iter().copied())
+                .args(args);
             command.output().unwrap()
         }
 
         fn git(&self, dir: &Path, args: &[&str]) -> Output {
-            let output = self.command(&self.system_git, dir).args(args).output().unwrap();
-            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+            let output = self
+                .command(&self.system_git, dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             output
         }
 
@@ -450,12 +596,18 @@ mod repo_tests {
         }
 
         fn assert_still_dirty(&self, checkout: &Path) {
-            assert_eq!(std::fs::read_to_string(checkout.join("a.txt")).unwrap(), "changed\n");
+            assert_eq!(
+                std::fs::read_to_string(checkout.join("a.txt")).unwrap(),
+                "changed\n"
+            );
             assert!(checkout.join("untracked.txt").exists());
         }
 
         fn assert_home_untouched(&self) {
-            let entries: Vec<_> = std::fs::read_dir(self.path("home")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+            let entries: Vec<_> = std::fs::read_dir(self.path("home"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
             assert!(entries.is_empty(), "files created in HOME: {entries:?}");
         }
     }
@@ -472,9 +624,17 @@ mod repo_tests {
     fn the_staged_shim_is_an_executable_posix_sh_script() {
         use std::os::unix::fs::PermissionsExt;
         let fixture = Fixture::new();
-        let mode = std::fs::metadata(fixture.shim()).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(fixture.shim())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o755);
-        let syntax = Command::new("/bin/sh").arg("-n").arg(fixture.shim()).output().unwrap();
+        let syntax = Command::new("/bin/sh")
+            .arg("-n")
+            .arg(fixture.shim())
+            .output()
+            .unwrap();
         assert!(syntax.status.success(), "{}", stderr(&syntax));
     }
 
@@ -523,12 +683,24 @@ mod repo_tests {
             let output = fixture.shim_run(&repo, args, &[]);
             assert_eq!(code(&output), Some(126), "{args:?}");
             let message = stderr(&output);
-            assert!(message.contains(&format!("refused \"git {}\"", args[0])), "{message}");
-            assert!(message.contains("primary checkout") && message.contains("worktree"), "{message}");
+            assert!(
+                message.contains(&format!("refused \"git {}\"", args[0])),
+                "{message}"
+            );
+            assert!(
+                message.contains("primary checkout") && message.contains("worktree"),
+                "{message}"
+            );
             assert!(message.contains("FERRYX_GIT_GUARD=off"), "{message}");
             let calls = fixture.calls();
-            assert!(calls.iter().any(|call| call.contains("status --porcelain")), "{calls:?}");
-            assert!(!calls.iter().any(|call| call.ends_with(&args.join(" "))), "the command ran: {calls:?}");
+            assert!(
+                calls.iter().any(|call| call.contains("status --porcelain")),
+                "{calls:?}"
+            );
+            assert!(
+                !calls.iter().any(|call| call.ends_with(&args.join(" "))),
+                "the command ran: {calls:?}"
+            );
             fixture.assert_still_dirty(&repo);
         }
         fixture.assert_home_untouched();
@@ -540,7 +712,10 @@ mod repo_tests {
         let repo = fixture.repo("repos/main");
         let output = fixture.shim_run(&repo, &["reset", "--hard"], &[]);
         assert_eq!(code(&output), Some(0), "{}", stderr(&output));
-        assert_eq!(fixture.calls().last().map(String::as_str), Some("reset --hard"));
+        assert_eq!(
+            fixture.calls().last().map(String::as_str),
+            Some("reset --hard")
+        );
         fixture.assert_home_untouched();
     }
 
@@ -549,15 +724,34 @@ mod repo_tests {
         let fixture = Fixture::new();
         let repo = fixture.repo("repos/main");
         let linked = fixture.path("repos/linked");
-        fixture.git(&repo, &["worktree", "add", "-q", linked.to_str().unwrap(), "-b", "side"]);
+        fixture.git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                linked.to_str().unwrap(),
+                "-b",
+                "side",
+            ],
+        );
         fixture.dirty(&linked);
         fixture.clear_calls();
         let output = fixture.shim_run(&linked, &["reset", "--hard"], &[]);
         assert_eq!(code(&output), Some(0), "{}", stderr(&output));
-        assert_eq!(std::fs::read_to_string(linked.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(
+            std::fs::read_to_string(linked.join("a.txt")).unwrap(),
+            "one\n"
+        );
         let calls = fixture.calls();
-        assert!(calls.iter().any(|call| call.contains("rev-parse")), "{calls:?}");
-        assert!(!calls.iter().any(|call| call.contains("status --porcelain")), "{calls:?}");
+        assert!(
+            calls.iter().any(|call| call.contains("rev-parse")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|call| call.contains("status --porcelain")),
+            "{calls:?}"
+        );
         fixture.assert_home_untouched();
     }
 
@@ -570,14 +764,20 @@ mod repo_tests {
         let output = fixture.shim_run(&repo, &["stash"], &[("FERRYX_GIT_HOOK_ACTIVE", "1")]);
         assert_eq!(code(&output), Some(0), "{}", stderr(&output));
         assert_eq!(fixture.calls(), vec!["stash".to_string()]);
-        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "one\n"
+        );
 
         fixture.dirty(&repo);
         fixture.clear_calls();
         let output = fixture.shim_run(&repo, &["reset", "--hard"], &[("FERRYX_GIT_GUARD", "off")]);
         assert_eq!(code(&output), Some(0), "{}", stderr(&output));
         assert_eq!(fixture.calls(), vec!["reset --hard".to_string()]);
-        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "one\n"
+        );
         let log = std::fs::read_to_string(fixture.bypass_log()).unwrap();
         assert_eq!(log.lines().count(), 1, "{log}");
         assert!(log.ends_with(" reset\n"), "{log}");
@@ -597,12 +797,38 @@ mod repo_tests {
         let elsewhere = fixture.path("elsewhere");
         let repos = fixture.path("repos");
         let cases: Vec<(&Path, Vec<&str>)> = vec![
-            (elsewhere.as_path(), vec!["-C", repo_text.as_str(), "reset", "--hard"]),
-            (clean.as_path(), vec!["-C", repo_text.as_str(), "reset", "--hard"]),
-            (elsewhere.as_path(), vec!["-C", repos_text.as_str(), "-C", "main", "reset", "--hard"]),
+            (
+                elsewhere.as_path(),
+                vec!["-C", repo_text.as_str(), "reset", "--hard"],
+            ),
+            (
+                clean.as_path(),
+                vec!["-C", repo_text.as_str(), "reset", "--hard"],
+            ),
+            (
+                elsewhere.as_path(),
+                vec!["-C", repos_text.as_str(), "-C", "main", "reset", "--hard"],
+            ),
             (repos.as_path(), vec!["-C", "main", "clean", "-fd"]),
-            (elsewhere.as_path(), vec![git_dir.as_str(), work_tree.as_str(), "reset", "--hard"]),
-            (elsewhere.as_path(), vec!["--git-dir", ".git", "--work-tree", ".", "-C", repo_text.as_str(), "-c", "a.b=c", "checkout", "-f"]),
+            (
+                elsewhere.as_path(),
+                vec![git_dir.as_str(), work_tree.as_str(), "reset", "--hard"],
+            ),
+            (
+                elsewhere.as_path(),
+                vec![
+                    "--git-dir",
+                    ".git",
+                    "--work-tree",
+                    ".",
+                    "-C",
+                    repo_text.as_str(),
+                    "-c",
+                    "a.b=c",
+                    "checkout",
+                    "-f",
+                ],
+            ),
         ];
         for (dir, args) in cases {
             let output = fixture.shim_run(dir, &args, &[]);
@@ -650,7 +876,12 @@ mod repo_tests {
         assert!(stderr(&output).contains("recursion depth limit (8) exceeded"));
 
         // No git outside the shim directory at all.
-        let output = fixture.command(&fixture.shim(), &repo).env("PATH", fixture.shims()).arg("status").output().unwrap();
+        let output = fixture
+            .command(&fixture.shim(), &repo)
+            .env("PATH", fixture.shims())
+            .arg("status")
+            .output()
+            .unwrap();
         assert_eq!(code(&output), Some(127));
         assert!(stderr(&output).contains("no real git found"));
         fixture.assert_home_untouched();
@@ -664,7 +895,12 @@ mod repo_tests {
         fixture.dirty(&repo);
         let run_on_terminal = |agent: bool| -> u32 {
             let pair = native_pty_system()
-                .openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
                 .unwrap();
             let mut command = CommandBuilder::new(fixture.shim());
             command.env_clear();
@@ -694,7 +930,10 @@ mod repo_tests {
         assert_eq!(run_on_terminal(true), 126);
         fixture.assert_still_dirty(&repo);
         assert_eq!(run_on_terminal(false), 0);
-        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "one\n"
+        );
         fixture.assert_home_untouched();
     }
 
@@ -703,7 +942,11 @@ mod repo_tests {
         let fixture = Fixture::new();
         let before = std::env::var_os("PATH");
         install_git_shims(&fixture.shims(), &fixture.bypass_log()).unwrap();
-        assert_eq!(std::env::var_os("PATH"), before, "staging must not touch the daemon PATH");
+        assert_eq!(
+            std::env::var_os("PATH"),
+            before,
+            "staging must not touch the daemon PATH"
+        );
         let shims = fixture.shims();
         assert!(!std::env::split_paths(&fixture.system_path).any(|dir| same_dir(&dir, &shims)));
         // A pane PATH with the shim first still yields the system git as FERRYX_REAL_GIT.
@@ -717,33 +960,59 @@ mod repo_tests {
     fn the_path_self_check_reports_a_reordered_login_shell_without_touching_home() {
         let fixture = Fixture::new();
         let env = vec![
-            ("PATH".to_string(), fixture.pane_path(&[fixture.shims()]).to_string_lossy().into_owned()),
-            ("HOME".to_string(), fixture.path("home").to_string_lossy().into_owned()),
+            (
+                "PATH".to_string(),
+                fixture
+                    .pane_path(&[fixture.shims()])
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            (
+                "HOME".to_string(),
+                fixture.path("home").to_string_lossy().into_owned(),
+            ),
         ];
         // A login profile whose path_helper put /usr/bin ahead of the shim.
         let reordering = fixture.path("bin/reordering-shell");
-        write_script(&reordering, "printf '%s\\n' 'Last login: today' /usr/bin/git\n");
+        write_script(
+            &reordering,
+            "printf '%s\\n' 'Last login: today' /usr/bin/git\n",
+        );
         assert_eq!(
             probe_login_shell_git(&reordering, &env, &fixture.shims(), PATH_CHECK_TIMEOUT),
-            ShimPathStatus::Reordered { expected: fixture.shim(), actual: "/usr/bin/git".into() }
+            ShimPathStatus::Reordered {
+                expected: fixture.shim(),
+                actual: "/usr/bin/git".into()
+            }
         );
         // A login shell that keeps the pane PATH resolves the shim.
         let keeping = fixture.path("bin/keeping-shell");
         write_script(&keeping, "shift\nexec /bin/sh -c \"$1\"\n");
         assert_eq!(
             probe_login_shell_git(&keeping, &env, &fixture.shims(), PATH_CHECK_TIMEOUT),
-            ShimPathStatus::InOrder { path: fixture.shim() }
+            ShimPathStatus::InOrder {
+                path: fixture.shim()
+            }
         );
         // A login shell that never answers is cut off at the bound.
         let hanging = fixture.path("bin/hanging-shell");
         write_script(&hanging, "exec sleep 60\n");
         assert_eq!(
             probe_login_shell_git(&hanging, &env, &fixture.shims(), Duration::from_millis(200)),
-            ShimPathStatus::Unavailable { reason: ProbeFailure::TimedOut }
+            ShimPathStatus::Unavailable {
+                reason: ProbeFailure::TimedOut
+            }
         );
         assert_eq!(
-            probe_login_shell_git(&fixture.path("bin/missing-shell"), &env, &fixture.shims(), PATH_CHECK_TIMEOUT),
-            ShimPathStatus::Unavailable { reason: ProbeFailure::Spawn }
+            probe_login_shell_git(
+                &fixture.path("bin/missing-shell"),
+                &env,
+                &fixture.shims(),
+                PATH_CHECK_TIMEOUT
+            ),
+            ShimPathStatus::Unavailable {
+                reason: ProbeFailure::Spawn
+            }
         );
         fixture.assert_home_untouched();
     }
@@ -752,8 +1021,14 @@ mod repo_tests {
     async fn the_start_up_self_check_runs_the_real_login_shell_read_only() {
         let fixture = Fixture::new();
         let inherited = vec![
-            ("PATH".to_string(), fixture.system_path.to_string_lossy().into_owned()),
-            ("HOME".to_string(), fixture.path("home").to_string_lossy().into_owned()),
+            (
+                "PATH".to_string(),
+                fixture.system_path.to_string_lossy().into_owned(),
+            ),
+            (
+                "HOME".to_string(),
+                fixture.path("home").to_string_lossy().into_owned(),
+            ),
         ];
         let inputs = PaneEnvInputs {
             agent_integration_enabled: true,
@@ -762,9 +1037,15 @@ mod repo_tests {
             ..Default::default()
         };
         // Which git answers depends on the host's /etc/profile; the check itself must run.
-        let status = check_login_shell_path_order(PathBuf::from("/bin/sh"), inherited, inputs).await;
+        let status =
+            check_login_shell_path_order(PathBuf::from("/bin/sh"), inherited, inputs).await;
         assert!(
-            !matches!(status, ShimPathStatus::Unavailable { reason: ProbeFailure::Spawn | ProbeFailure::NotConfigured }),
+            !matches!(
+                status,
+                ShimPathStatus::Unavailable {
+                    reason: ProbeFailure::Spawn | ProbeFailure::NotConfigured
+                }
+            ),
             "{status:?}"
         );
         fixture.assert_home_untouched();

@@ -16,9 +16,10 @@ impl Drop for TestDatabase {
 
 #[test]
 fn queue_identity_upgrade_preserves_mail_and_calendar() {
-    let database = TestDatabase(std::env::temp_dir().join(
-        format!("maho-queue-upgrade-{}.sqlite", uuid::Uuid::new_v4()),
-    ));
+    let database = TestDatabase(std::env::temp_dir().join(format!(
+        "maho-queue-upgrade-{}.sqlite",
+        uuid::Uuid::new_v4()
+    )));
     let path = &database.0;
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(
@@ -52,28 +53,51 @@ fn queue_identity_upgrade_preserves_mail_and_calendar() {
     run_migrations(&conn).unwrap();
     drop(conn);
     let conn = Connection::open(&path).unwrap();
-    let rows: Vec<(String, String, String)> = conn.prepare(
-        "SELECT id,created_at,payload_json FROM pending_mutations ORDER BY id"
-    ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .unwrap().collect::<rusqlite::Result<_>>().unwrap();
-    assert_eq!(rows, [
-        ("calendar-row".into(), "2026-01-02".into(), "calendar-payload".into()),
-        ("mail-row".into(), "2026-01-01".into(), "mail-payload".into()),
-    ]);
+    let rows: Vec<(String, String, String)> = conn
+        .prepare("SELECT id,created_at,payload_json FROM pending_mutations ORDER BY id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (
+                "calendar-row".into(),
+                "2026-01-02".into(),
+                "calendar-payload".into()
+            ),
+            (
+                "mail-row".into(),
+                "2026-01-01".into(),
+                "mail-payload".into()
+            ),
+        ]
+    );
 
     queue_mutation(&conn, "acc1", 7, "Sent", "move", Some("Trash")).unwrap();
     queue_mutation(&conn, "acc1", 7, "Sent", "move", Some("Archive")).unwrap();
-    let folders: Vec<String> = conn.prepare(
-        "SELECT folder_path FROM pending_mutations WHERE email_uid=7 ORDER BY folder_path"
-    ).unwrap().query_map([], |row| row.get(0)).unwrap()
-        .collect::<rusqlite::Result<_>>().unwrap();
+    let folders: Vec<String> = conn
+        .prepare("SELECT folder_path FROM pending_mutations WHERE email_uid=7 ORDER BY folder_path")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
     assert_eq!(folders, ["INBOX", "Sent"]);
-    assert!(conn.execute(
-        "INSERT INTO pending_mutations(id,account_id,mutation_type,calendar_event_id)
-         VALUES('duplicate','acc1','calendar_rsvp_reply','event1')", []
-    ).is_err());
-    assert!(conn.execute(
-        "INSERT INTO pending_mutations(id,account_id,mutation_type)
-         VALUES('invalid','acc1','not-a-mutation')", []
-    ).is_err());
+    assert!(conn
+        .execute(
+            "INSERT INTO pending_mutations(id,account_id,mutation_type,calendar_event_id)
+         VALUES('duplicate','acc1','calendar_rsvp_reply','event1')",
+            []
+        )
+        .is_err());
+    assert!(conn
+        .execute(
+            "INSERT INTO pending_mutations(id,account_id,mutation_type)
+         VALUES('invalid','acc1','not-a-mutation')",
+            []
+        )
+        .is_err());
 }

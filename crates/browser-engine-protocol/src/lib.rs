@@ -54,7 +54,9 @@ pub fn is_forwarded_binding(name: &str) -> bool {
 pub fn is_cdp_session_id(session: &str) -> bool {
     !session.is_empty()
         && session.len() <= 128
-        && session.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && session
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 pub mod cookies;
@@ -106,7 +108,11 @@ impl PermissionKind {
 }
 
 fn kinds_field(kinds: &[PermissionKind]) -> String {
-    kinds.iter().map(|kind| kind.as_str()).collect::<Vec<_>>().join(",")
+    kinds
+        .iter()
+        .map(|kind| kind.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn parse_kinds(field: &str) -> Option<Vec<PermissionKind>> {
@@ -123,10 +129,18 @@ pub fn is_extension_id(id: &str) -> bool {
 pub enum ExtensionCall {
     /// Every installed extension, as a JSON array.
     List,
-    SetEnabled { extension: String, enabled: bool },
-    Remove { extension: String },
+    SetEnabled {
+        extension: String,
+        enabled: bool,
+    },
+    Remove {
+        extension: String,
+    },
     /// Pins or unpins the extension's toolbar button.
-    Pin { extension: String, pinned: bool },
+    Pin {
+        extension: String,
+        pinned: bool,
+    },
 }
 
 /// Exactly `count` fields, the first a valid extension id.
@@ -139,7 +153,9 @@ impl ExtensionCall {
     fn fields(&self) -> String {
         match self {
             Self::List => "list".to_string(),
-            Self::SetEnabled { extension, enabled } => format!("enable {extension} {}", flag(*enabled)),
+            Self::SetEnabled { extension, enabled } => {
+                format!("enable {extension} {}", flag(*enabled))
+            }
             Self::Remove { extension } => format!("remove {extension}"),
             Self::Pin { extension, pinned } => format!("pin {extension} {}", flag(*pinned)),
         }
@@ -151,12 +167,20 @@ impl ExtensionCall {
             "list" if rest.is_empty() => Some(Self::List),
             "enable" => {
                 let parts = extension_fields(rest, 2)?;
-                Some(Self::SetEnabled { extension: parts[0].to_string(), enabled: parse_flag(parts[1])? })
+                Some(Self::SetEnabled {
+                    extension: parts[0].to_string(),
+                    enabled: parse_flag(parts[1])?,
+                })
             }
-            "remove" => Some(Self::Remove { extension: extension_fields(rest, 1)?[0].to_string() }),
+            "remove" => Some(Self::Remove {
+                extension: extension_fields(rest, 1)?[0].to_string(),
+            }),
             "pin" => {
                 let parts = extension_fields(rest, 2)?;
-                Some(Self::Pin { extension: parts[0].to_string(), pinned: parse_flag(parts[1])? })
+                Some(Self::Pin {
+                    extension: parts[0].to_string(),
+                    pinned: parse_flag(parts[1])?,
+                })
             }
             _ => None,
         }
@@ -177,84 +201,209 @@ pub struct Rect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Opens a tab's browser window at `rect`, shown or hidden.
-    Open { tab: String, rect: Rect, visible: bool, url: String },
+    Open {
+        tab: String,
+        rect: Rect,
+        visible: bool,
+        url: String,
+    },
     /// Makes a window the engine opened on its own (see [`Event::Popup`]) the window of `tab`.
-    Adopt { tab: String, popup: u32 },
-    Bounds { tab: String, rect: Rect },
-    Show { tab: String },
-    Hide { tab: String },
+    Adopt {
+        tab: String,
+        popup: u32,
+    },
+    Bounds {
+        tab: String,
+        rect: Rect,
+    },
+    Show {
+        tab: String,
+    },
+    Hide {
+        tab: String,
+    },
     /// Puts every shown pane window back directly above the Ferryx window (macOS).
     Raise,
-    Close { tab: String },
-    Navigate { tab: String, url: String },
-    Back { tab: String },
-    Forward { tab: String },
-    Reload { tab: String, ignore_cache: bool },
+    Close {
+        tab: String,
+    },
+    Navigate {
+        tab: String,
+        url: String,
+    },
+    Back {
+        tab: String,
+    },
+    Forward {
+        tab: String,
+    },
+    Reload {
+        tab: String,
+        ignore_cache: bool,
+    },
     /// Answers [`Event::PermissionRequest`] `request`: allow or deny everything it asked for.
-    Permission { request: u64, allow: bool },
+    Permission {
+        request: u64,
+        allow: bool,
+    },
     // --- downloads, print, find, zoom, file chooser, page notifications ---
     /// Searches the page; the engine answers with [`Event::FindResult`].
-    Find { tab: String, query: String, forward: bool, match_case: bool, find_next: bool },
-    StopFind { tab: String, clear_selection: bool },
+    Find {
+        tab: String,
+        query: String,
+        forward: bool,
+        match_case: bool,
+        find_next: bool,
+    },
+    StopFind {
+        tab: String,
+        clear_selection: bool,
+    },
     /// Page zoom in percent of the default size.
-    Zoom { tab: String, percent: u32 },
+    Zoom {
+        tab: String,
+        percent: u32,
+    },
     /// Opens the engine's print dialog for the tab.
-    Print { tab: String },
+    Print {
+        tab: String,
+    },
     /// Saves the page as a PDF file; the engine answers with [`Event::PdfDone`].
-    PrintPdf { tab: String, path: String },
+    PrintPdf {
+        tab: String,
+        path: String,
+    },
     /// Answers [`Event::DownloadBegin`]: where to save it, or an empty path to cancel it.
-    DownloadPath { download: u32, path: String },
-    DownloadControl { download: u32, action: DownloadAction },
+    DownloadPath {
+        download: u32,
+        path: String,
+    },
+    DownloadControl {
+        download: u32,
+        action: DownloadAction,
+    },
     /// Answers [`Event::FileDialog`]; no paths cancels the dialog.
-    FileChosen { request: u32, paths: Vec<String> },
+    FileChosen {
+        request: u32,
+        paths: Vec<String>,
+    },
     /// Tells the page's Notification shim what Ferryx decided for its origin.
-    NotificationPermission { tab: String, state: PagePermission },
+    NotificationPermission {
+        tab: String,
+        state: PagePermission,
+    },
     /// Sends one Chrome DevTools Protocol call to the tab's browser through CEF's in-process
     /// DevTools message API (no TCP port). `params` is a JSON object on one line; the answer
     /// is [`Event::Devtools`] with the same `id`.
-    Devtools { tab: String, id: u32, method: String, params: String },
+    Devtools {
+        tab: String,
+        id: u32,
+        method: String,
+        params: String,
+    },
     /// [`Command::Devtools`] sent to a flattened CDP child session of the tab (an out-of-process
     /// iframe attached through `Target.setAutoAttach {flatten: true}`). Only an engine that
     /// announced [`FEATURE_CDP_SESSIONS`] understands it; an older engine drops the line, so
     /// Ferryx never sends it there. The answer is [`Event::Devtools`] with the same `id`.
-    SessionDevtools { tab: String, id: u32, session: String, method: String, params: String },
+    SessionDevtools {
+        tab: String,
+        id: u32,
+        session: String,
+        method: String,
+        params: String,
+    },
     /// Applies (then deletes) a staged cookie file, see [`cookies`]. Not tab scoped.
-    ImportCookies { path: String },
+    ImportCookies {
+        path: String,
+    },
     /// Password autofill: runs `script` in the tab's [`VAULT_WORLD_NAME`] isolated world of its
     /// top frame. The script fills only when the frame's origin is the one it expects.
-    Fill { tab: String, script: String },
+    Fill {
+        tab: String,
+        script: String,
+    },
     /// Gives the tab's window keyboard focus: Chrome's address bar when `address`, else the page.
-    Focus { tab: String, address: bool },
+    Focus {
+        tab: String,
+        address: bool,
+    },
     /// Manages the profile's extensions through the engine's hidden `chrome://extensions`
     /// page; the answer is [`Event::Extensions`] with the same `id`. Not tab scoped.
-    Extensions { id: u32, call: ExtensionCall },
+    Extensions {
+        id: u32,
+        call: ExtensionCall,
+    },
     /// Tells the engine the Ferryx theme: dark or light, and the page background to paint
     /// before a page draws (a CSS color without spaces). `system` (the app theme is "system")
     /// lets Chrome follow the OS scheme instead of pinning `dark`. Not tab scoped.
-    Appearance { dark: bool, system: bool, background: Option<String> },
+    Appearance {
+        dark: bool,
+        system: bool,
+        background: Option<String>,
+    },
     /// Opens the engine's DevTools window for the tab.
-    ShowDevTools { tab: String },
+    ShowDevTools {
+        tab: String,
+    },
     /// Answers [`Event::Challenge`] `request`. An unknown request (already closed) is ignored.
-    AnswerChallenge { request: u64, answer: ChallengeAnswer },
+    AnswerChallenge {
+        request: u64,
+        answer: ChallengeAnswer,
+    },
     // --- off-screen tabs (see [`osr`]); an engine started without `--ferryx-osr` ignores them ---
     /// The device scale of the tab's pane, in thousandths (1500 = 1.5x). The pane rectangle of
     /// `open`/`bounds` stays in pixels; the page lays out in pixels divided by this.
-    OsrScale { tab: String, scale_permille: u32 },
+    OsrScale {
+        tab: String,
+        scale_permille: u32,
+    },
     /// Ferryx no longer shows slot `slot` of the tab's buffer `generation`: the engine may
     /// paint into it again.
-    OsrRelease { tab: String, generation: u32, slot: u32 },
+    OsrRelease {
+        tab: String,
+        generation: u32,
+        slot: u32,
+    },
     /// Pointer input at (`x`, `y`) in page pixels (CSS pixels from the pane's top left).
     /// `clicks` counts a multi-click for `down`/`up`; `modifiers` are [`osr::modifiers`] flags.
-    OsrMouse { tab: String, action: MouseAction, x: i32, y: i32, button: MouseButton, clicks: u32, modifiers: u32 },
+    OsrMouse {
+        tab: String,
+        action: MouseAction,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        clicks: u32,
+        modifiers: u32,
+    },
     /// A wheel or touchpad scroll by (`delta_x`, `delta_y`) page pixels at (`x`, `y`).
-    OsrWheel { tab: String, x: i32, y: i32, delta_x: i32, delta_y: i32, modifiers: u32 },
+    OsrWheel {
+        tab: String,
+        x: i32,
+        y: i32,
+        delta_x: i32,
+        delta_y: i32,
+        modifiers: u32,
+    },
     /// A key: `key_code` is the Windows virtual-key code (the DOM `keyCode`), `native_code` the
     /// platform scan code or 0, `character` the UTF-16 unit it typed or 0.
-    OsrKey { tab: String, action: KeyAction, key_code: i32, native_code: i32, character: u32, modifiers: u32 },
+    OsrKey {
+        tab: String,
+        action: KeyAction,
+        key_code: i32,
+        native_code: i32,
+        character: u32,
+        modifiers: u32,
+    },
     /// An input-method composition step.
-    OsrIme { tab: String, action: ImeAction },
+    OsrIme {
+        tab: String,
+        action: ImeAction,
+    },
     /// The pane gained or lost keyboard focus.
-    OsrFocus { tab: String, focused: bool },
+    OsrFocus {
+        tab: String,
+        focused: bool,
+    },
 }
 
 /// What a page load needs the user to settle before it goes on.
@@ -295,7 +444,10 @@ pub enum ChallengeAnswer {
     Proceed,
     /// Either kind: stop the load.
     Cancel,
-    Credentials { user: String, password: String },
+    Credentials {
+        user: String,
+        password: String,
+    },
 }
 
 impl std::fmt::Debug for ChallengeAnswer {
@@ -303,9 +455,11 @@ impl std::fmt::Debug for ChallengeAnswer {
         match self {
             Self::Proceed => f.write_str("Proceed"),
             Self::Cancel => f.write_str("Cancel"),
-            Self::Credentials { user, .. } => {
-                f.debug_struct("Credentials").field("user", user).field("password", &"<redacted>").finish()
-            }
+            Self::Credentials { user, .. } => f
+                .debug_struct("Credentials")
+                .field("user", user)
+                .field("password", &"<redacted>")
+                .finish(),
         }
     }
 }
@@ -359,61 +513,149 @@ const POPUP_OPENER_PREFIX: &str = "opener=";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// The tab's window exists; `handle` is its native window (HWND on Windows, 0 on macOS).
-    Created { tab: String, handle: u64 },
+    Created {
+        tab: String,
+        handle: u64,
+    },
     /// The engine opened a window on its own (a new tab, a popup); Ferryx answers with
     /// [`Command::Adopt`] once it made a tab for it.
     /// `disposition` is how the page asked for it (`new_foreground_tab`, `new_popup`, ...), when
     /// the engine reports it. `opener` is the tab whose page opened it; None for windows
     /// Chrome's own UI opened.
-    Popup { popup: u32, handle: u64, url: String, disposition: Option<String>, opener: Option<String> },
-    Address { tab: String, url: String },
-    Title { tab: String, title: String },
+    Popup {
+        popup: u32,
+        handle: u64,
+        url: String,
+        disposition: Option<String>,
+        opener: Option<String>,
+    },
+    Address {
+        tab: String,
+        url: String,
+    },
+    Title {
+        tab: String,
+        title: String,
+    },
     /// `url` is the main frame's URL when the state changed. It is an optional trailing field:
     /// a line from an engine that predates it (`156.2.0-ferryx.1`) parses with `None`, and an
     /// older Ferryx reads the first four fields and ignores it.
-    Loading { tab: String, loading: bool, can_go_back: bool, can_go_forward: bool, url: Option<String> },
+    Loading {
+        tab: String,
+        loading: bool,
+        can_go_back: bool,
+        can_go_forward: bool,
+        url: Option<String>,
+    },
     /// The tab's browser closed inside the engine (the page, a shortcut, a crash), or never
     /// came up. `reason` is an optional trailing field: an engine that predates it writes
     /// `closed <tab>`, which parses as [`ClosedReason::Page`], and an older Ferryx reads the tab
     /// and ignores the rest.
-    Closed { tab: String, reason: ClosedReason },
+    Closed {
+        tab: String,
+        reason: ClosedReason,
+    },
     /// The engine's browser process died; `tabs` are the tabs it had open.
-    Crashed { tabs: Vec<CrashedTab> },
+    Crashed {
+        tabs: Vec<CrashedTab>,
+    },
     /// A page in `tab` asks to use `kinds`; the engine holds the request until Ferryx answers
     /// with [`Command::Permission`]. Nothing is granted without that answer.
-    PermissionRequest { tab: String, request: u64, kinds: Vec<PermissionKind>, origin: String },
+    PermissionRequest {
+        tab: String,
+        request: u64,
+        kinds: Vec<PermissionKind>,
+        origin: String,
+    },
     /// The engine dropped an unanswered request (navigation, the tab closed): the prompt goes.
-    PermissionDismissed { tab: String, request: u64 },
+    PermissionDismissed {
+        tab: String,
+        request: u64,
+    },
     /// The page in `tab` started or stopped capturing the camera (`video`) or microphone (`audio`).
-    MediaAccess { tab: String, video: bool, audio: bool },
+    MediaAccess {
+        tab: String,
+        video: bool,
+        audio: bool,
+    },
     // --- downloads, print, find, file chooser, page notifications ---
-    FindResult { tab: String, count: u32, active: u32, final_update: bool },
-    PdfDone { tab: String, ok: bool, path: String },
+    FindResult {
+        tab: String,
+        count: u32,
+        active: u32,
+        final_update: bool,
+    },
+    PdfDone {
+        tab: String,
+        ok: bool,
+        path: String,
+    },
     /// The page started a download; Ferryx answers with [`Command::DownloadPath`]. `tab` is
     /// empty when the download came from a window Ferryx has no tab for.
-    DownloadBegin { download: u32, tab: String, total: Option<u64>, url: String, name: String },
-    DownloadUpdate { download: u32, received: u64, total: Option<u64>, state: DownloadState, path: String },
+    DownloadBegin {
+        download: u32,
+        tab: String,
+        total: Option<u64>,
+        url: String,
+        name: String,
+    },
+    DownloadUpdate {
+        download: u32,
+        received: u64,
+        total: Option<u64>,
+        state: DownloadState,
+        path: String,
+    },
     /// The page asked for a file chooser; Ferryx answers with [`Command::FileChosen`].
-    FileDialog { request: u32, tab: String, mode: FileDialogMode, accept: Vec<String>, default_path: String },
+    FileDialog {
+        request: u32,
+        tab: String,
+        mode: FileDialogMode,
+        accept: Vec<String>,
+        default_path: String,
+    },
     /// A message from the page's Notification shim (JSON), with the page URL it came from.
-    PageMessage { tab: String, url: String, message: String },
+    PageMessage {
+        tab: String,
+        url: String,
+        message: String,
+    },
     /// The answer to [`Command::Devtools`]: `result` is the CDP result object on success, the
     /// CDP error object (or `{"message":...}` when the call could not be sent) otherwise.
-    Devtools { tab: String, id: u32, ok: bool, result: String },
+    Devtools {
+        tab: String,
+        id: u32,
+        ok: bool,
+        result: String,
+    },
     /// A CDP event from the tab's DevTools session (`session` `None`) or one of its flattened
     /// child sessions. Only the methods in [`FORWARDED_CDP_EVENTS`] are forwarded, and only by an
     /// engine that announced [`FEATURE_CDP_EVENTS`].
-    DevtoolsEvent { tab: String, session: Option<String>, method: String, params: String },
+    DevtoolsEvent {
+        tab: String,
+        session: Option<String>,
+        method: String,
+        params: String,
+    },
     /// What this engine build supports beyond the base protocol, printed once before any other
     /// event. An engine that predates it prints none, which reads as no features.
-    Features { names: Vec<String> },
+    Features {
+        names: Vec<String>,
+    },
     /// A login form was submitted in the tab's top frame: `payload` is the JSON that
     /// [`VAULT_CAPTURE_SCRIPT`] posted from its isolated world (`v`, `kind`, `origin`,
     /// `username`, `password`). Page script cannot reach that world's binding.
-    FormSubmitted { tab: String, payload: String },
+    FormSubmitted {
+        tab: String,
+        payload: String,
+    },
     /// The answer to [`Command::Extensions`]: `result` is one line of JSON (the extension list
     /// for [`ExtensionCall::List`]), or `{"message":...}` when `ok` is false.
-    Extensions { id: u32, ok: bool, result: String },
+    Extensions {
+        id: u32,
+        ok: bool,
+        result: String,
+    },
     /// A load in `tab` waits for the user: an untrusted certificate or a login. The engine holds
     /// it until Ferryx answers with [`Command::AnswerChallenge`]. `host` is the server (with its
     /// port when that is not the scheme's), `realm` the login realm, `detail` the certificate
@@ -427,26 +669,54 @@ pub enum Event {
         detail: Option<String>,
     },
     /// The engine dropped an unanswered challenge (its tab closed): the prompt goes.
-    ChallengeClosed { tab: String, request: u64 },
+    ChallengeClosed {
+        tab: String,
+        request: u64,
+    },
     /// The tab's page opened a JavaScript dialog (`kind` is `alert`, `confirm`, `prompt` or
     /// `beforeunload`), which blocks the page's script until it closes. Reported from CDP
     /// `Page.javascriptDialogOpening`; an older Ferryx drops the unknown line.
-    DialogOpened { tab: String, kind: String, message: String },
+    DialogOpened {
+        tab: String,
+        kind: String,
+        message: String,
+    },
     /// The tab's JavaScript dialog closed (`Page.javascriptDialogClosed`).
-    DialogClosed { tab: String },
+    DialogClosed {
+        tab: String,
+    },
     // --- off-screen tabs (see [`osr`]) ---
     /// The tab paints into a new shared buffer file at `path` (under the user's runtime dir),
     /// laid out as [`osr::BufferLayout`]. Ferryx opens and unlinks it; every slot of an earlier
     /// generation is free again on both sides.
-    OsrBuffer { tab: String, generation: u32, width: u32, height: u32, stride: u32, slots: u32, path: String },
+    OsrBuffer {
+        tab: String,
+        generation: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        slots: u32,
+        path: String,
+    },
     /// Slot `slot` of buffer `generation` holds a new frame; `damage` is what changed since the
     /// frame shown before it (empty: the whole frame).
-    OsrFrame { tab: String, generation: u32, slot: u32, damage: Vec<Rect> },
+    OsrFrame {
+        tab: String,
+        generation: u32,
+        slot: u32,
+        damage: Vec<Rect>,
+    },
     /// The page's pointer cursor, as a CSS cursor keyword ([`osr::is_cursor_name`]).
-    OsrCursor { tab: String, cursor: String },
+    OsrCursor {
+        tab: String,
+        cursor: String,
+    },
     /// Where the page's text caret (or composition) is, in page pixels: Ferryx places its
     /// input-method window there.
-    OsrCaret { tab: String, rect: Rect },
+    OsrCaret {
+        tab: String,
+        rect: Rect,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -666,7 +936,11 @@ fn paths_field(paths: &[String]) -> String {
 }
 
 fn parse_paths(value: &str) -> Vec<String> {
-    value.split('\t').filter(|path| !path.is_empty()).map(str::to_string).collect()
+    value
+        .split('\t')
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Isolated-world name the engine runs [`VAULT_CAPTURE_SCRIPT`] and fill scripts in.
@@ -743,7 +1017,9 @@ fn parse_exact_field(field: &str) -> Option<String> {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' {
-            let hex = field.get(index + 1..index + 3).filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+            let hex = field
+                .get(index + 1..index + 3)
+                .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             index += 3;
         } else {
@@ -808,8 +1084,18 @@ fn rect_fields(rect: &Rect) -> String {
 impl Command {
     pub fn to_line(&self) -> String {
         match self {
-            Self::Open { tab, rect, visible, url } => {
-                format!("open {tab} {} {} {}", rect_fields(rect), flag(*visible), one_line(url))
+            Self::Open {
+                tab,
+                rect,
+                visible,
+                url,
+            } => {
+                format!(
+                    "open {tab} {} {} {}",
+                    rect_fields(rect),
+                    flag(*visible),
+                    one_line(url)
+                )
             }
             Self::Adopt { tab, popup } => format!("adopt {tab} {popup}"),
             Self::Bounds { tab, rect } => format!("bounds {tab} {}", rect_fields(rect)),
@@ -822,32 +1108,67 @@ impl Command {
             Self::Forward { tab } => format!("forward {tab}"),
             Self::Reload { tab, ignore_cache } => format!("reload {tab} {}", flag(*ignore_cache)),
             Self::Permission { request, allow } => format!("permission {request} {}", flag(*allow)),
-            Self::Find { tab, query, forward, match_case, find_next } => format!(
+            Self::Find {
+                tab,
+                query,
+                forward,
+                match_case,
+                find_next,
+            } => format!(
                 "find {tab} {} {} {} {}",
                 flag(*forward),
                 flag(*match_case),
                 flag(*find_next),
                 one_line(query)
             ),
-            Self::StopFind { tab, clear_selection } => format!("stopfind {tab} {}", flag(*clear_selection)),
+            Self::StopFind {
+                tab,
+                clear_selection,
+            } => format!("stopfind {tab} {}", flag(*clear_selection)),
             Self::Zoom { tab, percent } => format!("zoom {tab} {percent}"),
             Self::Print { tab } => format!("print {tab}"),
             Self::PrintPdf { tab, path } => format!("printpdf {tab} {}", one_line(path)),
-            Self::DownloadPath { download, path } => format!("dlpath {download} {}", one_line(path)),
-            Self::DownloadControl { download, action } => format!("dlctl {download} {}", action.token()),
-            Self::FileChosen { request, paths } => format!("filechosen {request} {}", paths_field(paths)),
-            Self::NotificationPermission { tab, state } => format!("notifyperm {tab} {}", state.token()),
-            Self::Devtools { tab, id, method, params } => {
+            Self::DownloadPath { download, path } => {
+                format!("dlpath {download} {}", one_line(path))
+            }
+            Self::DownloadControl { download, action } => {
+                format!("dlctl {download} {}", action.token())
+            }
+            Self::FileChosen { request, paths } => {
+                format!("filechosen {request} {}", paths_field(paths))
+            }
+            Self::NotificationPermission { tab, state } => {
+                format!("notifyperm {tab} {}", state.token())
+            }
+            Self::Devtools {
+                tab,
+                id,
+                method,
+                params,
+            } => {
                 format!("devtools {tab} {id} {method} {}", one_line(params))
             }
-            Self::SessionDevtools { tab, id, session, method, params } => {
-                format!("sdevtools {tab} {id} {session} {method} {}", one_line(params))
+            Self::SessionDevtools {
+                tab,
+                id,
+                session,
+                method,
+                params,
+            } => {
+                format!(
+                    "sdevtools {tab} {id} {session} {method} {}",
+                    one_line(params)
+                )
             }
             Self::ImportCookies { path } => format!("import-cookies {}", one_line(path)),
             Self::Fill { tab, script } => format!("fill {tab} {}", one_line(script)),
             Self::Focus { tab, address } => format!("focus {tab} {}", flag(*address)),
             Self::Extensions { id, call } => format!("extensions {id} {}", call.fields()),
-            Self::Appearance { dark, system, background } => format!(
+            Self::Appearance {
+                dark,
+                system,
+                background,
+            } => format!(
                 "appearance {} {} {}",
                 flag(*dark),
                 token_field(background.as_deref().unwrap_or_default()),
@@ -858,25 +1179,60 @@ impl Command {
                 ChallengeAnswer::Proceed => format!("challenge {request} proceed"),
                 ChallengeAnswer::Cancel => format!("challenge {request} cancel"),
                 ChallengeAnswer::Credentials { user, password } => {
-                    format!("challenge {request} creds {} {}", exact_field(user), exact_field(password))
+                    format!(
+                        "challenge {request} creds {} {}",
+                        exact_field(user),
+                        exact_field(password)
+                    )
                 }
             },
-            Self::OsrScale { tab, scale_permille } => format!("osr-scale {tab} {scale_permille}"),
-            Self::OsrRelease { tab, generation, slot } => format!("osr-release {tab} {generation} {slot}"),
-            Self::OsrMouse { tab, action, x, y, button, clicks, modifiers } => format!(
+            Self::OsrScale {
+                tab,
+                scale_permille,
+            } => format!("osr-scale {tab} {scale_permille}"),
+            Self::OsrRelease {
+                tab,
+                generation,
+                slot,
+            } => format!("osr-release {tab} {generation} {slot}"),
+            Self::OsrMouse {
+                tab,
+                action,
+                x,
+                y,
+                button,
+                clicks,
+                modifiers,
+            } => format!(
                 "osr-mouse {tab} {} {x} {y} {} {clicks} {modifiers}",
                 action.token(),
                 button.token()
             ),
-            Self::OsrWheel { tab, x, y, delta_x, delta_y, modifiers } => {
+            Self::OsrWheel {
+                tab,
+                x,
+                y,
+                delta_x,
+                delta_y,
+                modifiers,
+            } => {
                 format!("osr-wheel {tab} {x} {y} {delta_x} {delta_y} {modifiers}")
             }
-            Self::OsrKey { tab, action, key_code, native_code, character, modifiers } => format!(
+            Self::OsrKey {
+                tab,
+                action,
+                key_code,
+                native_code,
+                character,
+                modifiers,
+            } => format!(
                 "osr-key {tab} {} {key_code} {native_code} {character} {modifiers}",
                 action.token()
             ),
             Self::OsrIme { tab, action } => match action {
-                ImeAction::Set { text, start, end } => format!("osr-ime {tab} set {start} {end} {}", exact_field(text)),
+                ImeAction::Set { text, start, end } => {
+                    format!("osr-ime {tab} set {start} {end} {}", exact_field(text))
+                }
                 ImeAction::Commit { text } => format!("osr-ime {tab} commit {}", exact_field(text)),
                 ImeAction::Finish => format!("osr-ime {tab} finish"),
                 ImeAction::Cancel => format!("osr-ime {tab} cancel"),
@@ -886,7 +1242,10 @@ impl Command {
     }
 
     pub fn parse(line: &str) -> Option<Self> {
-        let (verb, rest) = line.trim_end().split_once(' ').unwrap_or((line.trim_end(), ""));
+        let (verb, rest) = line
+            .trim_end()
+            .split_once(' ')
+            .unwrap_or((line.trim_end(), ""));
         let tab_only = |rest: &str| fields(rest, 1).map(|(parts, _)| parts[0].to_string());
         match verb {
             "open" => {
@@ -900,29 +1259,54 @@ impl Command {
             }
             "adopt" => {
                 let (parts, _) = fields(rest, 2)?;
-                Some(Self::Adopt { tab: parts[0].to_string(), popup: parts[1].parse().ok()? })
+                Some(Self::Adopt {
+                    tab: parts[0].to_string(),
+                    popup: parts[1].parse().ok()?,
+                })
             }
             "bounds" => {
                 let (parts, _) = fields(rest, 5)?;
-                Some(Self::Bounds { tab: parts[0].to_string(), rect: parse_rect(&parts[1..5])? })
+                Some(Self::Bounds {
+                    tab: parts[0].to_string(),
+                    rect: parse_rect(&parts[1..5])?,
+                })
             }
-            "show" => Some(Self::Show { tab: tab_only(rest)? }),
-            "hide" => Some(Self::Hide { tab: tab_only(rest)? }),
+            "show" => Some(Self::Show {
+                tab: tab_only(rest)?,
+            }),
+            "hide" => Some(Self::Hide {
+                tab: tab_only(rest)?,
+            }),
             "raise" => Some(Self::Raise),
-            "close" => Some(Self::Close { tab: tab_only(rest)? }),
+            "close" => Some(Self::Close {
+                tab: tab_only(rest)?,
+            }),
             "navigate" => {
                 let (parts, url) = fields(rest, 1)?;
-                Some(Self::Navigate { tab: parts[0].to_string(), url: url.to_string() })
+                Some(Self::Navigate {
+                    tab: parts[0].to_string(),
+                    url: url.to_string(),
+                })
             }
-            "back" => Some(Self::Back { tab: tab_only(rest)? }),
-            "forward" => Some(Self::Forward { tab: tab_only(rest)? }),
+            "back" => Some(Self::Back {
+                tab: tab_only(rest)?,
+            }),
+            "forward" => Some(Self::Forward {
+                tab: tab_only(rest)?,
+            }),
             "reload" => {
                 let (parts, _) = fields(rest, 2)?;
-                Some(Self::Reload { tab: parts[0].to_string(), ignore_cache: parse_flag(parts[1])? })
+                Some(Self::Reload {
+                    tab: parts[0].to_string(),
+                    ignore_cache: parse_flag(parts[1])?,
+                })
             }
             "permission" => {
                 let (parts, _) = fields(rest, 2)?;
-                Some(Self::Permission { request: parts[0].parse().ok()?, allow: parse_flag(parts[1])? })
+                Some(Self::Permission {
+                    request: parts[0].parse().ok()?,
+                    allow: parse_flag(parts[1])?,
+                })
             }
             "find" => {
                 let (parts, query) = fields(rest, 4)?;
@@ -936,23 +1320,37 @@ impl Command {
             }
             "stopfind" => {
                 let (parts, _) = fields(rest, 2)?;
-                Some(Self::StopFind { tab: parts[0].to_string(), clear_selection: parse_flag(parts[1])? })
+                Some(Self::StopFind {
+                    tab: parts[0].to_string(),
+                    clear_selection: parse_flag(parts[1])?,
+                })
             }
             "zoom" => {
                 let (parts, _) = fields(rest, 2)?;
-                Some(Self::Zoom { tab: parts[0].to_string(), percent: parts[1].parse().ok()? })
+                Some(Self::Zoom {
+                    tab: parts[0].to_string(),
+                    percent: parts[1].parse().ok()?,
+                })
             }
-            "print" => Some(Self::Print { tab: tab_only(rest)? }),
+            "print" => Some(Self::Print {
+                tab: tab_only(rest)?,
+            }),
             "printpdf" => {
                 let (parts, path) = fields(rest, 1)?;
                 if path.is_empty() {
                     return None;
                 }
-                Some(Self::PrintPdf { tab: parts[0].to_string(), path: path.to_string() })
+                Some(Self::PrintPdf {
+                    tab: parts[0].to_string(),
+                    path: path.to_string(),
+                })
             }
             "dlpath" => {
                 let (parts, path) = fields(rest, 1)?;
-                Some(Self::DownloadPath { download: parts[0].parse().ok()?, path: path.to_string() })
+                Some(Self::DownloadPath {
+                    download: parts[0].parse().ok()?,
+                    path: path.to_string(),
+                })
             }
             "dlctl" => {
                 let (parts, _) = fields(rest, 2)?;
@@ -963,7 +1361,10 @@ impl Command {
             }
             "filechosen" => {
                 let (parts, paths) = fields(rest, 1)?;
-                Some(Self::FileChosen { request: parts[0].parse().ok()?, paths: parse_paths(paths) })
+                Some(Self::FileChosen {
+                    request: parts[0].parse().ok()?,
+                    paths: parse_paths(paths),
+                })
             }
             "notifyperm" => {
                 let (parts, _) = fields(rest, 2)?;
@@ -978,7 +1379,11 @@ impl Command {
                     tab: parts[0].to_string(),
                     id: parts[1].parse().ok()?,
                     method: parts[2].to_string(),
-                    params: if params.is_empty() { "{}".to_string() } else { params.to_string() },
+                    params: if params.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        params.to_string()
+                    },
                 })
             }
             "sdevtools" => {
@@ -991,34 +1396,55 @@ impl Command {
                     id: parts[1].parse().ok()?,
                     session: parts[2].to_string(),
                     method: parts[3].to_string(),
-                    params: if params.is_empty() { "{}".to_string() } else { params.to_string() },
+                    params: if params.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        params.to_string()
+                    },
                 })
             }
-            "import-cookies" if !rest.is_empty() => Some(Self::ImportCookies { path: rest.to_string() }),
+            "import-cookies" if !rest.is_empty() => Some(Self::ImportCookies {
+                path: rest.to_string(),
+            }),
             "fill" => {
                 let (parts, script) = fields(rest, 1)?;
-                Some(Self::Fill { tab: parts[0].to_string(), script: script.to_string() })
+                Some(Self::Fill {
+                    tab: parts[0].to_string(),
+                    script: script.to_string(),
+                })
             }
             "focus" => {
                 let (parts, _) = fields(rest, 2)?;
-                Some(Self::Focus { tab: parts[0].to_string(), address: parse_flag(parts[1])? })
+                Some(Self::Focus {
+                    tab: parts[0].to_string(),
+                    address: parse_flag(parts[1])?,
+                })
             }
             "extensions" => {
                 let (parts, call) = fields(rest, 1)?;
-                Some(Self::Extensions { id: parts[0].parse().ok()?, call: ExtensionCall::parse(call)? })
+                Some(Self::Extensions {
+                    id: parts[0].parse().ok()?,
+                    call: ExtensionCall::parse(call)?,
+                })
             }
             "appearance" => {
                 let (parts, tail) = fields(rest, 2)?;
                 let background = parse_token_field(parts[1]);
                 // The trailing `system` flag is optional so a line without it still parses.
-                let system = if tail.is_empty() { false } else { parse_flag(tail)? };
+                let system = if tail.is_empty() {
+                    false
+                } else {
+                    parse_flag(tail)?
+                };
                 Some(Self::Appearance {
                     dark: parse_flag(parts[0])?,
                     system,
                     background: (!background.is_empty()).then_some(background),
                 })
             }
-            "showdevtools" => Some(Self::ShowDevTools { tab: tab_only(rest)? }),
+            "showdevtools" => Some(Self::ShowDevTools {
+                tab: tab_only(rest)?,
+            }),
             "challenge" => {
                 let (parts, tail) = fields(rest, 2)?;
                 let request = parts[0].parse().ok()?;
@@ -1043,7 +1469,10 @@ impl Command {
                 let (parts, tail) = fields(rest, 2)?;
                 let scale_permille: u32 = parts[1].parse().ok()?;
                 (tail.is_empty() && (100..=8000).contains(&scale_permille)).then_some(())?;
-                Some(Self::OsrScale { tab: parts[0].to_string(), scale_permille })
+                Some(Self::OsrScale {
+                    tab: parts[0].to_string(),
+                    scale_permille,
+                })
             }
             "osr-release" => {
                 let (parts, tail) = fields(rest, 3)?;
@@ -1108,18 +1537,26 @@ impl Command {
                     "commit" => {
                         let (commit, rest) = fields(tail, 1)?;
                         rest.is_empty().then_some(())?;
-                        ImeAction::Commit { text: parse_exact_field(commit[0])? }
+                        ImeAction::Commit {
+                            text: parse_exact_field(commit[0])?,
+                        }
                     }
                     "finish" if tail.is_empty() => ImeAction::Finish,
                     "cancel" if tail.is_empty() => ImeAction::Cancel,
                     _ => return None,
                 };
-                Some(Self::OsrIme { tab: parts[0].to_string(), action })
+                Some(Self::OsrIme {
+                    tab: parts[0].to_string(),
+                    action,
+                })
             }
             "osr-focus" => {
                 let (parts, tail) = fields(rest, 2)?;
                 tail.is_empty().then_some(())?;
-                Some(Self::OsrFocus { tab: parts[0].to_string(), focused: parse_flag(parts[1])? })
+                Some(Self::OsrFocus {
+                    tab: parts[0].to_string(),
+                    focused: parse_flag(parts[1])?,
+                })
             }
             _ => None,
         }
@@ -1130,22 +1567,41 @@ impl Event {
     pub fn to_line(&self) -> String {
         let body = match self {
             Self::Created { tab, handle } => format!("created {tab} {handle}"),
-            Self::Popup { popup, handle, url, disposition, opener } => {
+            Self::Popup {
+                popup,
+                handle,
+                url,
+                disposition,
+                opener,
+            } => {
                 let mut line = format!("popup {popup} {handle} ");
                 if let Some(opener) = opener {
                     line.push_str(&format!("{POPUP_OPENER_PREFIX}{} ", token_field(opener)));
                 }
                 if let Some(disposition) = disposition {
-                    line.push_str(&format!("{POPUP_DISPOSITION_PREFIX}{} ", token_field(disposition)));
+                    line.push_str(&format!(
+                        "{POPUP_DISPOSITION_PREFIX}{} ",
+                        token_field(disposition)
+                    ));
                 }
                 line.push_str(&one_line(url));
                 line
             }
             Self::Address { tab, url } => format!("address {tab} {}", one_line(url)),
             Self::Title { tab, title } => format!("title {tab} {}", one_line(title)),
-            Self::Loading { tab, loading, can_go_back, can_go_forward, url } => {
-                let mut line =
-                    format!("loading {tab} {} {} {}", flag(*loading), flag(*can_go_back), flag(*can_go_forward));
+            Self::Loading {
+                tab,
+                loading,
+                can_go_back,
+                can_go_forward,
+                url,
+            } => {
+                let mut line = format!(
+                    "loading {tab} {} {} {}",
+                    flag(*loading),
+                    flag(*can_go_back),
+                    flag(*can_go_forward)
+                );
                 if let Some(url) = url.as_deref().filter(|url| !url.is_empty()) {
                     line.push(' ');
                     line.push_str(&one_line(url));
@@ -1163,31 +1619,67 @@ impl Event {
                 }
                 line
             }
-            Self::PermissionRequest { tab, request, kinds, origin } => {
-                format!("permission-request {tab} {request} {} {}", kinds_field(kinds), one_line(origin))
+            Self::PermissionRequest {
+                tab,
+                request,
+                kinds,
+                origin,
+            } => {
+                format!(
+                    "permission-request {tab} {request} {} {}",
+                    kinds_field(kinds),
+                    one_line(origin)
+                )
             }
-            Self::PermissionDismissed { tab, request } => format!("permission-dismissed {tab} {request}"),
+            Self::PermissionDismissed { tab, request } => {
+                format!("permission-dismissed {tab} {request}")
+            }
             Self::MediaAccess { tab, video, audio } => {
                 format!("media-access {tab} {} {}", flag(*video), flag(*audio))
             }
-            Self::FindResult { tab, count, active, final_update } => {
+            Self::FindResult {
+                tab,
+                count,
+                active,
+                final_update,
+            } => {
                 format!("findresult {tab} {count} {active} {}", flag(*final_update))
             }
-            Self::PdfDone { tab, ok, path } => format!("pdf {tab} {} {}", flag(*ok), one_line(path)),
-            Self::DownloadBegin { download, tab, total, url, name } => format!(
+            Self::PdfDone { tab, ok, path } => {
+                format!("pdf {tab} {} {}", flag(*ok), one_line(path))
+            }
+            Self::DownloadBegin {
+                download,
+                tab,
+                total,
+                url,
+                name,
+            } => format!(
                 "dlbegin {download} {} {} {} {}",
                 token_field(tab),
                 total_field(*total),
                 token_field(url),
                 one_line(name)
             ),
-            Self::DownloadUpdate { download, received, total, state, path } => format!(
+            Self::DownloadUpdate {
+                download,
+                received,
+                total,
+                state,
+                path,
+            } => format!(
                 "dlupdate {download} {received} {} {} {}",
                 total_field(*total),
                 state.token(),
                 one_line(path)
             ),
-            Self::FileDialog { request, tab, mode, accept, default_path } => format!(
+            Self::FileDialog {
+                request,
+                tab,
+                mode,
+                accept,
+                default_path,
+            } => format!(
                 "filedialog {request} {} {} {} {}",
                 token_field(tab),
                 mode.token(),
@@ -1197,22 +1689,43 @@ impl Event {
             Self::PageMessage { tab, url, message } => {
                 format!("pagemsg {tab} {} {}", token_field(url), one_line(message))
             }
-            Self::Devtools { tab, id, ok, result } => {
+            Self::Devtools {
+                tab,
+                id,
+                ok,
+                result,
+            } => {
                 format!("devtools {tab} {id} {} {}", flag(*ok), one_line(result))
             }
-            Self::DevtoolsEvent { tab, session, method, params } => format!(
+            Self::DevtoolsEvent {
+                tab,
+                session,
+                method,
+                params,
+            } => format!(
                 "devtools-event {tab} {} {method} {}",
                 session.as_deref().unwrap_or("-"),
                 one_line(params)
             ),
             Self::Features { names } => format!("features {}", names.join(",")),
             Self::FormSubmitted { tab, payload } => format!("form {tab} {}", one_line(payload)),
-            Self::Extensions { id, ok, result } => format!("extensions {id} {} {}", flag(*ok), one_line(result)),
-            Self::Challenge { tab, request, kind, host, realm, detail } => format!(
+            Self::Extensions { id, ok, result } => {
+                format!("extensions {id} {} {}", flag(*ok), one_line(result))
+            }
+            Self::Challenge {
+                tab,
+                request,
+                kind,
+                host,
+                realm,
+                detail,
+            } => format!(
                 "challenge {tab} {request} {} {} {} {}",
                 kind.token(),
                 exact_field(host),
-                realm.as_deref().map_or_else(|| "-".to_string(), exact_field),
+                realm
+                    .as_deref()
+                    .map_or_else(|| "-".to_string(), exact_field),
                 one_line(detail.as_deref().unwrap_or_default())
             ),
             Self::ChallengeClosed { tab, request } => format!("challenge-closed {tab} {request}"),
@@ -1220,11 +1733,30 @@ impl Event {
                 format!("dialog {tab} {} {}", exact_field(kind), one_line(message))
             }
             Self::DialogClosed { tab } => format!("dialog-closed {tab}"),
-            Self::OsrBuffer { tab, generation, width, height, stride, slots, path } => {
-                format!("osr-buffer {tab} {generation} {width} {height} {stride} {slots} {}", one_line(path))
+            Self::OsrBuffer {
+                tab,
+                generation,
+                width,
+                height,
+                stride,
+                slots,
+                path,
+            } => {
+                format!(
+                    "osr-buffer {tab} {generation} {width} {height} {stride} {slots} {}",
+                    one_line(path)
+                )
             }
-            Self::OsrFrame { tab, generation, slot, damage } => {
-                format!("osr-frame {tab} {generation} {slot} {}", osr::rects_field(damage))
+            Self::OsrFrame {
+                tab,
+                generation,
+                slot,
+                damage,
+            } => {
+                format!(
+                    "osr-frame {tab} {generation} {slot} {}",
+                    osr::rects_field(damage)
+                )
             }
             Self::OsrCursor { tab, cursor } => format!("osr-cursor {tab} {cursor}"),
             Self::OsrCaret { tab, rect } => format!("osr-caret {tab} {}", rect_fields(rect)),
@@ -1234,12 +1766,17 @@ impl Event {
 
     /// Parses an engine stdout line; `None` for lines that are not protocol events.
     pub fn parse(line: &str) -> Option<Self> {
-        let body = line.trim_end_matches(['\r', '\n']).strip_prefix(EVENT_PREFIX)?;
+        let body = line
+            .trim_end_matches(['\r', '\n'])
+            .strip_prefix(EVENT_PREFIX)?;
         let (verb, rest) = body.split_once(' ').unwrap_or((body, ""));
         match verb {
             "created" => {
                 let (parts, _) = fields(rest, 2)?;
-                Some(Self::Created { tab: parts[0].to_string(), handle: parts[1].parse().ok()? })
+                Some(Self::Created {
+                    tab: parts[0].to_string(),
+                    handle: parts[1].parse().ok()?,
+                })
             }
             "popup" => {
                 let (parts, tail) = fields(rest, 2)?;
@@ -1267,11 +1804,17 @@ impl Event {
             }
             "address" => {
                 let (parts, url) = fields(rest, 1)?;
-                Some(Self::Address { tab: parts[0].to_string(), url: url.to_string() })
+                Some(Self::Address {
+                    tab: parts[0].to_string(),
+                    url: url.to_string(),
+                })
             }
             "title" => {
                 let (parts, title) = fields(rest, 1)?;
-                Some(Self::Title { tab: parts[0].to_string(), title: title.to_string() })
+                Some(Self::Title {
+                    tab: parts[0].to_string(),
+                    title: title.to_string(),
+                })
             }
             "loading" => {
                 let (parts, url) = fields(rest, 4)?;
@@ -1285,7 +1828,10 @@ impl Event {
             }
             "closed" => {
                 let (parts, reason) = fields(rest, 1)?;
-                Some(Self::Closed { tab: parts[0].to_string(), reason: ClosedReason::parse(reason.trim()) })
+                Some(Self::Closed {
+                    tab: parts[0].to_string(),
+                    reason: ClosedReason::parse(reason.trim()),
+                })
             }
             "crashed" => {
                 let parts: Vec<&str> = rest.split(' ').filter(|part| !part.is_empty()).collect();
@@ -1295,7 +1841,10 @@ impl Event {
                 Some(Self::Crashed {
                     tabs: parts
                         .chunks(2)
-                        .map(|pair| CrashedTab { tab: pair[0].to_string(), url: parse_token_field(pair[1]) })
+                        .map(|pair| CrashedTab {
+                            tab: pair[0].to_string(),
+                            url: parse_token_field(pair[1]),
+                        })
                         .collect(),
                 })
             }
@@ -1310,7 +1859,10 @@ impl Event {
             }
             "permission-dismissed" => {
                 let (parts, _) = fields(rest, 2)?;
-                Some(Self::PermissionDismissed { tab: parts[0].to_string(), request: parts[1].parse().ok()? })
+                Some(Self::PermissionDismissed {
+                    tab: parts[0].to_string(),
+                    request: parts[1].parse().ok()?,
+                })
             }
             "media-access" => {
                 let (parts, _) = fields(rest, 3)?;
@@ -1331,7 +1883,11 @@ impl Event {
             }
             "pdf" => {
                 let (parts, path) = fields(rest, 2)?;
-                Some(Self::PdfDone { tab: parts[0].to_string(), ok: parse_flag(parts[1])?, path: path.to_string() })
+                Some(Self::PdfDone {
+                    tab: parts[0].to_string(),
+                    ok: parse_flag(parts[1])?,
+                    path: path.to_string(),
+                })
             }
             "dlbegin" => {
                 let (parts, name) = fields(rest, 4)?;
@@ -1391,15 +1947,26 @@ impl Event {
                     tab: parts[0].to_string(),
                     session,
                     method: parts[2].to_string(),
-                    params: if params.is_empty() { "{}".to_string() } else { params.to_string() },
+                    params: if params.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        params.to_string()
+                    },
                 })
             }
             "features" => Some(Self::Features {
-                names: rest.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect(),
+                names: rest
+                    .split(',')
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .collect(),
             }),
             "form" => {
                 let (parts, payload) = fields(rest, 1)?;
-                Some(Self::FormSubmitted { tab: parts[0].to_string(), payload: payload.to_string() })
+                Some(Self::FormSubmitted {
+                    tab: parts[0].to_string(),
+                    payload: payload.to_string(),
+                })
             }
             "extensions" => {
                 let (parts, result) = fields(rest, 2)?;
@@ -1423,7 +1990,10 @@ impl Event {
             }
             "challenge-closed" => {
                 let (parts, _) = fields(rest, 2)?;
-                Some(Self::ChallengeClosed { tab: parts[0].to_string(), request: parts[1].parse().ok()? })
+                Some(Self::ChallengeClosed {
+                    tab: parts[0].to_string(),
+                    request: parts[1].parse().ok()?,
+                })
             }
             "dialog" => {
                 let (parts, message) = fields(rest, 2)?;
@@ -1435,12 +2005,18 @@ impl Event {
             }
             "dialog-closed" => {
                 let (parts, _) = fields(rest, 1)?;
-                Some(Self::DialogClosed { tab: parts[0].to_string() })
+                Some(Self::DialogClosed {
+                    tab: parts[0].to_string(),
+                })
             }
             "osr-buffer" => {
                 let (parts, path) = fields(rest, 6)?;
-                let (width, height, stride, slots) =
-                    (parts[2].parse().ok()?, parts[3].parse().ok()?, parts[4].parse().ok()?, parts[5].parse().ok()?);
+                let (width, height, stride, slots) = (
+                    parts[2].parse().ok()?,
+                    parts[3].parse().ok()?,
+                    parts[4].parse().ok()?,
+                    parts[5].parse().ok()?,
+                );
                 osr::BufferLayout::checked(width, height, stride, slots)?;
                 (!path.is_empty()).then_some(())?;
                 Some(Self::OsrBuffer {
@@ -1466,12 +2042,18 @@ impl Event {
             "osr-cursor" => {
                 let (parts, tail) = fields(rest, 2)?;
                 (tail.is_empty() && osr::is_cursor_name(parts[1])).then_some(())?;
-                Some(Self::OsrCursor { tab: parts[0].to_string(), cursor: parts[1].to_string() })
+                Some(Self::OsrCursor {
+                    tab: parts[0].to_string(),
+                    cursor: parts[1].to_string(),
+                })
             }
             "osr-caret" => {
                 let (parts, tail) = fields(rest, 5)?;
                 tail.is_empty().then_some(())?;
-                Some(Self::OsrCaret { tab: parts[0].to_string(), rect: parse_rect(&parts[1..5])? })
+                Some(Self::OsrCaret {
+                    tab: parts[0].to_string(),
+                    rect: parse_rect(&parts[1..5])?,
+                })
             }
             _ => None,
         }
@@ -1483,7 +2065,12 @@ mod tests {
     use super::*;
 
     fn rect() -> Rect {
-        Rect { x: -4, y: 20, width: 800, height: 600 }
+        Rect {
+            x: -4,
+            y: 20,
+            width: 800,
+            height: 600,
+        }
     }
 
     #[test]
@@ -1496,19 +2083,37 @@ mod tests {
                 visible: true,
                 url: "https://example.com/a b?q=1".into(),
             },
-            Command::Adopt { tab: tab.clone(), popup: 7 },
-            Command::Bounds { tab: tab.clone(), rect: rect() },
+            Command::Adopt {
+                tab: tab.clone(),
+                popup: 7,
+            },
+            Command::Bounds {
+                tab: tab.clone(),
+                rect: rect(),
+            },
             Command::Show { tab: tab.clone() },
             Command::Hide { tab: tab.clone() },
             Command::Raise,
             Command::Close { tab: tab.clone() },
-            Command::Navigate { tab: tab.clone(), url: "https://example.com/".into() },
+            Command::Navigate {
+                tab: tab.clone(),
+                url: "https://example.com/".into(),
+            },
             Command::Back { tab: tab.clone() },
             Command::Forward { tab: tab.clone() },
-            Command::Reload { tab: tab.clone(), ignore_cache: true },
+            Command::Reload {
+                tab: tab.clone(),
+                ignore_cache: true,
+            },
             Command::Raise,
-            Command::Permission { request: u64::MAX, allow: true },
-            Command::Permission { request: 0, allow: false },
+            Command::Permission {
+                request: u64::MAX,
+                allow: true,
+            },
+            Command::Permission {
+                request: 0,
+                allow: false,
+            },
             Command::Devtools {
                 tab: tab.clone(),
                 id: 42,
@@ -1522,17 +2127,42 @@ mod tests {
                 method: "Runtime.evaluate".into(),
                 params: r#"{"expression":"1","contextId":7}"#.into(),
             },
-            Command::ImportCookies { path: "/data/browser-cef/default/ferryx import.tsv".into() },
-            Command::Focus { tab: tab.clone(), address: true },
-            Command::Focus { tab: tab.clone(), address: false },
-            Command::Appearance { dark: true, system: false, background: Some("#1e1e1e".into()) },
-            Command::Appearance { dark: false, system: true, background: None },
+            Command::ImportCookies {
+                path: "/data/browser-cef/default/ferryx import.tsv".into(),
+            },
+            Command::Focus {
+                tab: tab.clone(),
+                address: true,
+            },
+            Command::Focus {
+                tab: tab.clone(),
+                address: false,
+            },
+            Command::Appearance {
+                dark: true,
+                system: false,
+                background: Some("#1e1e1e".into()),
+            },
+            Command::Appearance {
+                dark: false,
+                system: true,
+                background: None,
+            },
             Command::ShowDevTools { tab: tab.clone() },
-            Command::AnswerChallenge { request: u64::MAX, answer: ChallengeAnswer::Proceed },
-            Command::AnswerChallenge { request: 0, answer: ChallengeAnswer::Cancel },
+            Command::AnswerChallenge {
+                request: u64::MAX,
+                answer: ChallengeAnswer::Proceed,
+            },
+            Command::AnswerChallenge {
+                request: 0,
+                answer: ChallengeAnswer::Cancel,
+            },
             Command::AnswerChallenge {
                 request: 9,
-                answer: ChallengeAnswer::Credentials { user: "me@corp".into(), password: "hunter2".into() },
+                answer: ChallengeAnswer::Credentials {
+                    user: "me@corp".into(),
+                    password: "hunter2".into(),
+                },
             },
         ];
         for command in commands {
@@ -1542,9 +2172,19 @@ mod tests {
 
     #[test]
     fn a_challenge_answer_debug_hides_the_password() {
-        let answer = ChallengeAnswer::Credentials { user: "me@corp".into(), password: "hunter2".into() };
-        let command = Command::AnswerChallenge { request: 9, answer: answer.clone() };
-        for debug in [format!("{answer:?}"), format!("{command:?}"), format!("{command:#?}")] {
+        let answer = ChallengeAnswer::Credentials {
+            user: "me@corp".into(),
+            password: "hunter2".into(),
+        };
+        let command = Command::AnswerChallenge {
+            request: 9,
+            answer: answer.clone(),
+        };
+        for debug in [
+            format!("{answer:?}"),
+            format!("{command:?}"),
+            format!("{command:#?}"),
+        ] {
             assert!(!debug.contains("hunter2"), "{debug}");
             assert!(debug.contains("me@corp"), "{debug}");
         }
@@ -1554,7 +2194,11 @@ mod tests {
     fn an_appearance_line_without_the_system_flag_still_parses() {
         assert_eq!(
             Command::parse("appearance 1 #1e1e1e"),
-            Some(Command::Appearance { dark: true, system: false, background: Some("#1e1e1e".into()) })
+            Some(Command::Appearance {
+                dark: true,
+                system: false,
+                background: Some("#1e1e1e".into())
+            })
         );
         assert_eq!(Command::parse("appearance 1 - x"), None);
     }
@@ -1571,7 +2215,10 @@ mod tests {
         for (user, password) in tricky {
             let command = Command::AnswerChallenge {
                 request: 3,
-                answer: ChallengeAnswer::Credentials { user: user.into(), password: password.into() },
+                answer: ChallengeAnswer::Credentials {
+                    user: user.into(),
+                    password: password.into(),
+                },
             };
             let line = command.to_line();
             assert!(!line.contains(['\n', '\r']), "{line:?}");
@@ -1581,9 +2228,15 @@ mod tests {
 
     #[test]
     fn challenge_lines_with_a_bad_kind_or_action_are_refused() {
-        assert_eq!(Event::parse("@ferryx challenge b1 4 telepathy a.test - "), None);
+        assert_eq!(
+            Event::parse("@ferryx challenge b1 4 telepathy a.test - "),
+            None
+        );
         assert_eq!(Event::parse("@ferryx challenge b1 x cert a.test - "), None);
-        assert_eq!(Event::parse("@ferryx challenge b1 4 auth a.test %zz "), None);
+        assert_eq!(
+            Event::parse("@ferryx challenge b1 4 auth a.test %zz "),
+            None
+        );
         assert_eq!(Event::parse("@ferryx challenge b1 4 auth"), None);
         assert_eq!(Event::parse("@ferryx challenge-closed b1 x"), None);
         assert_eq!(Command::parse("challenge 4 maybe"), None);
@@ -1600,8 +2253,17 @@ mod tests {
     fn every_event_survives_a_round_trip() {
         let tab = "b1".to_string();
         let events = [
-            Event::Created { tab: tab.clone(), handle: 132_456 },
-            Event::Popup { popup: 3, handle: 0, url: "chrome://newtab/".into(), disposition: None, opener: None },
+            Event::Created {
+                tab: tab.clone(),
+                handle: 132_456,
+            },
+            Event::Popup {
+                popup: 3,
+                handle: 0,
+                url: "chrome://newtab/".into(),
+                disposition: None,
+                opener: None,
+            },
             Event::Popup {
                 popup: 4,
                 handle: 9,
@@ -1616,17 +2278,41 @@ mod tests {
                 disposition: Some("new_popup".into()),
                 opener: Some("b1".into()),
             },
-            Event::Popup { popup: 6, handle: 0, url: "https://a.test/z".into(), disposition: None, opener: Some("b2".into()) },
+            Event::Popup {
+                popup: 6,
+                handle: 0,
+                url: "https://a.test/z".into(),
+                disposition: None,
+                opener: Some("b2".into()),
+            },
             Event::Crashed { tabs: Vec::new() },
             Event::Crashed {
                 tabs: vec![
-                    CrashedTab { tab: "b1".into(), url: "https://a.test/".into() },
-                    CrashedTab { tab: "b2".into(), url: String::new() },
+                    CrashedTab {
+                        tab: "b1".into(),
+                        url: "https://a.test/".into(),
+                    },
+                    CrashedTab {
+                        tab: "b2".into(),
+                        url: String::new(),
+                    },
                 ],
             },
-            Event::Address { tab: tab.clone(), url: "https://a.test/".into() },
-            Event::Title { tab: tab.clone(), title: "Inbox (3) - mail".into() },
-            Event::Loading { tab: tab.clone(), loading: false, can_go_back: true, can_go_forward: false, url: None },
+            Event::Address {
+                tab: tab.clone(),
+                url: "https://a.test/".into(),
+            },
+            Event::Title {
+                tab: tab.clone(),
+                title: "Inbox (3) - mail".into(),
+            },
+            Event::Loading {
+                tab: tab.clone(),
+                loading: false,
+                can_go_back: true,
+                can_go_forward: false,
+                url: None,
+            },
             Event::Loading {
                 tab: tab.clone(),
                 loading: true,
@@ -1646,15 +2332,27 @@ mod tests {
                 kinds: PermissionKind::ALL.to_vec(),
                 origin: "https://a.test".into(),
             },
-            Event::PermissionDismissed { tab: tab.clone(), request: 42 },
-            Event::MediaAccess { tab: tab.clone(), video: true, audio: false },
+            Event::PermissionDismissed {
+                tab: tab.clone(),
+                request: 42,
+            },
+            Event::MediaAccess {
+                tab: tab.clone(),
+                video: true,
+                audio: false,
+            },
             Event::Devtools {
                 tab: tab.clone(),
                 id: 9,
                 ok: true,
                 result: r#"{"result":{"type":"string","value":"a b"}}"#.into(),
             },
-            Event::Devtools { tab: tab.clone(), id: 10, ok: false, result: r#"{"message":"no browser"}"#.into() },
+            Event::Devtools {
+                tab: tab.clone(),
+                id: 10,
+                ok: false,
+                result: r#"{"message":"no browser"}"#.into(),
+            },
             Event::DevtoolsEvent {
                 tab: tab.clone(),
                 session: None,
@@ -1667,7 +2365,12 @@ mod tests {
                 method: "Target.attachedToTarget".into(),
                 params: r#"{"sessionId":"D4","targetInfo":{"type":"iframe"}}"#.into(),
             },
-            Event::Features { names: ENGINE_FEATURES.iter().map(|name| name.to_string()).collect() },
+            Event::Features {
+                names: ENGINE_FEATURES
+                    .iter()
+                    .map(|name| name.to_string())
+                    .collect(),
+            },
             Event::Features { names: Vec::new() },
             Event::Challenge {
                 tab: tab.clone(),
@@ -1693,13 +2396,33 @@ mod tests {
                 realm: Some("-".into()),
                 detail: None,
             },
-            Event::ChallengeClosed { tab: tab.clone(), request: 7 },
-            Event::DialogOpened { tab: tab.clone(), kind: "confirm".into(), message: "Leave this page? 100% sure".into() },
-            Event::DialogOpened { tab: tab.clone(), kind: "alert".into(), message: String::new() },
+            Event::ChallengeClosed {
+                tab: tab.clone(),
+                request: 7,
+            },
+            Event::DialogOpened {
+                tab: tab.clone(),
+                kind: "confirm".into(),
+                message: "Leave this page? 100% sure".into(),
+            },
+            Event::DialogOpened {
+                tab: tab.clone(),
+                kind: "alert".into(),
+                message: String::new(),
+            },
             Event::DialogClosed { tab: tab.clone() },
-            Event::Closed { tab: tab.clone(), reason: ClosedReason::CreateFailed },
-            Event::Closed { tab: tab.clone(), reason: ClosedReason::EngineExited },
-            Event::Closed { tab, reason: ClosedReason::Page },
+            Event::Closed {
+                tab: tab.clone(),
+                reason: ClosedReason::CreateFailed,
+            },
+            Event::Closed {
+                tab: tab.clone(),
+                reason: ClosedReason::EngineExited,
+            },
+            Event::Closed {
+                tab,
+                reason: ClosedReason::Page,
+            },
         ];
         for event in events {
             assert_eq!(Event::parse(&event.to_line()), Some(event));
@@ -1712,7 +2435,13 @@ mod tests {
     fn a_loading_line_carries_the_main_frame_url_and_old_lines_still_parse() {
         assert_eq!(
             Event::parse("@ferryx loading b1 0 1 0"),
-            Some(Event::Loading { tab: "b1".into(), loading: false, can_go_back: true, can_go_forward: false, url: None })
+            Some(Event::Loading {
+                tab: "b1".into(),
+                loading: false,
+                can_go_back: true,
+                can_go_forward: false,
+                url: None
+            })
         );
         let event = Event::Loading {
             tab: "b1".into(),
@@ -1721,7 +2450,10 @@ mod tests {
             can_go_forward: false,
             url: Some("https://a.test/next".into()),
         };
-        assert_eq!(event.to_line(), "@ferryx loading b1 0 1 0 https://a.test/next");
+        assert_eq!(
+            event.to_line(),
+            "@ferryx loading b1 0 1 0 https://a.test/next"
+        );
         assert_eq!(Event::parse(&event.to_line()), Some(event));
     }
 
@@ -1729,27 +2461,56 @@ mod tests {
     /// still writes the old line, and an unknown reason from a newer engine closes the tab.
     #[test]
     fn a_closed_line_carries_why_and_old_lines_still_parse() {
-        assert_eq!(Event::parse("@ferryx closed b1"), Some(Event::Closed { tab: "b1".into(), reason: ClosedReason::Page }));
-        assert_eq!(Event::Closed { tab: "b1".into(), reason: ClosedReason::Page }.to_line(), "@ferryx closed b1");
         assert_eq!(
-            Event::Closed { tab: "b1".into(), reason: ClosedReason::CreateFailed }.to_line(),
+            Event::parse("@ferryx closed b1"),
+            Some(Event::Closed {
+                tab: "b1".into(),
+                reason: ClosedReason::Page
+            })
+        );
+        assert_eq!(
+            Event::Closed {
+                tab: "b1".into(),
+                reason: ClosedReason::Page
+            }
+            .to_line(),
+            "@ferryx closed b1"
+        );
+        assert_eq!(
+            Event::Closed {
+                tab: "b1".into(),
+                reason: ClosedReason::CreateFailed
+            }
+            .to_line(),
             "@ferryx closed b1 create-failed"
         );
         assert_eq!(
             Event::parse("@ferryx closed b1 future-reason"),
-            Some(Event::Closed { tab: "b1".into(), reason: ClosedReason::Page })
+            Some(Event::Closed {
+                tab: "b1".into(),
+                reason: ClosedReason::Page
+            })
         );
     }
 
     #[test]
     fn an_empty_title_and_a_line_break_in_a_title_stay_on_one_line() {
-        let empty = Event::Title { tab: "b1".into(), title: String::new() };
+        let empty = Event::Title {
+            tab: "b1".into(),
+            title: String::new(),
+        };
         assert_eq!(Event::parse(&empty.to_line()), Some(empty));
-        let broken = Event::Title { tab: "b1".into(), title: "a\nb".into() };
+        let broken = Event::Title {
+            tab: "b1".into(),
+            title: "a\nb".into(),
+        };
         assert!(!broken.to_line().contains('\n'));
         assert_eq!(
             Event::parse(&broken.to_line()),
-            Some(Event::Title { tab: "b1".into(), title: "a b".into() })
+            Some(Event::Title {
+                tab: "b1".into(),
+                title: "a b".into()
+            })
         );
     }
 
@@ -1764,14 +2525,23 @@ mod tests {
         assert_eq!(Command::parse("dance b1"), None);
         assert_eq!(Command::parse("permission 7 yes"), None);
         assert_eq!(Command::parse("permission x 1"), None);
-        assert_eq!(Event::parse("@ferryx permission-request b1 7 camera,teleport https://a.test"), None);
+        assert_eq!(
+            Event::parse("@ferryx permission-request b1 7 camera,teleport https://a.test"),
+            None
+        );
         assert_eq!(Event::parse("@ferryx media-access b1 1"), None);
         assert_eq!(Event::parse("@ferryx crashed b1"), None);
         assert_eq!(Command::parse("appearance maybe -"), None);
         assert_eq!(Command::parse("showdevtools"), None);
         assert_eq!(
             Event::parse("@ferryx popup 1 0 https://a.test/"),
-            Some(Event::Popup { popup: 1, handle: 0, url: "https://a.test/".into(), disposition: None, opener: None })
+            Some(Event::Popup {
+                popup: 1,
+                handle: 0,
+                url: "https://a.test/".into(),
+                disposition: None,
+                opener: None
+            })
         );
     }
 
@@ -1779,9 +2549,15 @@ mod tests {
     fn a_crlf_line_from_a_windows_pipe_parses() {
         assert_eq!(
             Event::parse("@ferryx closed b1\r\n"),
-            Some(Event::Closed { tab: "b1".into(), reason: ClosedReason::Page })
+            Some(Event::Closed {
+                tab: "b1".into(),
+                reason: ClosedReason::Page
+            })
         );
-        assert_eq!(Command::parse("hide b1\r"), Some(Command::Hide { tab: "b1".into() }));
+        assert_eq!(
+            Command::parse("hide b1\r"),
+            Some(Command::Hide { tab: "b1".into() })
+        );
     }
 
     #[test]
@@ -1795,18 +2571,51 @@ mod tests {
                 match_case: true,
                 find_next: true,
             },
-            Command::StopFind { tab: tab.clone(), clear_selection: true },
-            Command::Zoom { tab: tab.clone(), percent: 125 },
+            Command::StopFind {
+                tab: tab.clone(),
+                clear_selection: true,
+            },
+            Command::Zoom {
+                tab: tab.clone(),
+                percent: 125,
+            },
             Command::Print { tab: tab.clone() },
-            Command::PrintPdf { tab: tab.clone(), path: "/Users/me/My Docs/page.pdf".into() },
-            Command::DownloadPath { download: 4, path: "C:\\Users\\me\\Downloads\\a b.zip".into() },
-            Command::DownloadPath { download: 4, path: String::new() },
-            Command::DownloadControl { download: 4, action: DownloadAction::Pause },
-            Command::DownloadControl { download: 4, action: DownloadAction::Resume },
-            Command::DownloadControl { download: 4, action: DownloadAction::Cancel },
-            Command::FileChosen { request: 9, paths: vec!["/tmp/a b.png".into(), "/tmp/c.txt".into()] },
-            Command::FileChosen { request: 9, paths: Vec::new() },
-            Command::NotificationPermission { tab, state: PagePermission::Granted },
+            Command::PrintPdf {
+                tab: tab.clone(),
+                path: "/Users/me/My Docs/page.pdf".into(),
+            },
+            Command::DownloadPath {
+                download: 4,
+                path: "C:\\Users\\me\\Downloads\\a b.zip".into(),
+            },
+            Command::DownloadPath {
+                download: 4,
+                path: String::new(),
+            },
+            Command::DownloadControl {
+                download: 4,
+                action: DownloadAction::Pause,
+            },
+            Command::DownloadControl {
+                download: 4,
+                action: DownloadAction::Resume,
+            },
+            Command::DownloadControl {
+                download: 4,
+                action: DownloadAction::Cancel,
+            },
+            Command::FileChosen {
+                request: 9,
+                paths: vec!["/tmp/a b.png".into(), "/tmp/c.txt".into()],
+            },
+            Command::FileChosen {
+                request: 9,
+                paths: Vec::new(),
+            },
+            Command::NotificationPermission {
+                tab,
+                state: PagePermission::Granted,
+            },
         ];
         for command in commands {
             assert_eq!(Command::parse(&command.to_line()), Some(command));
@@ -1817,9 +2626,22 @@ mod tests {
     fn every_system_event_survives_a_round_trip() {
         let tab = "b1".to_string();
         let events = [
-            Event::FindResult { tab: tab.clone(), count: 12, active: 3, final_update: true },
-            Event::PdfDone { tab: tab.clone(), ok: true, path: "/tmp/My Page.pdf".into() },
-            Event::PdfDone { tab: tab.clone(), ok: false, path: String::new() },
+            Event::FindResult {
+                tab: tab.clone(),
+                count: 12,
+                active: 3,
+                final_update: true,
+            },
+            Event::PdfDone {
+                tab: tab.clone(),
+                ok: true,
+                path: "/tmp/My Page.pdf".into(),
+            },
+            Event::PdfDone {
+                tab: tab.clone(),
+                ok: false,
+                path: String::new(),
+            },
             Event::DownloadBegin {
                 download: 7,
                 tab: tab.clone(),
@@ -1827,7 +2649,13 @@ mod tests {
                 url: "https://a.test/f?x=1".into(),
                 name: "My File (1).zip".into(),
             },
-            Event::DownloadBegin { download: 8, tab: String::new(), total: None, url: String::new(), name: "x".into() },
+            Event::DownloadBegin {
+                download: 8,
+                tab: String::new(),
+                total: None,
+                url: String::new(),
+                name: "x".into(),
+            },
             Event::DownloadUpdate {
                 download: 7,
                 received: 1024,
@@ -1886,7 +2714,10 @@ mod tests {
                 name: "a b".into(),
             })
         );
-        assert_eq!(Event::parse("@ferryx dlupdate 1 5 -1 exploded /tmp/x"), None);
+        assert_eq!(
+            Event::parse("@ferryx dlupdate 1 5 -1 exploded /tmp/x"),
+            None
+        );
         assert_eq!(Event::parse("@ferryx filedialog 1 b1 sideways - "), None);
         assert_eq!(Command::parse("dlctl 1 rewind"), None);
         assert_eq!(Command::parse("printpdf b1"), None);
@@ -1932,7 +2763,10 @@ mod tests {
             })
         );
         assert_eq!(Command::parse(r#"sdevtools b1 3 a"b Page.enable {}"#), None);
-        assert_eq!(Event::parse(r#"@ferryx devtools-event b1 {x} Network.loadingFinished {}"#), None);
+        assert_eq!(
+            Event::parse(r#"@ferryx devtools-event b1 {x} Network.loadingFinished {}"#),
+            None
+        );
         assert!(!is_cdp_session_id(&"a".repeat(129)));
         assert!(is_forwarded_cdp_event("Network.responseReceived"));
         assert!(!is_forwarded_cdp_event("Network.dataReceived"));
@@ -1940,12 +2774,18 @@ mod tests {
         assert!(is_forwarded_binding(MEDIA_FALLBACK_BINDING));
         assert!(!is_forwarded_binding(VAULT_BINDING_NAME));
         // An engine that predates features prints none; an empty line is no features.
-        assert_eq!(Event::parse("@ferryx features"), Some(Event::Features { names: Vec::new() }));
+        assert_eq!(
+            Event::parse("@ferryx features"),
+            Some(Event::Features { names: Vec::new() })
+        );
     }
 
     #[test]
     fn vault_fill_and_form_lines_round_trip_on_one_line() {
-        let fill = Command::Fill { tab: "b1".into(), script: "(() => { return 'a b'; })()".into() };
+        let fill = Command::Fill {
+            tab: "b1".into(),
+            script: "(() => { return 'a b'; })()".into(),
+        };
         assert_eq!(Command::parse(&fill.to_line()), Some(fill));
         let form = Event::FormSubmitted {
             tab: "b1".into(),
@@ -1976,7 +2816,10 @@ mod tests {
 
     #[test]
     fn json_string_escapes_quotes_controls_and_line_separators() {
-        assert_eq!(json_string("a\"b\\c\nd\u{1}\u{2028}"), r#""a\"b\\c\nd\u0001\u2028""#);
+        assert_eq!(
+            json_string("a\"b\\c\nd\u{1}\u{2028}"),
+            r#""a\"b\\c\nd\u0001\u2028""#
+        );
         assert!(VAULT_CAPTURE_SCRIPT.contains("formSubmitted"));
     }
 
@@ -1986,18 +2829,37 @@ mod tests {
     fn every_extension_call_and_answer_survives_a_round_trip() {
         let calls = [
             ExtensionCall::List,
-            ExtensionCall::SetEnabled { extension: EXTENSION.into(), enabled: false },
-            ExtensionCall::SetEnabled { extension: EXTENSION.into(), enabled: true },
-            ExtensionCall::Remove { extension: EXTENSION.into() },
-            ExtensionCall::Pin { extension: EXTENSION.into(), pinned: true },
+            ExtensionCall::SetEnabled {
+                extension: EXTENSION.into(),
+                enabled: false,
+            },
+            ExtensionCall::SetEnabled {
+                extension: EXTENSION.into(),
+                enabled: true,
+            },
+            ExtensionCall::Remove {
+                extension: EXTENSION.into(),
+            },
+            ExtensionCall::Pin {
+                extension: EXTENSION.into(),
+                pinned: true,
+            },
         ];
         for (id, call) in (1u32..).zip(calls) {
             let command = Command::Extensions { id, call };
             assert_eq!(Command::parse(&command.to_line()), Some(command));
         }
         let answers = [
-            Event::Extensions { id: 1, ok: true, result: r#"[{"id":"a","name":"A b"}]"#.into() },
-            Event::Extensions { id: 2, ok: false, result: r#"{"message":"cancelled"}"#.into() },
+            Event::Extensions {
+                id: 1,
+                ok: true,
+                result: r#"[{"id":"a","name":"A b"}]"#.into(),
+            },
+            Event::Extensions {
+                id: 2,
+                ok: false,
+                result: r#"{"message":"cancelled"}"#.into(),
+            },
         ];
         for answer in answers {
             assert!(!answer.to_line().contains('\n'));
@@ -2011,10 +2873,22 @@ mod tests {
         assert!(!is_extension_id("qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"));
         assert!(!is_extension_id(&EXTENSION[..31]));
         assert_eq!(Command::parse("extensions 1 remove ../../etc"), None);
-        assert_eq!(Command::parse(&format!("extensions 1 remove {}", EXTENSION.to_uppercase())), None);
-        assert_eq!(Command::parse(&format!("extensions 1 enable {EXTENSION} yes")), None);
-        assert_eq!(Command::parse(&format!("extensions 1 pin {EXTENSION}")), None);
-        assert_eq!(Command::parse(&format!("extensions 1 remove {EXTENSION} extra")), None);
+        assert_eq!(
+            Command::parse(&format!("extensions 1 remove {}", EXTENSION.to_uppercase())),
+            None
+        );
+        assert_eq!(
+            Command::parse(&format!("extensions 1 enable {EXTENSION} yes")),
+            None
+        );
+        assert_eq!(
+            Command::parse(&format!("extensions 1 pin {EXTENSION}")),
+            None
+        );
+        assert_eq!(
+            Command::parse(&format!("extensions 1 remove {EXTENSION} extra")),
+            None
+        );
         assert_eq!(Command::parse("extensions x list"), None);
         assert_eq!(Command::parse("extensions 1 list extra"), None);
         assert_eq!(Command::parse("extensions 1 dance"), None);
@@ -2027,8 +2901,15 @@ mod tests {
     fn off_screen_commands_survive_a_round_trip() {
         let tab = "osr-1".to_string();
         let commands = [
-            Command::OsrScale { tab: tab.clone(), scale_permille: 1250 },
-            Command::OsrRelease { tab: tab.clone(), generation: 3, slot: 2 },
+            Command::OsrScale {
+                tab: tab.clone(),
+                scale_permille: 1250,
+            },
+            Command::OsrRelease {
+                tab: tab.clone(),
+                generation: 3,
+                slot: 2,
+            },
             Command::OsrMouse {
                 tab: tab.clone(),
                 action: MouseAction::Down,
@@ -2038,17 +2919,77 @@ mod tests {
                 clicks: 2,
                 modifiers: osr::modifiers::SHIFT | osr::modifiers::LEFT_BUTTON,
             },
-            Command::OsrMouse { tab: tab.clone(), action: MouseAction::Leave, x: 0, y: 0, button: MouseButton::None, clicks: 0, modifiers: 0 },
-            Command::OsrWheel { tab: tab.clone(), x: 10, y: 20, delta_x: 0, delta_y: -120, modifiers: osr::modifiers::CONTROL },
-            Command::OsrKey { tab: tab.clone(), action: KeyAction::Down, key_code: 13, native_code: 36, character: 13, modifiers: 0 },
-            Command::OsrKey { tab: tab.clone(), action: KeyAction::Char, key_code: 0, native_code: 0, character: 0xAC00, modifiers: 0 },
-            Command::OsrIme { tab: tab.clone(), action: ImeAction::Set { text: "한 글 ".into(), start: 1, end: 3 } },
-            Command::OsrIme { tab: tab.clone(), action: ImeAction::Set { text: String::new(), start: 0, end: 0 } },
-            Command::OsrIme { tab: tab.clone(), action: ImeAction::Commit { text: "100% done".into() } },
-            Command::OsrIme { tab: tab.clone(), action: ImeAction::Finish },
-            Command::OsrIme { tab: tab.clone(), action: ImeAction::Cancel },
-            Command::OsrFocus { tab: tab.clone(), focused: true },
-            Command::OsrFocus { tab, focused: false },
+            Command::OsrMouse {
+                tab: tab.clone(),
+                action: MouseAction::Leave,
+                x: 0,
+                y: 0,
+                button: MouseButton::None,
+                clicks: 0,
+                modifiers: 0,
+            },
+            Command::OsrWheel {
+                tab: tab.clone(),
+                x: 10,
+                y: 20,
+                delta_x: 0,
+                delta_y: -120,
+                modifiers: osr::modifiers::CONTROL,
+            },
+            Command::OsrKey {
+                tab: tab.clone(),
+                action: KeyAction::Down,
+                key_code: 13,
+                native_code: 36,
+                character: 13,
+                modifiers: 0,
+            },
+            Command::OsrKey {
+                tab: tab.clone(),
+                action: KeyAction::Char,
+                key_code: 0,
+                native_code: 0,
+                character: 0xAC00,
+                modifiers: 0,
+            },
+            Command::OsrIme {
+                tab: tab.clone(),
+                action: ImeAction::Set {
+                    text: "한 글 ".into(),
+                    start: 1,
+                    end: 3,
+                },
+            },
+            Command::OsrIme {
+                tab: tab.clone(),
+                action: ImeAction::Set {
+                    text: String::new(),
+                    start: 0,
+                    end: 0,
+                },
+            },
+            Command::OsrIme {
+                tab: tab.clone(),
+                action: ImeAction::Commit {
+                    text: "100% done".into(),
+                },
+            },
+            Command::OsrIme {
+                tab: tab.clone(),
+                action: ImeAction::Finish,
+            },
+            Command::OsrIme {
+                tab: tab.clone(),
+                action: ImeAction::Cancel,
+            },
+            Command::OsrFocus {
+                tab: tab.clone(),
+                focused: true,
+            },
+            Command::OsrFocus {
+                tab,
+                focused: false,
+            },
         ];
         for command in commands {
             assert_eq!(Command::parse(&command.to_line()), Some(command));
@@ -2079,7 +3020,14 @@ mod tests {
         // Unknown modifier bits from the wire are dropped, not passed to CEF.
         assert_eq!(
             Command::parse("osr-wheel t 1 2 3 4 4294967295"),
-            Some(Command::OsrWheel { tab: "t".into(), x: 1, y: 2, delta_x: 3, delta_y: 4, modifiers: osr::modifiers::KNOWN })
+            Some(Command::OsrWheel {
+                tab: "t".into(),
+                x: 1,
+                y: 2,
+                delta_x: 3,
+                delta_y: 4,
+                modifiers: osr::modifiers::KNOWN
+            })
         );
     }
 
@@ -2096,15 +3044,44 @@ mod tests {
                 slots: osr::SLOT_COUNT,
                 path: "/run/user/1000/ferryx-osr-41 a".into(),
             },
-            Event::OsrFrame { tab: tab.clone(), generation: 7, slot: 1, damage: vec![] },
+            Event::OsrFrame {
+                tab: tab.clone(),
+                generation: 7,
+                slot: 1,
+                damage: vec![],
+            },
             Event::OsrFrame {
                 tab: tab.clone(),
                 generation: 7,
                 slot: 0,
-                damage: vec![Rect { x: 0, y: 0, width: 10, height: 10 }, Rect { x: 40, y: 2, width: 1, height: 1 }],
+                damage: vec![
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 10,
+                        height: 10,
+                    },
+                    Rect {
+                        x: 40,
+                        y: 2,
+                        width: 1,
+                        height: 1,
+                    },
+                ],
             },
-            Event::OsrCursor { tab: tab.clone(), cursor: "ew-resize".into() },
-            Event::OsrCaret { tab, rect: Rect { x: 4, y: 90, width: 1, height: 18 } },
+            Event::OsrCursor {
+                tab: tab.clone(),
+                cursor: "ew-resize".into(),
+            },
+            Event::OsrCaret {
+                tab,
+                rect: Rect {
+                    x: 4,
+                    y: 90,
+                    width: 1,
+                    height: 18,
+                },
+            },
         ];
         for event in events {
             assert_eq!(Event::parse(&event.to_line()), Some(event));

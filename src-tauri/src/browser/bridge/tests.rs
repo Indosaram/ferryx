@@ -31,23 +31,42 @@ fn trusted(kind: TrustedBridgeKind, attestation: Attestation) -> bool {
 fn parse_envelope_accepts_well_formed_v1_envelopes() {
     assert_eq!(
         parse_envelope(r#"{"v":1,"kind":"download","url":"https://example.com/a.zip"}"#),
-        Ok(TrustedAction::Download { url: "https://example.com/a.zip".into() })
+        Ok(TrustedAction::Download {
+            url: "https://example.com/a.zip".into()
+        })
     );
     assert_eq!(
         parse_envelope(r#"{"v":1,"kind":"link","url":"http://example.com/","modifier":true}"#),
-        Ok(TrustedAction::Link { url: "http://example.com/".into(), modifier: true, blank: false, background: false })
+        Ok(TrustedAction::Link {
+            url: "http://example.com/".into(),
+            modifier: true,
+            blank: false,
+            background: false
+        })
     );
     assert_eq!(
         parse_envelope(r#"{"v":1,"kind":"link","url":"https://example.com/"}"#),
-        Ok(TrustedAction::Link { url: "https://example.com/".into(), modifier: false, blank: false, background: false })
+        Ok(TrustedAction::Link {
+            url: "https://example.com/".into(),
+            modifier: false,
+            blank: false,
+            background: false
+        })
     );
     assert_eq!(
-        parse_envelope(r#"{"v":1,"kind":"popupOpen","url":"https://auth.example/","handle":"d1-p1","activationAgeMs":12.5}"#),
-        Ok(TrustedAction::PopupOpen { url: "https://auth.example/".into(), handle: "d1-p1".into() })
+        parse_envelope(
+            r#"{"v":1,"kind":"popupOpen","url":"https://auth.example/","handle":"d1-p1","activationAgeMs":12.5}"#
+        ),
+        Ok(TrustedAction::PopupOpen {
+            url: "https://auth.example/".into(),
+            handle: "d1-p1".into()
+        })
     );
     assert_eq!(
         parse_envelope(r#"{"v":1,"kind":"pickReady","token":"tok-1"}"#),
-        Ok(TrustedAction::PickReady { token: "tok-1".into() })
+        Ok(TrustedAction::PickReady {
+            token: "tok-1".into()
+        })
     );
     assert_eq!(
         parse_envelope(r#"{"v":1,"kind":"popupSelfClose"}"#),
@@ -55,7 +74,9 @@ fn parse_envelope_accepts_well_formed_v1_envelopes() {
     );
     assert_eq!(
         parse_envelope(r#"{"v":1,"kind":"scriptedOpen","url":"https://auth.example/"}"#),
-        Ok(TrustedAction::ScriptedOpen { url: "https://auth.example/".into() })
+        Ok(TrustedAction::ScriptedOpen {
+            url: "https://auth.example/".into()
+        })
     );
 }
 
@@ -70,31 +91,88 @@ fn parse_envelope_rejects_everything_else() {
         "h".repeat(200)
     );
     let cases: [(&str, &str); 25] = [
-        ("scripted open without url", r#"{"v":1,"kind":"scriptedOpen"}"#),
-        ("scripted open javascript", r#"{"v":1,"kind":"scriptedOpen","url":"javascript:alert(1)"}"#),
-        ("unknown field", r#"{"v":1,"kind":"download","url":"https://e.com/","extra":1}"#),
-        ("version 2", r#"{"v":2,"kind":"download","url":"https://e.com/"}"#),
-        ("missing version", r#"{"kind":"download","url":"https://e.com/"}"#),
-        ("unknown kind", r#"{"v":1,"kind":"shortcut","url":"https://e.com/"}"#),
-        ("javascript url", r#"{"v":1,"kind":"link","url":"javascript:alert(1)"}"#),
-        ("data url", r#"{"v":1,"kind":"download","url":"data:text/html,x"}"#),
-        ("file url", r#"{"v":1,"kind":"link","url":"file:///etc/passwd"}"#),
+        (
+            "scripted open without url",
+            r#"{"v":1,"kind":"scriptedOpen"}"#,
+        ),
+        (
+            "scripted open javascript",
+            r#"{"v":1,"kind":"scriptedOpen","url":"javascript:alert(1)"}"#,
+        ),
+        (
+            "unknown field",
+            r#"{"v":1,"kind":"download","url":"https://e.com/","extra":1}"#,
+        ),
+        (
+            "version 2",
+            r#"{"v":2,"kind":"download","url":"https://e.com/"}"#,
+        ),
+        (
+            "missing version",
+            r#"{"kind":"download","url":"https://e.com/"}"#,
+        ),
+        (
+            "unknown kind",
+            r#"{"v":1,"kind":"shortcut","url":"https://e.com/"}"#,
+        ),
+        (
+            "javascript url",
+            r#"{"v":1,"kind":"link","url":"javascript:alert(1)"}"#,
+        ),
+        (
+            "data url",
+            r#"{"v":1,"kind":"download","url":"data:text/html,x"}"#,
+        ),
+        (
+            "file url",
+            r#"{"v":1,"kind":"link","url":"file:///etc/passwd"}"#,
+        ),
         ("relative url", r#"{"v":1,"kind":"link","url":"/x"}"#),
         ("missing url", r#"{"v":1,"kind":"download"}"#),
-        ("popup without handle", r#"{"v":1,"kind":"popupOpen","url":"https://a.example/","activationAgeMs":1}"#),
-        ("popup without activation", r#"{"v":1,"kind":"popupOpen","url":"https://a.example/","handle":"p1"}"#),
-        ("stale activation", r#"{"v":1,"kind":"popupOpen","url":"https://a.example/","handle":"p1","activationAgeMs":1000.5}"#),
-        ("negative activation", r#"{"v":1,"kind":"popupOpen","url":"https://a.example/","handle":"p1","activationAgeMs":-1}"#),
+        (
+            "popup without handle",
+            r#"{"v":1,"kind":"popupOpen","url":"https://a.example/","activationAgeMs":1}"#,
+        ),
+        (
+            "popup without activation",
+            r#"{"v":1,"kind":"popupOpen","url":"https://a.example/","handle":"p1"}"#,
+        ),
+        (
+            "stale activation",
+            r#"{"v":1,"kind":"popupOpen","url":"https://a.example/","handle":"p1","activationAgeMs":1000.5}"#,
+        ),
+        (
+            "negative activation",
+            r#"{"v":1,"kind":"popupOpen","url":"https://a.example/","handle":"p1","activationAgeMs":-1}"#,
+        ),
         ("pick without token", r#"{"v":1,"kind":"pickReady"}"#),
         ("empty token", r#"{"v":1,"kind":"pickReady","token":"  "}"#),
         ("not json", "nope"),
-        ("blank not bool", r#"{"v":1,"kind":"link","url":"https://e.com/","blank":"yes"}"#),
-        ("external javascript", r#"{"v":1,"kind":"externalScheme","url":"javascript:alert(1)"}"#),
-        ("external data", r#"{"v":1,"kind":"externalScheme","url":"data:text/html,x"}"#),
-        ("external file", r#"{"v":1,"kind":"externalScheme","url":"file:///etc/passwd"}"#),
-        ("external https", r#"{"v":1,"kind":"externalScheme","url":"https://e.com/"}"#),
+        (
+            "blank not bool",
+            r#"{"v":1,"kind":"link","url":"https://e.com/","blank":"yes"}"#,
+        ),
+        (
+            "external javascript",
+            r#"{"v":1,"kind":"externalScheme","url":"javascript:alert(1)"}"#,
+        ),
+        (
+            "external data",
+            r#"{"v":1,"kind":"externalScheme","url":"data:text/html,x"}"#,
+        ),
+        (
+            "external file",
+            r#"{"v":1,"kind":"externalScheme","url":"file:///etc/passwd"}"#,
+        ),
+        (
+            "external https",
+            r#"{"v":1,"kind":"externalScheme","url":"https://e.com/"}"#,
+        ),
         ("external without url", r#"{"v":1,"kind":"externalScheme"}"#),
-        ("external relative", r#"{"v":1,"kind":"externalScheme","url":"/x"}"#),
+        (
+            "external relative",
+            r#"{"v":1,"kind":"externalScheme","url":"/x"}"#,
+        ),
     ];
     for (label, raw) in cases {
         assert!(parse_envelope(raw).is_err(), "{label} must be rejected");
@@ -118,7 +196,11 @@ fn admit_download_row() {
             if trusted(kind, attestation) {
                 assert_eq!(decision, Decision::Emit(emit), "{kind:?}/{attestation:?}");
             } else {
-                assert_eq!(decision, Decision::NeedsConfirmation(emit), "{kind:?}/{attestation:?}");
+                assert_eq!(
+                    decision,
+                    Decision::NeedsConfirmation(emit),
+                    "{kind:?}/{attestation:?}"
+                );
             }
         }
     }
@@ -142,7 +224,12 @@ fn admit_scripted_open_is_never_an_action() {
     for kind in KINDS {
         for attestation in ATTESTATIONS {
             assert_eq!(
-                admit(TrustedAction::ScriptedOpen { url: URL.into() }, attestation, kind, &ctx(true, None, &native, now)),
+                admit(
+                    TrustedAction::ScriptedOpen { url: URL.into() },
+                    attestation,
+                    kind,
+                    &ctx(true, None, &native, now)
+                ),
                 Decision::Deny(DENY_SCRIPTED_OPEN_NOT_AN_ACTION),
                 "{kind:?}/{attestation:?}"
             );
@@ -158,15 +245,31 @@ fn admit_link_row_downgrades_without_attestation() {
         for attestation in ATTESTATIONS {
             for modifier in [false, true] {
                 let decision = admit(
-                    TrustedAction::Link { url: url.into(), modifier, blank: false, background: false },
+                    TrustedAction::Link {
+                        url: url.into(),
+                        modifier,
+                        blank: false,
+                        background: false,
+                    },
                     attestation,
                     kind,
                     &ctx(false, None, &[], now),
                 );
                 if trusted(kind, attestation) {
-                    assert_eq!(decision, Decision::Emit(BridgeEmit::Link { url: url.into(), modifier, blank: false, background: false }));
+                    assert_eq!(
+                        decision,
+                        Decision::Emit(BridgeEmit::Link {
+                            url: url.into(),
+                            modifier,
+                            blank: false,
+                            background: false
+                        })
+                    );
                 } else {
-                    assert_eq!(decision, Decision::Downgrade(BridgeEmit::NavigateInTab { url: url.into() }));
+                    assert_eq!(
+                        decision,
+                        Decision::Downgrade(BridgeEmit::NavigateInTab { url: url.into() })
+                    );
                 }
             }
         }
@@ -174,17 +277,32 @@ fn admit_link_row_downgrades_without_attestation() {
     let native = [(url.to_string(), now)];
     assert_eq!(
         admit(
-            TrustedAction::Link { url: url.into(), modifier: true, blank: false, background: false },
+            TrustedAction::Link {
+                url: url.into(),
+                modifier: true,
+                blank: false,
+                background: false
+            },
             Attestation::NativeUserInitiated,
             TrustedBridgeKind::Unavailable,
             &ctx(false, None, &native, now + Duration::from_millis(1000)),
         ),
-        Decision::Emit(BridgeEmit::Link { url: url.into(), modifier: true, blank: false, background: false })
+        Decision::Emit(BridgeEmit::Link {
+            url: url.into(),
+            modifier: true,
+            blank: false,
+            background: false
+        })
     );
     // External link with a native record older than 1000 ms is downgraded.
     assert_eq!(
         admit(
-            TrustedAction::Link { url: url.into(), modifier: true, blank: false, background: false },
+            TrustedAction::Link {
+                url: url.into(),
+                modifier: true,
+                blank: false,
+                background: false
+            },
             Attestation::NativeUserInitiated,
             TrustedBridgeKind::Unavailable,
             &ctx(false, None, &native, now + Duration::from_millis(1001)),
@@ -195,7 +313,12 @@ fn admit_link_row_downgrades_without_attestation() {
     let other = [("https://example.com/other".to_string(), now)];
     assert_eq!(
         admit(
-            TrustedAction::Link { url: url.into(), modifier: true, blank: false, background: false },
+            TrustedAction::Link {
+                url: url.into(),
+                modifier: true,
+                blank: false,
+                background: false
+            },
             Attestation::NativeUserInitiated,
             TrustedBridgeKind::Unavailable,
             &ctx(false, None, &other, now),
@@ -205,7 +328,12 @@ fn admit_link_row_downgrades_without_attestation() {
     // A page-originated request cannot borrow a native record.
     assert_eq!(
         admit(
-            TrustedAction::Link { url: url.into(), modifier: true, blank: false, background: false },
+            TrustedAction::Link {
+                url: url.into(),
+                modifier: true,
+                blank: false,
+                background: false
+            },
             Attestation::None,
             TrustedBridgeKind::Unavailable,
             &ctx(false, None, &native, now),
@@ -218,21 +346,42 @@ fn admit_link_row_downgrades_without_attestation() {
 fn admit_popup_open_row_denies_without_activation() {
     let now = Instant::now();
     let url = "https://auth.example/authorize";
-    let action = || TrustedAction::PopupOpen { url: url.into(), handle: "d-p1".into() };
+    let action = || TrustedAction::PopupOpen {
+        url: url.into(),
+        handle: "d-p1".into(),
+    };
     for kind in KINDS {
         for attestation in ATTESTATIONS {
             let decision = admit(action(), attestation, kind, &ctx(false, None, &[], now));
             if trusted(kind, attestation) {
-                assert_eq!(decision, Decision::Emit(BridgeEmit::PopupOpen { url: url.into(), handle: "d-p1".into() }));
+                assert_eq!(
+                    decision,
+                    Decision::Emit(BridgeEmit::PopupOpen {
+                        url: url.into(),
+                        handle: "d-p1".into()
+                    })
+                );
             } else {
-                assert_eq!(decision, Decision::Deny(DENY_POPUP_ACTIVATION), "{kind:?}/{attestation:?}");
+                assert_eq!(
+                    decision,
+                    Decision::Deny(DENY_POPUP_ACTIVATION),
+                    "{kind:?}/{attestation:?}"
+                );
             }
         }
     }
     let native = [(url.to_string(), now)];
     assert_eq!(
-        admit(action(), Attestation::NativeUserInitiated, TrustedBridgeKind::Unavailable, &ctx(false, None, &native, now)),
-        Decision::Emit(BridgeEmit::PopupOpen { url: url.into(), handle: "d-p1".into() })
+        admit(
+            action(),
+            Attestation::NativeUserInitiated,
+            TrustedBridgeKind::Unavailable,
+            &ctx(false, None, &native, now)
+        ),
+        Decision::Emit(BridgeEmit::PopupOpen {
+            url: url.into(),
+            handle: "d-p1".into()
+        })
     );
     assert_eq!(
         admit(
@@ -248,20 +397,39 @@ fn admit_popup_open_row_denies_without_activation() {
 #[test]
 fn admit_pick_ready_row_requires_world_and_armed_token() {
     let now = Instant::now();
-    let pick = |token: &str| TrustedAction::PickReady { token: token.into() };
+    let pick = |token: &str| TrustedAction::PickReady {
+        token: token.into(),
+    };
     // Accepted only with Isolated kind, world attestation and the armed token.
     assert_eq!(
-        admit(pick("tok"), Attestation::IsolatedWorld, TrustedBridgeKind::Isolated, &ctx(false, Some("tok"), &[], now)),
-        Decision::Emit(BridgeEmit::ElementPicked { token: "tok".into() })
+        admit(
+            pick("tok"),
+            Attestation::IsolatedWorld,
+            TrustedBridgeKind::Isolated,
+            &ctx(false, Some("tok"), &[], now)
+        ),
+        Decision::Emit(BridgeEmit::ElementPicked {
+            token: "tok".into()
+        })
     );
     // Wrong token.
     assert_eq!(
-        admit(pick("guess"), Attestation::IsolatedWorld, TrustedBridgeKind::Isolated, &ctx(false, Some("tok"), &[], now)),
+        admit(
+            pick("guess"),
+            Attestation::IsolatedWorld,
+            TrustedBridgeKind::Isolated,
+            &ctx(false, Some("tok"), &[], now)
+        ),
         Decision::Deny(DENY_PICK_TOKEN)
     );
     // Absent token, and consumed token (the host clears it on accept, so the ctx is None).
     assert_eq!(
-        admit(pick("tok"), Attestation::IsolatedWorld, TrustedBridgeKind::Isolated, &ctx(false, None, &[], now)),
+        admit(
+            pick("tok"),
+            Attestation::IsolatedWorld,
+            TrustedBridgeKind::Isolated,
+            &ctx(false, None, &[], now)
+        ),
         Decision::Deny(DENY_PICK_TOKEN)
     );
     for kind in KINDS {
@@ -270,7 +438,12 @@ fn admit_pick_ready_row_requires_world_and_armed_token() {
                 continue;
             }
             assert_eq!(
-                admit(pick("tok"), attestation, kind, &ctx(false, Some("tok"), &[], now)),
+                admit(
+                    pick("tok"),
+                    attestation,
+                    kind,
+                    &ctx(false, Some("tok"), &[], now)
+                ),
                 Decision::Deny(DENY_PICK_UNAVAILABLE),
                 "{kind:?}/{attestation:?}"
             );
@@ -284,11 +457,21 @@ fn admit_popup_self_close_row_requires_a_popup_tab() {
     for kind in KINDS {
         for attestation in ATTESTATIONS {
             assert_eq!(
-                admit(TrustedAction::PopupSelfClose, attestation, kind, &ctx(true, None, &[], now)),
+                admit(
+                    TrustedAction::PopupSelfClose,
+                    attestation,
+                    kind,
+                    &ctx(true, None, &[], now)
+                ),
                 Decision::Emit(BridgeEmit::CloseSelf)
             );
             assert_eq!(
-                admit(TrustedAction::PopupSelfClose, attestation, kind, &ctx(false, None, &[], now)),
+                admit(
+                    TrustedAction::PopupSelfClose,
+                    attestation,
+                    kind,
+                    &ctx(false, None, &[], now)
+                ),
                 Decision::Deny(DENY_SELF_CLOSE_NOT_POPUP),
                 "{kind:?}/{attestation:?}"
             );
@@ -299,18 +482,26 @@ fn admit_popup_self_close_row_requires_a_popup_tab() {
 #[test]
 fn admit_geolocation_denied_is_a_refusal_notice_only_where_the_os_refused() {
     let now = Instant::now();
-    let denied = || TrustedAction::GeolocationDenied { origin: "https://embed.example".into() };
+    let denied = || TrustedAction::GeolocationDenied {
+        origin: "https://embed.example".into(),
+    };
     for kind in KINDS {
         for attestation in ATTESTATIONS {
             let decision = admit(denied(), attestation, kind, &ctx(false, None, &[], now));
             if cfg!(target_os = "macos") {
                 assert_eq!(
                     decision,
-                    Decision::Emit(BridgeEmit::GeolocationRefused { origin: "https://embed.example".into() }),
+                    Decision::Emit(BridgeEmit::GeolocationRefused {
+                        origin: "https://embed.example".into()
+                    }),
                     "{kind:?}/{attestation:?}"
                 );
             } else {
-                assert_eq!(decision, Decision::Deny(DENY_GEOLOCATION_ASKED), "{kind:?}/{attestation:?}");
+                assert_eq!(
+                    decision,
+                    Decision::Deny(DENY_GEOLOCATION_ASKED),
+                    "{kind:?}/{attestation:?}"
+                );
             }
         }
     }
@@ -321,24 +512,46 @@ fn admit_geolocation_denied_is_a_refusal_notice_only_where_the_os_refused() {
 #[test]
 fn geolocation_envelope_carries_only_a_bare_web_origin() {
     assert_eq!(
-        parse_envelope(r#"{"v":1,"kind":"geolocationDenied","origin":"https://embed.example:8443"}"#),
-        Ok(TrustedAction::GeolocationDenied { origin: "https://embed.example:8443".into() })
+        parse_envelope(
+            r#"{"v":1,"kind":"geolocationDenied","origin":"https://embed.example:8443"}"#
+        ),
+        Ok(TrustedAction::GeolocationDenied {
+            origin: "https://embed.example:8443".into()
+        })
     );
     assert_eq!(
         parse_envelope(r#"{"v":1,"kind":"geolocationDenied"}"#),
         Err(EnvelopeError::Missing("origin"))
     );
-    for origin in ["null", "file://", "https://embed.example/path", "https://u:p@embed.example", "javascript:alert(1)"] {
-        let raw = format!(r#"{{"v":1,"kind":"geolocationDenied","origin":{}}}"#, serde_json::json!(origin));
-        assert!(matches!(parse_envelope(&raw), Err(EnvelopeError::BadUrl(_))), "{origin} must be refused");
+    for origin in [
+        "null",
+        "file://",
+        "https://embed.example/path",
+        "https://u:p@embed.example",
+        "javascript:alert(1)",
+    ] {
+        let raw = format!(
+            r#"{{"v":1,"kind":"geolocationDenied","origin":{}}}"#,
+            serde_json::json!(origin)
+        );
+        assert!(
+            matches!(parse_envelope(&raw), Err(EnvelopeError::BadUrl(_))),
+            "{origin} must be refused"
+        );
     }
 }
 
 #[test]
 fn trusted_bridge_kind_defaults_to_unavailable_and_is_camel_case() {
     assert_eq!(TrustedBridgeKind::default(), TrustedBridgeKind::Unavailable);
-    assert_eq!(serde_json::to_string(&TrustedBridgeKind::Isolated).unwrap(), "\"isolated\"");
-    assert_eq!(serde_json::to_string(&TrustedBridgeKind::Unavailable).unwrap(), "\"unavailable\"");
+    assert_eq!(
+        serde_json::to_string(&TrustedBridgeKind::Isolated).unwrap(),
+        "\"isolated\""
+    );
+    assert_eq!(
+        serde_json::to_string(&TrustedBridgeKind::Unavailable).unwrap(),
+        "\"unavailable\""
+    );
     // Browser state persisted before the field existed still loads, as Unavailable.
     let legacy = serde_json::json!({
         "browserId": "b1", "webviewLabel": "browser-x", "workspaceId": null,
@@ -367,8 +580,16 @@ fn writes_page_global(script: &str) -> bool {
 #[test]
 fn picker_scripts_write_no_page_globals_and_require_trusted_clicks() {
     let armed = picker_arm_script("tok-\"quoted</script>");
-    for script in [PICKER_ARM_SCRIPT, armed.as_str(), PICKER_READ_SCRIPT, PICKER_DISARM_SCRIPT] {
-        assert!(!writes_page_global(script), "picker must keep state world-local:\n{script}");
+    for script in [
+        PICKER_ARM_SCRIPT,
+        armed.as_str(),
+        PICKER_READ_SCRIPT,
+        PICKER_DISARM_SCRIPT,
+    ] {
+        assert!(
+            !writes_page_global(script),
+            "picker must keep state world-local:\n{script}"
+        );
         assert!(!script.contains("__ferryxElementPick"));
         assert!(!script.contains("__ferryxPickReady"));
         assert!(!script.contains("__ferryxPicker"));
@@ -408,8 +629,14 @@ fn broker_script_is_world_local_and_gates_on_trusted_events() {
 /// what the new-window check and admit() compare, which is tauri::Url's form.
 #[test]
 fn user_initiated_uris_are_normalized_like_admit() {
-    assert_eq!(normalize_user_initiated_uri("https://Example.com").as_deref(), Some("https://example.com/"));
-    assert_eq!(normalize_user_initiated_uri("http://e.com/a?b=1").as_deref(), Some("http://e.com/a?b=1"));
+    assert_eq!(
+        normalize_user_initiated_uri("https://Example.com").as_deref(),
+        Some("https://example.com/")
+    );
+    assert_eq!(
+        normalize_user_initiated_uri("http://e.com/a?b=1").as_deref(),
+        Some("http://e.com/a?b=1")
+    );
     assert_eq!(normalize_user_initiated_uri("about:blank"), None);
     assert_eq!(normalize_user_initiated_uri("javascript:alert(1)"), None);
     assert_eq!(normalize_user_initiated_uri("not a url"), None);
@@ -417,23 +644,43 @@ fn user_initiated_uris_are_normalized_like_admit() {
 
 #[test]
 fn new_window_policy_table_kind_attested_scheme() {
-    let web = ["https://accounts.example.com/o/oauth2", "http://example.com/"];
-    let other = ["about:blank", "file:///tmp/x.html", "javascript:alert(1)", "mailto:a@example.com", "not a url"];
+    let web = [
+        "https://accounts.example.com/o/oauth2",
+        "http://example.com/",
+    ];
+    let other = [
+        "about:blank",
+        "file:///tmp/x.html",
+        "javascript:alert(1)",
+        "mailto:a@example.com",
+        "not a url",
+    ];
     for kind in KINDS {
         for url in web {
             // A platform-proven gesture (iframe _blank, context menu) becomes a Ferryx tab.
-            assert_eq!(new_window_policy(kind, url, true), NewWindowDecision::OfferTab, "{kind:?} {url}");
+            assert_eq!(
+                new_window_policy(kind, url, true),
+                NewWindowDecision::OfferTab,
+                "{kind:?} {url}"
+            );
         }
         for url in other {
             // Attestation never opens a non-web URL as a tab.
             for attested in [false, true] {
-                assert_eq!(new_window_policy(kind, url, attested), NewWindowDecision::Deny, "{kind:?} {url}");
+                assert_eq!(
+                    new_window_policy(kind, url, attested),
+                    NewWindowDecision::Deny,
+                    "{kind:?} {url}"
+                );
             }
         }
     }
     for url in web {
         // Isolated: the broker owns window.open, so an unattested native request is denied silently.
-        assert_eq!(new_window_policy(TrustedBridgeKind::Isolated, url, false), NewWindowDecision::Deny);
+        assert_eq!(
+            new_window_policy(TrustedBridgeKind::Isolated, url, false),
+            NewWindowDecision::Deny
+        );
         // Unavailable: denied with a visible warning, never auto-opened as a tab.
         assert_eq!(
             new_window_policy(TrustedBridgeKind::Unavailable, url, false),
@@ -446,34 +693,63 @@ fn new_window_policy_table_kind_attested_scheme() {
 fn parse_envelope_keeps_blank_and_background_apart_from_modifier() {
     // A plain _blank click is not a modifier click (todo 1 used to fold them together).
     assert_eq!(
-        parse_envelope(r#"{"v":1,"kind":"link","url":"https://e.com/","modifier":false,"blank":true,"background":false}"#),
-        Ok(TrustedAction::Link { url: "https://e.com/".into(), modifier: false, blank: true, background: false })
+        parse_envelope(
+            r#"{"v":1,"kind":"link","url":"https://e.com/","modifier":false,"blank":true,"background":false}"#
+        ),
+        Ok(TrustedAction::Link {
+            url: "https://e.com/".into(),
+            modifier: false,
+            blank: true,
+            background: false
+        })
     );
     // Middle-click.
     assert_eq!(
-        parse_envelope(r#"{"v":1,"kind":"link","url":"https://e.com/","modifier":true,"blank":false,"background":true}"#),
-        Ok(TrustedAction::Link { url: "https://e.com/".into(), modifier: true, blank: false, background: true })
+        parse_envelope(
+            r#"{"v":1,"kind":"link","url":"https://e.com/","modifier":true,"blank":false,"background":true}"#
+        ),
+        Ok(TrustedAction::Link {
+            url: "https://e.com/".into(),
+            modifier: true,
+            blank: false,
+            background: true
+        })
     );
     let now = Instant::now();
     let decision = admit(
-        parse_envelope(r#"{"v":1,"kind":"link","url":"https://e.com/","modifier":false,"blank":true}"#).unwrap(),
+        parse_envelope(
+            r#"{"v":1,"kind":"link","url":"https://e.com/","modifier":false,"blank":true}"#,
+        )
+        .unwrap(),
         Attestation::IsolatedWorld,
         TrustedBridgeKind::Isolated,
         &ctx(false, None, &[], now),
     );
     assert_eq!(
         decision,
-        Decision::Emit(BridgeEmit::Link { url: "https://e.com/".into(), modifier: false, blank: true, background: false })
+        Decision::Emit(BridgeEmit::Link {
+            url: "https://e.com/".into(),
+            modifier: false,
+            blank: true,
+            background: false
+        })
     );
     // The downgrade path is unchanged: an unattested _blank link navigates the tab itself.
     assert_eq!(
         admit(
-            TrustedAction::Link { url: "https://e.com/".into(), modifier: false, blank: true, background: true },
+            TrustedAction::Link {
+                url: "https://e.com/".into(),
+                modifier: false,
+                blank: true,
+                background: true
+            },
             Attestation::None,
             TrustedBridgeKind::Unavailable,
             &ctx(false, None, &[], now),
         ),
-        Decision::Downgrade(BridgeEmit::NavigateInTab { url: "https://e.com/".into() })
+        Decision::Downgrade(BridgeEmit::NavigateInTab {
+            url: "https://e.com/".into()
+        })
     );
 }
 
@@ -484,33 +760,72 @@ fn external_scheme_validator_accepts_app_links_and_rejects_script_and_internal_s
         ("tel:+15551234", "tel:+15551234"),
         ("sms:+15551234", "sms:+15551234"),
         ("slack://open?team=T1", "slack://open?team=T1"),
-        ("zoommtg://zoom.us/join?confno=1", "zoommtg://zoom.us/join?confno=1"),
+        (
+            "zoommtg://zoom.us/join?confno=1",
+            "zoommtg://zoom.us/join?confno=1",
+        ),
     ] {
-        assert_eq!(validate_external_scheme_url(raw), Ok(normalized.to_string()), "{raw}");
+        assert_eq!(
+            validate_external_scheme_url(raw),
+            Ok(normalized.to_string()),
+            "{raw}"
+        );
     }
     for raw in [
-        "javascript:alert(1)", "JavaScript:alert(1)", "data:text/html,x", "file:///etc/passwd",
-        "vbscript:msgbox", "blob:https://e.com/1", "about:blank", "ferryx://internal", "tauri://localhost",
-        "asset://localhost/x", "ipc://localhost", "http://e.com/", "https://e.com/", "view-source:https://e.com/",
-        "chrome://settings", "not a url", "",
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        "data:text/html,x",
+        "file:///etc/passwd",
+        "vbscript:msgbox",
+        "blob:https://e.com/1",
+        "about:blank",
+        "ferryx://internal",
+        "tauri://localhost",
+        "asset://localhost/x",
+        "ipc://localhost",
+        "http://e.com/",
+        "https://e.com/",
+        "view-source:https://e.com/",
+        "chrome://settings",
+        "not a url",
+        "",
         // Windows drive paths parse as one-letter schemes and would reach ShellExecute.
-        "c:/x.exe", "C:\\x.exe", "c:/Windows/System32/calc.exe",
+        "c:/x.exe",
+        "C:\\x.exe",
+        "c:/Windows/System32/calc.exe",
         // Windows shell handlers with known exploits, and WebView2's internal pages.
-        "ms-msdt:/id", "shell:startup", "search-ms:query=x", "search:query=x",
-        "ms-officecmd:{}", "edge://settings",
+        "ms-msdt:/id",
+        "shell:startup",
+        "search-ms:query=x",
+        "search:query=x",
+        "ms-officecmd:{}",
+        "edge://settings",
         // Handlers that install packages, fetch remote documents, open CHM help or settings.
-        "ms-appinstaller:?source=https://e.com/x.appx", "microsoft-edge:https://e.com/",
-        "ms-word:ofe|u|https://e.com/a.docx", "ms-excel:ofe|u|https://e.com/a.xlsx",
-        "ms-powerpoint:ofe|u|https://e.com/a.pptx", "hcp://system/x", "ms-its:c:/x.chm::/a.htm",
-        "its:c:/x.chm::/a.htm", "mk:@MSITStore:c:/x.chm::/a.htm", "ms-cxh://x", "ms-cxh-full://x",
+        "ms-appinstaller:?source=https://e.com/x.appx",
+        "microsoft-edge:https://e.com/",
+        "ms-word:ofe|u|https://e.com/a.docx",
+        "ms-excel:ofe|u|https://e.com/a.xlsx",
+        "ms-powerpoint:ofe|u|https://e.com/a.pptx",
+        "hcp://system/x",
+        "ms-its:c:/x.chm::/a.htm",
+        "its:c:/x.chm::/a.htm",
+        "mk:@MSITStore:c:/x.chm::/a.htm",
+        "ms-cxh://x",
+        "ms-cxh-full://x",
         "ms-settings:privacy",
         // The rest of the Office ofe|u| family fetches and opens remote documents too.
-        "ms-visio:ofe|u|https://e.com/a.vsdx", "ms-access:ofe|u|https://e.com/a.accdb",
-        "ms-project:ofe|u|https://e.com/a.mpp", "ms-publisher:ofe|u|https://e.com/a.pub",
-        "ms-spd:ofe|u|https://e.com/", "ms-infopath:ofe|u|https://e.com/a.xsn",
+        "ms-visio:ofe|u|https://e.com/a.vsdx",
+        "ms-access:ofe|u|https://e.com/a.accdb",
+        "ms-project:ofe|u|https://e.com/a.mpp",
+        "ms-publisher:ofe|u|https://e.com/a.pub",
+        "ms-spd:ofe|u|https://e.com/",
+        "ms-infopath:ofe|u|https://e.com/a.xsn",
         "onenote:https://e.com/a.one",
     ] {
-        assert!(validate_external_scheme_url(raw).is_err(), "{raw} must be rejected");
+        assert!(
+            validate_external_scheme_url(raw).is_err(),
+            "{raw} must be rejected"
+        );
     }
     assert_eq!(
         validate_external_scheme_url(&format!("mailto:{}", "a".repeat(MAX_ENVELOPE_BYTES))),
@@ -535,9 +850,16 @@ fn admit_external_scheme_asks_the_user_only_from_the_isolated_world() {
                 &ctx(false, None, &[(url.to_string(), now)], now),
             );
             if trusted(kind, attestation) {
-                assert_eq!(decision, Decision::NeedsConfirmation(BridgeEmit::ExternalScheme { url: url.into() }));
+                assert_eq!(
+                    decision,
+                    Decision::NeedsConfirmation(BridgeEmit::ExternalScheme { url: url.into() })
+                );
             } else {
-                assert_eq!(decision, Decision::Deny(DENY_EXTERNAL_SCHEME_UNATTESTED), "{kind:?}/{attestation:?}");
+                assert_eq!(
+                    decision,
+                    Decision::Deny(DENY_EXTERNAL_SCHEME_UNATTESTED),
+                    "{kind:?}/{attestation:?}"
+                );
             }
         }
     }
@@ -580,10 +902,14 @@ fn fallback_reports_unavailable_without_platform_api() {
 #[test]
 fn a_document_start_script_whose_callback_never_ran_is_a_failure() {
     let app = tauri::test::mock_app();
-    let webview = tauri::WebviewWindowBuilder::new(&app, "bridge-document-start", Default::default())
-        .build()
-        .expect("mock webview");
-    let result = tauri::async_runtime::block_on(add_page_document_start_script(webview.as_ref(), "1".into()));
+    let webview =
+        tauri::WebviewWindowBuilder::new(&app, "bridge-document-start", Default::default())
+            .build()
+            .expect("mock webview");
+    let result = tauri::async_runtime::block_on(add_page_document_start_script(
+        webview.as_ref(),
+        "1".into(),
+    ));
     assert!(result.is_err(), "{result:?}");
 }
 
@@ -595,7 +921,12 @@ fn a_document_start_answer_is_the_result() {
         sender.send(Ok(())).unwrap();
         assert_eq!(document_start_result(receiver).await, Ok(()));
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        sender.send(Err(BrowserError::AutomationFailed("rejected".into()))).unwrap();
-        assert_eq!(document_start_result(receiver).await, Err(BrowserError::AutomationFailed("rejected".into())));
+        sender
+            .send(Err(BrowserError::AutomationFailed("rejected".into())))
+            .unwrap();
+        assert_eq!(
+            document_start_result(receiver).await,
+            Err(BrowserError::AutomationFailed("rejected".into()))
+        );
     });
 }

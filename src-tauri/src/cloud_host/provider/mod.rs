@@ -209,7 +209,12 @@ impl SandboxError {
         provider_code: impl Into<String>,
         message: impl Into<String>,
     ) -> Self {
-        Self { kind, provider, provider_code: provider_code.into(), message: message.into() }
+        Self {
+            kind,
+            provider,
+            provider_code: provider_code.into(),
+            message: message.into(),
+        }
     }
 
     pub fn is_not_found(&self) -> bool {
@@ -332,7 +337,10 @@ mod tests {
     #[tokio::test]
     async fn ssh_target_default_refuses_with_config() {
         let provider = FakeProvider::new();
-        let error = provider.ssh_target("fake-1").await.expect_err("no ssh endpoint");
+        let error = provider
+            .ssh_target("fake-1")
+            .await
+            .expect_err("no ssh endpoint");
         assert_eq!(error.kind, ErrorKind::Config);
         assert_eq!(error.provider_code, "ssh_unsupported");
     }
@@ -340,16 +348,28 @@ mod tests {
     #[test]
     fn error_display_names_kind_provider_and_code() {
         let error = SandboxError::new(ErrorKind::NotFound, "e2b", "sandbox_not_found", "gone");
-        assert_eq!(error.to_string(), "[not_found] e2b: gone (sandbox_not_found)");
+        assert_eq!(
+            error.to_string(),
+            "[not_found] e2b: gone (sandbox_not_found)"
+        );
         assert!(error.is_not_found());
         assert!(!SandboxError::new(ErrorKind::Fatal, "e2b", "", "boom").is_not_found());
     }
 
     #[test]
     fn state_and_kind_serialize_in_snake_case() {
-        assert_eq!(serde_json::to_string(&SandboxState::Provisioning).unwrap(), "\"provisioning\"");
-        assert_eq!(serde_json::to_string(&SandboxState::Ready).unwrap(), "\"ready\"");
-        assert_eq!(serde_json::to_string(&ErrorKind::NotFound).unwrap(), "\"not_found\"");
+        assert_eq!(
+            serde_json::to_string(&SandboxState::Provisioning).unwrap(),
+            "\"provisioning\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SandboxState::Ready).unwrap(),
+            "\"ready\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorKind::NotFound).unwrap(),
+            "\"not_found\""
+        );
         assert_eq!(serde_json::to_string(&Transport::Ssh).unwrap(), "\"ssh\"");
     }
 }

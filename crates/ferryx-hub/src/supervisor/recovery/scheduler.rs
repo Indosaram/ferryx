@@ -244,7 +244,12 @@ impl QuotaResumePlan {
         if !self.next_account {
             return Err(crate::spend_guard::Refusal::AccountSwitch);
         }
-        crate::spend_guard::authorize_account_switch(provider, candidate_account, daemon_chain, false)
+        crate::spend_guard::authorize_account_switch(
+            provider,
+            candidate_account,
+            daemon_chain,
+            false,
+        )
     }
 }
 
@@ -255,7 +260,9 @@ fn positive(rules: &[StandingRule], kind: RuleKind, key: &str) -> Option<u64> {
 }
 
 fn secs_to_ms(secs: u64) -> i64 {
-    i64::try_from(secs).unwrap_or(i64::MAX / 1000).saturating_mul(1000)
+    i64::try_from(secs)
+        .unwrap_or(i64::MAX / 1000)
+        .saturating_mul(1000)
 }
 
 fn budget_ms(rules: &[StandingRule]) -> i64 {
@@ -282,12 +289,16 @@ fn quota_attempts(rules: &[StandingRule]) -> u32 {
 /// built-in text. `None` for an unknown agent: a rule never makes recovery guess.
 fn resume_text_for(rules: &[StandingRule], agent: &str) -> Option<String> {
     let builtin = resume_for(agent).ok()?;
-    let text = [RuleKind::UpstreamRetry, RuleKind::StallRestart, RuleKind::QuotaResume]
-        .into_iter()
-        .find_map(|kind| rule_param(rules, kind, "resumeText").and_then(|v| v.as_str()))
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map_or_else(|| builtin.to_owned(), str::to_owned);
+    let text = [
+        RuleKind::UpstreamRetry,
+        RuleKind::StallRestart,
+        RuleKind::QuotaResume,
+    ]
+    .into_iter()
+    .find_map(|kind| rule_param(rules, kind, "resumeText").and_then(|v| v.as_str()))
+    .map(str::trim)
+    .filter(|text| !text.is_empty())
+    .map_or_else(|| builtin.to_owned(), str::to_owned);
     Some(text)
 }
 
@@ -325,8 +336,11 @@ impl RecoveryScheduler {
         candidate_account: &str,
         daemon_chain: &[String],
     ) -> Result<(), crate::spend_guard::Refusal> {
-        QuotaResumePlan::from_rules(&self.rules().await)
-            .authorize_next_account(provider, candidate_account, daemon_chain)
+        QuotaResumePlan::from_rules(&self.rules().await).authorize_next_account(
+            provider,
+            candidate_account,
+            daemon_chain,
+        )
     }
 
     pub fn new(deps: RecoveryDeps) -> Self {
@@ -367,20 +381,39 @@ mod tests {
         let mut rules = default_rules();
         let chain = vec!["secondary".to_owned()];
         assert!(!QuotaResumePlan::from_rules(&[]).next_account);
-        assert_eq!(QuotaResumePlan::from_rules(&rules)
-            .authorize_next_account("unit-test-provider", "secondary", &chain),
-            Err(crate::spend_guard::Refusal::AccountSwitch));
-        for value in [serde_json::json!(true), serde_json::json!(false), serde_json::json!("true")] {
-            rules.iter_mut().find(|r| r.kind == RuleKind::QuotaResume).unwrap()
+        assert_eq!(
+            QuotaResumePlan::from_rules(&rules).authorize_next_account(
+                "unit-test-provider",
+                "secondary",
+                &chain
+            ),
+            Err(crate::spend_guard::Refusal::AccountSwitch)
+        );
+        for value in [
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!("true"),
+        ] {
+            rules
+                .iter_mut()
+                .find(|r| r.kind == RuleKind::QuotaResume)
+                .unwrap()
                 .params["nextAccount"] = value.clone();
             let plan = QuotaResumePlan::from_rules(&rules);
             assert_eq!(plan.next_account, value.as_bool().unwrap_or(false));
-            assert_eq!(plan.authorize_next_account("unit-test-provider", "secondary", &chain).is_ok(),
-                value == serde_json::json!(true));
-            assert_eq!(plan.authorize_next_account("unit-test-provider", "other", &chain),
-                Err(crate::spend_guard::Refusal::AccountSwitch));
-            assert_eq!(plan.authorize_next_account("unit-test-provider", "secondary", &[]),
-                Err(crate::spend_guard::Refusal::AccountSwitch));
+            assert_eq!(
+                plan.authorize_next_account("unit-test-provider", "secondary", &chain)
+                    .is_ok(),
+                value == serde_json::json!(true)
+            );
+            assert_eq!(
+                plan.authorize_next_account("unit-test-provider", "other", &chain),
+                Err(crate::spend_guard::Refusal::AccountSwitch)
+            );
+            assert_eq!(
+                plan.authorize_next_account("unit-test-provider", "secondary", &[]),
+                Err(crate::spend_guard::Refusal::AccountSwitch)
+            );
         }
     }
 }

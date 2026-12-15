@@ -1,10 +1,18 @@
 //! Replays stored rerun output through the real remediator and real Jev in an isolated DB.
-use std::sync::Arc;
 use async_trait::async_trait;
-use ferryx_hub::{cron_remediate::{HubRuntime, LaneRequest, Problem, Remediator, Runtime}, error::{HubError, Result}, judge::Judge, schedule::RunReceipt};
+use ferryx_hub::{
+    cron_remediate::{HubRuntime, LaneRequest, Problem, Remediator, Runtime},
+    error::{HubError, Result},
+    judge::Judge,
+    schedule::RunReceipt,
+};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
-struct ReplayRuntime { output: &'static str, hub: HubRuntime }
+struct ReplayRuntime {
+    output: &'static str,
+    hub: HubRuntime,
+}
 
 #[async_trait]
 impl Runtime for ReplayRuntime {
@@ -12,14 +20,33 @@ impl Runtime for ReplayRuntime {
         Err(HubError::message("replay must not open a lane"))
     }
     async fn rerun(&self, job: &str, _: bool) -> Result<RunReceipt> {
-        Ok(RunReceipt { job_id: job.into(), run_id: "fixture-rerun".into(), status: "succeeded".into(),
-            output: Some(self.output.into()), error: None, last_delivery_error: None })
+        Ok(RunReceipt {
+            job_id: job.into(),
+            run_id: "fixture-rerun".into(),
+            status: "succeeded".into(),
+            output: Some(self.output.into()),
+            error: None,
+            last_delivery_error: None,
+        })
     }
-    async fn quota_check(&self) -> Result<Value> { Err(HubError::message("unexpected quota check")) }
-    async fn log_excerpt(&self, _: &str) -> Result<String> { Err(HubError::message("unexpected log read")) }
-    fn records_obligations(&self) -> bool { true }
-    async fn owner_notice_obligated(&self, problem: &Problem, message: &str, obligation: &str) -> Result<()> {
-        self.hub.owner_notice_obligated(problem, message, obligation).await?;
+    async fn quota_check(&self) -> Result<Value> {
+        Err(HubError::message("unexpected quota check"))
+    }
+    async fn log_excerpt(&self, _: &str) -> Result<String> {
+        Err(HubError::message("unexpected log read"))
+    }
+    fn records_obligations(&self) -> bool {
+        true
+    }
+    async fn owner_notice_obligated(
+        &self,
+        problem: &Problem,
+        message: &str,
+        obligation: &str,
+    ) -> Result<()> {
+        self.hub
+            .owner_notice_obligated(problem, message, obligation)
+            .await?;
         self.outcome(problem, message).await
     }
     async fn outcome(&self, _: &Problem, message: &str) -> Result<()> {

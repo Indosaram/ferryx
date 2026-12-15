@@ -271,7 +271,9 @@ pub fn plan_claude_answer(
         let Some(typed_row) = typed_row.filter(|_| !text.is_empty()) else {
             return Err("This prompt does not accept a custom answer.".to_string());
         };
-        let mut steps = key_steps(navigation_keys(typed_row as i64 - parsed.selected_index as i64));
+        let mut steps = key_steps(navigation_keys(
+            typed_row as i64 - parsed.selected_index as i64,
+        ));
         // Codex's queue types into its last row once it is selected: no enter first. pi's text
         // dialog is the same, and pi's line is emptied before the answer goes in.
         if !CUSTOM_ANSWER_WITHOUT_ENTER.contains(&parsed.responder.as_str()) {
@@ -323,14 +325,16 @@ pub fn plan_claude_answer(
         return Err("A valid option index is required.".to_string());
     };
     let index = index as usize;
-    if index >= options_len
-        || Some(index) == parsed.custom_menu_index
-        || parsed.prompt.multi_select
+    if index >= options_len || Some(index) == parsed.custom_menu_index || parsed.prompt.multi_select
     {
         return Err("A valid option index is required.".to_string());
     }
     // a card whose rows do not all take the same key carries their own steps
-    if let Some(steps) = parsed.option_steps.as_ref().and_then(|steps| steps.get(index)) {
+    if let Some(steps) = parsed
+        .option_steps
+        .as_ref()
+        .and_then(|steps| steps.get(index))
+    {
         return Ok(steps.clone());
     }
     let mut keys = navigation_keys(index as i64 - parsed.selected_index as i64);
@@ -566,9 +570,7 @@ fn parse_claude_question(screen: &str) -> Option<ClaudePrompt> {
     if !sequential_rows(&rows) || rows.iter().filter(|row| row.selected).count() != 1 {
         return None;
     }
-    let chat_index = rows
-        .iter()
-        .position(|row| row.label == "Chat about this");
+    let chat_index = rows.iter().position(|row| row.label == "Chat about this");
     let custom_index = rows
         .iter()
         .position(|row| typed_answer().is_match(&row.label));
@@ -686,9 +688,7 @@ fn parse_claude_submit(screen: &str) -> Option<ClaudePrompt> {
     let body = lines[tabs_index + 1..question_index]
         .iter()
         .map(|line| clean_line(line))
-        .filter(|line| {
-            !line.is_empty() && !is_divider(line) && !review_header().is_match(line)
-        })
+        .filter(|line| !line.is_empty() && !is_divider(line) && !review_header().is_match(line))
         .collect::<Vec<String>>()
         .join("\n");
     Some(finish(
@@ -773,15 +773,13 @@ fn parse_claude_approval(screen: &str) -> Option<ClaudePrompt> {
     let required_index = find_last_index(&lines, |line, _| {
         requires_approval().is_match(&clean_line(line))
     });
-    let dangerous_rm_index = find_last_index(&lines, |line, _| {
-        dangerous_rm().is_match(&clean_line(line))
-    });
+    let dangerous_rm_index =
+        find_last_index(&lines, |line, _| dangerous_rm().is_match(&clean_line(line)));
     let approval_index = required_index.max(dangerous_rm_index);
     // "Do you want to proceed?", "Do you want to create hello.txt?", "Do you want to make this
     // edit to a.ts?"
-    let question_index = find_last_index(&lines, |line, _| {
-        do_you_want().is_match(&clean_line(line))
-    })?;
+    let question_index =
+        find_last_index(&lines, |line, _| do_you_want().is_match(&clean_line(line)))?;
     // options end at the key hint: a line under the last one is then only its wrapped label
     let hint_index = find_last_index(&lines, |_, index| {
         esc_to_cancel().is_match(&wrapped(&lines, index, 3))
@@ -806,8 +804,8 @@ fn parse_claude_approval(screen: &str) -> Option<ClaudePrompt> {
             } else {
                 approval_index
             };
-            let body = lines[approval_index
-                .saturating_sub(REFERENCE_CLAUDE_APPROVAL_PANEL_BACK)..body_end]
+            let body = lines
+                [approval_index.saturating_sub(REFERENCE_CLAUDE_APPROVAL_PANEL_BACK)..body_end]
                 .iter()
                 .map(|line| clean_line(line))
                 .filter(|line| !line.is_empty() && !is_divider(line))
@@ -845,9 +843,7 @@ fn parse_claude_approval(screen: &str) -> Option<ClaudePrompt> {
             let panel: Vec<String> = lines[rule_index + 1..question_index]
                 .iter()
                 .map(|line| clean_line(line))
-                .filter(|line| {
-                    !line.is_empty() && !is_divider(line) && !tip_line().is_match(line)
-                })
+                .filter(|line| !line.is_empty() && !is_divider(line) && !tip_line().is_match(line))
                 .collect();
             let title = panel.first().cloned()?;
             (title, panel[1..].join("\n"))
@@ -865,10 +861,7 @@ fn parse_claude_approval(screen: &str) -> Option<ClaudePrompt> {
                 .iter()
                 .enumerate()
                 .map(|(index, row)| {
-                    let next = rows
-                        .get(index + 1)
-                        .map(|row| row.line_index)
-                        .unwrap_or(end);
+                    let next = rows.get(index + 1).map(|row| row.line_index).unwrap_or(end);
                     let mut parts = vec![row.label.clone()];
                     for raw in lines.iter().take(next).skip(row.line_index + 1) {
                         let line = clean_line(raw);
@@ -1096,7 +1089,11 @@ fn parse_claude_model(screen: &str) -> Option<ClaudePrompt> {
         asked.push_str(&format!(
             ". {} more {} listed in the terminal.",
             hidden,
-            if hidden == 1 { "model is" } else { "models are" }
+            if hidden == 1 {
+                "model is"
+            } else {
+                "models are"
+            }
         ));
     }
     let selected = selected_index.unwrap_or(0);
@@ -1374,10 +1371,7 @@ fn parse_numbered_rows(lines: &[String], start: usize, end: usize) -> Vec<Claude
         });
     }
     for index in 0..rows.len() {
-        let next = rows
-            .get(index + 1)
-            .map(|row| row.line_index)
-            .unwrap_or(end);
+        let next = rows.get(index + 1).map(|row| row.line_index).unwrap_or(end);
         for raw in lines.iter().take(next).skip(rows[index].line_index + 1) {
             let description = clean_line(raw);
             if description.is_empty() || is_divider(&description) {
@@ -1917,7 +1911,10 @@ claude_pattern!(ansi_escape, r"\x1b\[[0-?]*[ -/]*[@-~]");
 // Upstream's OSC form, dropped alongside `ANSI_RE` in `parseClaudeSuggestion`.
 claude_pattern!(osc, r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)");
 // Upstream `sgrRuns`'s escape: a CSI with its params, an OSC, or a two-character escape.
-claude_pattern!(escape, r"\x1b(?:\[([0-?]*)[ -/]*([@-~])|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])");
+claude_pattern!(
+    escape,
+    r"\x1b(?:\[([0-?]*)[ -/]*([@-~])|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+);
 // Upstream `SELECTED_RE`.
 claude_pattern!(selected_marker, r"^[❯›>]\s*");
 // Upstream `DIVIDER_RE`.
@@ -1940,7 +1937,10 @@ claude_pattern!(claude_tabs_bar, r"^←\s+[☐☒☑✔]");
 // One tab of the bar: its marker and its label.
 claude_pattern!(tab_token, r"([☐☒☑✔])\s+([^\s].*?)\s*$");
 // Upstream `CLAUDE_CONFIRM_HINT_RE`.
-claude_pattern!(claude_confirm_hint, r"(?i)enter to confirm.*esc to (?:cancel|exit|go back)");
+claude_pattern!(
+    claude_confirm_hint,
+    r"(?i)enter to confirm.*esc to (?:cancel|exit|go back)"
+);
 // Upstream `CLAUDE_MODEL_HINT_RE`.
 claude_pattern!(
     claude_model_hint,
@@ -1999,15 +1999,24 @@ claude_pattern!(esc_to_cancel, r"(?i)esc to cancel");
 // Upstream's dropped `Tip:` line.
 claude_pattern!(tip_line, r"(?i)^Tip:");
 // Upstream's tool call: `● name(`, a dotted or dashed name, an optional `(MCP)`.
-claude_pattern!(tool_call, r"^●\s+[0-9A-Za-z_.:-]+(?:\s[0-9A-Za-z_.:-]+)*(?:\s\(MCP\))?\(");
+claude_pattern!(
+    tool_call,
+    r"^●\s+[0-9A-Za-z_.:-]+(?:\s[0-9A-Za-z_.:-]+)*(?:\s\(MCP\))?\("
+);
 // Upstream's review header line.
 claude_pattern!(review_header, r"(?i)^Review your answers$");
 // Upstream's submit question.
 claude_pattern!(ready_to_submit, r"(?i)^Ready to submit your answers\?$");
 // Upstream's submit tail: the last row is `Cancel`.
-claude_pattern!(claude_submit_cancel_row, r"(?i)^(?:[›>❯]\s*)?[0-9]+\.\s+Cancel$");
+claude_pattern!(
+    claude_submit_cancel_row,
+    r"(?i)^(?:[›>❯]\s*)?[0-9]+\.\s+Cancel$"
+);
 // Upstream's approval tail.
-claude_pattern!(claude_approval_tail, r"(?i)esc to cancel.*(?:tab|ctrl\+e)|ctrl\+e to explain");
+claude_pattern!(
+    claude_approval_tail,
+    r"(?i)esc to cancel.*(?:tab|ctrl\+e)|ctrl\+e to explain"
+);
 // Upstream's plan tail.
 claude_pattern!(
     claude_plan_tail,
@@ -2248,9 +2257,7 @@ mod tests {
         );
         assert!(parse_claude_prompt(&answered).is_none());
         // output that ends in … after the list is not the list's own activity
-        let after = format!(
-            "{QUESTION_TASKS}  3 tasks (0 done, 3 open)\n  ◻ 준비\n⏺ Done…\n"
-        );
+        let after = format!("{QUESTION_TASKS}  3 tasks (0 done, 3 open)\n  ◻ 준비\n⏺ Done…\n");
         assert!(parse_claude_prompt(&after).is_none());
     }
 
@@ -2349,10 +2356,7 @@ mod tests {
         );
         let edit = read(APPROVAL_EDIT_WRAPPED);
         assert_eq!(edit.prompt.title, "Create file");
-        assert_eq!(
-            edit.prompt.question,
-            "Do you want to create notes.md?"
-        );
+        assert_eq!(edit.prompt.question, "Do you want to create notes.md?");
         assert_eq!(
             labels(&edit.prompt),
             vec![
@@ -2391,9 +2395,13 @@ mod tests {
             parsed.prompt.question,
             "Is this a project you created or one you trust?"
         );
-        assert_eq!(labels(&parsed.prompt), vec!["No, exit", "Yes, I trust this folder"]);
-        assert!(parsed.prompt.body.as_deref().is_some_and(|body| body
-            .contains("[CC]'ll be able to read, edit, and execute files here.")));
+        assert_eq!(
+            labels(&parsed.prompt),
+            vec!["No, exit", "Yes, I trust this folder"]
+        );
+        assert!(parsed.prompt.body.as_deref().is_some_and(
+            |body| body.contains("[CC]'ll be able to read, edit, and execute files here.")
+        ));
         // answered from the native cursor
         assert_eq!(
             plan_claude_answer(&parsed, &option(1)).expect("a row is an answer"),
@@ -2409,7 +2417,10 @@ mod tests {
     #[test]
     fn confirm_menu_keeps_a_label_a_narrow_pane_wrapped_as_one_row() {
         let parsed = read(CONFIRM_NARROW);
-        assert_eq!(labels(&parsed.prompt), vec!["No, exit", "Yes, I trust this folder"]);
+        assert_eq!(
+            labels(&parsed.prompt),
+            vec!["No, exit", "Yes, I trust this folder"]
+        );
     }
 
     #[test]
@@ -2561,7 +2572,10 @@ mod tests {
         );
         // dim set together with a color, in one sequence
         assert_eq!(
-            parse_claude_suggestion(&screen("❯ \u{1b}[2;38;5;8mrun the tests again\u{1b}[0m", None)),
+            parse_claude_suggestion(&screen(
+                "❯ \u{1b}[2;38;5;8mrun the tests again\u{1b}[0m",
+                None
+            )),
             Some("run the tests again".to_string())
         );
         // nothing while text is typed, the box is empty, or it holds Claude's tip
@@ -2583,7 +2597,10 @@ mod tests {
         );
         // a truecolor foreground is not dim: its 2 is the color mode
         assert_eq!(
-            parse_claude_suggestion(&screen("❯ \u{1b}[38;2;153;153;153mnot a suggestion\u{1b}[0m", None)),
+            parse_claude_suggestion(&screen(
+                "❯ \u{1b}[38;2;153;153;153mnot a suggestion\u{1b}[0m",
+                None
+            )),
             None
         );
         // only the input box: not a ❯ line without its rules, nor a box of several lines
@@ -2682,7 +2699,12 @@ mod tests {
 
     #[test]
     fn without_claude_tasks_keeps_only_claudes_own_footer_off() {
-        let shown = |lines: &[&str]| lines.iter().map(|line| line.to_string()).collect::<Vec<_>>();
+        let shown = |lines: &[&str]| {
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+        };
         // a task list at the screen's end goes, with the session's rule above it
         let with_rule = shown(&[
             "❯ 1. Yes",

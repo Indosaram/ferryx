@@ -34,7 +34,11 @@ pub fn account_session_path() -> Option<PathBuf> {
 
 /// Writes the session owner-only: mode 0600 on Unix (by [`write_private_json`]), and on Windows
 /// an ACL granting only the current user, as the SSH helper's private files are restricted.
-pub fn save_account_session_at(path: &std::path::Path, account_origin: &str, session_token: &str) -> Result<(), String> {
+pub fn save_account_session_at(
+    path: &std::path::Path,
+    account_origin: &str,
+    session_token: &str,
+) -> Result<(), String> {
     save_account_session_restricted(path, account_origin, session_token, restrict_session_file)
 }
 
@@ -64,7 +68,8 @@ fn save_account_session_restricted(
     if record.session_token.is_empty() {
         return Err("ACCOUNT_SESSION_EMPTY: no session token to save".into());
     }
-    write_private_json(path, &record).map_err(|error| format!("ACCOUNT_SESSION_SAVE_FAILED: {error}"))?;
+    write_private_json(path, &record)
+        .map_err(|error| format!("ACCOUNT_SESSION_SAVE_FAILED: {error}"))?;
     if let Err(error) = restrict(path) {
         return match std::fs::remove_file(path) {
             Ok(()) => Err(format!("ACCOUNT_SESSION_SAVE_FAILED: the file could not be made owner-only and was removed: {error}")),
@@ -78,7 +83,8 @@ fn save_account_session_restricted(
 }
 
 pub fn save_account_session(account_origin: &str, session_token: &str) -> Result<(), String> {
-    let path = account_session_path().ok_or("ACCOUNT_IDENTITY_DIR_UNRESOLVED: cannot resolve identity dir")?;
+    let path = account_session_path()
+        .ok_or("ACCOUNT_IDENTITY_DIR_UNRESOLVED: cannot resolve identity dir")?;
     save_account_session_at(&path, account_origin, session_token)
 }
 
@@ -216,14 +222,16 @@ pub async fn enroll_machine_named(
     display_name: Option<&str>,
 ) -> Result<AccountEnrollmentRecord, Box<EnrollError>> {
     let origin = account_origin.trim_end_matches('/');
-    let dir = canonical_remote_dir()
-        .ok_or_else(|| EnrollError::local("ACCOUNT_IDENTITY_DIR_UNRESOLVED", "cannot resolve identity dir"))?;
-    let identity = load_or_generate_machine_identity(&dir).map_err(|error| {
-        EnrollError::local("ACCOUNT_IDENTITY_UNAVAILABLE", error)
+    let dir = canonical_remote_dir().ok_or_else(|| {
+        EnrollError::local(
+            "ACCOUNT_IDENTITY_DIR_UNRESOLVED",
+            "cannot resolve identity dir",
+        )
     })?;
-    let attach = load_or_generate_canonical_attach_identity().map_err(|error| {
-        EnrollError::local("ATTACH_IDENTITY_UNAVAILABLE", error)
-    })?;
+    let identity = load_or_generate_machine_identity(&dir)
+        .map_err(|error| EnrollError::local("ACCOUNT_IDENTITY_UNAVAILABLE", error))?;
+    let attach = load_or_generate_canonical_attach_identity()
+        .map_err(|error| EnrollError::local("ATTACH_IDENTITY_UNAVAILABLE", error))?;
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -302,13 +310,18 @@ pub async fn enroll_machine_named(
         enrollment_epoch: enrolled.enrollment_epoch,
         enrolled_at: enrolled.enrolled_at,
     };
-    let path = enrollment_record_path()
-        .ok_or_else(|| EnrollError::local("ACCOUNT_IDENTITY_DIR_UNRESOLVED", "cannot resolve identity dir"))?;
+    let path = enrollment_record_path().ok_or_else(|| {
+        EnrollError::local(
+            "ACCOUNT_IDENTITY_DIR_UNRESOLVED",
+            "cannot resolve identity dir",
+        )
+    })?;
     write_private_json(&path, &record)
         .map_err(|error| EnrollError::local("ACCOUNT_ENROLLMENT_SAVE_FAILED", error.to_string()))?;
     // Pin the account public key now, over the channel enrollment just used, so the direct lease
     // and account auto-trust work without an operator env var. A failure here is retried lazily.
-    if let Err(error) = crate::remote::direct_lease::ensure_account_public_key(None, &client).await {
+    if let Err(error) = crate::remote::direct_lease::ensure_account_public_key(None, &client).await
+    {
         tracing::warn!("account public key not pinned at enrollment: {error}");
     }
 
@@ -324,11 +337,13 @@ pub async fn request_machine_grant(
     grant_scope: AccountGrantScope,
 ) -> Result<AccountGrantResponse, Box<EnrollError>> {
     let record = load_enrollment_record().ok_or_else(|| {
-        EnrollError::local("ACCOUNT_NOT_ENROLLED", "run ferryx-cli account enroll first")
+        EnrollError::local(
+            "ACCOUNT_NOT_ENROLLED",
+            "run ferryx-cli account enroll first",
+        )
     })?;
-    let attach = load_or_generate_canonical_attach_identity().map_err(|error| {
-        EnrollError::local("ATTACH_IDENTITY_UNAVAILABLE", error)
-    })?;
+    let attach = load_or_generate_canonical_attach_identity()
+        .map_err(|error| EnrollError::local("ATTACH_IDENTITY_UNAVAILABLE", error))?;
     let origin = account_origin.trim_end_matches('/');
     let url = format!(
         "{origin}/api/account/v1/machines/{}/grants",
@@ -367,7 +382,8 @@ pub async fn request_machine_grant(
         return Err(EnrollError::remote(status, &body).into());
     }
     serde_json::from_str(&body)
-        .map_err(|error| EnrollError::local("ACCOUNT_BAD_RESPONSE", error.to_string())).map_err(Box::new)
+        .map_err(|error| EnrollError::local("ACCOUNT_BAD_RESPONSE", error.to_string()))
+        .map_err(Box::new)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,7 +421,8 @@ pub async fn request_device_auth(
         return Err(EnrollError::remote(status, &body).into());
     }
     serde_json::from_str(&body)
-        .map_err(|e| EnrollError::local("ACCOUNT_BAD_RESPONSE", e.to_string())).map_err(Box::new)
+        .map_err(|e| EnrollError::local("ACCOUNT_BAD_RESPONSE", e.to_string()))
+        .map_err(Box::new)
 }
 
 /// An approved headless login: the enrollment code, and the account session the service minted
@@ -451,7 +468,10 @@ pub async fn poll_device_auth(
             .map(str::trim)
             .filter(|token| !token.is_empty())
             .map(str::to_string);
-        Ok(Some(DeviceAuthApproval { enrollment_code: code.to_string(), session_token }))
+        Ok(Some(DeviceAuthApproval {
+            enrollment_code: code.to_string(),
+            session_token,
+        }))
     } else {
         Ok(None)
     }
@@ -506,12 +526,20 @@ where
         .session_token
         .as_deref()
         .map(|session| save_account_session_at(&dir.join(ACCOUNT_SESSION_FILE), origin, session));
-    Ok(LoginOutcome { record, kept_enrollment, session_saved })
+    Ok(LoginOutcome {
+        record,
+        kept_enrollment,
+        session_saved,
+    })
 }
 
 /// Whether the owner of `session` has the machine record `machine_record_id` at `origin`
 /// (`GET /api/account/v1/machines` lists only the session owner's machines).
-async fn owner_has_machine(origin: &str, session: &str, machine_record_id: &str) -> Result<bool, Box<EnrollError>> {
+async fn owner_has_machine(
+    origin: &str,
+    session: &str,
+    machine_record_id: &str,
+) -> Result<bool, Box<EnrollError>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
@@ -548,7 +576,8 @@ fn account_http_client() -> Result<reqwest::Client, Box<EnrollError>> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
-        .map_err(|error| EnrollError::local("ACCOUNT_CLIENT_FAILED", error.to_string())).map_err(Box::new)
+        .map_err(|error| EnrollError::local("ACCOUNT_CLIENT_FAILED", error.to_string()))
+        .map_err(Box::new)
 }
 
 /// Error code the account service answers a machine-request poll with when the client polls
@@ -574,7 +603,10 @@ pub enum MachineRequestPoll {
     /// The poll came faster than the interval; the caller must lengthen it.
     SlowDown,
     /// `session_token`: the approving owner's account session, when the service sends one.
-    Approved { enrollment_code: String, session_token: Option<String> },
+    Approved {
+        enrollment_code: String,
+        session_token: Option<String>,
+    },
     Denied,
 }
 
@@ -586,8 +618,12 @@ pub async fn create_machine_request(
     display_name: Option<&str>,
 ) -> Result<MachineRequestClientResponse, Box<EnrollError>> {
     let origin = account_origin.trim_end_matches('/');
-    let dir = canonical_remote_dir()
-        .ok_or_else(|| EnrollError::local("ACCOUNT_IDENTITY_DIR_UNRESOLVED", "cannot resolve identity dir"))?;
+    let dir = canonical_remote_dir().ok_or_else(|| {
+        EnrollError::local(
+            "ACCOUNT_IDENTITY_DIR_UNRESOLVED",
+            "cannot resolve identity dir",
+        )
+    })?;
     let identity = load_or_generate_machine_identity(&dir)
         .map_err(|error| EnrollError::local("ACCOUNT_IDENTITY_UNAVAILABLE", error))?;
     let mut body = serde_json::json!({
@@ -615,7 +651,8 @@ pub async fn create_machine_request(
         return Err(EnrollError::remote(status, &body).into());
     }
     serde_json::from_str(&body)
-        .map_err(|error| EnrollError::local("ACCOUNT_BAD_RESPONSE", error.to_string())).map_err(Box::new)
+        .map_err(|error| EnrollError::local("ACCOUNT_BAD_RESPONSE", error.to_string()))
+        .map_err(Box::new)
 }
 
 /// Polls one machine request. `slow_down` is an answer, not an error; an expired request is
@@ -640,12 +677,20 @@ pub async fn poll_machine_request(
 }
 
 /// Classifies one poll response by its HTTP status and structured body.
-pub fn parse_machine_request_poll(status: u16, body: &str) -> Result<MachineRequestPoll, Box<EnrollError>> {
+pub fn parse_machine_request_poll(
+    status: u16,
+    body: &str,
+) -> Result<MachineRequestPoll, Box<EnrollError>> {
     if !(200..300).contains(&status) {
         let error = EnrollError::remote(status, body);
         let rfc_error = serde_json::from_str::<serde_json::Value>(body)
             .ok()
-            .and_then(|value| value.get("error").and_then(|error| error.as_str()).map(str::to_string));
+            .and_then(|value| {
+                value
+                    .get("error")
+                    .and_then(|error| error.as_str())
+                    .map(str::to_string)
+            });
         if error.code == MACHINE_REQUEST_SLOW_DOWN
             || rfc_error.as_deref() == Some(MACHINE_REQUEST_SLOW_DOWN)
         {
@@ -669,11 +714,18 @@ pub fn parse_machine_request_poll(status: u16, body: &str) -> Result<MachineRequ
                     .filter(|token| !token.is_empty())
                     .map(str::to_owned),
             })
-            .ok_or_else(|| EnrollError::local("ACCOUNT_BAD_RESPONSE", "approved poll had no enrollmentCode").into()),
+            .ok_or_else(|| {
+                EnrollError::local(
+                    "ACCOUNT_BAD_RESPONSE",
+                    "approved poll had no enrollmentCode",
+                )
+                .into()
+            }),
         other => Err(EnrollError::local(
             "ACCOUNT_BAD_RESPONSE",
             format!("unknown machine request status {other:?}"),
-        ).into()),
+        )
+        .into()),
     }
 }
 
@@ -690,19 +742,24 @@ mod tests {
     fn a_session_that_cannot_be_made_owner_only_is_removed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(ACCOUNT_SESSION_FILE);
-        let error = save_account_session_restricted(&path, "https://account.test", "secret", |written| {
-            assert!(written.exists(), "the step runs on the written file");
-            Err("REMOTE_PERMISSION_DENIED: cannot restrict runtime ACL".into())
-        })
-        .unwrap_err();
+        let error =
+            save_account_session_restricted(&path, "https://account.test", "secret", |written| {
+                assert!(written.exists(), "the step runs on the written file");
+                Err("REMOTE_PERMISSION_DENIED: cannot restrict runtime ACL".into())
+            })
+            .unwrap_err();
         assert!(error.starts_with("ACCOUNT_SESSION_SAVE_FAILED"), "{error}");
         assert!(error.contains("REMOTE_PERMISSION_DENIED"), "{error}");
         assert!(!path.exists(), "the unrestricted session file was removed");
         assert_eq!(load_account_session_at(&path), None);
 
-        save_account_session_restricted(&path, "https://account.test/", " secret ", |_| Ok(())).unwrap();
+        save_account_session_restricted(&path, "https://account.test/", " secret ", |_| Ok(()))
+            .unwrap();
         let saved = load_account_session_at(&path).unwrap();
-        assert_eq!((saved.account_origin.as_str(), saved.session_token.as_str()), ("https://account.test", "secret"));
+        assert_eq!(
+            (saved.account_origin.as_str(), saved.session_token.as_str()),
+            ("https://account.test", "secret")
+        );
     }
 
     #[test]
@@ -756,7 +813,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp");
         let generated = load_or_generate_machine_identity(dir.path()).expect("generate");
         let reloaded = load_or_generate_machine_identity(dir.path()).expect("reload");
-        assert_eq!(generated.machine_id, reloaded.machine_id, "reload must return the stored identity");
+        assert_eq!(
+            generated.machine_id, reloaded.machine_id,
+            "reload must return the stored identity"
+        );
         let hash = enrollment_code_hash("probe-code");
         let signature = sign_account_enrollment(&reloaded, "http://127.0.0.1:43922", &hash, "n", 7)
             .expect("sign");
@@ -791,7 +851,10 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("parse");
         assert_eq!(round_tripped, record);
         let identity_path = dir.path().join("identity.json");
-        assert!(!identity_path.exists(), "enrollment never creates the machine identity");
+        assert!(
+            !identity_path.exists(),
+            "enrollment never creates the machine identity"
+        );
     }
 
     #[test]
@@ -824,7 +887,10 @@ mod tests {
 
         let offline = EnrollError::local("ACCOUNT_UNREACHABLE", "connection refused");
         assert_eq!(offline.code, "ACCOUNT_UNREACHABLE");
-        assert_eq!(offline.status, 0, "locally detected failures carry no HTTP status");
+        assert_eq!(
+            offline.status, 0,
+            "locally detected failures carry no HTTP status"
+        );
         assert_eq!(offline.details, None);
     }
 
@@ -846,7 +912,10 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_machine_request_poll(200, r#"{"status":"approved","enrollmentCode":"abc","sessionToken":"s1"}"#),
+            parse_machine_request_poll(
+                200,
+                r#"{"status":"approved","enrollmentCode":"abc","sessionToken":"s1"}"#
+            ),
             Ok(MachineRequestPoll::Approved {
                 enrollment_code: "abc".into(),
                 session_token: Some("s1".into()),
@@ -876,8 +945,8 @@ mod tests {
             .expect_err("approved without a code is malformed");
         assert_eq!(missing_code.code, "ACCOUNT_BAD_RESPONSE");
 
-        let unknown = parse_machine_request_poll(200, r#"{"status":"weird"}"#)
-            .expect_err("unknown status");
+        let unknown =
+            parse_machine_request_poll(200, r#"{"status":"weird"}"#).expect_err("unknown status");
         assert_eq!(unknown.code, "ACCOUNT_BAD_RESPONSE");
     }
 
@@ -888,7 +957,10 @@ mod tests {
         )
         .expect("decode");
         assert_eq!(decoded.user_code, "ABCD-EFGH");
-        assert_eq!(decoded.verification_uri_complete, "https://a/approve?code=ABCD-EFGH");
+        assert_eq!(
+            decoded.verification_uri_complete,
+            "https://a/approve?code=ABCD-EFGH"
+        );
         assert_eq!(decoded.interval, 3);
         assert_eq!(requested_display_name(Some("  ")), None);
         assert_eq!(requested_display_name(Some(" box ")), Some("box".into()));

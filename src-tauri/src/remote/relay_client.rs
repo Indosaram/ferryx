@@ -359,9 +359,9 @@ impl PairingCoordinator {
                 PairingState::Registering => {
                     return Err("A pairing request is already in progress".into());
                 }
-                PairingState::Created
-                | PairingState::Consumed
-                | PairingState::Expired => Vec::new(),
+                PairingState::Created | PairingState::Consumed | PairingState::Expired => {
+                    Vec::new()
+                }
             };
             self.transition_locked(PairingState::Registering)?;
             *generation = generation
@@ -399,8 +399,8 @@ impl PairingCoordinator {
         // The codes were written without holding the coordinator locks. If this offer was
         // cancelled meanwhile, its retirement may have run first: retire them again so a
         // cancelled offer never stays redeemable.
-        let superseded = *self.generation_id.read() != generation
-            || self.state() != PairingState::Registering;
+        let superseded =
+            *self.generation_id.read() != generation || self.state() != PairingState::Registering;
         if superseded {
             self.retire_capabilities(vec![pin, pairing_token]).await;
             return Err("Pairing registration superseded".into());
@@ -563,7 +563,10 @@ pub struct RelayControlHealth {
 }
 
 fn control_timestamp_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 /// Reverse tunnel client run by the desktop daemon.
@@ -797,7 +800,10 @@ impl RelayClient {
             % count;
         self.active_endpoint
             .store(next, std::sync::atomic::Ordering::Release);
-        tracing::warn!("relay failover: switching control channel to {}", self.active_relay_url());
+        tracing::warn!(
+            "relay failover: switching control channel to {}",
+            self.active_relay_url()
+        );
     }
 
     /// Shares the daemon's authority, including in-memory gateway configurations.
@@ -1022,7 +1028,10 @@ impl RelayClient {
             .last_control_close_reason()
             .is_some_and(|reason| is_terminal_rejection(&reason));
         if terminal {
-            tracing::warn!("relay refused this machine; backing off for {}s", MAX_BACKOFF.as_secs());
+            tracing::warn!(
+                "relay refused this machine; backing off for {}s",
+                MAX_BACKOFF.as_secs()
+            );
             MAX_BACKOFF
         } else {
             next
@@ -1094,8 +1103,13 @@ impl RelayClient {
         capabilities: &[String],
     ) -> anyhow::Result<()> {
         // Set only after authentication succeeds. Drop clears every exit, including a later reject.
-        let reconnected = self.control_health.lock().relay_last_disconnect_at.is_some();
-        let _admitted = ControlChannelAdmission::admit(&self.control_accepted, &self.control_health);
+        let reconnected = self
+            .control_health
+            .lock()
+            .relay_last_disconnect_at
+            .is_some();
+        let _admitted =
+            ControlChannelAdmission::admit(&self.control_accepted, &self.control_health);
         // The control link came back after a drop: the network most likely changed (sleep, Wi-Fi
         // switch, VPN). Direct hole punches that kept failing may work now, so their backoff is
         // reset instead of holding every host on the relay for up to the full retry cap.
@@ -1210,10 +1224,9 @@ impl RelayClient {
                             request.registration.generation == ack.generation
                                 && request.registration.pin == ack.pin
                                 && request.registration.machine_id == ack.machine_id
-                        }) && pending.take().unwrap().ack.send(Ok(ack)).is_err() {
-                            tracing::debug!(
-                                "Registration ACK arrived after caller disconnected"
-                            );
+                        }) && pending.take().unwrap().ack.send(Ok(ack)).is_err()
+                        {
+                            tracing::debug!("Registration ACK arrived after caller disconnected");
                         }
                         continue;
                     }
@@ -1606,10 +1619,9 @@ pub const RETIRED_RELAY_ORIGIN: &str = "https://relay.checka.cc";
 /// leaving every other URL untouched. Stored ids keep the old origin; only connections move.
 pub fn live_relay_url(url: &str) -> std::borrow::Cow<'_, str> {
     match url.strip_prefix(RETIRED_RELAY_ORIGIN) {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => std::borrow::Cow::Owned(format!(
-            "{}{rest}",
-            crate::remote::state::DEFAULT_RELAY_URL
-        )),
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            std::borrow::Cow::Owned(format!("{}{rest}", crate::remote::state::DEFAULT_RELAY_URL))
+        }
         _ => std::borrow::Cow::Borrowed(url),
     }
 }
@@ -1701,14 +1713,24 @@ mod tests {
         let disconnected = clone.control_health();
         assert_eq!(disconnected.relay_connected_since, None);
         assert!(disconnected.relay_last_disconnect_at.is_some());
-        assert_eq!(disconnected.relay_last_error.as_deref(), Some("connection reset"));
+        assert_eq!(
+            disconnected.relay_last_error.as_deref(),
+            Some("connection reset")
+        );
         let _readmitted = clone.test_admit_control_channel();
         clone.record_close_reason(None);
         let health = client.control_health();
         assert!(health.relay_connected_since.is_some());
-        assert_eq!(health.relay_last_disconnect_at, disconnected.relay_last_disconnect_at);
+        assert_eq!(
+            health.relay_last_disconnect_at,
+            disconnected.relay_last_disconnect_at
+        );
         assert_eq!(health.relay_last_error, disconnected.relay_last_error);
-        assert_eq!(client.last_control_close_reason(), None, "pairing sees only the live refusal");
+        assert_eq!(
+            client.last_control_close_reason(),
+            None,
+            "pairing sees only the live refusal"
+        );
         let legacy: RelayControlHealth = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(legacy, RelayControlHealth::default());
         let json = serde_json::to_value(health).unwrap();
@@ -1734,12 +1756,18 @@ mod tests {
     fn a_token_authenticated_client_binds_its_announced_machine_id() {
         // The daemon with FERRYX_MACHINE_TOKEN: no signing identity, machine id set separately.
         // An empty id here gives the attach responder a prologue the browser never used.
-        let token =
-            RelayClient::with_gateway("https://relay.example", "operator-token", LOCAL_GATEWAY_ADDR)
-                .with_machine_id("enrolled-machine");
+        let token = RelayClient::with_gateway(
+            "https://relay.example",
+            "operator-token",
+            LOCAL_GATEWAY_ADDR,
+        )
+        .with_machine_id("enrolled-machine");
         assert_eq!(token.machine_id(), "enrolled-machine");
-        let signed =
-            RelayClient::with_identity("https://relay.example", test_identity(), LOCAL_GATEWAY_ADDR);
+        let signed = RelayClient::with_identity(
+            "https://relay.example",
+            test_identity(),
+            LOCAL_GATEWAY_ADDR,
+        );
         assert_eq!(signed.machine_id(), "test-machine");
     }
 
@@ -1754,10 +1782,12 @@ mod tests {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_hdr_async(
                 tcp,
-                crate::remote::InspectHandshake(|request: &tokio_tungstenite::tungstenite::handshake::server::Request| {
-                    assert_eq!(request.uri().path(), "/tunnel/control");
-                    assert!(request.headers().get(AUTHORIZATION).is_none());
-                }),
+                crate::remote::InspectHandshake(
+                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request| {
+                        assert_eq!(request.uri().path(), "/tunnel/control");
+                        assert!(request.headers().get(AUTHORIZATION).is_none());
+                    },
+                ),
             )
             .await
             .unwrap();
@@ -1801,7 +1831,10 @@ mod tests {
     #[tokio::test]
     async fn an_opaque_allocation_returns_the_relays_session_id() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = RelayClient::new(format!("http://{}", listener.local_addr().unwrap()), "machine");
+        let client = RelayClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "machine",
+        );
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
@@ -1862,13 +1895,20 @@ mod tests {
                 capabilities: vec![SUPERVISOR_LEASE_CAPABILITY.into()],
             };
             socket
-                .send(Message::Text(serde_json::to_string(&challenge).unwrap().into()))
+                .send(Message::Text(
+                    serde_json::to_string(&challenge).unwrap().into(),
+                ))
                 .await
                 .unwrap();
             let _auth = socket.next().await.unwrap().unwrap();
-            let accepted = ControlAuthResponse { success: true, error: None };
+            let accepted = ControlAuthResponse {
+                success: true,
+                error: None,
+            };
             socket
-                .send(Message::Text(serde_json::to_string(&accepted).unwrap().into()))
+                .send(Message::Text(
+                    serde_json::to_string(&accepted).unwrap().into(),
+                ))
                 .await
                 .unwrap();
             let request: SupervisorLeaseRequest = loop {
@@ -1894,7 +1934,9 @@ mod tests {
             // A stale ack for another request id is ignored; the matching one answers.
             for request_id in ["stale-id", request.request_id()] {
                 socket
-                    .send(Message::Text(serde_json::to_string(&ack(request_id)).unwrap().into()))
+                    .send(Message::Text(
+                        serde_json::to_string(&ack(request_id)).unwrap().into(),
+                    ))
                     .await
                     .unwrap();
             }
@@ -1921,10 +1963,13 @@ mod tests {
             let client = client.clone();
             async move { client.run_control_session().await }
         });
-        tokio::time::timeout(Duration::from_secs(5), capability.wait_for(|c| *c == Some(true)))
-            .await
-            .expect("capability published")
-            .expect("capability channel open");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            capability.wait_for(|c| *c == Some(true)),
+        )
+        .await
+        .expect("capability published")
+        .expect("capability channel open");
         let ack = client
             .supervisor_lease_request(
                 SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
@@ -1938,14 +1983,21 @@ mod tests {
         assert_eq!(ack.holder_label.as_deref(), Some("Laptop B"));
         control.abort();
         let _ = control.await;
-        assert_eq!(client.lease_capability(), None, "capability cleared when the session ends");
+        assert_eq!(
+            client.lease_capability(),
+            None,
+            "capability cleared when the session ends"
+        );
         server.abort();
     }
 
     #[tokio::test]
     async fn a_token_session_reports_the_lease_unsupported() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = RelayClient::new(format!("http://{}", listener.local_addr().unwrap()), "machine");
+        let client = RelayClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "machine",
+        );
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
@@ -1967,7 +2019,9 @@ mod tests {
         let result = client
             .supervisor_lease_request(
                 SupervisorLeaseRequest::SupervisorLeaseQuery(
-                    crate::remote::protocol::SupervisorLeaseQuery { request_id: "q".into() },
+                    crate::remote::protocol::SupervisorLeaseQuery {
+                        request_id: "q".into(),
+                    },
                 ),
                 Duration::from_secs(5),
             )
@@ -1992,20 +2046,29 @@ mod tests {
         let (stuck, _never_answered) = oneshot::channel();
         client
             .attach_tx
-            .send(AttachSessionRequest { opaque: true, ack: stuck })
+            .send(AttachSessionRequest {
+                opaque: true,
+                ack: stuck,
+            })
             .await
             .unwrap();
-        let error = tokio::time::timeout(ALLOCATE_SESSION_TIMEOUT * 3, client.allocate_opaque_session())
-            .await
-            .expect("a queued allocation must give up on its own")
-            .unwrap_err();
+        let error = tokio::time::timeout(
+            ALLOCATE_SESSION_TIMEOUT * 3,
+            client.allocate_opaque_session(),
+        )
+        .await
+        .expect("a queued allocation must give up on its own")
+        .unwrap_err();
         assert!(error.to_string().contains("in time"), "{error}");
     }
 
     #[tokio::test]
     async fn an_opaque_notice_after_the_caller_gave_up_still_opens_a_data_channel() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = RelayClient::new(format!("http://{}", listener.local_addr().unwrap()), "machine");
+        let client = RelayClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "machine",
+        );
         let (requested_tx, requested_rx) = oneshot::channel::<()>();
         let (gave_up_tx, gave_up_rx) = oneshot::channel::<()>();
         let (data_tx, data_rx) = oneshot::channel::<String>();
@@ -2041,7 +2104,11 @@ mod tests {
             )
             .await
             .unwrap();
-            let path = request_line.split_whitespace().nth(1).unwrap_or_default().to_owned();
+            let path = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned();
             data_tx.send(path).unwrap();
             while let Some(message) = control.next().await {
                 if message.is_err() {
@@ -2091,9 +2158,10 @@ mod tests {
     async fn a_control_write_the_relay_never_reads_fails_instead_of_hanging() {
         // A sink that accepts the frame but never finishes flushing it, like a relay whose
         // TCP window stays open while it stops reading.
-        let mut stalled = std::pin::pin!(futures_util::sink::unfold((), |(), _message: Message| {
-            futures_util::future::pending::<Result<(), tokio_tungstenite::tungstenite::Error>>()
-        }));
+        let mut stalled =
+            std::pin::pin!(futures_util::sink::unfold((), |(), _message: Message| {
+                futures_util::future::pending::<Result<(), tokio_tungstenite::tungstenite::Error>>()
+            }));
         let error = tokio::time::timeout(
             CONTROL_WRITE_TIMEOUT * 2,
             send_control(&mut stalled, Message::Ping(Vec::new().into())),
@@ -2169,7 +2237,10 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(error.to_string().contains("denied") || error.to_string().contains("rejected"));
-        assert_eq!(relay_connection_flags(Some(&client)), (Some(false), Some(false)));
+        assert_eq!(
+            relay_connection_flags(Some(&client)),
+            (Some(false), Some(false))
+        );
         assert_eq!(relay_connection_flags(None), (Some(false), Some(false)));
         server.await.unwrap();
     }
@@ -2202,7 +2273,10 @@ mod tests {
         })
         .await
         .expect("control channel was never accepted");
-        assert_eq!(relay_connection_flags(Some(&client)), (Some(true), Some(true)));
+        assert_eq!(
+            relay_connection_flags(Some(&client)),
+            (Some(true), Some(true))
+        );
         release_tx.send(()).ok();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -2227,7 +2301,8 @@ mod tests {
             let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
             socket
                 .close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                    code:
+                        tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
                     reason: REMOTE_SUSPENDED.into(),
                 }))
                 .await
@@ -2291,13 +2366,21 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(started.elapsed(), Duration::ZERO);
-        assert_eq!(error, "Relay not connected (relay control connection ended)");
+        assert_eq!(
+            error,
+            "Relay not connected (relay control connection ended)"
+        );
         // Nothing was issued or changed for a request that never reached the relay.
         assert_eq!(coordinator.state(), PairingState::Created);
 
         // Once a session is accepted again, pairing proceeds to the relay.
         let _connected = client.test_admit_control_channel();
-        assert!(coordinator.relay_link.as_ref().unwrap().offline_reason().is_none());
+        assert!(coordinator
+            .relay_link
+            .as_ref()
+            .unwrap()
+            .offline_reason()
+            .is_none());
     }
 
     #[test]
@@ -2305,9 +2388,15 @@ mod tests {
         let client = RelayClient::new("https://relay.example", "token");
         assert!(!client.control_channel_accepted());
         let admission = client.test_admit_control_channel();
-        assert_eq!(relay_connection_flags(Some(&client)), (Some(true), Some(true)));
+        assert_eq!(
+            relay_connection_flags(Some(&client)),
+            (Some(true), Some(true))
+        );
         drop(admission);
-        assert_eq!(relay_connection_flags(Some(&client)), (Some(false), Some(false)));
+        assert_eq!(
+            relay_connection_flags(Some(&client)),
+            (Some(false), Some(false))
+        );
     }
 
     #[tokio::test]
@@ -2646,14 +2735,23 @@ mod tests {
             live_relay_url("https://relay.checka.cc/host/m-1"),
             "https://relay.ferryx.dev/host/m-1"
         );
-        assert_eq!(live_relay_url("https://relay.checka.cc"), "https://relay.ferryx.dev");
-        assert_eq!(to_ws_base("https://relay.checka.cc").unwrap(), "wss://relay.ferryx.dev");
+        assert_eq!(
+            live_relay_url("https://relay.checka.cc"),
+            "https://relay.ferryx.dev"
+        );
+        assert_eq!(
+            to_ws_base("https://relay.checka.cc").unwrap(),
+            "wss://relay.ferryx.dev"
+        );
         // A different host that merely shares the prefix is left alone.
         assert_eq!(
             live_relay_url("https://relay.checka.cc.example/host/m-1"),
             "https://relay.checka.cc.example/host/m-1"
         );
-        assert_eq!(live_relay_url("https://relay.example.com"), "https://relay.example.com");
+        assert_eq!(
+            live_relay_url("https://relay.example.com"),
+            "https://relay.example.com"
+        );
     }
 
     #[test]
@@ -2702,11 +2800,17 @@ mod tests {
             *client.fallback_urls,
             vec!["https://standby.example.com".to_string()]
         );
-        assert_eq!(client.control_url().unwrap(), "wss://relay.example.com/tunnel/control");
+        assert_eq!(
+            client.control_url().unwrap(),
+            "wss://relay.example.com/tunnel/control"
+        );
 
         client.advance_endpoint();
         assert_eq!(client.active_relay_url(), "https://standby.example.com");
-        assert_eq!(client.control_url().unwrap(), "wss://standby.example.com/tunnel/control");
+        assert_eq!(
+            client.control_url().unwrap(),
+            "wss://standby.example.com/tunnel/control"
+        );
         // A clone (the per-session task) follows the same endpoint as the control channel.
         assert_eq!(
             client.clone().data_url("s1").unwrap(),
@@ -2769,7 +2873,10 @@ mod tests {
             RelayClient::with_gateway("http://localhost:8787/", "machine", "127.0.0.1:54321");
         assert_eq!(client.gateway_addr, "127.0.0.1:54321");
         assert_eq!(client.machine_token, "machine");
-        assert_eq!(client.control_url().unwrap(), "ws://localhost:8787/tunnel/control");
+        assert_eq!(
+            client.control_url().unwrap(),
+            "ws://localhost:8787/tunnel/control"
+        );
         assert_eq!(
             client.data_url("session").unwrap(),
             "ws://localhost:8787/tunnel/data/session"

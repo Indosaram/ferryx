@@ -27,6 +27,8 @@
 //! machine); paired sessions do not count. Pairing expires after 30 seconds; sends
 //! time out after 30 seconds and sessions after their kind's lifetime.
 
+use crate::account::store::SupervisorLeaseRecord;
+use crate::account::supervisor_lease::{self as lease, LeaseError};
 use crate::remote::auth::{verify_control_challenge, write_private_json};
 use crate::remote::protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
@@ -35,8 +37,6 @@ use crate::remote::protocol::{
     SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
     SUPERVISOR_LEASE_CAPABILITY,
 };
-use crate::account::store::SupervisorLeaseRecord;
-use crate::account::supervisor_lease::{self as lease, LeaseError};
 pub use crate::remote::state::DEFAULT_RELAY_URL;
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -206,7 +206,9 @@ const MAX_CLIENT_BUILD_LEN: usize = 128;
 /// Every plaintext relay proxy route refuses with 426 unless the operator sets
 /// `FERRYX_RELAY_REQUIRE_E2E=0`.
 fn require_e2e_from_env() -> AtomicBool {
-    AtomicBool::new(!std::env::var("FERRYX_RELAY_REQUIRE_E2E").is_ok_and(|value| value.trim() == "0"))
+    AtomicBool::new(
+        !std::env::var("FERRYX_RELAY_REQUIRE_E2E").is_ok_and(|value| value.trim() == "0"),
+    )
 }
 
 /// The client build a request names: `X-Ferryx-Client-Build`, else `User-Agent`, else
@@ -270,10 +272,7 @@ fn plaintext_gate(
 fn relay_timeout_response(stage: &'static str) -> Response {
     let mut response = StatusCode::GATEWAY_TIMEOUT.into_response();
     let headers = response.headers_mut();
-    headers.insert(
-        RELAY_STAGE_HEADER,
-        HeaderValue::from_static(stage),
-    );
+    headers.insert(RELAY_STAGE_HEADER, HeaderValue::from_static(stage));
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderValue::from_static(RELAY_STAGE_HEADER),
@@ -293,7 +292,11 @@ fn reference_chat_mutation(method: &Method, path: &str) -> bool {
                 .strip_prefix("/api/v1/")
                 .map(|route| route.split('/').collect::<Vec<_>>())
                 .as_deref(),
-            Some(["reference-chat", _, "submit" | "stop" | "answer" | "control"])
+            Some([
+                "reference-chat",
+                _,
+                "submit" | "stop" | "answer" | "control"
+            ])
         )
 }
 
@@ -307,8 +310,12 @@ fn agent_control_mutation(method: &Method, path: &str) -> bool {
                 .strip_prefix("/api/v1/")
                 .map(|route| route.split('/').collect::<Vec<_>>())
                 .as_deref(),
-            Some(["agent-control", "sessions", _, "send" | "answer" | "stop" | "scheduled-send"])
-                | Some(["agent-control", "inbox", _, "answer"])
+            Some([
+                "agent-control",
+                "sessions",
+                _,
+                "send" | "answer" | "stop" | "scheduled-send"
+            ]) | Some(["agent-control", "inbox", _, "answer"])
                 | Some(["worktrees", "commit" | "push" | "land"])
                 | Some(["github", "pr", "create" | "merge"])
                 | Some(["sessions", _, "stop"])
@@ -339,8 +346,12 @@ fn structured_chat_mutation(method: &Method, path: &str) -> bool {
 /// passes, so an idle reply is the expected answer, not a dead channel.
 fn structured_chat_long_poll(method: &Method, path: &str) -> bool {
     *method == Method::GET
-        && structured_chat_route(path)
-            .is_some_and(|parts| matches!(parts.as_slice(), ["structured-chat", "sessions", _, "events"]))
+        && structured_chat_route(path).is_some_and(|parts| {
+            matches!(
+                parts.as_slice(),
+                ["structured-chat", "sessions", _, "events"]
+            )
+        })
 }
 
 /// A `wait` may block for the clamped timeout. The relay budget covers that plus a margin,
@@ -925,7 +936,10 @@ fn lease_reason(ack: SupervisorLeaseAck, code: &str) -> SupervisorLeaseAck {
 
 fn lease_error_ack(request_id: String, error: &LeaseError) -> SupervisorLeaseAck {
     let (outcome, code) = match error {
-        LeaseError::Unsupported => (SupervisorLeaseOutcome::Unavailable, lease::LEASE_UNSUPPORTED),
+        LeaseError::Unsupported => (
+            SupervisorLeaseOutcome::Unavailable,
+            lease::LEASE_UNSUPPORTED,
+        ),
         // The standby marker appeared between the read-only check and the write.
         LeaseError::Store(message) if message.starts_with(LEASE_READ_ONLY) => {
             (SupervisorLeaseOutcome::Unavailable, LEASE_READ_ONLY)
@@ -1042,7 +1056,10 @@ fn quarantined_expiry(
     now: u64,
 ) -> Option<u64> {
     row.filter(|row| !row.released && row.holder_machine_id != machine_id && now < quarantine_until)
-        .map(|row| row.expires_at.max(quarantine_until.saturating_sub(lease::GRACE_SECS)))
+        .map(|row| {
+            row.expires_at
+                .max(quarantine_until.saturating_sub(lease::GRACE_SECS))
+        })
 }
 
 /// A query answers `granted` when the asking machine holds a live lease, `refused` with
@@ -1058,7 +1075,10 @@ fn query_outcome(
         Some(row)
             if !row.released
                 && lease::fence_epoch(row.fence) == epoch
-                && now < expires_at.unwrap_or(row.expires_at).saturating_add(lease::GRACE_SECS) =>
+                && now
+                    < expires_at
+                        .unwrap_or(row.expires_at)
+                        .saturating_add(lease::GRACE_SECS) =>
         {
             if row.holder_machine_id == machine_id {
                 (SupervisorLeaseOutcome::Granted, None)
@@ -1087,10 +1107,20 @@ fn primary_lease_step(
     let base = SupervisorLeaseAck {
         account_machine_count: Some(account_machine_count(conn, &user_id)?),
         lease_capable_machines: Some(contacts.note(&user_id, machine_id, now)),
-        ..lease_ack(request.request_id().to_string(), SupervisorLeaseOutcome::Refused)
+        ..lease_ack(
+            request.request_id().to_string(),
+            SupervisorLeaseOutcome::Refused,
+        )
     };
     let refuse = |code: &str| {
-        describe_lease(conn, &user_id, lease_reason(base.clone(), code), previous.as_ref(), None, now)
+        describe_lease(
+            conn,
+            &user_id,
+            lease_reason(base.clone(), code),
+            previous.as_ref(),
+            None,
+            now,
+        )
     };
     match request {
         SupervisorLeaseRequest::SupervisorLeaseAcquire(acquire) => {
@@ -1100,7 +1130,14 @@ fn primary_lease_step(
                 quarantined_expiry(previous.as_ref(), machine_id, quarantine_until, now)
             {
                 let ack = lease_reason(base.clone(), "LEASE_HELD");
-                return describe_lease(conn, &user_id, ack, previous.as_ref(), Some(expires_at), now);
+                return describe_lease(
+                    conn,
+                    &user_id,
+                    ack,
+                    previous.as_ref(),
+                    Some(expires_at),
+                    now,
+                );
             }
             match lease::acquire(
                 conn,
@@ -1169,8 +1206,8 @@ fn primary_lease_step(
         SupervisorLeaseRequest::SupervisorLeaseRelease(release) => {
             if let Some(target) = release.reserved_for.as_deref() {
                 // The reservation may only name a machine enrolled to the same account.
-                let same_account = lease_machine(conn, target)?
-                    .is_some_and(|machine| machine.user_id == user_id);
+                let same_account =
+                    lease_machine(conn, target)?.is_some_and(|machine| machine.user_id == user_id);
                 if !same_account {
                     return refuse(LEASE_RESERVED_FOR_FOREIGN_MACHINE);
                 }
@@ -1199,7 +1236,8 @@ fn primary_lease_step(
             describe_lease(conn, &user_id, ack, row.as_ref(), None, now)
         }
         SupervisorLeaseRequest::SupervisorLeaseQuery(_) => {
-            let quarantined = quarantined_expiry(previous.as_ref(), machine_id, quarantine_until, now);
+            let quarantined =
+                quarantined_expiry(previous.as_ref(), machine_id, quarantine_until, now);
             let (outcome, code) = match quarantined {
                 // Held for everyone but the row's holder until the quarantine ends, in any epoch.
                 Some(_) => (SupervisorLeaseOutcome::Refused, Some("LEASE_HELD")),
@@ -1244,7 +1282,12 @@ impl RelayState {
                 lease::LEASE_UNSUPPORTED,
             );
         };
-        let public_key = self.inner.machine_public_keys.lock().get(machine_id).cloned();
+        let public_key = self
+            .inner
+            .machine_public_keys
+            .lock()
+            .get(machine_id)
+            .cloned();
         let Some(public_key) = public_key else {
             return lease_error_ack(request_id, &LeaseError::NotEnrolled);
         };
@@ -1590,12 +1633,17 @@ impl RelayState {
                         now,
                     ) {
                         Ok(entitlement) => {
-                            if entitlement.status == crate::account::billing::entitlement::EntitlementStatus::Stopped {
+                            if entitlement.status
+                                == crate::account::billing::entitlement::EntitlementStatus::Stopped
+                            {
                                 return Err("REMOTE_SUSPENDED".into());
                             }
                         }
                         Err(error) => {
-                            return Err(format!("ACCOUNT_ENTITLEMENT_UNAVAILABLE: {}: {}", error.code, error.message));
+                            return Err(format!(
+                                "ACCOUNT_ENTITLEMENT_UNAVAILABLE: {}: {}",
+                                error.code, error.message
+                            ));
                         }
                     }
                 }
@@ -1660,9 +1708,7 @@ impl RelayState {
                         match enrolled.get(&machine) {
                             // A conflicting on-disk owner must not be silently replaced.
                             Some(existing) if existing != &key => {
-                                return Err(
-                                    MACHINE_ID_CLAIMED.into()
-                                );
+                                return Err(MACHINE_ID_CLAIMED.into());
                             }
                             Some(_) => {}
                             None => {
@@ -1919,7 +1965,12 @@ impl RelayState {
     /// currently registered under `machine_token`.
     #[cfg(test)]
     pub fn bind_control_alias(&self, machine_token: &str, alias: String) -> bool {
-        let channel = self.inner.control_channels.lock().get(machine_token).cloned();
+        let channel = self
+            .inner
+            .control_channels
+            .lock()
+            .get(machine_token)
+            .cloned();
         let grant = self.inner.grant_channels.lock().get(machine_token).cloned();
         match (channel, grant) {
             (Some(channel), Some(grant)) => self.bind_control_alias_for(&channel, &grant, alias),
@@ -1972,7 +2023,13 @@ impl RelayState {
         generation: Option<u64>,
         opaque: bool,
     ) -> bool {
-        self.issue_session_of_kind(machine_token, session_id, generation, opaque, SessionKind::Http)
+        self.issue_session_of_kind(
+            machine_token,
+            session_id,
+            generation,
+            opaque,
+            SessionKind::Http,
+        )
     }
 
     /// [`Self::issue_session`] for a declared [`SessionKind`]. The kind is recorded in the same
@@ -2027,7 +2084,11 @@ impl RelayState {
                 created_at: Instant::now(),
                 kind: None,
                 opaque,
-                session_kind: if opaque { session_kind } else { SessionKind::Http },
+                session_kind: if opaque {
+                    session_kind
+                } else {
+                    SessionKind::Http
+                },
                 notify: None,
                 active: false,
                 suspension: new_suspension_signal(),
@@ -2129,7 +2190,10 @@ impl RelayState {
             now.duration_since(tracker.started) < ADMISSION_WINDOW
                 || tracker.locked_until.is_some_and(|until| now < until)
         };
-        self.inner.admission.lock().retain(|_, tracker| live(tracker));
+        self.inner
+            .admission
+            .lock()
+            .retain(|_, tracker| live(tracker));
         self.inner
             .pairing_admission
             .lock()
@@ -2640,7 +2704,8 @@ async fn browser_events_handler(
     if let Err(refusal) = plaintext_gate(&state, &headers, &machine, target) {
         return Ok(refusal);
     }
-    let device_token = consume_socket_ticket(&state, query, raw_query.as_deref(), &machine, target)?;
+    let device_token =
+        consume_socket_ticket(&state, query, raw_query.as_deref(), &machine, target)?;
     browser_socket(state, machine, target.into(), device_token, ws).await
 }
 
@@ -2798,7 +2863,14 @@ async fn browser_socket(
             let deadline = tokio::time::Instant::now() + SESSION_TRANSFER_TIMEOUT;
             match timeout(
                 SESSION_TRANSFER_TIMEOUT + TRANSFER_TIMEOUT,
-                bridge_browser_socket(browser, data, &target, &device_token, &mut suspension, deadline),
+                bridge_browser_socket(
+                    browser,
+                    data,
+                    &target,
+                    &device_token,
+                    &mut suspension,
+                    deadline,
+                ),
             )
             .await
             {
@@ -2880,11 +2952,21 @@ async fn bridge_browser_socket(
         {
             Ok(Ok(connected)) => connected,
             Ok(Err(error)) => {
-                close_browser(&mut browser, axum::extract::ws::close_code::ERROR, "host disconnected").await;
+                close_browser(
+                    &mut browser,
+                    axum::extract::ws::close_code::ERROR,
+                    "host disconnected",
+                )
+                .await;
                 return Err(anyhow::Error::from(error));
             }
             Err(error) => {
-                close_browser(&mut browser, axum::extract::ws::close_code::ERROR, "host disconnected").await;
+                close_browser(
+                    &mut browser,
+                    axum::extract::ws::close_code::ERROR,
+                    "host disconnected",
+                )
+                .await;
                 return Err(anyhow::Error::from(error));
             }
         };
@@ -3062,8 +3144,9 @@ async fn attach_session_handler(
 ) -> Response {
     // Every answer to an encrypted allocation request says this relay speaks e2e, so a client
     // can tell this relay's 401 (a revoked token) from an older relay that lacks the route.
-    let e2e_requested = url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
-        .any(|(key, value)| key == "e2e" && value == "1");
+    let e2e_requested =
+        url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
+            .any(|(key, value)| key == "e2e" && value == "1");
     let mut response = attach_session(state, peer, headers, query, body).await;
     if e2e_requested {
         response
@@ -3192,7 +3275,10 @@ async fn attach_session(
         let Some(token) = device_bearer(&headers).map(str::to_owned) else {
             return unauthorized();
         };
-        match state.authorize_device_token(&request.machine_id, &token).await {
+        match state
+            .authorize_device_token(&request.machine_id, &token)
+            .await
+        {
             Ok(true) => {}
             Ok(false) => return unauthorized(),
             Err(status) => return device_token_unconfirmed(status),
@@ -3354,9 +3440,12 @@ async fn host_http_handler(
         let auth_headers = parts.headers.clone();
         let auth_machine = machine.clone();
         let auth_state = account_state.clone();
-        let session_gate: Result<Result<Option<String>, crate::account::service::ApiError>, StatusCode> =
-            crate::ipc::run_blocking(move || {
-                Ok((|| -> Result<Option<String>, crate::account::service::ApiError> {
+        let session_gate: Result<
+            Result<Option<String>, crate::account::service::ApiError>,
+            StatusCode,
+        > = crate::ipc::run_blocking(move || {
+            Ok(
+                (|| -> Result<Option<String>, crate::account::service::ApiError> {
                     let Ok(user) =
                         crate::account::service::authenticate_user(&auth_state, &auth_headers)
                     else {
@@ -3376,10 +3465,11 @@ async fn host_http_handler(
                         ));
                     }
                     Ok(Some(user.user_id))
-                })())
-            })
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+                })(),
+            )
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
         let session_owner = match session_gate {
             Ok(Ok(owner)) => owner,
             Ok(Err(error)) => return Ok(error.into_response()),
@@ -3658,7 +3748,10 @@ pub const E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
     ("POST", &["agent-control", "inbox", "id", "cancel"]),
     ("POST", &["agent-control", "inbox", "secret"]),
     ("POST", &["agent-control", "sessions", "id", "triage"]),
-    ("POST", &["agent-control", "sessions", "id", "scheduled-send"]),
+    (
+        "POST",
+        &["agent-control", "sessions", "id", "scheduled-send"],
+    ),
     ("GET", &["agent-history", "search"]),
     ("POST", &["device-logs"]),
     ("GET", &["tunnel", "tcp"]),
@@ -3715,14 +3808,18 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
                 !decoded_segment(part).is_some_and(|decoded| {
                     !matches!(decoded.as_slice(), b"." | b"..")
                         && decoded.iter().all(|b| {
-                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.' | b'~')
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'-' | b'_' | b':' | b'.' | b'~')
                         })
                 })
             }
     }) {
         return false;
     }
-    if matches!((method.as_str(), parts.as_slice()), ("GET", ["agent-history", "search"])) {
+    if matches!(
+        (method.as_str(), parts.as_slice()),
+        ("GET", ["agent-history", "search"])
+    ) {
         return false;
     }
     matches!(
@@ -3965,7 +4062,9 @@ pub(super) fn validate_http_query(path: &str, query: Option<&str>) -> Result<(),
         // `prompt` and the staged-file routes all deserialize the host's own
         // `ReferenceChatReadQuery`, so they admit exactly its fields. A mutation's target
         // travels in its own envelope body, so its query must stay empty.
-        ["reference-chat", _, "history" | "screen" | "prompt" | "acknowledge-outcome"] => reference_chat_read_fields,
+        ["reference-chat", _, "history" | "screen" | "prompt" | "acknowledge-outcome"] => {
+            reference_chat_read_fields
+        }
         // The payload handler reads the target fence and `ref`. Paging fields are history-only.
         ["reference-chat", _, "payload"] => &[
             "hostId",
@@ -3983,7 +4082,9 @@ pub(super) fn validate_http_query(path: &str, query: Option<&str>) -> Result<(),
         ["structured-chat", "sessions", _, "history"] => &["after", "before", "limit"],
         ["structured-chat", "sessions", _, "events"] => &["after"],
         ["supervisor", "conversation"] => &["projectId", "after"],
-        ["agent-control", "sessions", _, "wait"] => &["until", "after", "instance", "timeoutMs", "revision"],
+        ["agent-control", "sessions", _, "wait"] => {
+            &["until", "after", "instance", "timeoutMs", "revision"]
+        }
         // A remote vault broker polls revocations by cursor and ring epoch
         // (remote/server.rs VaultRevocationPageQuery); without these the relay answers 400 and
         // a revoke never reaches the remote.
@@ -4185,7 +4286,11 @@ async fn proxy_http(
 ) -> Result<Response, StatusCode> {
     // HTTP/1.1 defaults to keep-alive, so a cleanly framed response leaves the
     // data channel reusable for the next request to the same machine.
-    let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n", body.len()).into_bytes();
+    let mut raw = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n",
+        body.len()
+    )
+    .into_bytes();
     for (name, value) in &headers {
         if name == "host" || name == "content-length" || hop_header(name.as_str(), &headers) {
             continue;
@@ -4229,14 +4334,23 @@ async fn proxy_http(
         // channel, which must never repeat a mutation. A long-poll is excluded too: its
         // first byte arrives only when the host has news, so the dead-channel probe would
         // read every quiet poll as a dead channel and send it twice.
-        if matches!(method, Method::GET | Method::HEAD) && !structured_chat_long_poll(&method, path) {
+        if matches!(method, Method::GET | Method::HEAD) && !structured_chat_long_poll(&method, path)
+        {
             if let Some((socket, control_generation)) =
                 state.take_pooled_data(machine, expected_generation)
             {
                 attached.store(true, Ordering::SeqCst);
                 // An idle channel can die silently (a NAT drops it): bound the wait for its
                 // first response byte, then replay this safe request on a fresh channel.
-                match http_round_trip(socket, &raw, head, max_response, Some(POOLED_FIRST_RESPONSE_TIMEOUT)).await {
+                match http_round_trip(
+                    socket,
+                    &raw,
+                    head,
+                    max_response,
+                    Some(POOLED_FIRST_RESPONSE_TIMEOUT),
+                )
+                .await
+                {
                     Ok((response, reusable)) => {
                         if let Some(socket) = reusable {
                             state.return_pooled_data(machine, control_generation, socket);
@@ -4300,9 +4414,9 @@ async fn proxy_http(
         Err(_) if !attached.load(Ordering::SeqCst) => {
             Ok(relay_timeout_response(RELAY_STAGE_DATA_PAIRING_TIMEOUT))
         }
-        Err(_) => {
-            Ok(relay_timeout_response(RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT))
-        }
+        Err(_) => Ok(relay_timeout_response(
+            RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT,
+        )),
     }
 }
 
@@ -4392,9 +4506,8 @@ async fn http_round_trip(
         if !eof && !progress.may_be_complete(&response, head) {
             continue;
         }
-        if let Some(parsed) =
-            parse_http_response_within(&response, head, eof, max_response)
-                .map_err(RoundTripError::Failed)?
+        if let Some(parsed) = parse_http_response_within(&response, head, eof, max_response)
+            .map_err(RoundTripError::Failed)?
         {
             let reusable = !eof && response_is_reusable(&response, head);
             return Ok((parsed, reusable.then_some(socket)));
@@ -4547,7 +4660,8 @@ impl ResponseProgress {
                         return raw[data..].starts_with(b"\r\n")
                             || find_from(raw, data, b"\r\n\r\n").is_some();
                     }
-                    let Some(next) = data.checked_add(size).and_then(|end| end.checked_add(2)) else {
+                    let Some(next) = data.checked_add(size).and_then(|end| end.checked_add(2))
+                    else {
                         return true;
                     };
                     if raw.len() < next {
@@ -4588,7 +4702,9 @@ fn response_is_reusable(raw: &[u8], head: bool) -> bool {
         };
         let (name, value) = (name.trim(), value.trim());
         if name.eq_ignore_ascii_case("connection")
-            && value.split(',').any(|v| v.trim().eq_ignore_ascii_case("close"))
+            && value
+                .split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case("close"))
         {
             return false;
         }
@@ -4643,9 +4759,8 @@ fn parse_http_response_within(
         if !matches!(status_line.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
             return Err(bad);
         }
-        let status =
-            StatusCode::from_u16(status_line.next().ok_or(bad)?.parse().map_err(|_| bad)?)
-                .map_err(|_| bad)?;
+        let status = StatusCode::from_u16(status_line.next().ok_or(bad)?.parse().map_err(|_| bad)?)
+            .map_err(|_| bad)?;
         if !status.is_informational() {
             break (end, lines, status);
         }
@@ -4675,7 +4790,9 @@ fn parse_http_response_within(
         // with bytes it cannot decode.
         let encoding = encoding.to_str().map_err(|_| bad)?;
         let mut codings = encoding.split(',').map(str::trim);
-        if !(codings.next().is_some_and(|coding| coding.eq_ignore_ascii_case("chunked"))
+        if !(codings
+            .next()
+            .is_some_and(|coding| coding.eq_ignore_ascii_case("chunked"))
             && codings.next().is_none())
         {
             return Err(bad);
@@ -4887,7 +5004,10 @@ pub fn relay_router_with_account(
 }
 
 /// Back-compat wrapper: relay-only router with no embedded account service.
-pub fn relay_router_with_grant_key(state: RelayState, account_public_key: Option<String>) -> Router {
+pub fn relay_router_with_grant_key(
+    state: RelayState,
+    account_public_key: Option<String>,
+) -> Router {
     relay_router_with_account(state, account_public_key, None)
 }
 
@@ -5001,11 +5121,12 @@ fn suspension_targets(
                 .map(|record| record.map(|record| (record.machine_id, record.owner_user_id)))
         },
         |owner_user_id| {
-            crate::account::billing::routes::entitlement_for_user(account, owner_user_id, now)
-                .map(|entitlement| {
+            crate::account::billing::routes::entitlement_for_user(account, owner_user_id, now).map(
+                |entitlement| {
                     entitlement.status
                         == crate::account::billing::entitlement::EntitlementStatus::Stopped
-                })
+                },
+            )
         },
     ))
 }
@@ -5063,13 +5184,8 @@ fn suspension_targets_with(
 impl RelayState {
     /// Every machine that currently holds a live control tunnel or relay session.
     fn suspension_candidates(&self) -> Vec<String> {
-        let mut candidates: HashSet<String> = self
-            .inner
-            .control_channels
-            .lock()
-            .keys()
-            .cloned()
-            .collect();
+        let mut candidates: HashSet<String> =
+            self.inner.control_channels.lock().keys().cloned().collect();
         candidates.extend(
             self.inner
                 .pending_sessions
@@ -5105,7 +5221,11 @@ impl RelayState {
         }
         let account_for_evaluation = Arc::clone(&account);
         let targets = crate::ipc::run_blocking(move || {
-            Ok(suspension_targets(&account_for_evaluation, &candidates, now))
+            Ok(suspension_targets(
+                &account_for_evaluation,
+                &candidates,
+                now,
+            ))
         })
         .await
         .map_err(|error| crate::account::service::ApiError::internal(error.to_string()))??;
@@ -5134,8 +5254,7 @@ impl RelayState {
                 channels
                     .iter()
                     .filter(|(key, channel)| {
-                        targets.machines.contains(*key)
-                            || generations.contains(&channel.generation)
+                        targets.machines.contains(*key) || generations.contains(&channel.generation)
                     })
                     .map(|(key, _)| key.clone()),
             );
@@ -5183,7 +5302,10 @@ impl RelayState {
 async fn install_script_handler() -> impl axum::response::IntoResponse {
     let script = include_str!("../../../scripts/install.sh");
     (
-        [(axum::http::header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/x-shellscript; charset=utf-8",
+        )],
         script,
     )
 }
@@ -5191,7 +5313,10 @@ async fn install_script_handler() -> impl axum::response::IntoResponse {
 async fn install_ps1_handler() -> impl axum::response::IntoResponse {
     let script = include_str!("../../../scripts/install.ps1");
     (
-        [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
         script,
     )
 }
@@ -5255,7 +5380,9 @@ struct DownloadQuery {
 
 fn valid_download_version(version: &str) -> bool {
     !version.is_empty()
-        && version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 async fn staged_download_version(dir: &std::path::Path) -> Option<String> {
@@ -5264,17 +5391,24 @@ async fn staged_download_version(dir: &std::path::Path) -> Option<String> {
     valid_download_version(value).then(|| value.to_string())
 }
 
-async fn download_version_from_dirs(dirs: Vec<std::path::PathBuf>) -> axum::Json<serde_json::Value> {
+async fn download_version_from_dirs(
+    dirs: Vec<std::path::PathBuf>,
+) -> axum::Json<serde_json::Value> {
     let mut staged = None;
     for dir in dirs {
         staged = staged_download_version(&dir).await;
-        if staged.is_some() { break; }
+        if staged.is_some() {
+            break;
+        }
     }
     axum::Json(serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "staged": staged}))
 }
 
 async fn download_version_handler() -> axum::Json<serde_json::Value> {
-    download_version_from_dirs(download_candidate_dirs(std::env::var_os("FERRYX_DOWNLOADS_DIR"))).await
+    download_version_from_dirs(download_candidate_dirs(std::env::var_os(
+        "FERRYX_DOWNLOADS_DIR",
+    )))
+    .await
 }
 
 /// Digests of staged artifacts keyed by path, size and modification time. The download routes are
@@ -5284,17 +5418,21 @@ async fn download_version_handler() -> axum::Json<serde_json::Value> {
 /// Cached digest of one staged artifact: the size and modification time it was computed for.
 type StagedDigest = (u64, std::time::SystemTime, String);
 
-static STAGED_DIGESTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, StagedDigest>>> =
-    std::sync::LazyLock::new(Default::default);
+static STAGED_DIGESTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, StagedDigest>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// The `<sha256>  <artifact>` line a staged `SHA256SUMS` already carries for `artifact`.
 async fn staged_inventory_line(dir: &std::path::Path, artifact: &str) -> Option<String> {
     for name in ["SHA256SUMS", "SHA256SUMS.txt"] {
-        let Ok(text) = tokio::fs::read_to_string(dir.join(name)).await else { continue };
+        let Ok(text) = tokio::fs::read_to_string(dir.join(name)).await else {
+            continue;
+        };
         let line = text.lines().find(|line| {
             let mut fields = line.split_whitespace();
-            fields.next().is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
-                && fields.next().map(|file| file.trim_start_matches('*')) == Some(artifact)
+            fields.next().is_some_and(|digest| {
+                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            }) && fields.next().map(|file| file.trim_start_matches('*')) == Some(artifact)
         });
         if let Some(line) = line {
             return Some(format!("{}\n", line.trim_end()));
@@ -5304,13 +5442,19 @@ async fn staged_inventory_line(dir: &std::path::Path, artifact: &str) -> Option<
 }
 
 // Hash large artifacts incrementally without blocking the async runtime, once per file version.
-async fn staged_artifact_checksum(dir: &std::path::Path, artifact: &str) -> std::io::Result<String> {
+async fn staged_artifact_checksum(
+    dir: &std::path::Path,
+    artifact: &str,
+) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncReadExt;
     let path = dir.join(artifact);
     let metadata = tokio::fs::symlink_metadata(&path).await?;
     if !metadata.file_type().is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular artifact"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular artifact",
+        ));
     }
     let size = metadata.len();
     let modified = metadata.modified()?;
@@ -5329,7 +5473,9 @@ async fn staged_artifact_checksum(dir: &std::path::Path, artifact: &str) -> std:
     let mut buffer = vec![0; 64 * 1024];
     loop {
         let count = file.read(&mut buffer).await?;
-        if count == 0 { break; }
+        if count == 0 {
+            break;
+        }
         hash.update(&buffer[..count]);
     }
     let digest = format!("{:x}", hash.finalize());
@@ -5364,12 +5510,17 @@ async fn download_cli_artifact_with_version(
 
     for dir in candidate_dirs {
         if let Some(version) = version {
-            if staged_download_version(&dir).await.as_deref() != Some(version) { continue; }
+            if staged_download_version(&dir).await.as_deref() != Some(version) {
+                continue;
+            }
         }
         if let Some(binary) = artifact.strip_suffix(".sha256") {
             // The staged inventory is authoritative and costs no hashing; derive a digest only for
             // a legacy directory without one, and only when this directory supplies the binary.
-            if tokio::fs::symlink_metadata(dir.join(binary)).await.is_ok_and(|meta| meta.file_type().is_file()) {
+            if tokio::fs::symlink_metadata(dir.join(binary))
+                .await
+                .is_ok_and(|meta| meta.file_type().is_file())
+            {
                 if let Some(line) = staged_inventory_line(&dir, binary).await {
                     return line.into_response();
                 }
@@ -5379,7 +5530,11 @@ async fn download_cli_artifact_with_version(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     tracing::warn!(%error, %binary, "cannot checksum staged artifact");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "Cannot checksum staged artifact").into_response();
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Cannot checksum staged artifact",
+                    )
+                        .into_response();
                 }
             }
         }
@@ -5388,12 +5543,19 @@ async fn download_cli_artifact_with_version(
         if matches!(artifact, "SHA256SUMS" | "SHA256SUMS.txt") {
             for name in ["SHA256SUMS", "SHA256SUMS.txt"] {
                 let path = dir.join(name);
-                if tokio::fs::symlink_metadata(&path).await.is_ok_and(|meta| meta.file_type().is_file()) {
+                if tokio::fs::symlink_metadata(&path)
+                    .await
+                    .is_ok_and(|meta| meta.file_type().is_file())
+                {
                     match tokio::fs::read_to_string(path).await {
                         Ok(sums) => return sums.into_response(),
                         Err(error) => {
                             tracing::warn!(%error, "cannot read staged checksums");
-                            return (StatusCode::INTERNAL_SERVER_ERROR, "Cannot read staged checksums").into_response();
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Cannot read staged checksums",
+                            )
+                                .into_response();
                         }
                     }
                 }
@@ -5404,7 +5566,11 @@ async fn download_cli_artifact_with_version(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     tracing::warn!(%error, "cannot read staging directory");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "Cannot read staging directory").into_response();
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Cannot read staging directory",
+                    )
+                        .into_response();
                 }
             };
             loop {
@@ -5413,24 +5579,41 @@ async fn download_cli_artifact_with_version(
                     Ok(None) => break,
                     Err(error) => {
                         tracing::warn!(%error, "cannot enumerate staged artifacts");
-                        return (StatusCode::INTERNAL_SERVER_ERROR, "Cannot enumerate staged artifacts").into_response();
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Cannot enumerate staged artifacts",
+                        )
+                            .into_response();
                     }
                 };
                 let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue; };
-                if !is_downloadable_artifact(name) || name.ends_with(".sha256") || name.starts_with("SHA256SUMS") {
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if !is_downloadable_artifact(name)
+                    || name.ends_with(".sha256")
+                    || name.starts_with("SHA256SUMS")
+                {
                     continue;
                 }
-                if !entry.file_type().await.is_ok_and(|kind| kind.is_file()) { continue; }
+                if !entry.file_type().await.is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
                 match staged_artifact_checksum(&dir, name).await {
                     Ok(checksum) => sums.push_str(&checksum),
                     Err(error) => {
                         tracing::warn!(%error, %name, "cannot checksum staged artifact");
-                        return (StatusCode::INTERNAL_SERVER_ERROR, "Cannot checksum staged artifact").into_response();
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Cannot checksum staged artifact",
+                        )
+                            .into_response();
                     }
                 }
             }
-            if !sums.is_empty() { return sums.into_response(); }
+            if !sums.is_empty() {
+                return sums.into_response();
+            }
         }
         let file_path = dir.join(artifact);
         if let Ok(meta) = tokio::fs::symlink_metadata(&file_path).await {
@@ -5467,7 +5650,9 @@ async fn download_cli_artifact_with_version(
     // Stable releases publish both `SHA256SUMS` (minisign-signed) and `SHA256SUMS.txt`, so the
     // requested name is passed through unchanged.
     let base = match version {
-        Some(version) => format!("https://github.com/Indosaram/ferryx/releases/download/v{version}"),
+        Some(version) => {
+            format!("https://github.com/Indosaram/ferryx/releases/download/v{version}")
+        }
         None => "https://github.com/Indosaram/ferryx/releases/latest/download".to_string(),
     };
     let github_url = format!("{base}/{artifact}");
@@ -5475,9 +5660,7 @@ async fn download_cli_artifact_with_version(
 }
 
 #[cfg(all(test, unix))]
-fn download_artifact_router(
-    candidate_dirs: Vec<std::path::PathBuf>,
-) -> axum::Router {
+fn download_artifact_router(candidate_dirs: Vec<std::path::PathBuf>) -> axum::Router {
     use axum::routing::get;
     let version_dirs = candidate_dirs.clone();
     axum::Router::new()
@@ -6072,7 +6255,12 @@ async fn handle_half_socket(
                     // before the opposite half arrived.
                     Err(_) | Ok(Ok(PairingWait::Abandoned)) => {
                         if browser_side == BrowserSide::Own {
-                            close_browser(&mut socket, axum::extract::ws::close_code::AGAIN, "machine did not connect").await;
+                            close_browser(
+                                &mut socket,
+                                axum::extract::ws::close_code::AGAIN,
+                                "machine did not connect",
+                            )
+                            .await;
                         }
                         anyhow::bail!("relay session pairing timed out");
                     }
@@ -6081,9 +6269,7 @@ async fn handle_half_socket(
                         if browser_side == BrowserSide::Own {
                             close_suspended_browser(&mut socket, &reason).await;
                         }
-                        anyhow::bail!(
-                            "relay session suspended before its halves paired: {reason}"
-                        );
+                        anyhow::bail!("relay session suspended before its halves paired: {reason}");
                     }
                 };
                 #[cfg(test)]
@@ -6391,9 +6577,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         // Private relay (tokens configured) that also serves an account service. The key
         // store is a temp path so the test never touches the operator's real store.
-        let state =
-            RelayState::new_with_key_store(vec!["operator-token".into()], tmp.path().join("keys.json"))
-                .unwrap();
+        let state = RelayState::new_with_key_store(
+            vec!["operator-token".into()],
+            tmp.path().join("keys.json"),
+        )
+        .unwrap();
         let account = test_account_state(
             tmp.path(),
             "user-1",
@@ -6422,9 +6610,11 @@ mod tests {
     #[test]
     fn account_enrollment_admission_rejects_unknown_machine_and_mismatched_key() {
         let tmp = tempfile::tempdir().unwrap();
-        let state =
-            RelayState::new_with_key_store(vec!["operator-token".into()], tmp.path().join("keys.json"))
-                .unwrap();
+        let state = RelayState::new_with_key_store(
+            vec!["operator-token".into()],
+            tmp.path().join("keys.json"),
+        )
+        .unwrap();
         let account = test_account_state(
             tmp.path(),
             "user-1",
@@ -6465,9 +6655,11 @@ mod tests {
     #[test]
     fn private_relay_without_an_account_service_still_requires_an_enrollment_token() {
         let tmp = tempfile::tempdir().unwrap();
-        let state =
-            RelayState::new_with_key_store(vec!["operator-token".into()], tmp.path().join("keys.json"))
-                .unwrap();
+        let state = RelayState::new_with_key_store(
+            vec!["operator-token".into()],
+            tmp.path().join("keys.json"),
+        )
+        .unwrap();
         let auth = ControlAuth {
             machine_id: "owned-machine".into(),
             public_key: "pubkey-1".into(),
@@ -6497,9 +6689,11 @@ mod tests {
     async fn account_enrolled_daemon_opens_its_control_tunnel_without_an_operator_token() {
         use crate::remote::relay_client::RelayClient;
         let tmp = tempfile::tempdir().unwrap();
-        let state =
-            RelayState::new_with_key_store(vec!["operator-token".into()], tmp.path().join("keys.json"))
-                .unwrap();
+        let state = RelayState::new_with_key_store(
+            vec!["operator-token".into()],
+            tmp.path().join("keys.json"),
+        )
+        .unwrap();
         let ident = identity(23, "owned-machine");
         let account = test_account_state(
             tmp.path(),
@@ -6527,7 +6721,12 @@ mod tests {
 
         let mut bound = false;
         for _ in 0..100 {
-            if state.inner.machine_public_keys.lock().contains_key("owned-machine") {
+            if state
+                .inner
+                .machine_public_keys
+                .lock()
+                .contains_key("owned-machine")
+            {
                 bound = true;
                 break;
             }
@@ -6547,9 +6746,11 @@ mod tests {
     async fn unenrolled_daemon_cannot_open_a_control_tunnel_on_a_private_relay() {
         use crate::remote::relay_client::RelayClient;
         let tmp = tempfile::tempdir().unwrap();
-        let state =
-            RelayState::new_with_key_store(vec!["operator-token".into()], tmp.path().join("keys.json"))
-                .unwrap();
+        let state = RelayState::new_with_key_store(
+            vec!["operator-token".into()],
+            tmp.path().join("keys.json"),
+        )
+        .unwrap();
         let account = test_account_state(
             tmp.path(),
             "user-1",
@@ -6614,7 +6815,10 @@ mod tests {
     }
     #[test]
     fn workspace_projects_admits_its_scope_query() {
-        assert_eq!(validate_http_query("workspace/projects", Some("scope=desktopLocal")), Ok(()));
+        assert_eq!(
+            validate_http_query("workspace/projects", Some("scope=desktopLocal")),
+            Ok(())
+        );
         assert_eq!(
             validate_http_query("workspace/projects", Some("other=1")),
             Err(StatusCode::BAD_REQUEST)
@@ -6626,7 +6830,10 @@ mod tests {
             validate_http_query("vault/revocations/page", Some("after=12&epoch=ring-1")),
             Ok(())
         );
-        assert_eq!(validate_http_query("vault/revocations/page", Some("after=0")), Ok(()));
+        assert_eq!(
+            validate_http_query("vault/revocations/page", Some("after=0")),
+            Ok(())
+        );
         assert_eq!(
             validate_http_query("vault/revocations/page", Some("after=1&lease=x")),
             Err(StatusCode::BAD_REQUEST)
@@ -6679,11 +6886,20 @@ mod tests {
             "/api/v1/github/pr/merge",
         ] {
             assert!(outcome_unknown_mutation(&Method::POST, path), "{path}");
-            assert!(outcome_unknown_mutation(&Method::POST, &format!("{path}?requestId=r-1")));
+            assert!(outcome_unknown_mutation(
+                &Method::POST,
+                &format!("{path}?requestId=r-1")
+            ));
             assert!(!outcome_unknown_mutation(&Method::GET, path), "{path}");
         }
-        assert!(!outcome_unknown_mutation(&Method::POST, "/api/v1/worktrees/status"));
-        assert!(!outcome_unknown_mutation(&Method::POST, "/api/v1/github/pr/list"));
+        assert!(!outcome_unknown_mutation(
+            &Method::POST,
+            "/api/v1/worktrees/status"
+        ));
+        assert!(!outcome_unknown_mutation(
+            &Method::POST,
+            "/api/v1/github/pr/list"
+        ));
     }
 
     #[test]
@@ -6728,7 +6944,10 @@ mod tests {
             "push/panel-presence",
         ] {
             assert!(allowed_http_route(&Method::POST, route), "{route}");
-            assert!(!allowed_http_route(&Method::GET, route), "{route} is POST only");
+            assert!(
+                !allowed_http_route(&Method::GET, route),
+                "{route} is POST only"
+            );
         }
         assert!(!allowed_http_route(&Method::POST, "push/vapid-public-key"));
     }
@@ -6766,12 +6985,21 @@ mod tests {
         assert!(!allowed_http_route(&Method::GET, "workspace/file-write"));
         assert!(!allowed_http_route(&Method::GET, "workspace/file-list"));
         assert!(!allowed_http_route(&Method::DELETE, "workspace/file-mkdir"));
-        assert!(!allowed_http_route(&Method::DELETE, "workspace/paste-upload"));
-        assert!(!allowed_http_route(&Method::POST, "workspace/file-read/extra"));
+        assert!(!allowed_http_route(
+            &Method::DELETE,
+            "workspace/paste-upload"
+        ));
+        assert!(!allowed_http_route(
+            &Method::POST,
+            "workspace/file-read/extra"
+        ));
         assert!(!allowed_http_route(&Method::POST, "workspace/../file-read"));
         // A phone's worktree file read returns file contents, so it never rides the plaintext
         // proxy; it is reachable only inside the paired E2E channel.
-        assert!(!allowed_http_route(&Method::POST, "workspace/worktree-file-read"));
+        assert!(!allowed_http_route(
+            &Method::POST,
+            "workspace/worktree-file-read"
+        ));
     }
 
     #[test]
@@ -6929,21 +7157,39 @@ mod tests {
             .unwrap()
             .unwrap()
             .into_data();
-        assert!(bytes.starts_with(expect_prefix), "{:?}", String::from_utf8_lossy(&bytes));
         assert!(
-            !String::from_utf8_lossy(&bytes).to_ascii_lowercase().contains("connection: close"),
+            bytes.starts_with(expect_prefix),
+            "{:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(
+            !String::from_utf8_lossy(&bytes)
+                .to_ascii_lowercase()
+                .contains("connection: close"),
             "relay must request keep-alive"
         );
         data.send(TMessage::Binary(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec().into(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+                .to_vec()
+                .into(),
         ))
         .await
         .unwrap();
     }
 
     async fn get_via_relay(state: &RelayState, machine: &str, generation: u64) -> StatusCode {
-        proxy_http(state, machine, Some(generation), Method::GET, "/api/v1/capabilities",
-            HeaderMap::new(), Vec::new()).await.unwrap().status()
+        proxy_http(
+            state,
+            machine,
+            Some(generation),
+            Method::GET,
+            "/api/v1/capabilities",
+            HeaderMap::new(),
+            Vec::new(),
+        )
+        .await
+        .unwrap()
+        .status()
     }
 
     // rs-input-screen-r22-1
@@ -6954,8 +7200,15 @@ mod tests {
         let (generation, mut notices, _grants) =
             state.register_control_channel("submit-host".into());
         let path = "/api/v1/reference-chat/sess-1/submit?hostId=h";
-        let http = proxy_http(&state, "submit-host", Some(generation), Method::POST, path,
-            HeaderMap::new(), br#"{"requestId":"req-1","text":"hi"}"#.to_vec());
+        let http = proxy_http(
+            &state,
+            "submit-host",
+            Some(generation),
+            Method::POST,
+            path,
+            HeaderMap::new(),
+            br#"{"requestId":"req-1","text":"hi"}"#.to_vec(),
+        );
         let peer = async {
             let notice = notices.recv().await.unwrap();
             let (mut data, _) = tokio_tungstenite::connect_async(format!(
@@ -6969,14 +7222,13 @@ mod tests {
             // The host received the submit, then the channel drops before any answer.
             data.close(None).await.unwrap();
         };
-        let (response, ()) =
-            timeout(Duration::from_secs(10), async { tokio::join!(http, peer) }).await.unwrap();
+        let (response, ()) = timeout(Duration::from_secs(10), async { tokio::join!(http, peer) })
+            .await
+            .unwrap();
         let response = response.expect("a lost answer to a forwarded submit is not a bare 502");
         assert_eq!(response.status(), StatusCode::CONFLICT);
-        let body: serde_json::Value = serde_json::from_slice(
-            &to_bytes(response.into_body(), 4096).await.unwrap(),
-        )
-        .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["ok"], false);
         assert_eq!(body["error"]["code"], "OPERATION_OUTCOME_UNKNOWN");
         assert_eq!(body["error"]["retryable"], false);
@@ -7029,7 +7281,10 @@ mod tests {
 
     #[test]
     fn an_encoded_colon_in_an_id_segment_is_admitted_and_other_escapes_are_not() {
-        assert!(allowed_http_route(&Method::GET, "agent-history/daemon-session%3Aabc"));
+        assert!(allowed_http_route(
+            &Method::GET,
+            "agent-history/daemon-session%3Aabc"
+        ));
         assert!(allowed_http_route(
             &Method::POST,
             "reference-chat/daemon-session%3Aabc/acknowledge-outcome"
@@ -7054,13 +7309,28 @@ mod tests {
         let tap = format!("supervisor/decisions/{encoded}/answer");
         for route in [&stop, &tap] {
             assert!(allowed_http_route(&Method::POST, route), "POST {route}");
-            assert!(!allowed_http_route(&Method::GET, route), "GET {route} stays refused");
-            assert!(!allowed_http_route(&Method::DELETE, route), "DELETE {route} stays refused");
+            assert!(
+                !allowed_http_route(&Method::GET, route),
+                "GET {route} stays refused"
+            );
+            assert!(
+                !allowed_http_route(&Method::DELETE, route),
+                "DELETE {route} stays refused"
+            );
         }
         // The escaped slashes stay inside one segment, so the route is still a mutation.
-        assert!(agent_control_mutation(&Method::POST, &format!("/api/v1/{stop}")));
-        assert!(agent_control_mutation(&Method::POST, &format!("/api/v1/{tap}")));
-        assert!(!agent_control_mutation(&Method::GET, &format!("/api/v1/{stop}")));
+        assert!(agent_control_mutation(
+            &Method::POST,
+            &format!("/api/v1/{stop}")
+        ));
+        assert!(agent_control_mutation(
+            &Method::POST,
+            &format!("/api/v1/{tap}")
+        ));
+        assert!(!agent_control_mutation(
+            &Method::GET,
+            &format!("/api/v1/{stop}")
+        ));
         // Escapes are admitted nowhere else, and a bad escape or an encoded dot segment never is.
         for route in [
             format!("agent-control/sessions/{encoded}/stop"),
@@ -7162,7 +7432,10 @@ mod tests {
             (Method::POST, "structured-chat/sessions/s1/compact"),
             (Method::POST, "structured-chat/sessions/s1/resume"),
             (Method::GET, "structured-chat/sessions/s1/commands"),
-            (Method::POST, "structured-chat/sessions/s1/extension-ui/req-1"),
+            (
+                Method::POST,
+                "structured-chat/sessions/s1/extension-ui/req-1",
+            ),
             (Method::GET, "structured-chat/sessions/s1/tree"),
             (Method::POST, "structured-chat/sessions/s1/navigate-tree"),
             (Method::POST, "structured-chat/sessions/s1/fork"),
@@ -7173,7 +7446,10 @@ mod tests {
             (Method::POST, "structured-chat/sessions/s1/reload"),
             (Method::GET, "structured-chat/sessions/s1/media/call-1/0"),
             (Method::POST, "structured-chat/sessions/s1/queue/clear"),
-            (Method::PUT, "structured-chat/sessions/s1/models/preferences"),
+            (
+                Method::PUT,
+                "structured-chat/sessions/s1/models/preferences",
+            ),
         ] {
             assert!(allowed_http_route(&method, route), "{method} {route}");
         }
@@ -7187,11 +7463,22 @@ mod tests {
             (Method::GET, "structured-chat/sessions/../history"),
             (Method::GET, "structured-chat/admin"),
         ] {
-            assert!(!allowed_http_route(&method, route), "{method} {route} must stay refused");
+            assert!(
+                !allowed_http_route(&method, route),
+                "{method} {route} must stay refused"
+            );
         }
-        assert!(validate_http_query("structured-chat/sessions/s1/history", Some("after=0&before=9&limit=50")).is_ok());
-        assert!(validate_http_query("structured-chat/sessions/s1/events", Some("after=12")).is_ok());
-        assert!(validate_http_query("structured-chat/sessions/s1/events", Some("before=12")).is_err());
+        assert!(validate_http_query(
+            "structured-chat/sessions/s1/history",
+            Some("after=0&before=9&limit=50")
+        )
+        .is_ok());
+        assert!(
+            validate_http_query("structured-chat/sessions/s1/events", Some("after=12")).is_ok()
+        );
+        assert!(
+            validate_http_query("structured-chat/sessions/s1/events", Some("before=12")).is_err()
+        );
         assert!(validate_http_query("structured-chat/sessions", Some("cwd=/etc")).is_err());
     }
 
@@ -7204,20 +7491,33 @@ mod tests {
         ] {
             assert!(outcome_unknown_mutation(&Method::POST, path), "{path}");
         }
-        assert!(outcome_unknown_mutation(&Method::PUT, "/api/v1/structured-chat/sessions/s1/settings"));
-        assert!(outcome_unknown_mutation(&Method::DELETE, "/api/v1/structured-chat/sessions/s1"));
-        assert!(!outcome_unknown_mutation(&Method::GET, "/api/v1/structured-chat/sessions/s1/history"));
+        assert!(outcome_unknown_mutation(
+            &Method::PUT,
+            "/api/v1/structured-chat/sessions/s1/settings"
+        ));
+        assert!(outcome_unknown_mutation(
+            &Method::DELETE,
+            "/api/v1/structured-chat/sessions/s1"
+        ));
+        assert!(!outcome_unknown_mutation(
+            &Method::GET,
+            "/api/v1/structured-chat/sessions/s1/history"
+        ));
         // The long-poll keeps the host's full poll window plus a margin, and never rides the
         // pooled channel's 5-second first-byte probe.
         let poll = "/api/v1/structured-chat/sessions/s1/events?after=3";
         assert!(structured_chat_long_poll(&Method::GET, poll));
-        assert!(!structured_chat_long_poll(&Method::GET, "/api/v1/structured-chat/sessions/s1/history?after=3"));
+        assert!(!structured_chat_long_poll(
+            &Method::GET,
+            "/api/v1/structured-chat/sessions/s1/history?after=3"
+        ));
         let budget = structured_chat_budget(&Method::GET, poll).expect("poll budget");
         assert!(budget > crate::structured_chat::store::EVENTS_LONG_POLL_TIMEOUT);
         assert!(budget > POOLED_FIRST_RESPONSE_TIMEOUT);
         // A turn waits on the provider's 120 s request deadline, past the generic 40 s budget.
-        let turn = structured_chat_budget(&Method::POST, "/api/v1/structured-chat/sessions/s1/turns")
-            .expect("turn budget");
+        let turn =
+            structured_chat_budget(&Method::POST, "/api/v1/structured-chat/sessions/s1/turns")
+                .expect("turn budget");
         assert!(turn > Duration::from_secs(120));
         assert!(structured_chat_budget(&Method::GET, "/api/v1/sessions").is_none());
     }
@@ -7248,8 +7548,14 @@ mod tests {
             &Method::POST,
             "agent-control/sessions/s-1/stop"
         ));
-        assert!(allowed_http_route(&Method::POST, "agent-control/sessions/s-1/ack"));
-        assert!(!allowed_http_route(&Method::GET, "agent-control/sessions/s-1/ack"));
+        assert!(allowed_http_route(
+            &Method::POST,
+            "agent-control/sessions/s-1/ack"
+        ));
+        assert!(!allowed_http_route(
+            &Method::GET,
+            "agent-control/sessions/s-1/ack"
+        ));
         assert!(allowed_http_route(&Method::GET, "supervisor"));
         assert!(allowed_http_route(&Method::POST, "supervisor/pause"));
         // T9: direct stop, decision tap and undo are admitted, and only as POST.
@@ -7259,14 +7565,32 @@ mod tests {
             "supervisor/actions/7/undo",
         ] {
             assert!(allowed_http_route(&Method::POST, route), "POST {route}");
-            assert!(!allowed_http_route(&Method::GET, route), "GET {route} stays refused");
-            assert!(!allowed_http_route(&Method::DELETE, route), "DELETE {route} stays refused");
+            assert!(
+                !allowed_http_route(&Method::GET, route),
+                "GET {route} stays refused"
+            );
+            assert!(
+                !allowed_http_route(&Method::DELETE, route),
+                "DELETE {route} stays refused"
+            );
         }
         // The typed-into-a-pane routes are outcome-unknown mutations; undo is not a keystroke.
-        assert!(agent_control_mutation(&Method::POST, "/api/v1/sessions/host:pane-1/stop"));
-        assert!(agent_control_mutation(&Method::POST, "/api/v1/supervisor/decisions/host:pane-1/answer"));
-        assert!(!agent_control_mutation(&Method::POST, "/api/v1/supervisor/actions/7/undo"));
-        assert!(!agent_control_mutation(&Method::GET, "/api/v1/sessions/host:pane-1/stop"));
+        assert!(agent_control_mutation(
+            &Method::POST,
+            "/api/v1/sessions/host:pane-1/stop"
+        ));
+        assert!(agent_control_mutation(
+            &Method::POST,
+            "/api/v1/supervisor/decisions/host:pane-1/answer"
+        ));
+        assert!(!agent_control_mutation(
+            &Method::POST,
+            "/api/v1/supervisor/actions/7/undo"
+        ));
+        assert!(!agent_control_mutation(
+            &Method::GET,
+            "/api/v1/sessions/host:pane-1/stop"
+        ));
         assert!(allowed_http_route(&Method::POST, "supervisor/start"));
         assert!(allowed_http_route(&Method::POST, "supervisor/request"));
         assert!(allowed_http_route(&Method::GET, "supervisor/conversation"));
@@ -7318,8 +7642,12 @@ mod tests {
             );
         }
         assert!(validate_http_query("agent-control/events", Some("after=3")).is_ok());
-        assert!(validate_http_query("agent-control/events", Some("after=3&instance=run-a")).is_ok());
-        assert!(validate_http_query("agent-control/events", Some("after=3&unknown=run-a")).is_err());
+        assert!(
+            validate_http_query("agent-control/events", Some("after=3&instance=run-a")).is_ok()
+        );
+        assert!(
+            validate_http_query("agent-control/events", Some("after=3&unknown=run-a")).is_err()
+        );
         assert!(validate_http_query("agent-control/events", Some("secret=1")).is_err());
         assert!(validate_http_query(
             "agent-control/sessions/s-1/wait",
@@ -7352,27 +7680,39 @@ mod tests {
         let path = format!("/api/v1/reference-chat/sess-1/{suffix}?hostId=h");
         let mutation = method == Method::POST;
         let expected_prefix = format!("{method} {path} HTTP/1.1\r\n");
-        let http = proxy_http(&state, "r23-partial-host", Some(generation), method, &path,
-            HeaderMap::new(), br#"{"requestId":"req-r23-partial","params":{}}"#.to_vec());
+        let http = proxy_http(
+            &state,
+            "r23-partial-host",
+            Some(generation),
+            method,
+            &path,
+            HeaderMap::new(),
+            br#"{"requestId":"req-r23-partial","params":{}}"#.to_vec(),
+        );
         let peer = async {
             let notice = notices.recv().await.unwrap();
             let (mut data, _) = tokio_tungstenite::connect_async(format!(
-                "{base}/tunnel/data/{}", notice.session_id,
-            )).await.unwrap();
+                "{base}/tunnel/data/{}",
+                notice.session_id,
+            ))
+            .await
+            .unwrap();
             let request = data.next().await.unwrap().unwrap().into_data();
             assert!(request.starts_with(expected_prefix.as_bytes()));
-            data.send(TMessage::Binary(partial.to_vec().into())).await.unwrap();
+            data.send(TMessage::Binary(partial.to_vec().into()))
+                .await
+                .unwrap();
             data.close(None).await.unwrap();
         };
-        let (response, ()) = timeout(Duration::from_secs(10), async {
-            tokio::join!(http, peer)
-        }).await.unwrap();
+        let (response, ()) = timeout(Duration::from_secs(10), async { tokio::join!(http, peer) })
+            .await
+            .unwrap();
         if mutation {
             let response = response.expect("a truncated mutation response is typed uncertainty");
             assert_eq!(response.status(), StatusCode::CONFLICT);
-            let body: serde_json::Value = serde_json::from_slice(
-                &to_bytes(response.into_body(), 4096).await.unwrap(),
-            ).unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
             assert_eq!(body["ok"], false);
             assert_eq!(body["error"]["code"], "OPERATION_OUTCOME_UNKNOWN");
             assert_eq!(body["error"]["retryable"], false);
@@ -7380,7 +7720,10 @@ mod tests {
         } else {
             assert_eq!(response.err(), Some(StatusCode::BAD_GATEWAY));
         }
-        assert!(notices.try_recv().is_err(), "a partially answered request is never replayed");
+        assert!(
+            notices.try_recv().is_err(),
+            "a partially answered request is never replayed"
+        );
         assert!(state.inner.pending_sessions.lock().is_empty());
         state.unregister_control_channel("r23-partial-host", generation);
         server.abort();
@@ -7401,9 +7744,12 @@ mod tests {
 
     #[tokio::test]
     async fn r23_truncated_reference_chat_read_remains_bad_gateway() {
-        reference_chat_partial_response_case(Method::GET, "screen",
+        reference_chat_partial_response_case(
+            Method::GET,
+            "screen",
             b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"text\":",
-        ).await;
+        )
+        .await;
     }
 
     /// rs-files-routes-8: a staged-file preview is base64 of up to ATTACHMENT_MAX_FILE_BYTES,
@@ -7416,8 +7762,15 @@ mod tests {
             state.register_control_channel("preview-host".into());
         let body = vec![b'A'; 11 * 1024 * 1024];
         let path = "/api/v1/reference-chat/sess-1/files/att-1?hostId=h";
-        let http = proxy_http(&state, "preview-host", Some(generation), Method::GET, path,
-            HeaderMap::new(), Vec::new());
+        let http = proxy_http(
+            &state,
+            "preview-host",
+            Some(generation),
+            Method::GET,
+            path,
+            HeaderMap::new(),
+            Vec::new(),
+        );
         let peer = async {
             let notice = notices.recv().await.unwrap();
             let (mut data, _) = tokio_tungstenite::connect_async(format!(
@@ -7436,14 +7789,20 @@ mod tests {
             // the status assertion below reports, so a send error here only ends the upload.
             let _ = data.send(TMessage::Binary(head.into_bytes().into())).await;
             for chunk in body.chunks(MAX_MESSAGE_SIZE) {
-                if data.send(TMessage::Binary(chunk.to_vec().into())).await.is_err() {
+                if data
+                    .send(TMessage::Binary(chunk.to_vec().into()))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
             data
         };
         let (response, _data) =
-            timeout(Duration::from_secs(30), async { tokio::join!(http, peer) }).await.unwrap();
+            timeout(Duration::from_secs(30), async { tokio::join!(http, peer) })
+                .await
+                .unwrap();
         let status = response.map(|response| response.status());
         assert_eq!(
             status,
@@ -7454,7 +7813,6 @@ mod tests {
         server.abort();
     }
 
-
     #[tokio::test]
     async fn data_channel_is_reused_across_http_requests() {
         let state = test_state(vec![]);
@@ -7462,7 +7820,12 @@ mod tests {
         let (generation, mut notices, _grants) = state.register_control_channel("pool".into());
         let first = async {
             let notice = notices.recv().await.unwrap();
-            let (mut data, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id)).await.unwrap();
+            let (mut data, _) = tokio_tungstenite::connect_async(format!(
+                "{base}/tunnel/data/{}",
+                notice.session_id
+            ))
+            .await
+            .unwrap();
             answer_one(&mut data, b"GET /api/v1/capabilities HTTP/1.1\r\n").await;
             data
         };
@@ -7475,10 +7838,18 @@ mod tests {
             );
             assert_eq!(status, StatusCode::OK);
         }
-        assert!(notices.try_recv().is_err(), "reused requests must not allocate new data channels");
+        assert!(
+            notices.try_recv().is_err(),
+            "reused requests must not allocate new data channels"
+        );
         assert!(state.inner.pending_sessions.lock().is_empty());
         state.unregister_control_channel("pool", generation);
-        assert!(state.inner.data_pool.lock().get("pool").is_none_or(Vec::is_empty));
+        assert!(state
+            .inner
+            .data_pool
+            .lock()
+            .get("pool")
+            .is_none_or(Vec::is_empty));
         server.abort();
     }
 
@@ -7490,7 +7861,12 @@ mod tests {
             prefix: &[u8],
         ) -> TestDataSocket {
             let notice = notices.recv().await.unwrap();
-            let (mut data, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id)).await.unwrap();
+            let (mut data, _) = tokio_tungstenite::connect_async(format!(
+                "{base}/tunnel/data/{}",
+                notice.session_id
+            ))
+            .await
+            .unwrap();
             answer_one(&mut data, prefix).await;
             data
         }
@@ -7499,21 +7875,43 @@ mod tests {
         let (generation, mut notices, _grants) = state.register_control_channel("pool".into());
         let (status, mut data) = tokio::join!(
             get_via_relay(&state, "pool", generation),
-            fresh(&base, &mut notices, b"GET /api/v1/capabilities HTTP/1.1\r\n")
+            fresh(
+                &base,
+                &mut notices,
+                b"GET /api/v1/capabilities HTTP/1.1\r\n"
+            )
         );
         assert_eq!(status, StatusCode::OK);
         // The daemon side of the pooled channel goes away while idle.
         data.close(None).await.unwrap();
         let (status, _replacement) = tokio::join!(
             get_via_relay(&state, "pool", generation),
-            fresh(&base, &mut notices, b"GET /api/v1/capabilities HTTP/1.1\r\n")
+            fresh(
+                &base,
+                &mut notices,
+                b"GET /api/v1/capabilities HTTP/1.1\r\n"
+            )
         );
-        assert_eq!(status, StatusCode::OK, "a dead idle channel must be replaced transparently");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a dead idle channel must be replaced transparently"
+        );
         assert_eq!(state.inner.data_pool.lock()["pool"].len(), 1);
         // A POST must never be sent on an idle channel it might have to replay.
-        let post = proxy_http(&state, "pool", Some(generation), Method::POST, "/api/v1/sessions",
-            HeaderMap::new(), b"{}".to_vec());
-        let (response, _second) = tokio::join!(post, fresh(&base, &mut notices, b"POST /api/v1/sessions HTTP/1.1\r\n"));
+        let post = proxy_http(
+            &state,
+            "pool",
+            Some(generation),
+            Method::POST,
+            "/api/v1/sessions",
+            HeaderMap::new(),
+            b"{}".to_vec(),
+        );
+        let (response, _second) = tokio::join!(
+            post,
+            fresh(&base, &mut notices, b"POST /api/v1/sessions HTTP/1.1\r\n")
+        );
         assert_eq!(response.unwrap().status(), StatusCode::OK);
         assert_eq!(state.inner.data_pool.lock()["pool"].len(), 2);
         // A reconnected control generation must not inherit the old channels.
@@ -7530,7 +7928,10 @@ mod tests {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding:  CHUNKED \r\n\r\n0\r\n\r\n";
         assert!(parse_http_response(raw, false, false).unwrap().is_some());
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
-        assert_eq!(parse_http_response(raw, false, false).err(), Some(StatusCode::BAD_GATEWAY));
+        assert_eq!(
+            parse_http_response(raw, false, false).err(),
+            Some(StatusCode::BAD_GATEWAY)
+        );
     }
 
     #[test]
@@ -7555,7 +7956,12 @@ mod tests {
         let (generation, mut notices, _grants) = state.register_control_channel("pool".into());
         let first = async {
             let notice = notices.recv().await.unwrap();
-            let (mut data, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id)).await.unwrap();
+            let (mut data, _) = tokio_tungstenite::connect_async(format!(
+                "{base}/tunnel/data/{}",
+                notice.session_id
+            ))
+            .await
+            .unwrap();
             answer_one(&mut data, b"GET /api/v1/capabilities HTTP/1.1\r\n").await;
             data
         };
@@ -7569,7 +7975,9 @@ mod tests {
             status = &mut request => panic!("answered before reaching the pooled channel: {status}"),
             frame = silent.next() => frame.unwrap().unwrap(),
         };
-        assert!(seen.into_data().starts_with(b"GET /api/v1/capabilities HTTP/1.1\r\n"));
+        assert!(seen
+            .into_data()
+            .starts_with(b"GET /api/v1/capabilities HTTP/1.1\r\n"));
         tokio::time::pause();
         let notice = tokio::select! {
             status = &mut request => panic!("no fresh channel was opened: {status}"),
@@ -7577,7 +7985,12 @@ mod tests {
         };
         tokio::time::resume();
         let fresh = async {
-            let (mut data, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id)).await.unwrap();
+            let (mut data, _) = tokio_tungstenite::connect_async(format!(
+                "{base}/tunnel/data/{}",
+                notice.session_id
+            ))
+            .await
+            .unwrap();
             answer_one(&mut data, b"GET /api/v1/capabilities HTTP/1.1\r\n").await;
             data
         };
@@ -7589,14 +8002,35 @@ mod tests {
 
     #[test]
     fn only_exactly_framed_keep_alive_responses_are_reusable() {
-        assert!(response_is_reusable(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", false));
-        assert!(response_is_reusable(b"HTTP/1.1 204 No Content\r\n\r\n", false));
-        assert!(response_is_reusable(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", true));
-        assert!(!response_is_reusable(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}", false));
-        assert!(!response_is_reusable(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}", false));
-        assert!(!response_is_reusable(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", false));
+        assert!(response_is_reusable(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            false
+        ));
+        assert!(response_is_reusable(
+            b"HTTP/1.1 204 No Content\r\n\r\n",
+            false
+        ));
+        assert!(response_is_reusable(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n",
+            true
+        ));
+        assert!(!response_is_reusable(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
+            false
+        ));
+        assert!(!response_is_reusable(
+            b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            false
+        ));
+        assert!(!response_is_reusable(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            false
+        ));
         assert!(!response_is_reusable(b"HTTP/1.1 200 OK\r\n\r\nbody", false));
-        assert!(!response_is_reusable(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra", false));
+        assert!(!response_is_reusable(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra",
+            false
+        ));
     }
 
     /// Fed one byte at a time, the framing tracker must never hold back a response the parser
@@ -7622,7 +8056,11 @@ mod tests {
                 let parsed = parse_http_response_within(prefix, head, false, MAX_HTTP_SIZE);
                 let ready = progress.may_be_complete(prefix, head);
                 if !matches!(parsed, Ok(None)) {
-                    assert!(ready, "withheld {:?} at {end}", String::from_utf8_lossy(response));
+                    assert!(
+                        ready,
+                        "withheld {:?} at {end}",
+                        String::from_utf8_lossy(response)
+                    );
                 }
             }
         }
@@ -7647,7 +8085,10 @@ mod tests {
         let body = to_bytes(refusal.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"]["code"], "E2E_REQUIRED");
-        assert_eq!(state.inner.plaintext_deprecations.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            state.inner.plaintext_deprecations.load(Ordering::Relaxed),
+            0
+        );
     }
     use super::*;
     use tokio::net::TcpListener;
@@ -7875,10 +8316,13 @@ mod tests {
 
     async fn token_control(base: &str, machine_id: &str) -> TestSocket {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let mut request = format!("{base}/tunnel/control").into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("authorization", "Bearer test-machine-token".parse().unwrap());
+        let mut request = format!("{base}/tunnel/control")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "authorization",
+            "Bearer test-machine-token".parse().unwrap(),
+        );
         request
             .headers_mut()
             .insert("x-ferryx-machine-id", machine_id.parse().unwrap());
@@ -7888,9 +8332,15 @@ mod tests {
     /// Waits until the relay has processed every frame sent before this point: a Ping's Pong
     /// is written by the same control loop, in order.
     async fn control_barrier(socket: &mut TestSocket) {
-        socket.send(TMessage::Ping(b"barrier".to_vec().into())).await.unwrap();
+        socket
+            .send(TMessage::Ping(b"barrier".to_vec().into()))
+            .await
+            .unwrap();
         loop {
-            match timeout(Duration::from_secs(5), socket.next()).await.unwrap() {
+            match timeout(Duration::from_secs(5), socket.next())
+                .await
+                .unwrap()
+            {
                 Some(Ok(TMessage::Pong(payload))) if payload.as_ref() == b"barrier" => return,
                 Some(Ok(_)) => continue,
                 other => panic!("control socket ended before the barrier: {other:?}"),
@@ -7912,7 +8362,9 @@ mod tests {
         let mut registration = security_registration("machine-a");
         registration.pin = "654321".into();
         second
-            .send(TMessage::Text(serde_json::to_string(&registration).unwrap().into()))
+            .send(TMessage::Text(
+                serde_json::to_string(&registration).unwrap().into(),
+            ))
             .await
             .unwrap();
         let ack: RegisterPairingPinAck = receive_json(&mut second).await;
@@ -7931,7 +8383,8 @@ mod tests {
     async fn an_ed25519_daemon_cannot_register_a_pin_for_another_machine() {
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (_victim, auth) = authenticate(&base, &identity(34, "machine_victim"), false, false).await;
+        let (_victim, auth) =
+            authenticate(&base, &identity(34, "machine_victim"), false, false).await;
         assert!(auth.success);
         let victim_generation = state.inner.control_channels.lock()["machine_victim"].generation;
         let (mut attacker, auth) =
@@ -7939,12 +8392,17 @@ mod tests {
         assert!(auth.success);
         attacker
             .send(TMessage::Text(
-                serde_json::to_string(&security_registration("machine_victim")).unwrap().into(),
+                serde_json::to_string(&security_registration("machine_victim"))
+                    .unwrap()
+                    .into(),
             ))
             .await
             .unwrap();
         let ack: RegisterPairingPinAck = receive_json(&mut attacker).await;
-        assert_eq!(ack.status, "Machine ID does not match this control identity");
+        assert_eq!(
+            ack.status,
+            "Machine ID does not match this control identity"
+        );
         assert_eq!(
             state.inner.control_channels.lock()["machine_victim"].generation,
             victim_generation
@@ -7957,7 +8415,8 @@ mod tests {
     async fn a_busy_allocation_is_answered_without_dropping_the_control_socket() {
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (mut daemon, auth) = authenticate(&base, &identity(36, "busy_machine"), false, false).await;
+        let (mut daemon, auth) =
+            authenticate(&base, &identity(36, "busy_machine"), false, false).await;
         assert!(auth.success);
         for _ in 0..MAX_PENDING_SESSIONS_PER_MACHINE {
             allocate(&mut daemon).await;
@@ -7971,7 +8430,11 @@ mod tests {
         assert_eq!(rejected["reason"], "busy");
         // The control socket survives and keeps its registration.
         control_barrier(&mut daemon).await;
-        assert!(state.inner.control_channels.lock().contains_key("busy_machine"));
+        assert!(state
+            .inner
+            .control_channels
+            .lock()
+            .contains_key("busy_machine"));
         server.abort();
     }
 
@@ -7987,11 +8450,14 @@ mod tests {
     async fn concurrent_grant_deliveries_each_get_their_own_ack() {
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (mut daemon, auth) = authenticate(&base, &identity(37, "grant_machine"), false, false).await;
+        let (mut daemon, auth) =
+            authenticate(&base, &identity(37, "grant_machine"), false, false).await;
         assert!(auth.success);
         let first_state = state.clone();
         let first = tokio::spawn(async move {
-            first_state.deliver_grant_offer("grant_machine", grant_envelope(), None).await
+            first_state
+                .deliver_grant_offer("grant_machine", grant_envelope(), None)
+                .await
         });
         let delivery: AccountGrantOfferDelivery = receive_json(&mut daemon).await;
         assert_eq!(delivery.machine_id, "grant_machine");
@@ -7999,7 +8465,9 @@ mod tests {
         // yet, so the daemon's first ack cannot be mistaken for it.
         let second_state = state.clone();
         let second = tokio::spawn(async move {
-            second_state.deliver_grant_offer("grant_machine", grant_envelope(), None).await
+            second_state
+                .deliver_grant_offer("grant_machine", grant_envelope(), None)
+                .await
         });
         let ack = |id: &str| {
             TMessage::Text(
@@ -8012,10 +8480,16 @@ mod tests {
             )
         };
         daemon.send(ack("grant-1")).await.unwrap();
-        assert_eq!(first.await.unwrap().unwrap().grant_id.as_deref(), Some("grant-1"));
+        assert_eq!(
+            first.await.unwrap().unwrap().grant_id.as_deref(),
+            Some("grant-1")
+        );
         let _: AccountGrantOfferDelivery = receive_json(&mut daemon).await;
         daemon.send(ack("grant-2")).await.unwrap();
-        assert_eq!(second.await.unwrap().unwrap().grant_id.as_deref(), Some("grant-2"));
+        assert_eq!(
+            second.await.unwrap().unwrap().grant_id.as_deref(),
+            Some("grant-2")
+        );
         server.abort();
     }
 
@@ -8023,11 +8497,14 @@ mod tests {
     async fn an_abandoned_grant_ack_slot_does_not_capture_the_next_delivery() {
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (mut daemon, auth) = authenticate(&base, &identity(38, "grant_machine"), false, false).await;
+        let (mut daemon, auth) =
+            authenticate(&base, &identity(38, "grant_machine"), false, false).await;
         assert!(auth.success);
         let first_state = state.clone();
         let first = tokio::spawn(async move {
-            first_state.deliver_grant_offer("grant_machine", grant_envelope(), None).await
+            first_state
+                .deliver_grant_offer("grant_machine", grant_envelope(), None)
+                .await
         });
         let _: AccountGrantOfferDelivery = receive_json(&mut daemon).await;
         // The first caller gives up (as its 10 s timeout would) without any ack.
@@ -8035,7 +8512,9 @@ mod tests {
         assert!(first.await.unwrap_err().is_cancelled());
         let second_state = state.clone();
         let second = tokio::spawn(async move {
-            second_state.deliver_grant_offer("grant_machine", grant_envelope(), None).await
+            second_state
+                .deliver_grant_offer("grant_machine", grant_envelope(), None)
+                .await
         });
         // The second delivery is forwarded once the abandoned slot is released.
         let _: AccountGrantOfferDelivery = receive_json(&mut daemon).await;
@@ -8050,14 +8529,18 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(second.await.unwrap().unwrap().grant_id.as_deref(), Some("grant-2"));
+        assert_eq!(
+            second.await.unwrap().unwrap().grant_id.as_deref(),
+            Some("grant-2")
+        );
         server.abort();
     }
 
     #[tokio::test]
     async fn test_security_fleet_pin_brute_force_lockout() {
         let state = test_state(vec![]);
-        let (generation, mut notices, _grants) = state.register_control_channel("machine_alpha".into());
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("machine_alpha".into());
         assert!(state
             .register_pairing(
                 "machine_alpha",
@@ -8091,7 +8574,8 @@ mod tests {
     #[tokio::test]
     async fn test_security_expired_pin_claim_rejected() {
         let state = test_state(vec![]);
-        let (generation, mut notices, _grants) = state.register_control_channel("machine_alpha".into());
+        let (generation, mut notices, _grants) =
+            state.register_control_channel("machine_alpha".into());
         let mut expired = security_registration("machine_alpha");
         expired.expires_at = current_time_secs() - 10;
         assert!(state
@@ -8368,8 +8852,12 @@ mod tests {
             authenticate(&base, &identity(44, "authority-machine"), false, false).await;
         assert!(auth.success);
         let request = ticket_status(&base, "authority-machine", "refused-device");
-        let authority =
-            answer_token_authority(&mut control, &base, "refused-device", StatusCode::UNAUTHORIZED);
+        let authority = answer_token_authority(
+            &mut control,
+            &base,
+            "refused-device",
+            StatusCode::UNAUTHORIZED,
+        );
         let (status, ()) = tokio::join!(request, authority);
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         // The same bearer is refused from the negative cache. A probe would open a session the
@@ -8419,17 +8907,32 @@ mod tests {
 
     #[test]
     fn a_malformed_socket_query_is_a_bad_request_not_an_auth_failure() {
-        assert_eq!(socket_query_rejection(Some("ticket=t&cols=080")), StatusCode::BAD_REQUEST);
-        assert_eq!(socket_query_rejection(Some("ticket=t&rows=70000")), StatusCode::BAD_REQUEST);
-        assert_eq!(socket_query_rejection(Some("ticket=t&unknown=1")), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            socket_query_rejection(Some("ticket=t&cols=080")),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            socket_query_rejection(Some("ticket=t&rows=70000")),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            socket_query_rejection(Some("ticket=t&unknown=1")),
+            StatusCode::BAD_REQUEST
+        );
         // A missing ticket or a credential-carrying key stays an authorization failure.
         assert_eq!(socket_query_rejection(None), StatusCode::UNAUTHORIZED);
-        assert_eq!(socket_query_rejection(Some("cols=80")), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            socket_query_rejection(Some("cols=80")),
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(
             socket_query_rejection(Some("ticket=t&access_token=permanent")),
             StatusCode::UNAUTHORIZED
         );
-        assert_eq!(socket_query_rejection(Some("token=permanent")), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            socket_query_rejection(Some("token=permanent")),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
@@ -8478,7 +8981,8 @@ mod tests {
     #[tokio::test]
     async fn test_relay_socket_ticket_issuance_and_single_use() {
         let state = test_state(vec![]);
-        let (_generation, _control, _grants) = state.register_control_channel("browser-machine".into());
+        let (_generation, _control, _grants) =
+            state.register_control_channel("browser-machine".into());
         let ticket = issue_test_ticket(&state, "/api/v1/events").await;
         assert_eq!(
             uuid::Uuid::parse_str(&ticket.ticket)
@@ -8528,7 +9032,8 @@ mod tests {
     #[tokio::test]
     async fn test_relay_socket_ticket_expired_rejected() {
         let state = test_state(vec![]);
-        let (_generation, _control, _grants) = state.register_control_channel("browser-machine".into());
+        let (_generation, _control, _grants) =
+            state.register_control_channel("browser-machine".into());
         let ticket = issue_test_ticket(&state, "/api/v1/events").await;
         state
             .inner
@@ -8552,7 +9057,8 @@ mod tests {
     #[tokio::test]
     async fn a11_expired_ticket_wire_boundary() {
         let state = test_state(vec![]);
-        let (_generation, _control, _grants) = state.register_control_channel("browser-machine".into());
+        let (_generation, _control, _grants) =
+            state.register_control_channel("browser-machine".into());
         let ticket = issue_test_ticket(&state, "/api/v1/events").await;
         // Inject time's exact boundary, never wait for wall-clock expiry.
         state
@@ -8605,10 +9111,7 @@ mod tests {
 
         // A claim carrying a superseded generation must be refused outright.
         assert_eq!(
-            state
-                .open_session_channel(machine, Some(4))
-                .await
-                .err(),
+            state.open_session_channel(machine, Some(4)).await.err(),
             Some(StatusCode::GONE),
             "dispatch must refuse a generation the current control channel never held"
         );
@@ -8821,14 +9324,35 @@ mod tests {
             .control_channels
             .lock()
             .insert(machine.to_owned(), ControlChannel { generation: 1, tx });
-        assert!(state.issue_session_of_kind(machine, "rd", Some(1), true, SessionKind::RemoteDesktop));
+        assert!(state.issue_session_of_kind(
+            machine,
+            "rd",
+            Some(1),
+            true,
+            SessionKind::RemoteDesktop
+        ));
         assert!(state.issue_session(machine, "http", Some(1), true));
         // A plain session is parsed by the relay and can never be given the long lifetime.
-        assert!(state.issue_session_of_kind(machine, "plain", Some(1), false, SessionKind::RemoteDesktop));
-        assert_eq!(state.session_lifetime("rd"), SessionKind::RemoteDesktop.lifetime());
+        assert!(state.issue_session_of_kind(
+            machine,
+            "plain",
+            Some(1),
+            false,
+            SessionKind::RemoteDesktop
+        ));
+        assert_eq!(
+            state.session_lifetime("rd"),
+            SessionKind::RemoteDesktop.lifetime()
+        );
         assert_eq!(state.session_lifetime("http"), SessionKind::Http.lifetime());
-        assert_eq!(state.session_lifetime("plain"), SessionKind::Http.lifetime());
-        assert_eq!(state.session_lifetime("unknown"), SessionKind::Http.lifetime());
+        assert_eq!(
+            state.session_lifetime("plain"),
+            SessionKind::Http.lifetime()
+        );
+        assert_eq!(
+            state.session_lifetime("unknown"),
+            SessionKind::Http.lifetime()
+        );
     }
 
     #[test]
@@ -9109,9 +9633,10 @@ mod tests {
             let base = base.clone();
             let machine = machine.clone();
             async move {
-                let (ws, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{session}"))
-                    .await
-                    .unwrap();
+                let (ws, _) =
+                    tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{session}"))
+                        .await
+                        .unwrap();
                 let expected = STANDARD.decode(&device_public).expect("device key");
                 let transport = establish_session(
                     WebSocketByteStream::new(ws),
@@ -9225,10 +9750,9 @@ mod tests {
         };
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         tokio::spawn(async move {
-            let (ws, _) =
-                tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{session}"))
-                    .await
-                    .expect("daemon data half");
+            let (ws, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{session}"))
+                .await
+                .expect("daemon data half");
             let expected = STANDARD.decode(&device_public).expect("device key");
             let transport = establish_session(
                 WebSocketByteStream::new(ws),
@@ -9365,7 +9889,9 @@ mod tests {
             .await
             .expect("gateway in time")
             .expect("gateway task");
-        assert!(seen.starts_with("GET /api/v1/sessions?workspaceId=MARKER_E2E_HTTP_7f3a HTTP/1.1\r\n"));
+        assert!(
+            seen.starts_with("GET /api/v1/sessions?workspaceId=MARKER_E2E_HTTP_7f3a HTTP/1.1\r\n")
+        );
 
         // A WebSocket-style stream gets its own fresh encrypted session.
         let socket_allocated = allocate_e2e(&http, TOKEN, MACHINE).await;
@@ -9423,7 +9949,10 @@ mod tests {
 
         for (name, tap) in [("http", &http_tap), ("socket", &socket_tap)] {
             let spliced = tap.lock().clone();
-            assert!(!spliced.is_empty(), "the relay must have spliced the {name} session");
+            assert!(
+                !spliced.is_empty(),
+                "the relay must have spliced the {name} session"
+            );
             let spliced = String::from_utf8_lossy(&spliced);
             assert!(
                 !spliced.contains("MARKER_E2E"),
@@ -9480,7 +10009,10 @@ mod tests {
             .expect("request task must not panic")
             .expect("plaintext proxy request must still answer");
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(state.inner.plaintext_deprecations.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            state.inner.plaintext_deprecations.load(Ordering::Relaxed),
+            1
+        );
         assert_eq!(
             state.inner.last_plaintext_build.lock().as_deref(),
             Some("web-0.9.0-legacy")
@@ -9497,7 +10029,10 @@ mod tests {
         assert_eq!(ticket.status(), StatusCode::OK);
         let issued: SocketTicketResponse = ticket.json().await.expect("ticket body");
         assert!(!issued.ticket.is_empty());
-        assert_eq!(state.inner.plaintext_deprecations.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            state.inner.plaintext_deprecations.load(Ordering::Relaxed),
+            2
+        );
         assert_eq!(
             state.inner.last_plaintext_build.lock().as_deref(),
             Some("web-0.9.0-legacy")
@@ -9539,7 +10074,9 @@ mod tests {
         let ticket = timeout(
             Duration::from_secs(5),
             client
-                .post(format!("{http_base}/host/strict-machine/api/v1/socket-ticket"))
+                .post(format!(
+                    "{http_base}/host/strict-machine/api/v1/socket-ticket"
+                ))
                 .bearer_auth(device_token)
                 .json(&serde_json::json!({ "target": "/api/v1/events" }))
                 .send(),
@@ -9562,7 +10099,10 @@ mod tests {
             notices.try_recv().is_err(),
             "a refused plaintext request must never open a data channel"
         );
-        assert_eq!(state.inner.plaintext_deprecations.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            state.inner.plaintext_deprecations.load(Ordering::Relaxed),
+            0
+        );
 
         // Only `e2e=1` is admissible on the allocation route.
         let bad = client
@@ -9632,35 +10172,55 @@ mod tests {
         let session = "opaque-session-1";
         assert!(state.issue_session("opaque-load", session, Some(generation), true));
 
-        let (mut daemon, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{session}"))
-            .await
-            .unwrap();
-        let (mut client, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/opaque/{session}"))
-            .await
-            .unwrap();
+        let (mut daemon, _) =
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{session}"))
+                .await
+                .unwrap();
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/opaque/{session}"))
+                .await
+                .unwrap();
 
         // The client's bytes reach the daemon verbatim: the relay splices and never parses.
         let sentinel = b"FERRYX_E2EE_SENTINEL".to_vec();
-        client.send(TMessage::Binary(sentinel.clone().into())).await.unwrap();
-        let seen = timeout(Duration::from_secs(5), daemon.next()).await.unwrap().unwrap().unwrap();
+        client
+            .send(TMessage::Binary(sentinel.clone().into()))
+            .await
+            .unwrap();
+        let seen = timeout(Duration::from_secs(5), daemon.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(seen.into_data().as_ref(), sentinel.as_slice());
 
         // The daemon's reply travels back the same way.
         let reply = b"FERRYX_E2EE_REPLY".to_vec();
-        daemon.send(TMessage::Binary(reply.clone().into())).await.unwrap();
-        let back = timeout(Duration::from_secs(5), client.next()).await.unwrap().unwrap().unwrap();
+        daemon
+            .send(TMessage::Binary(reply.clone().into()))
+            .await
+            .unwrap();
+        let back = timeout(Duration::from_secs(5), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(back.into_data().as_ref(), reply.as_slice());
 
         // A plain session is never served over the opaque route, and an opaque session is
         // never served over the plain client route.
         let plain = "plain-session-1";
         assert!(state.issue_session("opaque-load", plain, Some(generation), false));
-        assert!(tokio_tungstenite::connect_async(format!("{base}/tunnel/opaque/{plain}"))
-            .await
-            .is_err());
-        assert!(tokio_tungstenite::connect_async(format!("{base}/tunnel/client/{session}"))
-            .await
-            .is_err());
+        assert!(
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/opaque/{plain}"))
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/client/{session}"))
+                .await
+                .is_err()
+        );
         server.abort();
     }
 
@@ -9680,13 +10240,21 @@ mod tests {
             sealed: "c2VhbGVkLWdyYW50".into(),
         };
         let machine = owner.machine_id.clone();
-        let deliver = tokio::spawn(async move { probe.deliver_grant_offer(&machine, envelope, Some("c2ln".into())).await });
+        let deliver = tokio::spawn(async move {
+            probe
+                .deliver_grant_offer(&machine, envelope, Some("c2ln".into()))
+                .await
+        });
 
         // The daemon receives the sealed blob exactly as the account sealed it.
         let delivered: AccountGrantOfferDelivery = receive_json(&mut socket).await;
         assert_eq!(delivered.machine_id, owner.machine_id);
         assert_eq!(delivered.envelope.sealed, "c2VhbGVkLWdyYW50");
-        assert_eq!(delivered.account_signature.as_deref(), Some("c2ln"), "the account signature travels along");
+        assert_eq!(
+            delivered.account_signature.as_deref(),
+            Some("c2ln"),
+            "the account signature travels along"
+        );
         socket
             .send(TMessage::Text(
                 serde_json::to_string(&AccountGrantOfferDelivered {
@@ -9743,7 +10311,10 @@ mod tests {
                 )
                 .await
         });
-        let request = grants.recv().await.expect("grant reaches the token-keyed socket");
+        let request = grants
+            .recv()
+            .await
+            .expect("grant reaches the token-keyed socket");
         assert_eq!(request.delivery.machine_id, "enrolled-machine");
         request
             .ack
@@ -9756,8 +10327,16 @@ mod tests {
 
         // Closing the socket retires the alias with it: no stale grant route survives.
         state.unregister_control_channel("operator-token", generation);
-        assert!(!state.inner.grant_channels.lock().contains_key("enrolled-machine"));
-        assert!(!state.inner.control_channels.lock().contains_key("enrolled-machine"));
+        assert!(!state
+            .inner
+            .grant_channels
+            .lock()
+            .contains_key("enrolled-machine"));
+        assert!(!state
+            .inner
+            .control_channels
+            .lock()
+            .contains_key("enrolled-machine"));
     }
 
     #[tokio::test]
@@ -9828,17 +10407,19 @@ mod tests {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_hdr_async(
                 tcp,
-                crate::remote::InspectHandshake(|request: &tokio_tungstenite::tungstenite::handshake::server::Request| {
-                    assert_eq!(request.uri().path(), "/api/v1/terminal/t1");
-                    assert_eq!(
-                        request.uri().query(),
-                        Some("daemonEpoch=9007199254740993&afterSequence=18446744073709551615")
-                    );
-                    assert_eq!(
-                        request.headers()["authorization"],
-                        "Bearer test-device-token"
-                    );
-                }),
+                crate::remote::InspectHandshake(
+                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request| {
+                        assert_eq!(request.uri().path(), "/api/v1/terminal/t1");
+                        assert_eq!(
+                            request.uri().query(),
+                            Some("daemonEpoch=9007199254740993&afterSequence=18446744073709551615")
+                        );
+                        assert_eq!(
+                            request.headers()["authorization"],
+                            "Bearer test-device-token"
+                        );
+                    },
+                ),
             )
             .await
             .unwrap();
@@ -10480,7 +11061,12 @@ mod tests {
             validate_http_query(path, Some(identity)).is_ok(),
             "the payload handler reads the target fence and ref"
         );
-        for extra in ["limit=50", "cursor=3", "cursorStream=codex-transcript:abc", "after=%7B%7D"] {
+        for extra in [
+            "limit=50",
+            "cursor=3",
+            "cursorStream=codex-transcript:abc",
+            "after=%7B%7D",
+        ] {
             let query = format!("{identity}&{extra}");
             assert!(
                 validate_http_query(path, Some(&query)).is_err(),
@@ -10525,7 +11111,10 @@ mod tests {
             Err(StatusCode::BAD_REQUEST)
         );
         // The frozen route table still denies everything outside it.
-        assert!(!allowed_http_route(&Method::GET, "reference-chat/session-1"));
+        assert!(!allowed_http_route(
+            &Method::GET,
+            "reference-chat/session-1"
+        ));
         assert!(!allowed_http_route(
             &Method::GET,
             "reference-chat/session-1/secret"
@@ -10556,7 +11145,9 @@ mod tests {
             serde_json::from_slice(&body).expect("the refusal carries a JSON envelope");
         assert_eq!(parsed["error"]["code"].as_str(), Some("INVALID_REQUEST"));
         assert_eq!(parsed["error"]["retryable"].as_bool(), Some(false));
-        assert!(parsed["error"]["message"].as_str().is_some_and(|m| !m.is_empty()));
+        assert!(parsed["error"]["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty()));
     }
 
     /// F-5: the machine envelope is the reference-chat batch's contract only. Every other
@@ -10919,7 +11510,8 @@ mod tests {
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         for _ in 0..6 {
-            let (_, response) = authenticate(&base, &identity(39, "disk-machine"), false, false).await;
+            let (_, response) =
+                authenticate(&base, &identity(39, "disk-machine"), false, false).await;
             assert!(!response.success);
             assert!(response.error.unwrap().starts_with("Failed to "));
         }
@@ -10944,8 +11536,14 @@ mod tests {
             .await
             .unwrap();
         let challenge: ControlChallenge = receive_json(&mut socket).await;
-        socket.send(TMessage::Ping(b"early".to_vec().into())).await.unwrap();
-        socket.send(TMessage::Pong(b"early".to_vec().into())).await.unwrap();
+        socket
+            .send(TMessage::Ping(b"early".to_vec().into()))
+            .await
+            .unwrap();
+        socket
+            .send(TMessage::Pong(b"early".to_vec().into()))
+            .await
+            .unwrap();
         let auth = ControlAuth {
             enrollment_token: Some("test-machine-token".into()),
             machine_id: identity.machine_id.clone(),
@@ -10966,8 +11564,15 @@ mod tests {
             .unwrap();
         // The relay answers the Ping with a Pong; skip it to reach the auth response.
         let response = loop {
-            match timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap() {
-                TMessage::Text(text) => break serde_json::from_str::<ControlAuthResponse>(&text).unwrap(),
+            match timeout(Duration::from_secs(5), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            {
+                TMessage::Text(text) => {
+                    break serde_json::from_str::<ControlAuthResponse>(&text).unwrap()
+                }
                 _ => continue,
             }
         };
@@ -10979,7 +11584,8 @@ mod tests {
     async fn a_silent_control_socket_is_closed_and_unregistered() {
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (mut daemon, auth) = authenticate(&base, &identity(46, "silent_machine"), false, false).await;
+        let (mut daemon, auth) =
+            authenticate(&base, &identity(46, "silent_machine"), false, false).await;
         assert!(auth.success);
         control_barrier(&mut daemon).await;
         // The socket task owns the grant receiver; it is dropped only after the task has
@@ -10989,8 +11595,14 @@ mod tests {
         tokio::time::pause();
         assert_close(&mut daemon, 1001, "control channel idle").await;
         tokio::time::resume();
-        timeout(Duration::from_secs(5), grant.closed()).await.unwrap();
-        assert!(!state.inner.control_channels.lock().contains_key("silent_machine"));
+        timeout(Duration::from_secs(5), grant.closed())
+            .await
+            .unwrap();
+        assert!(!state
+            .inner
+            .control_channels
+            .lock()
+            .contains_key("silent_machine"));
         server.abort();
     }
 
@@ -11230,7 +11842,10 @@ mod tests {
                 .unwrap();
         // The splice is live once a frame crosses it.
         client.send(TMessage::Text("ping".into())).await.unwrap();
-        assert_eq!(data.next().await.unwrap().unwrap(), TMessage::Text("ping".into()));
+        assert_eq!(
+            data.next().await.unwrap().unwrap(),
+            TMessage::Text("ping".into())
+        );
         tokio::time::pause();
         assert_close(&mut client, 1001, "session lifetime exceeded").await;
         server.abort();
@@ -11255,19 +11870,31 @@ mod tests {
                 .0
             }
         });
-        let notice = timeout(Duration::from_secs(5), notices.recv()).await.unwrap().unwrap();
+        let notice = timeout(Duration::from_secs(5), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
         let (mut data, _) =
             tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id))
                 .await
                 .unwrap();
         let mut browser = browser.await.unwrap();
         // The relay's inner WebSocket upgrade reaches the host; the host then goes away.
-        let upgrade = timeout(Duration::from_secs(5), data.next()).await.unwrap().unwrap().unwrap();
-        assert!(upgrade.into_data().starts_with(b"GET /api/v1/events HTTP/1.1\r\n"));
-        data.close(None).await.unwrap();
-        timeout(Duration::from_secs(5), assert_close(&mut browser, 1011, "host disconnected"))
+        let upgrade = timeout(Duration::from_secs(5), data.next())
             .await
+            .unwrap()
+            .unwrap()
             .unwrap();
+        assert!(upgrade
+            .into_data()
+            .starts_with(b"GET /api/v1/events HTTP/1.1\r\n"));
+        data.close(None).await.unwrap();
+        timeout(
+            Duration::from_secs(5),
+            assert_close(&mut browser, 1011, "host disconnected"),
+        )
+        .await
+        .unwrap();
         server.abort();
     }
 
@@ -11288,17 +11915,28 @@ mod tests {
                 .unwrap();
         // More frames than one unflushed batch, queued before any is read.
         for n in 0..200u32 {
-            client.feed(TMessage::Binary(n.to_be_bytes().to_vec().into())).await.unwrap();
+            client
+                .feed(TMessage::Binary(n.to_be_bytes().to_vec().into()))
+                .await
+                .unwrap();
         }
         client.flush().await.unwrap();
         for n in 0..200u32 {
-            let frame = timeout(Duration::from_secs(5), data.next()).await.unwrap().unwrap().unwrap();
+            let frame = timeout(Duration::from_secs(5), data.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
             assert_eq!(frame.into_data().as_ref(), n.to_be_bytes().as_slice());
         }
         // A lone frame after the burst is flushed without another frame behind it.
         client.send(TMessage::Text("tail".into())).await.unwrap();
         assert_eq!(
-            timeout(Duration::from_secs(5), data.next()).await.unwrap().unwrap().unwrap(),
+            timeout(Duration::from_secs(5), data.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
             TMessage::Text("tail".into())
         );
         server.abort();
@@ -11321,14 +11959,22 @@ mod tests {
                 .unwrap();
         // The splice is live once a frame crosses it.
         client.send(TMessage::Text("hello".into())).await.unwrap();
-        assert_eq!(data.next().await.unwrap().unwrap(), TMessage::Text("hello".into()));
+        assert_eq!(
+            data.next().await.unwrap().unwrap(),
+            TMessage::Text("hello".into())
+        );
         // The host answers and drops its socket without a close handshake, as a daemon task
         // that returns right after its last send does. The relay reads the frame and the
         // abrupt end together; the frame it already queued must still be delivered.
-        data.send(TMessage::Binary(b"last reply".to_vec().into())).await.unwrap();
+        data.send(TMessage::Binary(b"last reply".to_vec().into()))
+            .await
+            .unwrap();
         drop(data);
         let reply = loop {
-            match timeout(Duration::from_secs(5), client.next()).await.unwrap() {
+            match timeout(Duration::from_secs(5), client.next())
+                .await
+                .unwrap()
+            {
                 Some(Ok(TMessage::Ping(_) | TMessage::Pong(_))) => continue,
                 other => break other,
             }
@@ -11508,7 +12154,13 @@ mod tests {
                 state.try_issue_session_of_kind("machine-0", &id, None, false, SessionKind::Http),
                 Ok(())
             );
-            state.inner.pending_sessions.lock().get_mut(&id).unwrap().active = true;
+            state
+                .inner
+                .pending_sessions
+                .lock()
+                .get_mut(&id)
+                .unwrap()
+                .active = true;
             receivers[0].0.try_recv().unwrap();
         }
         // Waiting sessions are capped per machine with a typed reason.
@@ -11840,10 +12492,12 @@ mod tests {
         let claim = security_claim(&state, "123456");
         let host = async {
             let notice: IncomingSessionNotice = receive_json(&mut daemon_control).await;
-            let (mut data, _) =
-                tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id))
-                    .await
-                    .unwrap();
+            let (mut data, _) = tokio_tungstenite::connect_async(format!(
+                "{base}/tunnel/data/{}",
+                notice.session_id
+            ))
+            .await
+            .unwrap();
             let _request = timeout(Duration::from_secs(5), data.next()).await.unwrap();
             // The host consumed the code and answered 2xx, but the body is not a token.
             data.send(TMessage::Binary(
@@ -11967,7 +12621,8 @@ mod tests {
     #[tokio::test]
     async fn test_p01_edge_concurrent_double_claim_exactly_one_wins() {
         let state = test_state(vec![]);
-        let (generation, _notices, _grants) = state.register_control_channel("machine_alpha".into());
+        let (generation, _notices, _grants) =
+            state.register_control_channel("machine_alpha".into());
         assert!(state
             .register_pairing(
                 "machine_alpha",
@@ -12023,7 +12678,8 @@ mod tests {
     #[tokio::test]
     async fn test_p01_edge_rollback_must_not_resurrect_consumed() {
         let state = test_state(vec![]);
-        let (generation, _notices, _grants) = state.register_control_channel("machine_alpha".into());
+        let (generation, _notices, _grants) =
+            state.register_control_channel("machine_alpha".into());
         let reg = security_registration("machine_alpha");
         assert!(state
             .register_pairing("machine_alpha", generation, reg.clone())
@@ -12077,7 +12733,8 @@ mod tests {
     #[tokio::test]
     async fn test_p01_edge_lease_expiry_enforced_after_rollback() {
         let state = test_state(vec![]);
-        let (generation, _notices, _grants) = state.register_control_channel("machine_alpha".into());
+        let (generation, _notices, _grants) =
+            state.register_control_channel("machine_alpha".into());
         let reg = security_registration("machine_alpha");
         assert!(state
             .register_pairing("machine_alpha", generation, reg.clone())
@@ -12129,7 +12786,8 @@ mod tests {
     #[tokio::test]
     async fn test_p01_edge_claim_rollback_when_already_expired_marks_expired() {
         let state = test_state(vec![]);
-        let (generation, _notices, _grants) = state.register_control_channel("machine_alpha".into());
+        let (generation, _notices, _grants) =
+            state.register_control_channel("machine_alpha".into());
         let reg = security_registration("machine_alpha");
         assert!(state
             .register_pairing("machine_alpha", generation, reg.clone())
@@ -12183,7 +12841,8 @@ mod tests {
     #[tokio::test]
     async fn test_p01_edge_claim_lease_timeout_allows_reclaim() {
         let state = test_state(vec![]);
-        let (generation, _notices, _grants) = state.register_control_channel("machine_alpha".into());
+        let (generation, _notices, _grants) =
+            state.register_control_channel("machine_alpha".into());
         let reg = security_registration("machine_alpha");
         assert!(state
             .register_pairing("machine_alpha", generation, reg.clone())
@@ -12247,7 +12906,8 @@ mod tests {
     #[tokio::test]
     async fn test_p01_edge_stale_claim_fence_cannot_rollback_or_consume_newer_claim() {
         let state = test_state(vec![]);
-        let (generation, _notices, _grants) = state.register_control_channel("machine_alpha".into());
+        let (generation, _notices, _grants) =
+            state.register_control_channel("machine_alpha".into());
         let reg = security_registration("machine_alpha");
         assert!(state
             .register_pairing("machine_alpha", generation, reg.clone())
@@ -12373,11 +13033,17 @@ mod tests {
         };
         // The sweeper retires the entry (as it does at SESSION_PAIRING_TIMEOUT) before the
         // waiter's own timer fires.
-        state.inner.pending_sessions.lock().remove(&notice.session_id);
+        state
+            .inner
+            .pending_sessions
+            .lock()
+            .remove(&notice.session_id);
         let res = http_fut.await.expect("stage timeout is a response");
         assert_eq!(res.status(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(
-            res.headers().get(RELAY_STAGE_HEADER).and_then(|v| v.to_str().ok()),
+            res.headers()
+                .get(RELAY_STAGE_HEADER)
+                .and_then(|v| v.to_str().ok()),
             Some(RELAY_STAGE_DATA_PAIRING_TIMEOUT)
         );
     }
@@ -12398,12 +13064,19 @@ mod tests {
         .expect("a relay refusal is a typed response");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let body: serde_json::Value = serde_json::from_slice(
-            &to_bytes(response.into_body(), MAX_MESSAGE_SIZE).await.unwrap(),
+            &to_bytes(response.into_body(), MAX_MESSAGE_SIZE)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(body["error"]["code"], "MACHINE_OFFLINE");
         assert!(relay_refusal(StatusCode::GONE).is_some());
-        assert_eq!(relay_refusal(StatusCode::SERVICE_UNAVAILABLE).unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            relay_refusal(StatusCode::SERVICE_UNAVAILABLE)
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         assert!(relay_refusal(StatusCode::BAD_GATEWAY).is_none());
     }
 
@@ -12417,7 +13090,10 @@ mod tests {
         // machine never attaches a data channel.
         let path = "/api/v1/agent-control/sessions/s1/wait?timeoutMs=1000";
         let budget = agent_control_wait_budget(path).expect("wait path has its own budget");
-        assert!(budget < SESSION_PAIRING_TIMEOUT, "the budget must expire before pairing does");
+        assert!(
+            budget < SESSION_PAIRING_TIMEOUT,
+            "the budget must expire before pairing does"
+        );
         let http_fut = proxy_http(
             &state,
             "machine_stage_budget",
@@ -12435,7 +13111,9 @@ mod tests {
         let res = http_fut.await.expect("stage timeout is a response");
         assert_eq!(res.status(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(
-            res.headers().get(RELAY_STAGE_HEADER).and_then(|v| v.to_str().ok()),
+            res.headers()
+                .get(RELAY_STAGE_HEADER)
+                .and_then(|v| v.to_str().ok()),
             Some(RELAY_STAGE_DATA_PAIRING_TIMEOUT)
         );
     }
@@ -12462,12 +13140,10 @@ mod tests {
             res = &mut http_fut => panic!("http_fut completed prematurely: {:?}", res.map(|r| r.status())),
             n = notices.recv() => n.expect("session notice must be pushed"),
         };
-        let (mut data_socket, _) = tokio_tungstenite::connect_async(format!(
-            "{base}/tunnel/data/{}",
-            notice.session_id
-        ))
-        .await
-        .expect("data socket connection must succeed");
+        let (mut data_socket, _) =
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id))
+                .await
+                .expect("data socket connection must succeed");
 
         let msg = tokio::select! {
             res = &mut http_fut => panic!("http_fut completed prematurely: {:?}", res.map(|r| r.status())),
@@ -12503,7 +13179,11 @@ mod tests {
         let http_url = url.replace("ws://", "http://");
 
         let client = reqwest::Client::new();
-        let res = client.get(format!("{http_url}/install.sh")).send().await.unwrap();
+        let res = client
+            .get(format!("{http_url}/install.sh"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(res.status(), reqwest::StatusCode::OK);
         let script = res.text().await.unwrap();
         assert!(
@@ -12511,7 +13191,11 @@ mod tests {
             "install.sh must be the ferryx installer script, got: {script}"
         );
 
-        let ps1_res = client.get(format!("{http_url}/install.ps1")).send().await.unwrap();
+        let ps1_res = client
+            .get(format!("{http_url}/install.ps1"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(ps1_res.status(), reqwest::StatusCode::OK);
         let ps1_script = ps1_res.text().await.unwrap();
         assert!(
@@ -12522,8 +13206,11 @@ mod tests {
         // Stage an artifact so the download route must serve bytes rather than redirect.
         let staging = tempfile::tempdir().expect("staging dir");
         let artifact_bytes = b"\x7fELF-ferryx-cli-test-bytes";
-        std::fs::write(staging.path().join("ferryx-cli-linux-amd64"), artifact_bytes)
-            .expect("stage artifact");
+        std::fs::write(
+            staging.path().join("ferryx-cli-linux-amd64"),
+            artifact_bytes,
+        )
+        .expect("stage artifact");
         // SAFETY: this test owns the variable for the duration of the request; no other
         // test in this module reads FERRYX_DOWNLOADS_DIR.
         unsafe {
@@ -12537,12 +13224,18 @@ mod tests {
             .expect("download request");
         assert_eq!(staged.status(), reqwest::StatusCode::OK);
         assert_eq!(
-            staged.headers().get("content-disposition").and_then(|v| v.to_str().ok()),
+            staged
+                .headers()
+                .get("content-disposition")
+                .and_then(|v| v.to_str().ok()),
             Some("attachment; filename=\"ferryx-cli-linux-amd64\""),
             "the saved file keeps its artifact name (and .exe on Windows)"
         );
         assert_eq!(
-            staged.headers().get("content-length").and_then(|v| v.to_str().ok()),
+            staged
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
             Some(artifact_bytes.len().to_string().as_str())
         );
         let served = staged.bytes().await.expect("download body");
@@ -12565,8 +13258,7 @@ mod tests {
         assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
 
         // A file that exists in the staging dir must still be refused by name.
-        std::fs::write(staging.path().join("private-notes.txt"), b"secret")
-            .expect("stage secret");
+        std::fs::write(staging.path().join("private-notes.txt"), b"secret").expect("stage secret");
         unsafe {
             std::env::set_var("FERRYX_DOWNLOADS_DIR", staging.path());
         }
@@ -12720,7 +13412,11 @@ mod tests {
     async fn a_multi_chunk_artifact_is_streamed_whole() {
         let staging = tempfile::tempdir().expect("staging dir");
         let artifact: Vec<u8> = (0..(200 * 1024u32)).map(|n| (n % 251) as u8).collect();
-        std::fs::write(staging.path().join("ferryx-cli-windows-amd64.exe"), &artifact).unwrap();
+        std::fs::write(
+            staging.path().join("ferryx-cli-windows-amd64.exe"),
+            &artifact,
+        )
+        .unwrap();
         let response = download_cli_artifact_from_candidate_dirs(
             "ferryx-cli-windows-amd64.exe",
             vec![staging.path().to_path_buf()],
@@ -12731,8 +13427,13 @@ mod tests {
             response.headers()[header::CONTENT_DISPOSITION],
             "attachment; filename=\"ferryx-cli-windows-amd64.exe\""
         );
-        assert_eq!(response.headers()[header::CONTENT_LENGTH], artifact.len().to_string());
-        let body = axum::body::to_bytes(response.into_body(), artifact.len() + 1).await.unwrap();
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            artifact.len().to_string()
+        );
+        let body = axum::body::to_bytes(response.into_body(), artifact.len() + 1)
+            .await
+            .unwrap();
         assert_eq!(body.as_ref(), artifact.as_slice());
     }
 
@@ -12747,26 +13448,65 @@ mod tests {
         std::fs::write(staging.path().join(artifact), payload).unwrap();
         std::fs::write(staging.path().join("SHA256SUMS"), &checksum).unwrap();
         std::fs::write(staging.path().join("VERSION"), "2026.1112.3\n").unwrap();
-        let (url, handle) = spawn_test_download_relay_with_dirs(vec![staging.path().to_path_buf()]).await;
-        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(5)).build().unwrap();
-        for name in ["SHA256SUMS", "SHA256SUMS.txt", "ferryx-cli-linux-amd64.sha256"] {
-            let response = client.get(format!("{url}/download/{name}")).send().await.unwrap();
+        let (url, handle) =
+            spawn_test_download_relay_with_dirs(vec![staging.path().to_path_buf()]).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for name in [
+            "SHA256SUMS",
+            "SHA256SUMS.txt",
+            "ferryx-cli-linux-amd64.sha256",
+        ] {
+            let response = client
+                .get(format!("{url}/download/{name}"))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.text().await.unwrap(), checksum);
         }
         std::fs::remove_file(staging.path().join("SHA256SUMS")).unwrap();
-        let response = client.get(format!("{url}/download/SHA256SUMS")).send().await.unwrap();
+        let response = client
+            .get(format!("{url}/download/SHA256SUMS"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.text().await.unwrap(), checksum, "legacy staging must not use GitHub sums");
-        let response = client.get(format!("{url}/download/{artifact}?version=2026.1112.3")).send().await.unwrap();
+        assert_eq!(
+            response.text().await.unwrap(),
+            checksum,
+            "legacy staging must not use GitHub sums"
+        );
+        let response = client
+            .get(format!("{url}/download/{artifact}?version=2026.1112.3"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.bytes().await.unwrap().as_ref(), payload);
-        let response = client.get(format!("{url}/download/version")).send().await.unwrap();
+        let response = client
+            .get(format!("{url}/download/version"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let value: serde_json::Value = response.json().await.unwrap();
-        assert_eq!(value, serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "staged": "2026.1112.3"}));
+        assert_eq!(
+            value,
+            serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "staged": "2026.1112.3"})
+        );
         std::fs::remove_file(staging.path().join("VERSION")).unwrap();
-        let value: serde_json::Value = client.get(format!("{url}/download/version")).send().await.unwrap().json().await.unwrap();
+        let value: serde_json::Value = client
+            .get(format!("{url}/download/version"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert!(value["staged"].is_null());
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
@@ -12780,16 +13520,29 @@ mod tests {
         let artifact = "ferryx-cli-linux-amd64";
         let path = staging.path().join(artifact);
         std::fs::write(&path, b"first payload").unwrap();
-        let first = staged_artifact_checksum(staging.path(), artifact).await.unwrap();
-        assert_eq!(first, format!("{:x}  {artifact}\n", Sha256::digest(b"first payload")));
+        let first = staged_artifact_checksum(staging.path(), artifact)
+            .await
+            .unwrap();
+        assert_eq!(
+            first,
+            format!("{:x}  {artifact}\n", Sha256::digest(b"first payload"))
+        );
         assert!(
             STAGED_DIGESTS.lock().unwrap().contains_key(&path),
             "the digest is cached after the first request"
         );
         // A replaced file (new size) is hashed again rather than answered from the cache.
         std::fs::write(&path, b"a different, longer payload").unwrap();
-        let second = staged_artifact_checksum(staging.path(), artifact).await.unwrap();
-        assert_eq!(second, format!("{:x}  {artifact}\n", Sha256::digest(b"a different, longer payload")));
+        let second = staged_artifact_checksum(staging.path(), artifact)
+            .await
+            .unwrap();
+        assert_eq!(
+            second,
+            format!(
+                "{:x}  {artifact}\n",
+                Sha256::digest(b"a different, longer payload")
+            )
+        );
     }
 
     #[tokio::test]
@@ -12800,10 +13553,25 @@ mod tests {
         std::fs::write(staging.path().join(artifact), b"payload").unwrap();
         // The inventory is authoritative: its line is served verbatim, without hashing the file.
         let recorded = format!("{}  {artifact}\n", "a".repeat(64));
-        std::fs::write(staging.path().join("SHA256SUMS"), format!("{}  other\n{recorded}", "b".repeat(64))).unwrap();
-        assert_eq!(staged_inventory_line(staging.path(), artifact).await.as_deref(), Some(recorded.as_str()));
-        let (url, handle) = spawn_test_download_relay_with_dirs(vec![staging.path().to_path_buf()]).await;
-        let body = reqwest::get(format!("{url}/download/{artifact}.sha256")).await.unwrap().text().await.unwrap();
+        std::fs::write(
+            staging.path().join("SHA256SUMS"),
+            format!("{}  other\n{recorded}", "b".repeat(64)),
+        )
+        .unwrap();
+        assert_eq!(
+            staged_inventory_line(staging.path(), artifact)
+                .await
+                .as_deref(),
+            Some(recorded.as_str())
+        );
+        let (url, handle) =
+            spawn_test_download_relay_with_dirs(vec![staging.path().to_path_buf()]).await;
+        let body = reqwest::get(format!("{url}/download/{artifact}.sha256"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
         assert_eq!(body, recorded);
         handle.abort();
         let _ = handle.await;
@@ -12813,20 +13581,64 @@ mod tests {
     #[cfg(unix)]
     async fn pinned_download_redirects_and_rejects_invalid_versions() {
         let staging = tempfile::tempdir().unwrap();
-        std::fs::write(staging.path().join("ferryx-cli-linux-amd64"), b"must not serve unversioned staging").unwrap();
-        let (url, handle) = spawn_test_download_relay_with_dirs(vec![staging.path().to_path_buf()]).await;
-        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(5)).build().unwrap();
+        std::fs::write(
+            staging.path().join("ferryx-cli-linux-amd64"),
+            b"must not serve unversioned staging",
+        )
+        .unwrap();
+        let (url, handle) =
+            spawn_test_download_relay_with_dirs(vec![staging.path().to_path_buf()]).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
         for artifact in ["ferryx-cli-linux-amd64", "SHA256SUMS"] {
-            let response = client.get(format!("{url}/download/{artifact}?version=2026.1112.3")).send().await.unwrap();
+            let response = client
+                .get(format!("{url}/download/{artifact}?version=2026.1112.3"))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
-            assert_eq!(response.headers()[header::LOCATION], format!("https://github.com/Indosaram/ferryx/releases/download/v2026.1112.3/{artifact}"));
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                format!(
+                    "https://github.com/Indosaram/ferryx/releases/download/v2026.1112.3/{artifact}"
+                )
+            );
         }
-        for invalid in ["", "v2026.1112.3", "2026..3", ".2026", "2026.", "latest", "../secret", "2026-3", "2026%0A"] {
-            let response = client.get(format!("{url}/download/ferryx-cli-linux-amd64?version={invalid}")).send().await.unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "accepted {invalid:?}");
+        for invalid in [
+            "",
+            "v2026.1112.3",
+            "2026..3",
+            ".2026",
+            "2026.",
+            "latest",
+            "../secret",
+            "2026-3",
+            "2026%0A",
+        ] {
+            let response = client
+                .get(format!(
+                    "{url}/download/ferryx-cli-linux-amd64?version={invalid}"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "accepted {invalid:?}"
+            );
         }
         std::fs::write(staging.path().join("VERSION"), "2026.1112.2").unwrap();
-        let response = client.get(format!("{url}/download/ferryx-cli-linux-amd64?version=2026.1112.3")).send().await.unwrap();
+        let response = client
+            .get(format!(
+                "{url}/download/ferryx-cli-linux-amd64?version=2026.1112.3"
+            ))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
@@ -12838,7 +13650,9 @@ mod tests {
         assert!(is_downloadable_artifact("ferryx-cli-darwin-arm64.tar.gz"));
         assert!(is_downloadable_artifact("ferryx-cli-linux-amd64"));
         assert!(is_downloadable_artifact("ferryx-cli-darwin-arm64"));
-        assert!(!is_downloadable_artifact("../ferryx-cli-linux-amd64.tar.gz"));
+        assert!(!is_downloadable_artifact(
+            "../ferryx-cli-linux-amd64.tar.gz"
+        ));
         assert!(!is_downloadable_artifact("ferryx-cli-unknown.tar.gz"));
     }
 
@@ -12958,8 +13772,7 @@ mod tests {
             .bind_machine_key(&enrolled)
             .expect("an enrolled machine must bind its control tunnel on a commercial standby");
 
-        let (base, handle) =
-            spawn_test_relay_with_account_state(state, Some(account)).await;
+        let (base, handle) = spawn_test_relay_with_account_state(state, Some(account)).await;
         let http = base.replacen("ws://", "http://", 1);
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let enroll = client
@@ -13068,8 +13881,13 @@ mod tests {
             state.register_control_channel("owned-machine".into());
         let tmp = tempfile::tempdir().unwrap();
         let token = "valid-token";
-        let account =
-            test_account_state(tmp.path(), "user-1", token, "owned-machine", "other-machine");
+        let account = test_account_state(
+            tmp.path(),
+            "user-1",
+            token,
+            "owned-machine",
+            "other-machine",
+        );
         let (base, server) =
             spawn_test_relay_with_account_state(state.clone(), Some(account)).await;
         let http_base = base.replace("ws://", "http://");
@@ -13116,8 +13934,13 @@ mod tests {
             state.register_control_channel("other-machine".into());
         let tmp = tempfile::tempdir().unwrap();
         let token = "valid-token";
-        let account =
-            test_account_state(tmp.path(), "user-1", token, "owned-machine", "other-machine");
+        let account = test_account_state(
+            tmp.path(),
+            "user-1",
+            token,
+            "owned-machine",
+            "other-machine",
+        );
         let (base, server) =
             spawn_test_relay_with_account_state(state.clone(), Some(account)).await;
         let http_base = base.replace("ws://", "http://");
@@ -13151,8 +13974,13 @@ mod tests {
             state.register_control_channel("owned-machine".into());
         let tmp = tempfile::tempdir().unwrap();
         let token = "valid-token";
-        let account =
-            test_account_state(tmp.path(), "user-1", token, "owned-machine", "other-machine");
+        let account = test_account_state(
+            tmp.path(),
+            "user-1",
+            token,
+            "owned-machine",
+            "other-machine",
+        );
         let (base, server) =
             spawn_test_relay_with_account_state(state.clone(), Some(account)).await;
         let http_base = base.replace("ws://", "http://");
@@ -13197,8 +14025,13 @@ mod tests {
         // Do NOT register a control channel for owned-machine (it is offline)
         let tmp = tempfile::tempdir().unwrap();
         let token = "valid-token";
-        let account =
-            test_account_state(tmp.path(), "user-1", token, "owned-machine", "other-machine");
+        let account = test_account_state(
+            tmp.path(),
+            "user-1",
+            token,
+            "owned-machine",
+            "other-machine",
+        );
         let (base, server) =
             spawn_test_relay_with_account_state(state.clone(), Some(account)).await;
         let http_base = base.replace("ws://", "http://");
@@ -13247,8 +14080,13 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let token = "valid-token";
-        let account =
-            test_account_state(tmp.path(), "user-1", token, "owned-machine", "other-machine");
+        let account = test_account_state(
+            tmp.path(),
+            "user-1",
+            token,
+            "owned-machine",
+            "other-machine",
+        );
         let (base, server) =
             spawn_test_relay_with_account_state(state.clone(), Some(account)).await;
         let http_base = base.replace("ws://", "http://");
@@ -13324,7 +14162,9 @@ mod tests {
 
         // Release grant_channels so Thread A can proceed
         drop(grant_hold);
-        unregister_handle.join().expect("unregister thread panicked");
+        unregister_handle
+            .join()
+            .expect("unregister thread panicked");
 
         if !defect_gap_detected {
             // Under the fix: control_channels was never dropped before grant_channels was acquired;
@@ -13373,14 +14213,18 @@ mod tests {
         let state = test_state(vec![]);
         let tmp = tempfile::tempdir().unwrap();
         let token = "valid-token";
-        let account =
-            test_account_state(tmp.path(), "user-1", token, "owned-machine", "other-machine");
+        let account = test_account_state(
+            tmp.path(),
+            "user-1",
+            token,
+            "owned-machine",
+            "other-machine",
+        );
 
         // Make owned-machine record stale in store
         let now = crate::account::store::now_secs();
-        let stale_time = now.saturating_sub(
-            crate::account::service::MACHINE_ONLINE_FRESHNESS_WINDOW_SECS + 300,
-        );
+        let stale_time =
+            now.saturating_sub(crate::account::service::MACHINE_ONLINE_FRESHNESS_WINDOW_SECS + 300);
         account
             .mutate(|store| {
                 if let Some(m) = store.machines.get_mut("rec-owned") {
@@ -13391,7 +14235,8 @@ mod tests {
             .expect("make machine stale");
 
         // 1. Before setting account state on relay: stale machine has no probe and is offline
-        let rec = crate::account::service::enrolled_machine_by_id(&account, "owned-machine").expect("find owned-machine");
+        let rec = crate::account::service::enrolled_machine_by_id(&account, "owned-machine")
+            .expect("find owned-machine");
         let view0 = account.machine_view(&rec, now);
         assert!(!view0.online, "stale machine without probe must be offline");
 
@@ -13403,12 +14248,18 @@ mod tests {
         // Setting the same Arc again must retain the probe (ptr_eq guard)
         state.set_account_state(account.clone());
         let view1_repeat = account.machine_view(&rec, now);
-        assert!(!view1_repeat.online, "probe must still be functional after setting same Arc");
+        assert!(
+            !view1_repeat.online,
+            "probe must still be functional after setting same Arc"
+        );
 
         // 3. Register live direct control channel: becomes online
         let (gen, rx, _grants) = state.register_control_channel("owned-machine".into());
         let view2 = account.machine_view(&rec, now);
-        assert!(view2.online, "machine with live direct channel must be online");
+        assert!(
+            view2.online,
+            "machine with live direct channel must be online"
+        );
 
         // Repeat set_account_state with same Arc when channel is LIVE: probe must NOT be cleared
         state.set_account_state(account.clone());
@@ -13421,19 +14272,28 @@ mod tests {
         // 4. Closed receiver: channel sender is closed, becomes offline
         drop(rx);
         let view3 = account.machine_view(&rec, now);
-        assert!(!view3.online, "machine with closed channel receiver must report offline");
+        assert!(
+            !view3.online,
+            "machine with closed channel receiver must report offline"
+        );
 
         // 5. Register alias: machine registered under token-alpha, aliased to owned-machine -> online
         let (gen_alpha, _rx_alpha, _grants_alpha) =
             state.register_control_channel("token-alpha".into());
         state.bind_control_alias("token-alpha", "owned-machine".into());
         let view4 = account.machine_view(&rec, now);
-        assert!(view4.online, "machine with live aliased channel must be online");
+        assert!(
+            view4.online,
+            "machine with live aliased channel must be online"
+        );
 
         // 6. Generation unregister on token-alpha: removes channel and alias -> offline
         state.unregister_control_channel("token-alpha", gen_alpha);
         let view5 = account.machine_view(&rec, now);
-        assert!(!view5.online, "unregistered alias channel must report offline");
+        assert!(
+            !view5.online,
+            "unregistered alias channel must report offline"
+        );
 
         // Clean up the dead gen 1 direct channel as well
         state.unregister_control_channel("owned-machine", gen);
@@ -13442,11 +14302,19 @@ mod tests {
         let (_gen_live, _rx_live, _grants_live) =
             state.register_control_channel("owned-machine".into());
         let view6_live = account.machine_view(&rec, now);
-        assert!(view6_live.online, "re-registered live channel must report online");
+        assert!(
+            view6_live.online,
+            "re-registered live channel must report online"
+        );
 
         let tmp2 = tempfile::tempdir().unwrap();
-        let account2 =
-            test_account_state(tmp2.path(), "user-2", "token-2", "owned-machine", "other-machine");
+        let account2 = test_account_state(
+            tmp2.path(),
+            "user-2",
+            "token-2",
+            "owned-machine",
+            "other-machine",
+        );
         account2
             .mutate(|store| {
                 if let Some(m) = store.machines.get_mut("rec-owned") {
@@ -13465,7 +14333,8 @@ mod tests {
         );
 
         // New account received the probe and reports online for the live channel
-        let rec2 = crate::account::service::enrolled_machine_by_id(&account2, "owned-machine").expect("find owned-machine in account2");
+        let rec2 = crate::account::service::enrolled_machine_by_id(&account2, "owned-machine")
+            .expect("find owned-machine in account2");
         let view_new = account2.machine_view(&rec2, now);
         assert!(
             view_new.online,
@@ -13475,7 +14344,10 @@ mod tests {
         // 8. Test clear_account_state detaches probe from active account -> offline
         state.clear_account_state();
         let view7 = account2.machine_view(&rec2, now);
-        assert!(!view7.online, "detached account must lose probe and report offline");
+        assert!(
+            !view7.online,
+            "detached account must lose probe and report offline"
+        );
     }
 
     /// Request line the relay's bearer probe uses before it consults account authorization.
@@ -13492,12 +14364,10 @@ mod tests {
             .expect("timed out waiting for a machine session notice")
             .expect("control channel closed before a machine session notice arrived");
         assert!(!notice.opaque);
-        let (mut data, _) = tokio_tungstenite::connect_async(format!(
-            "{base}/tunnel/data/{}",
-            notice.session_id
-        ))
-        .await
-        .expect("machine data channel must connect");
+        let (mut data, _) =
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id))
+                .await
+                .expect("machine data channel must connect");
         let frame = timeout(Duration::from_secs(5), data.next())
             .await
             .expect("timed out waiting for the proxied request")
@@ -13588,8 +14458,13 @@ mod tests {
             state.register_control_channel("other-machine".into());
         let tmp = tempfile::tempdir().unwrap();
         let token = "valid-token";
-        let account =
-            test_account_state(tmp.path(), "user-1", token, "owned-machine", "other-machine");
+        let account = test_account_state(
+            tmp.path(),
+            "user-1",
+            token,
+            "owned-machine",
+            "other-machine",
+        );
         let (base, server) =
             spawn_test_relay_with_account_state(state.clone(), Some(account)).await;
         let http_base = base.replace("ws://", "http://");
@@ -13637,8 +14512,13 @@ mod tests {
             state.register_control_channel("owned-machine".into());
         let tmp = tempfile::tempdir().unwrap();
         let token = "valid-token";
-        let account =
-            test_account_state(tmp.path(), "user-1", token, "owned-machine", "other-machine");
+        let account = test_account_state(
+            tmp.path(),
+            "user-1",
+            token,
+            "owned-machine",
+            "other-machine",
+        );
         let (base, server) =
             spawn_test_relay_with_account_state(state.clone(), Some(account)).await;
         let http_base = base.replace("ws://", "http://");
@@ -13713,8 +14593,13 @@ mod tests {
             state.register_control_channel("owned-machine".into());
         let tmp = tempfile::tempdir().unwrap();
         let token = "valid-token";
-        let account =
-            test_account_state(tmp.path(), "user-1", token, "owned-machine", "other-machine");
+        let account = test_account_state(
+            tmp.path(),
+            "user-1",
+            token,
+            "owned-machine",
+            "other-machine",
+        );
         let (base, server) =
             spawn_test_relay_with_account_state(state.clone(), Some(account)).await;
         let http_base = base.replace("ws://", "http://");
@@ -13763,8 +14648,13 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         // Account state has user-1, but no account session token matches the device token
-        let account =
-            test_account_state(tmp.path(), "user-1", "user-session-token", "owned-machine", "other-machine");
+        let account = test_account_state(
+            tmp.path(),
+            "user-1",
+            "user-session-token",
+            "owned-machine",
+            "other-machine",
+        );
         let (base, server) =
             spawn_test_relay_with_account_state(state.clone(), Some(account)).await;
         let http_base = base.replace("ws://", "http://");
@@ -13827,7 +14717,9 @@ mod tests {
             .build()
             .unwrap();
         let response = client
-            .get(format!("{http_base}/host/owned-machine/api/v1/capabilities"))
+            .get(format!(
+                "{http_base}/host/owned-machine/api/v1/capabilities"
+            ))
             .bearer_auth("paired-device-token")
             .send()
             .await
@@ -13866,7 +14758,13 @@ mod tests {
         let request = tokio::spawn({
             let client = client.clone();
             let url = format!("{http_base}/host/owned-machine/api/v1/capabilities");
-            async move { client.get(url).bearer_auth("paired-device-token").send().await }
+            async move {
+                client
+                    .get(url)
+                    .bearer_auth("paired-device-token")
+                    .send()
+                    .await
+            }
         });
 
         // The host answers the device check with neither a grant nor a refusal.
@@ -13960,9 +14858,9 @@ mod tests {
                     user_id.into(),
                     crate::account::store::BillingStateRecord {
                         owner_key: user_id.into(),
-                        grace_started_at: Some(
-                            now.saturating_sub(crate::account::billing::entitlement::GRACE_SECS + 1000),
-                        ),
+                        grace_started_at: Some(now.saturating_sub(
+                            crate::account::billing::entitlement::GRACE_SECS + 1000,
+                        )),
                         stopped_at: Some(now.saturating_sub(100)),
                         last_notice: None,
                     },
@@ -14089,9 +14987,9 @@ mod tests {
                     user_id.into(),
                     crate::account::store::BillingStateRecord {
                         owner_key: user_id.into(),
-                        grace_started_at: Some(
-                            now.saturating_sub(crate::account::billing::entitlement::GRACE_SECS + 1000),
-                        ),
+                        grace_started_at: Some(now.saturating_sub(
+                            crate::account::billing::entitlement::GRACE_SECS + 1000,
+                        )),
                         stopped_at: Some(now.saturating_sub(100)),
                         last_notice: None,
                     },
@@ -14149,14 +15047,9 @@ mod tests {
         let (base, server) = spawn_test_relay_with_account_state(state.clone(), None).await;
         let identity = identity(102, "static-token-machine");
 
-        let (_socket, response) = authenticate_with_token(
-            &base,
-            &identity,
-            false,
-            false,
-            Some("test-machine-token"),
-        )
-        .await;
+        let (_socket, response) =
+            authenticate_with_token(&base, &identity, false, false, Some("test-machine-token"))
+                .await;
 
         assert!(
             response.success,
@@ -14308,17 +15201,17 @@ mod tests {
             db_path.exists(),
             "store database file must exist at {db_path:?} before corruption"
         );
-        let wal_path = tmp
-            .path()
-            .join("account")
-            .join(format!("{}-wal", crate::account::store::store_sqlite::STORE_SQLITE_FILENAME));
+        let wal_path = tmp.path().join("account").join(format!(
+            "{}-wal",
+            crate::account::store::store_sqlite::STORE_SQLITE_FILENAME
+        ));
         if wal_path.exists() {
             let _ = std::fs::remove_file(&wal_path);
         }
-        let shm_path = tmp
-            .path()
-            .join("account")
-            .join(format!("{}-shm", crate::account::store::store_sqlite::STORE_SQLITE_FILENAME));
+        let shm_path = tmp.path().join("account").join(format!(
+            "{}-shm",
+            crate::account::store::store_sqlite::STORE_SQLITE_FILENAME
+        ));
         if shm_path.exists() {
             let _ = std::fs::remove_file(&shm_path);
         }
@@ -14418,9 +15311,9 @@ mod tests {
                     user_id.into(),
                     crate::account::store::BillingStateRecord {
                         owner_key: user_id.into(),
-                        grace_started_at: Some(
-                            now.saturating_sub(crate::account::billing::entitlement::GRACE_SECS + 1000),
-                        ),
+                        grace_started_at: Some(now.saturating_sub(
+                            crate::account::billing::entitlement::GRACE_SECS + 1000,
+                        )),
                         stopped_at: Some(now.saturating_sub(100)),
                         last_notice: None,
                     },
@@ -14672,18 +15565,14 @@ mod tests {
             response.error
         );
         let notice = allocate(&mut control).await;
-        let (mut data, _) = tokio_tungstenite::connect_async(format!(
-            "{base}/tunnel/data/{}",
-            notice.session_id
-        ))
-        .await
-        .unwrap();
-        let (mut client, _) = tokio_tungstenite::connect_async(format!(
-            "{base}/tunnel/client/{}",
-            notice.session_id
-        ))
-        .await
-        .unwrap();
+        let (mut data, _) =
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id))
+                .await
+                .unwrap();
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/client/{}", notice.session_id))
+                .await
+                .unwrap();
         client.send(TMessage::Text("live".into())).await.unwrap();
         let frame = timeout(Duration::from_secs(5), data.next())
             .await
@@ -14716,25 +15605,36 @@ mod tests {
             crate::account::billing::routes::billing_now(),
         )
         .unwrap();
-        assert!(!entitlement.remote_allowed, "the fixture owner must be stopped");
+        assert!(
+            !entitlement.remote_allowed,
+            "the fixture owner must be stopped"
+        );
         state.set_account_state(account);
         let (generation, mut notices, _grants) = state.register_control_channel(machine_id.into());
         state
             .register_pairing(machine_id, generation, security_registration(machine_id))
             .unwrap();
-        assert_eq!(security_claim(&state, "123456").await, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(
+            security_claim(&state, "123456").await,
+            StatusCode::PAYMENT_REQUIRED
+        );
         // The exchange never reached the host: no data channel was requested.
-        assert!(matches!(notices.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-        assert_eq!(state.inner.pairings.lock()["123456"].state, PairingState::Ready);
+        assert!(matches!(
+            notices.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            state.inner.pairings.lock()["123456"].state,
+            PairingState::Ready
+        );
     }
 
     #[test]
     fn one_unreadable_machine_or_owner_does_not_abort_the_suspension_sweep() {
-        let candidates: Vec<String> =
-            ["broken-machine", "stopped-machine", "broken-owner-machine"]
-                .into_iter()
-                .map(String::from)
-                .collect();
+        let candidates: Vec<String> = ["broken-machine", "stopped-machine", "broken-owner-machine"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         let targets = suspension_targets_with(
             &candidates,
             |machine| match machine {
@@ -14744,11 +15644,16 @@ mod tests {
             },
             |owner| match owner {
                 "stopped-owner" => Ok(true),
-                _ => Err(crate::account::service::ApiError::internal("unreadable billing")),
+                _ => Err(crate::account::service::ApiError::internal(
+                    "unreadable billing",
+                )),
             },
         );
         assert_eq!(targets.owners, HashSet::from(["stopped-owner".to_string()]));
-        assert_eq!(targets.machines, HashSet::from(["stopped-machine".to_string()]));
+        assert_eq!(
+            targets.machines,
+            HashSet::from(["stopped-machine".to_string()])
+        );
     }
 
     #[tokio::test]
@@ -14892,10 +15797,7 @@ mod tests {
             .expect("the stopped owner's control tunnel must close")
             .expect("the stopped owner's control tunnel must yield a frame")
             .expect("the stopped owner's control tunnel must not error");
-        assert!(matches!(
-            stopped_control_close,
-            TMessage::Close(Some(_))
-        ));
+        assert!(matches!(stopped_control_close, TMessage::Close(Some(_))));
 
         // The healthy owner keeps working: a frame still crosses the live splice and the
         // control tunnel still allocates a session.
@@ -14958,7 +15860,9 @@ mod tests {
                     crate::account::store::BillingStateRecord {
                         owner_key: user_id.into(),
                         grace_started_at: Some(
-                            now.saturating_sub(crate::account::billing::entitlement::GRACE_SECS + 30),
+                            now.saturating_sub(
+                                crate::account::billing::entitlement::GRACE_SECS + 30,
+                            ),
                         ),
                         stopped_at: None,
                         last_notice: None,
@@ -14969,7 +15873,8 @@ mod tests {
             .expect("record the end of the grace period");
 
         // The admission gate already refuses a new tunnel for the stopped owner...
-        let (_refused, response) = authenticate_with_token(&base, &identity, false, false, None).await;
+        let (_refused, response) =
+            authenticate_with_token(&base, &identity, false, false, None).await;
         assert!(
             !response.success,
             "a stopped owner must not open a control tunnel"
@@ -15070,7 +15975,8 @@ mod tests {
         );
         state.set_account_state(account);
 
-        let (generation, _notices, _grants) = state.register_control_channel(machine_id.to_string());
+        let (generation, _notices, _grants) =
+            state.register_control_channel(machine_id.to_string());
         let session_id = "sweeper-tick-session";
         assert!(
             state.issue_session(machine_id, session_id, Some(generation), false),
@@ -15079,7 +15985,8 @@ mod tests {
         let mut suspension = state.session_suspension_receiver(session_id);
 
         tokio::time::pause();
-        let sweeper = spawn_suspension_sweeper_with_interval(state.clone(), SUSPENSION_SWEEP_INTERVAL);
+        let sweeper =
+            spawn_suspension_sweeper_with_interval(state.clone(), SUSPENSION_SWEEP_INTERVAL);
         // Let the spawned task register its sleep with the timer wheel before time moves.
         for _ in 0..4 {
             tokio::task::yield_now().await;
@@ -15087,9 +15994,12 @@ mod tests {
         tokio::time::advance(SUSPENSION_SWEEP_INTERVAL).await;
         tokio::time::resume();
 
-        let reason = timeout(Duration::from_secs(5), next_suspension_reason(&mut suspension))
-            .await
-            .expect("the sweeper must end the session on its own interval");
+        let reason = timeout(
+            Duration::from_secs(5),
+            next_suspension_reason(&mut suspension),
+        )
+        .await
+        .expect("the sweeper must end the session on its own interval");
         assert_eq!(reason, "REMOTE_SUSPENDED");
         sweeper.abort();
     }
@@ -15105,7 +16015,10 @@ mod tests {
         let machine_ident = identity(206, machine_id);
 
         let (mut control, auth) = authenticate(&base, &machine_ident, false, false).await;
-        assert!(auth.success, "control channel must authenticate successfully");
+        assert!(
+            auth.success,
+            "control channel must authenticate successfully"
+        );
 
         let close_frame = CloseFrame {
             code: CloseCode::Normal,
@@ -15172,15 +16085,25 @@ mod tests {
     /// A relay with account state: `owned-machine` and `second-machine` belong to `user-1`,
     /// `other-machine` to another account. Each control key is bound as an authenticated
     /// socket would bind it.
-    fn lease_relay(tmp: &std::path::Path) -> (RelayState, Arc<crate::account::service::AccountState>) {
-        let account =
-            test_account_state(tmp, LEASE_USER, "session-token", "owned-machine", "other-machine");
+    fn lease_relay(
+        tmp: &std::path::Path,
+    ) -> (RelayState, Arc<crate::account::service::AccountState>) {
+        let account = test_account_state(
+            tmp,
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
         add_second_machine(&account);
         let state = test_state(vec![]);
         state.set_account_state(account.clone());
         // Tests run on the synthetic `LEASE_T0` clock, long after this relay's real start: no
         // startup quarantine unless a test simulates a restart with `restart_relay_at`.
-        state.inner.lease_quarantine_until.store(0, Ordering::Relaxed);
+        state
+            .inner
+            .lease_quarantine_until
+            .store(0, Ordering::Relaxed);
         {
             let mut keys = state.inner.machine_public_keys.lock();
             keys.insert("owned-machine".into(), "pubkey-1".into());
@@ -15206,7 +16129,11 @@ mod tests {
         })
     }
 
-    fn release_req(fence: u64, checkpoint: Option<&str>, reserved_for: Option<&str>) -> SupervisorLeaseRequest {
+    fn release_req(
+        fence: u64,
+        checkpoint: Option<&str>,
+        reserved_for: Option<&str>,
+    ) -> SupervisorLeaseRequest {
         SupervisorLeaseRequest::SupervisorLeaseRelease(SupervisorLeaseRelease {
             request_id: "release".into(),
             fence,
@@ -15221,7 +16148,10 @@ mod tests {
         })
     }
 
-    fn lease_row(account: &crate::account::service::AccountState, user_id: &str) -> Option<SupervisorLeaseRecord> {
+    fn lease_row(
+        account: &crate::account::service::AccountState,
+        user_id: &str,
+    ) -> Option<SupervisorLeaseRecord> {
         lease::current_in(&account.data_dir, user_id).expect("read lease row")
     }
 
@@ -15258,10 +16188,15 @@ mod tests {
             serde_json::from_str::<ControlRequest>(
                 r#"{"type":"SupervisorLeaseRenew","requestId":"r","fence":5,"machineId":"spoof"}"#
             ),
-            Ok(ControlRequest::SupervisorLeaseRenew(SupervisorLeaseRenew { fence: 5, .. }))
+            Ok(ControlRequest::SupervisorLeaseRenew(SupervisorLeaseRenew {
+                fence: 5,
+                ..
+            }))
         ));
         assert!(matches!(
-            serde_json::from_str::<ControlRequest>(r#"{"type":"SupervisorLeaseQuery","requestId":"q"}"#),
+            serde_json::from_str::<ControlRequest>(
+                r#"{"type":"SupervisorLeaseQuery","requestId":"q"}"#
+            ),
             Ok(ControlRequest::SupervisorLeaseQuery(_))
         ));
     }
@@ -15271,7 +16206,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (state, _account) = lease_relay(tmp.path());
 
-        let first = state.answer_supervisor_lease("owned-machine", &acquire_req(Some("ck1"), false), LEASE_T0);
+        let first = state.answer_supervisor_lease(
+            "owned-machine",
+            &acquire_req(Some("ck1"), false),
+            LEASE_T0,
+        );
         assert_eq!(first.request_id, "acquire");
         assert_eq!(first.outcome, SupervisorLeaseOutcome::Granted);
         assert_eq!(first.fence, Some(1));
@@ -15282,7 +16221,11 @@ mod tests {
         assert_eq!(first.checkpoint_id.as_deref(), Some("ck1"));
         assert_eq!(first.account_machine_count, Some(2));
 
-        let second = state.answer_supervisor_lease("second-machine", &acquire_req(Some("ck1"), false), LEASE_T0 + 5);
+        let second = state.answer_supervisor_lease(
+            "second-machine",
+            &acquire_req(Some("ck1"), false),
+            LEASE_T0 + 5,
+        );
         assert_eq!(second.outcome, SupervisorLeaseOutcome::Refused);
         assert_eq!(second.reason_code.as_deref(), Some("LEASE_HELD"));
         assert_eq!(second.holder_machine_id.as_deref(), Some("owned-machine"));
@@ -15300,7 +16243,11 @@ mod tests {
         // A takeover after expiry + grace reports how long the old holder could still act.
         let expires_at = LEASE_T0 + 20 + lease::TTL_SECS;
         let takeover_at = expires_at + lease::GRACE_SECS;
-        let taken = state.answer_supervisor_lease("second-machine", &acquire_req(Some("ck1"), false), takeover_at);
+        let taken = state.answer_supervisor_lease(
+            "second-machine",
+            &acquire_req(Some("ck1"), false),
+            takeover_at,
+        );
         assert_eq!(taken.outcome, SupervisorLeaseOutcome::Granted);
         assert_eq!(taken.fence, Some(2));
         assert_eq!(taken.previous_expires_in_secs, Some(0));
@@ -15317,22 +16264,34 @@ mod tests {
             .machine_public_keys
             .lock()
             .insert("owned-machine".into(), "operator-enrolled-key".into());
-        let ack = state.answer_supervisor_lease("owned-machine", &acquire_req(None, false), LEASE_T0);
+        let ack =
+            state.answer_supervisor_lease("owned-machine", &acquire_req(None, false), LEASE_T0);
         assert_eq!(ack.outcome, SupervisorLeaseOutcome::Refused);
-        assert_eq!(ack.reason_code.as_deref(), Some("LEASE_MACHINE_NOT_ENROLLED"));
+        assert_eq!(
+            ack.reason_code.as_deref(),
+            Some("LEASE_MACHINE_NOT_ENROLLED")
+        );
         assert_eq!(lease_row(&account, LEASE_USER), None);
 
         // A legacy token socket has no bound key at all.
-        let ack = state.answer_supervisor_lease("legacy-token", &acquire_req(None, false), LEASE_T0);
+        let ack =
+            state.answer_supervisor_lease("legacy-token", &acquire_req(None, false), LEASE_T0);
         assert_eq!(ack.outcome, SupervisorLeaseOutcome::Refused);
-        assert_eq!(ack.reason_code.as_deref(), Some("LEASE_MACHINE_NOT_ENROLLED"));
+        assert_eq!(
+            ack.reason_code.as_deref(),
+            Some("LEASE_MACHINE_NOT_ENROLLED")
+        );
     }
 
     #[test]
     fn a_machine_of_another_account_cannot_see_or_affect_the_lease() {
         let tmp = tempfile::tempdir().unwrap();
         let (state, account) = lease_relay(tmp.path());
-        let held = state.answer_supervisor_lease("owned-machine", &acquire_req(Some("ck1"), false), LEASE_T0);
+        let held = state.answer_supervisor_lease(
+            "owned-machine",
+            &acquire_req(Some("ck1"), false),
+            LEASE_T0,
+        );
         assert_eq!(held.fence, Some(1));
         let before = lease_row(&account, LEASE_USER).expect("user-1 lease");
 
@@ -15345,12 +16304,17 @@ mod tests {
         let renew = state.answer_supervisor_lease("other-machine", &renew_req(1), LEASE_T0 + 2);
         assert_eq!(renew.outcome, SupervisorLeaseOutcome::Refused);
         assert_eq!(renew.holder_machine_id, None);
-        let release = state.answer_supervisor_lease("other-machine", &release_req(1, None, None), LEASE_T0 + 3);
+        let release = state.answer_supervisor_lease(
+            "other-machine",
+            &release_req(1, None, None),
+            LEASE_T0 + 3,
+        );
         assert_eq!(release.outcome, SupervisorLeaseOutcome::Refused);
         assert_eq!(lease_row(&account, LEASE_USER), Some(before.clone()));
 
         // Its own account has its own lease and fence space.
-        let own = state.answer_supervisor_lease("other-machine", &acquire_req(None, false), LEASE_T0 + 4);
+        let own =
+            state.answer_supervisor_lease("other-machine", &acquire_req(None, false), LEASE_T0 + 4);
         assert_eq!(own.outcome, SupervisorLeaseOutcome::Granted);
         assert_eq!(own.fence, Some(1));
         assert_eq!(own.holder_machine_id.as_deref(), Some("other-machine"));
@@ -15369,32 +16333,49 @@ mod tests {
         let (state, _account) = lease_relay(tmp.path());
 
         let first = state.answer_supervisor_lease("second-machine", &query_req(), LEASE_T0);
-        assert_eq!(first.lease_capable_machines, Some(vec!["second-machine".to_string()]));
+        assert_eq!(
+            first.lease_capable_machines,
+            Some(vec!["second-machine".to_string()])
+        );
 
-        let held = state.answer_supervisor_lease("owned-machine", &acquire_req(None, false), LEASE_T0 + 1);
+        let held =
+            state.answer_supervisor_lease("owned-machine", &acquire_req(None, false), LEASE_T0 + 1);
         assert_eq!(held.outcome, SupervisorLeaseOutcome::Granted);
         state.answer_supervisor_lease("other-machine", &query_req(), LEASE_T0 + 2);
 
         let query = state.answer_supervisor_lease("second-machine", &query_req(), LEASE_T0 + 3);
         assert_eq!(
             query.lease_capable_machines,
-            Some(vec!["owned-machine".to_string(), "second-machine".to_string()]),
+            Some(vec![
+                "owned-machine".to_string(),
+                "second-machine".to_string()
+            ]),
             "another account's machine is never listed"
         );
         let foreign = state.answer_supervisor_lease("other-machine", &query_req(), LEASE_T0 + 4);
-        assert_eq!(foreign.lease_capable_machines, Some(vec!["other-machine".to_string()]));
+        assert_eq!(
+            foreign.lease_capable_machines,
+            Some(vec!["other-machine".to_string()])
+        );
 
         // The holder renews; the second machine stays silent past the window and drops out.
         let late = LEASE_T0 + 3 + LEASE_CONTACT_WINDOW_SECS + 1;
         let renewed = state.answer_supervisor_lease("owned-machine", &query_req(), late);
-        assert_eq!(renewed.lease_capable_machines, Some(vec!["owned-machine".to_string()]));
+        assert_eq!(
+            renewed.lease_capable_machines,
+            Some(vec!["owned-machine".to_string()])
+        );
     }
 
     #[test]
     fn release_reserved_for_a_sibling_hands_over_and_a_foreign_reservation_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let (state, account) = lease_relay(tmp.path());
-        let held = state.answer_supervisor_lease("owned-machine", &acquire_req(Some("ck1"), false), LEASE_T0);
+        let held = state.answer_supervisor_lease(
+            "owned-machine",
+            &acquire_req(Some("ck1"), false),
+            LEASE_T0,
+        );
         let fence = held.fence.expect("fence");
 
         let foreign = state.answer_supervisor_lease(
@@ -15403,7 +16384,10 @@ mod tests {
             LEASE_T0 + 1,
         );
         assert_eq!(foreign.outcome, SupervisorLeaseOutcome::Refused);
-        assert_eq!(foreign.reason_code.as_deref(), Some(LEASE_RESERVED_FOR_FOREIGN_MACHINE));
+        assert_eq!(
+            foreign.reason_code.as_deref(),
+            Some(LEASE_RESERVED_FOR_FOREIGN_MACHINE)
+        );
         let row = lease_row(&account, LEASE_USER).expect("row");
         assert!(!row.released);
         assert_eq!(row.reserved_for, None);
@@ -15438,7 +16422,11 @@ mod tests {
     fn acks_report_a_move_release_and_its_reservation_until_it_lapses() {
         let tmp = tempfile::tempdir().unwrap();
         let (state, _account) = lease_relay(tmp.path());
-        let held = state.answer_supervisor_lease("owned-machine", &acquire_req(Some("ck1"), false), LEASE_T0);
+        let held = state.answer_supervisor_lease(
+            "owned-machine",
+            &acquire_req(Some("ck1"), false),
+            LEASE_T0,
+        );
         assert_eq!(held.released, None);
         let fence = held.fence.expect("fence");
 
@@ -15450,14 +16438,24 @@ mod tests {
         let report = moved.released.expect("a move release is reported");
         assert_eq!(report.reserved_for.as_deref(), Some("second-machine"));
         assert!(report.reserved_for_label.is_some(), "the target's label");
-        assert_eq!(report.reservation_expires_in_secs, Some(lease::RESERVATION_SECS));
+        assert_eq!(
+            report.reservation_expires_in_secs,
+            Some(lease::RESERVATION_SECS)
+        );
 
         let query = state.answer_supervisor_lease("owned-machine", &query_req(), LEASE_T0 + 31);
         assert_eq!(query.outcome, SupervisorLeaseOutcome::Released);
         let report = query.released.expect("reported on a query");
-        assert_eq!(report.reservation_expires_in_secs, Some(lease::RESERVATION_SECS - 30));
+        assert_eq!(
+            report.reservation_expires_in_secs,
+            Some(lease::RESERVATION_SECS - 30)
+        );
 
-        let lapsed = state.answer_supervisor_lease("owned-machine", &query_req(), LEASE_T0 + 1 + lease::RESERVATION_SECS);
+        let lapsed = state.answer_supervisor_lease(
+            "owned-machine",
+            &query_req(),
+            LEASE_T0 + 1 + lease::RESERVATION_SECS,
+        );
         let report = lapsed.released.expect("still reported once lapsed");
         assert_eq!(report.reserved_for.as_deref(), Some("second-machine"));
         assert_eq!(report.reservation_expires_in_secs, Some(0));
@@ -15474,14 +16472,18 @@ mod tests {
             &release_req(again.fence.expect("fence"), None, None),
             LEASE_T0 + 3 + lease::RESERVATION_SECS,
         );
-        assert_eq!(plain.released, Some(crate::remote::protocol::SupervisorLeaseReleased::default()));
+        assert_eq!(
+            plain.released,
+            Some(crate::remote::protocol::SupervisorLeaseReleased::default())
+        );
     }
 
     #[test]
     fn bump_lease_epoch_puts_the_new_epoch_in_the_next_fence() {
         let tmp = tempfile::tempdir().unwrap();
         let (state, account) = lease_relay(tmp.path());
-        let held = state.answer_supervisor_lease("owned-machine", &acquire_req(None, false), LEASE_T0);
+        let held =
+            state.answer_supervisor_lease("owned-machine", &acquire_req(None, false), LEASE_T0);
         assert_eq!(held.fence, Some(1));
 
         assert_eq!(bump_supervisor_lease_epoch(&account.data_dir), Ok(1));
@@ -15489,7 +16491,11 @@ mod tests {
         assert_eq!(stale.outcome, SupervisorLeaseOutcome::Refused);
         assert_eq!(stale.reason_code.as_deref(), Some("LEASE_NOT_HOLDER"));
 
-        let next = state.answer_supervisor_lease("second-machine", &acquire_req(None, false), LEASE_T0 + 2);
+        let next = state.answer_supervisor_lease(
+            "second-machine",
+            &acquire_req(None, false),
+            LEASE_T0 + 2,
+        );
         assert_eq!(next.outcome, SupervisorLeaseOutcome::Granted);
         let fence = next.fence.expect("fence");
         assert_eq!(fence >> 32, 1);
@@ -15508,18 +16514,36 @@ mod tests {
     fn standby_never_renews_past_the_replicated_expiry_and_refuses_writes() {
         let tmp = tempfile::tempdir().unwrap();
         let (state, account) = lease_relay(tmp.path());
-        let held = state.answer_supervisor_lease("owned-machine", &acquire_req(Some("ck1"), false), LEASE_T0);
+        let held = state.answer_supervisor_lease(
+            "owned-machine",
+            &acquire_req(Some("ck1"), false),
+            LEASE_T0,
+        );
         assert_eq!(held.fence, Some(1));
         let replicated = lease_row(&account, LEASE_USER).expect("row");
         assert_eq!(replicated.expires_at, LEASE_T0 + lease::TTL_SECS);
         set_standby(&account, true);
 
-        let acquire = state.answer_supervisor_lease("second-machine", &acquire_req(Some("ck1"), true), LEASE_T0 + 1);
+        let acquire = state.answer_supervisor_lease(
+            "second-machine",
+            &acquire_req(Some("ck1"), true),
+            LEASE_T0 + 1,
+        );
         assert_eq!(acquire.outcome, SupervisorLeaseOutcome::Unavailable);
-        assert_eq!(acquire.reason_code.as_deref(), Some("ACCOUNT_STORE_READ_ONLY"));
-        let release = state.answer_supervisor_lease("owned-machine", &release_req(1, None, None), LEASE_T0 + 2);
+        assert_eq!(
+            acquire.reason_code.as_deref(),
+            Some("ACCOUNT_STORE_READ_ONLY")
+        );
+        let release = state.answer_supervisor_lease(
+            "owned-machine",
+            &release_req(1, None, None),
+            LEASE_T0 + 2,
+        );
         assert_eq!(release.outcome, SupervisorLeaseOutcome::Unavailable);
-        assert_eq!(release.reason_code.as_deref(), Some("ACCOUNT_STORE_READ_ONLY"));
+        assert_eq!(
+            release.reason_code.as_deref(),
+            Some("ACCOUNT_STORE_READ_ONLY")
+        );
 
         // A full TTL from now still ends at the replicated expiry: renewed, capped at it.
         let renewed = state.answer_supervisor_lease("owned-machine", &renew_req(1), LEASE_T0);
@@ -15531,10 +16555,20 @@ mod tests {
         let later = LEASE_T0 + lease::RENEW_SECS;
         let capped = state.answer_supervisor_lease("owned-machine", &renew_req(1), later);
         assert_eq!(capped.outcome, SupervisorLeaseOutcome::Unavailable);
-        assert_eq!(capped.reason_code.as_deref(), Some("ACCOUNT_STORE_READ_ONLY"));
+        assert_eq!(
+            capped.reason_code.as_deref(),
+            Some("ACCOUNT_STORE_READ_ONLY")
+        );
         assert_eq!(capped.fence, Some(1));
-        assert_eq!(capped.expires_in_secs, Some(lease::TTL_SECS - lease::RENEW_SECS));
-        let last_second = state.answer_supervisor_lease("owned-machine", &renew_req(1), replicated.expires_at - 1);
+        assert_eq!(
+            capped.expires_in_secs,
+            Some(lease::TTL_SECS - lease::RENEW_SECS)
+        );
+        let last_second = state.answer_supervisor_lease(
+            "owned-machine",
+            &renew_req(1),
+            replicated.expires_at - 1,
+        );
         assert_eq!(last_second.outcome, SupervisorLeaseOutcome::Unavailable);
         assert_eq!(last_second.expires_in_secs, Some(1));
 
@@ -15543,14 +16577,21 @@ mod tests {
         assert_eq!(wrong_fence.reason_code.as_deref(), Some("LEASE_NOT_HOLDER"));
         let wrong_holder = state.answer_supervisor_lease("second-machine", &renew_req(1), later);
         assert_eq!(wrong_holder.outcome, SupervisorLeaseOutcome::Refused);
-        assert_eq!(wrong_holder.reason_code.as_deref(), Some("LEASE_NOT_HOLDER"));
+        assert_eq!(
+            wrong_holder.reason_code.as_deref(),
+            Some("LEASE_NOT_HOLDER")
+        );
         let query = state.answer_supervisor_lease("second-machine", &query_req(), later);
         assert_eq!(query.outcome, SupervisorLeaseOutcome::Refused);
         assert_eq!(query.reason_code.as_deref(), Some("LEASE_HELD"));
-        assert_eq!(query.expires_in_secs, Some(lease::TTL_SECS - lease::RENEW_SECS));
+        assert_eq!(
+            query.expires_in_secs,
+            Some(lease::TTL_SECS - lease::RENEW_SECS)
+        );
 
         // Once the replicated expiry passed, the holder is told it no longer holds.
-        let expired = state.answer_supervisor_lease("owned-machine", &renew_req(1), replicated.expires_at);
+        let expired =
+            state.answer_supervisor_lease("owned-machine", &renew_req(1), replicated.expires_at);
         assert_eq!(expired.outcome, SupervisorLeaseOutcome::Refused);
         assert_eq!(expired.reason_code.as_deref(), Some("LEASE_NOT_HOLDER"));
         assert_eq!(expired.expires_in_secs, Some(0));
@@ -15558,11 +16599,19 @@ mod tests {
         let after_grace = replicated.expires_at + lease::GRACE_SECS;
         let query = state.answer_supervisor_lease("second-machine", &query_req(), after_grace);
         assert_eq!(query.outcome, SupervisorLeaseOutcome::Released);
-        assert_eq!(lease_row(&account, LEASE_USER), Some(replicated.clone()), "never written");
+        assert_eq!(
+            lease_row(&account, LEASE_USER),
+            Some(replicated.clone()),
+            "never written"
+        );
 
         // The replica now names another holder: the old holder's renew is refused.
         set_standby(&account, false);
-        let taken = state.answer_supervisor_lease("second-machine", &acquire_req(Some("ck1"), false), after_grace);
+        let taken = state.answer_supervisor_lease(
+            "second-machine",
+            &acquire_req(Some("ck1"), false),
+            after_grace,
+        );
         assert_eq!(taken.fence, Some(2));
         set_standby(&account, true);
         let stale = state.answer_supervisor_lease("owned-machine", &renew_req(1), after_grace + 1);
@@ -15579,27 +16628,45 @@ mod tests {
     fn failback_primary_quarantines_takeover_until_ttl_plus_grace_after_start() {
         let tmp = tempfile::tempdir().unwrap();
         let (state, account) = lease_relay(tmp.path());
-        let held = state.answer_supervisor_lease("owned-machine", &acquire_req(Some("ck1"), false), LEASE_T0);
+        let held = state.answer_supervisor_lease(
+            "owned-machine",
+            &acquire_req(Some("ck1"), false),
+            LEASE_T0,
+        );
         assert_eq!(held.fence, Some(1));
         let expires_at = LEASE_T0 + lease::TTL_SECS;
 
         // Primary down: the standby never extends the lease.
         set_standby(&account, true);
-        let on_standby = state.answer_supervisor_lease("owned-machine", &renew_req(1), LEASE_T0 + lease::RENEW_SECS);
+        let on_standby = state.answer_supervisor_lease(
+            "owned-machine",
+            &renew_req(1),
+            LEASE_T0 + lease::RENEW_SECS,
+        );
         assert_eq!(on_standby.outcome, SupervisorLeaseOutcome::Unavailable);
-        assert_eq!(lease_row(&account, LEASE_USER).map(|row| row.expires_at), Some(expires_at));
+        assert_eq!(
+            lease_row(&account, LEASE_USER).map(|row| row.expires_at),
+            Some(expires_at)
+        );
 
         // The primary comes back right after the replicated expiry.
         set_standby(&account, false);
         let started_at = expires_at + 10;
         restart_relay_at(&state, started_at);
         let quarantine_end = lease_quarantine_end(started_at);
-        assert_eq!(quarantine_end, started_at + lease::TTL_SECS + lease::GRACE_SECS);
+        assert_eq!(
+            quarantine_end,
+            started_at + lease::TTL_SECS + lease::GRACE_SECS
+        );
 
         // Past expiry + grace by the row, but inside the quarantine: held, even with force.
         let probe_at = expires_at + lease::GRACE_SECS;
         for force in [false, true] {
-            let refused = state.answer_supervisor_lease("second-machine", &acquire_req(Some("ck1"), force), probe_at);
+            let refused = state.answer_supervisor_lease(
+                "second-machine",
+                &acquire_req(Some("ck1"), force),
+                probe_at,
+            );
             assert_eq!(refused.outcome, SupervisorLeaseOutcome::Refused);
             assert_eq!(refused.reason_code.as_deref(), Some("LEASE_HELD"));
             assert_eq!(refused.holder_machine_id.as_deref(), Some("owned-machine"));
@@ -15611,16 +16678,31 @@ mod tests {
         let query = state.answer_supervisor_lease("second-machine", &query_req(), probe_at);
         assert_eq!(query.outcome, SupervisorLeaseOutcome::Refused);
         assert_eq!(query.reason_code.as_deref(), Some("LEASE_HELD"));
-        let last_second = state.answer_supervisor_lease("second-machine", &acquire_req(Some("ck1"), false), quarantine_end - 1);
+        let last_second = state.answer_supervisor_lease(
+            "second-machine",
+            &acquire_req(Some("ck1"), false),
+            quarantine_end - 1,
+        );
         assert_eq!(last_second.reason_code.as_deref(), Some("LEASE_HELD"));
         let row = lease_row(&account, LEASE_USER).expect("row");
-        assert_eq!((row.holder_machine_id.as_str(), row.fence), ("owned-machine", 1));
+        assert_eq!(
+            (row.holder_machine_id.as_str(), row.fence),
+            ("owned-machine", 1)
+        );
 
         // The row's own holder is not quarantined.
         let own_query = state.answer_supervisor_lease("owned-machine", &query_req(), probe_at);
-        assert_eq!(own_query.outcome, SupervisorLeaseOutcome::Released, "expired by the row");
+        assert_eq!(
+            own_query.outcome,
+            SupervisorLeaseOutcome::Released,
+            "expired by the row"
+        );
 
-        let taken = state.answer_supervisor_lease("second-machine", &acquire_req(Some("ck1"), false), quarantine_end);
+        let taken = state.answer_supervisor_lease(
+            "second-machine",
+            &acquire_req(Some("ck1"), false),
+            quarantine_end,
+        );
         assert_eq!(taken.outcome, SupervisorLeaseOutcome::Granted);
         assert_eq!(taken.fence, Some(2));
         assert_eq!(taken.previous_expires_in_secs, Some(0));
@@ -15633,19 +16715,32 @@ mod tests {
     fn quarantine_remaining_is_reported_as_previous_expiry_on_a_takeover() {
         let tmp = tempfile::tempdir().unwrap();
         let (state, _account) = lease_relay(tmp.path());
-        let held = state.answer_supervisor_lease("owned-machine", &acquire_req(Some("ck1"), false), LEASE_T0);
-        let released = state.answer_supervisor_lease("owned-machine", &release_req(held.fence.unwrap(), None, None), LEASE_T0 + 1);
+        let held = state.answer_supervisor_lease(
+            "owned-machine",
+            &acquire_req(Some("ck1"), false),
+            LEASE_T0,
+        );
+        let released = state.answer_supervisor_lease(
+            "owned-machine",
+            &release_req(held.fence.unwrap(), None, None),
+            LEASE_T0 + 1,
+        );
         assert_eq!(released.outcome, SupervisorLeaseOutcome::Released);
 
         restart_relay_at(&state, LEASE_T0 + 2);
         let at = LEASE_T0 + 10;
-        let taken = state.answer_supervisor_lease("second-machine", &acquire_req(Some("ck1"), false), at);
+        let taken =
+            state.answer_supervisor_lease("second-machine", &acquire_req(Some("ck1"), false), at);
         assert_eq!(taken.outcome, SupervisorLeaseOutcome::Granted);
         assert_eq!(taken.fence, Some(2));
-        assert_eq!(taken.previous_expires_in_secs, Some(lease_quarantine_end(LEASE_T0 + 2) - at));
+        assert_eq!(
+            taken.previous_expires_in_secs,
+            Some(lease_quarantine_end(LEASE_T0 + 2) - at)
+        );
 
         // The holder itself re-acquiring its own row is not a takeover: no quarantine wait.
-        let own = state.answer_supervisor_lease("second-machine", &acquire_req(None, false), at + 1);
+        let own =
+            state.answer_supervisor_lease("second-machine", &acquire_req(None, false), at + 1);
         assert_eq!(own.outcome, SupervisorLeaseOutcome::Granted);
         assert_eq!(own.fence, Some(2));
         assert_eq!(own.previous_expires_in_secs, None);
@@ -15658,7 +16753,11 @@ mod tests {
     fn an_own_row_reacquire_waits_out_the_quarantine_and_only_the_row_outside_it() {
         let tmp = tempfile::tempdir().unwrap();
         let (state, account) = lease_relay(tmp.path());
-        let held = state.answer_supervisor_lease("owned-machine", &acquire_req(Some("ck1"), false), LEASE_T0);
+        let held = state.answer_supervisor_lease(
+            "owned-machine",
+            &acquire_req(Some("ck1"), false),
+            LEASE_T0,
+        );
         assert_eq!(held.fence, Some(1));
         // The promoted replica's epoch makes A's restored fence-1 row an older-epoch own row.
         assert_eq!(bump_supervisor_lease_epoch(&account.data_dir), Ok(1));
@@ -15666,23 +16765,35 @@ mod tests {
         let quarantine_end = lease_quarantine_end(LEASE_T0 + 5);
 
         let at = LEASE_T0 + 10;
-        let own = state.answer_supervisor_lease("owned-machine", &acquire_req(Some("ck1"), false), at);
+        let own =
+            state.answer_supervisor_lease("owned-machine", &acquire_req(Some("ck1"), false), at);
         assert_eq!(own.outcome, SupervisorLeaseOutcome::Granted);
         assert_eq!(own.fence, Some((1 << 32) | 1));
         let row_based = LEASE_T0 + lease::TTL_SECS + lease::GRACE_SECS - at;
-        let wait = own.previous_expires_in_secs.expect("an own-row re-acquire reports a wait");
-        assert!(wait >= quarantine_end - at, "{wait} < remaining quarantine {}", quarantine_end - at);
+        let wait = own
+            .previous_expires_in_secs
+            .expect("an own-row re-acquire reports a wait");
+        assert!(
+            wait >= quarantine_end - at,
+            "{wait} < remaining quarantine {}",
+            quarantine_end - at
+        );
         assert_eq!(wait, row_based.max(quarantine_end - at));
 
         // Outside the quarantine the own-row wait is row-based again.
         assert_eq!(bump_supervisor_lease_epoch(&account.data_dir), Ok(2));
         let later = quarantine_end + 1;
         let row = lease_row(&account, LEASE_USER).expect("row");
-        let again = state.answer_supervisor_lease("owned-machine", &acquire_req(Some("ck1"), false), later);
+        let again =
+            state.answer_supervisor_lease("owned-machine", &acquire_req(Some("ck1"), false), later);
         assert_eq!(again.outcome, SupervisorLeaseOutcome::Granted);
         assert_eq!(
             again.previous_expires_in_secs,
-            Some(row.expires_at.saturating_add(lease::GRACE_SECS).saturating_sub(later))
+            Some(
+                row.expires_at
+                    .saturating_add(lease::GRACE_SECS)
+                    .saturating_sub(later)
+            )
         );
     }
 
@@ -15701,7 +16812,12 @@ mod tests {
     #[test]
     fn a_relay_without_account_state_answers_lease_unsupported() {
         let state = test_state(vec![]);
-        for request in [acquire_req(None, false), renew_req(1), release_req(1, None, None), query_req()] {
+        for request in [
+            acquire_req(None, false),
+            renew_req(1),
+            release_req(1, None, None),
+            query_req(),
+        ] {
             let ack = state.answer_supervisor_lease("any-machine", &request, LEASE_T0);
             assert_eq!(ack.outcome, SupervisorLeaseOutcome::Unavailable);
             assert_eq!(ack.reason_code.as_deref(), Some(lease::LEASE_UNSUPPORTED));
@@ -15715,8 +16831,13 @@ mod tests {
     async fn control_socket_serves_lease_requests_bound_to_the_authenticated_machine() {
         let tmp = tempfile::tempdir().unwrap();
         let ident = identity(31, "owned-machine");
-        let account =
-            test_account_state(tmp.path(), LEASE_USER, "session-token", "owned-machine", "other-machine");
+        let account = test_account_state(
+            tmp.path(),
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
         add_second_machine(&account);
         account
             .mutate(|store| {
@@ -15735,7 +16856,10 @@ mod tests {
             .await
             .unwrap();
         let challenge: ControlChallenge = receive_json(&mut socket).await;
-        assert_eq!(challenge.capabilities, vec![SUPERVISOR_LEASE_CAPABILITY.to_string()]);
+        assert_eq!(
+            challenge.capabilities,
+            vec![SUPERVISOR_LEASE_CAPABILITY.to_string()]
+        );
         let auth = ControlAuth {
             enrollment_token: None,
             machine_id: ident.machine_id.clone(),
@@ -15784,8 +16908,13 @@ mod tests {
     async fn two_control_sessions_of_one_machine_both_get_acks_for_the_same_fence() {
         let tmp = tempfile::tempdir().unwrap();
         let ident = identity(32, "owned-machine");
-        let account =
-            test_account_state(tmp.path(), LEASE_USER, "session-token", "owned-machine", "other-machine");
+        let account = test_account_state(
+            tmp.path(),
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
         add_second_machine(&account);
         account
             .mutate(|store| {
@@ -15801,9 +16930,10 @@ mod tests {
         let (base, relay) = spawn_test_relay_with_account_state(state, Some(account.clone())).await;
 
         async fn connect(base: &str, ident: &crate::remote::auth::MachineIdentity) -> TestSocket {
-            let (mut socket, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/control"))
-                .await
-                .unwrap();
+            let (mut socket, _) =
+                tokio_tungstenite::connect_async(format!("{base}/tunnel/control"))
+                    .await
+                    .unwrap();
             let challenge: ControlChallenge = receive_json(&mut socket).await;
             let auth = ControlAuth {
                 enrollment_token: None,
@@ -15830,20 +16960,30 @@ mod tests {
 
         let mut predecessor = connect(&base, &ident).await;
         predecessor
-            .send(TMessage::Text(r#"{"type":"SupervisorLeaseAcquire","requestId":"a1","force":false}"#.into()))
+            .send(TMessage::Text(
+                r#"{"type":"SupervisorLeaseAcquire","requestId":"a1","force":false}"#.into(),
+            ))
             .await
             .unwrap();
         let granted: SupervisorLeaseAck = receive_json(&mut predecessor).await;
         assert_eq!(granted.outcome, SupervisorLeaseOutcome::Granted);
         let fence = granted.fence.expect("fence");
 
-        let renew = |id: &str| format!(r#"{{"type":"SupervisorLeaseRenew","requestId":"{id}","fence":{fence}}}"#);
+        let renew = |id: &str| {
+            format!(r#"{{"type":"SupervisorLeaseRenew","requestId":"{id}","fence":{fence}}}"#)
+        };
         // The predecessor renews up to its commit ...
-        predecessor.send(TMessage::Text(renew("p1").into())).await.unwrap();
+        predecessor
+            .send(TMessage::Text(renew("p1").into()))
+            .await
+            .unwrap();
         let by_predecessor: SupervisorLeaseAck = receive_json(&mut predecessor).await;
         // ... then the successor opens its own control session and renews the handed fence.
         let mut successor = connect(&base, &ident).await;
-        successor.send(TMessage::Text(renew("s1").into())).await.unwrap();
+        successor
+            .send(TMessage::Text(renew("s1").into()))
+            .await
+            .unwrap();
         let by_successor: SupervisorLeaseAck = receive_json(&mut successor).await;
         for (ack, id) in [(&by_predecessor, "p1"), (&by_successor, "s1")] {
             assert_eq!(ack.request_id, id);
@@ -15851,7 +16991,10 @@ mod tests {
             assert_eq!(ack.fence, Some(fence), "same fence on both sessions");
             assert_eq!(ack.holder_machine_id.as_deref(), Some("owned-machine"));
         }
-        assert_eq!(lease_row(&account, LEASE_USER).map(|row| row.fence), Some(fence));
+        assert_eq!(
+            lease_row(&account, LEASE_USER).map(|row| row.fence),
+            Some(fence)
+        );
         relay.abort();
     }
 }

@@ -79,7 +79,9 @@ pub fn snapshot_width_points(target_pixels: u32, backing_scale: f64) -> f64 {
 pub enum SnapshotFormat {
     #[default]
     Png,
-    Jpeg { quality: u8 },
+    Jpeg {
+        quality: u8,
+    },
 }
 
 /// Options controlling the snapshot capture.

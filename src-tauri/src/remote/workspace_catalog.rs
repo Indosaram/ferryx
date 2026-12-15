@@ -79,13 +79,27 @@ fn decode(bytes: &[u8]) -> Result<Catalog, String> {
         Some(1) => {
             let old: V1 = serde_json::from_value(value).map_err(|e| e.to_string())?;
             debug_assert_eq!(old.version, 1);
-            let ownership = old.workspaces.keys().map(|id| (id.clone(), Ownership {
-                legacy: true, ..Ownership::default()
-            })).collect();
+            let ownership = old
+                .workspaces
+                .keys()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        Ownership {
+                            legacy: true,
+                            ..Ownership::default()
+                        },
+                    )
+                })
+                .collect();
             Ok(Catalog {
-                version: 2, revision: old.revision, workspaces: old.workspaces,
+                version: 2,
+                revision: old.revision,
+                workspaces: old.workspaces,
                 worktree_observations: old.worktree_observations,
-                transaction: old.transaction, desktop_local_projects: None, ownership,
+                transaction: old.transaction,
+                desktop_local_projects: None,
+                ownership,
             })
         }
         Some(2) => serde_json::from_value(value).map_err(|e| e.to_string()),
@@ -99,28 +113,29 @@ pub(crate) fn load(path: &Path) -> Result<Catalog, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Catalog::default()),
         Err(e) => return Err(e.to_string()),
     };
-    let parsed = decode(&bytes)
-        .and_then(|catalog| {
-            for (id, row) in &catalog.workspaces {
-                crate::worktree::WorkspaceRegistry::validate_workspace_id(id)
+    let parsed = decode(&bytes).and_then(|catalog| {
+        for (id, row) in &catalog.workspaces {
+            crate::worktree::WorkspaceRegistry::validate_workspace_id(id)
+                .map_err(|e| e.to_string())?;
+            if !row.repo_root.is_absolute() || row.repo_root.parent().is_none() {
+                return Err("Invalid catalog root".into());
+            }
+        }
+        if let Some(projects) = &catalog.desktop_local_projects {
+            let mut ids = std::collections::BTreeSet::new();
+            for project in projects {
+                crate::worktree::WorkspaceRegistry::validate_workspace_id(&project.workspace_id)
                     .map_err(|e| e.to_string())?;
-                if !row.repo_root.is_absolute() || row.repo_root.parent().is_none() {
-                    return Err("Invalid catalog root".into());
+                if !ids.insert(&project.workspace_id)
+                    || !project.repo_root.is_absolute()
+                    || project.repo_root.parent().is_none()
+                {
+                    return Err("Invalid desktop membership".into());
                 }
             }
-            if let Some(projects) = &catalog.desktop_local_projects {
-                let mut ids = std::collections::BTreeSet::new();
-                for project in projects {
-                    crate::worktree::WorkspaceRegistry::validate_workspace_id(&project.workspace_id)
-                        .map_err(|e| e.to_string())?;
-                    if !ids.insert(&project.workspace_id) || !project.repo_root.is_absolute()
-                        || project.repo_root.parent().is_none() {
-                        return Err("Invalid desktop membership".into());
-                    }
-                }
-            }
-            Ok(catalog)
-        });
+        }
+        Ok(catalog)
+    });
     if parsed.is_err() {
         // Preserve the original as a persistent fail-closed marker, and keep a
         // diagnostic copy. A restart must not turn quarantine into an empty store.

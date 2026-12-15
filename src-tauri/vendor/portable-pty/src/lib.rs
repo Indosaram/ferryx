@@ -44,10 +44,10 @@ use libc;
 #[cfg(feature = "serde_support")]
 use serde_derive::*;
 use std::io::Result as IoResult;
-use std::sync::Arc;
-use std::time::Duration;
 #[cfg(windows)]
 use std::os::windows::prelude::{AsRawHandle, RawHandle};
+use std::sync::Arc;
+use std::time::Duration;
 
 pub mod cmdbuilder;
 pub use cmdbuilder::CommandBuilder;

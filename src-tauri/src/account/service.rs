@@ -22,9 +22,9 @@ use super::store::{
 };
 use crate::remote::account_grants::{submission_signing_input, GrantSubmission};
 use crate::remote::account_protocol::{
-    AccountEnrollChallenge, AccountEnrollRequest, AccountEnrollResponse, AccountGrantOffer,
-    AccountGrantOfferEnvelope, AccountGrantRequest, AccountGrantResponse, AccountGrantScope,
-    grant_requester_nonce,
+    grant_requester_nonce, AccountEnrollChallenge, AccountEnrollRequest, AccountEnrollResponse,
+    AccountGrantOffer, AccountGrantOfferEnvelope, AccountGrantRequest, AccountGrantResponse,
+    AccountGrantScope,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::{Signer, SigningKey};
@@ -439,8 +439,12 @@ pub async fn get_me(
 ) -> Result<Json<AccountIdentityResponse>, ApiError> {
     run_account_blocking(move || {
         let user = authenticate_user(&state, &headers)?;
-        Ok(AccountIdentityResponse { account_id: user.user_id })
-    }).await.map(Json)
+        Ok(AccountIdentityResponse {
+            account_id: user.user_id,
+        })
+    })
+    .await
+    .map(Json)
 }
 
 #[derive(Debug, Serialize)]
@@ -801,14 +805,20 @@ pub async fn device_poll(
             let code = enrollment_code.clone();
             let email = record.email.clone();
             store.device_auths.remove(&code_hash);
-            let session_token = store.user_by_email(&email).map(|user| user.user_id.clone()).map(|user_id| {
-                let bearer_token = random_token();
-                store.sessions.insert(
-                    token_hash(&bearer_token),
-                    SessionRecord { user_id, expires_at: now + SESSION_TTL.as_secs() },
-                );
-                bearer_token
-            });
+            let session_token = store
+                .user_by_email(&email)
+                .map(|user| user.user_id.clone())
+                .map(|user_id| {
+                    let bearer_token = random_token();
+                    store.sessions.insert(
+                        token_hash(&bearer_token),
+                        SessionRecord {
+                            user_id,
+                            expires_at: now + SESSION_TTL.as_secs(),
+                        },
+                    );
+                    bearer_token
+                });
             Ok(Json(DevicePollResponse {
                 status: "approved".into(),
                 enrollment_code: Some(code),
@@ -838,9 +848,11 @@ pub async fn device_approve_page(
         .is_some_and(|value| value.contains("text/html"));
     match device_approve_get(State(state), query).await {
         Ok(page) => axum::response::Html(page).into_response(),
-        Err(error) if wants_html => {
-            (error.status, axum::response::Html(approval_error_page(&error))).into_response()
-        }
+        Err(error) if wants_html => (
+            error.status,
+            axum::response::Html(approval_error_page(&error)),
+        )
+            .into_response(),
         Err(error) => error.into_response(),
     }
 }
@@ -1291,21 +1303,43 @@ fn account_reader_in_store(
     // No credential at all keeps the existing UNAUTHORIZED answer every client already handles;
     // MACHINE_AUTH_REQUIRED is reserved for a machine signature that was sent and failed.
     let Some(id) = header_str(headers, pr::PEER_AUTH_MACHINE_HEADER) else {
-        return Err(ApiError::unauthorized("UNAUTHORIZED", "missing bearer token"));
+        return Err(ApiError::unauthorized(
+            "UNAUTHORIZED",
+            "missing bearer token",
+        ));
     };
-    let refused = || ApiError::unauthorized("MACHINE_AUTH_REQUIRED", "valid enrolled machine signature required");
+    let refused = || {
+        ApiError::unauthorized(
+            "MACHINE_AUTH_REQUIRED",
+            "valid enrolled machine signature required",
+        )
+    };
     let timestamp = header_str(headers, pr::PEER_AUTH_TS_HEADER)
-        .and_then(|value| value.parse::<u64>().ok()).ok_or_else(refused)?;
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(refused)?;
     let signature = header_str(headers, pr::PEER_AUTH_SIG_HEADER).ok_or_else(refused)?;
     if timestamp.abs_diff(now) > PEER_RECORD_CLOCK_SKEW_SECS {
         return Err(refused());
     }
-    let machine = store.machines.values().find(|machine| machine.machine_id == id).ok_or_else(refused)?;
+    let machine = store
+        .machines
+        .values()
+        .find(|machine| machine.machine_id == id)
+        .ok_or_else(refused)?;
     let nonce = format!("ferryx-account-machine-v1:{id}:{method}:{path}");
-    if !crate::remote::auth::verify_machine_signature(&machine.public_key, &nonce, timestamp, signature) {
+    if !crate::remote::auth::verify_machine_signature(
+        &machine.public_key,
+        &nonce,
+        timestamp,
+        signature,
+    ) {
         return Err(refused());
     }
-    store.users.get(&machine.owner_user_id).cloned().ok_or_else(refused)
+    store
+        .users
+        .get(&machine.owner_user_id)
+        .cloned()
+        .ok_or_else(refused)
 }
 
 pub(crate) fn authenticate_account_reader(
@@ -1329,7 +1363,8 @@ fn manageable_owner_ids(store: &AccountStore, user_id: &str) -> std::collections
         .filter(|member| {
             matches!(
                 member.role.as_str(),
-                crate::account::billing::routes::ROLE_OWNER | crate::account::billing::routes::ROLE_ADMIN
+                crate::account::billing::routes::ROLE_OWNER
+                    | crate::account::billing::routes::ROLE_ADMIN
             )
         })
         .map(|member| member.org_id.clone())
@@ -1362,9 +1397,17 @@ pub async fn revoke_machine(
             let machine = store
                 .machines
                 .get(&record_id)
-                .filter(|machine| manageable_owner_ids(store, &user.user_id).contains(&machine.owner_user_id))
+                .filter(|machine| {
+                    manageable_owner_ids(store, &user.user_id).contains(&machine.owner_user_id)
+                })
                 .cloned()
-                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "MACHINE_NOT_FOUND", "no such machine on this account"))?;
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "MACHINE_NOT_FOUND",
+                        "no such machine on this account",
+                    )
+                })?;
             // Removing the enrollment frees its slot and drops its grants. Its direct-path lease is
             // not revocable from here (leases are verified offline), so the host drops it on its
             // next renewal, which the account answers with 404 for a machine it no longer has.
@@ -1545,8 +1588,15 @@ fn requester_machine_id(
     let Some(proof) = request.requester_machine.as_ref() else {
         return Ok(None);
     };
-    let refused = || ApiError::unauthorized("GRANT_REQUESTER_INVALID", "the requesting machine could not be verified");
-    if proof.machine_id != request.installation_id || proof.timestamp.abs_diff(now) > PEER_RECORD_CLOCK_SKEW_SECS {
+    let refused = || {
+        ApiError::unauthorized(
+            "GRANT_REQUESTER_INVALID",
+            "the requesting machine could not be verified",
+        )
+    };
+    if proof.machine_id != request.installation_id
+        || proof.timestamp.abs_diff(now) > PEER_RECORD_CLOCK_SKEW_SECS
+    {
         return Err(refused());
     }
     let requester = store
@@ -1554,8 +1604,17 @@ fn requester_machine_id(
         .values()
         .find(|machine| machine.machine_id == proof.machine_id && machine.owner_user_id == user_id)
         .ok_or_else(refused)?;
-    let nonce = grant_requester_nonce(&requester.machine_id, target_machine_record_id, &request.attach_public_key);
-    if !crate::remote::auth::verify_machine_signature(&requester.public_key, &nonce, proof.timestamp, &proof.signature) {
+    let nonce = grant_requester_nonce(
+        &requester.machine_id,
+        target_machine_record_id,
+        &request.attach_public_key,
+    );
+    if !crate::remote::auth::verify_machine_signature(
+        &requester.public_key,
+        &nonce,
+        proof.timestamp,
+        &proof.signature,
+    ) {
         return Err(refused());
     }
     Ok(Some(requester.machine_id.clone()))
@@ -1573,7 +1632,8 @@ pub async fn get_peer_record(
     headers: HeaderMap,
 ) -> Result<Json<PeerRecordResponse>, ApiError> {
     use crate::account::peer_record as pr;
-    let unauthorized = || ApiError::unauthorized("MACHINE_AUTH_REQUIRED", "machine signature required");
+    let unauthorized =
+        || ApiError::unauthorized("MACHINE_AUTH_REQUIRED", "machine signature required");
     let caller_id = header_str(&headers, pr::PEER_AUTH_MACHINE_HEADER).ok_or_else(unauthorized)?;
     let ts: u64 = header_str(&headers, pr::PEER_AUTH_TS_HEADER)
         .and_then(|value| value.parse().ok())
@@ -1590,7 +1650,11 @@ pub async fn get_peer_record(
     let read_state = Arc::clone(&state);
     let (caller, caller_owner, target) = crate::ipc::run_blocking(move || {
         Ok(read_state.read(|store| {
-            let caller = store.machines.values().find(|m| m.machine_id == caller_id).cloned();
+            let caller = store
+                .machines
+                .values()
+                .find(|m| m.machine_id == caller_id)
+                .cloned();
             let caller_owner = caller
                 .as_ref()
                 .map(|m| owner_key_for_user(store, &m.owner_user_id));
@@ -1609,7 +1673,11 @@ pub async fn get_peer_record(
         return Err(unauthorized());
     };
     let Some((target, target_owner)) = target else {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "NOT_FOUND", "no such machine"));
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "no such machine",
+        ));
     };
     let nonce = pr::peer_record_auth_nonce(&caller.machine_id, &target.machine_id);
     if !crate::remote::auth::verify_machine_signature(&caller.public_key, &nonce, ts, &sig) {
@@ -1941,129 +2009,137 @@ pub async fn issue_grant(
                 let user = require_user(&state_clone, &headers_clone)?;
 
                 let decision = state_clone.mutate(|store| {
-                let machine = store
-                    .machines
-                    .get(&machine_record_id_clone)
-                    .cloned()
-                    .ok_or_else(|| {
-                        ApiError::new(
+                    let machine = store
+                        .machines
+                        .get(&machine_record_id_clone)
+                        .cloned()
+                        .ok_or_else(|| {
+                            ApiError::new(
+                                StatusCode::NOT_FOUND,
+                                "MACHINE_NOT_FOUND",
+                                "no such machine",
+                            )
+                        })?;
+                    if machine.owner_user_id != user.user_id {
+                        return Err(ApiError::new(
                             StatusCode::NOT_FOUND,
                             "MACHINE_NOT_FOUND",
-                            "no such machine",
-                        )
-                    })?;
-                if machine.owner_user_id != user.user_id {
-                    return Err(ApiError::new(
-                        StatusCode::NOT_FOUND,
-                        "MACHINE_NOT_FOUND",
-                        "no such machine on this account",
-                    ));
-                }
-                if machine.enrollment_epoch.to_string() != request_clone.enrollment_epoch {
-                    return Err(ApiError::new(
-                        StatusCode::CONFLICT,
-                        "ACCOUNT_ENROLLMENT_EPOCH_MISMATCH",
-                        "machine re-enrolled since this view was fetched",
-                    ));
-                }
-
-                if state_clone.deployment_mode.is_billing_enabled() {
-                    let entitlement = crate::account::billing::routes::entitlement_for_user_in_store(
-                        store,
-                        &user.user_id,
-                        billing_now,
-                    );
-                    if !entitlement.remote_allowed {
-                        let owner_key = owner_key_for_user(store, &user.user_id);
-                        let stopped_at = store
-                            .billing_states
-                            .get(&owner_key)
-                            .and_then(|b| b.stopped_at)
-                            .or(Some(billing_now));
-                        let refusal = ApiError::new(
-                            StatusCode::PAYMENT_REQUIRED,
-                            "REMOTE_SUSPENDED",
-                            "remote access is suspended for this account",
-                        )
-                        .with_details(serde_json::json!({
-                            "plan": plan_key_str(entitlement.effective_plan),
-                            "status": entitlement_status_str(entitlement.status),
-                            "graceEndsAt": entitlement.grace_ends_at,
-                            "stoppedAt": stopped_at,
-                        }));
-                        // Return Ok(Err(refusal)) so the updated billing state is committed to SQLite,
-                        // while the grant is not issued.
-                        return Ok(Err(refusal));
+                            "no such machine on this account",
+                        ));
                     }
-                }
+                    if machine.enrollment_epoch.to_string() != request_clone.enrollment_epoch {
+                        return Err(ApiError::new(
+                            StatusCode::CONFLICT,
+                            "ACCOUNT_ENROLLMENT_EPOCH_MISMATCH",
+                            "machine re-enrolled since this view was fetched",
+                        ));
+                    }
 
-                let pairing_token = random_token();
-                let grant = GrantRecord {
-                    grant_id: uuid::Uuid::new_v4().to_string(),
-                    machine_record_id: machine.machine_record_id.clone(),
-                    owner_user_id: machine.owner_user_id.clone(),
-                    pairing_token_hash: token_hash(&pairing_token),
-                    grant_scope: scope_name(request_clone.grant_scope),
-                    device_attach_public_key: request_clone.attach_public_key.clone(),
-                    installation_id: request_clone.installation_id.clone(),
-                    issued_at: now,
-                    expires_at: now + GRANT_TTL.as_secs(),
-                };
-                store.grants.insert(grant.grant_id.clone(), grant.clone());
-                let offer = AccountGrantOffer {
-                    grant_id: grant.grant_id.clone(),
-                    machine_id: machine.machine_id.clone(),
-                    enrollment_epoch: machine.enrollment_epoch.to_string(),
-                    pairing_token: pairing_token.clone(),
-                    device_label: request_clone.device_label.clone(),
-                    installation_id: request_clone.installation_id.clone(),
-                    grant_scope: request_clone.grant_scope,
-                    expires_at: grant.expires_at,
-                    device_attach_public_key: request_clone.attach_public_key.clone(),
-                    account_machine_id: requester_machine_id(
-                        store,
-                        &user.user_id,
-                        &machine.machine_record_id,
-                        &request_clone,
-                        now,
-                    )?,
-                };
-                Ok(Ok((grant, pairing_token, machine, offer)))
-            })?;
+                    if state_clone.deployment_mode.is_billing_enabled() {
+                        let entitlement =
+                            crate::account::billing::routes::entitlement_for_user_in_store(
+                                store,
+                                &user.user_id,
+                                billing_now,
+                            );
+                        if !entitlement.remote_allowed {
+                            let owner_key = owner_key_for_user(store, &user.user_id);
+                            let stopped_at = store
+                                .billing_states
+                                .get(&owner_key)
+                                .and_then(|b| b.stopped_at)
+                                .or(Some(billing_now));
+                            let refusal = ApiError::new(
+                                StatusCode::PAYMENT_REQUIRED,
+                                "REMOTE_SUSPENDED",
+                                "remote access is suspended for this account",
+                            )
+                            .with_details(serde_json::json!({
+                                "plan": plan_key_str(entitlement.effective_plan),
+                                "status": entitlement_status_str(entitlement.status),
+                                "graceEndsAt": entitlement.grace_ends_at,
+                                "stoppedAt": stopped_at,
+                            }));
+                            // Return Ok(Err(refusal)) so the updated billing state is committed to SQLite,
+                            // while the grant is not issued.
+                            return Ok(Err(refusal));
+                        }
+                    }
 
-            let (grant, pairing_token, machine, offer) = decision?;
-
-            let sealed_offer = serde_json::to_vec(&offer)
-                .map_err(|error| ApiError::internal(error.to_string()))
-                .and_then(|plaintext| {
-                    crate::remote::sealed_offer::seal_offer(
-                        &machine.attach_public_key,
-                        &machine.machine_id,
-                        &offer.enrollment_epoch,
-                        &plaintext,
-                    )
-                    .map_err(|error| ApiError::internal(error.to_string()))
-                })
-                .map(|sealed| AccountGrantOfferEnvelope {
-                    machine_id: machine.machine_id.clone(),
-                    enrollment_epoch: offer.enrollment_epoch.clone(),
-                    sealed: STANDARD.encode(sealed),
+                    let pairing_token = random_token();
+                    let grant = GrantRecord {
+                        grant_id: uuid::Uuid::new_v4().to_string(),
+                        machine_record_id: machine.machine_record_id.clone(),
+                        owner_user_id: machine.owner_user_id.clone(),
+                        pairing_token_hash: token_hash(&pairing_token),
+                        grant_scope: scope_name(request_clone.grant_scope),
+                        device_attach_public_key: request_clone.attach_public_key.clone(),
+                        installation_id: request_clone.installation_id.clone(),
+                        issued_at: now,
+                        expires_at: now + GRANT_TTL.as_secs(),
+                    };
+                    store.grants.insert(grant.grant_id.clone(), grant.clone());
+                    let offer = AccountGrantOffer {
+                        grant_id: grant.grant_id.clone(),
+                        machine_id: machine.machine_id.clone(),
+                        enrollment_epoch: machine.enrollment_epoch.to_string(),
+                        pairing_token: pairing_token.clone(),
+                        device_label: request_clone.device_label.clone(),
+                        installation_id: request_clone.installation_id.clone(),
+                        grant_scope: request_clone.grant_scope,
+                        expires_at: grant.expires_at,
+                        device_attach_public_key: request_clone.attach_public_key.clone(),
+                        account_machine_id: requester_machine_id(
+                            store,
+                            &user.user_id,
+                            &machine.machine_record_id,
+                            &request_clone,
+                            now,
+                        )?,
+                    };
+                    Ok(Ok((grant, pairing_token, machine, offer)))
                 })?;
 
-            let signing_key = state_clone
-                .signing_key()
-                .map_err(|error| ApiError::internal(format!("signing key unavailable: {error}")))?;
-            let mut submission = GrantSubmission {
-                machine_id: machine.machine_id.clone(),
-                enrollment_epoch: offer.enrollment_epoch.clone(),
-                envelope: sealed_offer.clone(),
-                signature: String::new(),
-            };
-            let signing_input = submission_signing_input(&submission);
-            let signature = signing_key.sign(&signing_input);
-            submission.signature = STANDARD.encode(signature.to_bytes());
+                let (grant, pairing_token, machine, offer) = decision?;
 
-            Ok((grant, pairing_token, machine, offer, sealed_offer, submission))
+                let sealed_offer = serde_json::to_vec(&offer)
+                    .map_err(|error| ApiError::internal(error.to_string()))
+                    .and_then(|plaintext| {
+                        crate::remote::sealed_offer::seal_offer(
+                            &machine.attach_public_key,
+                            &machine.machine_id,
+                            &offer.enrollment_epoch,
+                            &plaintext,
+                        )
+                        .map_err(|error| ApiError::internal(error.to_string()))
+                    })
+                    .map(|sealed| AccountGrantOfferEnvelope {
+                        machine_id: machine.machine_id.clone(),
+                        enrollment_epoch: offer.enrollment_epoch.clone(),
+                        sealed: STANDARD.encode(sealed),
+                    })?;
+
+                let signing_key = state_clone.signing_key().map_err(|error| {
+                    ApiError::internal(format!("signing key unavailable: {error}"))
+                })?;
+                let mut submission = GrantSubmission {
+                    machine_id: machine.machine_id.clone(),
+                    enrollment_epoch: offer.enrollment_epoch.clone(),
+                    envelope: sealed_offer.clone(),
+                    signature: String::new(),
+                };
+                let signing_input = submission_signing_input(&submission);
+                let signature = signing_key.sign(&signing_input);
+                submission.signature = STANDARD.encode(signature.to_bytes());
+
+                Ok((
+                    grant,
+                    pairing_token,
+                    machine,
+                    offer,
+                    sealed_offer,
+                    submission,
+                ))
             })())
         })
         .await
@@ -2226,7 +2302,9 @@ pub fn router(state: Arc<AccountState>) -> Router {
                 // Continuity validates each field up to 4096 bytes, which four fields can exceed,
                 // so it raises the body limit above the router-wide one rather than answering
                 // `413` where the handler types `400 INVALID_CONTINUITY`.
-                .layer(DefaultBodyLimit::max(super::continuity::MAX_BODY_BYTES.max(limit))),
+                .layer(DefaultBodyLimit::max(
+                    super::continuity::MAX_BODY_BYTES.max(limit),
+                )),
         )
         .route("/api/account/v1/login/consume", post(login_consume))
         .route("/api/account/v1/device/request", post(device_request))
@@ -2242,10 +2320,14 @@ pub fn router(state: Arc<AccountState>) -> Router {
             post(create_enrollment_code),
         )
         .route("/api/account/v1/machines", get(list_machines))
-        .route("/api/account/v1/machines/{machine_record_id}/revoke", post(revoke_machine))
+        .route(
+            "/api/account/v1/machines/{machine_record_id}/revoke",
+            post(revoke_machine),
+        )
         .route(
             "/api/account/v1/install-keys",
-            post(super::install_keys::issue_install_key).get(super::install_keys::list_install_keys),
+            post(super::install_keys::issue_install_key)
+                .get(super::install_keys::list_install_keys),
         )
         .route(
             "/api/account/v1/install-keys/{key_id}/revoke",
@@ -2330,10 +2412,9 @@ pub async fn serve(
     // The grace, suspension and recovery notices are clock-driven and must fire while the
     // entitlement state stays unchanged, so commercial deployments run one background notice
     // sweeper. Self-host never enables billing and must not start it.
-    let sweeper = state
-        .deployment_mode
-        .is_billing_enabled()
-        .then(|| crate::account::billing::notices::spawn_billing_notice_sweeper(Arc::clone(&state)));
+    let sweeper = state.deployment_mode.is_billing_enabled().then(|| {
+        crate::account::billing::notices::spawn_billing_notice_sweeper(Arc::clone(&state))
+    });
     let served = axum::serve(listener, router(state))
         .await
         .map_err(|error| format!("account server failed: {error}"));
@@ -2465,7 +2546,9 @@ mod tests {
             .0;
         assert_eq!(approved.status, "approved");
         assert!(approved.enrollment_code.is_some());
-        let session = approved.session_token.expect("an approved poll carries an account session");
+        let session = approved
+            .session_token
+            .expect("an approved poll carries an account session");
         let user = state
             .read(|store| Ok(store.user_for_session(&session, now_secs()).cloned()))
             .unwrap()
@@ -3322,8 +3405,14 @@ mod tests {
         });
 
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
-        let state = Arc::new(AccountState::new(tmp.path(), "https://account.test", mailer));
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
+        let state = Arc::new(AccountState::new(
+            tmp.path(),
+            "https://account.test",
+            mailer,
+        ));
         let (session_token, machine) = setup_test_user_and_machine(&state, &relay_origin);
         let req_body = serde_json::to_vec(&AccountGrantRequest {
             machine_record_id: machine.machine_record_id.clone(),
@@ -3808,7 +3897,10 @@ mod tests {
         method: &str,
         path: &str,
     ) -> String {
-        format!("ferryx-account-machine-v1:{}:{method}:{path}", identity.machine_id)
+        format!(
+            "ferryx-account-machine-v1:{}:{method}:{path}",
+            identity.machine_id
+        )
     }
 
     fn seed_user_with_session(state: &AccountState, user_id: &str) -> String {
@@ -3896,7 +3988,9 @@ mod tests {
     async fn owner_session_revoke_removes_the_machine_its_grants_and_frees_the_slot() {
         use crate::account::billing::entitlement::FREE_HOSTS;
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
         let state = Arc::new(
             AccountState::new(tmp.path(), "https://relay.test", mailer)
                 .with_deployment_mode(DeploymentMode::Commercial),
@@ -3919,7 +4013,11 @@ mod tests {
             FREE_HOSTS,
             "fixture must start at the plan limit"
         );
-        assert_eq!(used_before.grants.len(), 1, "the doomed machine holds one grant");
+        assert_eq!(
+            used_before.grants.len(),
+            1,
+            "the doomed machine holds one grant"
+        );
 
         let status = revoke_machine(
             State(state.clone()),
@@ -3931,9 +4029,15 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
 
         let store = state.load().expect("reload after revoke");
-        assert!(!store.machines.contains_key("rec-doomed"), "the machine row must be gone");
         assert!(
-            store.grants.values().all(|grant| grant.machine_record_id != "rec-doomed"),
+            !store.machines.contains_key("rec-doomed"),
+            "the machine row must be gone"
+        );
+        assert!(
+            store
+                .grants
+                .values()
+                .all(|grant| grant.machine_record_id != "rec-doomed"),
             "every grant of the revoked machine must be gone"
         );
         assert_eq!(store.grants.len(), 0, "the seeded grant was the only one");
@@ -3947,7 +4051,9 @@ mod tests {
     #[tokio::test]
     async fn other_owner_session_revoke_is_forbidden_and_keeps_the_machine() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
         let owner = "revoke-victim";
         let owner_token = seed_user_with_session(&state, owner);
@@ -3968,7 +4074,10 @@ mod tests {
         assert_eq!(error.code, "MACHINE_NOT_FOUND");
 
         let store = state.load().expect("reload after refused revoke");
-        assert!(store.machines.contains_key("rec-victim"), "the machine must survive");
+        assert!(
+            store.machines.contains_key("rec-victim"),
+            "the machine must survive"
+        );
         assert_eq!(store.grants.len(), 1, "the machine's grants must survive");
         // And a 404 stays a 404 for the owner, not a silent success.
         let missing = revoke_machine(
@@ -3979,13 +4088,18 @@ mod tests {
         .await
         .expect_err("an unknown record id must 404");
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
-        assert_eq!(missing.code, error.code, "missing and foreign records answer alike");
+        assert_eq!(
+            missing.code, error.code,
+            "missing and foreign records answer alike"
+        );
     }
 
     #[tokio::test]
     async fn a_team_admin_lists_and_revokes_a_member_machine_but_a_member_cannot() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
         let admin = "team-admin";
         let member = "team-member";
@@ -4021,14 +4135,30 @@ mod tests {
             })
             .unwrap();
 
-        let listed = list_machines(State(state.clone()), bearer_headers(&admin_token)).await.expect("admin list");
-        let mut ids: Vec<&str> = listed.0.iter().map(|m| m.machine_record_id.as_str()).collect();
+        let listed = list_machines(State(state.clone()), bearer_headers(&admin_token))
+            .await
+            .expect("admin list");
+        let mut ids: Vec<&str> = listed
+            .0
+            .iter()
+            .map(|m| m.machine_record_id.as_str())
+            .collect();
         ids.sort_unstable();
-        assert_eq!(ids, vec!["rec-admin", "rec-member"], "an admin sees every slot of the team pool");
-
-        let listed = list_machines(State(state.clone()), bearer_headers(&member_token)).await.expect("member list");
         assert_eq!(
-            listed.0.iter().map(|m| m.machine_record_id.as_str()).collect::<Vec<_>>(),
+            ids,
+            vec!["rec-admin", "rec-member"],
+            "an admin sees every slot of the team pool"
+        );
+
+        let listed = list_machines(State(state.clone()), bearer_headers(&member_token))
+            .await
+            .expect("member list");
+        assert_eq!(
+            listed
+                .0
+                .iter()
+                .map(|m| m.machine_record_id.as_str())
+                .collect::<Vec<_>>(),
             vec!["rec-member"],
             "a plain member sees only its own machines"
         );
@@ -4055,7 +4185,9 @@ mod tests {
     #[tokio::test]
     async fn revoking_the_supervisor_lease_holder_releases_its_lease() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
         let user_id = "lease-owner";
         let token = seed_user_with_session(&state, user_id);
@@ -4090,16 +4222,27 @@ mod tests {
         )
         .await
         .expect("revoke the holder");
-        let lease = state.load().unwrap().supervisor_leases.get(user_id).cloned().expect("lease row kept");
+        let lease = state
+            .load()
+            .unwrap()
+            .supervisor_leases
+            .get(user_id)
+            .cloned()
+            .expect("lease row kept");
         assert!(lease.released, "the revoked holder's lease is released");
-        assert!(lease.expires_at < far, "and no longer blocks a sibling until its old expiry");
+        assert!(
+            lease.expires_at < far,
+            "and no longer blocks a sibling until its old expiry"
+        );
         assert_eq!(lease.fence, 7, "the fence never moves backwards");
     }
 
     #[tokio::test]
     async fn enrolled_machine_signature_revokes_a_sibling_and_refuses_any_other_binding() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
         let user_id = "machine-auth-owner";
         seed_user_with_session(&state, user_id);
@@ -4113,9 +4256,17 @@ mod tests {
 
         // A signature bound to a different path, a different method, or a stale clock is refused.
         for (label, nonce, timestamp) in [
-            ("other path", machine_nonce(&caller, "POST", &revoke_path("rec-caller")), now),
+            (
+                "other path",
+                machine_nonce(&caller, "POST", &revoke_path("rec-caller")),
+                now,
+            ),
             ("other method", machine_nonce(&caller, "DELETE", &path), now),
-            ("stale", machine_nonce(&caller, "POST", &path), now - PEER_RECORD_CLOCK_SKEW_SECS - 1),
+            (
+                "stale",
+                machine_nonce(&caller, "POST", &path),
+                now - PEER_RECORD_CLOCK_SKEW_SECS - 1,
+            ),
         ] {
             let error = revoke_machine(
                 State(state.clone()),
@@ -4160,14 +4311,22 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         let store = state.load().unwrap();
         assert!(!store.machines.contains_key("rec-sibling"));
-        assert!(store.machines.contains_key("rec-caller"), "the caller keeps its own enrollment");
-        assert!(store.grants.values().all(|grant| grant.machine_record_id != "rec-sibling"));
+        assert!(
+            store.machines.contains_key("rec-caller"),
+            "the caller keeps its own enrollment"
+        );
+        assert!(store
+            .grants
+            .values()
+            .all(|grant| grant.machine_record_id != "rec-sibling"));
     }
 
     #[tokio::test]
     async fn list_machines_accepts_machine_signature_auth() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
         let user_id = "list-maker-owner";
         let other = "list-maker-stranger";
@@ -4220,7 +4379,9 @@ mod tests {
     async fn reenroll_with_a_new_machine_id_at_the_limit_reuses_the_record() {
         use crate::account::billing::entitlement::FREE_HOSTS;
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
         let state = Arc::new(
             AccountState::new(tmp.path(), "https://relay.test", mailer)
                 .with_deployment_mode(DeploymentMode::Commercial),
@@ -4257,9 +4418,12 @@ mod tests {
 
         let first = test_identity("rekey-machine-old");
         let req1 = test_enroll_request(&state, &first, code1);
-        let resp1 = enroll(State(state.clone()), Bytes::from(serde_json::to_vec(&req1).unwrap()))
-            .await
-            .expect("the last Free slot must enroll");
+        let resp1 = enroll(
+            State(state.clone()),
+            Bytes::from(serde_json::to_vec(&req1).unwrap()),
+        )
+        .await
+        .expect("the last Free slot must enroll");
         assert_eq!(resp1.0.enrollment_epoch, "1");
         let used = state.load().expect("load after first enroll");
         assert_eq!(
@@ -4273,9 +4437,12 @@ mod tests {
         let mut rekeyed = first.clone();
         rekeyed.machine_id = "rekey-machine-new".into();
         let req2 = test_enroll_request(&state, &rekeyed, code2);
-        let resp2 = enroll(State(state.clone()), Bytes::from(serde_json::to_vec(&req2).unwrap()))
-            .await
-            .expect("re-enrolling an existing key must not hit PLAN_LIMIT_REACHED");
+        let resp2 = enroll(
+            State(state.clone()),
+            Bytes::from(serde_json::to_vec(&req2).unwrap()),
+        )
+        .await
+        .expect("re-enrolling an existing key must not hit PLAN_LIMIT_REACHED");
         assert_eq!(
             resp2.0.machine_record_id, resp1.0.machine_record_id,
             "the same machine record must be reused"
@@ -4283,7 +4450,11 @@ mod tests {
         assert_eq!(resp2.0.enrollment_epoch, "2", "the epoch must be bumped");
 
         let store = state.load().unwrap();
-        assert_eq!(store.machines.len(), FREE_HOSTS as usize, "no extra machine row may appear");
+        assert_eq!(
+            store.machines.len(),
+            FREE_HOSTS as usize,
+            "no extra machine row may appear"
+        );
         let reused = store
             .machines
             .get(&resp2.0.machine_record_id)
@@ -4296,7 +4467,9 @@ mod tests {
     #[tokio::test]
     async fn revoke_survives_a_reload_without_a_foreign_key_failure() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
         let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
         let user_id = "persist-owner";
         let token = seed_user_with_session(&state, user_id);
@@ -4316,7 +4489,10 @@ mod tests {
         let reloaded = state.load().expect("reload after revoke");
         assert!(!reloaded.machines.contains_key("rec-persist"));
         assert!(
-            reloaded.grants.values().all(|grant| grant.machine_record_id != "rec-persist"),
+            reloaded
+                .grants
+                .values()
+                .all(|grant| grant.machine_record_id != "rec-persist"),
             "no grant may survive referencing a deleted machine row"
         );
 
@@ -4419,10 +4595,9 @@ mod tests {
                     user_id.into(),
                     crate::account::store::BillingStateRecord {
                         owner_key: user_id.into(),
-                        grace_started_at: Some(
-                            billing_now
-                                .saturating_sub(crate::account::billing::entitlement::GRACE_SECS + 1000),
-                        ),
+                        grace_started_at: Some(billing_now.saturating_sub(
+                            crate::account::billing::entitlement::GRACE_SECS + 1000,
+                        )),
                         stopped_at: Some(billing_now.saturating_sub(100)),
                         last_notice: None,
                     },
@@ -4552,10 +4727,9 @@ mod tests {
                     user_id.into(),
                     crate::account::store::BillingStateRecord {
                         owner_key: user_id.into(),
-                        grace_started_at: Some(
-                            billing_now
-                                .saturating_sub(crate::account::billing::entitlement::GRACE_SECS + 1000),
-                        ),
+                        grace_started_at: Some(billing_now.saturating_sub(
+                            crate::account::billing::entitlement::GRACE_SECS + 1000,
+                        )),
                         stopped_at: Some(billing_now.saturating_sub(100)),
                         last_notice: None,
                     },
@@ -4615,10 +4789,7 @@ mod tests {
             .get(user_id)
             .and_then(|b| b.stopped_at)
             .expect("persisted billing state must have stopped_at");
-        assert_eq!(
-            details["stoppedAt"],
-            expected_stopped_at
-        );
+        assert_eq!(details["stoppedAt"], expected_stopped_at);
     }
 
     #[tokio::test]
@@ -4775,17 +4946,13 @@ mod tests {
             .await
         });
 
-        let joined = tokio::time::timeout(
-            Duration::from_secs(10),
-            async { tokio::join!(&mut task1, &mut task2) },
-        )
+        let joined = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(&mut task1, &mut task2)
+        })
         .await;
 
         let (res1, res2) = match joined {
-            Ok((r1, r2)) => (
-                r1.expect("task1 panicked"),
-                r2.expect("task2 panicked"),
-            ),
+            Ok((r1, r2)) => (r1.expect("task1 panicked"), r2.expect("task2 panicked")),
             Err(_) => {
                 task1.abort();
                 task2.abort();
@@ -4794,8 +4961,10 @@ mod tests {
         };
 
         let ok_count = (res1.is_ok() as usize) + (res2.is_ok() as usize);
-        let limit_err_count = (matches!(&res1, Err(e) if e.status == StatusCode::PAYMENT_REQUIRED && e.code == "PLAN_LIMIT_REACHED") as usize)
-            + (matches!(&res2, Err(e) if e.status == StatusCode::PAYMENT_REQUIRED && e.code == "PLAN_LIMIT_REACHED") as usize);
+        let limit_err_count = (matches!(&res1, Err(e) if e.status == StatusCode::PAYMENT_REQUIRED && e.code == "PLAN_LIMIT_REACHED")
+            as usize)
+            + (matches!(&res2, Err(e) if e.status == StatusCode::PAYMENT_REQUIRED && e.code == "PLAN_LIMIT_REACHED")
+                as usize);
 
         assert_eq!(
             ok_count, 1,
@@ -5059,17 +5228,17 @@ mod tests {
             .path()
             .join("account")
             .join(crate::account::store::store_sqlite::STORE_SQLITE_FILENAME);
-        let wal_path = tmp
-            .path()
-            .join("account")
-            .join(format!("{}-wal", crate::account::store::store_sqlite::STORE_SQLITE_FILENAME));
+        let wal_path = tmp.path().join("account").join(format!(
+            "{}-wal",
+            crate::account::store::store_sqlite::STORE_SQLITE_FILENAME
+        ));
         if wal_path.exists() {
             let _ = std::fs::remove_file(&wal_path);
         }
-        let shm_path = tmp
-            .path()
-            .join("account")
-            .join(format!("{}-shm", crate::account::store::store_sqlite::STORE_SQLITE_FILENAME));
+        let shm_path = tmp.path().join("account").join(format!(
+            "{}-shm",
+            crate::account::store::store_sqlite::STORE_SQLITE_FILENAME
+        ));
         if shm_path.exists() {
             let _ = std::fs::remove_file(&shm_path);
         }
@@ -5090,8 +5259,14 @@ mod tests {
     #[test]
     fn a_grant_vouches_for_the_requester_machine_only_with_its_enrolled_key_signature() {
         let tmp = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
-        let state = Arc::new(AccountState::new(tmp.path(), "https://account.test", mailer));
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
+        let state = Arc::new(AccountState::new(
+            tmp.path(),
+            "https://account.test",
+            mailer,
+        ));
         let (_session, holder) = setup_test_user_and_machine(&state, "https://relay.test");
         let key = SigningKey::from_bytes(&[42u8; 32]);
         let standby = crate::remote::auth::MachineIdentity {
@@ -5122,17 +5297,27 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let request = |proof: Option<crate::remote::account_protocol::GrantRequesterProof>| AccountGrantRequest {
-            machine_record_id: holder.machine_record_id.clone(),
-            enrollment_epoch: "1".into(),
-            device_label: "Standby".into(),
-            installation_id: "mach-standby".into(),
-            grant_scope: AccountGrantScope::Machine,
-            attach_public_key: STANDARD.encode([6u8; 32]),
-            requester_machine: proof,
+        let request = |proof: Option<crate::remote::account_protocol::GrantRequesterProof>| {
+            AccountGrantRequest {
+                machine_record_id: holder.machine_record_id.clone(),
+                enrollment_epoch: "1".into(),
+                device_label: "Standby".into(),
+                installation_id: "mach-standby".into(),
+                grant_scope: AccountGrantScope::Machine,
+                attach_public_key: STANDARD.encode([6u8; 32]),
+                requester_machine: proof,
+            }
         };
         let vouch = |request: &AccountGrantRequest| {
-            state.read(|store| requester_machine_id(store, &holder.owner_user_id, &holder.machine_record_id, request, now))
+            state.read(|store| {
+                requester_machine_id(
+                    store,
+                    &holder.owner_user_id,
+                    &holder.machine_record_id,
+                    request,
+                    now,
+                )
+            })
         };
 
         let attach = STANDARD.encode([6u8; 32]);
@@ -5140,31 +5325,59 @@ mod tests {
             crate::hub_runtime::holder_link::requester_proof(&standby, target, attach, at).unwrap()
         };
         let proof = sign(&holder.machine_record_id, &attach, now);
-        assert_eq!(vouch(&request(Some(proof.clone()))).unwrap().as_deref(), Some("mach-standby"));
-        assert_eq!(vouch(&request(None)).unwrap(), None, "a phone or web request names no machine");
+        assert_eq!(
+            vouch(&request(Some(proof.clone()))).unwrap().as_deref(),
+            Some("mach-standby")
+        );
+        assert_eq!(
+            vouch(&request(None)).unwrap(),
+            None,
+            "a phone or web request names no machine"
+        );
 
         let mut forged = proof.clone();
         forged.signature = STANDARD.encode([0u8; 64]);
-        assert_eq!(vouch(&request(Some(forged))).unwrap_err().code, "GRANT_REQUESTER_INVALID");
+        assert_eq!(
+            vouch(&request(Some(forged))).unwrap_err().code,
+            "GRANT_REQUESTER_INVALID"
+        );
         let other_target = sign("rec-other", &attach, now);
-        assert_eq!(vouch(&request(Some(other_target))).unwrap_err().code, "GRANT_REQUESTER_INVALID");
+        assert_eq!(
+            vouch(&request(Some(other_target))).unwrap_err().code,
+            "GRANT_REQUESTER_INVALID"
+        );
         let mut wrong_installation = request(Some(proof.clone()));
         wrong_installation.installation_id = "phone-install".into();
-        assert_eq!(vouch(&wrong_installation).unwrap_err().code, "GRANT_REQUESTER_INVALID");
+        assert_eq!(
+            vouch(&wrong_installation).unwrap_err().code,
+            "GRANT_REQUESTER_INVALID"
+        );
 
         // F2 MINOR-1: a captured proof replayed with another device key is refused.
         let mut replayed = request(Some(proof));
         replayed.attach_public_key = STANDARD.encode([8u8; 32]);
-        assert_eq!(vouch(&replayed).unwrap_err().code, "GRANT_REQUESTER_INVALID");
+        assert_eq!(
+            vouch(&replayed).unwrap_err().code,
+            "GRANT_REQUESTER_INVALID"
+        );
 
         // F2 MINOR-4: a proof signed outside the clock window is refused, on either side.
         let skew = PEER_RECORD_CLOCK_SKEW_SECS;
         let edge = sign(&holder.machine_record_id, &attach, now - skew);
-        assert!(vouch(&request(Some(edge))).unwrap().is_some(), "the window's edge is accepted");
+        assert!(
+            vouch(&request(Some(edge))).unwrap().is_some(),
+            "the window's edge is accepted"
+        );
         let stale = sign(&holder.machine_record_id, &attach, now - skew - 1);
-        assert_eq!(vouch(&request(Some(stale))).unwrap_err().code, "GRANT_REQUESTER_INVALID");
+        assert_eq!(
+            vouch(&request(Some(stale))).unwrap_err().code,
+            "GRANT_REQUESTER_INVALID"
+        );
         let future = sign(&holder.machine_record_id, &attach, now + skew + 1);
-        assert_eq!(vouch(&request(Some(future))).unwrap_err().code, "GRANT_REQUESTER_INVALID");
+        assert_eq!(
+            vouch(&request(Some(future))).unwrap_err().code,
+            "GRANT_REQUESTER_INVALID"
+        );
 
         // F2 MINOR-4: the same machine key enrolled under another owner vouches for nothing.
         // The store enforces machines.owner_user_id -> users, so the other owner must exist.
@@ -5178,12 +5391,16 @@ mod tests {
                         created_at: now,
                     },
                 );
-                store.machines.get_mut("rec-standby").unwrap().owner_user_id = "someone-else".into();
+                store.machines.get_mut("rec-standby").unwrap().owner_user_id =
+                    "someone-else".into();
                 Ok(())
             })
             .unwrap();
         let foreign = sign(&holder.machine_record_id, &attach, now);
-        assert_eq!(vouch(&request(Some(foreign))).unwrap_err().code, "GRANT_REQUESTER_INVALID");
+        assert_eq!(
+            vouch(&request(Some(foreign))).unwrap_err().code,
+            "GRANT_REQUESTER_INVALID"
+        );
     }
 
     #[test]
@@ -5205,8 +5422,14 @@ mod tests {
         assert!(state.allow_login_request("fresh@example.test"));
         {
             let attempts = state.login_attempts.lock();
-            assert!(!attempts.contains_key("empty@example.test"), "empty keys must be pruned");
-            assert!(!attempts.contains_key("expired@example.test"), "expired keys must be pruned");
+            assert!(
+                !attempts.contains_key("empty@example.test"),
+                "empty keys must be pruned"
+            );
+            assert!(
+                !attempts.contains_key("expired@example.test"),
+                "expired keys must be pruned"
+            );
             assert!(attempts.contains_key("fresh@example.test"));
         }
 
@@ -5221,7 +5444,10 @@ mod tests {
         }
         assert!(state.allow_login_request("overflow@example.test"));
         assert_eq!(state.login_attempts.lock().len(), RATE_TABLE_MAX_ENTRIES);
-        assert!(state.login_attempts.lock().contains_key("overflow@example.test"));
+        assert!(state
+            .login_attempts
+            .lock()
+            .contains_key("overflow@example.test"));
 
         {
             let mut rates = state.onboarding_rates.lock();

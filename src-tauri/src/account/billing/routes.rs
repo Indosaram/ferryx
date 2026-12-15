@@ -52,8 +52,8 @@ use super::lemonsqueezy::{
     CheckoutPlanChoice, LemonSqueezyClient, LemonSqueezyConfig, LemonSqueezyError, LsEvent,
     LsPayloadKind, PlanVariantKind, SubscriptionDetails,
 };
-use crate::account::service::{AccountState, ApiError};
 use crate::account::origin::PaidPlans;
+use crate::account::service::{AccountState, ApiError};
 use crate::account::store::{
     normalize_email, random_token, token_hash, AccountStore, BillingStateRecord, MachineRecord,
     OrgInviteRecord, OrgMemberRecord, OrgRecord, PaymentEventRecord, SubscriptionRecord,
@@ -743,11 +743,19 @@ pub async fn billing_entitlement(
     let auth_state = state.clone();
     let user = crate::ipc::run_blocking(move || {
         Ok(crate::account::service::authenticate_account_reader(
-            &auth_state, &headers, "GET", "/api/account/v1/billing/entitlement",
+            &auth_state,
+            &headers,
+            "GET",
+            "/api/account/v1/billing/entitlement",
         ))
-    }).await.map_err(|error| ApiError::internal(format!("account authentication failed: {error}")))??;
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("account authentication failed: {error}")))??;
     let evaluation = evaluate_user(&state, &user.user_id, billing_now()).await?;
-    Ok(Json(EntitlementResponse::from_evaluation(&evaluation, config.paid_plans)))
+    Ok(Json(EntitlementResponse::from_evaluation(
+        &evaluation,
+        config.paid_plans,
+    )))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1134,7 +1142,10 @@ pub async fn billing_quantity(
         })
     })
     .await?;
-    Ok(Json(EntitlementResponse::from_evaluation(&evaluation, config.paid_plans)))
+    Ok(Json(EntitlementResponse::from_evaluation(
+        &evaluation,
+        config.paid_plans,
+    )))
 }
 
 #[derive(Debug, Deserialize)]

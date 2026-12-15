@@ -267,7 +267,10 @@ const EXACT_BROWSER_IDS: &[(&str, &str)] = &[
 /// Handler id prefixes, most specific first: Windows ProgIds (`MSEdgeHTM`, `ChromeHTML`,
 /// `FirefoxURL-<hash>`), macOS bundle ids and Linux desktop file ids.
 const BROWSER_ID_PREFIXES: &[(&str, &str)] = &[
-    ("com.apple.safaritechnologypreview", "Safari Technology Preview"),
+    (
+        "com.apple.safaritechnologypreview",
+        "Safari Technology Preview",
+    ),
     ("com.apple.safari", "Safari"),
     ("com.google.chrome", "Google Chrome"),
     ("google-chrome", "Google Chrome"),
@@ -314,7 +317,11 @@ pub fn browser_display_name(handler: &str) -> Option<&'static str> {
     EXACT_BROWSER_IDS
         .iter()
         .find(|(known, _)| *known == id)
-        .or_else(|| BROWSER_ID_PREFIXES.iter().find(|(prefix, _)| id.starts_with(prefix)))
+        .or_else(|| {
+            BROWSER_ID_PREFIXES
+                .iter()
+                .find(|(prefix, _)| id.starts_with(prefix))
+        })
         .map(|(_, name)| *name)
 }
 

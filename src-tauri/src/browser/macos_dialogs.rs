@@ -18,8 +18,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{ffi, msg_send, sel, MainThreadMarker};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSButton, NSControlStateValueOn, NSModalResponse, NSModalResponseCancel,
-    NSResponder, NSTextField, NSView, NSWindow,
+    NSAlert, NSAlertFirstButtonReturn, NSButton, NSControlStateValueOn, NSModalResponse,
+    NSModalResponseCancel, NSResponder, NSTextField, NSView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use objc2_web_kit::WKFrameInfo;
@@ -53,14 +53,18 @@ impl OpenSheet {
 
     /// Ends the sheet; its handler answers the page with Cancel.
     fn cancel(self) {
-        self.window.endSheet_returnCode(&self.alert.window(), NSModalResponseCancel);
+        self.window
+            .endSheet_returnCode(&self.alert.window(), NSModalResponseCancel);
     }
 }
 
 /// The tabs (WKWebView keys) whose open sheet is attached to `window`, from `(tab, parent)`
 /// pairs.
 pub fn tabs_on_window(open: impl IntoIterator<Item = (usize, usize)>, window: usize) -> Vec<usize> {
-    open.into_iter().filter(|(_, parent)| *parent == window).map(|(tab, _)| tab).collect()
+    open.into_iter()
+        .filter(|(_, parent)| *parent == window)
+        .map(|(tab, _)| tab)
+        .collect()
 }
 
 type CommitImp = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject);
@@ -95,12 +99,18 @@ pub enum DialogAnswer {
 
 /// The answer for the button the user chose (`NSAlertFirstButtonReturn` is OK) and the prompt's
 /// text. Any other response, including no sheet at all, is Cancel.
-pub fn dialog_answer(kind: DialogKind, response: NSModalResponse, text: Option<&str>) -> DialogAnswer {
+pub fn dialog_answer(
+    kind: DialogKind,
+    response: NSModalResponse,
+    text: Option<&str>,
+) -> DialogAnswer {
     let ok = response == NSAlertFirstButtonReturn;
     match kind {
         DialogKind::Alert => DialogAnswer::Dismissed,
         DialogKind::Confirm => DialogAnswer::Confirmed(ok),
-        DialogKind::Prompt => DialogAnswer::Entered(ok.then(|| text.unwrap_or_default().to_string())),
+        DialogKind::Prompt => {
+            DialogAnswer::Entered(ok.then(|| text.unwrap_or_default().to_string()))
+        }
     }
 }
 
@@ -114,7 +124,9 @@ pub fn cancelled(kind: DialogKind) -> DialogAnswer {
 pub enum Gate {
     /// Show the sheet; `offer_suppression` adds the "don't show again" checkbox, which Chrome
     /// offers from a page's second dialog on.
-    Show { offer_suppression: bool },
+    Show {
+        offer_suppression: bool,
+    },
     Cancel,
 }
 
@@ -124,7 +136,9 @@ pub fn dialog_gate(hidden: bool, suppressed: bool, recent: usize) -> Gate {
     if hidden || suppressed || recent >= DIALOG_BURST {
         Gate::Cancel
     } else {
-        Gate::Show { offer_suppression: recent > 0 }
+        Gate::Show {
+            offer_suppression: recent > 0,
+        }
     }
 }
 
@@ -139,7 +153,8 @@ impl DialogBudget {
     /// Decides a dialog opened at `now`. A shown dialog is counted; a burst past the limit
     /// suppresses the tab. A hidden tab's dialog is cancelled without either.
     pub fn admit(&mut self, now: Instant, hidden: bool) -> Gate {
-        self.shown.retain(|at| now.saturating_duration_since(*at) < DIALOG_WINDOW);
+        self.shown
+            .retain(|at| now.saturating_duration_since(*at) < DIALOG_WINDOW);
         let gate = dialog_gate(hidden, self.suppressed, self.shown.len());
         match gate {
             Gate::Show { .. } => self.shown.push(now),
@@ -244,7 +259,9 @@ fn implementation(kind: DialogKind) -> Imp {
 /// no UI delegate yet, so the next tab tries again.
 fn add_panel_methods(webview: &AnyObject) -> bool {
     let Some(class) = crate::browser::site_permissions::macos::ui_delegate_class(webview) else {
-        tracing::warn!("the browser webview has no UI delegate: JavaScript dialogs stay silent for now");
+        tracing::warn!(
+            "the browser webview has no UI delegate: JavaScript dialogs stay silent for now"
+        );
         return false;
     };
     for method in &PANEL_METHODS {
@@ -304,12 +321,19 @@ fn hook_navigation(webview: &AnyObject) -> bool {
             // SAFETY: the replacement has the method's signature and calls the original first.
             let original = unsafe { method.set_implementation(imp) };
             // SAFETY: `original` is the IMP of this selector, so it has `CommitImp`'s signature.
-            ORIGINAL_COMMIT.set(Some(unsafe { std::mem::transmute::<Imp, CommitImp>(original) }));
+            ORIGINAL_COMMIT.set(Some(unsafe {
+                std::mem::transmute::<Imp, CommitImp>(original)
+            }));
         }
         None => {
             // SAFETY: as in `add_panel_methods`.
             unsafe {
-                ffi::class_addMethod(class as *const AnyClass as *mut AnyClass, selector, imp, COMMIT_TYPES.as_ptr());
+                ffi::class_addMethod(
+                    class as *const AnyClass as *mut AnyClass,
+                    selector,
+                    imp,
+                    COMMIT_TYPES.as_ptr(),
+                );
             }
         }
     }
@@ -335,7 +359,11 @@ pub fn install<R: tauri::Runtime>(webview: &tauri::Webview<R>, browser_id: &str)
         }
         TAB_VIEWS.with_borrow_mut(|tabs| {
             tabs.entry(view as usize)
-                .or_insert_with(|| TabDialogs { browser_id: String::new(), budget: DialogBudget::default(), open: None })
+                .or_insert_with(|| TabDialogs {
+                    browser_id: String::new(),
+                    budget: DialogBudget::default(),
+                    open: None,
+                })
                 .browser_id = browser_id;
         });
     });
@@ -373,7 +401,9 @@ pub fn any_sheet_open() -> bool {
 /// still run once. `window` is the `NSWindow` pointer. Main thread.
 pub fn forget_window(window: usize) {
     let open: Vec<OpenSheet> = TAB_VIEWS.with_borrow_mut(|tabs| {
-        let parents = tabs.iter().filter_map(|(tab, dialogs)| Some((*tab, dialogs.open.as_ref()?.parent())));
+        let parents = tabs
+            .iter()
+            .filter_map(|(tab, dialogs)| Some((*tab, dialogs.open.as_ref()?.parent())));
         tabs_on_window(parents.collect::<Vec<_>>(), window)
             .into_iter()
             .filter_map(|tab| tabs.get_mut(&tab)?.open.take())
@@ -444,10 +474,16 @@ fn present(
 ) {
     let kind = completion.kind();
     let key = webview as usize;
-    let Some(mtm) = MainThreadMarker::new() else { return completion.cancel() };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return completion.cancel();
+    };
     // SAFETY: a WKWebView is an NSView, live for the duration of the call.
-    let Some(view) = (unsafe { (webview as *const NSView).as_ref() }) else { return completion.cancel() };
-    let Some(window) = view.window() else { return completion.cancel() };
+    let Some(view) = (unsafe { (webview as *const NSView).as_ref() }) else {
+        return completion.cancel();
+    };
+    let Some(window) = view.window() else {
+        return completion.cancel();
+    };
     let hidden = view.isHiddenOrHasHiddenAncestor();
     let gate = TAB_VIEWS.with_borrow_mut(|tabs| match tabs.get_mut(&key) {
         // Not a browser tab (Ferryx's own UI): what WebKit does without the method.
@@ -455,7 +491,9 @@ fn present(
         Some(tab) if tab.open.is_some() => Gate::Cancel,
         Some(tab) => tab.budget.admit(Instant::now(), hidden),
     });
-    let Gate::Show { offer_suppression } = gate else { return completion.cancel() };
+    let Gate::Show { offer_suppression } = gate else {
+        return completion.cancel();
+    };
 
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str(&frame_title(frame)));
@@ -470,12 +508,19 @@ fn present(
         alert.addButtonWithTitle(&NSString::from_str("Cancel"));
     }
     alert.setShowsSuppressionButton(offer_suppression);
-    let suppression: Option<Retained<NSButton>> = offer_suppression.then(|| alert.suppressionButton()).flatten();
+    let suppression: Option<Retained<NSButton>> = offer_suppression
+        .then(|| alert.suppressionButton())
+        .flatten();
     let field = (kind == DialogKind::Prompt).then(|| {
         // SAFETY: WebKit passes a live (possibly nil) default text for the duration of the call.
-        let initial = unsafe { default_text.as_ref() }.map(|text| text.to_string()).unwrap_or_default();
+        let initial = unsafe { default_text.as_ref() }
+            .map(|text| text.to_string())
+            .unwrap_or_default();
         let field = NSTextField::textFieldWithString(&NSString::from_str(&initial), mtm);
-        field.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 24.0)));
+        field.setFrame(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(300.0, 24.0),
+        ));
         let view: &NSView = &field;
         alert.setAccessoryView(Some(view));
         field
@@ -484,7 +529,9 @@ fn present(
     let pending = Cell::new(Some(completion));
     let reply_field = field.clone();
     let on_end = RcBlock::new(move |response: NSModalResponse| {
-        let suppress = suppression.as_ref().is_some_and(|button| button.state() == NSControlStateValueOn);
+        let suppress = suppression
+            .as_ref()
+            .is_some_and(|button| button.state() == NSControlStateValueOn);
         TAB_VIEWS.with_borrow_mut(|tabs| {
             if let Some(tab) = tabs.get_mut(&key) {
                 tab.open = None;
@@ -494,13 +541,18 @@ fn present(
             }
         });
         if let Some(completion) = pending.take() {
-            let text = reply_field.as_ref().map(|field| field.stringValue().to_string());
+            let text = reply_field
+                .as_ref()
+                .map(|field| field.stringValue().to_string());
             completion.finish(dialog_answer(kind, response, text.as_deref()));
         }
     });
     TAB_VIEWS.with_borrow_mut(|tabs| {
         if let Some(tab) = tabs.get_mut(&key) {
-            tab.open = Some(OpenSheet { alert: alert.clone(), window: window.clone() });
+            tab.open = Some(OpenSheet {
+                alert: alert.clone(),
+                window: window.clone(),
+            });
         }
     });
     alert.beginSheetModalForWindow_completionHandler(&window, Some(&*on_end));
@@ -537,8 +589,16 @@ unsafe extern "C-unwind" fn alert_panel(
     handler: *mut Block<dyn Fn()>,
 ) {
     // SAFETY: WebKit passes a live completion block for the duration of the call.
-    let Some(handler) = (unsafe { handler.as_ref() }) else { return };
-    present(webview, message, null_mut(), frame, Completion::Alert(handler.copy()));
+    let Some(handler) = (unsafe { handler.as_ref() }) else {
+        return;
+    };
+    present(
+        webview,
+        message,
+        null_mut(),
+        frame,
+        Completion::Alert(handler.copy()),
+    );
 }
 
 unsafe extern "C-unwind" fn confirm_panel(
@@ -550,8 +610,16 @@ unsafe extern "C-unwind" fn confirm_panel(
     handler: *mut Block<dyn Fn(Bool)>,
 ) {
     // SAFETY: WebKit passes a live completion block for the duration of the call.
-    let Some(handler) = (unsafe { handler.as_ref() }) else { return };
-    present(webview, message, null_mut(), frame, Completion::Confirm(handler.copy()));
+    let Some(handler) = (unsafe { handler.as_ref() }) else {
+        return;
+    };
+    present(
+        webview,
+        message,
+        null_mut(),
+        frame,
+        Completion::Confirm(handler.copy()),
+    );
 }
 
 unsafe extern "C-unwind" fn prompt_panel(
@@ -564,8 +632,16 @@ unsafe extern "C-unwind" fn prompt_panel(
     handler: *mut Block<dyn Fn(*mut NSString)>,
 ) {
     // SAFETY: WebKit passes a live completion block for the duration of the call.
-    let Some(handler) = (unsafe { handler.as_ref() }) else { return };
-    present(webview, prompt, default_text, frame, Completion::Prompt(handler.copy()));
+    let Some(handler) = (unsafe { handler.as_ref() }) else {
+        return;
+    };
+    present(
+        webview,
+        prompt,
+        default_text,
+        frame,
+        Completion::Prompt(handler.copy()),
+    );
 }
 
 #[cfg(test)]
@@ -592,13 +668,21 @@ mod tests {
 
         let pid = std::process::id();
         let delegate_name = std::ffi::CString::new(format!("FerryxUIDelegateProbe{pid}")).unwrap();
-        let delegate_class = ClassBuilder::new(&delegate_name, objc2::class!(NSObject)).unwrap().register();
+        let delegate_class = ClassBuilder::new(&delegate_name, objc2::class!(NSObject))
+            .unwrap()
+            .register();
         let view_name = std::ffi::CString::new(format!("FerryxUIViewProbe{pid}")).unwrap();
         let mut view_class = ClassBuilder::new(&view_name, objc2::class!(NSObject)).unwrap();
         // SAFETY: the IMPs match the getter and setter signatures.
         unsafe {
-            view_class.add_method(sel!(UIDelegate), get as unsafe extern "C-unwind" fn(_, _) -> _);
-            view_class.add_method(sel!(setUIDelegate:), set as unsafe extern "C-unwind" fn(_, _, _));
+            view_class.add_method(
+                sel!(UIDelegate),
+                get as unsafe extern "C-unwind" fn(_, _) -> _,
+            );
+            view_class.add_method(
+                sel!(setUIDelegate:),
+                set as unsafe extern "C-unwind" fn(_, _, _),
+            );
         }
         let view_class = view_class.register();
         // SAFETY: both are plain NSObject subclasses.
@@ -606,12 +690,22 @@ mod tests {
         let view: Retained<AnyObject> = unsafe { msg_send![view_class, new] };
 
         refresh_ui_delegate(&view);
-        assert!(SET.lock().unwrap().is_empty(), "no delegate: nothing to set again");
+        assert!(
+            SET.lock().unwrap().is_empty(),
+            "no delegate: nothing to set again"
+        );
 
-        DELEGATE.store(Retained::as_ptr(&delegate) as *mut AnyObject, Ordering::SeqCst);
+        DELEGATE.store(
+            Retained::as_ptr(&delegate) as *mut AnyObject,
+            Ordering::SeqCst,
+        );
         refresh_ui_delegate(&view);
         let delegate_ptr = Retained::as_ptr(&delegate) as usize;
-        assert_eq!(*SET.lock().unwrap(), vec![0, delegate_ptr], "cleared, then the same delegate set again");
+        assert_eq!(
+            *SET.lock().unwrap(),
+            vec![0, delegate_ptr],
+            "cleared, then the same delegate set again"
+        );
     }
 
     /// The encoding of a void method taking `objects` object arguments, then a block if `block`.
@@ -633,12 +727,22 @@ mod tests {
             let arguments = selector.matches(':').count();
             assert!(selector.ends_with(":completionHandler:"), "{selector}");
             // Every argument but the trailing completion block is an object.
-            assert_eq!(method.types.to_str().unwrap(), void_method_encoding(arguments - 1, true), "{selector}");
+            assert_eq!(
+                method.types.to_str().unwrap(),
+                void_method_encoding(arguments - 1, true),
+                "{selector}"
+            );
         }
         let kinds: Vec<_> = PANEL_METHODS.iter().map(|method| method.kind).collect();
-        assert_eq!(kinds, vec![DialogKind::Alert, DialogKind::Confirm, DialogKind::Prompt]);
+        assert_eq!(
+            kinds,
+            vec![DialogKind::Alert, DialogKind::Confirm, DialogKind::Prompt]
+        );
         assert_eq!(PANEL_METHODS[2].types.to_str().unwrap(), "v@:@@@@@?");
-        assert_eq!(COMMIT_TYPES.to_str().unwrap(), void_method_encoding(2, false));
+        assert_eq!(
+            COMMIT_TYPES.to_str().unwrap(),
+            void_method_encoding(2, false)
+        );
     }
 
     #[test]
@@ -652,15 +756,30 @@ mod tests {
     fn answers_follow_the_chosen_button() {
         let ok = NSAlertFirstButtonReturn;
         let cancel = ok + 1;
-        assert_eq!(dialog_answer(DialogKind::Alert, ok, None), DialogAnswer::Dismissed);
-        assert_eq!(dialog_answer(DialogKind::Confirm, ok, None), DialogAnswer::Confirmed(true));
-        assert_eq!(dialog_answer(DialogKind::Confirm, cancel, None), DialogAnswer::Confirmed(false));
+        assert_eq!(
+            dialog_answer(DialogKind::Alert, ok, None),
+            DialogAnswer::Dismissed
+        );
+        assert_eq!(
+            dialog_answer(DialogKind::Confirm, ok, None),
+            DialogAnswer::Confirmed(true)
+        );
+        assert_eq!(
+            dialog_answer(DialogKind::Confirm, cancel, None),
+            DialogAnswer::Confirmed(false)
+        );
         assert_eq!(
             dialog_answer(DialogKind::Prompt, ok, Some("typed")),
             DialogAnswer::Entered(Some("typed".into()))
         );
-        assert_eq!(dialog_answer(DialogKind::Prompt, ok, None), DialogAnswer::Entered(Some(String::new())));
-        assert_eq!(dialog_answer(DialogKind::Prompt, cancel, Some("typed")), DialogAnswer::Entered(None));
+        assert_eq!(
+            dialog_answer(DialogKind::Prompt, ok, None),
+            DialogAnswer::Entered(Some(String::new()))
+        );
+        assert_eq!(
+            dialog_answer(DialogKind::Prompt, cancel, Some("typed")),
+            DialogAnswer::Entered(None)
+        );
         // A sheet ended by closing its tab.
         assert_eq!(
             dialog_answer(DialogKind::Prompt, NSModalResponseCancel, Some("typed")),
@@ -671,15 +790,33 @@ mod tests {
     #[test]
     fn without_a_sheet_every_panel_cancels() {
         assert_eq!(cancelled(DialogKind::Alert), DialogAnswer::Dismissed);
-        assert_eq!(cancelled(DialogKind::Confirm), DialogAnswer::Confirmed(false));
+        assert_eq!(
+            cancelled(DialogKind::Confirm),
+            DialogAnswer::Confirmed(false)
+        );
         assert_eq!(cancelled(DialogKind::Prompt), DialogAnswer::Entered(None));
     }
 
     #[test]
     fn the_gate_cancels_hidden_suppressed_and_bursting_tabs() {
-        assert_eq!(dialog_gate(false, false, 0), Gate::Show { offer_suppression: false });
-        assert_eq!(dialog_gate(false, false, 1), Gate::Show { offer_suppression: true });
-        assert_eq!(dialog_gate(false, false, DIALOG_BURST - 1), Gate::Show { offer_suppression: true });
+        assert_eq!(
+            dialog_gate(false, false, 0),
+            Gate::Show {
+                offer_suppression: false
+            }
+        );
+        assert_eq!(
+            dialog_gate(false, false, 1),
+            Gate::Show {
+                offer_suppression: true
+            }
+        );
+        assert_eq!(
+            dialog_gate(false, false, DIALOG_BURST - 1),
+            Gate::Show {
+                offer_suppression: true
+            }
+        );
         assert_eq!(dialog_gate(false, false, DIALOG_BURST), Gate::Cancel);
         assert_eq!(dialog_gate(true, false, 0), Gate::Cancel);
         assert_eq!(dialog_gate(false, true, 0), Gate::Cancel);
@@ -690,13 +827,27 @@ mod tests {
         let start = Instant::now();
         let mut budget = DialogBudget::default();
         for second in 0..DIALOG_BURST as u64 {
-            assert!(matches!(budget.admit(start + Duration::from_secs(second), false), Gate::Show { .. }));
+            assert!(matches!(
+                budget.admit(start + Duration::from_secs(second), false),
+                Gate::Show { .. }
+            ));
         }
-        assert_eq!(budget.admit(start + Duration::from_secs(3), false), Gate::Cancel);
+        assert_eq!(
+            budget.admit(start + Duration::from_secs(3), false),
+            Gate::Cancel
+        );
         // Suppression outlasts the window.
-        assert_eq!(budget.admit(start + Duration::from_secs(60), false), Gate::Cancel);
+        assert_eq!(
+            budget.admit(start + Duration::from_secs(60), false),
+            Gate::Cancel
+        );
         budget.reset();
-        assert_eq!(budget.admit(start + Duration::from_secs(61), false), Gate::Show { offer_suppression: false });
+        assert_eq!(
+            budget.admit(start + Duration::from_secs(61), false),
+            Gate::Show {
+                offer_suppression: false
+            }
+        );
     }
 
     #[test]
@@ -705,7 +856,10 @@ mod tests {
         let mut budget = DialogBudget::default();
         for step in 0..10u64 {
             let at = start + DIALOG_WINDOW * step as u32 / 2;
-            assert!(matches!(budget.admit(at, false), Gate::Show { .. }), "step {step}");
+            assert!(
+                matches!(budget.admit(at, false), Gate::Show { .. }),
+                "step {step}"
+            );
         }
     }
 
@@ -716,7 +870,12 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(budget.admit(start, true), Gate::Cancel);
         }
-        assert_eq!(budget.admit(start, false), Gate::Show { offer_suppression: false });
+        assert_eq!(
+            budget.admit(start, false),
+            Gate::Show {
+                offer_suppression: false
+            }
+        );
     }
 
     #[test]

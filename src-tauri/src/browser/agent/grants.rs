@@ -52,7 +52,11 @@ pub const ALL_SITES: &str = "*";
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GrantTarget {
     Exact(Origin),
-    Domain { scheme: String, domain: String, port: u16 },
+    Domain {
+        scheme: String,
+        domain: String,
+        port: u16,
+    },
     AllSites,
 }
 
@@ -88,14 +92,21 @@ impl GrantTarget {
         let rest = rest.strip_suffix('/').unwrap_or(rest);
         let host_port = rest.strip_prefix("*.").ok_or_else(|| pattern.clone())?;
         if host_port.is_empty()
-            || host_port.chars().any(|c| matches!(c, '*' | '/' | '\\' | '?' | '#' | '@') || c.is_whitespace())
+            || host_port
+                .chars()
+                .any(|c| matches!(c, '*' | '/' | '\\' | '?' | '#' | '@') || c.is_whitespace())
         {
             return Err(pattern);
         }
-        let url = url::Url::parse(&format!("{scheme}://{host_port}/")).map_err(|_| pattern.clone())?;
+        let url =
+            url::Url::parse(&format!("{scheme}://{host_port}/")).map_err(|_| pattern.clone())?;
         let domain = match url.host() {
             Some(url::Host::Domain(domain)) => domain.to_ascii_lowercase(),
-            Some(_) => return Err(refused("a domain grant cannot name an IP address; grant the exact origin instead")),
+            Some(_) => {
+                return Err(refused(
+                    "a domain grant cannot name an IP address; grant the exact origin instead",
+                ))
+            }
             None => return Err(pattern),
         };
         if domain.ends_with('.') || domain.is_empty() {
@@ -108,7 +119,11 @@ impl GrantTarget {
             ));
         }
         let port = url.port_or_known_default().ok_or(pattern)?;
-        Ok(Self::Domain { scheme, domain, port })
+        Ok(Self::Domain {
+            scheme,
+            domain,
+            port,
+        })
     }
 
     pub const fn breadth(&self) -> GrantBreadth {
@@ -128,13 +143,23 @@ impl GrantTarget {
         match self {
             Self::Exact(exact) => exact == origin,
             Self::AllSites => true,
-            Self::Domain { scheme, domain, port } => {
-                let Some(url) = origin.url() else { return false };
-                let Some(url::Host::Domain(host)) = url.host() else { return false };
+            Self::Domain {
+                scheme,
+                domain,
+                port,
+            } => {
+                let Some(url) = origin.url() else {
+                    return false;
+                };
+                let Some(url::Host::Domain(host)) = url.host() else {
+                    return false;
+                };
                 url.scheme() == scheme
                     && url.port_or_known_default() == Some(*port)
                     && (host == domain
-                        || host.strip_suffix(domain.as_str()).is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1))
+                        || host
+                            .strip_suffix(domain.as_str())
+                            .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1))
             }
         }
     }
@@ -143,7 +168,11 @@ impl GrantTarget {
     pub fn canonical(&self) -> String {
         match self {
             Self::Exact(origin) => origin.as_str().to_string(),
-            Self::Domain { scheme, domain, port } => format!("{scheme}://*.{domain}:{port}"),
+            Self::Domain {
+                scheme,
+                domain,
+                port,
+            } => format!("{scheme}://*.{domain}:{port}"),
             Self::AllSites => ALL_SITES.to_string(),
         }
     }
@@ -175,7 +204,9 @@ impl Ord for GrantTarget {
             GrantBreadth::Domain => 1,
             GrantBreadth::Exact => 2,
         };
-        rank(self).cmp(&rank(other)).then_with(|| self.canonical().cmp(&other.canonical()))
+        rank(self)
+            .cmp(&rank(other))
+            .then_with(|| self.canonical().cmp(&other.canonical()))
     }
 }
 
@@ -186,32 +217,97 @@ impl Ord for GrantTarget {
 /// (`co.il`, `com.ar`, ...) so ccTLD registries that are not listed still fail closed.
 const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
     // Country-code registries whose shape the generic rule below does not cover.
-    "ltd.uk", "plc.uk", "me.uk", "nhs.uk", "police.uk", "sch.uk",
-    "ne.jp", "or.jp", "ad.jp", "ed.jp", "gr.jp", "lg.jp",
-    "ne.kr", "or.kr", "go.kr", "re.kr", "pe.kr", "hs.kr", "ms.kr", "es.kr", "sc.kr", "kg.kr",
-    "id.au", "asn.au", "csiro.au",
-    "net.nz", "gen.nz", "school.nz", "govt.nz",
-    "idv.tw", "firm.in", "ind.in", "gen.in", "res.in",
+    "ltd.uk",
+    "plc.uk",
+    "me.uk",
+    "nhs.uk",
+    "police.uk",
+    "sch.uk",
+    "ne.jp",
+    "or.jp",
+    "ad.jp",
+    "ed.jp",
+    "gr.jp",
+    "lg.jp",
+    "ne.kr",
+    "or.kr",
+    "go.kr",
+    "re.kr",
+    "pe.kr",
+    "hs.kr",
+    "ms.kr",
+    "es.kr",
+    "sc.kr",
+    "kg.kr",
+    "id.au",
+    "asn.au",
+    "csiro.au",
+    "net.nz",
+    "gen.nz",
+    "school.nz",
+    "govt.nz",
+    "idv.tw",
+    "firm.in",
+    "ind.in",
+    "gen.in",
+    "res.in",
     // Shared hosting: every subdomain is a different owner.
-    "github.io", "gitlab.io", "githubusercontent.com", "pages.dev", "workers.dev", "vercel.app",
-    "netlify.app", "netlify.com", "herokuapp.com", "appspot.com", "web.app", "firebaseapp.com",
-    "blogspot.com", "cloudfront.net", "amazonaws.com", "s3.amazonaws.com", "azurewebsites.net",
-    "azurestaticapps.net", "cloudapp.net", "fly.dev", "onrender.com", "ngrok.io", "ngrok-free.app",
-    "ngrok.app", "glitch.me", "repl.co", "replit.dev", "surge.sh", "now.sh", "deno.dev", "r2.dev",
-    "trycloudflare.com", "readthedocs.io", "bitbucket.io", "wordpress.com", "tumblr.com",
-    "myshopify.com", "azureedge.net", "web.core.windows.net", "run.app", "cloudfunctions.net",
+    "github.io",
+    "gitlab.io",
+    "githubusercontent.com",
+    "pages.dev",
+    "workers.dev",
+    "vercel.app",
+    "netlify.app",
+    "netlify.com",
+    "herokuapp.com",
+    "appspot.com",
+    "web.app",
+    "firebaseapp.com",
+    "blogspot.com",
+    "cloudfront.net",
+    "amazonaws.com",
+    "s3.amazonaws.com",
+    "azurewebsites.net",
+    "azurestaticapps.net",
+    "cloudapp.net",
+    "fly.dev",
+    "onrender.com",
+    "ngrok.io",
+    "ngrok-free.app",
+    "ngrok.app",
+    "glitch.me",
+    "repl.co",
+    "replit.dev",
+    "surge.sh",
+    "now.sh",
+    "deno.dev",
+    "r2.dev",
+    "trycloudflare.com",
+    "readthedocs.io",
+    "bitbucket.io",
+    "wordpress.com",
+    "tumblr.com",
+    "myshopify.com",
+    "azureedge.net",
+    "web.core.windows.net",
+    "run.app",
+    "cloudfunctions.net",
 ];
 
 /// Second-level labels country-code registries sell names under (`co.uk`, `com.au`, `ac.jp`).
-const GENERIC_SECOND_LEVEL_LABELS: &[&str] =
-    &["ac", "co", "com", "edu", "gob", "gov", "mil", "net", "nic", "nom", "org"];
+const GENERIC_SECOND_LEVEL_LABELS: &[&str] = &[
+    "ac", "co", "com", "edu", "gob", "gov", "mil", "net", "nic", "nom", "org",
+];
 
 /// Whether `domain` (lowercase, punycode, no trailing dot) is a public suffix rather than a name
 /// at or below a registrable domain: a single label, a listed multi-label suffix, or a generic
 /// second-level label under a two-letter country code.
 fn is_public_suffix(domain: &str) -> bool {
     let mut labels = domain.rsplit('.');
-    let (Some(tld), Some(second)) = (labels.next(), labels.next()) else { return true };
+    let (Some(tld), Some(second)) = (labels.next(), labels.next()) else {
+        return true;
+    };
     if labels.next().is_none()
         && tld.len() == 2
         && tld.bytes().all(|b| b.is_ascii_alphabetic())
@@ -257,14 +353,37 @@ mod tests {
     fn spellings_parse_to_canonical_targets() {
         assert_eq!(domain("*").canonical(), "*");
         assert_eq!(domain(" * ").breadth(), GrantBreadth::AllSites);
-        assert_eq!(domain("*.Example.COM").canonical(), "https://*.example.com:443");
-        assert_eq!(domain("https://*.example.com/").canonical(), "https://*.example.com:443");
-        assert_eq!(domain("HTTP://*.example.com").canonical(), "http://*.example.com:80");
-        assert_eq!(domain("http://*.example.com:8080").canonical(), "http://*.example.com:8080");
-        assert_eq!(domain("https://a.example.com/x?y").canonical(), "https://a.example.com:443");
-        assert_eq!(domain("https://a.example.com/x").breadth(), GrantBreadth::Exact);
+        assert_eq!(
+            domain("*.Example.COM").canonical(),
+            "https://*.example.com:443"
+        );
+        assert_eq!(
+            domain("https://*.example.com/").canonical(),
+            "https://*.example.com:443"
+        );
+        assert_eq!(
+            domain("HTTP://*.example.com").canonical(),
+            "http://*.example.com:80"
+        );
+        assert_eq!(
+            domain("http://*.example.com:8080").canonical(),
+            "http://*.example.com:8080"
+        );
+        assert_eq!(
+            domain("https://a.example.com/x?y").canonical(),
+            "https://a.example.com:443"
+        );
+        assert_eq!(
+            domain("https://a.example.com/x").breadth(),
+            GrantBreadth::Exact
+        );
         // Canonical spellings parse back to themselves (this is what revoke receives).
-        for raw in ["*", "https://*.example.com:443", "http://*.example.com:8080", "https://a.example.com:443"] {
+        for raw in [
+            "*",
+            "https://*.example.com:443",
+            "http://*.example.com:8080",
+            "https://a.example.com:443",
+        ] {
             assert_eq!(domain(raw).canonical(), raw);
             assert_eq!(domain(&domain(raw).canonical()), domain(raw));
         }
@@ -348,21 +467,46 @@ mod tests {
             assert!(GrantTarget::parse(raw).is_err(), "{raw} must be refused");
         }
         // Exact origins keep their own rules.
-        for raw in ["data:text/html,hi", "about:blank", "https://u:p@a.test/", "file:///etc/passwd"] {
+        for raw in [
+            "data:text/html,hi",
+            "about:blank",
+            "https://u:p@a.test/",
+            "file:///etc/passwd",
+        ] {
             assert!(GrantTarget::parse(raw).is_err(), "{raw}");
         }
         // A registrable domain under a multi-label suffix is allowed.
-        assert_eq!(domain("*.example.co.uk").canonical(), "https://*.example.co.uk:443");
-        assert_eq!(domain("*.me.github.io").canonical(), "https://*.me.github.io:443");
-        assert_eq!(domain("*.app.localhost").canonical(), "https://*.app.localhost:443");
-        assert_eq!(domain("*.example.com.au").canonical(), "https://*.example.com.au:443");
-        assert_eq!(domain("*.example.io").canonical(), "https://*.example.io:443");
+        assert_eq!(
+            domain("*.example.co.uk").canonical(),
+            "https://*.example.co.uk:443"
+        );
+        assert_eq!(
+            domain("*.me.github.io").canonical(),
+            "https://*.me.github.io:443"
+        );
+        assert_eq!(
+            domain("*.app.localhost").canonical(),
+            "https://*.app.localhost:443"
+        );
+        assert_eq!(
+            domain("*.example.com.au").canonical(),
+            "https://*.example.com.au:443"
+        );
+        assert_eq!(
+            domain("*.example.io").canonical(),
+            "https://*.example.io:443"
+        );
     }
 
     #[test]
     fn all_sites_covers_every_web_origin_and_exact_covers_one() {
         let all = GrantTarget::AllSites;
-        for raw in ["https://a.test/", "http://localhost:3000/", "http://127.0.0.1:8080/", "http://[::1]/"] {
+        for raw in [
+            "https://a.test/",
+            "http://localhost:3000/",
+            "http://127.0.0.1:8080/",
+            "http://[::1]/",
+        ] {
             assert!(all.covers(&origin(raw)), "{raw}");
         }
         let exact = domain("https://a.test");
@@ -404,7 +548,11 @@ mod tests {
 
     #[test]
     fn ordering_puts_broad_grants_first() {
-        let mut targets = vec![domain("https://b.test"), domain("*.example.com"), GrantTarget::AllSites];
+        let mut targets = vec![
+            domain("https://b.test"),
+            domain("*.example.com"),
+            GrantTarget::AllSites,
+        ];
         targets.sort();
         assert_eq!(targets[0], GrantTarget::AllSites);
         assert_eq!(targets[1].breadth(), GrantBreadth::Domain);

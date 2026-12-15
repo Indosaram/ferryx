@@ -1,12 +1,12 @@
+#[cfg(unix)]
+use crate::terminal::PtySession;
 use crate::{
     daemon::server::DaemonServer,
     remote::{server::create_remote_router, state::RemoteGatewayState},
 };
 #[cfg(unix)]
-use crate::terminal::PtySession;
-use futures_util::StreamExt;
-#[cfg(unix)]
 use futures_util::SinkExt;
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 #[cfg(unix)]

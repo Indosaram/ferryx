@@ -50,15 +50,20 @@ pub fn forget_tab(browser_id: &str) {
 }
 
 fn library_data_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, IpcError> {
-    crate::browser::data_paths::app_data_root(app).map_err(|error| IpcError::new(IpcErrorCode::IoError, error))
+    crate::browser::data_paths::app_data_root(app)
+        .map_err(|error| IpcError::new(IpcErrorCode::IoError, error))
 }
 
-pub(crate) fn library<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Arc<BrowserLibrary>, IpcError> {
+pub(crate) fn library<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Result<Arc<BrowserLibrary>, IpcError> {
     if let Some(library) = LIBRARY.get() {
         return Ok(Arc::clone(library));
     }
     let dir = library_data_dir(app)?;
-    Ok(Arc::clone(LIBRARY.get_or_init(|| Arc::new(BrowserLibrary::new(dir)))))
+    Ok(Arc::clone(
+        LIBRARY.get_or_init(|| Arc::new(BrowserLibrary::new(dir))),
+    ))
 }
 
 impl From<BookmarkError> for IpcError {
@@ -103,16 +108,18 @@ pub(crate) fn notify_imported<R: tauri::Runtime>(app: &AppHandle<R>) {
 /// Feeds a browser state change from either engine into history. Called from the places that
 /// publish `browser_state_changed`; the write runs on a blocking thread.
 pub fn observe_browser_state<R: tauri::Runtime>(app: &AppHandle<R>, state: &BrowserState) {
-    let Some(action) = recorder().observe(state) else { return };
+    let Some(action) = recorder().observe(state) else {
+        return;
+    };
     let Ok(library) = library(app) else { return };
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let result = crate::ipc::run_blocking(move || {
             library
                 .with_history(|history| match action {
-                    RecordAction::Visit { url, title } => {
-                        history.record_visit(&url, title.as_deref(), now_ms(), false).map(|_| ())
-                    }
+                    RecordAction::Visit { url, title } => history
+                        .record_visit(&url, title.as_deref(), now_ms(), false)
+                        .map(|_| ()),
                     RecordAction::Title { url, title } => history.update_title(&url, &title),
                 })
                 .map_err(IpcError::from)
@@ -151,11 +158,16 @@ fn bookmarks_view(library: &BrowserLibrary) -> Result<BookmarksView, IpcError> {
 }
 
 /// Runs a bookmark mutation, saves atomically, and answers the new tree.
-async fn mutate_bookmarks<R, T, F>(app: &AppHandle<R>, change: F) -> Result<(T, BookmarksView), IpcError>
+async fn mutate_bookmarks<R, T, F>(
+    app: &AppHandle<R>,
+    change: F,
+) -> Result<(T, BookmarksView), IpcError>
 where
     R: tauri::Runtime,
     T: Send + 'static,
-    F: FnOnce(&mut crate::browser::library::bookmarks::BookmarkStore) -> Result<T, BookmarkError> + Send + 'static,
+    F: FnOnce(&mut crate::browser::library::bookmarks::BookmarkStore) -> Result<T, BookmarkError>
+        + Send
+        + 'static,
 {
     let library = library(app)?;
     let result = crate::ipc::run_blocking(move || {
@@ -172,7 +184,9 @@ where
 }
 
 #[tauri::command]
-pub async fn cmd_browser_bookmarks_get<R: tauri::Runtime>(app: AppHandle<R>) -> Result<BookmarksView, IpcError> {
+pub async fn cmd_browser_bookmarks_get<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Result<BookmarksView, IpcError> {
     let library = library(&app)?;
     crate::ipc::run_blocking(move || bookmarks_view(&library)).await
 }
@@ -185,7 +199,11 @@ pub async fn cmd_browser_bookmark_add<R: tauri::Runtime>(
     parent_id: Option<String>,
 ) -> Result<Bookmark, IpcError> {
     let parent = parent_id.unwrap_or_else(|| BAR_ROOT.to_string());
-    Ok(mutate_bookmarks(&app, move |store| store.add_bookmark(&title, &url, &parent)).await?.0)
+    Ok(
+        mutate_bookmarks(&app, move |store| store.add_bookmark(&title, &url, &parent))
+            .await?
+            .0,
+    )
 }
 
 #[tauri::command]
@@ -195,7 +213,11 @@ pub async fn cmd_browser_bookmark_folder_create<R: tauri::Runtime>(
     parent_id: Option<String>,
 ) -> Result<BookmarkFolder, IpcError> {
     let parent = parent_id.unwrap_or_else(|| BAR_ROOT.to_string());
-    Ok(mutate_bookmarks(&app, move |store| store.create_folder(&name, &parent)).await?.0)
+    Ok(
+        mutate_bookmarks(&app, move |store| store.create_folder(&name, &parent))
+            .await?
+            .0,
+    )
 }
 
 #[tauri::command]
@@ -205,7 +227,11 @@ pub async fn cmd_browser_bookmark_update<R: tauri::Runtime>(
     title: Option<String>,
     url: Option<String>,
 ) -> Result<BookmarksView, IpcError> {
-    Ok(mutate_bookmarks(&app, move |store| store.update(&id, title.as_deref(), url.as_deref())).await?.1)
+    Ok(mutate_bookmarks(&app, move |store| {
+        store.update(&id, title.as_deref(), url.as_deref())
+    })
+    .await?
+    .1)
 }
 
 #[tauri::command]
@@ -215,7 +241,11 @@ pub async fn cmd_browser_bookmark_move<R: tauri::Runtime>(
     parent_id: String,
     index: Option<usize>,
 ) -> Result<BookmarksView, IpcError> {
-    Ok(mutate_bookmarks(&app, move |store| store.move_item(&id, &parent_id, index)).await?.1)
+    Ok(
+        mutate_bookmarks(&app, move |store| store.move_item(&id, &parent_id, index))
+            .await?
+            .1,
+    )
 }
 
 #[tauri::command]
@@ -223,7 +253,9 @@ pub async fn cmd_browser_bookmark_delete<R: tauri::Runtime>(
     app: AppHandle<R>,
     id: String,
 ) -> Result<BookmarksView, IpcError> {
-    Ok(mutate_bookmarks(&app, move |store| store.delete(&id)).await?.1)
+    Ok(mutate_bookmarks(&app, move |store| store.delete(&id))
+        .await?
+        .1)
 }
 
 /// Bulk insert for the import lane: `root` is "bar" or "other".
@@ -233,7 +265,11 @@ pub async fn cmd_browser_bookmarks_import<R: tauri::Runtime>(
     root: String,
     entries: Vec<ImportedBookmark>,
 ) -> Result<usize, IpcError> {
-    Ok(mutate_bookmarks(&app, move |store| store.import(&root, &entries)).await?.0)
+    Ok(
+        mutate_bookmarks(&app, move |store| store.import(&root, &entries))
+            .await?
+            .0,
+    )
 }
 
 #[tauri::command]
@@ -266,9 +302,15 @@ pub async fn cmd_browser_history_suggest<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-pub async fn cmd_browser_history_delete<R: tauri::Runtime>(app: AppHandle<R>, url: String) -> Result<bool, IpcError> {
+pub async fn cmd_browser_history_delete<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    url: String,
+) -> Result<bool, IpcError> {
     let library = library(&app)?;
-    let removed = crate::ipc::run_blocking(move || Ok(library.with_history(|history| history.delete_url(&url))?)).await?;
+    let removed = crate::ipc::run_blocking(move || {
+        Ok(library.with_history(|history| history.delete_url(&url))?)
+    })
+    .await?;
     notify(&app, LibraryChange::History);
     Ok(removed)
 }
@@ -284,7 +326,9 @@ pub async fn cmd_browser_history_clear<R: tauri::Runtime>(
     crate::ipc::run_blocking(move || {
         library.with_history(|history| match (from, to) {
             (None, None) => history.clear_all(),
-            (from, to) => history.clear_range(from.unwrap_or(0), to.unwrap_or(i64::MAX)).map(|_| ()),
+            (from, to) => history
+                .clear_range(from.unwrap_or(0), to.unwrap_or(i64::MAX))
+                .map(|_| ()),
         })?;
         Ok(())
     })
@@ -300,7 +344,10 @@ pub async fn cmd_browser_history_import<R: tauri::Runtime>(
     visits: Vec<ImportedVisit>,
 ) -> Result<usize, IpcError> {
     let library = library(&app)?;
-    let inserted = crate::ipc::run_blocking(move || Ok(library.with_history(|history| history.import(&visits))?)).await?;
+    let inserted = crate::ipc::run_blocking(move || {
+        Ok(library.with_history(|history| history.import(&visits))?)
+    })
+    .await?;
     notify(&app, LibraryChange::History);
     Ok(inserted)
 }
@@ -321,11 +368,18 @@ pub async fn cmd_browser_history_migrate_legacy<R: tauri::Runtime>(
 ) -> Result<LegacyMigration, IpcError> {
     let library = library(&app)?;
     let result = crate::ipc::run_blocking(move || {
-        let imported = library
-            .with_history(|history| history.import_once(LEGACY_MIGRATION_KEY, &now_ms().to_string(), &visits))?;
+        let imported = library.with_history(|history| {
+            history.import_once(LEGACY_MIGRATION_KEY, &now_ms().to_string(), &visits)
+        })?;
         Ok(match imported {
-            Some(imported) => LegacyMigration { imported, already_migrated: false },
-            None => LegacyMigration { imported: 0, already_migrated: true },
+            Some(imported) => LegacyMigration {
+                imported,
+                already_migrated: false,
+            },
+            None => LegacyMigration {
+                imported: 0,
+                already_migrated: true,
+            },
         })
     })
     .await?;
@@ -345,20 +399,38 @@ pub fn cmd_browser_history_set_enabled(enabled: bool) {
 /// Opt-in search-engine suggestions. Any failure (offline, timeout, unexpected body) is an
 /// error the omnibox answers by showing local suggestions only.
 #[tauri::command]
-pub async fn cmd_browser_search_suggest(engine: String, query: String) -> Result<Vec<String>, IpcError> {
+pub async fn cmd_browser_search_suggest(
+    engine: String,
+    query: String,
+) -> Result<Vec<String>, IpcError> {
     let unavailable = |message: String| IpcError::new(IpcErrorCode::HostUnavailable, message);
     if query.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let url = suggest::suggest_url(&engine, &query)
-        .ok_or_else(|| IpcError::new(IpcErrorCode::InvalidArgument, format!("unknown search engine: {engine}")))?;
+    let url = suggest::suggest_url(&engine, &query).ok_or_else(|| {
+        IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            format!("unknown search engine: {engine}"),
+        )
+    })?;
     let client = suggest_http_client()?;
-    let response = client.get(url).send().await.map_err(|error| unavailable(error.to_string()))?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| unavailable(error.to_string()))?;
     if !response.status().is_success() {
-        return Err(unavailable(format!("suggest endpoint answered {}", response.status())));
+        return Err(unavailable(format!(
+            "suggest endpoint answered {}",
+            response.status()
+        )));
     }
-    let body = response.bytes().await.map_err(|error| unavailable(error.to_string()))?;
-    suggest::parse_open_search(&body, 6).ok_or_else(|| unavailable("suggest endpoint sent an unexpected body".into()))
+    let body = response
+        .bytes()
+        .await
+        .map_err(|error| unavailable(error.to_string()))?;
+    suggest::parse_open_search(&body, 6)
+        .ok_or_else(|| unavailable("suggest endpoint sent an unexpected body".into()))
 }
 
 #[cfg(test)]

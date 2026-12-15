@@ -3,7 +3,8 @@ use std::ffi::{c_int, c_void};
 use std::ptr;
 
 use fxsh::types::{
-    Cell, ClipboardTarget, Color, Cursor, CursorStyle, Delta, Hyperlink, Modes, MouseEncoding, MouseMode, Palette, RowData, UiEvent, UiEventKind,
+    Cell, ClipboardTarget, Color, Cursor, CursorStyle, Delta, Hyperlink, Modes, MouseEncoding,
+    MouseMode, Palette, RowData, UiEvent, UiEventKind,
 };
 use session_core::replica::{
     normalize_size, palette_encoded_len, row_encoded_len, Replica, CURSOR_ENCODED_LEN,
@@ -83,12 +84,16 @@ unsafe extern "C" fn on_write_pty(_t: Terminal, ud: *mut c_void, data: *const u8
         return;
     }
     let sink = unsafe { &mut *(ud as *mut Sink) };
-    sink.effects.push(Effect::VtReply(unsafe { std::slice::from_raw_parts(data, len) }.to_vec()));
+    sink.effects.push(Effect::VtReply(
+        unsafe { std::slice::from_raw_parts(data, len) }.to_vec(),
+    ));
 }
 
 unsafe extern "C" fn on_bell(_t: Terminal, ud: *mut c_void) {
     if !ud.is_null() {
-        unsafe { &mut *(ud as *mut Sink) }.effects.push(Effect::Ui(UiEventKind::Bell));
+        unsafe { &mut *(ud as *mut Sink) }
+            .effects
+            .push(Effect::Ui(UiEventKind::Bell));
     }
 }
 
@@ -97,11 +102,22 @@ unsafe extern "C" fn on_size(_t: Terminal, ud: *mut c_void, out: *mut SizeReport
         return false;
     }
     let sink = unsafe { &*(ud as *const Sink) };
-    unsafe { *out = SizeReport { rows: sink.rows, columns: sink.cols, cell_width: 8, cell_height: 16 } };
+    unsafe {
+        *out = SizeReport {
+            rows: sink.rows,
+            columns: sink.cols,
+            cell_width: 8,
+            cell_height: 16,
+        }
+    };
     true
 }
 
-unsafe extern "C" fn on_device_attributes(_t: Terminal, _ud: *mut c_void, out: *mut DeviceAttributes) -> bool {
+unsafe extern "C" fn on_device_attributes(
+    _t: Terminal,
+    _ud: *mut c_void,
+    out: *mut DeviceAttributes,
+) -> bool {
     if out.is_null() {
         return false;
     }
@@ -128,7 +144,11 @@ unsafe extern "C" fn on_clipboard_write(_t: Terminal, ud: *mut c_void, w: *const
         CLIPBOARD_SELECTION | CLIPBOARD_PRIMARY => ClipboardTarget::Primary,
         _ => ClipboardTarget::Clipboard,
     };
-    let contents = if w.contents.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(w.contents, w.contents_len) } };
+    let contents = if w.contents.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(w.contents, w.contents_len) }
+    };
     let text = contents
         .iter()
         .find(|c| c.mime.bytes().starts_with(b"text/plain"))
@@ -136,16 +156,26 @@ unsafe extern "C" fn on_clipboard_write(_t: Terminal, ud: *mut c_void, w: *const
         .and_then(|c| std::str::from_utf8(c.data.bytes()).ok());
     let queued = text.is_some();
     if let Some(text) = text {
-        unsafe { &mut *(ud as *mut Sink) }.effects.push(Effect::Ui(UiEventKind::ClipboardWrite { target, text: text.to_owned() }));
+        unsafe { &mut *(ud as *mut Sink) }
+            .effects
+            .push(Effect::Ui(UiEventKind::ClipboardWrite {
+                target,
+                text: text.to_owned(),
+            }));
     }
-    let reply_end = std::mem::offset_of!(ClipboardWrite, reply) + std::mem::size_of::<Option<ClipboardWriteReplyFn>>();
+    let reply_end = std::mem::offset_of!(ClipboardWrite, reply)
+        + std::mem::size_of::<Option<ClipboardWriteReplyFn>>();
     if w.size < reply_end {
         return;
     }
     if let Some(reply_fn) = w.reply {
         let reply = ClipboardWriteReply {
             size: std::mem::size_of::<ClipboardWriteReply>(),
-            result: if queued { CLIPBOARD_WRITE_SUCCESS } else { CLIPBOARD_WRITE_UNSUPPORTED },
+            result: if queued {
+                CLIPBOARD_WRITE_SUCCESS
+            } else {
+                CLIPBOARD_WRITE_UNSUPPORTED
+            },
             remember: false,
         };
         unsafe { reply_fn(write, &reply) };
@@ -166,7 +196,9 @@ unsafe extern "C" fn on_notification(_t: Terminal, ud: *mut c_void, n: *const De
     while body.len() > 4096 {
         body.pop();
     }
-    unsafe { &mut *(ud as *mut Sink) }.effects.push(Effect::Ui(UiEventKind::Notification { title, body }));
+    unsafe { &mut *(ud as *mut Sink) }
+        .effects
+        .push(Effect::Ui(UiEventKind::Notification { title, body }));
 }
 
 impl VtEngine {
@@ -175,29 +207,92 @@ impl VtEngine {
         let mut term: Terminal = ptr::null_mut();
         let mut render: RenderState = ptr::null_mut();
         unsafe {
-            check(ghostty_terminal_new(ptr::null(), &mut term, cols, rows), "terminal_new");
-            check(ghostty_render_state_new(ptr::null(), &mut render), "render_state_new");
+            check(
+                ghostty_terminal_new(ptr::null(), &mut term, cols, rows),
+                "terminal_new",
+            );
+            check(
+                ghostty_render_state_new(ptr::null(), &mut render),
+                "render_state_new",
+            );
         }
-        let mut sink = Box::new(Sink { effects: Vec::new(), cols, rows });
+        let mut sink = Box::new(Sink {
+            effects: Vec::new(),
+            cols,
+            rows,
+        });
         let ud = &mut *sink as *mut Sink as *const c_void;
         unsafe {
             check(ghostty_terminal_set(term, OPT_USERDATA, ud), "set userdata");
-            check(ghostty_terminal_set(term, OPT_WRITE_PTY, on_write_pty as *const c_void), "set write_pty");
-            check(ghostty_terminal_set(term, OPT_BELL, on_bell as *const c_void), "set bell");
-            check(ghostty_terminal_set(term, OPT_SIZE, on_size as *const c_void), "set size");
-            check(ghostty_terminal_set(term, OPT_DEVICE_ATTRIBUTES, on_device_attributes as *const c_void), "set da");
-            check(ghostty_terminal_set(term, OPT_CLIPBOARD_WRITE, on_clipboard_write as *const c_void), "set clipboard");
-            check(ghostty_terminal_set(term, OPT_DESKTOP_NOTIFICATION, on_notification as *const c_void), "set notification");
-            check(ghostty_terminal_set(term, OPT_SCROLLBACK_MAX_BYTES, ptr::null()), "unset scrollback bytes");
+            check(
+                ghostty_terminal_set(term, OPT_WRITE_PTY, on_write_pty as *const c_void),
+                "set write_pty",
+            );
+            check(
+                ghostty_terminal_set(term, OPT_BELL, on_bell as *const c_void),
+                "set bell",
+            );
+            check(
+                ghostty_terminal_set(term, OPT_SIZE, on_size as *const c_void),
+                "set size",
+            );
+            check(
+                ghostty_terminal_set(
+                    term,
+                    OPT_DEVICE_ATTRIBUTES,
+                    on_device_attributes as *const c_void,
+                ),
+                "set da",
+            );
+            check(
+                ghostty_terminal_set(
+                    term,
+                    OPT_CLIPBOARD_WRITE,
+                    on_clipboard_write as *const c_void,
+                ),
+                "set clipboard",
+            );
+            check(
+                ghostty_terminal_set(
+                    term,
+                    OPT_DESKTOP_NOTIFICATION,
+                    on_notification as *const c_void,
+                ),
+                "set notification",
+            );
+            check(
+                ghostty_terminal_set(term, OPT_SCROLLBACK_MAX_BYTES, ptr::null()),
+                "unset scrollback bytes",
+            );
             let lines = scrollback_lines;
-            check(ghostty_terminal_set(term, OPT_SCROLLBACK_MAX_LINES, &lines as *const usize as *const c_void), "set scrollback lines");
+            check(
+                ghostty_terminal_set(
+                    term,
+                    OPT_SCROLLBACK_MAX_LINES,
+                    &lines as *const usize as *const c_void,
+                ),
+                "set scrollback lines",
+            );
             let image_limit: u64 = KITTY_IMAGE_STORAGE_LIMIT;
             check(
-                ghostty_terminal_set(term, OPT_KITTY_IMAGE_STORAGE_LIMIT, &image_limit as *const u64 as *const c_void),
+                ghostty_terminal_set(
+                    term,
+                    OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                    &image_limit as *const u64 as *const c_void,
+                ),
                 "set kitty image storage limit",
             );
         }
-        let mut e = VtEngine { term, render, sink, sb_rows: 0, cols, rows, screen: 0, anchor: None };
+        let mut e = VtEngine {
+            term,
+            render,
+            sink,
+            sb_rows: 0,
+            cols,
+            rows,
+            screen: 0,
+            anchor: None,
+        };
         e.arm();
         e
     }
@@ -223,7 +318,12 @@ impl VtEngine {
         let (cols, rows) = normalize_size(cols, rows);
         self.sink.cols = cols;
         self.sink.rows = rows;
-        unsafe { check(ghostty_terminal_resize(self.term, cols, rows, 8, 16), "resize") };
+        unsafe {
+            check(
+                ghostty_terminal_resize(self.term, cols, rows, 8, 16),
+                "resize",
+            )
+        };
         self.observe()
     }
 
@@ -261,7 +361,16 @@ impl VtEngine {
         }
         let y = (self.sb_rows - 1) as u32;
         let mut tracked: Tracked = ptr::null_mut();
-        unsafe { check(ghostty_terminal_grid_ref_track(self.term, Point::new(POINT_HISTORY, 0, y), &mut tracked), "grid_ref_track") };
+        unsafe {
+            check(
+                ghostty_terminal_grid_ref_track(
+                    self.term,
+                    Point::new(POINT_HISTORY, 0, y),
+                    &mut tracked,
+                ),
+                "grid_ref_track",
+            )
+        };
         let hash = self.row_hash(POINT_HISTORY, y, self.cols);
         self.anchor = Some(Anchor { tracked, hash, y });
     }
@@ -271,26 +380,40 @@ impl VtEngine {
     /// misses a rewrite; it may report one that did not happen.
     fn observe(&mut self) -> Step {
         let before = self.sb_rows;
-        let (cols, rows, screen): (u16, u16, c_int) = (self.get_ok(DATA_COLS), self.get_ok(DATA_ROWS), self.get_ok(DATA_ACTIVE_SCREEN));
+        let (cols, rows, screen): (u16, u16, c_int) = (
+            self.get_ok(DATA_COLS),
+            self.get_ok(DATA_ROWS),
+            self.get_ok(DATA_ACTIVE_SCREEN),
+        );
         let sb: usize = self.get_ok(DATA_SCROLLBACK_ROWS);
         let step = if cols != self.cols || rows != self.rows || screen != self.screen {
             Step::Rewritten
         } else {
             match &self.anchor {
-                None if before == 0 => Step::Appended { evicted: 0, appended: sb },
+                None if before == 0 => Step::Appended {
+                    evicted: 0,
+                    appended: sb,
+                },
                 None => Step::Rewritten,
                 Some(a) => {
                     let mut c = PointCoordinate::default();
                     let live = unsafe { ghostty_tracked_grid_ref_has_value(a.tracked) }
-                        && unsafe { ghostty_tracked_grid_ref_point(a.tracked, POINT_HISTORY, &mut c) } == SUCCESS;
+                        && unsafe {
+                            ghostty_tracked_grid_ref_point(a.tracked, POINT_HISTORY, &mut c)
+                        } == SUCCESS;
                     if !live || c.y > a.y || c.y as usize >= sb {
                         Step::Rewritten
                     } else {
                         let evicted = (a.y - c.y) as usize;
-                        if sb + evicted < before || self.row_hash(POINT_HISTORY, c.y, cols) != a.hash {
+                        if sb + evicted < before
+                            || self.row_hash(POINT_HISTORY, c.y, cols) != a.hash
+                        {
                             Step::Rewritten
                         } else {
-                            Step::Appended { evicted, appended: sb + evicted - before }
+                            Step::Appended {
+                                evicted,
+                                appended: sb + evicted - before,
+                            }
                         }
                     }
                 }
@@ -302,14 +425,29 @@ impl VtEngine {
 
     fn read_row(&self, tag: c_int, y: u32, cols: u16, links: &mut LinkTable) -> RowData {
         let mut gref = GridRef::default();
-        unsafe { check(ghostty_terminal_grid_ref(self.term, Point::new(tag, 0, y), &mut gref), "grid_ref") };
+        unsafe {
+            check(
+                ghostty_terminal_grid_ref(self.term, Point::new(tag, 0, y), &mut gref),
+                "grid_ref",
+            )
+        };
         let mut row: Row = 0;
         unsafe { check(ghostty_grid_ref_row(&gref, &mut row), "grid_ref_row") };
         let mut wrapped = false;
-        unsafe { check(ghostty_row_get(row, ROW_WRAP, &mut wrapped as *mut bool as *mut c_void), "row_get wrap") };
+        unsafe {
+            check(
+                ghostty_row_get(row, ROW_WRAP, &mut wrapped as *mut bool as *mut c_void),
+                "row_get wrap",
+            )
+        };
         let mut cells = Vec::with_capacity(cols as usize);
         for x in 0..cols {
-            unsafe { check(ghostty_terminal_grid_ref(self.term, Point::new(tag, x, y), &mut gref), "grid_ref") };
+            unsafe {
+                check(
+                    ghostty_terminal_grid_ref(self.term, Point::new(tag, x, y), &mut gref),
+                    "grid_ref",
+                )
+            };
             cells.push(self.read_cell(&gref, links));
         }
         RowData { wrapped, cells }
@@ -319,7 +457,12 @@ impl VtEngine {
         let mut raw: sys::Cell = 0;
         unsafe { check(ghostty_grid_ref_cell(gref, &mut raw), "grid_ref_cell") };
         let mut wide: u32 = 0;
-        unsafe { check(ghostty_cell_get(raw, CELL_WIDE, &mut wide as *mut u32 as *mut c_void), "cell wide") };
+        unsafe {
+            check(
+                ghostty_cell_get(raw, CELL_WIDE, &mut wide as *mut u32 as *mut c_void),
+                "cell wide",
+            )
+        };
         let mut cps = [0u32; 64];
         let mut n = 0usize;
         let r = unsafe { ghostty_grid_ref_graphemes(gref, cps.as_mut_ptr(), cps.len(), &mut n) };
@@ -371,9 +514,13 @@ impl VtEngine {
         set(st.overline, 10, &mut attrs);
         let mut ubuf = [0u8; URI_MAX];
         let mut ulen = 0usize;
-        let hr = unsafe { ghostty_grid_ref_hyperlink_uri(gref, ubuf.as_mut_ptr(), ubuf.len(), &mut ulen) };
+        let hr = unsafe {
+            ghostty_grid_ref_hyperlink_uri(gref, ubuf.as_mut_ptr(), ubuf.len(), &mut ulen)
+        };
         let hyperlink_id = if hr == SUCCESS && ulen > 0 {
-            std::str::from_utf8(&ubuf[..ulen]).ok().map_or(0, |u| links.intern(u))
+            std::str::from_utf8(&ubuf[..ulen])
+                .ok()
+                .map_or(0, |u| links.intern(u))
         } else {
             0
         };
@@ -390,7 +537,10 @@ impl VtEngine {
     }
 
     fn mode(&self, m: u16) -> bool {
-        let mut mc = ModeConfig { mode: m, value: false };
+        let mut mc = ModeConfig {
+            mode: m,
+            value: false,
+        };
         self.get(DATA_MODE, &mut mc) == SUCCESS && mc.value
     }
 
@@ -439,7 +589,11 @@ impl VtEngine {
         } else {
             MouseEncoding::Default
         };
-        Modes { flags, mouse_mode, mouse_encoding }
+        Modes {
+            flags,
+            mouse_mode,
+            mouse_encoding,
+        }
     }
 
     fn rgb(&self, key: c_int, default_key: c_int) -> Color {
@@ -457,8 +611,14 @@ impl VtEngine {
         let mut cur = [Rgb::default(); 256];
         let mut def = [Rgb::default(); 256];
         check(self.get(DATA_COLOR_PALETTE, &mut cur), "palette");
-        check(self.get(DATA_COLOR_PALETTE_DEFAULT, &mut def), "palette default");
-        let overrides = (0..256usize).filter(|i| cur[*i] != def[*i]).map(|i| (i as u8, (cur[i].r, (cur[i].g, cur[i].b)))).collect();
+        check(
+            self.get(DATA_COLOR_PALETTE_DEFAULT, &mut def),
+            "palette default",
+        );
+        let overrides = (0..256usize)
+            .filter(|i| cur[*i] != def[*i])
+            .map(|i| (i as u8, (cur[i].r, (cur[i].g, cur[i].b))))
+            .collect();
         let cursor_color = match self.rgb(DATA_COLOR_CURSOR, DATA_COLOR_CURSOR_DEFAULT) {
             Color::Default => None,
             c => Some(c),
@@ -472,12 +632,29 @@ impl VtEngine {
     }
 
     fn cursor(&self) -> Cursor {
-        unsafe { check(ghostty_render_state_update(self.render, self.term), "render_state_update") };
+        unsafe {
+            check(
+                ghostty_render_state_update(self.render, self.term),
+                "render_state_update",
+            )
+        };
         let (mut style, mut visible, mut blinking): (c_int, bool, bool) = (1, true, false);
         unsafe {
-            ghostty_render_state_get(self.render, RS_CURSOR_VISUAL_STYLE, &mut style as *mut c_int as *mut c_void);
-            ghostty_render_state_get(self.render, RS_CURSOR_VISIBLE, &mut visible as *mut bool as *mut c_void);
-            ghostty_render_state_get(self.render, RS_CURSOR_BLINKING, &mut blinking as *mut bool as *mut c_void);
+            ghostty_render_state_get(
+                self.render,
+                RS_CURSOR_VISUAL_STYLE,
+                &mut style as *mut c_int as *mut c_void,
+            );
+            ghostty_render_state_get(
+                self.render,
+                RS_CURSOR_VISIBLE,
+                &mut visible as *mut bool as *mut c_void,
+            );
+            ghostty_render_state_get(
+                self.render,
+                RS_CURSOR_BLINKING,
+                &mut blinking as *mut bool as *mut c_void,
+            );
         }
         let style = match style {
             0 => CursorStyle::Bar,
@@ -485,7 +662,13 @@ impl VtEngine {
             _ => CursorStyle::Block,
         };
         let (x, y): (u16, u16) = (self.get_ok(DATA_CURSOR_X), self.get_ok(DATA_CURSOR_Y));
-        Cursor { row: y.min(self.rows.saturating_sub(1)), col: x.min(self.cols.saturating_sub(1)), style, blinking, visible }
+        Cursor {
+            row: y.min(self.rows.saturating_sub(1)),
+            col: x.min(self.cols.saturating_sub(1)),
+            style,
+            blinking,
+            visible,
+        }
     }
 
     fn title(&self) -> String {
@@ -502,8 +685,18 @@ impl VtEngine {
     }
 
     pub fn read_screen(&self, links: &mut LinkTable) -> ScreenState {
-        let screen = (0..self.rows as u32).map(|y| self.read_row(POINT_ACTIVE, y, self.cols, links)).collect();
-        ScreenState { cols: self.cols, rows: self.rows, screen, cursor: self.cursor(), modes: self.modes(), palette: self.palette(), title: self.title() }
+        let screen = (0..self.rows as u32)
+            .map(|y| self.read_row(POINT_ACTIVE, y, self.cols, links))
+            .collect();
+        ScreenState {
+            cols: self.cols,
+            rows: self.rows,
+            screen,
+            cursor: self.cursor(),
+            modes: self.modes(),
+            palette: self.palette(),
+            title: self.title(),
+        }
     }
 
     pub fn scrollback_rows(&self) -> usize {
@@ -516,10 +709,13 @@ impl VtEngine {
     /// instead of the session task panicking.
     pub fn compress_step(&mut self) -> CompressStep {
         let mut raw: c_int = COMPRESSION_RESULT_UNSUPPORTED;
-        let r = unsafe { ghostty_terminal_compress(self.term, COMPRESSION_MODE_INCREMENTAL, &mut raw) };
+        let r =
+            unsafe { ghostty_terminal_compress(self.term, COMPRESSION_MODE_INCREMENTAL, &mut raw) };
         if r != SUCCESS {
             // This crate carries no logging dependency; stderr is the host's log.
-            eprintln!("WARN ferryx-vt: libghostty-vt compress failed: {r}; idle compression stopped");
+            eprintln!(
+                "WARN ferryx-vt: libghostty-vt compress failed: {r}; idle compression stopped"
+            );
             return CompressStep::Unsupported;
         }
         match raw {
@@ -532,7 +728,12 @@ impl VtEngine {
     /// Opaque token that changes whenever compression work may have appeared.
     pub fn compression_activity(&self) -> u64 {
         let mut activity: u64 = 0;
-        unsafe { check(ghostty_terminal_compression_activity(self.term, &mut activity), "compression_activity") };
+        unsafe {
+            check(
+                ghostty_terminal_compression_activity(self.term, &mut activity),
+                "compression_activity",
+            )
+        };
         activity
     }
 
@@ -540,7 +741,13 @@ impl VtEngine {
     /// Kitty graphics are disabled at build time.
     pub fn kitty_image_storage_limit(&self) -> Option<u64> {
         let mut limit: u64 = 0;
-        let r = unsafe { ghostty_terminal_get(self.term, DATA_KITTY_IMAGE_STORAGE_LIMIT, &mut limit as *mut u64 as *mut c_void) };
+        let r = unsafe {
+            ghostty_terminal_get(
+                self.term,
+                DATA_KITTY_IMAGE_STORAGE_LIMIT,
+                &mut limit as *mut u64 as *mut c_void,
+            )
+        };
         if r == NO_VALUE {
             return None;
         }
@@ -549,7 +756,9 @@ impl VtEngine {
     }
 
     pub fn read_scrollback(&self, from: usize, links: &mut LinkTable) -> Vec<RowData> {
-        (from..self.sb_rows).map(|y| self.read_row(POINT_HISTORY, y as u32, self.cols, links)).collect()
+        (from..self.sb_rows)
+            .map(|y| self.read_row(POINT_HISTORY, y as u32, self.cols, links))
+            .collect()
     }
 }
 
@@ -724,15 +933,18 @@ impl HostTerminal {
             match e {
                 Effect::VtReply(b) => vt_replies.push(b),
                 Effect::Ui(kind) => {
-                    ui_events.push(UiEvent { event_id: self.next_event_id, kind });
+                    ui_events.push(UiEvent {
+                        event_id: self.next_event_id,
+                        kind,
+                    });
                     self.next_event_id += 1;
                 }
             }
         }
         evicted_any |= self.enforce_limit(&mut appended_rows);
         let delta = screen_diff.map(|diff| {
-            let evicted_before =
-                (evicted_any && had_scrollback).then(|| self.replica.first_line_id().unwrap_or(self.next_line_id));
+            let evicted_before = (evicted_any && had_scrollback)
+                .then(|| self.replica.first_line_id().unwrap_or(self.next_line_id));
             Delta {
                 subscription_id: 0,
                 base_revision: 0,
@@ -751,7 +963,13 @@ impl HostTerminal {
             }
         });
         let changed = rewritten || delta.as_ref().is_some_and(state_changed);
-        Advance { rewritten, changed, delta, vt_replies, ui_events }
+        Advance {
+            rewritten,
+            changed,
+            delta,
+            vt_replies,
+            ui_events,
+        }
     }
 
     fn apply_screen_diff(&mut self) -> ScreenDiff {
@@ -797,13 +1015,23 @@ impl HostTerminal {
             .uris
             .iter()
             .filter(|(id, uri)| self.replica.hyperlinks.get(id) != Some(uri))
-            .map(|(id, uri)| Hyperlink { id: *id, uri: uri.clone() })
+            .map(|(id, uri)| Hyperlink {
+                id: *id,
+                uri: uri.clone(),
+            })
             .collect();
         if !hyperlinks_added.is_empty() || self.replica.hyperlinks.len() != self.links.uris.len() {
             self.replica.hyperlinks = self.links.uris.clone();
             self.links_bytes = self.replica.hyperlinks.values().map(|u| 8 + u.len()).sum();
         }
-        ScreenDiff { cursor, modes, palette, title, dirty_rows, hyperlinks_added }
+        ScreenDiff {
+            cursor,
+            modes,
+            palette,
+            title,
+            dirty_rows,
+            hyperlinks_added,
+        }
     }
 
     fn push_back_row(&mut self, row: RowData) {
@@ -912,15 +1140,25 @@ mod tests {
     fn reference_non_scrollback_len(r: &Replica) -> usize {
         let screen: usize = r.screen.iter().map(codec_len).sum();
         let links: usize = r.hyperlinks.iter().map(|(_, u)| 8 + u.len()).sum();
-        256 + screen + codec_len(&r.cursor) + codec_len(&r.modes) + codec_len(&r.palette) + 4 + r.title.len() + links
+        256 + screen
+            + codec_len(&r.cursor)
+            + codec_len(&r.modes)
+            + codec_len(&r.palette)
+            + 4
+            + r.title.len()
+            + links
     }
 
     #[test]
     fn incremental_non_scrollback_len_and_in_place_diff_match_reference() {
         let mut t = HostTerminal::new(40, 6, 100);
-        assert_eq!(t.non_scrollback_len(), reference_non_scrollback_len(&t.replica));
+        assert_eq!(
+            t.non_scrollback_len(),
+            reference_non_scrollback_len(&t.replica)
+        );
 
-        let adv = t.feed(b"hello \x1b[1;31mworld\x1b[0m\x1b]0;title-1\x07\x1b]4;1;rgb:11/22/33\x1b\\");
+        let adv =
+            t.feed(b"hello \x1b[1;31mworld\x1b[0m\x1b]0;title-1\x07\x1b]4;1;rgb:11/22/33\x1b\\");
         assert!(!adv.rewritten);
         assert!(adv.changed);
         let d = adv.delta.as_ref().expect("delta");
@@ -928,21 +1166,33 @@ mod tests {
         assert_eq!(d.dirty_rows[0].0, 0);
         assert_eq!(d.title.as_deref(), Some("title-1"));
         assert!(d.palette.is_some());
-        assert_eq!(t.non_scrollback_len(), reference_non_scrollback_len(&t.replica));
+        assert_eq!(
+            t.non_scrollback_len(),
+            reference_non_scrollback_len(&t.replica)
+        );
 
         // Unchanged feed produces no dirty rows and preserves exact cached lengths.
         let noop = t.feed(b"");
         assert!(!noop.rewritten);
         assert!(!noop.changed);
         assert!(noop.delta.as_ref().unwrap().dirty_rows.is_empty());
-        assert_eq!(t.non_scrollback_len(), reference_non_scrollback_len(&t.replica));
+        assert_eq!(
+            t.non_scrollback_len(),
+            reference_non_scrollback_len(&t.replica)
+        );
 
         // Hyperlinks add and then clear on rewrite.
         t.feed(b"\r\n\x1b]8;;https://ex.com/test\x1b\\click\x1b]8;;\x1b\\");
-        assert_eq!(t.non_scrollback_len(), reference_non_scrollback_len(&t.replica));
+        assert_eq!(
+            t.non_scrollback_len(),
+            reference_non_scrollback_len(&t.replica)
+        );
 
         let resized = t.resize(50, 8);
         assert!(resized.rewritten);
-        assert_eq!(t.non_scrollback_len(), reference_non_scrollback_len(&t.replica));
+        assert_eq!(
+            t.non_scrollback_len(),
+            reference_non_scrollback_len(&t.replica)
+        );
     }
 }

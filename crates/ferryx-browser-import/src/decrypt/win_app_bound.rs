@@ -15,9 +15,9 @@ use std::path::Path;
 #[cfg(windows)]
 use std::ptr;
 #[cfg(windows)]
-use windows::core::{IUnknown, Interface, GUID};
-#[cfg(windows)]
 use windows::core::BSTR;
+#[cfg(windows)]
+use windows::core::{IUnknown, Interface, GUID};
 #[cfg(windows)]
 use windows::Win32::Foundation::{LocalFree, SysAllocStringByteLen, SysStringByteLen, HLOCAL};
 #[cfg(windows)]
@@ -160,7 +160,8 @@ impl WindowsAppBoundDecryptor {
                         let key = Zeroizing::new(slice.to_vec());
                         // The DPAPI buffer holds the key too; clear it before handing it back.
                         slice.zeroize();
-                        let _ = LocalFree(Some(HLOCAL(output_blob.pbData as *mut std::ffi::c_void)));
+                        let _ =
+                            LocalFree(Some(HLOCAL(output_blob.pbData as *mut std::ffi::c_void)));
                         key
                     };
                     return Some(Self { aes_key: key });
@@ -305,8 +306,7 @@ fn decrypt_key(
 #[doc(hidden)]
 #[cfg(any(test, feature = "testing"))]
 #[cfg(windows)]
-pub type ComDecryptOverride =
-    fn(&str, &[u8]) -> Result<Zeroizing<Vec<u8>>, AppBoundKeyError>;
+pub type ComDecryptOverride = fn(&str, &[u8]) -> Result<Zeroizing<Vec<u8>>, AppBoundKeyError>;
 
 #[doc(hidden)]
 #[cfg(any(test, feature = "testing"))]
@@ -338,8 +338,10 @@ fn decrypt_via_com(
         };
         let clsid = guid(config.clsid)?;
 
-        let unknown: IUnknown = CoCreateInstance(&clsid, None, CLSCTX_LOCAL_SERVER)
-            .map_err(|e| AppBoundKeyError::Unavailable(format!("CoCreateInstance failed: {}", e)))?;
+        let unknown: IUnknown =
+            CoCreateInstance(&clsid, None, CLSCTX_LOCAL_SERVER).map_err(|e| {
+                AppBoundKeyError::Unavailable(format!("CoCreateInstance failed: {}", e))
+            })?;
 
         // Query the IElevator interfaces in order; the first one the service proxies wins.
         let mut elevator_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -415,7 +417,12 @@ unsafe fn call_decrypt_data(
     let mut plaintext_raw: *const u16 = std::ptr::null();
     let mut last_error: u32 = 0;
 
-    let hr = decrypt_fn(unknown_ptr, ciphertext.as_ptr(), &mut plaintext_raw, &mut last_error);
+    let hr = decrypt_fn(
+        unknown_ptr,
+        ciphertext.as_ptr(),
+        &mut plaintext_raw,
+        &mut last_error,
+    );
     // Owns (and frees on drop) whatever the service returned, even on failure.
     let plaintext = BSTR::from_raw(plaintext_raw);
 
@@ -427,9 +434,7 @@ unsafe fn call_decrypt_data(
             last_error,
             "elevation service refused the app-bound key"
         );
-        return Err(AppBoundKeyError::Refused {
-            hresult: hr as u32,
-        });
+        return Err(AppBoundKeyError::Refused { hresult: hr as u32 });
     }
 
     if plaintext_raw.is_null() {
@@ -476,13 +481,17 @@ mod review_tests {
     fn windows_core_guid_ok(text: &str) -> bool {
         let parts: Vec<&str> = text.split('-').collect();
         parts.iter().map(|p| p.len()).collect::<Vec<_>>() == [8, 4, 4, 4, 12]
-            && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+            && parts
+                .iter()
+                .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
     }
 
     #[test]
     fn review_invalid_windows_key_returns_error_without_panicking() {
         for len in [0, 16, 31, 33] {
-            let decryptor = WindowsAppBoundDecryptor { aes_key: Zeroizing::new(vec![0; len]) };
+            let decryptor = WindowsAppBoundDecryptor {
+                aes_key: Zeroizing::new(vec![0; len]),
+            };
             assert!(decryptor.decrypt_cookie(&[0; 28]).is_err());
         }
     }
@@ -496,21 +505,33 @@ mod review_tests {
         plain.extend_from_slice(b"session-value");
         let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
         let mut blob = iv.to_vec();
-        blob.extend(cipher.encrypt(Nonce::from_slice(&iv), plain.as_slice()).unwrap());
-        let decryptor = WindowsAppBoundDecryptor { aes_key: Zeroizing::new(key.to_vec()) };
+        blob.extend(
+            cipher
+                .encrypt(Nonce::from_slice(&iv), plain.as_slice())
+                .unwrap(),
+        );
+        let decryptor = WindowsAppBoundDecryptor {
+            aes_key: Zeroizing::new(key.to_vec()),
+        };
 
         assert_eq!(
-            decryptor.decrypt_bound_cookie(&blob, 24, ".example.com").unwrap(),
+            decryptor
+                .decrypt_bound_cookie(&blob, 24, ".example.com")
+                .unwrap(),
             "session-value"
         );
-        assert!(decryptor.decrypt_bound_cookie(&blob, 24, ".other.com").is_err());
+        assert!(decryptor
+            .decrypt_bound_cookie(&blob, 24, ".other.com")
+            .is_err());
     }
 
     /// The refusal keeps the measured HRESULT and reports the stable code the cookie importer
     /// hands to the shell, while an unreachable service does not claim to be a refusal.
     #[test]
     fn a_refusal_is_typed_with_its_hresult_and_never_collapses_into_a_missing_key() {
-        let refused = AppBoundKeyError::Refused { hresult: 0x8004_A007 };
+        let refused = AppBoundKeyError::Refused {
+            hresult: 0x8004_A007,
+        };
         assert_eq!(refused.code(), "app-bound-key-refused");
         assert_eq!(refused.hresult(), Some(0x8004_A007));
         assert!(
@@ -535,7 +556,10 @@ mod review_tests {
 
         /// A `Local State` holding `os_crypt.encrypted_key` (the `v10` DPAPI key) and, when
         /// `app_bound` is given, `os_crypt.app_bound_encrypted_key` (the `APPB`-prefixed key).
-        fn local_state(app_bound: Option<Vec<u8>>, dpapi_key: Option<&[u8]>) -> (tempfile::TempDir, std::path::PathBuf) {
+        fn local_state(
+            app_bound: Option<Vec<u8>>,
+            dpapi_key: Option<&[u8]>,
+        ) -> (tempfile::TempDir, std::path::PathBuf) {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("Local State");
             let mut os_crypt = serde_json::Map::new();
@@ -567,7 +591,10 @@ mod review_tests {
                 cbData: plain.len() as u32,
                 pbData: plain.as_ptr() as *mut u8,
             };
-            let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+            let mut out = CRYPT_INTEGER_BLOB {
+                cbData: 0,
+                pbData: std::ptr::null_mut(),
+            };
             unsafe {
                 CryptProtectData(&input, None, None, None, None, 0, &mut out).unwrap();
                 let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
@@ -586,7 +613,11 @@ mod review_tests {
             let cipher = Aes256Gcm::new_from_slice(key).unwrap();
             let mut blob = b"v10".to_vec();
             blob.extend_from_slice(&iv);
-            blob.extend(cipher.encrypt(Nonce::from_slice(&iv), plain.as_slice()).unwrap());
+            blob.extend(
+                cipher
+                    .encrypt(Nonce::from_slice(&iv), plain.as_slice())
+                    .unwrap(),
+            );
             blob
         }
 
@@ -616,7 +647,9 @@ mod review_tests {
             let (_dir, path) = local_state(Some(b"sealed-app-bound".to_vec()), Some(&[0x11u8; 32]));
 
             *COM_DECRYPT_OVERRIDE.lock().unwrap() = Some(|_browser, _key| {
-                Err(AppBoundKeyError::Refused { hresult: 0x8004_A007 })
+                Err(AppBoundKeyError::Refused {
+                    hresult: 0x8004_A007,
+                })
             });
             let result = WindowsAppBoundDecryptor::for_browser("Chrome", &path);
             *COM_DECRYPT_OVERRIDE.lock().unwrap() = None;
@@ -650,9 +683,15 @@ mod review_tests {
             let cipher = Aes256Gcm::new_from_slice(&KEY).unwrap();
             let mut blob = b"v20".to_vec();
             blob.extend_from_slice(&iv);
-            blob.extend(cipher.encrypt(Nonce::from_slice(&iv), plain.as_slice()).unwrap());
+            blob.extend(
+                cipher
+                    .encrypt(Nonce::from_slice(&iv), plain.as_slice())
+                    .unwrap(),
+            );
             assert_eq!(
-                decryptor.decrypt_bound_cookie(&blob[3..], 24, ".example.com").unwrap(),
+                decryptor
+                    .decrypt_bound_cookie(&blob[3..], 24, ".example.com")
+                    .unwrap(),
                 "v20-value"
             );
         }

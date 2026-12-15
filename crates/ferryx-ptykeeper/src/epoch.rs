@@ -105,7 +105,11 @@ mod tests {
             assert_eq!(error.code, KeeperErrorCode::EpochMismatch);
             assert!(error.message.contains("older than attached epoch 2"));
         }
-        assert_eq!(fence.newest("s1"), Some(2), "a refused attach does not advance the fence");
+        assert_eq!(
+            fence.newest("s1"),
+            Some(2),
+            "a refused attach does not advance the fence"
+        );
     }
 
     #[test]
@@ -148,7 +152,9 @@ mod tests {
         fence.forget("s1");
         assert_eq!(fence.newest("s1"), None);
         assert_eq!(fence.tracked(), 0);
-        fence.fence("s1", 1).expect("a fresh session fences from scratch");
+        fence
+            .fence("s1", 1)
+            .expect("a fresh session fences from scratch");
     }
 
     #[test]

@@ -149,9 +149,11 @@ impl SharingRegistry {
             loop {
                 match rx.recv().await {
                     Ok(state) => {
-                        emit(crate::browser::remote_bridge_protocol::BrowserSharingState::from(
-                            &state,
-                        ));
+                        emit(
+                            crate::browser::remote_bridge_protocol::BrowserSharingState::from(
+                                &state,
+                            ),
+                        );
                     }
                     // A slow consumer skipped some states: keep forwarding the newest ones.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -309,9 +311,8 @@ type FillSerializerMap =
 
 /// Serializer map ensuring fill commands per (browser_id, lease_epoch, target) are queued
 /// sequentially and never interleave on one target (R6-11).
-static FILL_SERIALIZERS: std::sync::LazyLock<
-    parking_lot::Mutex<FillSerializerMap>,
-> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+static FILL_SERIALIZERS: std::sync::LazyLock<parking_lot::Mutex<FillSerializerMap>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
 /// Frees a request seq from the dedup in-flight set when its command task ends in any way
 /// (finished, cancelled or aborted), so a retry is never stuck as "in flight" until the TTL.
@@ -726,8 +727,9 @@ impl BrowserWsSession {
                 &self.browser_id,
                 epoch,
             );
-            let _ = bounded_backend_call(&self.cancel_token, backend.release_driver(&sub_id, epoch))
-                .await;
+            let _ =
+                bounded_backend_call(&self.cancel_token, backend.release_driver(&sub_id, epoch))
+                    .await;
             self.pending_release_epoch = None;
             let _ = out_tx
                 .send(ServerMessage::BrowserDriverRevoked {
@@ -1467,11 +1469,9 @@ impl BrowserWsSession {
                 self.is_driver = false;
                 self.lease_epoch = None;
                 crate::browser::remote_input::prune_ime_supersession(&self.browser_id, epoch);
-                let _ = bounded_backend_call(
-                    &self.cancel_token,
-                    backend.release_driver(sub_id, epoch),
-                )
-                .await;
+                let _ =
+                    bounded_backend_call(&self.cancel_token, backend.release_driver(sub_id, epoch))
+                        .await;
                 if self.cancel_token.is_cancelled() {
                     return Ok(());
                 }
@@ -2209,7 +2209,10 @@ impl BrowserWsSession {
         if let Some(ref sub) = sub_id {
             admission.unsubscribe(&self.browser_id, sub);
         }
-        let released_epoch = self.lease_epoch.take().or(self.pending_release_epoch.take());
+        let released_epoch = self
+            .lease_epoch
+            .take()
+            .or(self.pending_release_epoch.take());
         if let Some(epoch) = released_epoch {
             crate::browser::remote_input::prune_ime_supersession(&self.browser_id, epoch);
             let s_id = sub_id.as_deref().unwrap_or("");
@@ -2281,7 +2284,13 @@ pub mod tests {
         assert!(res.is_err(), "Client binary must be rejected");
     }
 
-    async fn subscribed_driver(browser_id: &str) -> (BrowserWsSession, Arc<dyn RemoteBrowserBackend>, AdmissionController) {
+    async fn subscribed_driver(
+        browser_id: &str,
+    ) -> (
+        BrowserWsSession,
+        Arc<dyn RemoteBrowserBackend>,
+        AdmissionController,
+    ) {
         let now = Instant::now();
         let mut session = BrowserWsSession::new(
             format!("c-{browser_id}"),
@@ -2863,8 +2872,14 @@ pub mod tests {
                 "BROWSER_UNAVAILABLE",
             ),
             // Refusals of one command keep the local CLI's codes, never BROWSER_FORBIDDEN.
-            (RemoteBrowserError::StaleRef("changed".into()), "BROWSER_STALE_REF"),
-            (RemoteBrowserError::SchemeDenied("file:".into()), "BROWSER_URL_SCHEME_DENIED"),
+            (
+                RemoteBrowserError::StaleRef("changed".into()),
+                "BROWSER_STALE_REF",
+            ),
+            (
+                RemoteBrowserError::SchemeDenied("file:".into()),
+                "BROWSER_URL_SCHEME_DENIED",
+            ),
         ] {
             let admission = AdmissionController::new();
             let mut session = BrowserWsSession::new(
@@ -2969,9 +2984,7 @@ pub mod tests {
         let reparsed: ServerMessage =
             serde_json::from_str(&text).expect("frame must round-trip through the wire");
         match reparsed {
-            ServerMessage::BrowserError {
-                code, details, ..
-            } => {
+            ServerMessage::BrowserError { code, details, .. } => {
                 assert_eq!(code, "UNSUPPORTED");
                 let details = details.expect("details must survive the round trip");
                 assert_eq!(
@@ -3064,14 +3077,15 @@ pub mod tests {
             .unwrap();
 
         match resp {
-            ServerMessage::BrowserError {
-                code, details, ..
-            } => {
+            ServerMessage::BrowserError { code, details, .. } => {
                 assert_eq!(code, "UNSUPPORTED");
-                let details = details.expect("a refused point click must explain itself to the client");
+                let details =
+                    details.expect("a refused point click must explain itself to the client");
                 assert_eq!(
                     details.get("reason").and_then(|v| v.as_str()),
-                    Some(crate::browser::remote_input::RefusedInputToken::Iframe.canonical_message())
+                    Some(
+                        crate::browser::remote_input::RefusedInputToken::Iframe.canonical_message()
+                    )
                 );
                 assert_eq!(
                     details.get("inputClass").and_then(|v| v.as_str()),
@@ -3117,9 +3131,7 @@ pub mod tests {
                 "BROWSER_EXECUTION_FAILED",
             ),
             (
-                RemoteBrowserError::ExecutionFailed(
-                    "BROWSER_STALE_FRAME: spoofed by page".into(),
-                ),
+                RemoteBrowserError::ExecutionFailed("BROWSER_STALE_FRAME: spoofed by page".into()),
                 "BROWSER_EXECUTION_FAILED",
             ),
         ];
@@ -5852,7 +5864,8 @@ mod hardening_tests {
         fn identify_session<'a>(
             &'a self,
             _scope: &'a DesktopScope,
-        ) -> BoxFuture<'a, Result<Option<RemoteBrowserSessionSummary>, RemoteBrowserError>> {
+        ) -> BoxFuture<'a, Result<Option<RemoteBrowserSessionSummary>, RemoteBrowserError>>
+        {
             Box::pin(async move { Ok(None) })
         }
         fn get_state<'a>(
@@ -5893,7 +5906,15 @@ mod hardening_tests {
             options: Option<BrowserSubscribeOptions>,
         ) -> BoxFuture<
             'a,
-            Result<(String, u32, BrowserSubscribeOptions, BrowserSubscribeIdentity), RemoteBrowserError>,
+            Result<
+                (
+                    String,
+                    u32,
+                    BrowserSubscribeOptions,
+                    BrowserSubscribeIdentity,
+                ),
+                RemoteBrowserError,
+            >,
         > {
             self.subscribe_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
@@ -6111,12 +6132,18 @@ mod hardening_tests {
             subscription_id: session.subscription_id.clone().unwrap(),
         };
         let resp = send(&mut session, &backend, &admission, unsub).await;
-        assert!(matches!(resp, Some(ServerMessage::BrowserUnsubscribed { .. })), "{resp:?}");
+        assert!(
+            matches!(resp, Some(ServerMessage::BrowserUnsubscribed { .. })),
+            "{resp:?}"
+        );
         assert_eq!(scripted.release_calls.load(Ordering::SeqCst), 1);
         assert_eq!(scripted.unsubscribe_calls.load(Ordering::SeqCst), 1);
         assert!(!session.cancel_token.is_cancelled());
         let resp = send(&mut session, &backend, &admission, subscribe_msg()).await;
-        assert!(matches!(resp, Some(ServerMessage::BrowserSubscribed { .. })), "{resp:?}");
+        assert!(
+            matches!(resp, Some(ServerMessage::BrowserSubscribed { .. })),
+            "{resp:?}"
+        );
     }
 
     // F4: a second subscribe on one socket is rejected instead of leaking a backend sub.
@@ -6127,7 +6154,10 @@ mod hardening_tests {
         let admission = AdmissionController::new();
         let mut session = new_session("c-f4", "d-f4", "b-f4");
         let first = send(&mut session, &backend, &admission, subscribe_msg()).await;
-        assert!(matches!(first, Some(ServerMessage::BrowserSubscribed { .. })), "{first:?}");
+        assert!(
+            matches!(first, Some(ServerMessage::BrowserSubscribed { .. })),
+            "{first:?}"
+        );
         let second = send(&mut session, &backend, &admission, subscribe_msg()).await;
         assert_eq!(
             error_code(second),
@@ -6145,7 +6175,10 @@ mod hardening_tests {
         let mut session =
             new_session("c-f5", "d-f5", "b-f5").with_sharing_registry(Arc::clone(&registry));
         subscribe_and_claim(&mut session, &backend, &admission).await;
-        assert_eq!(registry.current().driver_status, SharingDriverStatus::Driving);
+        assert_eq!(
+            registry.current().driver_status,
+            SharingDriverStatus::Driving
+        );
         let epoch = session.lease_epoch.unwrap();
         let hb = ClientMessage::BrowserHeartbeat {
             request_id: Some("hb".into()),
@@ -6167,7 +6200,10 @@ mod hardening_tests {
         }
         assert!(!session.is_driver);
         assert_eq!(session.lease_epoch, None);
-        assert_ne!(registry.current().driver_status, SharingDriverStatus::Driving);
+        assert_ne!(
+            registry.current().driver_status,
+            SharingDriverStatus::Driving
+        );
     }
 
     // F7: a wait with a script condition is charged against the eval limit.
@@ -6181,10 +6217,16 @@ mod hardening_tests {
         let params = Some(serde_json::json!({ "condition": "document.ready" }));
         let first_msg = command_msg(&session, "1", "wait", params.clone());
         let first = send_at(&mut session, &backend, &admission, first_msg, now).await;
-        assert!(matches!(first, Some(ServerMessage::BrowserResult { .. })), "{first:?}");
+        assert!(
+            matches!(first, Some(ServerMessage::BrowserResult { .. })),
+            "{first:?}"
+        );
         let second_msg = command_msg(&session, "2", "wait", params);
         let second = send_at(&mut session, &backend, &admission, second_msg, now).await;
-        assert_eq!(error_code(second), ("BROWSER_RATE_LIMITED".to_string(), true));
+        assert_eq!(
+            error_code(second),
+            ("BROWSER_RATE_LIMITED".to_string(), true)
+        );
     }
 
     // F7: the script size cap also covers a string wait condition.
@@ -6196,7 +6238,12 @@ mod hardening_tests {
         let mut session = new_session("c-f7s", "d-f7s", "b-f7s");
         subscribe_and_claim(&mut session, &backend, &admission).await;
         let big = "x".repeat(MAX_SCRIPT_BYTES + 1);
-        let msg = command_msg(&session, "1", "wait", Some(serde_json::json!({ "condition": big })));
+        let msg = command_msg(
+            &session,
+            "1",
+            "wait",
+            Some(serde_json::json!({ "condition": big })),
+        );
         let resp = send(&mut session, &backend, &admission, msg).await;
         assert_eq!(
             error_code(resp),
@@ -6230,7 +6277,10 @@ mod hardening_tests {
     // X1: target strings are capped at a char boundary.
     #[test]
     fn cap_utf8_bounds_bytes_on_char_boundary() {
-        assert_eq!(cap_utf8(&"a".repeat(2000), MAX_IME_TARGET_BYTES).len(), 1024);
+        assert_eq!(
+            cap_utf8(&"a".repeat(2000), MAX_IME_TARGET_BYTES).len(),
+            1024
+        );
         // 3-byte chars: 1024 is not a boundary, so the cut backs off to 1023.
         let capped = cap_utf8(&"\u{20ac}".repeat(600), MAX_IME_TARGET_BYTES);
         assert_eq!(capped.len(), 1023);
@@ -6300,7 +6350,10 @@ mod hardening_tests {
             browser_id: session.browser_id.clone(),
         };
         let resp = send(&mut session, &backend, &admission, reclaim).await;
-        assert!(matches!(resp, Some(ServerMessage::BrowserError { .. })), "{resp:?}");
+        assert!(
+            matches!(resp, Some(ServerMessage::BrowserError { .. })),
+            "{resp:?}"
+        );
         assert!(admission.broker.is_active_driver(
             &session.device_id,
             &session.connection_id,
@@ -6514,7 +6567,10 @@ mod hardening_tests {
         let mut first = new_session("c-busy-a", "d-busy-a", "b-busy");
         let mut second = new_session("c-busy-b", "d-busy-b", "b-busy");
         let won = subscribe_and_claim(&mut first, &backend, &admission).await;
-        assert!(matches!(won, Some(ServerMessage::BrowserDriverClaimed { .. })), "{won:?}");
+        assert!(
+            matches!(won, Some(ServerMessage::BrowserDriverClaimed { .. })),
+            "{won:?}"
+        );
         let lost = subscribe_and_claim(&mut second, &backend, &admission).await;
         assert_eq!(error_code(lost), ("BROWSER_DRIVER_BUSY".to_string(), true));
     }
@@ -6548,7 +6604,9 @@ mod hardening_tests {
             let resp = send_at(&mut session, &backend, &admission, msg, now).await;
             assert_eq!(error_code(resp).0, "BROWSER_FORBIDDEN");
         }
-        assert!(admission.get_device_limiter("d-f17v", now).check_command(now));
+        assert!(admission
+            .get_device_limiter("d-f17v", now)
+            .check_command(now));
     }
 
     #[test]
@@ -6567,8 +6625,14 @@ mod hardening_tests {
     /// without the arms it has no code and no details.
     #[test]
     fn a_blocking_dialog_maps_to_its_code_with_type_and_message() {
-        let blocked = RemoteBrowserError::DialogBlocking { kind: "alert".into(), message: "Hi".into() };
-        assert_eq!(map_remote_browser_error(&blocked), ("BROWSER_DIALOG_BLOCKING", false, None));
+        let blocked = RemoteBrowserError::DialogBlocking {
+            kind: "alert".into(),
+            message: "Hi".into(),
+        };
+        assert_eq!(
+            map_remote_browser_error(&blocked),
+            ("BROWSER_DIALOG_BLOCKING", false, None)
+        );
         assert_eq!(
             remote_browser_error_details(&blocked),
             Some(serde_json::json!({ "type": "alert", "message": "Hi" }))
@@ -6598,22 +6662,10 @@ mod hardening_tests {
         let mut session = new_session("c-fin", "d-fin", "b-fin");
         subscribe_and_claim(&mut session, &backend, &admission).await;
         let first_msg = command_msg(&session, "1", "wait", None);
-        let first = send(
-            &mut session,
-            &backend,
-            &admission,
-            first_msg,
-        )
-        .await;
+        let first = send(&mut session, &backend, &admission, first_msg).await;
         assert_eq!(error_code(first).0, "BROWSER_UNAVAILABLE");
         let retry_msg = command_msg(&session, "1", "wait", None);
-        let retry = send(
-            &mut session,
-            &backend,
-            &admission,
-            retry_msg,
-        )
-        .await;
+        let retry = send(&mut session, &backend, &admission, retry_msg).await;
         assert_ne!(error_code(retry).0, "BROWSER_REQUEST_IN_FLIGHT");
     }
 
@@ -6627,13 +6679,7 @@ mod hardening_tests {
         let mut session = session;
         subscribe_and_claim(&mut session, &backend, &admission).await;
         let resp_msg = command_msg(&session, "9", "wait", None);
-        let resp = send(
-            &mut session,
-            &backend,
-            &admission,
-            resp_msg,
-        )
-        .await;
+        let resp = send(&mut session, &backend, &admission, resp_msg).await;
         assert_eq!(
             error_code(resp),
             ("BROWSER_REQUEST_IN_FLIGHT".to_string(), true)
@@ -6647,23 +6693,16 @@ mod hardening_tests {
         let mut session = new_session("c-seq", "d-seq", "b-seq");
         subscribe_and_claim(&mut session, &backend, &admission).await;
         // A bare point click is rejected by the fence before execution.
-        let rejected_msg = command_msg(&session, "7", "click", Some(serde_json::json!({ "u": 0.5, "v": 0.5 })));
-        let rejected = send(
-            &mut session,
-            &backend,
-            &admission,
-            rejected_msg,
-        )
-        .await;
+        let rejected_msg = command_msg(
+            &session,
+            "7",
+            "click",
+            Some(serde_json::json!({ "u": 0.5, "v": 0.5 })),
+        );
+        let rejected = send(&mut session, &backend, &admission, rejected_msg).await;
         assert_eq!(error_code(rejected).0, "BROWSER_INVALID_REQUEST");
         let retry_msg = command_msg(&session, "7", "getState", None);
-        let retry = send(
-            &mut session,
-            &backend,
-            &admission,
-            retry_msg,
-        )
-        .await;
+        let retry = send(&mut session, &backend, &admission, retry_msg).await;
         assert!(matches!(retry, Some(ServerMessage::BrowserResult { .. })));
     }
 
@@ -6675,15 +6714,11 @@ mod hardening_tests {
         let mut session = new_session("c-nn", "d-nn", "b-nn");
         subscribe_and_claim(&mut session, &backend, &admission).await;
         let resp_msg = command_msg(&session, "abc", "getState", None);
-        let resp = send(
-            &mut session,
-            &backend,
-            &admission,
-            resp_msg,
-        )
-        .await;
+        let resp = send(&mut session, &backend, &admission, resp_msg).await;
         match resp {
-            Some(ServerMessage::BrowserError { code, retryable, .. }) => {
+            Some(ServerMessage::BrowserError {
+                code, retryable, ..
+            }) => {
                 assert_eq!(code, "BROWSER_INVALID_REQUEST");
                 assert!(!retryable);
                 assert_eq!(scripted.exec_calls.load(Ordering::SeqCst), 0);
@@ -6722,15 +6757,26 @@ mod hardening_tests {
             .unwrap();
         drop(tx);
         match rx.recv().await {
-            Some(ServerMessage::BrowserState { document_generation, viewport_revision, .. }) => {
+            Some(ServerMessage::BrowserState {
+                document_generation,
+                viewport_revision,
+                ..
+            }) => {
                 assert_eq!(document_generation, "2");
                 assert_eq!(viewport_revision, "3");
             }
             other => panic!("expected the updated document fence, got {other:?}"),
         }
-        assert!(matches!(rx.recv().await, Some(ServerMessage::BrowserPong { .. })));
+        assert!(matches!(
+            rx.recv().await,
+            Some(ServerMessage::BrowserPong { .. })
+        ));
         let mut command = command_msg(&session, "1", "getState", None);
-        if let ClientMessage::BrowserCommand { document_generation, .. } = &mut command {
+        if let ClientMessage::BrowserCommand {
+            document_generation,
+            ..
+        } = &mut command
+        {
             *document_generation = "2".into();
         }
         let result = send(&mut session, &backend, &admission, command).await;
@@ -6756,7 +6802,9 @@ mod hardening_tests {
                     stream_id: session.stream_id,
                 }
             };
-            assert!(send_at(&mut session, &backend, &admission, message, now).await.is_none());
+            assert!(send_at(&mut session, &backend, &admission, message, now)
+                .await
+                .is_none());
         }
         let pause = ClientMessage::BrowserPause {
             browser_id: session.browser_id.clone(),
@@ -6765,7 +6813,9 @@ mod hardening_tests {
         let response = send_at(&mut session, &backend, &admission, pause, now).await;
         assert_eq!(error_code(response), ("BROWSER_RATE_LIMITED".into(), true));
         assert_eq!(session.state, WsConnectionState::Streaming);
-        assert!(admission.get_device_limiter("d-pause-limit", now).check_command(now));
+        assert!(admission
+            .get_device_limiter("d-pause-limit", now)
+            .check_command(now));
         session.teardown(&admission);
     }
     // END hardening_tests

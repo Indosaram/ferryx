@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use super::service::{authenticate_user, parse_json, run_account_blocking, AccountState, ApiError};
 use super::store::{
     normalize_email, now_secs, random_token, token_hash, AccountStore, EnrollmentCodeRecord,
-    MachineRequestRecord, SessionRecord, ENROLLMENT_CODE_TTL, MACHINE_REQUEST_APPROVED, SESSION_TTL,
-    MACHINE_REQUEST_DELIVERED, MACHINE_REQUEST_DENIED, MACHINE_REQUEST_PENDING,
+    MachineRequestRecord, SessionRecord, ENROLLMENT_CODE_TTL, MACHINE_REQUEST_APPROVED,
+    MACHINE_REQUEST_DELIVERED, MACHINE_REQUEST_DENIED, MACHINE_REQUEST_PENDING, SESSION_TTL,
 };
 
 pub const MACHINE_REQUEST_TTL_SECS: u64 = 900;
@@ -134,9 +134,8 @@ pub fn requester_ip(headers: &HeaderMap) -> String {
 /// `XXXX-XXXX` from [`USER_CODE_ALPHABET`].
 pub fn generate_user_code() -> String {
     let mut rng = rand::rngs::OsRng;
-    let mut pick = || {
-        USER_CODE_ALPHABET[rand::Rng::gen_range(&mut rng, 0..USER_CODE_ALPHABET.len())] as char
-    };
+    let mut pick =
+        || USER_CODE_ALPHABET[rand::Rng::gen_range(&mut rng, 0..USER_CODE_ALPHABET.len())] as char;
     let left: String = (0..4).map(|_| pick()).collect();
     let right: String = (0..4).map(|_| pick()).collect();
     format!("{left}-{right}")
@@ -364,7 +363,10 @@ pub async fn poll_machine_request(
                             let bearer_token = random_token();
                             store.sessions.insert(
                                 token_hash(&bearer_token),
-                                SessionRecord { user_id, expires_at: now + SESSION_TTL.as_secs() },
+                                SessionRecord {
+                                    user_id,
+                                    expires_at: now + SESSION_TTL.as_secs(),
+                                },
                             );
                             bearer_token
                         });
@@ -580,10 +582,20 @@ mod tests {
                 .all(|b| USER_CODE_ALPHABET.contains(&b)));
             assert_eq!(normalize_user_code(&code).as_deref(), Some(code.as_str()));
         }
-        assert_eq!(normalize_user_code(" abcd-efgh ").as_deref(), Some("ABCD-EFGH"));
-        assert_eq!(normalize_user_code("ABCDEFGH").as_deref(), Some("ABCD-EFGH"));
+        assert_eq!(
+            normalize_user_code(" abcd-efgh ").as_deref(),
+            Some("ABCD-EFGH")
+        );
+        assert_eq!(
+            normalize_user_code("ABCDEFGH").as_deref(),
+            Some("ABCD-EFGH")
+        );
         assert_eq!(normalize_user_code("ABCD-EFG"), None);
-        assert_eq!(normalize_user_code("ABCD-EFG0"), None, "0 is not in the alphabet");
+        assert_eq!(
+            normalize_user_code("ABCD-EFG0"),
+            None,
+            "0 is not in the alphabet"
+        );
     }
 
     #[test]

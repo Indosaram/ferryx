@@ -40,7 +40,12 @@ async fn peer(host: &str) -> Peer {
         .unwrap();
     assert_eq!((hello.channel, hello.kind), (0, MuxKind::Hello));
     let mux = HostMux::start(writer, reader, None);
-    Peer { mux, _helper: helper, _daemon: daemon, _dir: dir }
+    Peer {
+        mux,
+        _helper: helper,
+        _daemon: daemon,
+        _dir: dir,
+    }
 }
 
 async fn connection(peer: &Peer) -> BridgeConnection {
@@ -52,11 +57,20 @@ async fn bridge_connections_over_one_mux_reach_the_helper() {
     let peer = peer("qa-mux-client").await;
     let mut first = connection(&peer).await;
     let mut second = connection(&peer).await;
-    let a = tokio::time::timeout(BOUND, first.handshake()).await.unwrap().unwrap();
-    let b = tokio::time::timeout(BOUND, second.handshake()).await.unwrap().unwrap();
+    let a = tokio::time::timeout(BOUND, first.handshake())
+        .await
+        .unwrap()
+        .unwrap();
+    let b = tokio::time::timeout(BOUND, second.handshake())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(a.protocol, PROTOCOL_VERSION);
     assert_eq!(a.host_id, "qa-mux-client");
-    assert_eq!((b.host_id, b.owner_id, b.epoch), (a.host_id, a.owner_id, a.epoch));
+    assert_eq!(
+        (b.host_id, b.owner_id, b.epoch),
+        (a.host_id, a.owner_id, a.epoch)
+    );
 }
 
 #[tokio::test]
@@ -66,7 +80,11 @@ async fn many_channels_share_one_transport_concurrently() {
     for _ in 0..40 {
         let mut connection = connection(&peer).await;
         tasks.push(tokio::spawn(async move {
-            tokio::time::timeout(BOUND, connection.handshake()).await.unwrap().unwrap().host_id
+            tokio::time::timeout(BOUND, connection.handshake())
+                .await
+                .unwrap()
+                .unwrap()
+                .host_id
         }));
     }
     for task in tasks {
@@ -81,7 +99,10 @@ async fn a_dropped_connection_does_not_disturb_its_neighbours() {
     let first = connection(&peer).await;
     let mut second = connection(&peer).await;
     drop(first);
-    let reply = tokio::time::timeout(BOUND, second.handshake()).await.unwrap().unwrap();
+    let reply = tokio::time::timeout(BOUND, second.handshake())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(reply.host_id, "qa-mux-drop");
 }
 
@@ -99,8 +120,12 @@ async fn transport_loss_fails_every_open_connection() {
     drop(helper_write);
     drop(helper_read);
 
-    let a = tokio::time::timeout(BOUND, first.handshake()).await.unwrap();
-    let b = tokio::time::timeout(BOUND, second.handshake()).await.unwrap();
+    let a = tokio::time::timeout(BOUND, first.handshake())
+        .await
+        .unwrap();
+    let b = tokio::time::timeout(BOUND, second.handshake())
+        .await
+        .unwrap();
     assert!(a.is_err() && b.is_err(), "{a:?} {b:?}");
     tokio::time::timeout(BOUND, async {
         while mux.alive() {
@@ -109,14 +134,20 @@ async fn transport_loss_fails_every_open_connection() {
     })
     .await
     .expect("mux marks itself dead after transport loss");
-    assert!(matches!(mux.open_stream().await, Err(BridgeError::ConnectionClosed)));
+    assert!(matches!(
+        mux.open_stream().await,
+        Err(BridgeError::ConnectionClosed)
+    ));
 }
 
 #[tokio::test]
 async fn large_replies_arrive_intact_through_segmentation() {
     let peer = peer("qa-mux-large").await;
     let mut connection = connection(&peer).await;
-    tokio::time::timeout(BOUND, connection.handshake()).await.unwrap().unwrap();
+    tokio::time::timeout(BOUND, connection.handshake())
+        .await
+        .unwrap()
+        .unwrap();
     let project = tempfile::tempdir().unwrap();
     let name = "x".repeat(200 * 1024);
     let file = project.path().join("big.txt");
@@ -162,9 +193,15 @@ async fn idle_grace_keeps_a_mux_with_no_streams_alive() {
     let peer = peer("qa-mux-grace").await;
     let first = peer.mux.open_stream().await.unwrap();
     drop(first);
-    assert!(peer.mux.alive(), "closing the last stream must not end the transport");
+    assert!(
+        peer.mux.alive(),
+        "closing the last stream must not end the transport"
+    );
     let mut again = connection(&peer).await;
-    let reply = tokio::time::timeout(BOUND, again.handshake()).await.unwrap().unwrap();
+    let reply = tokio::time::timeout(BOUND, again.handshake())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(reply.host_id, "qa-mux-grace");
 }
 
@@ -211,8 +248,12 @@ async fn concurrent_opens_dial_once_and_share_the_mux() {
     let released = Arc::new(Mutex::new(Some(released)));
     let mut tasks = Vec::new();
     for _ in 0..8 {
-        let (key, dials, released, mux) =
-            (key.clone(), Arc::clone(&dials), Arc::clone(&released), Arc::clone(&peer.mux));
+        let (key, dials, released, mux) = (
+            key.clone(),
+            Arc::clone(&dials),
+            Arc::clone(&released),
+            Arc::clone(&peer.mux),
+        );
         tasks.push(tokio::spawn(async move {
             open_stream_with(key, || async move {
                 dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -229,7 +270,11 @@ async fn concurrent_opens_dial_once_and_share_the_mux() {
     for task in tasks {
         assert!(matches!(task.await.unwrap(), Ok(Acquired::Stream(_))));
     }
-    assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1, "one dial serves every caller");
+    assert_eq!(
+        dials.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one dial serves every caller"
+    );
 }
 
 #[tokio::test]
@@ -257,10 +302,17 @@ async fn callers_queued_behind_a_failed_dial_share_its_error() {
     for task in tasks {
         assert!(task.await.unwrap().is_err());
     }
-    assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1, "a failure is not redialed by every waiter");
+    assert_eq!(
+        dials.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a failure is not redialed by every waiter"
+    );
 
     let later = open_stream_with(key, || async { Err(DialError::Unsupported) }).await;
-    assert!(matches!(later, Ok(Acquired::Legacy)), "a later caller dials again");
+    assert!(
+        matches!(later, Ok(Acquired::Legacy)),
+        "a later caller dials again"
+    );
 }
 
 #[tokio::test]
@@ -301,12 +353,18 @@ async fn open_stream_evicts_a_dead_cached_mux_and_redials() {
     .expect("must evict the dead cached mux and redial transparently");
 
     assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(!broken_mux.alive(), "evicted broken mux must be marked dead");
+    assert!(
+        !broken_mux.alive(),
+        "evicted broken mux must be marked dead"
+    );
     let Acquired::Stream(stream) = acquired else {
         panic!("expected a live mux stream after redial");
     };
     let mut conn = BridgeConnection::from_mux_stream(stream);
-    let reply = tokio::time::timeout(BOUND, conn.handshake()).await.unwrap().unwrap();
+    let reply = tokio::time::timeout(BOUND, conn.handshake())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(reply.host_id, "qa-mux-redial");
     invalidate_key(&key);
 }
@@ -316,7 +374,11 @@ async fn open_waits_for_outbound_backpressure_and_release_delivers_close() {
     let (outbound, mut outbound_rx) = mpsc::channel(1);
     // Saturate the bounded outbound queue to simulate bursty traffic from other panes.
     outbound
-        .send(MuxFrame { channel: 99, kind: MuxKind::Data, payload: vec![1, 2, 3] })
+        .send(MuxFrame {
+            channel: 99,
+            kind: MuxKind::Data,
+            payload: vec![1, 2, 3],
+        })
         .await
         .unwrap();
 
@@ -339,7 +401,10 @@ async fn open_waits_for_outbound_backpressure_and_release_delivers_close() {
     };
 
     // Drain the filler frame; the waiting open must now proceed and emit MuxKind::Open.
-    let filler = tokio::time::timeout(BOUND, outbound_rx.recv()).await.unwrap().unwrap();
+    let filler = tokio::time::timeout(BOUND, outbound_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((filler.channel, filler.kind), (99, MuxKind::Data));
 
     let stream = tokio::time::timeout(BOUND, opener)
@@ -347,21 +412,37 @@ async fn open_waits_for_outbound_backpressure_and_release_delivers_close() {
         .unwrap()
         .unwrap()
         .expect("open must wait for backpressure instead of failing with ConnectionClosed");
-    let open_frame = tokio::time::timeout(BOUND, outbound_rx.recv()).await.unwrap().unwrap();
+    let open_frame = tokio::time::timeout(BOUND, outbound_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let ch = stream.channel();
     assert_eq!((open_frame.channel, open_frame.kind), (ch, MuxKind::Open));
 
     // Saturate outbound again before dropping the stream; release must still deliver Close.
     outbound
-        .send(MuxFrame { channel: 99, kind: MuxKind::Data, payload: vec![4, 5, 6] })
+        .send(MuxFrame {
+            channel: 99,
+            kind: MuxKind::Data,
+            payload: vec![4, 5, 6],
+        })
         .await
         .unwrap();
     drop(stream);
 
-    let filler2 = tokio::time::timeout(BOUND, outbound_rx.recv()).await.unwrap().unwrap();
+    let filler2 = tokio::time::timeout(BOUND, outbound_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((filler2.channel, filler2.kind), (99, MuxKind::Data));
-    let close_frame = tokio::time::timeout(BOUND, outbound_rx.recv()).await.unwrap().unwrap();
-    assert_eq!((close_frame.channel, close_frame.kind), (ch, MuxKind::Close));
+    let close_frame = tokio::time::timeout(BOUND, outbound_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (close_frame.channel, close_frame.kind),
+        (ch, MuxKind::Close)
+    );
 }
 
 #[tokio::test]
@@ -386,6 +467,13 @@ async fn invalidate_key_evicts_live_mux_and_preserves_legacy() {
         .unwrap_or_else(|p| p.into_inner())
         .insert(legacy_key.clone(), Slot::Legacy(Instant::now()));
     invalidate_key(&legacy_key);
-    assert!(matches!(existing_slot(&legacy_key), Some(ExistingSlot::Legacy)));
-    REGISTRY.slots.lock().unwrap_or_else(|p| p.into_inner()).remove(&legacy_key);
+    assert!(matches!(
+        existing_slot(&legacy_key),
+        Some(ExistingSlot::Legacy)
+    ));
+    REGISTRY
+        .slots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&legacy_key);
 }

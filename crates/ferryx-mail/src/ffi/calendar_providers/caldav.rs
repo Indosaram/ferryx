@@ -10,9 +10,7 @@ use uuid::Uuid;
 
 use crate::credentials::{get_encrypted_credential, store_encrypted_credential};
 use crate::error::{MailFfiError, Result};
-use crate::ffi::calendar_api::{
-    CreateEventRequest, GoogleCalendarSyncResult, UpdateEventRequest,
-};
+use crate::ffi::calendar_api::{CreateEventRequest, GoogleCalendarSyncResult, UpdateEventRequest};
 use crate::ffi::calendar_providers::{default_caldav_url_for_host, CaldavConfig};
 use crate::state::AppCtx;
 
@@ -166,14 +164,18 @@ fn resolve_caldav_auth(ctx: &AppCtx, account_id: &str) -> Result<CaldavAuth> {
             .filter(|u| !u.trim().is_empty())
             .or_else(|| default_caldav_url_for_host(&imap_host).map(str::to_string))
             .ok_or_else(|| {
-                MailFfiError::InvalidRequest(
-                    "CalDAV URL is not configured for this account".into(),
-                )
+                MailFfiError::InvalidRequest("CalDAV URL is not configured for this account".into())
             })?;
 
         let effective_user = caldav_username
             .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| if !username.trim().is_empty() { username } else { email });
+            .unwrap_or_else(|| {
+                if !username.trim().is_empty() {
+                    username
+                } else {
+                    email
+                }
+            });
 
         let password = get_encrypted_credential(
             conn,
@@ -276,10 +278,9 @@ async fn send_dav(
     if let Some((ct, payload)) = body {
         req = req.header("Content-Type", ct).body(payload);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string())))?;
+    let resp = req.send().await.map_err(|e| {
+        MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
+    })?;
     let status = resp.status().as_u16();
     let etag = resp
         .headers()
@@ -293,9 +294,11 @@ async fn send_dav(
         )));
     }
     if !(200..300).contains(&status) {
-        return Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Network(
-            format!("CalDAV {method} {url} failed with HTTP {status}"),
-        )));
+        return Err(MailFfiError::Core(
+            ferryx_mail_core::error::AppError::Network(format!(
+                "CalDAV {method} {url} failed with HTTP {status}"
+            )),
+        ));
     }
     Ok((status, etag, text))
 }
@@ -580,7 +583,10 @@ pub(crate) fn render_caldav_ics(
     );
     ics.push_str(&format!("UID:{uid}\r\n"));
     ics.push_str(&format!("DTSTAMP:{stamp}\r\n"));
-    ics.push_str(&format!("DTSTART{}\r\n", format_dt_for_ics(dtstart, all_day)));
+    ics.push_str(&format!(
+        "DTSTART{}\r\n",
+        format_dt_for_ics(dtstart, all_day)
+    ));
     if let Some(end) = dtend.filter(|s| !s.trim().is_empty()) {
         ics.push_str(&format!("DTEND{}\r\n", format_dt_for_ics(end, all_day)));
     }
@@ -603,7 +609,9 @@ pub async fn sync_caldav_calendar(
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string())))?;
+        .map_err(|e| {
+            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
+        })?;
 
     let collections = discover_collections(&client, &auth).await?;
     let now = Utc::now();
@@ -826,7 +834,9 @@ pub async fn create_caldav_event(
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string())))?;
+        .map_err(|e| {
+            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
+        })?;
     let uid = format!("ferryx-{}", Uuid::new_v4());
     let base = if collection_url.ends_with('/') {
         collection_url.to_string()
@@ -873,7 +883,9 @@ pub async fn update_caldav_event(
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string())))?;
+        .map_err(|e| {
+            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
+        })?;
     let ics = render_caldav_ics(
         uid,
         &req.summary,
@@ -915,7 +927,9 @@ pub async fn delete_caldav_event(
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string())))?;
+        .map_err(|e| {
+            MailFfiError::Core(ferryx_mail_core::error::AppError::Network(e.to_string()))
+        })?;
     let headers: Vec<(&str, &str)> = match existing_etag.filter(|s| !s.trim().is_empty()) {
         Some(tag) => vec![("If-Match", tag)],
         None => Vec::new(),

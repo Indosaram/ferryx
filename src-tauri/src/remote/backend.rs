@@ -155,7 +155,10 @@ pub trait RemoteSessionBackend: Send + Sync {
     /// The output hub whose screen mirror holds this session, when this process owns its PTY.
     /// Grid viewers of such a session read frames from that shared mirror instead of parsing
     /// the stream themselves.
-    fn grid_hub(&self, _session_id: &str) -> Option<std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>> {
+    fn grid_hub(
+        &self,
+        _session_id: &str,
+    ) -> Option<std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>> {
         None
     }
     fn list_sessions(&self) -> BoxFuture<'_, Vec<String>>;
@@ -258,7 +261,10 @@ impl RemoteSessionBackend for crate::daemon::session_service::DaemonSessionServi
     fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
         RemoteSessionBackend::list_sessions(self.router())
     }
-    fn grid_hub(&self, id: &str) -> Option<std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>> {
+    fn grid_hub(
+        &self,
+        id: &str,
+    ) -> Option<std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>> {
         self.router().grid_hub(id)
     }
     fn describe_session<'a>(
@@ -326,10 +332,7 @@ impl RemoteSessionBackend for crate::daemon::session_service::DaemonSessionServi
     ) -> BoxFuture<'a, Result<(), String>> {
         self.router().signal(id, signal)
     }
-    fn restore_desktop_geometry<'a>(
-        &'a self,
-        id: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    fn restore_desktop_geometry<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             if let Some((cols, rows)) = self.desktop_geometry(id) {
                 self.resize_session(id, cols, rows).await
@@ -341,7 +344,10 @@ impl RemoteSessionBackend for crate::daemon::session_service::DaemonSessionServi
 }
 
 impl RemoteSessionBackend for TerminalService {
-    fn grid_hub(&self, session_id: &str) -> Option<std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>> {
+    fn grid_hub(
+        &self,
+        session_id: &str,
+    ) -> Option<std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>> {
         let hub = self.output_hub();
         (hub.has_session(session_id)
             && !self.remote().contains(session_id)
@@ -358,9 +364,13 @@ impl RemoteSessionBackend for TerminalService {
                 // owner wire has no correlation id, so its rejection is consumed
                 // by the proxy and never reaches (or tears down) this caller.
                 // The operation is refused only when no actor owns the session.
-                let operation = self.paired().acknowledge_agent_outcome(session_id)
+                let operation = self
+                    .paired()
+                    .acknowledge_agent_outcome(session_id)
                     .map_err(|_| OutcomeAckError::UnknownSession)?;
-                return operation.await.map_err(|failure| OutcomeAckError::paired(failure.message));
+                return operation
+                    .await
+                    .map_err(|failure| OutcomeAckError::paired(failure.message));
             }
             let hub = self.output_hub();
             match hub.acknowledge_program_outcome(session_id) {
@@ -418,7 +428,9 @@ impl RemoteSessionBackend for TerminalService {
         Box::pin(async move { sessions })
     }
     fn pty_incarnation(&self, session_id: &str) -> Option<String> {
-        self.get_session(session_id)?.incarnation().map(str::to_owned)
+        self.get_session(session_id)?
+            .incarnation()
+            .map(str::to_owned)
     }
 
     fn describe_session<'a>(

@@ -351,7 +351,9 @@ async fn s06_a_kibitzer_wake_reaches_only_the_digest() {
         .await
         .unwrap();
     // Legacy history on the hub never brings back the old owner lead wake.
-    crate::supervisor::cutover::note_import(&pool).await.unwrap();
+    crate::supervisor::cutover::note_import(&pool)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO inbox_items(id, source, source_ref, snippet, received_at, raw_hash, collected_at) VALUES('i1','mail','r1','please sign today','2026-10-21T02:00:00Z','h','2026-10-21T02:00:00Z')",
     )
@@ -513,8 +515,8 @@ fn ferryx_cli_stand_in() -> std::path::PathBuf {
 #[tokio::test]
 async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     use super::completion::{
-        epoch, git, idle_control, judge, reports_of, worker_reports, ScriptedModel, ASSESS_COMPLETE,
-        EPOCH, PANE, REPORT_ROWS,
+        epoch, git, idle_control, judge, reports_of, worker_reports, ScriptedModel,
+        ASSESS_COMPLETE, EPOCH, PANE, REPORT_ROWS,
     };
     use std::sync::Arc;
 
@@ -542,7 +544,8 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
 
     let control = idle_control();
     Dispatcher::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         control.clone(),
         Arc::new(FixedLauncher::new(PANE)),
         LOCAL_HOST_ID,
@@ -552,9 +555,16 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     // The worker fixes the script where the job runs, then its run settles.
     std::fs::write(cwd.join("run.sh"), "exit 0\n").unwrap();
     worker_reports(&pool, LOCAL_HOST_ID, PANE, &REPORT_ROWS.join("\n")).await;
-    let settled = record_pty_settle(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), LOCAL_HOST_ID, PANE, EPOCH, 1_000)
-        .await
-        .unwrap();
+    let settled = record_pty_settle(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        LOCAL_HOST_ID,
+        PANE,
+        EPOCH,
+        1_000,
+    )
+    .await
+    .unwrap();
     assert!(matches!(settled, PtySettle::Settled(_)), "{settled:?}");
 
     // The hub records the verifier's run-now as the job's run started by this goal's verifier;
@@ -568,9 +578,16 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     .await;
 
     let model = ScriptedModel::new(&[ASSESS_COMPLETE, CRON_CONVERGED]);
-    let driver = CompletionDriver::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), judge(&pool, model), control, LOCAL_HOST_ID);
+    let driver = CompletionDriver::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        judge(&pool, model),
+        control,
+        LOCAL_HOST_ID,
+    );
     let scheduler = WakeScheduler::new(
-        pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(),
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
         Arc::new(CompletionHandler::new(pool.clone(), driver)),
     );
     let cli = ferryx_cli_stand_in();
@@ -582,7 +599,10 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     let settled = crate::child_env::TEST_BIN_DIR
         .scope(cli.clone(), super::completion::close_claims(&pool))
         .await;
-    assert!(settled.iter().all(|settlement| settlement.passed()), "{settled:?}");
+    assert!(
+        settled.iter().all(|settlement| settlement.passed()),
+        "{settled:?}"
+    );
     let goal = crate::supervisor::goal_of(&pool, &goal_id)
         .await
         .unwrap()
@@ -787,7 +807,9 @@ mod slack {
             };
             let submit = WorkToolCall::Submit {
                 title: "Write result.txt".into(),
-                requirements: vec!["result.txt contains READY | check: command [\"cargo\",\"test\"]".into()],
+                requirements: vec![
+                    "result.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+                ],
                 worker: WorkerPreference::Any,
                 project: None,
                 cwd: None,
@@ -830,7 +852,10 @@ mod slack {
         let pool = slack_pool().await;
         let config = config();
         let engine = Arc::new(FollowsUp {
-            tools: SlackWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()),
+            tools: SlackWorkTools::new(
+                pool.clone(),
+                crate::supervisor::SupervisorRuntime::of_test_thread(),
+            ),
             turns: AtomicUsize::new(0),
         });
         let conversation: Arc<dyn SupervisorConversation> = engine.clone();
@@ -1077,7 +1102,11 @@ async fn s15_a_lane_event_runs_once_in_the_engine() {
     let (harness, supervisor) = engine("behaviour-engine", &pool);
     let turns = SystemTurns::new(pool.clone(), supervisor, dm());
     assert_eq!(turns.tick(Utc::now()).await.unwrap(), 1);
-    assert_eq!(turns.tick(Utc::now()).await.unwrap(), 0, "a delivered event is not taken twice");
+    assert_eq!(
+        turns.tick(Utc::now()).await.unwrap(),
+        0,
+        "a delivered event is not taken twice"
+    );
     timeout(DEADLINE, turns.settled())
         .await
         .expect("the lane event turn settles");
@@ -1100,11 +1129,17 @@ async fn s15_a_lane_event_runs_once_in_the_engine() {
 #[tokio::test]
 async fn s16_on_an_upgraded_hub_lane_events_still_run_in_the_engine() {
     let pool = owner_pool().await;
-    crate::supervisor::cutover::note_import(&pool).await.unwrap();
+    crate::supervisor::cutover::note_import(&pool)
+        .await
+        .unwrap();
     queue_event(&pool, &dm(), "action_loop", "nightly build failed twice").await;
     let (harness, supervisor) = engine("behaviour-upgraded", &pool);
     let turns = SystemTurns::new(pool.clone(), supervisor, dm());
-    assert_eq!(turns.tick(Utc::now()).await.unwrap(), 1, "no legacy loop takes the event");
+    assert_eq!(
+        turns.tick(Utc::now()).await.unwrap(),
+        1,
+        "no legacy loop takes the event"
+    );
     timeout(DEADLINE, turns.settled())
         .await
         .expect("the lane event turn settles");
@@ -1179,7 +1214,10 @@ async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     let harness = Harness::new("behaviour-telegram", all_capabilities());
     let supervisor = harness.supervisor();
     supervisor.set_work_handler(
-        Arc::new(TelegramWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread())),
+        Arc::new(TelegramWorkTools::new(
+            pool.clone(),
+            crate::supervisor::SupervisorRuntime::of_test_thread(),
+        )),
         crate::supervisor::SupervisorRuntime::of_test_thread(),
     );
     let telegram = Telegram::new(

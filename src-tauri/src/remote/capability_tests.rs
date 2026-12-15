@@ -96,16 +96,23 @@ fn the_capability_identity_publishes_each_id_in_its_own_field() {
         Some("machine-abc")
     );
     assert_eq!(
-        fields.get("referenceHostId").and_then(|value| value.as_str()),
+        fields
+            .get("referenceHostId")
+            .and_then(|value| value.as_str()),
         Some("renamed-host")
     );
     assert_eq!(
-        fields.get("referenceOwnerId").and_then(|value| value.as_str()),
+        fields
+            .get("referenceOwnerId")
+            .and_then(|value| value.as_str()),
         Some("owner-1")
     );
     // Exactly the three fields: no alias a client could read one identity out of.
     let names: Vec<&str> = fields.keys().map(String::as_str).collect();
-    assert_eq!(names, vec!["machineId", "referenceHostId", "referenceOwnerId"]);
+    assert_eq!(
+        names,
+        vec!["machineId", "referenceHostId", "referenceOwnerId"]
+    );
 }
 
 /// The two ids are independent inputs, not one value published twice.
@@ -114,7 +121,9 @@ fn the_capability_identity_never_derives_one_id_from_the_other() {
     let distinct = reference_chat_capability_identity("machine-abc", "renamed-host", "owner-1");
     assert_ne!(
         distinct.get("machineId").and_then(|value| value.as_str()),
-        distinct.get("referenceHostId").and_then(|value| value.as_str()),
+        distinct
+            .get("referenceHostId")
+            .and_then(|value| value.as_str()),
         "distinct inputs must stay distinct; a shared field would let machineId stand in"
     );
 
@@ -125,7 +134,9 @@ fn the_capability_identity_never_derives_one_id_from_the_other() {
         Some("same-value")
     );
     assert_eq!(
-        identical.get("referenceHostId").and_then(|value| value.as_str()),
+        identical
+            .get("referenceHostId")
+            .and_then(|value| value.as_str()),
         Some("same-value")
     );
 }

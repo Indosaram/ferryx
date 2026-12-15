@@ -10,7 +10,9 @@ use async_trait::async_trait;
 use ferryx_hub::supervisor::request::RequestFailure;
 use serde_json::Value;
 
-use crate::paired_host::client::{ClientError, MachineClient, Operation, OperationRequest, OperationResult};
+use crate::paired_host::client::{
+    ClientError, MachineClient, Operation, OperationRequest, OperationResult,
+};
 use crate::paired_host::inventory::{AuthStatus, GrantScope, HostView};
 use crate::paired_host::service::{PairedHostService, RedeemGrantRequest, Secret};
 
@@ -89,7 +91,10 @@ fn usable(host: &HostView) -> bool {
 /// A paired host is the holder only by machine id: a display label is the owner's free text
 /// and two machines may share one.
 fn is_holder(host: &HostView, holder: &Holder) -> bool {
-    holder.machine_id.as_deref().is_some_and(|id| host.machine_id == id)
+    holder
+        .machine_id
+        .as_deref()
+        .is_some_and(|id| host.machine_id == id)
 }
 
 impl HolderLink {
@@ -119,7 +124,10 @@ impl HolderLink {
     }
 
     fn refused_host(&self) -> Option<(String, crate::scoped_contracts::Epoch)> {
-        self.refused_host.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.refused_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn set_refused_host(&self, host: Option<&HostView>) {
@@ -146,7 +154,8 @@ impl HolderLink {
         *self.last_attempt.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.set_refused_host(None);
-        self.needs_login.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.needs_login
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         true
     }
 
@@ -171,8 +180,9 @@ impl HolderLink {
     /// Why this machine is not paired to the holder, when the fix is the owner's: no account
     /// session ([`NEEDS_LOGIN_REASON`]). `None` otherwise.
     pub(crate) fn pairing_reason(&self) -> Option<&'static str> {
-        (self.pairing() == Pairing::NotPaired && self.needs_login.load(std::sync::atomic::Ordering::Relaxed))
-            .then_some(NEEDS_LOGIN_REASON)
+        (self.pairing() == Pairing::NotPaired
+            && self.needs_login.load(std::sync::atomic::Ordering::Relaxed))
+        .then_some(NEEDS_LOGIN_REASON)
     }
 
     /// `"paired"`, `"not paired to holder"` or `"no holder"`, for status.
@@ -202,7 +212,9 @@ impl HolderLink {
         if let Some(host) = listed.into_iter().find(|host| {
             usable(host)
                 && is_holder(host, holder)
-                && refused.as_ref().is_none_or(|(id, generation)| (id, generation) != (&host.host_id, &host.generation))
+                && refused.as_ref().is_none_or(|(id, generation)| {
+                    (id, generation) != (&host.host_id, &host.generation)
+                })
         }) {
             self.set(Pairing::Paired);
             return Some(host);
@@ -232,7 +244,9 @@ impl HolderLink {
             Err(reason) => Err(reason),
         };
         self.needs_login.store(
-            redeemed.as_ref().is_err_and(|reason| reason.starts_with(crate::cli::billing::ACCOUNT_SESSION_REQUIRED)),
+            redeemed.as_ref().is_err_and(|reason| {
+                reason.starts_with(crate::cli::billing::ACCOUNT_SESSION_REQUIRED)
+            }),
             std::sync::atomic::Ordering::Relaxed,
         );
         match redeemed {
@@ -243,7 +257,9 @@ impl HolderLink {
                 Some(host)
             }
             Ok(_) => {
-                tracing::warn!("not paired to the supervisor holder: the grant is not machine control");
+                tracing::warn!(
+                    "not paired to the supervisor holder: the grant is not machine control"
+                );
                 self.set(Pairing::NotPaired);
                 None
             }
@@ -292,10 +308,12 @@ impl HolderLink {
         let peer = is_peer_operation(&operation);
         let failure = |error| failure_of(error, holder, peer);
         match hosts.send(&host, operation.clone()).await {
-            Err(error) if is_forbidden(&error) => match self.repair_refused(holder, hosts, account, &host).await {
-                Some(repaired) => hosts.send(&repaired, operation).await.map_err(failure),
-                None => Err(failure(error)),
-            },
+            Err(error) if is_forbidden(&error) => {
+                match self.repair_refused(holder, hosts, account, &host).await {
+                    Some(repaired) => hosts.send(&repaired, operation).await.map_err(failure),
+                    None => Err(failure(error)),
+                }
+            }
             sent => sent.map_err(failure),
         }
     }
@@ -311,19 +329,23 @@ pub(crate) const NEEDS_LOGIN_REASON: &str =
 /// is the supervisor's answer and is reported as it is.
 fn is_forbidden(error: &ClientError) -> bool {
     error.machine_error.as_ref().is_some_and(|machine| {
-        machine.code == "FORBIDDEN" && crate::agent_control::policy::is_agent_control_refusal(&machine.details)
+        machine.code == "FORBIDDEN"
+            && crate::agent_control::policy::is_agent_control_refusal(&machine.details)
     })
 }
 
 /// The code a standby reports when its grant on the holder predates end-to-end attach, so an
 /// end-to-end-only supervisor route was refused before anything was sent: the owner re-pairs.
-pub(crate) const SUPERVISOR_HOLDER_REPAIR_REQUIRED: &str = ferryx_hub::holder::SUPERVISOR_HOLDER_REPAIR_REQUIRED;
+pub(crate) const SUPERVISOR_HOLDER_REPAIR_REQUIRED: &str =
+    ferryx_hub::holder::SUPERVISOR_HOLDER_REPAIR_REQUIRED;
 
 /// A standby desktop's read, converse or control (`supervisor/peer/*`, `supervisorPeerV1`).
 fn is_peer_operation(operation: &Operation) -> bool {
     matches!(
         operation,
-        Operation::SupervisorRead { .. } | Operation::SupervisorConverse { .. } | Operation::SupervisorControl { .. }
+        Operation::SupervisorRead { .. }
+            | Operation::SupervisorConverse { .. }
+            | Operation::SupervisorControl { .. }
     )
 }
 
@@ -366,8 +388,16 @@ pub(super) fn failure_of(error: ClientError, holder: &Holder, peer: bool) -> Req
         );
     };
     let mut failure = RequestFailure::new(&machine.code, machine.message.clone());
-    if machine.details.contains_key("holderMachineId") || machine.details.contains_key("holderLabel") {
-        let text = |key: &str| machine.details.get(key).and_then(Value::as_str).map(str::to_owned);
+    if machine.details.contains_key("holderMachineId")
+        || machine.details.contains_key("holderLabel")
+    {
+        let text = |key: &str| {
+            machine
+                .details
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
         failure.holder = Some((text("holderMachineId"), text("holderLabel")));
     }
     failure
@@ -379,7 +409,10 @@ pub(crate) struct DaemonPairedHosts(pub crate::daemon::client::DaemonClient);
 #[async_trait]
 impl PairedHosts for DaemonPairedHosts {
     async fn list(&self) -> Result<Vec<HostView>, String> {
-        self.0.paired_host_list().await.map_err(|error| error.message)
+        self.0
+            .paired_host_list()
+            .await
+            .map_err(|error| error.message)
     }
 
     async fn redeem(&self, request: RedeemGrantRequest) -> Result<HostView, String> {
@@ -390,7 +423,11 @@ impl PairedHosts for DaemonPairedHosts {
     }
 
     async fn send(&self, host: &HostView, operation: Operation) -> Result<Value, ClientError> {
-        let request = OperationRequest { host_id: host.host_id.clone(), generation: host.generation, operation };
+        let request = OperationRequest {
+            host_id: host.host_id.clone(),
+            generation: host.generation,
+            operation,
+        };
         match self.0.paired_host_operation(request).await?.result {
             OperationResult::Supervisor(value) => Ok(value),
             _ => Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE")),
@@ -416,7 +453,11 @@ impl PairedHosts for ServicePairedHosts {
     }
 
     async fn send(&self, host: &HostView, operation: Operation) -> Result<Value, ClientError> {
-        let request = OperationRequest { host_id: host.host_id.clone(), generation: host.generation, operation };
+        let request = OperationRequest {
+            host_id: host.host_id.clone(),
+            generation: host.generation,
+            operation,
+        };
         match MachineClient::new().execute(&self.0, request).await?.result {
             OperationResult::Supervisor(value) => Ok(value),
             _ => Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE")),
@@ -435,7 +476,9 @@ pub(crate) struct AccountService;
 #[async_trait]
 impl AccountGrants for AccountService {
     async fn grant_on(&self, holder_machine_id: &str) -> Result<RedeemGrantRequest, String> {
-        use crate::remote::account_protocol::{AccountGrantRequest, AccountGrantResponse, AccountGrantScope};
+        use crate::remote::account_protocol::{
+            AccountGrantRequest, AccountGrantResponse, AccountGrantScope,
+        };
         // Reads the enrollment record and the saved session: off the async threads.
         let (origin, token) = crate::ipc::run_blocking(|| {
             Ok(crate::remote::auth::canonical_remote_dir()
@@ -494,16 +537,22 @@ impl AccountGrants for AccountService {
             attach_public_key,
         };
         let response = client
-            .post(format!("{origin}/api/account/v1/machines/{record_id}/grants"))
+            .post(format!(
+                "{origin}/api/account/v1/machines/{record_id}/grants"
+            ))
             .bearer_auth(&token)
             .json(&request)
             .send()
             .await
             .map_err(|error| error.to_string())?;
         if !response.status().is_success() {
-            return Err(format!("the account refused a grant on the holder: {}", response.status()));
+            return Err(format!(
+                "the account refused a grant on the holder: {}",
+                response.status()
+            ));
         }
-        let grant: AccountGrantResponse = response.json().await.map_err(|error| error.to_string())?;
+        let grant: AccountGrantResponse =
+            response.json().await.map_err(|error| error.to_string())?;
         Ok(RedeemGrantRequest {
             relay_origin: grant.relay_origin,
             machine_id: grant.machine_id,
@@ -520,7 +569,10 @@ impl AccountGrants for AccountService {
 /// `dir`: this machine's enrollment record names the origin; the bearer is the environment's
 /// session (`lookup`), else the session saved in `dir`. `Err` ("not paired to holder") without
 /// an enrollment or without either session. Blocking: reads files.
-pub(crate) fn grant_bearer_in<F>(dir: &std::path::Path, lookup: F) -> Result<(String, String), String>
+pub(crate) fn grant_bearer_in<F>(
+    dir: &std::path::Path,
+    lookup: F,
+) -> Result<(String, String), String>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -547,7 +599,8 @@ pub(crate) fn session_bearer<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    crate::cli::billing::resolve_session_token_or_stored(origin, lookup, stored).map_err(|error| error.to_string())
+    crate::cli::billing::resolve_session_token_or_stored(origin, lookup, stored)
+        .map_err(|error| error.to_string())
 }
 
 /// This machine's proof, by its enrolled machine key, that it asks for the grant on
@@ -620,7 +673,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn holder() -> Holder {
-        Holder { machine_id: Some("mach-b".into()), label: Some("Laptop B".into()) }
+        Holder {
+            machine_id: Some("mach-b".into()),
+            label: Some("Laptop B".into()),
+        }
     }
 
     /// Paired hosts that start empty; a redeem adds the holder, or re-pairs it in the next
@@ -660,8 +716,12 @@ pub(crate) mod tests {
             }
             let mut paired = host(&request.machine_id, AuthStatus::Paired);
             let mut listed = self.hosts.lock();
-            if let Some(previous) = listed.iter().position(|known| known.host_id == paired.host_id) {
-                paired.generation = crate::scoped_contracts::Epoch(listed[previous].generation.0 + 1);
+            if let Some(previous) = listed
+                .iter()
+                .position(|known| known.host_id == paired.host_id)
+            {
+                paired.generation =
+                    crate::scoped_contracts::Epoch(listed[previous].generation.0 + 1);
                 listed.remove(previous);
             }
             listed.push(paired.clone());
@@ -684,11 +744,16 @@ pub(crate) mod tests {
                 Operation::SupervisorRead { request } => serde_json::json!({ "read": request }),
                 Operation::SupervisorConverse { input } => serde_json::json!({ "converse": input }),
                 Operation::SupervisorControl { action } => serde_json::json!({ "control": action }),
-                Operation::LaneLifecycle { operation, body } => serde_json::json!({ "lifecycle": operation, "body": body }),
+                Operation::LaneLifecycle { operation, body } => {
+                    serde_json::json!({ "lifecycle": operation, "body": body })
+                }
                 _ => Value::Null,
             };
             self.sent.lock().push((host.host_id.clone(), body));
-            self.replies.lock().pop_front().unwrap_or_else(|| Ok(serde_json::json!({"ok": true})))
+            self.replies
+                .lock()
+                .pop_front()
+                .unwrap_or_else(|| Ok(serde_json::json!({"ok": true})))
         }
     }
 
@@ -721,23 +786,48 @@ pub(crate) mod tests {
     async fn a_standby_without_a_grant_on_the_holder_redeems_one_and_reports_paired() {
         let link = HolderLink::new();
         let hosts = FakeHosts::default();
-        let account = FakeAccount { session: true, grants: parking_lot::Mutex::new(Vec::new()) };
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
         assert_eq!(link.pairing_state(), "no holder");
-        let observation = serde_json::json!({"kind": "keystrokes", "sessionId": "pane-1", "nowMs": 1});
+        let observation =
+            serde_json::json!({"kind": "keystrokes", "sessionId": "pane-1", "nowMs": 1});
         let answer = link
-            .forward(&holder(), &hosts, &account, Operation::SupervisorObserve { observation: observation.clone() })
+            .forward(
+                &holder(),
+                &hosts,
+                &account,
+                Operation::SupervisorObserve {
+                    observation: observation.clone(),
+                },
+            )
             .await
             .unwrap();
         assert_eq!(answer["ok"], true);
-        assert_eq!(*account.grants.lock(), vec!["mach-b".to_owned()], "one account grant on the holder");
+        assert_eq!(
+            *account.grants.lock(),
+            vec!["mach-b".to_owned()],
+            "one account grant on the holder"
+        );
         assert_eq!(*hosts.redeemed.lock(), vec!["mach-b".to_owned()]);
-        assert_eq!(*hosts.sent.lock(), vec![("host-mach-b".to_owned(), observation)]);
+        assert_eq!(
+            *hosts.sent.lock(),
+            vec![("host-mach-b".to_owned(), observation)]
+        );
         assert!(link.holder_paired());
         assert_eq!(link.pairing_state(), "paired");
         // Already paired: no second grant.
-        link.forward(&holder(), &hosts, &account, Operation::SupervisorObserve { observation: Value::Null })
-            .await
-            .unwrap();
+        link.forward(
+            &holder(),
+            &hosts,
+            &account,
+            Operation::SupervisorObserve {
+                observation: Value::Null,
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(account.grants.lock().len(), 1);
     }
 
@@ -749,13 +839,26 @@ pub(crate) mod tests {
         let hosts = FakeHosts::default();
         hosts.hosts.lock().push(host("mach-x", AuthStatus::Paired));
         assert_eq!(hosts.hosts.lock()[0].display_label, holder().label.unwrap());
-        let account = FakeAccount { session: false, grants: parking_lot::Mutex::new(Vec::new()) };
+        let account = FakeAccount {
+            session: false,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
         let refused = link
-            .forward(&holder(), &hosts, &account, Operation::SupervisorObserve { observation: Value::Null })
+            .forward(
+                &holder(),
+                &hosts,
+                &account,
+                Operation::SupervisorObserve {
+                    observation: Value::Null,
+                },
+            )
             .await
             .unwrap_err();
         assert_eq!(refused.code, ferryx_hub::holder::SUPERVISOR_STANDBY);
-        assert!(hosts.sent.lock().is_empty(), "nothing went to the look-alike host");
+        assert!(
+            hosts.sent.lock().is_empty(),
+            "nothing went to the look-alike host"
+        );
         assert_eq!(link.pairing_state(), "not paired to holder");
     }
 
@@ -763,13 +866,26 @@ pub(crate) mod tests {
     async fn without_an_account_session_the_standby_is_not_paired_and_refuses_with_the_holder() {
         let link = HolderLink::new();
         let hosts = FakeHosts::default();
-        let account = FakeAccount { session: false, grants: parking_lot::Mutex::new(Vec::new()) };
+        let account = FakeAccount {
+            session: false,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
         let refused = link
-            .forward(&holder(), &hosts, &account, Operation::SupervisorRequest { envelope: Value::Null })
+            .forward(
+                &holder(),
+                &hosts,
+                &account,
+                Operation::SupervisorRequest {
+                    envelope: Value::Null,
+                },
+            )
             .await
             .unwrap_err();
         assert_eq!(refused.code, ferryx_hub::holder::SUPERVISOR_STANDBY);
-        assert_eq!(refused.holder, Some((Some("mach-b".into()), Some("Laptop B".into()))));
+        assert_eq!(
+            refused.holder,
+            Some((Some("mach-b".into()), Some("Laptop B".into())))
+        );
         assert!(!link.holder_paired());
         assert_eq!(link.pairing_state(), "not paired to holder");
         assert!(hosts.sent.lock().is_empty(), "nothing forwarded");
@@ -784,11 +900,24 @@ pub(crate) mod tests {
         assert_eq!(link.pairing_state(), "not paired to holder");
         let hosts = FakeHosts::default();
         hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
-        let account = FakeAccount { session: false, grants: parking_lot::Mutex::new(Vec::new()) };
-        assert!(link.holder_host(&holder(), &hosts, &account).await.is_some());
+        let account = FakeAccount {
+            session: false,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        assert!(link
+            .holder_host(&holder(), &hosts, &account)
+            .await
+            .is_some());
         link.note_holder(Some(&holder()));
-        assert_eq!(link.pairing_state(), "paired", "the same holder keeps its pairing");
-        let other = Holder { machine_id: Some("mach-c".into()), label: None };
+        assert_eq!(
+            link.pairing_state(),
+            "paired",
+            "the same holder keeps its pairing"
+        );
+        let other = Holder {
+            machine_id: Some("mach-c".into()),
+            label: None,
+        };
         link.note_holder(Some(&other));
         assert_eq!(link.pairing_state(), "not paired to holder");
         link.note_holder(None);
@@ -802,15 +931,24 @@ pub(crate) mod tests {
     #[test]
     fn with_the_env_unset_the_grant_uses_the_saved_session_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(crate::account::enroll_client::ACCOUNT_SESSION_FILE);
-        crate::account::enroll_client::save_account_session_at(&path, ORIGIN, "file-session").unwrap();
+        let path = dir
+            .path()
+            .join(crate::account::enroll_client::ACCOUNT_SESSION_FILE);
+        crate::account::enroll_client::save_account_session_at(&path, ORIGIN, "file-session")
+            .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         let stored = crate::account::enroll_client::load_account_session_at(&path);
-        assert_eq!(session_bearer(ORIGIN, |_| None, stored.as_ref()).unwrap(), "file-session");
+        assert_eq!(
+            session_bearer(ORIGIN, |_| None, stored.as_ref()).unwrap(),
+            "file-session"
+        );
     }
 
     /// The environment still wins over the saved session, and the saved one is never sent to
@@ -826,7 +964,10 @@ pub(crate) mod tests {
             crate::cli::billing::SESSION_ORIGIN_ENV => Some(ORIGIN.to_string()),
             _ => None,
         };
-        assert_eq!(session_bearer(ORIGIN, env, Some(&stored)).unwrap(), "env-session");
+        assert_eq!(
+            session_bearer(ORIGIN, env, Some(&stored)).unwrap(),
+            "env-session"
+        );
         assert!(session_bearer("https://other.test", |_| None, Some(&stored)).is_err());
     }
 
@@ -835,9 +976,12 @@ pub(crate) mod tests {
     /// ACCOUNT_SESSION_REQUIRED (the standby's "run ferryx account login" reason); the session
     /// saved there is used once written; the environment still wins over it.
     #[test]
-    fn the_grant_bearer_comes_from_the_saved_session_in_the_identity_dir_unless_the_env_names_one() {
+    fn the_grant_bearer_comes_from_the_saved_session_in_the_identity_dir_unless_the_env_names_one()
+    {
         let dir = tempfile::tempdir().unwrap();
-        assert!(grant_bearer_in(dir.path(), |_| None).unwrap_err().contains("not enrolled"));
+        assert!(grant_bearer_in(dir.path(), |_| None)
+            .unwrap_err()
+            .contains("not enrolled"));
         let record = crate::account::enroll_client::AccountEnrollmentRecord {
             account_id: "acct-1".into(),
             machine_record_id: "rec-1".into(),
@@ -847,21 +991,29 @@ pub(crate) mod tests {
             enrolled_at: 1,
         };
         crate::remote::auth::write_private_json(
-            &dir.path().join(crate::account::enroll_client::ACCOUNT_ENROLLMENT_FILE),
+            &dir.path()
+                .join(crate::account::enroll_client::ACCOUNT_ENROLLMENT_FILE),
             &record,
         )
         .unwrap();
 
         let missing = grant_bearer_in(dir.path(), |_| None).unwrap_err();
-        assert!(missing.starts_with(crate::cli::billing::ACCOUNT_SESSION_REQUIRED), "{missing}");
+        assert!(
+            missing.starts_with(crate::cli::billing::ACCOUNT_SESSION_REQUIRED),
+            "{missing}"
+        );
 
         crate::account::enroll_client::save_account_session_at(
-            &dir.path().join(crate::account::enroll_client::ACCOUNT_SESSION_FILE),
+            &dir.path()
+                .join(crate::account::enroll_client::ACCOUNT_SESSION_FILE),
             ORIGIN,
             "file-session",
         )
         .unwrap();
-        assert_eq!(grant_bearer_in(dir.path(), |_| None).unwrap(), (ORIGIN.to_owned(), "file-session".to_owned()));
+        assert_eq!(
+            grant_bearer_in(dir.path(), |_| None).unwrap(),
+            (ORIGIN.to_owned(), "file-session".to_owned())
+        );
 
         let env = |key: &str| match key {
             crate::cli::billing::SESSION_TOKEN_ENV => Some("env-session".to_string()),
@@ -877,22 +1029,50 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_forbidden_holder_grant_is_replaced_by_one_account_grant_and_the_forward_retried() {
         let link = HolderLink::new();
-        let hosts = FakeHosts { forbid_sends: std::sync::atomic::AtomicUsize::new(1), ..FakeHosts::default() };
+        let hosts = FakeHosts {
+            forbid_sends: std::sync::atomic::AtomicUsize::new(1),
+            ..FakeHosts::default()
+        };
         hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
-        let account = FakeAccount { session: true, grants: parking_lot::Mutex::new(Vec::new()) };
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
 
         let sent = link
-            .forward(&holder(), &hosts, &account, Operation::SupervisorObserve { observation: serde_json::json!({"n": 1}) })
+            .forward(
+                &holder(),
+                &hosts,
+                &account,
+                Operation::SupervisorObserve {
+                    observation: serde_json::json!({"n": 1}),
+                },
+            )
             .await
             .unwrap();
 
         assert_eq!(sent["ok"], true);
-        assert_eq!(*account.grants.lock(), vec!["mach-b".to_owned()], "exactly one account grant");
-        assert_eq!(*hosts.redeemed.lock(), vec!["mach-b".to_owned()], "exactly one redeem");
+        assert_eq!(
+            *account.grants.lock(),
+            vec!["mach-b".to_owned()],
+            "exactly one account grant"
+        );
+        assert_eq!(
+            *hosts.redeemed.lock(),
+            vec!["mach-b".to_owned()],
+            "exactly one redeem"
+        );
         let listed = hosts.hosts.lock().clone();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].generation, crate::scoped_contracts::Epoch(2), "the grant was re-paired");
-        assert_eq!(*hosts.sent.lock(), vec![("host-mach-b".to_owned(), serde_json::json!({"n": 1}))]);
+        assert_eq!(
+            listed[0].generation,
+            crate::scoped_contracts::Epoch(2),
+            "the grant was re-paired"
+        );
+        assert_eq!(
+            *hosts.sent.lock(),
+            vec![("host-mach-b".to_owned(), serde_json::json!({"n": 1}))]
+        );
         assert_eq!(link.pairing_state(), "paired");
     }
 
@@ -902,25 +1082,50 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_second_forbidden_answer_does_not_redeem_again_inside_the_backoff() {
         let link = HolderLink::new();
-        let hosts = FakeHosts { forbid_sends: std::sync::atomic::AtomicUsize::new(usize::MAX), ..FakeHosts::default() };
+        let hosts = FakeHosts {
+            forbid_sends: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            ..FakeHosts::default()
+        };
         hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
-        let account = FakeAccount { session: true, grants: parking_lot::Mutex::new(Vec::new()) };
-        let request = || Operation::SupervisorRequest { envelope: Value::Null };
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        let request = || Operation::SupervisorRequest {
+            envelope: Value::Null,
+        };
 
-        let refused = link.forward(&holder(), &hosts, &account, request()).await.unwrap_err();
+        let refused = link
+            .forward(&holder(), &hosts, &account, request())
+            .await
+            .unwrap_err();
         assert_eq!(refused.code, "FORBIDDEN");
         assert_eq!(account.grants.lock().len(), 1);
         assert_eq!(hosts.redeemed.lock().len(), 1);
 
         tokio::time::advance(PAIRING_RETRY - Duration::from_secs(1)).await;
-        let refused = link.forward(&holder(), &hosts, &account, request()).await.unwrap_err();
+        let refused = link
+            .forward(&holder(), &hosts, &account, request())
+            .await
+            .unwrap_err();
         assert_eq!(refused.code, "FORBIDDEN");
-        assert_eq!(account.grants.lock().len(), 1, "no second grant inside the backoff");
-        assert_eq!(hosts.redeemed.lock().len(), 1, "no second redeem inside the backoff");
+        assert_eq!(
+            account.grants.lock().len(),
+            1,
+            "no second grant inside the backoff"
+        );
+        assert_eq!(
+            hosts.redeemed.lock().len(),
+            1,
+            "no second redeem inside the backoff"
+        );
         assert_eq!(link.pairing_state(), "not paired to holder");
 
         // Still inside the backoff the refused grant is not used at all.
-        let standby = link.forward(&holder(), &hosts, &account, request()).await.unwrap_err();
+        let standby = link
+            .forward(&holder(), &hosts, &account, request())
+            .await
+            .unwrap_err();
         assert_eq!(standby.code, ferryx_hub::holder::SUPERVISOR_STANDBY);
         assert_eq!(hosts.redeemed.lock().len(), 1);
         assert!(hosts.sent.lock().is_empty());
@@ -931,12 +1136,25 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_ordinary_forbidden_is_reported_without_redeeming_a_grant() {
         let link = HolderLink::new();
-        let hosts = FakeHosts { refuse_sends: std::sync::atomic::AtomicUsize::new(2), ..FakeHosts::default() };
+        let hosts = FakeHosts {
+            refuse_sends: std::sync::atomic::AtomicUsize::new(2),
+            ..FakeHosts::default()
+        };
         hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
-        let account = FakeAccount { session: true, grants: parking_lot::Mutex::new(Vec::new()) };
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
         for _ in 0..2 {
             let refused = link
-                .forward(&holder(), &hosts, &account, Operation::SupervisorRequest { envelope: Value::Null })
+                .forward(
+                    &holder(),
+                    &hosts,
+                    &account,
+                    Operation::SupervisorRequest {
+                        envelope: Value::Null,
+                    },
+                )
                 .await
                 .unwrap_err();
             assert_eq!(refused.code, "FORBIDDEN");
@@ -944,10 +1162,21 @@ pub(crate) mod tests {
         assert!(account.grants.lock().is_empty(), "no account grant");
         assert!(hosts.redeemed.lock().is_empty(), "no redeem");
         assert_eq!(link.pairing_state(), "paired", "the grant stays in use");
-        link.forward(&holder(), &hosts, &account, Operation::SupervisorRequest { envelope: Value::Null })
-            .await
-            .unwrap();
-        assert_eq!(hosts.sent.lock().len(), 1, "the next request goes out on the same grant");
+        link.forward(
+            &holder(),
+            &hosts,
+            &account,
+            Operation::SupervisorRequest {
+                envelope: Value::Null,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hosts.sent.lock().len(),
+            1,
+            "the next request goes out on the same grant"
+        );
     }
 
     /// Without the holder's end-to-end attach key a peer route is refused locally; the standby
@@ -957,9 +1186,15 @@ pub(crate) mod tests {
         let failure = failure_of(ClientError::local("REPAIR_REQUIRED"), &holder(), true);
         assert_eq!(failure.code, SUPERVISOR_HOLDER_REPAIR_REQUIRED);
         assert_eq!(failure.status, 409);
-        assert_eq!(failure.holder, Some((Some("mach-b".into()), Some("Laptop B".into()))));
+        assert_eq!(
+            failure.holder,
+            Some((Some("mach-b".into()), Some("Laptop B".into())))
+        );
         assert_eq!(failure.to_json()["holderLabel"], "Laptop B");
-        assert_eq!(failure_of(ClientError::local("TIMEOUT"), &holder(), true).code, "SUPERVISOR_UNAVAILABLE");
+        assert_eq!(
+            failure_of(ClientError::local("TIMEOUT"), &holder(), true).code,
+            "SUPERVISOR_UNAVAILABLE"
+        );
     }
 
     /// A holder whose capabilities lack `supervisorPeerV1` (refused before sending), or whose
@@ -976,11 +1211,22 @@ pub(crate) mod tests {
                 b"",
             )
         };
-        for error in [ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"), untyped(404), untyped(405)] {
+        for error in [
+            ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"),
+            untyped(404),
+            untyped(405),
+        ] {
             let failure = failure_of(error.clone(), &holder(), true);
-            assert_eq!(failure.code, ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED, "{error:?}");
+            assert_eq!(
+                failure.code,
+                ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED,
+                "{error:?}"
+            );
             assert_eq!(failure.status, 409);
-            assert_eq!(failure.holder, Some((Some("mach-b".into()), Some("Laptop B".into()))));
+            assert_eq!(
+                failure.holder,
+                Some((Some("mach-b".into()), Some("Laptop B".into())))
+            );
         }
         let typed = crate::paired_host::client::map_operation_http_error(
             reqwest::StatusCode::NOT_FOUND,
@@ -990,7 +1236,12 @@ pub(crate) mod tests {
         );
         assert_eq!(failure_of(typed, &holder(), true).code, "NOT_FOUND");
         assert_eq!(
-            failure_of(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"), &holder(), false).code,
+            failure_of(
+                ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"),
+                &holder(),
+                false
+            )
+            .code,
             "SUPERVISOR_UNAVAILABLE"
         );
     }
@@ -1002,10 +1253,22 @@ pub(crate) mod tests {
         let link = HolderLink::new();
         let hosts = FakeHosts::default();
         hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
-        hosts.replies.lock().push_back(Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE")));
-        let account = FakeAccount { session: true, grants: parking_lot::Mutex::new(Vec::new()) };
+        hosts.replies.lock().push_back(Err(ClientError::local(
+            "PAIRED_HOST_CAPABILITY_UNAVAILABLE",
+        )));
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
         let refused = link
-            .forward(&holder(), &hosts, &account, Operation::SupervisorControl { action: serde_json::json!({"action": "globalPause", "paused": true}) })
+            .forward(
+                &holder(),
+                &hosts,
+                &account,
+                Operation::SupervisorControl {
+                    action: serde_json::json!({"action": "globalPause", "paused": true}),
+                },
+            )
             .await
             .unwrap_err();
         assert_eq!(refused.code, ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED);
@@ -1018,16 +1281,35 @@ pub(crate) mod tests {
     async fn without_a_session_the_pairing_reason_names_account_login() {
         let link = HolderLink::new();
         let hosts = FakeHosts::default();
-        let account = FakeAccount { session: false, grants: parking_lot::Mutex::new(Vec::new()) };
+        let account = FakeAccount {
+            session: false,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
         assert_eq!(link.pairing_reason(), None);
-        assert!(link.holder_host(&holder(), &hosts, &account).await.is_none());
+        assert!(link
+            .holder_host(&holder(), &hosts, &account)
+            .await
+            .is_none());
         assert_eq!(link.pairing_state(), "not paired to holder");
         assert_eq!(link.pairing_reason(), Some(NEEDS_LOGIN_REASON));
 
         let link = HolderLink::new();
-        let refusing = FakeHosts { refuse_redeem: true, ..FakeHosts::default() };
-        let account = FakeAccount { session: true, grants: parking_lot::Mutex::new(Vec::new()) };
-        assert!(link.holder_host(&holder(), &refusing, &account).await.is_none());
-        assert_eq!(link.pairing_reason(), None, "a refused redeem is not a missing session");
+        let refusing = FakeHosts {
+            refuse_redeem: true,
+            ..FakeHosts::default()
+        };
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        assert!(link
+            .holder_host(&holder(), &refusing, &account)
+            .await
+            .is_none());
+        assert_eq!(
+            link.pairing_reason(),
+            None,
+            "a refused redeem is not a missing session"
+        );
     }
 }

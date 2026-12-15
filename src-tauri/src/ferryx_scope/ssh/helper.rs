@@ -14,8 +14,8 @@ use std::{
 
 use crate::scoped_contracts::{Epoch, TargetRef};
 
-use crate::worktree_naming;
 pub use crate::dag_journal;
+use crate::worktree_naming;
 
 #[path = "dag_stream.rs"]
 pub mod dag_stream;
@@ -377,7 +377,10 @@ impl PtyIo {
                 }
                 input.queue.iter().copied().collect()
             };
-            let result = conpty.pipe.write_all(&batch).and_then(|_| conpty.pipe.flush());
+            let result = conpty
+                .pipe
+                .write_all(&batch)
+                .and_then(|_| conpty.pipe.flush());
             if let Ok(mut input) = self.input.lock() {
                 match result {
                     Ok(()) => {
@@ -501,7 +504,10 @@ enum Wait {
     },
     Dag(dag_stream::DagWait),
     #[cfg_attr(windows, allow(dead_code))]
-    Flush { io: Arc<PtyIo>, ticket: u64 },
+    Flush {
+        io: Arc<PtyIo>,
+        ticket: u64,
+    },
 }
 
 impl Wait {
@@ -539,7 +545,11 @@ struct Session {
 
 impl Session {
     fn output_exited(&self) -> bool {
-        self.output.0.lock().map(|state| state.exited).unwrap_or(true)
+        self.output
+            .0
+            .lock()
+            .map(|state| state.exited)
+            .unwrap_or(true)
     }
 
     /// The child's exit once it has been reaped; an exited session gets [`EXIT_SETTLE`] for
@@ -975,7 +985,10 @@ impl Runtime {
         let (lock, signal) = &self.stop;
         let stop = lock.lock().ok()?;
         match timeout {
-            None => signal.wait_while(stop, |stop| stop.is_none()).ok().and_then(|s| *s),
+            None => signal
+                .wait_while(stop, |stop| stop.is_none())
+                .ok()
+                .and_then(|s| *s),
             Some(timeout) => signal
                 .wait_timeout_while(stop, timeout, |stop| stop.is_none())
                 .ok()
@@ -984,7 +997,11 @@ impl Runtime {
     }
 
     /// Serves every connection `listener` accepts on the event loop.
-    pub(crate) fn listen(self: &Arc<Self>, listener: reactor::IpcListener, journal: reactor::Journal) {
+    pub(crate) fn listen(
+        self: &Arc<Self>,
+        listener: reactor::IpcListener,
+        journal: reactor::Journal,
+    ) {
         self.reactor.listen(listener, Arc::downgrade(self), journal);
     }
 
@@ -1031,11 +1048,9 @@ impl Runtime {
         }
         match self.park(&request.op, &request.params) {
             Ok(Some(handled)) => handled,
-            Ok(None) => Handled::Done(self.dispatch_on_connection(
-                &request.op,
-                &request.params,
-                connection,
-            )),
+            Ok(None) => {
+                Handled::Done(self.dispatch_on_connection(&request.op, &request.params, connection))
+            }
             Err(error) => Handled::Done(Err(error)),
         }
     }
@@ -1094,9 +1109,7 @@ impl Runtime {
             }
             #[cfg(not(unix))]
             "upgrade" => {
-                return Err(
-                    "UNSUPPORTED: in-place upgrade needs exec; send retire instead".into(),
-                )
+                return Err("UNSUPPORTED: in-place upgrade needs exec; send retire instead".into())
             }
             _ => return Ok(None),
         };
@@ -1133,7 +1146,9 @@ impl Runtime {
         )
         .map_err(|e| e.to_string())?;
 
-        if target.host_id != self.host || target.owner_id != self.owner || target.epoch != self.epoch
+        if target.host_id != self.host
+            || target.owner_id != self.owner
+            || target.epoch != self.epoch
         {
             return Err("TARGET_EXPIRED".into());
         }
@@ -1291,18 +1306,15 @@ impl Runtime {
             if let Some(requested) = agent_after_revision {
                 if requested > state.agent_revision {
                     return Err(
-                        "INVALID_REQUEST: agentAfterRevision exceeds current revision"
-                            .into(),
+                        "INVALID_REQUEST: agentAfterRevision exceeds current revision".into(),
                     );
                 }
             }
 
             let (state, _) = signal
-                .wait_timeout_while(
-                    state,
-                    std::time::Duration::from_millis(wait),
-                    |s| !s.ready(after, agent_after_revision),
-                )
+                .wait_timeout_while(state, std::time::Duration::from_millis(wait), |s| {
+                    !s.ready(after, agent_after_revision)
+                })
                 .map_err(|e| e.to_string())?;
 
             let first = state
@@ -1313,9 +1325,7 @@ impl Runtime {
             let next = state.next;
             let exited = state.exited;
             let agent_state_snapshot = match agent_after_revision {
-                Some(requested) if state.agent_revision > requested => {
-                    state.agent_state.clone()
-                }
+                Some(requested) if state.agent_revision > requested => state.agent_state.clone(),
                 _ => None,
             };
 
@@ -1325,13 +1335,9 @@ impl Runtime {
             let mut raw_chunks: Vec<(u64, Vec<u8>)> = Vec::new();
             let mut current_size_estimate: usize = 256;
 
-            for (seq, chunk_bytes) in
-                state.chunks.iter().filter(|(seq, _)| *seq > after)
-            {
+            for (seq, chunk_bytes) in state.chunks.iter().filter(|(seq, _)| *seq > after) {
                 let chunk_est = base64_encoded_len(chunk_bytes.len()) + 80;
-                if !raw_chunks.is_empty()
-                    && current_size_estimate + chunk_est > max_response_len
-                {
+                if !raw_chunks.is_empty() && current_size_estimate + chunk_est > max_response_len {
                     break;
                 }
                 current_size_estimate += chunk_est;
@@ -1364,8 +1370,7 @@ impl Runtime {
 
         // Measure empty-chunks envelope once outside the lock (+40B slack for
         // u64 decimal cursor/afterSequence width) and bound chunks in O(N).
-        let envelope_len =
-            serde_json::to_vec(&response).map(|v| v.len()).unwrap_or(0) + 40;
+        let envelope_len = serde_json::to_vec(&response).map(|v| v.len()).unwrap_or(0) + 40;
         let chunk_budget = MAX_FRAME.saturating_sub(1).saturating_sub(envelope_len);
 
         let mut response_chunks = Vec::with_capacity(raw_chunks.len());
@@ -1377,10 +1382,8 @@ impl Runtime {
             let b64 = BASE64_STANDARD.encode(&chunk_bytes);
             // Exact JSON bytes for {"cursor":"<s1>","sequence":<s1>,"data":"<b64>"}
             // plus 1 byte for the comma separator after the first element.
-            let item_len = 35
-                + seq_str.len() * 2
-                + b64.len()
-                + usize::from(!response_chunks.is_empty());
+            let item_len =
+                35 + seq_str.len() * 2 + b64.len() + usize::from(!response_chunks.is_empty());
             if used_chunk_bytes + item_len > chunk_budget {
                 break;
             }
@@ -1723,7 +1726,8 @@ impl Runtime {
                 let (agent_token_opt, mut registration_guard) = if let Some(server) = agent_state {
                     let tok = format!("{:032x}", rand::random::<u128>());
                     server.register(&id, &tok, output.clone());
-                    let guard = agent_state::AgentRegistrationGuard::new(server.clone(), id.clone());
+                    let guard =
+                        agent_state::AgentRegistrationGuard::new(server.clone(), id.clone());
                     (Some(tok), Some(guard))
                 } else {
                     (None, None)
@@ -1993,19 +1997,32 @@ mod pane_spawn_env;
 /// single written record of the boundary and is asserted by the tests below.
 #[cfg(test)]
 fn is_allowed_pane_env(key: &str) -> bool {
-    matches!(key,
-        "FERRYX_WORKTREE_PATH" | "FERRYX_WORKSPACE_ID" | "FERRYX_PTY_INCARNATION"
-        | "FERRYX_GUARD_SNAPSHOT" | "FERRYX_REAL_GIT" | "FERRYX_GIT_SHIM_DIR"
-        | "FERRYX_GIT_HOOKS_DIR" | "FERRYX_ATTRIBUTION_BIN"
-        | "FERRYX_GIT_CONFIG_START" | "FERRYX_GIT_CONFIG_LEN"
-        | "CLAUDE_CONFIG_DIR" | "CODEX_HOME"
-        | "TERM_PROGRAM" | "PI_IMAGE_PROTOCOL"
+    matches!(
+        key,
+        "FERRYX_WORKTREE_PATH"
+            | "FERRYX_WORKSPACE_ID"
+            | "FERRYX_PTY_INCARNATION"
+            | "FERRYX_GUARD_SNAPSHOT"
+            | "FERRYX_REAL_GIT"
+            | "FERRYX_GIT_SHIM_DIR"
+            | "FERRYX_GIT_HOOKS_DIR"
+            | "FERRYX_ATTRIBUTION_BIN"
+            | "FERRYX_GIT_CONFIG_START"
+            | "FERRYX_GIT_CONFIG_LEN"
+            | "CLAUDE_CONFIG_DIR"
+            | "CODEX_HOME"
+            | "TERM_PROGRAM"
+            | "PI_IMAGE_PROTOCOL"
     )
 }
 
 fn apply_pane_spawn_env(command: &mut CommandBuilder, params: &Value) {
     let incoming = params.get("env").and_then(Value::as_object);
-    let value = |key: &str| incoming.and_then(|env| env.get(key)).and_then(Value::as_str);
+    let value = |key: &str| {
+        incoming
+            .and_then(|env| env.get(key))
+            .and_then(Value::as_str)
+    };
     let path = |key: &str| value(key).map(PathBuf::from);
     let home = match (path("CLAUDE_CONFIG_DIR"), path("CODEX_HOME")) {
         (Some(home), None) => Some(pane_spawn_env::AccountHomeEnv::Claude(home)),
@@ -2025,17 +2042,24 @@ fn apply_pane_spawn_env(command: &mut CommandBuilder, params: &Value) {
     // the pane with; `apply_terminal_capability_env` only fills them in when absent.
     if let Some(incoming) = incoming {
         for (key, value) in incoming {
-            if matches!(key.as_str(),
-                "FERRYX_WORKTREE_PATH" | "FERRYX_WORKSPACE_ID" | "FERRYX_PTY_INCARNATION"
-                | "TERM_PROGRAM" | "PI_IMAGE_PROTOCOL") {
+            if matches!(
+                key.as_str(),
+                "FERRYX_WORKTREE_PATH"
+                    | "FERRYX_WORKSPACE_ID"
+                    | "FERRYX_PTY_INCARNATION"
+                    | "TERM_PROGRAM"
+                    | "PI_IMAGE_PROTOCOL"
+            ) {
                 if let Some(value) = value.as_str() {
                     command.env(key, value);
                 }
             }
         }
     }
-    let inherited: Vec<_> = command.iter_full_env_as_str()
-        .map(|(key, value)| (key.to_owned(), value.to_owned())).collect();
+    let inherited: Vec<_> = command
+        .iter_full_env_as_str()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
     let composed = pane_spawn_env::compose_pane_env(&inherited, &inputs, cfg!(windows));
     if composed.shim_rejected_self_referential {
         eprintln!("Rejected Git shim pointing to itself");
@@ -2074,20 +2098,45 @@ mod pane_env_tests {
         apply_pane_spawn_env(&mut command, &params);
         assert!(command.get_env("UNTRUSTED_PANE_CANARY").is_none());
         assert_eq!(command.get_env("PATH").unwrap(), "/chosen/path");
-        assert_ne!(command.get_env("GIT_CONFIG_COUNT"), Some(std::ffi::OsStr::new("99")));
+        assert_ne!(
+            command.get_env("GIT_CONFIG_COUNT"),
+            Some(std::ffi::OsStr::new("99"))
+        );
         assert!(command.get_env("FERRYX_GIT_HOOK_ACTIVE").is_none());
         assert!(command.get_env("FERRYX_GIT_SHIM_DEPTH").is_none());
-        assert_ne!(command.get_env("FERRYX_SESSION_ID"), Some(std::ffi::OsStr::new("spoofed")));
+        assert_ne!(
+            command.get_env("FERRYX_SESSION_ID"),
+            Some(std::ffi::OsStr::new("spoofed"))
+        );
         assert_eq!(command.get_env("FERRYX_WORKSPACE_ID").unwrap(), "workspace");
-        assert_eq!(command.get_env("FERRYX_GUARD_SNAPSHOT").unwrap(), "/remote/guard");
+        assert_eq!(
+            command.get_env("FERRYX_GUARD_SNAPSHOT").unwrap(),
+            "/remote/guard"
+        );
     }
 
     #[test]
     fn allowlist_rejects_near_matches_and_reserved_identity() {
-        for key in ["FERRYX_REAL_GIT", "FERRYX_GIT_SHIM_DIR", "FERRYX_GIT_HOOKS_DIR", "FERRYX_ATTRIBUTION_BIN", "FERRYX_GIT_CONFIG_START", "FERRYX_GIT_CONFIG_LEN", "TERM_PROGRAM", "PI_IMAGE_PROTOCOL"] {
+        for key in [
+            "FERRYX_REAL_GIT",
+            "FERRYX_GIT_SHIM_DIR",
+            "FERRYX_GIT_HOOKS_DIR",
+            "FERRYX_ATTRIBUTION_BIN",
+            "FERRYX_GIT_CONFIG_START",
+            "FERRYX_GIT_CONFIG_LEN",
+            "TERM_PROGRAM",
+            "PI_IMAGE_PROTOCOL",
+        ] {
             assert!(is_allowed_pane_env(key));
         }
-        for key in ["LD_PRELOAD", "BASH_ENV", "FERRYX_SECRET", "ferryx_real_git", "FERRYX_SESSION_ID", "FERRYX_AGENT_STATE_TOKEN"] {
+        for key in [
+            "LD_PRELOAD",
+            "BASH_ENV",
+            "FERRYX_SECRET",
+            "ferryx_real_git",
+            "FERRYX_SESSION_ID",
+            "FERRYX_AGENT_STATE_TOKEN",
+        ] {
             assert!(!is_allowed_pane_env(key));
         }
     }
@@ -2150,15 +2199,18 @@ fn parse_agent_after_revision(p: &Value) -> Result<Option<u64>, String> {
             }
             Ok(Some(n))
         }
-        Some(_) => Err(
-            "INVALID_REQUEST: agentAfterRevision must be canonical decimal u64 string".into(),
-        ),
+        Some(_) => {
+            Err("INVALID_REQUEST: agentAfterRevision must be canonical decimal u64 string".into())
+        }
     }
 }
 
 /// `waitMs` of a `pty.read`, capped at ten seconds.
 fn read_wait_ms(p: &Value) -> u64 {
-    p.get("waitMs").and_then(Value::as_u64).unwrap_or(0).min(10000)
+    p.get("waitMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(10000)
 }
 
 /// The bytes a `pty.write` carries: base64 `data`, else UTF-8 `text`.
@@ -2630,10 +2682,7 @@ mod ferryx_scope {
                     ));
                     assert!(reg.get("req-0").is_none());
                     assert!(reg.get("req-4").is_none());
-                    assert!(matches!(
-                        reg.get("req-5"),
-                        Some(SpawnState::Completed(_))
-                    ));
+                    assert!(matches!(reg.get("req-5"), Some(SpawnState::Completed(_))));
                     assert!(matches!(
                         reg.get(&format!("req-{}", MAX_COMPLETED_SPAWNS + 4)),
                         Some(SpawnState::Completed(_))

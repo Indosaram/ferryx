@@ -284,7 +284,13 @@ struct EventCursor {
 
 async fn event_cursor(control: &dyn AgentControl, session_id: &str) -> Result<EventCursor> {
     let value = control
-        .execute(None, AgentOp::Events { instance: None, after: 0 })
+        .execute(
+            None,
+            AgentOp::Events {
+                instance: None,
+                after: 0,
+            },
+        )
         .await
         .map_err(|error| {
             HubError::message(format!("could not establish agent event cursor: {error}"))
@@ -294,7 +300,9 @@ async fn event_cursor(control: &dyn AgentControl, session_id: &str) -> Result<Ev
     let gap = value.get("gap").and_then(Value::as_bool) == Some(true);
     let snapshot = value.get("snapshot").and_then(Value::as_array);
     if gap && snapshot.is_none() {
-        return Err(HubError::message("an agent event cursor gap has no snapshot to resume from"));
+        return Err(HubError::message(
+            "an agent event cursor gap has no snapshot to resume from",
+        ));
     }
     let instance = value
         .get("instance")
@@ -583,7 +591,10 @@ mod tests {
         assert!(error.to_string().contains("no epoch"), "{error}");
         let ops = control.ops.lock().expect("ops");
         assert!(ops.iter().any(|op| matches!(op, AgentOp::Events { .. })));
-        assert!(!ops.iter().any(|op| matches!(op, AgentOp::Send { .. })), "do not send after cursor admission fails");
+        assert!(
+            !ops.iter().any(|op| matches!(op, AgentOp::Send { .. })),
+            "do not send after cursor admission fails"
+        );
     }
 
     #[tokio::test]
@@ -607,7 +618,10 @@ mod tests {
             .await
             .expect_err("an epoch without a sequence is not a safe cursor");
         let ops = control.ops.lock().expect("ops");
-        assert!(!ops.iter().any(|op| matches!(op, AgentOp::Send { .. })), "do not send");
+        assert!(
+            !ops.iter().any(|op| matches!(op, AgentOp::Send { .. })),
+            "do not send"
+        );
         assert!(!ops.iter().any(|op| matches!(op, AgentOp::Wait { .. })));
     }
 
@@ -632,7 +646,10 @@ mod tests {
             .await
             .expect_err("a gap with nothing to resume from is not an admission");
         let ops = control.ops.lock().expect("ops");
-        assert!(!ops.iter().any(|op| matches!(op, AgentOp::Send { .. })), "do not send");
+        assert!(
+            !ops.iter().any(|op| matches!(op, AgentOp::Send { .. })),
+            "do not send"
+        );
         assert!(!ops.iter().any(|op| matches!(op, AgentOp::Wait { .. })));
     }
 
@@ -719,9 +736,7 @@ mod tests {
             .expect("a snapshot revision is a baseline even when the read carries none");
         let ops = control.ops.lock().expect("ops").clone();
         let wait = ops.iter().find_map(|op| match op {
-            AgentOp::Wait {
-                after_revision, ..
-            } => Some(after_revision.clone()),
+            AgentOp::Wait { after_revision, .. } => Some(after_revision.clone()),
             _ => None,
         });
         assert_eq!(wait, Some(Some("rev-9".to_owned())));

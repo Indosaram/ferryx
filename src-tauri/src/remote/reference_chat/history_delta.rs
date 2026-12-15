@@ -13,12 +13,13 @@
 use crate::scoped_contracts::{ScopeError, ScopeErrorCode};
 
 use super::history::{
-    reference_history_open_turn_indexes, reference_history_reader_may_align, reference_turn_fingerprint,
-    reference_turn_is_open,
+    reference_history_open_turn_indexes, reference_history_reader_may_align,
+    reference_turn_fingerprint, reference_turn_is_open,
 };
 use super::types::{
-    ReferenceHistoryAnchor, ReferenceHistoryCursor, ReferenceHistoryDeltaResponse, ReferenceHistoryPage,
-    ReferenceHistoryResetReason, ReferenceTurn, REFERENCE_HISTORY_CURSOR_AND_AFTER,
+    ReferenceHistoryAnchor, ReferenceHistoryCursor, ReferenceHistoryDeltaResponse,
+    ReferenceHistoryPage, ReferenceHistoryResetReason, ReferenceTurn,
+    REFERENCE_HISTORY_CURSOR_AND_AFTER,
 };
 
 /// A replacement longer than one max page is too far behind. The client takes the inline page.
@@ -80,7 +81,9 @@ pub fn reference_history_negotiate<'page>(
             ),
         ));
     }
-    Ok(ReferenceHistoryRead::Negotiated(Box::new(delta_or_reset(page, after))))
+    Ok(ReferenceHistoryRead::Negotiated(Box::new(delta_or_reset(
+        page, after,
+    ))))
 }
 
 fn refused(code: ScopeErrorCode, message: impl Into<String>) -> ScopeError {
@@ -99,16 +102,14 @@ fn delta_or_reset(
     if let Some(reason) = reset_reason(page, after) {
         return reset(page, reason);
     }
-    let anchor_index = turn_index(page, &after.anchor_turn_id).expect("reset_reason accepted the anchor");
+    let anchor_index =
+        turn_index(page, &after.anchor_turn_id).expect("reset_reason accepted the anchor");
     let replace_from = replace_from_index(page, anchor_index);
     let turns = page.turns[replace_from..].to_vec();
     if turns.len() > REFERENCE_HISTORY_DELTA_MAX_TURNS || turns_exceed_bytes(&turns) {
         return reset(page, ReferenceHistoryResetReason::TooFarBehind);
     }
-    let replace_from_turn_id = turns[0]
-        .id
-        .clone()
-        .expect("an aligned turn has an id");
+    let replace_from_turn_id = turns[0].id.clone().expect("an aligned turn has an id");
     ReferenceHistoryDeltaResponse::Delta {
         source: page.source,
         generation: page.generation.clone(),
@@ -155,7 +156,11 @@ fn reset_reason(
             ReferenceHistoryResetReason::AnchorNotTurnStart
         });
     };
-    prefix_reason(page, anchor_index, after.previous_turn_fingerprint.as_deref())
+    prefix_reason(
+        page,
+        anchor_index,
+        after.previous_turn_fingerprint.as_deref(),
+    )
 }
 
 fn turn_lacks_id(turn: &ReferenceTurn) -> bool {
@@ -173,7 +178,9 @@ fn turn_index(page: &ReferenceHistoryPage, id: &str) -> Option<usize> {
     if id.is_empty() {
         return None;
     }
-    page.turns.iter().position(|turn| turn.id.as_deref() == Some(id))
+    page.turns
+        .iter()
+        .position(|turn| turn.id.as_deref() == Some(id))
 }
 
 fn prefix_reason(
@@ -185,7 +192,9 @@ fn prefix_reason(
         return claimed.map(|_| ReferenceHistoryResetReason::AnchorPrevMismatch);
     }
     match claimed {
-        Some(claimed) if claimed == reference_turn_fingerprint(&page.turns[anchor_index - 1]) => None,
+        Some(claimed) if claimed == reference_turn_fingerprint(&page.turns[anchor_index - 1]) => {
+            None
+        }
         _ => Some(ReferenceHistoryResetReason::AnchorPrevMismatch),
     }
 }
@@ -209,7 +218,8 @@ fn next_anchor(page: &ReferenceHistoryPage, stream_id: &str) -> ReferenceHistory
             .id
             .clone()
             .expect("an aligned turn has an id"),
-        previous_turn_fingerprint: (index > 0).then(|| reference_turn_fingerprint(&page.turns[index - 1])),
+        previous_turn_fingerprint: (index > 0)
+            .then(|| reference_turn_fingerprint(&page.turns[index - 1])),
     }
 }
 
@@ -222,11 +232,11 @@ fn turns_exceed_bytes(turns: &[ReferenceTurn]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::types::{
         ReferenceHistoryAvailability, ReferenceHistorySource, ReferencePart, ReferenceToolStatus,
         ReferenceTurnRole,
     };
+    use super::*;
 
     const STREAM: &str = "stream-1";
 
@@ -247,7 +257,12 @@ mod tests {
         }
     }
 
-    fn tool_turn(id: &str, call_id: &str, output: &str, status: ReferenceToolStatus) -> ReferenceTurn {
+    fn tool_turn(
+        id: &str,
+        call_id: &str,
+        output: &str,
+        status: ReferenceToolStatus,
+    ) -> ReferenceTurn {
         ReferenceTurn {
             role: ReferenceTurnRole::Assistant,
             started_at: None,
@@ -288,7 +303,10 @@ mod tests {
     }
 
     fn anchor(page: &ReferenceHistoryPage, turn_id: &str) -> ReferenceHistoryAnchor {
-        let index = page.turns.iter().position(|turn| turn.id.as_deref() == Some(turn_id));
+        let index = page
+            .turns
+            .iter()
+            .position(|turn| turn.id.as_deref() == Some(turn_id));
         ReferenceHistoryAnchor {
             stream_id: STREAM.into(),
             generation: page.generation.clone(),
@@ -372,7 +390,11 @@ mod tests {
     fn open_turn_replaced_in_place() {
         let page = native_page(vec![
             text_turn(Some("user"), ReferenceTurnRole::User, "ask"),
-            text_turn(Some("open"), ReferenceTurnRole::Assistant, "answer so far, still going"),
+            text_turn(
+                Some("open"),
+                ReferenceTurnRole::Assistant,
+                "answer so far, still going",
+            ),
         ]);
         let (replace_from, turns, next, tail_open) = expect_delta(&page, &anchor(&page, "open"));
         assert_eq!(replace_from, "open");
@@ -391,10 +413,16 @@ mod tests {
     fn earlier_unanswered_call_is_replaced() {
         let answered = native_page(vec![
             text_turn(Some("user"), ReferenceTurnRole::User, "ask"),
-            tool_turn("assistant-early", "call-early", "file", ReferenceToolStatus::Completed),
+            tool_turn(
+                "assistant-early",
+                "call-early",
+                "file",
+                ReferenceToolStatus::Completed,
+            ),
             text_turn(Some("later"), ReferenceTurnRole::User, "and then"),
         ]);
-        let (replace_from, turns, next, _) = expect_delta(&answered, &anchor(&answered, "assistant-early"));
+        let (replace_from, turns, next, _) =
+            expect_delta(&answered, &anchor(&answered, "assistant-early"));
         assert_eq!(replace_from, "assistant-early");
         assert_eq!(turns, answered.turns[1..]);
         assert!(matches!(
@@ -406,7 +434,12 @@ mod tests {
 
         let still_open = native_page(vec![
             text_turn(Some("user"), ReferenceTurnRole::User, "ask"),
-            tool_turn("assistant-early", "call-early", "", ReferenceToolStatus::Running),
+            tool_turn(
+                "assistant-early",
+                "call-early",
+                "",
+                ReferenceToolStatus::Running,
+            ),
             text_turn(Some("later"), ReferenceTurnRole::User, "and then"),
         ]);
         let (replace_from, turns, next, _) =
@@ -418,7 +451,11 @@ mod tests {
 
     #[test]
     fn generation_change_resets() {
-        let page = native_page(vec![text_turn(Some("stable"), ReferenceTurnRole::User, "ask")]);
+        let page = native_page(vec![text_turn(
+            Some("stable"),
+            ReferenceTurnRole::User,
+            "ask",
+        )]);
         let mut after = anchor(&page, "stable");
         after.generation = "gen-old".into();
         assert_eq!(
@@ -429,7 +466,11 @@ mod tests {
 
     #[test]
     fn missing_anchor_resets() {
-        let page = native_page(vec![text_turn(Some("stable"), ReferenceTurnRole::User, "ask")]);
+        let page = native_page(vec![text_turn(
+            Some("stable"),
+            ReferenceTurnRole::User,
+            "ask",
+        )]);
         let after = anchor(&page, "missing");
         assert_eq!(
             expect_reset(&page, &after),
@@ -439,7 +480,11 @@ mod tests {
 
     #[test]
     fn window_slid_past_anchor_resets() {
-        let mut paged = native_page(vec![text_turn(Some("tail"), ReferenceTurnRole::User, "now")]);
+        let mut paged = native_page(vec![text_turn(
+            Some("tail"),
+            ReferenceTurnRole::User,
+            "now",
+        )]);
         paged.has_more = true;
         paged.cursor = Some(ReferenceHistoryCursor {
             stream_id: STREAM.into(),
@@ -450,7 +495,11 @@ mod tests {
             ReferenceHistoryResetReason::AnchorOutsideWindow
         );
 
-        let mut capped = native_page(vec![text_turn(Some("tail"), ReferenceTurnRole::User, "now")]);
+        let mut capped = native_page(vec![text_turn(
+            Some("tail"),
+            ReferenceTurnRole::User,
+            "now",
+        )]);
         capped.unavailable_reason = Some("older history lies beyond the read cap".into());
         assert_eq!(
             expect_reset(&capped, &anchor(&capped, "fallen-off")),
@@ -485,7 +534,11 @@ mod tests {
         );
 
         let huge = "x".repeat(REFERENCE_HISTORY_DELTA_MAX_BYTES);
-        let page = native_page(vec![text_turn(Some("huge"), ReferenceTurnRole::Assistant, &huge)]);
+        let page = native_page(vec![text_turn(
+            Some("huge"),
+            ReferenceTurnRole::Assistant,
+            &huge,
+        )]);
         assert_eq!(
             expect_reset(&page, &anchor(&page, "huge")),
             ReferenceHistoryResetReason::TooFarBehind
@@ -529,13 +582,22 @@ mod tests {
 
     #[test]
     fn cursor_and_after_is_refused() {
-        let page = native_page(vec![text_turn(Some("stable"), ReferenceTurnRole::User, "ask")]);
+        let page = native_page(vec![text_turn(
+            Some("stable"),
+            ReferenceTurnRole::User,
+            "ask",
+        )]);
         let cursor = ReferenceHistoryCursor {
             stream_id: STREAM.into(),
             offset: 1,
         };
-        let error = reference_history_negotiate(&page, STREAM, Some(&cursor), Some(&anchor(&page, "stable")))
-            .expect_err("cursor and after");
+        let error = reference_history_negotiate(
+            &page,
+            STREAM,
+            Some(&cursor),
+            Some(&anchor(&page, "stable")),
+        )
+        .expect_err("cursor and after");
         assert_eq!(error.code, ScopeErrorCode::InvalidRequest);
         assert!(!error.retryable);
         assert_eq!(REFERENCE_HISTORY_CURSOR_AND_AFTER, "INVALID_REQUEST");
@@ -544,10 +606,15 @@ mod tests {
 
     #[test]
     fn foreign_stream_is_target_expired() {
-        let page = native_page(vec![text_turn(Some("stable"), ReferenceTurnRole::User, "ask")]);
+        let page = native_page(vec![text_turn(
+            Some("stable"),
+            ReferenceTurnRole::User,
+            "ask",
+        )]);
         let mut after = anchor(&page, "stable");
         after.stream_id = "other-stream".into();
-        let error = reference_history_negotiate(&page, STREAM, None, Some(&after)).expect_err("foreign");
+        let error =
+            reference_history_negotiate(&page, STREAM, None, Some(&after)).expect_err("foreign");
         assert_eq!(error.code, ScopeErrorCode::TargetExpired);
         assert!(error.message.contains("other-stream"));
         assert!(error.message.contains(STREAM));
@@ -560,8 +627,8 @@ mod tests {
             stream_id: STREAM.into(),
             offset: 8,
         };
-        let read = reference_history_negotiate(&page, STREAM, Some(&cursor), None)
-            .expect("rev2 query");
+        let read =
+            reference_history_negotiate(&page, STREAM, Some(&cursor), None).expect("rev2 query");
         let ReferenceHistoryRead::Page(returned) = read else {
             panic!("rev2 query returned a negotiated body");
         };

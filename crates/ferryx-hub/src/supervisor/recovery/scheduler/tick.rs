@@ -84,7 +84,12 @@ fn typed_sequence(st: &mut State, session: &FleetSession) -> Option<u64> {
         _ => AgentState::Unknown,
     };
     let stream = st.streams.entry(session.session_ref.clone()).or_default();
-    stream.apply(AgentEvent::state(seq, state, StateSource::TypedEvent, session.event_is_snapshot));
+    stream.apply(AgentEvent::state(
+        seq,
+        state,
+        StateSource::TypedEvent,
+        session.event_is_snapshot,
+    ));
     (!stream.in_gap()).then_some(seq)
 }
 
@@ -163,7 +168,13 @@ impl RecoveryScheduler {
                 if st.sent.contains_key(&r) || st.restarted(&r) {
                     obs.insert(
                         r,
-                        Obs { session, seq, kind: HealthKind::Healthy, progress: true, last_event_ms },
+                        Obs {
+                            session,
+                            seq,
+                            kind: HealthKind::Healthy,
+                            progress: true,
+                            last_event_ms,
+                        },
                     );
                 }
                 continue;
@@ -188,9 +199,21 @@ impl RecoveryScheduler {
                     (false, false)
                 }
             };
-            let typed = TypedReading { fresh_fault, quiet_since_ms: Some(last_event_ms) };
+            let typed = TypedReading {
+                fresh_fault,
+                quiet_since_ms: Some(last_event_ms),
+            };
             let kind = self.deps.classifier.classify(&session, &typed, &rules, now);
-            obs.insert(r, Obs { session, seq, kind, progress, last_event_ms });
+            obs.insert(
+                r,
+                Obs {
+                    session,
+                    seq,
+                    kind,
+                    progress,
+                    last_event_ms,
+                },
+            );
         }
         self.track_absence(&mut st, now, grace);
         // Dismissed sessions: their handled fault lines are consumed; once a pass reads them
@@ -303,7 +326,8 @@ impl RecoveryScheduler {
             }
             let generation = st.gens.get(&scope).copied().unwrap_or(0);
             let key = format!("{CARD_PREFIX}{scope}:g{generation}");
-            st.incidents.push(new_incident(key, scope, fault, o, at, now));
+            st.incidents
+                .push(new_incident(key, scope, fault, o, at, now));
         }
     }
 
@@ -462,9 +486,12 @@ impl RecoveryScheduler {
                 st.bump(&inc);
                 continue;
             }
-            let summary =
-                format!("{} moved on after the owner was asked; nothing was sent", inc.title);
-            self.row(&mut inc, ActionKind::Finished, summary, false, now).await;
+            let summary = format!(
+                "{} moved on after the owner was asked; nothing was sent",
+                inc.title
+            );
+            self.row(&mut inc, ActionKind::Finished, summary, false, now)
+                .await;
             self.finish(&mut inc);
             st.bump(&inc);
         }
@@ -516,7 +543,8 @@ impl RecoveryScheduler {
             let agent = obs[&r].session.agent.clone();
             let reason = Refusal::UnknownAgent { agent }.to_string();
             let summary = format!("Left {} alone: {reason}", inc.title);
-            self.row(&mut inc, ActionKind::Escalated, summary, true, now).await;
+            self.row(&mut inc, ActionKind::Escalated, summary, true, now)
+                .await;
             st.refused.insert(r, inc);
         }
         let mut refs: Vec<&SessionRef> = obs.keys().collect();

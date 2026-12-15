@@ -204,7 +204,10 @@ pub async fn run(hub: Arc<Hub>) {
         return;
     }
     let every = interval();
-    tracing::info!(interval_secs = every.as_secs(), "omo session poller started");
+    tracing::info!(
+        interval_secs = every.as_secs(),
+        "omo session poller started"
+    );
     let mut ticker = tokio::time::interval(every);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut failing = false;
@@ -402,7 +405,10 @@ mod tests {
         assert_eq!(observed.name, "Release");
         assert_eq!(observed.message_count, 4);
         assert_eq!(observed.question.as_deref(), Some("Ship? [Yes / No]"));
-        assert!(!observed.blocking_question, "a question outranks the block flag");
+        assert!(
+            !observed.blocking_question,
+            "a question outranks the block flag"
+        );
     }
 
     #[test]

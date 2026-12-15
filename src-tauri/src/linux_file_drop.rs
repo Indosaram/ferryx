@@ -53,42 +53,48 @@ pub fn install<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Re
     }
 
     let drop_handle = app_handle.clone();
-    gtk_window.connect_drag_data_received(move |_widget, _context, x, y, selection, _info, _time| {
-        let Some(paths) = uri_list_paths(selection) else {
-            return;
-        };
-        let Some((browser_id, engine, point)) = tab_at(&drop_handle, x, y) else {
-            tracing::debug!("file drop over no browser tab was left unconsumed");
-            return;
-        };
-        if engine == crate::browser::BrowserEngine::System {
-            // The system webview is a child widget placed at (origin) and `point` is already
-            // relative to it, so the page's elementFromPoint takes the tab-local point. Adding
-            // the origin would land the drop in the wrong element (and off the pane on a tab
-            // that does not start at the window origin).
-            deliver_to_system_tab(&drop_handle, &browser_id, &paths, point);
-            return;
-        }
-        tauri::async_runtime::spawn(async move {
-            let outcomes =
-                crate::browser::cef_engine::drop_files(&browser_id, &paths, point.0, point.1).await;
-            let failed = outcomes.iter().filter(|(_, result)| result.is_err()).count();
-            if failed == 0 {
-                tracing::debug!(
-                    browser_id,
-                    files = paths.len(),
-                    "delivered a file drop to the Chromium tab"
-                );
-            } else {
-                tracing::warn!(
-                    browser_id,
-                    failed,
-                    files = paths.len(),
-                    "the Chromium engine refused part of a file drop"
-                );
+    gtk_window.connect_drag_data_received(
+        move |_widget, _context, x, y, selection, _info, _time| {
+            let Some(paths) = uri_list_paths(selection) else {
+                return;
+            };
+            let Some((browser_id, engine, point)) = tab_at(&drop_handle, x, y) else {
+                tracing::debug!("file drop over no browser tab was left unconsumed");
+                return;
+            };
+            if engine == crate::browser::BrowserEngine::System {
+                // The system webview is a child widget placed at (origin) and `point` is already
+                // relative to it, so the page's elementFromPoint takes the tab-local point. Adding
+                // the origin would land the drop in the wrong element (and off the pane on a tab
+                // that does not start at the window origin).
+                deliver_to_system_tab(&drop_handle, &browser_id, &paths, point);
+                return;
             }
-        });
-    });
+            tauri::async_runtime::spawn(async move {
+                let outcomes =
+                    crate::browser::cef_engine::drop_files(&browser_id, &paths, point.0, point.1)
+                        .await;
+                let failed = outcomes
+                    .iter()
+                    .filter(|(_, result)| result.is_err())
+                    .count();
+                if failed == 0 {
+                    tracing::debug!(
+                        browser_id,
+                        files = paths.len(),
+                        "delivered a file drop to the Chromium tab"
+                    );
+                } else {
+                    tracing::warn!(
+                        browser_id,
+                        failed,
+                        files = paths.len(),
+                        "the Chromium engine refused part of a file drop"
+                    );
+                }
+            });
+        },
+    );
 
     Ok(())
 }
@@ -164,8 +170,7 @@ fn deliver_to_system_tab<R: tauri::Runtime>(
     paths: &[String],
     point: (f64, f64),
 ) {
-    let Some(manager) =
-        app_handle.try_state::<std::sync::Arc<crate::browser::BrowserManager>>()
+    let Some(manager) = app_handle.try_state::<std::sync::Arc<crate::browser::BrowserManager>>()
     else {
         return;
     };
@@ -220,4 +225,3 @@ mod tests {
         assert_eq!(parse_uri_list(b"# only a comment\r\n"), None);
     }
 }
-

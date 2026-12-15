@@ -24,9 +24,6 @@ pub mod clipboard_windows;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod cursor;
 pub mod display_mode;
-/// Command-line front end of the host, run as `ferryx rd-host`.
-#[cfg(feature = "cli")]
-pub mod standalone;
 #[cfg(target_os = "linux")]
 pub mod encode_linux;
 #[cfg(target_os = "macos")]
@@ -49,6 +46,9 @@ pub mod inject_windows;
 mod mf_encoder_policy;
 #[cfg(any(target_os = "windows", test))]
 mod mmcss;
+/// Command-line front end of the host, run as `ferryx rd-host`.
+#[cfg(feature = "cli")]
+pub mod standalone;
 // Shared side-aware modifier key tracker used by macOS, Windows, and Linux injectors.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 mod modifier_keys;

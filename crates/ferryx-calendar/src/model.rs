@@ -123,7 +123,9 @@ impl EventDraft {
             )));
         }
         if self.end <= self.start {
-            return Err(CalendarError::Invalid("the event must end after it starts".into()));
+            return Err(CalendarError::Invalid(
+                "the event must end after it starts".into(),
+            ));
         }
         if self.end - self.start > Duration::days(MAX_DRAFT_DAYS) {
             return Err(CalendarError::Invalid(format!(
@@ -274,7 +276,10 @@ mod tests {
 
     #[test]
     fn provider_aliases_parse() {
-        assert_eq!(ProviderKind::parse("Outlook"), Some(ProviderKind::Microsoft));
+        assert_eq!(
+            ProviderKind::parse("Outlook"),
+            Some(ProviderKind::Microsoft)
+        );
         assert_eq!(ProviderKind::parse("icloud"), Some(ProviderKind::Caldav));
         assert_eq!(ProviderKind::parse("webcal"), Some(ProviderKind::Ics));
         assert_eq!(ProviderKind::parse("macos"), Some(ProviderKind::Eventkit));
@@ -293,17 +298,38 @@ mod tests {
     #[test]
     fn busy_blocks_merge() {
         let merged = merge_busy(vec![
-            BusyBlock { start: at(11, 0), end: at(12, 0) },
-            BusyBlock { start: at(9, 0), end: at(10, 0) },
-            BusyBlock { start: at(9, 30), end: at(10, 30) },
-            BusyBlock { start: at(10, 30), end: at(10, 45) },
-            BusyBlock { start: at(13, 0), end: at(13, 0) },
+            BusyBlock {
+                start: at(11, 0),
+                end: at(12, 0),
+            },
+            BusyBlock {
+                start: at(9, 0),
+                end: at(10, 0),
+            },
+            BusyBlock {
+                start: at(9, 30),
+                end: at(10, 30),
+            },
+            BusyBlock {
+                start: at(10, 30),
+                end: at(10, 45),
+            },
+            BusyBlock {
+                start: at(13, 0),
+                end: at(13, 0),
+            },
         ]);
         assert_eq!(
             merged,
             vec![
-                BusyBlock { start: at(9, 0), end: at(10, 45) },
-                BusyBlock { start: at(11, 0), end: at(12, 0) },
+                BusyBlock {
+                    start: at(9, 0),
+                    end: at(10, 45)
+                },
+                BusyBlock {
+                    start: at(11, 0),
+                    end: at(12, 0)
+                },
             ]
         );
     }

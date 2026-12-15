@@ -34,10 +34,10 @@ use crate::{
 #[path = "tcp_write_tests.rs"]
 mod tcp_write_tests;
 
-#[path = "receiver_trace.rs"]
-mod receiver_trace;
 #[path = "direct_path.rs"]
 mod direct_path;
+#[path = "receiver_trace.rs"]
+mod receiver_trace;
 pub use receiver_trace::*;
 
 #[path = "session_recovery.rs"]
@@ -622,8 +622,10 @@ impl ClientSession {
     pub fn host_os(&self) -> Option<&'static str> {
         let state = self.state.lock().ok()?;
         let caps = state.server.as_ref()?.capabilities;
-        caps.host_os_name()
-            .or_else(|| caps.contains(Capabilities::SECURE_ATTENTION).then_some("windows"))
+        caps.host_os_name().or_else(|| {
+            caps.contains(Capabilities::SECURE_ATTENTION)
+                .then_some("windows")
+        })
     }
 
     pub fn supports_clipboard_text_chunk(&self) -> bool {
@@ -1511,11 +1513,9 @@ impl ClientSession {
         }
         if self.supports_unicode_text() {
             for chunk in split_utf8_chunks(text, ferryx_rd_proto::MAX_UNICODE_TEXT_BYTES) {
-                self.send_control(ControlMessage::UnicodeText(
-                    ferryx_rd_proto::UnicodeText {
-                        text: chunk.to_owned(),
-                    },
-                ))?;
+                self.send_control(ControlMessage::UnicodeText(ferryx_rd_proto::UnicodeText {
+                    text: chunk.to_owned(),
+                }))?;
             }
             return Ok(());
         }
@@ -1655,9 +1655,9 @@ impl ClientSession {
                         }
                         if session.is_cancelled()
                             || !should_reconnect(&error)
-                            || pairing
-                                .as_ref()
-                                .map_or(true, |p| p.trust == ferryx_rd_proto::PairingTrust::GuestOnce)
+                            || pairing.as_ref().map_or(true, |p| {
+                                p.trust == ferryx_rd_proto::PairingTrust::GuestOnce
+                            })
                         {
                             output.push(Err(error));
                             break;
@@ -2352,8 +2352,10 @@ impl ClientSession {
             if let Some(trust) = preference {
                 self.send_packet(
                     PacketType::Control,
-                    &ControlMessage::PairingTrustRequest(ferryx_rd_proto::PairingTrustRequest { trust })
-                        .encode()?,
+                    &ControlMessage::PairingTrustRequest(ferryx_rd_proto::PairingTrustRequest {
+                        trust,
+                    })
+                    .encode()?,
                 )?;
             }
             let (header, payload) = self.read_tcp_packet()?;
@@ -2943,17 +2945,22 @@ impl ClientSession {
                     }
                     ControlMessage::DisplayModeList(list) => {
                         let modes = &mut state.stream_state.display_modes;
-                        match modes.iter_mut().find(|m| m.display_index == list.display_index) {
+                        match modes
+                            .iter_mut()
+                            .find(|m| m.display_index == list.display_index)
+                        {
                             Some(slot) => *slot = list.clone(),
                             None => modes.push(list.clone()),
                         }
-                        Ok(SessionEvent::StreamConfig(ControlMessage::DisplayModeList(list)))
+                        Ok(SessionEvent::StreamConfig(ControlMessage::DisplayModeList(
+                            list,
+                        )))
                     }
                     ControlMessage::DisplayModeResult(result) => {
                         state.stream_state.display_mode_result = Some(result.clone());
-                        Ok(SessionEvent::StreamConfig(ControlMessage::DisplayModeResult(
-                            result,
-                        )))
+                        Ok(SessionEvent::StreamConfig(
+                            ControlMessage::DisplayModeResult(result),
+                        ))
                     }
                     ControlMessage::HostDisplayList(list) => {
                         state.stream_state.displays = list.displays.clone();
@@ -3988,11 +3995,12 @@ mod cancellation_tests {
                     frames_per_second: 60,
                 },
             });
-        let reject = ControlMessage::StreamConfigReject(ferryx_rd_proto::StreamConfigurationReject {
-            request_id: 8,
-            reason: ferryx_rd_proto::StreamConfigurationErrorCode::UnsupportedDimensions,
-            message: "nope".to_owned(),
-        });
+        let reject =
+            ControlMessage::StreamConfigReject(ferryx_rd_proto::StreamConfigurationReject {
+                request_id: 8,
+                reason: ferryx_rd_proto::StreamConfigurationErrorCode::UnsupportedDimensions,
+                message: "nope".to_owned(),
+            });
         events.push(Ok(SessionEvent::StreamConfig(response.clone())));
         events.push(Ok(SessionEvent::StreamConfig(reject.clone())));
 
@@ -4788,8 +4796,7 @@ mod input_clipboard_overhaul_tests {
         mac_session.disconnect().unwrap();
         host.join().unwrap();
 
-        let (legacy_win, _rx, host) =
-            connected_session_with_caps(Capabilities::SECURE_ATTENTION);
+        let (legacy_win, _rx, host) = connected_session_with_caps(Capabilities::SECURE_ATTENTION);
         assert_eq!(legacy_win.host_os(), Some("windows"));
         assert!(!legacy_win.supports_clipboard_text_chunk());
         assert!(!legacy_win.supports_unicode_text());
@@ -4952,10 +4959,7 @@ mod input_clipboard_overhaul_tests {
         let m2 = ControlMessage::decode(&f2[PacketHeader::SIZE..]).unwrap();
         let mut combined = Vec::new();
         match (m1, m2) {
-            (
-                ControlMessage::ClipboardTextChunk(c1),
-                ControlMessage::ClipboardTextChunk(c2),
-            ) => {
+            (ControlMessage::ClipboardTextChunk(c1), ControlMessage::ClipboardTextChunk(c2)) => {
                 assert_eq!(c1.transfer_id, c2.transfer_id);
                 assert_eq!(c1.offset, 0);
                 assert_eq!(c2.offset as usize, c1.utf8_bytes.len());
@@ -4966,7 +4970,8 @@ mod input_clipboard_overhaul_tests {
         }
         assert_eq!(String::from_utf8(combined).unwrap(), large);
 
-        let too_big = "x".repeat(ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize + 1);
+        let too_big =
+            "x".repeat(ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize + 1);
         assert!(matches!(
             session.send_clipboard_text(too_big),
             Err(SessionError::Oversized { .. })
@@ -5017,7 +5022,10 @@ mod input_clipboard_overhaul_tests {
         let header = PacketHeader::decode(&frame[..PacketHeader::SIZE]).unwrap();
         assert_eq!(header.packet_type, PacketType::InputEvent);
         let input = InputEvent::decode(&frame[PacketHeader::SIZE..]).unwrap();
-        assert_eq!(input.event_type, ferryx_rd_proto::InputEventType::UnicodeChar);
+        assert_eq!(
+            input.event_type,
+            ferryx_rd_proto::InputEventType::UnicodeChar
+        );
         assert_eq!(input.key_code, '한' as u16);
         legacy.disconnect().unwrap();
         host.join().unwrap();

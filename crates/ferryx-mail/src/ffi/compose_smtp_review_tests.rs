@@ -4,7 +4,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use tokio::task::JoinHandle;
 
-const CERT: &[u8] = include_bytes!("../../../ferryx-mail-core/src/imap_review_fixtures/localhost.der");
+const CERT: &[u8] =
+    include_bytes!("../../../ferryx-mail-core/src/imap_review_fixtures/localhost.der");
 const KEY: &[u8] =
     include_bytes!("../../../ferryx-mail-core/src/imap_review_fixtures/localhost-key.der");
 const CHILD_CASE: &str = "MAHO_COMPOSE_SMTP_CASE";
@@ -116,15 +117,24 @@ fn serve(socket: TcpStream, outcome: DataOutcome) -> Transcript {
             .unwrap(),
         b"\0user@example.com\0fixture"
     );
-    if matches!(outcome, DataOutcome::AuthTemporary | DataOutcome::AuthPermanent) {
-        reply(&mut wire, match outcome {
-            DataOutcome::AuthTemporary => b"454 4.7.0 Temporary authentication failure\r\n",
-            DataOutcome::AuthPermanent => b"535 5.7.8 Authentication rejected\r\n",
-            _ => unreachable!(),
-        });
+    if matches!(
+        outcome,
+        DataOutcome::AuthTemporary | DataOutcome::AuthPermanent
+    ) {
+        reply(
+            &mut wire,
+            match outcome {
+                DataOutcome::AuthTemporary => b"454 4.7.0 Temporary authentication failure\r\n",
+                DataOutcome::AuthPermanent => b"535 5.7.8 Authentication rejected\r\n",
+                _ => unreachable!(),
+            },
+        );
         assert_eq!(command(&mut wire), "QUIT\r\n");
         reply(&mut wire, b"221 2.0.0 Bye\r\n");
-        return Transcript { recipients: vec![], data: vec![] };
+        return Transcript {
+            recipients: vec![],
+            data: vec![],
+        };
     }
     reply(&mut wire, b"235 2.7.0 Authenticated\r\n");
     assert_eq!(command(&mut wire), "MAIL FROM:<user@example.com>\r\n");
@@ -363,7 +373,9 @@ fn cc08_smtp_data_rejection_is_not_queued() {
 
 #[test]
 fn cc08_smtp_temporary_auth_rejection_reports_queued() {
-    if isolated("cc08_smtp_temporary_auth_rejection_reports_queued") { return; }
+    if isolated("cc08_smtp_temporary_auth_rejection_reports_queued") {
+        return;
+    }
     let _guard = crate::test_support::global_ctx_guard();
     let ctx = setup();
     let server = SmtpFixture::start(&ctx, DataOutcome::AuthTemporary);
@@ -371,9 +383,16 @@ fn cc08_smtp_temporary_auth_rejection_reports_queued() {
     let transcript = server.finish();
     assert!(transcript.recipients.is_empty());
     assert!(transcript.data.is_empty());
-    let count: i64 = ctx.pool.get().unwrap().query_row(
-        "SELECT count(*) FROM outbox WHERE status='queued'", [], |row| row.get(0),
-    ).unwrap();
+    let count: i64 = ctx
+        .pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM outbox WHERE status='queued'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert!(ok, "{result}");
     assert_eq!(result["status"], "queued");
     assert_eq!(count, 1);
@@ -381,7 +400,9 @@ fn cc08_smtp_temporary_auth_rejection_reports_queued() {
 
 #[test]
 fn cc08_smtp_permanent_auth_rejection_does_not_queue() {
-    if isolated("cc08_smtp_permanent_auth_rejection_does_not_queue") { return; }
+    if isolated("cc08_smtp_permanent_auth_rejection_does_not_queue") {
+        return;
+    }
     let _guard = crate::test_support::global_ctx_guard();
     let ctx = setup();
     let server = SmtpFixture::start(&ctx, DataOutcome::AuthPermanent);
@@ -389,9 +410,12 @@ fn cc08_smtp_permanent_auth_rejection_does_not_queue() {
     let transcript = server.finish();
     assert!(transcript.recipients.is_empty());
     assert!(transcript.data.is_empty());
-    let count: i64 = ctx.pool.get().unwrap().query_row(
-        "SELECT count(*) FROM outbox", [], |row| row.get(0),
-    ).unwrap();
+    let count: i64 = ctx
+        .pool
+        .get()
+        .unwrap()
+        .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+        .unwrap();
     assert!(!ok, "{result}");
     assert_eq!(count, 0);
 }

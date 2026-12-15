@@ -113,12 +113,12 @@ use ferryx_lib::daemon::crash_supervisor::{
     SUPERVISOR_ARG,
 };
 use ferryx_lib::daemon::keeper_client::KeeperClient;
+#[cfg(target_os = "macos")]
+use ferryx_lib::daemon::keeper_launchd::{keeper_service_for, PLIST_LABEL, QA_PLIST_LABEL};
 use ferryx_lib::daemon::keeper_session::{
     activate_ownership, OwnershipStore, SessionOwner, OWNERSHIP_FILE_NAME,
 };
 use ferryx_lib::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
-#[cfg(target_os = "macos")]
-use ferryx_lib::daemon::keeper_launchd::{keeper_service_for, QA_PLIST_LABEL, PLIST_LABEL};
 use notify::Watcher as _;
 use tempfile::TempDir;
 
@@ -332,7 +332,8 @@ impl Fixture {
             ),
             (
                 "FERRYX_DAEMON_PLIST_PATH",
-                self.path("launchd/com.ferryx.qa.daemon.plist").into_os_string(),
+                self.path("launchd/com.ferryx.qa.daemon.plist")
+                    .into_os_string(),
             ),
             ("PATH", OsString::from("/usr/bin:/bin:/usr/sbin:/sbin")),
             ("SHELL", OsString::from("/bin/sh")),
@@ -367,7 +368,10 @@ impl Fixture {
 
     fn successor_command(&self, legacy_socket: &Path) -> Command {
         let mut command = Command::new(BIN);
-        command.arg("--daemon").arg("--handover-from").arg(legacy_socket);
+        command
+            .arg("--daemon")
+            .arg("--handover-from")
+            .arg(legacy_socket);
         self.apply_env(&mut command);
         command
     }
@@ -552,12 +556,13 @@ struct DirWatch {
 impl DirWatch {
     fn new(dir: &Path) -> Self {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if event.is_ok() {
-                let _ = tx.send(());
-            }
-        })
-        .expect("a directory watcher");
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if event.is_ok() {
+                    let _ = tx.send(());
+                }
+            })
+            .expect("a directory watcher");
         watcher
             .watch(dir, notify::RecursiveMode::NonRecursive)
             .expect("watch the case directory");
@@ -966,7 +971,10 @@ async fn a_real_keeper_restarts_once_after_an_abnormal_exit_then_exit_zero_stops
     );
 
     let restarted = case.await_daemon_ready_excluding(Some(crashed)).await;
-    assert_ne!(restarted, crashed, "the restart must be a new daemon process");
+    assert_ne!(
+        restarted, crashed,
+        "the restart must be a new daemon process"
+    );
 
     shutdown_daemon(&case.fixture.runtime(), restarted)
         .await
@@ -1035,7 +1043,9 @@ async fn a_real_keeper_keeps_owning_the_pty_after_the_client_dies() {
     drop(client);
 
     let mut successor = KeeperClient::connect(&runtime).expect("a second client may connect");
-    let reattached = successor.ownership().expect("discovery after the client died");
+    let reattached = successor
+        .ownership()
+        .expect("discovery after the client died");
     let same = reattached
         .iter()
         .find(|entry| entry.session_id == session)
@@ -1055,7 +1065,9 @@ async fn a_real_keeper_keeps_owning_the_pty_after_the_client_dies() {
     );
     case.run.forget(spawn.pid);
 
-    case.run.stop(keeper.pid).expect("ask the real keeper to stop");
+    case.run
+        .stop(keeper.pid)
+        .expect("ask the real keeper to stop");
     let _ = case.run.await_exit(keeper.pid, "the real keeper").await;
     let _ = std::fs::remove_file(&keeper.socket);
 }
@@ -1254,7 +1266,9 @@ async fn a_handover_with_a_real_keeper_exits_without_a_restart_and_keeps_the_kee
         "the commit writes exactly one decision record for the retiring predecessor"
     );
     assert_eq!(
-        records[0].get("predecessorPid").and_then(|pid| pid.as_u64()),
+        records[0]
+            .get("predecessorPid")
+            .and_then(|pid| pid.as_u64()),
         Some(u64::from(predecessor)),
         "the record must name the pid that retired: {records:?}"
     );
@@ -1266,7 +1280,9 @@ async fn a_handover_with_a_real_keeper_exits_without_a_restart_and_keeps_the_kee
 
     let mut after = KeeperClient::connect(&case.fixture.runtime())
         .expect("the keeper must still answer after the handover");
-    let owned = after.ownership().expect("keeper discovery after the handover");
+    let owned = after
+        .ownership()
+        .expect("keeper discovery after the handover");
     assert!(
         owned.is_empty(),
         "a zero-session handover leaves the keeper owning nothing: {owned:?}"
@@ -1376,7 +1392,10 @@ fn the_qa_keeper_job_names_the_isolated_runtime_and_never_the_production_label()
         service.label, QA_PLIST_LABEL,
         "an isolated runtime must never be given the user's production keeper label"
     );
-    assert_ne!(service.label, PLIST_LABEL, "the production label is not usable here");
+    assert_ne!(
+        service.label, PLIST_LABEL,
+        "the production label is not usable here"
+    );
     assert_eq!(
         service.plist_path,
         fixture.keeper_plist(),
@@ -1608,7 +1627,9 @@ mod real_launchd {
         }
 
         fn pid(&self) -> Option<u32> {
-            self.print().ok().and_then(|print| launchctl_job_pid(&print))
+            self.print()
+                .ok()
+                .and_then(|print| launchctl_job_pid(&print))
         }
     }
 
@@ -1691,9 +1712,9 @@ mod real_launchd {
         }
 
         fn bootstrap(&mut self, label: &str, plist: &Path) -> Job {
-            launchctl(&["bootstrap", &domain(), &plist.to_string_lossy()]).unwrap_or_else(|error| {
-                panic!("bootstrap {label} from {}: {error}", plist.display())
-            });
+            launchctl(&["bootstrap", &domain(), &plist.to_string_lossy()]).unwrap_or_else(
+                |error| panic!("bootstrap {label} from {}: {error}", plist.display()),
+            );
             self.labels.push(label.to_string());
             Job {
                 label: label.to_string(),
@@ -1706,7 +1727,12 @@ mod real_launchd {
         fn supervisor_job(&mut self) -> Job {
             let label = self.label("supervisor");
             let content = with_job_environment(
-                generate_launchd_plist(&label, &self.program.to_string_lossy(), &self.fixture.path("logs"), true),
+                generate_launchd_plist(
+                    &label,
+                    &self.program.to_string_lossy(),
+                    &self.fixture.path("logs"),
+                    true,
+                ),
                 &self.job_environment(),
             );
             assert_eq!(
@@ -1757,10 +1783,17 @@ mod real_launchd {
                 let forwarded = environment
                     .iter()
                     .find(|(name, _)| name == key)
-                    .unwrap_or_else(|| panic!("the job forwards {key}, which the fixture does not"));
+                    .unwrap_or_else(|| {
+                        panic!("the job forwards {key}, which the fixture does not")
+                    });
                 assert_eq!(&forwarded.1, value, "{key} must forward one value only");
             }
-            let base = generate_keeper_launchd_plist(&label, &binary.to_string_lossy(), &service.log_dir, true);
+            let base = generate_keeper_launchd_plist(
+                &label,
+                &binary.to_string_lossy(),
+                &service.log_dir,
+                true,
+            );
             let content = with_job_environment(base, &environment);
             assert_eq!(
                 plist_program_arguments(&content),
@@ -1787,13 +1820,14 @@ mod real_launchd {
             let mut command = Command::new(&self.program);
             command.arg(SUPERVISOR_ARG);
             self.fixture.apply_env(&mut command);
-            let stderr =
-                std::fs::File::create(self.fixture.path(stderr)).expect("capture supervisor stderr");
+            let stderr = std::fs::File::create(self.fixture.path(stderr))
+                .expect("capture supervisor stderr");
             command
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::from(stderr));
-            self.run.spawn(role, command.spawn().expect("spawn a supervisor"))
+            self.run
+                .spawn(role, command.spawn().expect("spawn a supervisor"))
         }
 
         fn log_text(&self) -> String {
@@ -1814,7 +1848,8 @@ mod real_launchd {
         /// ship is refused by the gate, and an empty evidence directory is worse than none.
         fn write_chain_evidence(&self, dir: &Path, observed: &ChainObservation) -> PathBuf {
             std::fs::create_dir_all(dir).expect("the evidence directory");
-            let plist = std::fs::read_to_string(&observed.plist).expect("the job plist is readable");
+            let plist =
+                std::fs::read_to_string(&observed.plist).expect("the job plist is readable");
             let restart_log = self.log_text();
             assert!(
                 restart_log.contains("decision=restart"),
@@ -1866,7 +1901,10 @@ mod real_launchd {
             let path = dir.join("chain.json");
             std::fs::write(
                 &path,
-                format!("{}\n", serde_json::to_string_pretty(&chain).expect("serialize")),
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&chain).expect("serialize")
+                ),
             )
             .expect("write chain.json");
             path
@@ -2103,7 +2141,9 @@ mod real_launchd {
         let keeper = await_job_pid(&keeper_job, "the keeper job").await;
         let keeper_comm = await_comm(keeper, KEEPER_BINARY_NAME).await;
         assert!(
-            keeper_comm.as_deref().is_some_and(|comm| comm.contains(KEEPER_BINARY_NAME)),
+            keeper_comm
+                .as_deref()
+                .is_some_and(|comm| comm.contains(KEEPER_BINARY_NAME)),
             "the keeper job's pid must be the keeper binary, got {keeper_comm:?}"
         );
         lab.run.record("keeper", keeper);
@@ -2112,7 +2152,9 @@ mod real_launchd {
         let supervisor = await_job_pid(&supervisor_job, "the supervisor job").await;
         let supervisor_comm = await_comm(supervisor, "ferryx").await;
         assert!(
-            supervisor_comm.as_deref().is_some_and(|comm| comm.contains("ferryx")),
+            supervisor_comm
+                .as_deref()
+                .is_some_and(|comm| comm.contains("ferryx")),
             "the supervisor job's pid must be this build's CLI, got {supervisor_comm:?}"
         );
         assert_eq!(
@@ -2183,7 +2225,9 @@ mod real_launchd {
         lab.run.record("keeper-pty-child", spawn.pid);
         drop(client);
 
-        lab.run.terminate(daemon).expect("crash the supervised daemon");
+        lab.run
+            .terminate(daemon)
+            .expect("crash the supervised daemon");
         let restarted_text = await_log(&log_path, "decision=restart").await;
         assert_log(
             &restarted_text,
@@ -2230,9 +2274,11 @@ mod real_launchd {
             restarts_after_stop, restarts_before_stop,
             "the deliberate stop must not add a restart to the one the crash caused: {stopped}"
         );
-        await_condition("the supervisor job exits after the deliberate stop", JOB_WAIT, || {
-            supervisor_job.pid().is_none()
-        })
+        await_condition(
+            "the supervisor job exits after the deliberate stop",
+            JOB_WAIT,
+            || supervisor_job.pid().is_none(),
+        )
         .await;
 
         // This is the only case that observes both halves the gate counts, so it is where the
@@ -2252,7 +2298,10 @@ mod real_launchd {
                     daemon_after: after,
                 },
             );
-            eprintln!("wrote the Phase 2 launchd chain evidence to {}", path.display());
+            eprintln!(
+                "wrote the Phase 2 launchd chain evidence to {}",
+                path.display()
+            );
         }
     }
 
@@ -2278,11 +2327,7 @@ mod real_launchd {
             "event=refusal code=no_live_keeper decision=serve_once",
             "the refusal is a typed gate decision",
         );
-        assert_log(
-            &text,
-            GATE_OFF,
-            "the gate must be recorded as closed",
-        );
+        assert_log(&text, GATE_OFF, "the gate must be recorded as closed");
         assert_log(
             &text,
             "no live PTY keeper",
@@ -2388,7 +2433,8 @@ mod real_launchd {
         );
 
         // A supervisor started outside launchd must lose the runtime's claim instead of racing it.
-        let second = lab.spawn_supervisor_process("second-supervisor", "logs/second-supervisor.err");
+        let second =
+            lab.spawn_supervisor_process("second-supervisor", "logs/second-supervisor.err");
         assert_ne!(second, supervisor);
         let status = lab
             .run
@@ -2441,7 +2487,9 @@ mod real_launchd {
         );
 
         // And the surviving supervisor still supervises: one crash, one restart.
-        lab.run.terminate(daemon).expect("crash the supervised daemon");
+        lab.run
+            .terminate(daemon)
+            .expect("crash the supervised daemon");
         let restarted_text = await_log(&log_path, "decision=restart").await;
         assert_eq!(
             count_log(&restarted_text, RESTART_LINE),
@@ -2517,9 +2565,10 @@ mod real_launchd {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr));
-        let successor = lab
-            .run
-            .spawn("successor", command.spawn().expect("spawn the handover successor"));
+        let successor = lab.run.spawn(
+            "successor",
+            command.spawn().expect("spawn the handover successor"),
+        );
         assert_ne!(successor, predecessor);
 
         let adopted = await_daemon(&runtime, Some(predecessor)).await;
@@ -2571,9 +2620,11 @@ mod real_launchd {
             "the record must carry the committed state: {records:?}"
         );
 
-        await_condition("the supervisor job exits 0 after the handover", JOB_WAIT, || {
-            supervisor_job.pid().is_none()
-        })
+        await_condition(
+            "the supervisor job exits 0 after the handover",
+            JOB_WAIT,
+            || supervisor_job.pid().is_none(),
+        )
         .await;
         assert_never_appears(&log_path, RESTART_LINE, 0, NEGATIVE_WINDOW).await;
         assert!(
@@ -2585,7 +2636,9 @@ mod real_launchd {
             "the keeper job is not the process under supervision and must keep running"
         );
         let mut keeper = KeeperClient::connect(&runtime).expect("the keeper still answers");
-        let owned = keeper.ownership().expect("keeper discovery after the handover");
+        let owned = keeper
+            .ownership()
+            .expect("keeper discovery after the handover");
         assert!(
             owned.is_empty(),
             "a zero-session handover leaves the keeper owning nothing: {owned:?}"

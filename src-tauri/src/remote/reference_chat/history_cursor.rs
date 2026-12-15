@@ -21,10 +21,10 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::history_parse::{
-    reference_native_model, reference_usage_from_object, ReferenceTurnLog,
+use super::history_parse::{reference_native_model, reference_usage_from_object, ReferenceTurnLog};
+use super::types::{
+    ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceTurn,
 };
-use super::types::{ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferencePart, ReferenceTurn};
 
 /// The lane's parser: cursor-transcript only; any other kind is refused.
 pub fn parse_reference_cursor_history(
@@ -55,12 +55,16 @@ pub fn cursor_store_projection(db: &Path) -> Result<String, String> {
         .busy_timeout(std::time::Duration::from_millis(500))
         .map_err(|error| error.to_string())?;
     let meta: String = connection
-        .query_row("SELECT value FROM meta WHERE key = '0'", [], |row| row.get(0))
+        .query_row("SELECT value FROM meta WHERE key = '0'", [], |row| {
+            row.get(0)
+        })
         .map_err(|error| format!("the chat has no meta row: {error}"))?;
     let root = cursor_meta_root(&meta).ok_or("the meta row names no latestRootBlobId")?;
     cursor_projection(&root, |id| {
         connection
-            .query_row("SELECT data FROM blobs WHERE id = ?1", [id], |row| row.get::<_, Vec<u8>>(0))
+            .query_row("SELECT data FROM blobs WHERE id = ?1", [id], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
             .ok()
     })
 }
@@ -74,7 +78,10 @@ pub fn cursor_meta_root(hex_json: &str) -> Option<String> {
 
 /// Walk the root's field-1 children through `blob` and emit each JSON message as one line. A
 /// child that is missing or not a JSON message is skipped; a missing root is an error.
-pub fn cursor_projection(root: &str, blob: impl Fn(&str) -> Option<Vec<u8>>) -> Result<String, String> {
+pub fn cursor_projection(
+    root: &str,
+    blob: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Result<String, String> {
     let node = blob(root).ok_or_else(|| format!("the root blob {root} is missing"))?;
     let children = tree_children(&node).ok_or("the root blob is not a tree node")?;
     let mut projection = String::new();
@@ -110,9 +117,15 @@ fn tree_children(node: &[u8]) -> Option<Vec<String>> {
 /// absolute path (measured on both local stores, beside field 9's `file://` URI of the same path).
 /// `None` when the node is torn or names no absolute path.
 pub fn cursor_root_workspace(node: &[u8]) -> Option<String> {
-    let (_, workspace) = length_delimited_fields(node)?.into_iter().find(|(field, _)| *field == 21)?;
-    let (_, path) = length_delimited_fields(workspace)?.into_iter().find(|(field, _)| *field == 1)?;
-    String::from_utf8(path.to_vec()).ok().filter(|path| path.starts_with('/'))
+    let (_, workspace) = length_delimited_fields(node)?
+        .into_iter()
+        .find(|(field, _)| *field == 21)?;
+    let (_, path) = length_delimited_fields(workspace)?
+        .into_iter()
+        .find(|(field, _)| *field == 1)?;
+    String::from_utf8(path.to_vec())
+        .ok()
+        .filter(|path| path.starts_with('/'))
 }
 
 /// Every length-delimited `(field, bytes)` entry of a protobuf message, in order; other wire
@@ -180,28 +193,56 @@ pub fn parse_cursor_projection(text: &str) -> Vec<ReferenceTurn> {
         match message.get("role").and_then(Value::as_str) {
             Some("user") => {
                 if let Some(query) = user_query(&message) {
-                    log.user(None, None, vec![ReferencePart::Text { text: query, phase: None , id: None}]);
+                    log.user(
+                        None,
+                        None,
+                        vec![ReferencePart::Text {
+                            text: query,
+                            phase: None,
+                            id: None,
+                        }],
+                    );
                 }
             }
             Some("assistant") => {
                 match message.get("content") {
-                Some(Value::String(text)) if !text.is_empty() => {
-                    log.part(None, ReferencePart::Text { text: text.clone(), phase: None , id: None});
-                }
-                Some(Value::Array(blocks)) => {
-                    for block in blocks {
-                        let text = block.get("text").and_then(Value::as_str).unwrap_or("");
-                        if text.is_empty() {
-                            continue;
-                        }
-                        match block.get("type").and_then(Value::as_str) {
-                            Some("text") => log.part(None, ReferencePart::Text { text: text.to_string(), phase: None , id: None}),
-                            Some("reasoning") => log.part(None, ReferencePart::Thinking { text: text.to_string() , id: None}),
-                            _ => {}
+                    Some(Value::String(text)) if !text.is_empty() => {
+                        log.part(
+                            None,
+                            ReferencePart::Text {
+                                text: text.clone(),
+                                phase: None,
+                                id: None,
+                            },
+                        );
+                    }
+                    Some(Value::Array(blocks)) => {
+                        for block in blocks {
+                            let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                            if text.is_empty() {
+                                continue;
+                            }
+                            match block.get("type").and_then(Value::as_str) {
+                                Some("text") => log.part(
+                                    None,
+                                    ReferencePart::Text {
+                                        text: text.to_string(),
+                                        phase: None,
+                                        id: None,
+                                    },
+                                ),
+                                Some("reasoning") => log.part(
+                                    None,
+                                    ReferencePart::Thinking {
+                                        text: text.to_string(),
+                                        id: None,
+                                    },
+                                ),
+                                _ => {}
+                            }
                         }
                     }
-                }
-                _ => {}
+                    _ => {}
                 }
                 log.annotate(
                     ReferenceNativeHistoryKind::Cursor,
@@ -274,19 +315,33 @@ mod tests {
     fn projection() -> String {
         let (meta, blobs) = store();
         let root = cursor_meta_root(&meta).expect("meta names the root");
-        assert_eq!(root, "67db351a3eed0d714f7df5fd0f0c209b420c00cbdf7d0a73129da81e9acc7b03");
+        assert_eq!(
+            root,
+            "67db351a3eed0d714f7df5fd0f0c209b420c00cbdf7d0a73129da81e9acc7b03"
+        );
         cursor_projection(&root, |id| blobs.get(id).cloned()).expect("the root is a tree")
     }
 
     #[test]
     fn cursor_chat_walks_the_root_tree_and_keeps_only_the_conversation() {
         let projection = projection();
-        assert_eq!(projection.lines().count(), 4, "system, context, query and answer, in order");
+        assert_eq!(
+            projection.lines().count(),
+            4,
+            "system, context, query and answer, in order"
+        );
         let turns = parse_reference_cursor_history(ReferenceNativeHistoryKind::Cursor, &projection)
             .expect("cursor reads its own store");
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].role, ReferenceTurnRole::User);
-        assert_eq!(turns[0].parts, [ReferencePart::Text { text: "hi".into(), phase: None , id: None}]);
+        assert_eq!(
+            turns[0].parts,
+            [ReferencePart::Text {
+                text: "hi".into(),
+                phase: None,
+                id: None
+            }]
+        );
         assert_eq!(turns[1].role, ReferenceTurnRole::Assistant);
         assert_eq!(
             turns[1].parts,
@@ -302,7 +357,8 @@ mod tests {
     #[test]
     fn cursor_store_is_read_read_only_from_sqlite() {
         let (meta, blobs) = store();
-        let dir = std::env::temp_dir().join(format!("ferryx-cursor-history-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-cursor-history-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("a temp dir");
         let db = dir.join("store.db");
         {
@@ -313,9 +369,16 @@ mod tests {
                      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);",
                 )
                 .expect("the measured schema");
-            connection.execute("INSERT INTO meta VALUES ('0', ?1)", [&meta]).expect("meta");
+            connection
+                .execute("INSERT INTO meta VALUES ('0', ?1)", [&meta])
+                .expect("meta");
             for (id, data) in &blobs {
-                connection.execute("INSERT INTO blobs VALUES (?1, ?2)", rusqlite::params![id, data]).expect("blob");
+                connection
+                    .execute(
+                        "INSERT INTO blobs VALUES (?1, ?2)",
+                        rusqlite::params![id, data],
+                    )
+                    .expect("blob");
             }
         }
         assert_eq!(cursor_store_projection(&db), Ok(projection()));
@@ -326,9 +389,21 @@ mod tests {
     #[test]
     fn cursor_turns_open_on_user_queries_only() {
         let projection = projection();
-        assert_eq!(projection.lines().filter(|line| cursor_line_opens_turn(line)).count(), 1);
-        assert!(!cursor_line_opens_turn(r#"{"role":"assistant","content":"<user_query>x</user_query>"}"#));
-        assert_eq!(tree_children(&[0x0a, 0x05, 0x01]), None, "a torn node is not a tree");
+        assert_eq!(
+            projection
+                .lines()
+                .filter(|line| cursor_line_opens_turn(line))
+                .count(),
+            1
+        );
+        assert!(!cursor_line_opens_turn(
+            r#"{"role":"assistant","content":"<user_query>x</user_query>"}"#
+        ));
+        assert_eq!(
+            tree_children(&[0x0a, 0x05, 0x01]),
+            None,
+            "a torn node is not a tree"
+        );
     }
 
     #[test]
@@ -340,24 +415,47 @@ mod tests {
             Some("/Users/indo/code/project/opencode-inflearn"),
             "field 21.1 of the root node is the chat's workspace"
         );
-        assert_eq!(cursor_root_workspace(&[0x0a, 0x05, 0x01]), None, "a torn node names nothing");
+        assert_eq!(
+            cursor_root_workspace(&[0x0a, 0x05, 0x01]),
+            None,
+            "a torn node names nothing"
+        );
     }
 
     #[test]
     fn cursor_parser_refuses_another_family() {
         assert!(parse_reference_cursor_history(ReferenceNativeHistoryKind::Opencode, "").is_err());
-        assert!(parse_reference_cursor_history(ReferenceNativeHistoryKind::Unavailable, "").is_err());
+        assert!(
+            parse_reference_cursor_history(ReferenceNativeHistoryKind::Unavailable, "").is_err()
+        );
     }
 
     #[test]
     fn native_work_cursor_prose_does_not_invent_usage() {
-        let prose = r#"{"role":"assistant","content":"status failed usage input_tokens 9 model opus"}"#;
+        let prose =
+            r#"{"role":"assistant","content":"status failed usage input_tokens 9 model opus"}"#;
         let turns = parse_cursor_projection(prose);
         assert!(turns[0].meta.is_none());
-        assert!(turns[0].parts.iter().all(|part| !matches!(part, ReferencePart::Diff { .. })));
+        assert!(turns[0]
+            .parts
+            .iter()
+            .all(|part| !matches!(part, ReferencePart::Diff { .. })));
         let recorded = r#"{"role":"assistant","model":"cursor-model","usage":{"input_tokens":2,"output_tokens":3},"content":"ok"}"#;
         let turns = parse_cursor_projection(recorded);
-        assert_eq!(turns[0].meta.as_ref().unwrap().model.as_deref(), Some("cursor-model"));
-        assert_eq!(turns[0].meta.as_ref().unwrap().usage.as_ref().unwrap().output_tokens, Some(3));
+        assert_eq!(
+            turns[0].meta.as_ref().unwrap().model.as_deref(),
+            Some("cursor-model")
+        );
+        assert_eq!(
+            turns[0]
+                .meta
+                .as_ref()
+                .unwrap()
+                .usage
+                .as_ref()
+                .unwrap()
+                .output_tokens,
+            Some(3)
+        );
     }
 }

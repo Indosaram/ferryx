@@ -1290,7 +1290,10 @@ mod tests {
             mouse_button_flags(ferryx_rd_proto::InputEventType::MiddleMouseUp),
             0x0040
         );
-        assert_eq!(mouse_button_flags(ferryx_rd_proto::InputEventType::MouseMove), 0);
+        assert_eq!(
+            mouse_button_flags(ferryx_rd_proto::InputEventType::MouseMove),
+            0
+        );
     }
 
     #[test]

@@ -50,10 +50,12 @@ struct Session {
 impl Session {
     fn open() -> Result<Self, KeystoreError> {
         let connection = Connection::session().map_err(unavailable)?;
-        let service = Proxy::new(&connection, DEST, SERVICE_PATH, SERVICE_IFACE).map_err(unavailable)?;
+        let service =
+            Proxy::new(&connection, DEST, SERVICE_PATH, SERVICE_IFACE).map_err(unavailable)?;
         // "plain": the secret travels over the local session bus only.
-        let (_output, path): (OwnedValue, OwnedObjectPath) =
-            service.call("OpenSession", &("plain", Value::from(""))).map_err(unavailable)?;
+        let (_output, path): (OwnedValue, OwnedObjectPath) = service
+            .call("OpenSession", &("plain", Value::from("")))
+            .map_err(unavailable)?;
         Ok(Self { connection, path })
     }
 
@@ -62,14 +64,18 @@ impl Session {
     }
 
     fn attributes(account: &str) -> HashMap<&'static str, String> {
-        HashMap::from([("service", KEY_SERVICE.to_string()), ("account", account.to_string())])
+        HashMap::from([
+            ("service", KEY_SERVICE.to_string()),
+            ("account", account.to_string()),
+        ])
     }
 
     /// Items for `account`, unlocking locked ones (which may show the keyring's own prompt).
     fn find(&self, account: &str) -> Result<Vec<OwnedObjectPath>, KeystoreError> {
         let service = self.proxy(SERVICE_PATH, SERVICE_IFACE)?;
-        let (mut unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
-            service.call("SearchItems", &(Self::attributes(account),)).map_err(failed)?;
+        let (mut unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = service
+            .call("SearchItems", &(Self::attributes(account),))
+            .map_err(failed)?;
         if !locked.is_empty() {
             let (now_unlocked, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) =
                 service.call("Unlock", &(locked,)).map_err(failed)?;
@@ -84,8 +90,9 @@ impl Session {
 
     fn find_unlocked(&self, account: &str) -> Result<Vec<OwnedObjectPath>, KeystoreError> {
         let service = self.proxy(SERVICE_PATH, SERVICE_IFACE)?;
-        let (unlocked, _locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
-            service.call("SearchItems", &(Self::attributes(account),)).map_err(failed)?;
+        let (unlocked, _locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = service
+            .call("SearchItems", &(Self::attributes(account),))
+            .map_err(failed)?;
         Ok(unlocked)
     }
 
@@ -103,7 +110,11 @@ impl Session {
             .name("secret-service-prompt".into())
             .spawn(move || {
                 let completed = Proxy::new_owned(connection, DEST, waiter_path, PROMPT_IFACE)
-                    .and_then(|proxy| proxy.receive_signal("Completed").map(|signal| (proxy, signal)));
+                    .and_then(|proxy| {
+                        proxy
+                            .receive_signal("Completed")
+                            .map(|signal| (proxy, signal))
+                    });
                 match completed {
                     Ok((_proxy, mut signal)) => {
                         let _ = subscribed_tx.send(Ok(()));
@@ -114,25 +125,36 @@ impl Session {
                     }
                 }
             })
-            .map_err(|error| KeystoreError::Failed(format!("could not wait for the keyring prompt: {error}")))?;
+            .map_err(|error| {
+                KeystoreError::Failed(format!("could not wait for the keyring prompt: {error}"))
+            })?;
         subscribed_rx
             .recv_timeout(SUBSCRIBE_TIMEOUT)
-            .map_err(|_| KeystoreError::Failed("could not subscribe to the keyring prompt".into()))??;
+            .map_err(|_| {
+                KeystoreError::Failed("could not subscribe to the keyring prompt".into())
+            })??;
         prompt.call::<_, _, ()>("Prompt", &("",)).map_err(failed)?;
         let message = match done_rx.recv_timeout(PROMPT_TIMEOUT) {
             Ok(Some(message)) => message,
             Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(KeystoreError::Failed("the Secret Service prompt ended without an answer".into()))
+                return Err(KeystoreError::Failed(
+                    "the Secret Service prompt ended without an answer".into(),
+                ))
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Closing the prompt also ends the waiting thread (Completed with dismissed).
                 let _ = prompt.call::<_, _, ()>("Dismiss", &());
-                return Err(KeystoreError::Failed("the keyring unlock prompt timed out".into()));
+                return Err(KeystoreError::Failed(
+                    "the keyring unlock prompt timed out".into(),
+                ));
             }
         };
-        let (dismissed, _result): (bool, OwnedValue) = message.body().deserialize().map_err(failed)?;
+        let (dismissed, _result): (bool, OwnedValue) =
+            message.body().deserialize().map_err(failed)?;
         if dismissed {
-            return Err(KeystoreError::Failed("the keyring unlock prompt was dismissed".into()));
+            return Err(KeystoreError::Failed(
+                "the keyring unlock prompt was dismissed".into(),
+            ));
         }
         Ok(())
     }
@@ -149,8 +171,9 @@ impl KeyStore for SecretService {
             return Ok(None);
         };
         let item = session.proxy(item.as_str(), ITEM_IFACE)?;
-        let (_session, _parameters, value, _content_type): Secret =
-            item.call("GetSecret", &(session.path.clone(),)).map_err(failed)?;
+        let (_session, _parameters, value, _content_type): Secret = item
+            .call("GetSecret", &(session.path.clone(),))
+            .map_err(failed)?;
         Ok(Some(value))
     }
 
@@ -162,8 +185,14 @@ impl KeyStore for SecretService {
             .map(|(key, value)| (key.to_string(), value))
             .collect();
         let properties: HashMap<&str, Value<'_>> = HashMap::from([
-            ("org.freedesktop.Secret.Item.Label", Value::from("Ferryx browser vault key")),
-            ("org.freedesktop.Secret.Item.Attributes", Value::from(attributes)),
+            (
+                "org.freedesktop.Secret.Item.Label",
+                Value::from("Ferryx browser vault key"),
+            ),
+            (
+                "org.freedesktop.Secret.Item.Attributes",
+                Value::from(attributes),
+            ),
         ]);
         let value: Secret = (
             session.path.clone(),
@@ -171,8 +200,9 @@ impl KeyStore for SecretService {
             secret.to_vec(),
             "application/octet-stream".to_string(),
         );
-        let (_item, prompt): (OwnedObjectPath, OwnedObjectPath) =
-            collection.call("CreateItem", &(properties, value, true)).map_err(failed)?;
+        let (_item, prompt): (OwnedObjectPath, OwnedObjectPath) = collection
+            .call("CreateItem", &(properties, value, true))
+            .map_err(failed)?;
         if prompt.as_str() != NO_PROMPT {
             session.prompt(&prompt)?;
         }

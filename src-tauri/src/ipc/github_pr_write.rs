@@ -167,7 +167,10 @@ fn invalid(reason: &str, message: &str) -> IpcError {
 }
 
 fn is_object_id(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn validate_request_id(value: &str) -> Result<(), IpcError> {
@@ -175,14 +178,20 @@ fn validate_request_id(value: &str) -> Result<(), IpcError> {
         || value.chars().count() > REQUEST_ID_MAX_CHARS
         || !value.chars().all(|ch| ch.is_ascii_graphic())
     {
-        return Err(invalid("invalid_request_id", "A request id of 1-128 printable characters is required."));
+        return Err(invalid(
+            "invalid_request_id",
+            "A request id of 1-128 printable characters is required.",
+        ));
     }
     Ok(())
 }
 
 fn validated_branch(value: &str) -> Result<(), IpcError> {
     if validate_branch(value)? != value {
-        return Err(invalid("invalid_branch", "The branch is not a usable Git branch name."));
+        return Err(invalid(
+            "invalid_branch",
+            "The branch is not a usable Git branch name.",
+        ));
     }
     Ok(())
 }
@@ -203,27 +212,45 @@ pub fn authorize_write(
         ));
     }
     if confirmation.action != action {
-        return Err(invalid("action_mismatch", "The confirmation is for a different action."));
+        return Err(invalid(
+            "action_mismatch",
+            "The confirmation is for a different action.",
+        ));
     }
     if confirmation.repo_id != repo_id {
-        return Err(invalid("repo_mismatch", "The confirmation is for a different checkout."));
+        return Err(invalid(
+            "repo_mismatch",
+            "The confirmation is for a different checkout.",
+        ));
     }
     validated_branch(&confirmation.head_branch)?;
     validated_branch(&confirmation.base_branch)?;
     if confirmation.head_branch == confirmation.base_branch {
-        return Err(invalid("same_branch", "The head and base branch must differ."));
+        return Err(invalid(
+            "same_branch",
+            "The head and base branch must differ.",
+        ));
     }
     if !is_object_id(&confirmation.expected_head_sha) {
-        return Err(invalid("invalid_head", "The expected head must be a full lowercase commit id."));
+        return Err(invalid(
+            "invalid_head",
+            "The expected head must be a full lowercase commit id.",
+        ));
     }
     validate_request_id(&confirmation.request_id)?;
     match (action, confirmation.pr_number) {
         (WriteAction::PrMergeSquash, Some(number)) if number > 0 => {}
         (WriteAction::PrMergeSquash, _) => {
-            return Err(invalid("invalid_pr_number", "A squash merge needs the pull request number."))
+            return Err(invalid(
+                "invalid_pr_number",
+                "A squash merge needs the pull request number.",
+            ))
         }
         (_, Some(_)) => {
-            return Err(invalid("unexpected_pr_number", "Only a squash merge names a pull request."))
+            return Err(invalid(
+                "unexpected_pr_number",
+                "Only a squash merge names a pull request.",
+            ))
         }
         (_, None) => {}
     }
@@ -234,8 +261,12 @@ pub fn authorize_write(
             "The confirmation does not match what was confirmed. Confirm the write again.",
         ));
     }
-    if let CallerOrigin::PhoneE2e { approval_receipt_id } = origin {
-        let approved = approvals.is_some_and(|ledger| ledger.approves(approval_receipt_id, &digest));
+    if let CallerOrigin::PhoneE2e {
+        approval_receipt_id,
+    } = origin
+    {
+        let approved =
+            approvals.is_some_and(|ledger| ledger.approves(approval_receipt_id, &digest));
         if !approved {
             return Err(coded(
                 APPROVAL_RECEIPT_INVALID,
@@ -252,18 +283,27 @@ pub(crate) fn check_head_fence(
     confirmation: &WriteConfirmation,
     read_git: impl Fn(&[&str]) -> Result<String, IpcError>,
 ) -> Result<(), IpcError> {
-    let head = read_git(&["rev-parse", "--verify", "HEAD"])?.trim().to_string();
+    let head = read_git(&["rev-parse", "--verify", "HEAD"])?
+        .trim()
+        .to_string();
     if head != confirmation.expected_head_sha {
-        return Err(coded(GIT_HEAD_MOVED, "HEAD moved since the write was confirmed.").with_details(
-            serde_json::json!({ "expected": confirmation.expected_head_sha, "actual": head }),
-        ));
+        return Err(
+            coded(GIT_HEAD_MOVED, "HEAD moved since the write was confirmed.").with_details(
+                serde_json::json!({ "expected": confirmation.expected_head_sha, "actual": head }),
+            ),
+        );
     }
     let branch = read_git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
         .map(|branch| branch.trim().to_string())
         .unwrap_or_default();
     if branch != confirmation.head_branch {
-        return Err(coded(GIT_BRANCH_MOVED, "The confirmed branch is no longer checked out.")
-            .with_details(serde_json::json!({ "expected": confirmation.head_branch, "actual": branch })));
+        return Err(coded(
+            GIT_BRANCH_MOVED,
+            "The confirmed branch is no longer checked out.",
+        )
+        .with_details(
+            serde_json::json!({ "expected": confirmation.head_branch, "actual": branch }),
+        ));
     }
     Ok(())
 }
@@ -315,7 +355,10 @@ fn payload_of(row: &GitWriteReceiptRecord) -> Result<LedgerPayload, CompanionSta
 }
 
 fn store_failure(error: CompanionStateError) -> IpcError {
-    IpcError::new(IpcErrorCode::InternalError, format!("The write receipt store failed: {error}"))
+    IpcError::new(
+        IpcErrorCode::InternalError,
+        format!("The write receipt store failed: {error}"),
+    )
 }
 
 /// The terminal answer for a write that may or may not have happened.
@@ -342,7 +385,10 @@ pub(crate) fn claim_write(
         .update(ledger.now_ms, |state| {
             if let Some(row) = state.git_write_receipts.get_mut(&key) {
                 let payload = payload_of(row)?;
-                if payload.digest != digest || payload.repo_id != ledger.repo_id || payload.action != action {
+                if payload.digest != digest
+                    || payload.repo_id != ledger.repo_id
+                    || payload.action != action
+                {
                     return Ok(Claimed::Conflict);
                 }
                 if !row.outcome_unknown {
@@ -372,7 +418,8 @@ pub(crate) fn claim_write(
                 key.clone(),
                 GitWriteReceiptRecord {
                     request_id: key.clone(),
-                    worktree_id: serde_json::to_string(&payload).map_err(|_| CompanionStateError::Corrupt)?,
+                    worktree_id: serde_json::to_string(&payload)
+                        .map_err(|_| CompanionStateError::Corrupt)?,
                     completed_at_ms: None,
                     outcome_unknown: false,
                     revision: 1,
@@ -431,10 +478,14 @@ pub(crate) fn record_write(
     ledger
         .store
         .update(ledger.now_ms, |state| {
-            let row = state.git_write_receipts.get_mut(&key).ok_or(CompanionStateError::Corrupt)?;
+            let row = state
+                .git_write_receipts
+                .get_mut(&key)
+                .ok_or(CompanionStateError::Corrupt)?;
             let mut payload = payload_of(row)?;
             payload.outcome = Some(value);
-            row.worktree_id = serde_json::to_string(&payload).map_err(|_| CompanionStateError::Corrupt)?;
+            row.worktree_id =
+                serde_json::to_string(&payload).map_err(|_| CompanionStateError::Corrupt)?;
             row.completed_at_ms = Some(ledger.now_ms);
             row.outcome_unknown |= unknown;
             row.revision += 1;
@@ -447,7 +498,10 @@ pub(crate) fn record_write(
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// The one `gh pr create` argv. Every element is a constant, a validated branch, the canonical
@@ -480,7 +534,11 @@ pub fn gh_pr_create_args(
 
 /// The one `gh pr merge` argv: a squash merge that GitHub refuses unless the PR head is still the
 /// confirmed commit.
-pub fn gh_pr_merge_squash_args(repository: &str, pr_number: u64, expected_head_sha: &str) -> Vec<String> {
+pub fn gh_pr_merge_squash_args(
+    repository: &str,
+    pr_number: u64,
+    expected_head_sha: &str,
+) -> Vec<String> {
     vec![
         "pr".to_string(),
         "merge".to_string(),
@@ -530,7 +588,10 @@ fn validate_title(raw: &str) -> Result<String, IpcError> {
 /// tab are dropped, so no terminal escape reaches GitHub.
 fn clean_body(raw: &str) -> Result<String, IpcError> {
     if raw.len() > PR_BODY_MAX_BYTES {
-        return Err(invalid("body_too_large", "The pull request body is larger than 64 KiB."));
+        return Err(invalid(
+            "body_too_large",
+            "The pull request body is larger than 64 KiB.",
+        ));
     }
     let mut body = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -552,7 +613,10 @@ fn clean_body(raw: &str) -> Result<String, IpcError> {
 /// A private (`0600` on Unix) temp file holding the body; removed when dropped.
 fn body_file(body: &str) -> Result<tempfile::NamedTempFile, IpcError> {
     let io_error = |error: std::io::Error| {
-        IpcError::new(IpcErrorCode::IoError, format!("could not write the pull request body: {}", error.kind()))
+        IpcError::new(
+            IpcErrorCode::IoError,
+            format!("could not write the pull request body: {}", error.kind()),
+        )
     };
     let mut file = tempfile::Builder::new()
         .prefix("ferryx-pr-body-")
@@ -597,8 +661,12 @@ enum GhFailure {
 /// or any other failure may have written, so it is unknown.
 fn classify_gh_write_failure(error: IpcError) -> GhFailure {
     match error.code {
-        IpcErrorCode::CliExecutableNotFound => GhFailure::NotWritten(coded(GH_TOOL_MISSING, error.message)),
-        IpcErrorCode::Unauthorized => GhFailure::NotWritten(coded(GH_UNAUTHENTICATED, error.message)),
+        IpcErrorCode::CliExecutableNotFound => {
+            GhFailure::NotWritten(coded(GH_TOOL_MISSING, error.message))
+        }
+        IpcErrorCode::Unauthorized => {
+            GhFailure::NotWritten(coded(GH_UNAUTHENTICATED, error.message))
+        }
         IpcErrorCode::NotFound | IpcErrorCode::RateLimited => GhFailure::NotWritten(error),
         _ => GhFailure::Unknown,
     }
@@ -606,7 +674,10 @@ fn classify_gh_write_failure(error: IpcError) -> GhFailure {
 
 /// The number of the PR `gh pr create` printed, provided its URL belongs to `repository`.
 fn created_pr_number(stdout: &str, repository: &str) -> Option<(u64, String)> {
-    let url = stdout.lines().map(str::trim).rfind(|line| line.starts_with("https://"))?;
+    let url = stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|line| line.starts_with("https://"))?;
     let rest = url.strip_prefix("https://github.com/")?;
     let (repo, number) = rest.rsplit_once("/pull/")?;
     if !repo.eq_ignore_ascii_case(repository) {
@@ -637,7 +708,9 @@ fn prepare_pr_write(
     repository: &str,
     content: Option<&(String, String)>,
 ) -> Result<PreparedWrite, IpcError> {
-    check_head_fence(confirmation, |args| run_git(worktree, args).map_err(IpcError::from))?;
+    check_head_fence(confirmation, |args| {
+        run_git(worktree, args).map_err(IpcError::from)
+    })?;
     let program = program().map_err(|error| match classify_gh_write_failure(error) {
         GhFailure::NotWritten(error) => error,
         GhFailure::Unknown => coded(GH_TOOL_MISSING, "The GitHub CLI (gh) could not be started."),
@@ -649,7 +722,11 @@ fn prepare_pr_write(
             &confirmation.expected_head_sha,
         );
         require_effect(&args, Effect::VcsProtected)?;
-        return Ok(PreparedWrite { program, args, body: None });
+        return Ok(PreparedWrite {
+            program,
+            args,
+            body: None,
+        });
     };
     let file = body_file(body)?;
     let args = gh_pr_create_args(
@@ -660,7 +737,11 @@ fn prepare_pr_write(
         file.path(),
     );
     require_effect(&args, Effect::VcsRemote)?;
-    Ok(PreparedWrite { program, args, body: Some(file) })
+    Ok(PreparedWrite {
+        program,
+        args,
+        body: Some(file),
+    })
 }
 
 /// The shared PR write flow: authorize, resolve the GitHub repository, claim the receipt, fence the
@@ -677,51 +758,81 @@ fn run_pr_write(
         PrWrite::Create { .. } => WriteAction::PrCreate,
         PrWrite::MergeSquash => WriteAction::PrMergeSquash,
     };
-    authorize_write(caller.origin, caller.approvals, confirmation, action, &ledger.repo_id)?;
+    authorize_write(
+        caller.origin,
+        caller.approvals,
+        confirmation,
+        action,
+        &ledger.repo_id,
+    )?;
     let content = match write {
         PrWrite::Create { title, body } => Some((validate_title(title)?, clean_body(body)?)),
         PrWrite::MergeSquash => None,
     };
-    let repository = plan_pr(worktree, Some(&confirmation.head_branch))?.repository.full_name();
+    let repository = plan_pr(worktree, Some(&confirmation.head_branch))?
+        .repository
+        .full_name();
     let digest = sha256_hex(
-        serde_json::json!([confirmation.confirmation_digest, repository, content]).to_string().as_bytes(),
+        serde_json::json!([confirmation.confirmation_digest, repository, content])
+            .to_string()
+            .as_bytes(),
     );
     let request_id = confirmation.request_id.as_str();
     if let Some(stored) = claim_write(ledger, action, request_id, &digest)? {
         return serde_json::from_value(stored).map_err(|_| outcome_unknown(request_id));
     }
-    let prepared = prepare_pr_write(worktree, program, confirmation, &repository, content.as_ref());
-    let PreparedWrite { program, args, body } = match prepared {
+    let prepared = prepare_pr_write(
+        worktree,
+        program,
+        confirmation,
+        &repository,
+        content.as_ref(),
+    );
+    let PreparedWrite {
+        program,
+        args,
+        body,
+    } = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             release_write(ledger, action, request_id);
             return Err(error);
         }
     };
-    let receipt = |status: GitWriteStatus, pr_number: Option<u64>, url: Option<String>| GitHubPrWriteReceipt {
-        request_id: request_id.to_string(),
-        action,
-        repo_id: ledger.repo_id.clone(),
-        repository: repository.clone(),
-        pr_number,
-        url,
-        head_branch: confirmation.head_branch.clone(),
-        base_branch: confirmation.base_branch.clone(),
-        expected_head_sha: confirmation.expected_head_sha.clone(),
-        status,
-        recorded_at_ms: ledger.now_ms,
+    let receipt = |status: GitWriteStatus, pr_number: Option<u64>, url: Option<String>| {
+        GitHubPrWriteReceipt {
+            request_id: request_id.to_string(),
+            action,
+            repo_id: ledger.repo_id.clone(),
+            repository: repository.clone(),
+            pr_number,
+            url,
+            head_branch: confirmation.head_branch.clone(),
+            base_branch: confirmation.base_branch.clone(),
+            expected_head_sha: confirmation.expected_head_sha.clone(),
+            status,
+            recorded_at_ms: ledger.now_ms,
+        }
     };
     let outcome = run_gh(&program, &args, PR_WRITE_TIMEOUT, PR_WRITE_MAX_STDOUT_BYTES);
     drop(body);
     let unknown = |pr_number: Option<u64>| -> Result<GitHubPrWriteReceipt, IpcError> {
-        record_write(ledger, action, request_id, &receipt(GitWriteStatus::Unknown, pr_number, None), true)?;
+        record_write(
+            ledger,
+            action,
+            request_id,
+            &receipt(GitWriteStatus::Unknown, pr_number, None),
+            true,
+        )?;
         Err(outcome_unknown(request_id))
     };
     match outcome {
         Ok(GhOutcome::Stdout(stdout)) => {
             let applied = match action {
                 WriteAction::PrCreate => match created_pr_number(&stdout, &repository) {
-                    Some((number, url)) => receipt(GitWriteStatus::Applied, Some(number), Some(url)),
+                    Some((number, url)) => {
+                        receipt(GitWriteStatus::Applied, Some(number), Some(url))
+                    }
                     // gh reported success but not a PR of this repository: it may have created one.
                     None => return unknown(None),
                 },
@@ -751,7 +862,14 @@ pub fn create_pull_request(
     body: &str,
     ledger: &WriteLedger<'_>,
 ) -> Result<GitHubPrWriteReceipt, IpcError> {
-    run_pr_write(worktree, program, caller, confirmation, PrWrite::Create { title, body }, ledger)
+    run_pr_write(
+        worktree,
+        program,
+        caller,
+        confirmation,
+        PrWrite::Create { title, body },
+        ledger,
+    )
 }
 
 /// Squash-merges the confirmed pull request, only while its head is still the confirmed commit.
@@ -762,7 +880,14 @@ pub fn merge_pull_request_squash(
     confirmation: &WriteConfirmation,
     ledger: &WriteLedger<'_>,
 ) -> Result<GitHubPrWriteReceipt, IpcError> {
-    run_pr_write(worktree, program, caller, confirmation, PrWrite::MergeSquash, ledger)
+    run_pr_write(
+        worktree,
+        program,
+        caller,
+        confirmation,
+        PrWrite::MergeSquash,
+        ledger,
+    )
 }
 
 /// The opaque checkout id receipts are fenced to, spelled like `ipc::worktree`'s remote writes
@@ -777,9 +902,16 @@ fn resolve_target(
     workspace_id: &str,
     slug: &str,
 ) -> Result<(WorktreeManager, PathBuf), IpcError> {
-    let identity = WorktreeIdentity { ws_id: workspace_id.to_string(), slug: slug.to_string() };
-    let (manager, worktree) = registry.resolve_worktree(workspace_id, &identity).map_err(IpcError::from)?;
-    let path = manager.canonical_allowed_path(&worktree.path).map_err(IpcError::from)?;
+    let identity = WorktreeIdentity {
+        ws_id: workspace_id.to_string(),
+        slug: slug.to_string(),
+    };
+    let (manager, worktree) = registry
+        .resolve_worktree(workspace_id, &identity)
+        .map_err(IpcError::from)?;
+    let path = manager
+        .canonical_allowed_path(&worktree.path)
+        .map_err(IpcError::from)?;
     Ok((manager, path))
 }
 
@@ -818,11 +950,18 @@ pub(crate) async fn github_pr_create_for_remote(
 ) -> Result<GitHubPrWriteReceipt, IpcError> {
     run_blocking(move || {
         let (_, path) = resolve_target(&registry, &workspace_id, &slug)?;
-        let ledger = WriteLedger { store: &store, repo_id: write_repo_id(&workspace_id, &slug), now_ms: now_ms() };
+        let ledger = WriteLedger {
+            store: &store,
+            repo_id: write_repo_id(&workspace_id, &slug),
+            now_ms: now_ms(),
+        };
         create_pull_request(
             &path,
             crate::ipc::github_pr::resolve_gh_program,
-            WriteCaller { origin: &origin, approvals: Some(approvals.as_ref()) },
+            WriteCaller {
+                origin: &origin,
+                approvals: Some(approvals.as_ref()),
+            },
             &request.confirmation,
             &request.title,
             &request.body,
@@ -845,11 +984,18 @@ pub(crate) async fn github_pr_merge_for_remote(
 ) -> Result<GitHubPrWriteReceipt, IpcError> {
     run_blocking(move || {
         let (_, path) = resolve_target(&registry, &workspace_id, &slug)?;
-        let ledger = WriteLedger { store: &store, repo_id: write_repo_id(&workspace_id, &slug), now_ms: now_ms() };
+        let ledger = WriteLedger {
+            store: &store,
+            repo_id: write_repo_id(&workspace_id, &slug),
+            now_ms: now_ms(),
+        };
         merge_pull_request_squash(
             &path,
             crate::ipc::github_pr::resolve_gh_program,
-            WriteCaller { origin: &origin, approvals: Some(approvals.as_ref()) },
+            WriteCaller {
+                origin: &origin,
+                approvals: Some(approvals.as_ref()),
+            },
             &confirmation,
             &ledger,
         )
@@ -869,7 +1015,11 @@ pub(crate) async fn worktree_land_for_remote(
 ) -> Result<LandResult, IpcError> {
     run_blocking(move || {
         let (manager, path) = resolve_target(&registry, &workspace_id, &slug)?;
-        let ledger = WriteLedger { store: &store, repo_id: write_repo_id(&workspace_id, &slug), now_ms: now_ms() };
+        let ledger = WriteLedger {
+            store: &store,
+            repo_id: write_repo_id(&workspace_id, &slug),
+            now_ms: now_ms(),
+        };
         let root = managed_root(&manager);
         land(
             &LandRequest {
@@ -924,16 +1074,38 @@ mod tests {
     #[test]
     fn create_and_merge_argv_are_fixed_arrays() {
         assert_eq!(
-            gh_pr_create_args("acme/widgets", "ferryx/ws1/feat", "main", "Fix it", Path::new("/data/body.md")),
+            gh_pr_create_args(
+                "acme/widgets",
+                "ferryx/ws1/feat",
+                "main",
+                "Fix it",
+                Path::new("/data/body.md")
+            ),
             vec![
-                "pr", "create", "--repo", "github.com/acme/widgets", "--head", "ferryx/ws1/feat", "--base",
-                "main", "--title", "Fix it", "--body-file", "/data/body.md",
+                "pr",
+                "create",
+                "--repo",
+                "github.com/acme/widgets",
+                "--head",
+                "ferryx/ws1/feat",
+                "--base",
+                "main",
+                "--title",
+                "Fix it",
+                "--body-file",
+                "/data/body.md",
             ]
         );
         assert_eq!(
             gh_pr_merge_squash_args("acme/widgets", 12, HEAD_SHA),
             vec![
-                "pr", "merge", "12", "--repo", "github.com/acme/widgets", "--squash", "--match-head-commit",
+                "pr",
+                "merge",
+                "12",
+                "--repo",
+                "github.com/acme/widgets",
+                "--squash",
+                "--match-head-commit",
                 HEAD_SHA,
             ]
         );
@@ -941,8 +1113,18 @@ mod tests {
             gh_pr_create_args("acme/widgets", "a", "b", "t", Path::new("/f")),
             gh_pr_merge_squash_args("acme/widgets", 1, HEAD_SHA),
         ] {
-            for forbidden in ["--force", "--admin", "--auto", "--delete-branch", "api", "close"] {
-                assert!(!args.iter().any(|arg| arg == forbidden), "{forbidden} in {args:?}");
+            for forbidden in [
+                "--force",
+                "--admin",
+                "--auto",
+                "--delete-branch",
+                "api",
+                "close",
+            ] {
+                assert!(
+                    !args.iter().any(|arg| arg == forbidden),
+                    "{forbidden} in {args:?}"
+                );
             }
         }
     }
@@ -951,7 +1133,13 @@ mod tests {
     /// `VcsProtected`, which always asks when tainted and never admits a class precedent.
     #[test]
     fn create_classifies_as_vcs_remote_and_merge_as_vcs_protected() {
-        let create = gh_pr_create_args("acme/widgets", "ferryx/ws1/feat", "main", "Fix", Path::new("/f"));
+        let create = gh_pr_create_args(
+            "acme/widgets",
+            "ferryx/ws1/feat",
+            "main",
+            "Fix",
+            Path::new("/f"),
+        );
         assert_eq!(gh_effect(&create), Effect::VcsRemote);
         let merge = gh_pr_merge_squash_args("acme/widgets", 12, HEAD_SHA);
         assert_eq!(gh_effect(&merge), Effect::VcsProtected);
@@ -984,65 +1172,128 @@ mod tests {
     #[test]
     fn a_tampered_or_mismatched_confirmation_is_refused() {
         let good = confirmation(WriteAction::PrMergeSquash, Some(12));
-        authorize_write(&CallerOrigin::Desktop, None, &good, WriteAction::PrMergeSquash, "ws1/ws1/feat").unwrap();
+        authorize_write(
+            &CallerOrigin::Desktop,
+            None,
+            &good,
+            WriteAction::PrMergeSquash,
+            "ws1/ws1/feat",
+        )
+        .unwrap();
 
         let mut tampered = good.clone();
         tampered.pr_number = Some(13);
-        let error =
-            authorize_write(&CallerOrigin::Desktop, None, &tampered, WriteAction::PrMergeSquash, "ws1/ws1/feat")
-                .unwrap_err();
+        let error = authorize_write(
+            &CallerOrigin::Desktop,
+            None,
+            &tampered,
+            WriteAction::PrMergeSquash,
+            "ws1/ws1/feat",
+        )
+        .unwrap_err();
         assert_eq!(code(&error), CONFIRMATION_DIGEST_MISMATCH);
         let mut forged = good.clone();
         forged.confirmation_digest = "0".repeat(64);
-        let error =
-            authorize_write(&CallerOrigin::Desktop, None, &forged, WriteAction::PrMergeSquash, "ws1/ws1/feat")
-                .unwrap_err();
+        let error = authorize_write(
+            &CallerOrigin::Desktop,
+            None,
+            &forged,
+            WriteAction::PrMergeSquash,
+            "ws1/ws1/feat",
+        )
+        .unwrap_err();
         assert_eq!(code(&error), CONFIRMATION_DIGEST_MISMATCH);
 
-        for (action, repo) in [(WriteAction::Land, "ws1/ws1/feat"), (WriteAction::PrMergeSquash, "ws1/ws1/other")] {
-            let error = authorize_write(&CallerOrigin::Desktop, None, &good, action, repo).unwrap_err();
+        for (action, repo) in [
+            (WriteAction::Land, "ws1/ws1/feat"),
+            (WriteAction::PrMergeSquash, "ws1/ws1/other"),
+        ] {
+            let error =
+                authorize_write(&CallerOrigin::Desktop, None, &good, action, repo).unwrap_err();
             assert_eq!(error.code, IpcErrorCode::InvalidArgument);
         }
         let mut injected = confirmation(WriteAction::PrCreate, None);
         injected.head_branch = "--repo".into();
         injected.confirmation_digest = injected.canonical_digest();
-        let error =
-            authorize_write(&CallerOrigin::Desktop, None, &injected, WriteAction::PrCreate, "ws1/ws1/feat")
-                .unwrap_err();
+        let error = authorize_write(
+            &CallerOrigin::Desktop,
+            None,
+            &injected,
+            WriteAction::PrCreate,
+            "ws1/ws1/feat",
+        )
+        .unwrap_err();
         assert_eq!(error.code, IpcErrorCode::InvalidArgument);
         let mut short = confirmation(WriteAction::PrCreate, None);
         short.expected_head_sha = "abc1234".into();
         short.confirmation_digest = short.canonical_digest();
-        assert!(authorize_write(&CallerOrigin::Desktop, None, &short, WriteAction::PrCreate, "ws1/ws1/feat").is_err());
+        assert!(authorize_write(
+            &CallerOrigin::Desktop,
+            None,
+            &short,
+            WriteAction::PrCreate,
+            "ws1/ws1/feat"
+        )
+        .is_err());
     }
 
     #[test]
     fn a_phone_write_needs_an_approval_of_this_digest() {
         let good = confirmation(WriteAction::PrMergeSquash, Some(12));
-        let phone = CallerOrigin::PhoneE2e { approval_receipt_id: "approval-1".into() };
-        let error = authorize_write(&phone, None, &good, WriteAction::PrMergeSquash, "ws1/ws1/feat").unwrap_err();
+        let phone = CallerOrigin::PhoneE2e {
+            approval_receipt_id: "approval-1".into(),
+        };
+        let error = authorize_write(
+            &phone,
+            None,
+            &good,
+            WriteAction::PrMergeSquash,
+            "ws1/ws1/feat",
+        )
+        .unwrap_err();
         assert_eq!(code(&error), APPROVAL_RECEIPT_INVALID);
-        let error = authorize_write(&phone, Some(&Approvals("other")), &good, WriteAction::PrMergeSquash, "ws1/ws1/feat")
-            .unwrap_err();
+        let error = authorize_write(
+            &phone,
+            Some(&Approvals("other")),
+            &good,
+            WriteAction::PrMergeSquash,
+            "ws1/ws1/feat",
+        )
+        .unwrap_err();
         assert_eq!(code(&error), APPROVAL_RECEIPT_INVALID);
-        authorize_write(&phone, Some(&Approvals("approval-1")), &good, WriteAction::PrMergeSquash, "ws1/ws1/feat")
-            .unwrap();
+        authorize_write(
+            &phone,
+            Some(&Approvals("approval-1")),
+            &good,
+            WriteAction::PrMergeSquash,
+            "ws1/ws1/feat",
+        )
+        .unwrap();
     }
 
     #[test]
     fn titles_and_bodies_are_cleaned_or_refused() {
-        assert_eq!(validate_title("  Fix the parser ").unwrap(), "Fix the parser");
+        assert_eq!(
+            validate_title("  Fix the parser ").unwrap(),
+            "Fix the parser"
+        );
         for bad in ["", "   ", "--repo evil/repo", "two\nlines", "\u{1b}[31mred"] {
             assert!(validate_title(bad).is_err(), "{bad:?}");
         }
-        assert_eq!(clean_body("a\r\nb\rc\u{1b}[0m\td").unwrap(), "a\nb\nc[0m\td");
+        assert_eq!(
+            clean_body("a\r\nb\rc\u{1b}[0m\td").unwrap(),
+            "a\nb\nc[0m\td"
+        );
         assert!(clean_body(&"x".repeat(PR_BODY_MAX_BYTES + 1)).is_err());
     }
 
     #[test]
     fn only_definite_refusals_release_the_claim() {
         let not_written = |code: IpcErrorCode| {
-            matches!(classify_gh_write_failure(IpcError::new(code, "x")), GhFailure::NotWritten(_))
+            matches!(
+                classify_gh_write_failure(IpcError::new(code, "x")),
+                GhFailure::NotWritten(_)
+            )
         };
         for code in [
             IpcErrorCode::CliExecutableNotFound,
@@ -1074,10 +1325,16 @@ mod tests {
     #[test]
     fn created_pr_urls_must_belong_to_the_repository() {
         assert_eq!(
-            created_pr_number("Creating pull request\nhttps://github.com/acme/widgets/pull/7\n", "acme/widgets"),
+            created_pr_number(
+                "Creating pull request\nhttps://github.com/acme/widgets/pull/7\n",
+                "acme/widgets"
+            ),
             Some((7, "https://github.com/acme/widgets/pull/7".to_string()))
         );
-        assert_eq!(created_pr_number("https://github.com/evil/widgets/pull/7", "acme/widgets"), None);
+        assert_eq!(
+            created_pr_number("https://github.com/evil/widgets/pull/7", "acme/widgets"),
+            None
+        );
         assert_eq!(created_pr_number("done", "acme/widgets"), None);
     }
 
@@ -1087,19 +1344,31 @@ mod tests {
     fn a_pending_claim_is_in_progress_here_and_unknown_after_a_crash() {
         let dir = tempfile::tempdir().unwrap();
         let store = CompanionStateStore::open(dir.path().join("state.v1.json")).unwrap();
-        let ledger = WriteLedger { store: &store, repo_id: "ws1/ws1/feat".into(), now_ms: 1_000 };
+        let ledger = WriteLedger {
+            store: &store,
+            repo_id: "ws1/ws1/feat".into(),
+            now_ms: 1_000,
+        };
         let action = WriteAction::PrMergeSquash;
         assert_eq!(claim_write(&ledger, action, "live", "d").unwrap(), None);
         let error = claim_write(&ledger, action, "live", "d").unwrap_err();
         assert_eq!(code(&error), REQUEST_IN_PROGRESS);
-        assert!(!store.snapshot().unwrap().git_write_receipts["prMergeSquash:live"].outcome_unknown);
+        assert!(
+            !store.snapshot().unwrap().git_write_receipts["prMergeSquash:live"].outcome_unknown
+        );
         record_write(&ledger, action, "live", &"done", false).unwrap();
-        assert_eq!(claim_write(&ledger, action, "live", "d").unwrap(), Some(serde_json::json!("done")));
+        assert_eq!(
+            claim_write(&ledger, action, "live", "d").unwrap(),
+            Some(serde_json::json!("done"))
+        );
 
         assert_eq!(claim_write(&ledger, action, "crashed", "d").unwrap(), None);
         store
             .update(1_000, |state| {
-                let row = state.git_write_receipts.get_mut("prMergeSquash:crashed").unwrap();
+                let row = state
+                    .git_write_receipts
+                    .get_mut("prMergeSquash:crashed")
+                    .unwrap();
                 let mut payload = payload_of(row)?;
                 payload.owner_instance_id = Some("previous-process".into());
                 row.worktree_id = serde_json::to_string(&payload).unwrap();
@@ -1108,7 +1377,9 @@ mod tests {
             .unwrap();
         let error = claim_write(&ledger, action, "crashed", "d").unwrap_err();
         assert_eq!(error.code, IpcErrorCode::OperationOutcomeUnknown);
-        assert!(store.snapshot().unwrap().git_write_receipts["prMergeSquash:crashed"].outcome_unknown);
+        assert!(
+            store.snapshot().unwrap().git_write_receipts["prMergeSquash:crashed"].outcome_unknown
+        );
     }
 
     #[test]
@@ -1120,7 +1391,10 @@ mod tests {
         let mut extra = value.clone();
         extra["force"] = serde_json::json!(true);
         assert!(serde_json::from_value::<WriteConfirmation>(extra).is_err());
-        assert_eq!(serde_json::from_value::<WriteConfirmation>(value).unwrap(), good);
+        assert_eq!(
+            serde_json::from_value::<WriteConfirmation>(value).unwrap(),
+            good
+        );
     }
 
     #[cfg(unix)]
@@ -1136,7 +1410,12 @@ mod tests {
         }
 
         fn git(cwd: &Path, args: &[&str]) -> String {
-            let mut full = vec!["-c", "user.name=Ferryx", "-c", "user.email=test@ferryx.invalid"];
+            let mut full = vec![
+                "-c",
+                "user.name=Ferryx",
+                "-c",
+                "user.email=test@ferryx.invalid",
+            ];
             full.extend_from_slice(args);
             run_git(cwd, &full).unwrap()
         }
@@ -1146,23 +1425,65 @@ mod tests {
             let repo = dir.path().join("repo");
             std::fs::create_dir(&repo).unwrap();
             git(&repo, &["init", "-q", "-b", "main"]);
-            git(&repo, &["commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "base"]);
+            git(
+                &repo,
+                &[
+                    "commit",
+                    "-q",
+                    "--no-gpg-sign",
+                    "--allow-empty",
+                    "-m",
+                    "base",
+                ],
+            );
             git(&repo, &["checkout", "-q", "-b", "ferryx/ws1/feat"]);
-            git(&repo, &["commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "feature"]);
-            git(&repo, &["remote", "add", "origin", "git@github.com:acme/widgets.git"]);
+            git(
+                &repo,
+                &[
+                    "commit",
+                    "-q",
+                    "--no-gpg-sign",
+                    "--allow-empty",
+                    "-m",
+                    "feature",
+                ],
+            );
+            git(
+                &repo,
+                &["remote", "add", "origin", "git@github.com:acme/widgets.git"],
+            );
             let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
-            let store =
-                CompanionStateStore::open(dir.path().join("state").join("team-machine-state.v1.json")).unwrap();
-            Fixture { dir, repo, store, head }
+            let store = CompanionStateStore::open(
+                dir.path().join("state").join("team-machine-state.v1.json"),
+            )
+            .unwrap();
+            Fixture {
+                dir,
+                repo,
+                store,
+                head,
+            }
         }
 
-        const DESKTOP: WriteCaller<'static> = WriteCaller { origin: &CallerOrigin::Desktop, approvals: None };
+        const DESKTOP: WriteCaller<'static> = WriteCaller {
+            origin: &CallerOrigin::Desktop,
+            approvals: None,
+        };
 
         fn ledger(fx: &Fixture) -> WriteLedger<'_> {
-            WriteLedger { store: &fx.store, repo_id: "ws1/ws1/feat".into(), now_ms: 1_000 }
+            WriteLedger {
+                store: &fx.store,
+                repo_id: "ws1/ws1/feat".into(),
+                now_ms: 1_000,
+            }
         }
 
-        fn confirm(fx: &Fixture, action: WriteAction, pr: Option<u64>, request_id: &str) -> WriteConfirmation {
+        fn confirm(
+            fx: &Fixture,
+            action: WriteAction,
+            pr: Option<u64>,
+            request_id: &str,
+        ) -> WriteConfirmation {
             let mut c = confirmation(action, pr);
             c.expected_head_sha = fx.head.clone();
             c.request_id = request_id.into();
@@ -1178,7 +1499,11 @@ mod tests {
             crate::ipc::github_pr::tests::fixture_gh::write_script(
                 fx.dir.path(),
                 "gh",
-                &format!("printf '%s\\n' \"$@\" >> '{}'\necho --end-- >> '{}'\n{body}", log.display(), log.display()),
+                &format!(
+                    "printf '%s\\n' \"$@\" >> '{}'\necho --end-- >> '{}'\n{body}",
+                    log.display(),
+                    log.display()
+                ),
             )
         }
 
@@ -1219,11 +1544,23 @@ mod tests {
             assert_eq!(
                 args[..11],
                 [
-                    "pr", "create", "--repo", "github.com/acme/widgets", "--head", "ferryx/ws1/feat", "--base",
-                    "main", "--title", "Land the parser", "--body-file",
+                    "pr",
+                    "create",
+                    "--repo",
+                    "github.com/acme/widgets",
+                    "--head",
+                    "ferryx/ws1/feat",
+                    "--base",
+                    "main",
+                    "--title",
+                    "Land the parser",
+                    "--body-file",
                 ]
             );
-            assert!(!Path::new(&args[11]).exists(), "the body file is removed after the write");
+            assert!(
+                !Path::new(&args[11]).exists(),
+                "the body file is removed after the write"
+            );
             assert!(!args.iter().any(|arg| arg.starts_with("--force")));
         }
 
@@ -1257,20 +1594,35 @@ mod tests {
             let fx = fixture();
             let gh = fixture_gh(&fx, "echo merged");
             let c = confirm(&fx, WriteAction::PrMergeSquash, Some(42), "merge-hub");
-            let hub = WriteCaller { origin: &CallerOrigin::HubAutonomous, approvals: None };
-            let error = merge_pull_request_squash(&fx.repo, || Ok(gh.clone()), hub, &c, &ledger(&fx)).unwrap_err();
+            let hub = WriteCaller {
+                origin: &CallerOrigin::HubAutonomous,
+                approvals: None,
+            };
+            let error =
+                merge_pull_request_squash(&fx.repo, || Ok(gh.clone()), hub, &c, &ledger(&fx))
+                    .unwrap_err();
             assert_eq!(code(&error), AUTONOMOUS_MERGE_FORBIDDEN);
 
             let mut stale = confirm(&fx, WriteAction::PrMergeSquash, Some(42), "merge-stale");
             stale.expected_head_sha = "1".repeat(40);
             stale.confirmation_digest = stale.canonical_digest();
-            let error =
-                merge_pull_request_squash(&fx.repo, || Ok(gh.clone()), DESKTOP, &stale, &ledger(&fx))
-                    .unwrap_err();
+            let error = merge_pull_request_squash(
+                &fx.repo,
+                || Ok(gh.clone()),
+                DESKTOP,
+                &stale,
+                &ledger(&fx),
+            )
+            .unwrap_err();
             assert_eq!(code(&error), GIT_HEAD_MOVED);
             assert!(calls(&fx).is_empty());
             // The refused fence released its claim.
-            assert!(!fx.store.snapshot().unwrap().git_write_receipts.contains_key("prMergeSquash:merge-stale"));
+            assert!(!fx
+                .store
+                .snapshot()
+                .unwrap()
+                .git_write_receipts
+                .contains_key("prMergeSquash:merge-stale"));
         }
 
         #[test]
@@ -1290,13 +1642,28 @@ mod tests {
             .unwrap_err();
             assert_eq!(code(&error), GH_TOOL_MISSING);
 
-            let gh = fixture_gh(&fx, "echo 'To get started with GitHub CLI, please run:  gh auth login' >&2\nexit 4");
-            let error =
-                create_pull_request(&fx.repo, || Ok(gh.clone()), DESKTOP, &c, "t", "", &ledger(&fx))
-                    .unwrap_err();
+            let gh = fixture_gh(
+                &fx,
+                "echo 'To get started with GitHub CLI, please run:  gh auth login' >&2\nexit 4",
+            );
+            let error = create_pull_request(
+                &fx.repo,
+                || Ok(gh.clone()),
+                DESKTOP,
+                &c,
+                "t",
+                "",
+                &ledger(&fx),
+            )
+            .unwrap_err();
             assert_eq!(code(&error), GH_UNAUTHENTICATED);
             assert_eq!(calls(&fx).len(), 1);
-            assert!(!fx.store.snapshot().unwrap().git_write_receipts.contains_key("prCreate:create-missing"));
+            assert!(!fx
+                .store
+                .snapshot()
+                .unwrap()
+                .git_write_receipts
+                .contains_key("prCreate:create-missing"));
         }
 
         #[test]
@@ -1307,10 +1674,19 @@ mod tests {
             let run = || {
                 merge_pull_request_squash(&fx.repo, || Ok(gh.clone()), DESKTOP, &c, &ledger(&fx))
             };
-            assert_eq!(run().unwrap_err().code, IpcErrorCode::OperationOutcomeUnknown);
-            assert_eq!(run().unwrap_err().code, IpcErrorCode::OperationOutcomeUnknown);
+            assert_eq!(
+                run().unwrap_err().code,
+                IpcErrorCode::OperationOutcomeUnknown
+            );
+            assert_eq!(
+                run().unwrap_err().code,
+                IpcErrorCode::OperationOutcomeUnknown
+            );
             assert_eq!(calls(&fx).len(), 1, "an unknown outcome is never run again");
-            assert!(fx.store.snapshot().unwrap().git_write_receipts["prMergeSquash:merge-unknown"].outcome_unknown);
+            assert!(
+                fx.store.snapshot().unwrap().git_write_receipts["prMergeSquash:merge-unknown"]
+                    .outcome_unknown
+            );
         }
 
         #[test]
@@ -1319,10 +1695,21 @@ mod tests {
             let gh = fixture_gh(&fx, "echo https://github.com/acme/widgets/pull/42");
             let c = confirm(&fx, WriteAction::PrCreate, None, "create-2");
             let run = |title: &str| {
-                create_pull_request(&fx.repo, || Ok(gh.clone()), DESKTOP, &c, title, "", &ledger(&fx))
+                create_pull_request(
+                    &fx.repo,
+                    || Ok(gh.clone()),
+                    DESKTOP,
+                    &c,
+                    title,
+                    "",
+                    &ledger(&fx),
+                )
             };
             run("First").unwrap();
-            assert_eq!(run("Second").unwrap_err().code, IpcErrorCode::RequestConflict);
+            assert_eq!(
+                run("Second").unwrap_err().code,
+                IpcErrorCode::RequestConflict
+            );
             assert_eq!(calls(&fx).len(), 1);
         }
     }

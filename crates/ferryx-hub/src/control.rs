@@ -46,8 +46,13 @@ pub struct ReportRequest {
 impl ReportRequest {
     fn report(&self) -> crate::report_gate::Report {
         let mut report = crate::report_gate::Report::new(
-            uuid::Uuid::new_v4().to_string(), &self.source, &self.topic, self.salience, &self.body,
-        ).with_state(&self.state);
+            uuid::Uuid::new_v4().to_string(),
+            &self.source,
+            &self.topic,
+            self.salience,
+            &self.body,
+        )
+        .with_state(&self.state);
         report.quote.clone_from(&self.quote);
         report.sender.clone_from(&self.sender);
         report.origin_ref.clone_from(&self.origin);
@@ -180,7 +185,9 @@ pub fn control_line(op: ControlOp) -> String {
         ControlOp::ApproveRerun(problem) => {
             format!("{}\n", json!({"op": "approve_rerun", "problem": problem}))
         }
-        ControlOp::ReportStatus(id) => format!("{}\n", json!({"op":"report_status", "outbox_id":id})),
+        ControlOp::ReportStatus(id) => {
+            format!("{}\n", json!({"op":"report_status", "outbox_id":id}))
+        }
         ControlOp::ReportAdopt(request) => {
             let mut value = json!(request);
             value["op"] = json!("report_adopt");
@@ -200,7 +207,11 @@ pub fn control_line(op: ControlOp) -> String {
 }
 
 /// Admission is durable even when Slack is unavailable; the normal outbox worker delivers it.
-pub async fn report_reply(pool: &sqlx::SqlitePool, session: &str, request: &ReportRequest) -> Value {
+pub async fn report_reply(
+    pool: &sqlx::SqlitePool,
+    session: &str,
+    request: &ReportRequest,
+) -> Value {
     match queue_report(pool, session, request).await {
         Ok((decision, outbox)) => json!({"status":"ok", "op":"report",
             "decision":decision.as_str(), "outbox_id":outbox}),
@@ -212,31 +223,61 @@ pub async fn report_reply(pool: &sqlx::SqlitePool, session: &str, request: &Repo
 /// post may have reached Slack without a recorded outcome (a timeout, or a sender that died
 /// mid-post); the hub never retries it on its own, so a producer must not resubmit it either.
 pub async fn report_status_reply(pool: &sqlx::SqlitePool, id: i64) -> Value {
-    type Row = (Option<String>, Option<String>, Option<String>, Option<String>,
-        Option<String>, Option<String>, Option<i64>, Option<String>, i64, Option<String>);
+    type Row = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        i64,
+        Option<String>,
+    );
     let row = sqlx::query_as::<_, Row>(
         "SELECT delivered_at, cancelled_at, posted_channel, posted_ts, send_uncertain_at,
                 send_uncertain_error, send_inflight, send_claim_until, send_chunks_done, send_chunks_json
            FROM chat_outbox WHERE id = ?")
             .bind(id).fetch_optional(pool).await;
     match row {
-        Ok(Some((delivered, cancelled, channel, ts, uncertain_at, uncertain_error, inflight,
-            claim_until, chunks_done, chunks))) => {
+        Ok(Some((
+            delivered,
+            cancelled,
+            channel,
+            ts,
+            uncertain_at,
+            uncertain_error,
+            inflight,
+            claim_until,
+            chunks_done,
+            chunks,
+        ))) => {
             // A live claim is pending, not a final unknown; see report_mutation::statuses.
             let mutations = match crate::report_mutation::statuses(pool, id).await {
                 Ok(rows) => rows,
-                Err(error) => return json!({"status":"failed","op":"report_status","error":error.to_string()}),
+                Err(error) => {
+                    return json!({"status":"failed","op":"report_status","error":error.to_string()})
+                }
             };
             // A sender that is still inside its lease is posting now; past it, nobody recorded
             // the outcome of the chunk it was posting.
-            let abandoned = inflight.is_some() && claim_until.as_deref()
-                .and_then(|until| chrono::DateTime::parse_from_rfc3339(until).ok())
-                .is_none_or(|until| until <= chrono::Utc::now());
-            let delivery = if cancelled.is_some() { "cancelled" }
-                else if delivered.is_some() { "delivered" }
-                else if uncertain_at.is_some() || abandoned { "uncertain" }
-                else { "pending" };
-            let chunks_total = chunks.as_deref()
+            let abandoned = inflight.is_some()
+                && claim_until
+                    .as_deref()
+                    .and_then(|until| chrono::DateTime::parse_from_rfc3339(until).ok())
+                    .is_none_or(|until| until <= chrono::Utc::now());
+            let delivery = if cancelled.is_some() {
+                "cancelled"
+            } else if delivered.is_some() {
+                "delivered"
+            } else if uncertain_at.is_some() || abandoned {
+                "uncertain"
+            } else {
+                "pending"
+            };
+            let chunks_total = chunks
+                .as_deref()
                 .and_then(|chunks| serde_json::from_str::<Vec<Value>>(chunks).ok())
                 .map(|chunks| chunks.len());
             json!({"status":"ok", "op":"report_status", "outbox_id":id,
@@ -244,7 +285,9 @@ pub async fn report_status_reply(pool: &sqlx::SqlitePool, id: i64) -> Value {
                 "chunks_posted":chunks_done, "chunks_total":chunks_total,
                 "uncertain_since":uncertain_at, "uncertain_error":uncertain_error})
         }
-        Ok(None) => json!({"status":"failed", "op":"report_status", "code":"not_found", "outbox_id":id}),
+        Ok(None) => {
+            json!({"status":"failed", "op":"report_status", "code":"not_found", "outbox_id":id})
+        }
         Err(error) => json!({"status":"failed", "op":"report_status", "error":error.to_string()}),
     }
 }
@@ -270,12 +313,28 @@ async fn queue_report(
         None => report.body.clone(),
     };
     let mut result = match &request.blocks {
-        Some(blocks) => crate::report_gate::queue_card_in(
-            &mut tx, &destination, &report, request.blocked_reason.is_some(), &text, blocks,
-        ).await?,
-        None => crate::report_gate::queue_delivery_in(
-            &mut tx, &destination, &report, request.blocked_reason.is_some(), &text, None,
-        ).await?,
+        Some(blocks) => {
+            crate::report_gate::queue_card_in(
+                &mut tx,
+                &destination,
+                &report,
+                request.blocked_reason.is_some(),
+                &text,
+                blocks,
+            )
+            .await?
+        }
+        None => {
+            crate::report_gate::queue_delivery_in(
+                &mut tx,
+                &destination,
+                &report,
+                request.blocked_reason.is_some(),
+                &text,
+                None,
+            )
+            .await?
+        }
     };
     if result.0 == crate::report_gate::Decision::Duplicate {
         result.1 = sqlx::query_scalar(
@@ -285,8 +344,13 @@ async fn queue_report(
                AND json_extract(p.report_json, '$.topic_key') = ?
                AND json_extract(p.report_json, '$.state_hash') = ?
              ORDER BY o.id DESC LIMIT 1",
-        ).bind(&destination).bind(&report.source).bind(&report.topic_key).bind(&report.state_hash)
-            .fetch_optional(&mut *tx).await?;
+        )
+        .bind(&destination)
+        .bind(&report.source)
+        .bind(&report.topic_key)
+        .bind(&report.state_hash)
+        .fetch_optional(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(result)
@@ -492,13 +556,29 @@ pub async fn status_report_with(
     if !live.running && !standby {
         problems.push("hub tasks are not running".to_owned());
     }
-    if standby && live.lease.as_ref().is_some_and(|lease| lease.no_holder_past_ttl) {
+    if standby
+        && live
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.no_holder_past_ttl)
+    {
         problems.push("no supervisor holds the lease".to_owned());
     }
-    if let Some(lease) = live.lease.as_ref().filter(|lease| !lease.machines_without_lease.is_empty()) {
-        warnings.push(format!("machines without lease support: {}", lease.machines_without_lease.join(", ")));
+    if let Some(lease) = live
+        .lease
+        .as_ref()
+        .filter(|lease| !lease.machines_without_lease.is_empty())
+    {
+        warnings.push(format!(
+            "machines without lease support: {}",
+            lease.machines_without_lease.join(", ")
+        ));
     }
-    if let Some(reason) = live.lease.as_ref().and_then(|lease| lease.lease_unavailable.as_ref()) {
+    if let Some(reason) = live
+        .lease
+        .as_ref()
+        .and_then(|lease| lease.lease_unavailable.as_ref())
+    {
         problems.push(format!("lease unavailable: {}", reason.message));
     }
     if live.running && !live.http_bound {
@@ -521,7 +601,9 @@ pub async fn status_report_with(
         }
     }
     // Held rows are counted whatever the build: they stay in the database across a rebuild.
-    let telegram_uncertain = crate::chat::telegram::uncertain_rows(pool).await.unwrap_or(0);
+    let telegram_uncertain = crate::chat::telegram::uncertain_rows(pool)
+        .await
+        .unwrap_or(0);
     if telegram_uncertain > 0 {
         warnings.push(format!(
             "{telegram_uncertain} Telegram message(s) may not have been delivered: Telegram did not confirm them, so they are held and never resent"
@@ -552,14 +634,21 @@ pub async fn status_report_with(
     // The last seven UTC days of supervisor measurements: a compact table for a person and the
     // daily rows for anything that reads this reply. A rollup failure leaves the block null and
     // never changes `healthy`.
-    let measurements = crate::supervisor::measurements::health_summary(pool).await.ok();
-    let setup = crate::supervisor::setup::setup_status(pool, engine.clone()).await.ok();
+    let measurements = crate::supervisor::measurements::health_summary(pool)
+        .await
+        .ok();
+    let setup = crate::supervisor::setup::setup_status(pool, engine.clone())
+        .await
+        .ok();
     // Goals that cannot launch fail `--check` whatever else the engine says: the work is not
     // running.
     if let Ok(Some(fault)) = crate::supervisor::setup::goal_launch_fault(pool).await {
         problems.push(fault.message);
     }
-    if let Some(setup) = setup.as_ref().filter(|setup| setup.engine_enabled && !standby) {
+    if let Some(setup) = setup
+        .as_ref()
+        .filter(|setup| setup.engine_enabled && !standby)
+    {
         if setup.next_action == crate::supervisor::setup::NextAction::FixEngine {
             let why = setup.engine_fault.as_ref().map_or_else(
                 || setup.engine_state.clone(),
@@ -574,16 +663,20 @@ pub async fn status_report_with(
             problems.push(format!("{}: {}", fault.code, fault.message));
         }
     }
-    let judge_breakers = crate::judge::open_purpose_breakers(pool).await.unwrap_or_else(|error| {
-        tracing::warn!(%error, "judge breakers unavailable for hub status");
-        Vec::new()
-    });
+    let judge_breakers = crate::judge::open_purpose_breakers(pool)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "judge breakers unavailable for hub status");
+            Vec::new()
+        });
     // Per-role model health of the supervisor engine, read from its recorded calls. A failing
     // role is a warning and makes `supervisorHealthy` false; it never changes `healthy`.
-    let roles = crate::supervisor::role_health::roles(pool).await.unwrap_or_else(|error| {
-        tracing::warn!(%error, "supervisor role health unavailable for hub status");
-        Vec::new()
-    });
+    let roles = crate::supervisor::role_health::roles(pool)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "supervisor role health unavailable for hub status");
+            Vec::new()
+        });
     for role in roles.iter().filter(|role| role.failing()) {
         warnings.push(format!(
             "{}: supervisor role {} model calls are failing since {} ({} in a row, last {})",
@@ -594,7 +687,9 @@ pub async fn status_report_with(
             role.last_error.as_deref().unwrap_or("-"),
         ));
     }
-    let roles_healthy = !roles.iter().any(crate::supervisor::role_health::RoleHealth::failing);
+    let roles_healthy = !roles
+        .iter()
+        .any(crate::supervisor::role_health::RoleHealth::failing);
     let owner_memory = crate::supervisor::owner_memory::summary(pool).await.ok();
     json!({
         "status": "ok",
@@ -690,9 +785,16 @@ pub fn reply_warnings(reply: &str) -> Vec<String> {
     serde_json::from_str::<Value>(reply.trim())
         .ok()
         .and_then(|value| {
-            value.get("warnings").and_then(Value::as_array).map(|lines| {
-                lines.iter().filter_map(Value::as_str).map(str::to_owned).collect()
-            })
+            value
+                .get("warnings")
+                .and_then(Value::as_array)
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
         })
         .unwrap_or_default()
 }
@@ -749,7 +851,10 @@ mod tests {
         assert!(parse_control("{\"op\":\"approve_rerun\"}").is_err());
         // The cutover, rollback and intake ops are gone with the legacy intake.
         for op in ["cutover", "rollback", "intake", "restart-daemon"] {
-            assert!(parse_control(&format!("{{\"op\":\"{op}\"}}")).is_err(), "{op}");
+            assert!(
+                parse_control(&format!("{{\"op\":\"{op}\"}}")).is_err(),
+                "{op}"
+            );
         }
     }
 
@@ -768,8 +873,10 @@ mod tests {
         let ControlOp::Report(mut request) = parse_control(&input.to_string()).unwrap() else {
             panic!("report request expected");
         };
-        assert_eq!(parse_control(&control_line(ControlOp::Report(request.clone()))).unwrap(),
-            ControlOp::Report(request.clone()));
+        assert_eq!(
+            parse_control(&control_line(ControlOp::Report(request.clone()))).unwrap(),
+            ControlOp::Report(request.clone())
+        );
         let first = report_reply(&pool, "owner", &request).await;
         assert_eq!(first["decision"], "sent");
         let retry = report_reply(&pool, "owner", &request).await;
@@ -778,15 +885,23 @@ mod tests {
         assert_eq!(retry["outbox_id"], first["outbox_id"]);
         assert!(report_reply(&pool, "other-owner", &request).await["outbox_id"].is_null());
         sqlx::query("UPDATE chat_outbox SET cancelled_at = CURRENT_TIMESTAMP WHERE id = ?")
-            .bind(first["outbox_id"].as_i64().unwrap()).execute(&pool).await.unwrap();
+            .bind(first["outbox_id"].as_i64().unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
         let cancelled = report_reply(&pool, "owner", &request).await;
         assert_eq!(cancelled["decision"], "duplicate");
         assert!(cancelled["outbox_id"].is_null());
         request.topic = "card:43".into();
         request.blocked_reason = Some("provider returned preferred_only=true".into());
-        assert_eq!(report_reply(&pool, "owner", &request).await["decision"], "stale");
+        assert_eq!(
+            report_reply(&pool, "owner", &request).await["decision"],
+            "stale"
+        );
         let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(queued, 1);
     }
 
@@ -823,12 +938,23 @@ mod tests {
         };
 
         // When the same transaction cannot persist the interactive content.
-        assert_eq!(report_reply(&pool, "owner", &request).await["status"], "failed");
+        assert_eq!(
+            report_reply(&pool, "owner", &request).await["status"],
+            "failed"
+        );
 
         // Then no reservation or orphaned text-only message survives.
-        for table in ["chat_outbox", "report_topics", "report_suppressions", "report_delivery_parts", "delivered_alerts"] {
+        for table in [
+            "chat_outbox",
+            "report_topics",
+            "report_suppressions",
+            "report_delivery_parts",
+            "delivered_alerts",
+        ] {
             let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-                .fetch_one(&pool).await.unwrap();
+                .fetch_one(&pool)
+                .await
+                .unwrap();
             assert_eq!(count, 0, "{table}");
         }
     }
@@ -838,7 +964,13 @@ mod tests {
     async fn external_card_retry_preserves_buttons_and_thread() {
         // Given a durably admitted card, without an initial transport attempt.
         let pool = crate::storage::memory().await.unwrap();
-        let owner = crate::chat::session::SessionKey::new("slack", None::<String>, "DOWNER", None::<String>, "UOWNER");
+        let owner = crate::chat::session::SessionKey::new(
+            "slack",
+            None::<String>,
+            "DOWNER",
+            None::<String>,
+            "UOWNER",
+        );
         let blocks = json!([{"type":"actions","elements":[{"type":"button",
             "text":{"type":"plain_text","text":"Approve"},
             "action_id":"omon:btn:autopilot:apply:42", "value":"omon:btn:autopilot:apply:42"}]}]);
@@ -854,16 +986,43 @@ mod tests {
         let (base, calls) = crate::chat::slack_web::mock::serve("B1").await;
 
         let scope = crate::report_rules::scope_from_alert("autopilot", None, None, Some("card:42"));
-        crate::report_rules::record(&pool, &scope, crate::report_rules::Effect::Digest, "digest", None).await.unwrap();
+        crate::report_rules::record(
+            &pool,
+            &scope,
+            crate::report_rules::Effect::Digest,
+            "digest",
+            None,
+        )
+        .await
+        .unwrap();
         crate::chat::slack::with_test_api(base, "test-token".into(), async {
             assert_eq!(crate::chat::reply::flush_pending(&pool).await.unwrap(), 0);
-            assert!(calls.lock().unwrap().iter().all(|(method, _)| method != "chat.postMessage"));
+            assert!(calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(method, _)| method != "chat.postMessage"));
             let due = (chrono::Utc::now() - chrono::Duration::minutes(3)).to_rfc3339();
             let old = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339();
             sqlx::query("UPDATE chat_outbox SET report_not_before=?,created_at=? WHERE id=?")
-                .bind(due).bind(old).bind(id).execute(&pool).await.unwrap();
-            assert_eq!(crate::chat::reply::flush_stale(&pool, crate::chat::reply::OUTBOX_SETTLE, chrono::Duration::hours(24)).await.unwrap(), 1);
-        }).await;
+                .bind(due)
+                .bind(old)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                crate::chat::reply::flush_stale(
+                    &pool,
+                    crate::chat::reply::OUTBOX_SETTLE,
+                    chrono::Duration::hours(24)
+                )
+                .await
+                .unwrap(),
+                1
+            );
+        })
+        .await;
 
         // Then the actual HTTP request retains the original action IDs and thread.
         let receipt = report_status_reply(&pool, id).await;
@@ -871,12 +1030,18 @@ mod tests {
         assert_eq!(receipt["channel"], "DOWNER");
         assert!(receipt["ts"].as_str().is_some_and(|ts| !ts.is_empty()));
         let calls = calls.lock().unwrap();
-        let posts: Vec<_> = calls.iter().filter(|(method, _)| method == "chat.postMessage").collect();
+        let posts: Vec<_> = calls
+            .iter()
+            .filter(|(method, _)| method == "chat.postMessage")
+            .collect();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].1["blocks"], blocks);
         assert_eq!(posts[0].1["thread_ts"], "1700000000.1");
         assert_eq!(posts[0].1["channel"], "DOWNER");
-        assert_eq!(posts[0].1["text"], format!("{}\n\n{}", request.body, request.quote.as_deref().unwrap()));
+        assert_eq!(
+            posts[0].1["text"],
+            format!("{}\n\n{}", request.body, request.quote.as_deref().unwrap())
+        );
     }
 
     #[test]
@@ -884,7 +1049,9 @@ mod tests {
         let op = ControlOp::ReportStatus(42);
         assert_eq!(parse_control(&control_line(op.clone())).unwrap(), op);
         for id in [json!(0), json!(-1), json!(null), json!("42")] {
-            assert!(parse_control(&json!({"op":"report_status", "outbox_id":id}).to_string()).is_err());
+            assert!(
+                parse_control(&json!({"op":"report_status", "outbox_id":id}).to_string()).is_err()
+            );
         }
     }
 
@@ -901,8 +1068,10 @@ mod tests {
 
     #[test]
     fn report_mutation_roundtrips_and_requires_parent_identity() {
-        for change in [json!({"kind":"restore_actions"}),
-            json!({"kind":"action_row","row":{"type":"context","elements":[{"type":"plain_text","text":"processing"}]}})] {
+        for change in [
+            json!({"kind":"restore_actions"}),
+            json!({"kind":"action_row","row":{"type":"context","elements":[{"type":"plain_text","text":"processing"}]}}),
+        ] {
             let input = json!({"op":"report_mutate","outbox_id":42,
                 "mutation_id":"processing:1","change":change});
             let op = parse_control(&input.to_string()).unwrap();
@@ -937,11 +1106,18 @@ mod tests {
         assert!(pending["channel"].is_null());
         assert!(pending["ts"].is_null());
         sqlx::query("UPDATE chat_outbox SET cancelled_at = ? WHERE id = ?")
-            .bind(crate::storage::now_rfc3339()).bind(id).execute(&pool).await.unwrap();
+            .bind(crate::storage::now_rfc3339())
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
         let cancelled = report_status_reply(&pool, id).await;
         assert_eq!(cancelled["delivery"], "cancelled");
         assert!(cancelled["ts"].is_null());
-        assert_eq!(report_status_reply(&pool, id + 1).await["code"], "not_found");
+        assert_eq!(
+            report_status_reply(&pool, id + 1).await["code"],
+            "not_found"
+        );
     }
 
     #[test]
@@ -1089,7 +1265,12 @@ mod tests {
         assert_eq!(decision["lastError"], "MHC_QUOTA");
         assert_eq!(decision["failingSince"], "2026-12-09T09:00:00+00:00");
         let warnings = failing["warnings"].to_string();
-        assert!(warnings.contains("supervisor role decision model calls are failing since 2026-12-09T09:00:00+00:00"), "{warnings}");
+        assert!(
+            warnings.contains(
+                "supervisor role decision model calls are failing since 2026-12-09T09:00:00+00:00"
+            ),
+            "{warnings}"
+        );
     }
 
     #[tokio::test]
@@ -1113,7 +1294,12 @@ mod tests {
         live.telegram_configured = true;
         let no_owner = status_report(&pool, &live).await;
         assert_eq!(no_owner["healthy"], false);
-        assert!(no_owner["problems"].to_string().contains("FERRYX_HUB_TELEGRAM_OWNER"), "{no_owner}");
+        assert!(
+            no_owner["problems"]
+                .to_string()
+                .contains("FERRYX_HUB_TELEGRAM_OWNER"),
+            "{no_owner}"
+        );
 
         live.telegram_owner = true;
         live.telegram = Some(crate::chat::telegram::ConnectorStatus {
@@ -1124,8 +1310,14 @@ mod tests {
         });
         let conflict = status_report(&pool, &live).await;
         assert_eq!(conflict["healthy"], false);
-        assert_eq!(conflict["telegram"]["conflict"], crate::chat::telegram::CONFLICT_HINT);
-        assert!(conflict["problems"].to_string().contains("deleteWebhook"), "{conflict}");
+        assert_eq!(
+            conflict["telegram"]["conflict"],
+            crate::chat::telegram::CONFLICT_HINT
+        );
+        assert!(
+            conflict["problems"].to_string().contains("deleteWebhook"),
+            "{conflict}"
+        );
 
         live.telegram = Some(crate::chat::telegram::ConnectorStatus {
             running: true,
@@ -1141,11 +1333,22 @@ mod tests {
             .await
             .unwrap();
         let held = status_report(&pool, &live).await;
-        assert_eq!(held["healthy"], true, "a held row is a warning, not a problem: {held}");
+        assert_eq!(
+            held["healthy"], true,
+            "a held row is a warning, not a problem: {held}"
+        );
         assert_eq!(held["telegram"]["uncertain_outbox"], 1);
         assert_eq!(held["telegram"]["polling"], true);
-        assert!(held["warnings"].to_string().contains("held and never resent"), "{held}");
-        assert!(!held.to_string().contains("secret text"), "message text is not part of status");
+        assert!(
+            held["warnings"]
+                .to_string()
+                .contains("held and never resent"),
+            "{held}"
+        );
+        assert!(
+            !held.to_string().contains("secret text"),
+            "message text is not part of status"
+        );
     }
 
     #[tokio::test]
@@ -1169,7 +1372,11 @@ mod tests {
 
         // The flag is on but the running generation has no engine yet and no owner exists:
         // the engine is on its way, the missing owner is the problem.
-        let enabled = EngineView { enabled: true, installed: false, health: None };
+        let enabled = EngineView {
+            enabled: true,
+            installed: false,
+            health: None,
+        };
         let pending = status_report_with(&pool, &live, &enabled).await;
         assert_eq!(pending["healthy"], false);
         let problems = pending["problems"].to_string();
@@ -1210,8 +1417,12 @@ mod tests {
 
         // A ready engine with every capability and an owner, on an upgraded hub: the unified
         // intake is the only one, so there is no cutover to wait for.
-        crate::supervisor::provision_identity(&pool, "local:owner").await.unwrap();
-        crate::supervisor::cutover::note_import(&pool).await.unwrap();
+        crate::supervisor::provision_identity(&pool, "local:owner")
+            .await
+            .unwrap();
+        crate::supervisor::cutover::note_import(&pool)
+            .await
+            .unwrap();
         let ready = EngineView {
             enabled: true,
             installed: true,
@@ -1256,7 +1467,9 @@ mod tests {
             }),
         };
         // Everything else about this hub is fine, so `healthy` and `--check` answer for it alone.
-        crate::supervisor::provision_identity(&pool, "local:owner").await.unwrap();
+        crate::supervisor::provision_identity(&pool, "local:owner")
+            .await
+            .unwrap();
         let healthy = status_report_with(&pool, &live, &ready).await;
         assert_eq!(healthy["healthy"], true, "{healthy}");
         assert_eq!(healthy["supervisorHealthy"], true, "{healthy}");
@@ -1278,8 +1491,13 @@ mod tests {
         assert_eq!(degraded["healthy"], true, "{degraded}");
         assert!(reply_healthy(&degraded.to_string()));
         assert_eq!(degraded["supervisor_setup"]["engine_state"], "degraded");
-        assert_eq!(degraded["supervisor_setup"]["engine_fault"], "MHC_ENGINE_EXITED");
-        let setup = crate::supervisor::setup::setup_status(&pool, ready).await.unwrap();
+        assert_eq!(
+            degraded["supervisor_setup"]["engine_fault"],
+            "MHC_ENGINE_EXITED"
+        );
+        let setup = crate::supervisor::setup::setup_status(&pool, ready)
+            .await
+            .unwrap();
         assert!(!setup.supervisor_healthy);
         // The step it was on is untouched: the failing calls only name the engine.
         assert_eq!(setup.next_action, NextAction::MapProjects);
@@ -1301,9 +1519,16 @@ mod tests {
             ..LiveHub::default()
         };
         let engine = crate::supervisor::setup::EngineView::default();
-        crate::supervisor::provision_owner(&pool, "local:owner", "qa", "qa:qa", "local", "/work/qa/.git")
-            .await
-            .unwrap();
+        crate::supervisor::provision_owner(
+            &pool,
+            "local:owner",
+            "qa",
+            "qa:qa",
+            "local",
+            "/work/qa/.git",
+        )
+        .await
+        .unwrap();
         let actor = ActorContext {
             principal: "local:owner".into(),
             source_adapter: crate::supervisor::ChannelProvider::Cli,
@@ -1328,30 +1553,48 @@ mod tests {
             operations: OperationClass::BASELINE.to_vec(),
             turn_limit: None,
         };
-        let SubmitOutcome::Admitted(work) = submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() else {
+        let SubmitOutcome::Admitted(work) = submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor,
+            &work,
+        )
+        .await
+        .unwrap() else {
             panic!("expected an admitted goal");
         };
         let set = |state: &'static str, detail: &'static str| {
-            sqlx::query("UPDATE supervisor_goals SET run_state = ?, state_detail = ? WHERE goal_id = ?")
-                .bind(state)
-                .bind(detail)
-                .bind(work.receipt.goal_id.clone())
-                .execute(&pool)
+            sqlx::query(
+                "UPDATE supervisor_goals SET run_state = ?, state_detail = ? WHERE goal_id = ?",
+            )
+            .bind(state)
+            .bind(detail)
+            .bind(work.receipt.goal_id.clone())
+            .execute(&pool)
         };
 
-        set("degraded", "VERIFIER_FAILED: verify.sh exited 1").await.unwrap();
+        set("degraded", "VERIFIER_FAILED: verify.sh exited 1")
+            .await
+            .unwrap();
         let verifier = status_report_with(&pool, &live, &engine).await;
         assert_eq!(verifier["healthy"], true, "{verifier}");
         assert_eq!(verifier["supervisorHealthy"], true, "{verifier}");
 
-        let detail = "LAUNCH_FAILED: FERRYX_HUB_WORKSPACE is required before the hub can launch a pane";
+        let detail =
+            "LAUNCH_FAILED: FERRYX_HUB_WORKSPACE is required before the hub can launch a pane";
         set("degraded", detail).await.unwrap();
         let failed = status_report_with(&pool, &live, &engine).await;
         assert_eq!(failed["supervisorHealthy"], false, "{failed}");
         assert_eq!(failed["healthy"], false, "{failed}");
         assert!(!reply_healthy(&failed.to_string()));
-        assert_eq!(failed["problems"], json!([format!("1 goal(s) failed to launch: {detail}")]));
-        assert_eq!(failed["supervisor_setup"]["engine_fault"], "GOAL_LAUNCH_FAILED");
+        assert_eq!(
+            failed["problems"],
+            json!([format!("1 goal(s) failed to launch: {detail}")])
+        );
+        assert_eq!(
+            failed["supervisor_setup"]["engine_fault"],
+            "GOAL_LAUNCH_FAILED"
+        );
 
         set("running", detail).await.unwrap();
         let running = status_report_with(&pool, &live, &engine).await;
@@ -1408,7 +1651,12 @@ mod tests {
         assert_eq!(lease["unreachableHosts"], json!([]));
         assert_eq!(lease["fence"], 0);
         assert_eq!(lease["leaseExpiresIn"], 0);
-        for absent in ["checkpointId", "checkpointAge", "promotionBlockReason", "adoptable"] {
+        for absent in [
+            "checkpointId",
+            "checkpointAge",
+            "promotionBlockReason",
+            "adoptable",
+        ] {
             assert!(lease.get(absent).is_none(), "{absent} in {lease}");
         }
         let hint = reply_status_hint(&report.to_string()).expect("a standby hint");
@@ -1433,7 +1681,10 @@ mod tests {
 
         assert_eq!(report["healthy"], false);
         assert_eq!(report["problems"], json!(["no supervisor holds the lease"]));
-        assert!(report["status_hint"].as_str().unwrap().contains("no known machine"));
+        assert!(report["status_hint"]
+            .as_str()
+            .unwrap()
+            .contains("no known machine"));
     }
 
     /// Account machines without lease support are a warning, never a problem: the line is in
@@ -1454,15 +1705,36 @@ mod tests {
 
         assert_eq!(report["healthy"], true, "{report}");
         assert_eq!(report["problems"], json!([]));
-        assert_eq!(report["warnings"], json!(["machines without lease support: Desk, 1 unpaired machine"]));
-        assert_eq!(reply_warnings(&report.to_string()), ["machines without lease support: Desk, 1 unpaired machine"]);
-        assert!(reply_healthy(&report.to_string()), "a warning never fails --check");
-        assert_eq!(report["supervisor_lease"]["machinesWithoutLease"], json!(["Desk", "1 unpaired machine"]));
+        assert_eq!(
+            report["warnings"],
+            json!(["machines without lease support: Desk, 1 unpaired machine"])
+        );
+        assert_eq!(
+            reply_warnings(&report.to_string()),
+            ["machines without lease support: Desk, 1 unpaired machine"]
+        );
+        assert!(
+            reply_healthy(&report.to_string()),
+            "a warning never fails --check"
+        );
+        assert_eq!(
+            report["supervisor_lease"]["machinesWithoutLease"],
+            json!(["Desk", "1 unpaired machine"])
+        );
 
-        let clean = status_report(&pool, &LiveHub { lease: Some(standby_lease()), ..LiveHub::default() }).await;
+        let clean = status_report(
+            &pool,
+            &LiveHub {
+                lease: Some(standby_lease()),
+                ..LiveHub::default()
+            },
+        )
+        .await;
         assert_eq!(clean["healthy"], true, "{clean}");
         assert_eq!(clean["warnings"], json!([]));
-        assert!(clean["supervisor_lease"].get("machinesWithoutLease").is_none());
+        assert!(clean["supervisor_lease"]
+            .get("machinesWithoutLease")
+            .is_none());
     }
 
     #[tokio::test]
@@ -1472,7 +1744,10 @@ mod tests {
             lease: Some(LiveLease {
                 holder_machine_id: None,
                 holder_label: None,
-                lease_unavailable: Some(PromotionBlock { code: "RELAY_MODE_OFF".into(), message: "relay mode off".into() }),
+                lease_unavailable: Some(PromotionBlock {
+                    code: "RELAY_MODE_OFF".into(),
+                    message: "relay mode off".into(),
+                }),
                 ..standby_lease()
             }),
             ..LiveHub::default()
@@ -1481,8 +1756,14 @@ mod tests {
         let report = status_report(&pool, &live).await;
 
         assert_eq!(report["healthy"], false);
-        assert_eq!(report["problems"], json!(["lease unavailable: relay mode off"]));
-        assert_eq!(report["supervisor_lease"]["leaseUnavailable"]["code"], "RELAY_MODE_OFF");
+        assert_eq!(
+            report["problems"],
+            json!(["lease unavailable: relay mode off"])
+        );
+        assert_eq!(
+            report["supervisor_lease"]["leaseUnavailable"]["code"],
+            "RELAY_MODE_OFF"
+        );
     }
 
     #[tokio::test]
@@ -1493,7 +1774,10 @@ mod tests {
                 role: LeaseRole::Holder,
                 fence: 7,
                 lease_expires_in: 90,
-                unreachable_hosts: vec![UnreachableHost { host: Some("machine:mach-c".into()), reason: "timed out".into() }],
+                unreachable_hosts: vec![UnreachableHost {
+                    host: Some("machine:mach-c".into()),
+                    reason: "timed out".into(),
+                }],
                 ..LiveLease::default()
             }),
             ..LiveHub::default()
@@ -1501,12 +1785,18 @@ mod tests {
 
         let report = status_report(&pool, &live).await;
 
-        assert_eq!(report["problems"][0], "hub tasks are not running", "a stopped holder stays unhealthy");
+        assert_eq!(
+            report["problems"][0], "hub tasks are not running",
+            "a stopped holder stays unhealthy"
+        );
         let lease = &report["supervisor_lease"];
         assert_eq!(lease["role"], "holder");
         assert_eq!(lease["fence"], 7);
         assert_eq!(lease["leaseExpiresIn"], 90);
-        assert_eq!(lease["unreachableHosts"], json!([{"host": "machine:mach-c", "reason": "timed out"}]));
+        assert_eq!(
+            lease["unreachableHosts"],
+            json!([{"host": "machine:mach-c", "reason": "timed out"}])
+        );
         assert!(report["status_hint"].is_null());
         assert!(reply_status_hint(&report.to_string()).is_none());
     }
@@ -1554,7 +1844,10 @@ mod tests {
     #[tokio::test]
     async fn the_pause_flag_defaults_off_and_persists_each_change() {
         let pool = crate::storage::memory().await.expect("hub db");
-        assert!(!is_paused(&pool).await.unwrap(), "a fresh hub is not paused");
+        assert!(
+            !is_paused(&pool).await.unwrap(),
+            "a fresh hub is not paused"
+        );
         set_paused(&pool, true).await.unwrap();
         assert!(is_paused(&pool).await.unwrap());
         set_paused(&pool, false).await.unwrap();

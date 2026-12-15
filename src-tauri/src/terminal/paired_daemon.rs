@@ -40,8 +40,10 @@ const ACK_OP: &str = "acknowledgeAgentOutcome";
 /// (authority revoked, the stream is fenced anyway) and "Session unavailable",
 /// which such an owner sends only when the PTY vanished between its frame check
 /// and the router (the session is gone, its exit or expiry is on the way).
-const LEGACY_ACK_REJECTIONS: [&str; 2] =
-    ["INVALID_CONTROL_OR_GENERATION", "Session has no program status mirror"];
+const LEGACY_ACK_REJECTIONS: [&str; 2] = [
+    "INVALID_CONTROL_OR_GENERATION",
+    "Session has no program status mirror",
+];
 fn error(code: &str) -> ClientError {
     ClientError::local(code)
 }
@@ -164,7 +166,10 @@ impl Proxy {
             pending_acks: VecDeque::new(),
         })
     }
-    pub(crate) fn set_agent_sink(&mut self, sink: Arc<dyn crate::terminal::remote::AgentStateSink>) {
+    pub(crate) fn set_agent_sink(
+        &mut self,
+        sink: Arc<dyn crate::terminal::remote::AgentStateSink>,
+    ) {
         self.agent_sink = Some(sink);
     }
     pub fn id(&self) -> &str {
@@ -189,8 +194,12 @@ impl Proxy {
     pub(crate) fn set_recovery(&mut self, service: PairedHostService) {
         self.recovery = Some(service);
     }
-    pub(crate) fn subscribe_authority(&self) -> Option<tokio::sync::watch::Receiver<(u64, String)>> {
-        self.recovery.as_ref().map(PairedHostService::subscribe_authority)
+    pub(crate) fn subscribe_authority(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<(u64, String)>> {
+        self.recovery
+            .as_ref()
+            .map(PairedHostService::subscribe_authority)
     }
     pub(crate) fn outcome(&self) -> (&str, Option<i32>) {
         if self.exited {
@@ -210,17 +219,41 @@ impl Proxy {
         self.blocked = None;
     }
     pub(crate) fn retry_admission(&mut self) -> std::result::Result<(), &'static str> {
-        if self.exited { return Err("PAIRED_PROXY_EXITED"); }
-        if self.blocked.is_some() { return Err("PAIRED_PROXY_BLOCKED"); }
-        if self.controller.is_none() { self.rearm(); }
+        if self.exited {
+            return Err("PAIRED_PROXY_EXITED");
+        }
+        if self.blocked.is_some() {
+            return Err("PAIRED_PROXY_BLOCKED");
+        }
+        if self.controller.is_none() {
+            self.rearm();
+        }
         Ok(())
     }
     pub(crate) async fn rearm_authority(&mut self, host: &str) -> bool {
-        if host != self.descriptor.host_id || self.exited || !matches!(self.blocked.as_deref(), Some("PAIRED_HOST_UNAUTHORIZED" | "UNAUTHORIZED" | "PERMISSION_DENIED" | "STALE_GENERATION" | "PAIRED_HOST_STALE_GENERATION")) {
+        if host != self.descriptor.host_id
+            || self.exited
+            || !matches!(
+                self.blocked.as_deref(),
+                Some(
+                    "PAIRED_HOST_UNAUTHORIZED"
+                        | "UNAUTHORIZED"
+                        | "PERMISSION_DENIED"
+                        | "STALE_GENERATION"
+                        | "PAIRED_HOST_STALE_GENERATION"
+                )
+            )
+        {
             return false;
         }
-        let Some(service) = &self.recovery else { return false; };
-        if service.current_generation(self.descriptor.host_id.clone(), self.descriptor.generation).await.is_err() {
+        let Some(service) = &self.recovery else {
+            return false;
+        };
+        if service
+            .current_generation(self.descriptor.host_id.clone(), self.descriptor.generation)
+            .await
+            .is_err()
+        {
             return false;
         }
         self.rearm();
@@ -230,10 +263,17 @@ impl Proxy {
         self.mark_disconnected();
         match failure.code.as_str() {
             "PAIRED_SESSION_EXITED" => self.exited = true,
-            "SESSION_EXPIRED" | "CONTROL_CONFLICT" | "STALE_GENERATION" | "PAIRED_HOST_STALE_GENERATION"
-            | "PAIRED_HOST_UNAUTHORIZED" | "UNAUTHORIZED" | "PERMISSION_DENIED"
-            | "PAIRED_HOST_WRONG_MACHINE" | "PAIRED_HOST_INVALID_RESPONSE"
-            | "PAIRED_HOST_MIGRATION_PENDING" | "UNSUPPORTED_PROTOCOL" => {
+            "SESSION_EXPIRED"
+            | "CONTROL_CONFLICT"
+            | "STALE_GENERATION"
+            | "PAIRED_HOST_STALE_GENERATION"
+            | "PAIRED_HOST_UNAUTHORIZED"
+            | "UNAUTHORIZED"
+            | "PERMISSION_DENIED"
+            | "PAIRED_HOST_WRONG_MACHINE"
+            | "PAIRED_HOST_INVALID_RESPONSE"
+            | "PAIRED_HOST_MIGRATION_PENDING"
+            | "UNSUPPORTED_PROTOCOL" => {
                 self.blocked = Some(failure.code.clone());
             }
             _ => {}
@@ -253,8 +293,12 @@ impl Proxy {
         let Some(service) = self.recovery.clone() else {
             return Err(error("PAIRED_HOST_UNAVAILABLE"));
         };
-        tokio::time::timeout(Duration::from_secs(30), self.attach(&MachineClient::new(), &service, false))
-            .await.map_err(|_| error("TIMEOUT"))?
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.attach(&MachineClient::new(), &service, false),
+        )
+        .await
+        .map_err(|_| error("TIMEOUT"))?
     }
 
     async fn attach(
@@ -272,7 +316,12 @@ impl Proxy {
             return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
         };
         if let Ok(m::Control::Error { error: rejection }) = serde_json::from_str(&text) {
-            return Err(ClientError { code: rejection.code.clone(), machine_error: Some(Box::new(rejection)), request_id: None, ambiguous: false });
+            return Err(ClientError {
+                code: rejection.code.clone(),
+                machine_error: Some(Box::new(rejection)),
+                request_id: None,
+                ambiguous: false,
+            });
         }
         let m::Attached::Attached {
             target,
@@ -285,7 +334,9 @@ impl Proxy {
             return Err(error("PAIRED_HOST_WRONG_MACHINE"));
         }
         transport.lease.token()?;
-        service.current_generation(self.descriptor.host_id.clone(), self.descriptor.generation).await?;
+        service
+            .current_generation(self.descriptor.host_id.clone(), self.descriptor.generation)
+            .await?;
         transport.lease.token()?;
         if cols == 0 || rows == 0 || cols > 1000 || rows > 1000 {
             return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
@@ -309,10 +360,16 @@ impl Proxy {
         self.reconnect_delay
     }
     pub(crate) fn backoff_recovery(&mut self) {
-        self.reconnect_delay = self.reconnect_delay.saturating_mul(2).min(Duration::from_secs(30));
+        self.reconnect_delay = self
+            .reconnect_delay
+            .saturating_mul(2)
+            .min(Duration::from_secs(30));
     }
     pub(crate) fn can_recover(&self) -> bool {
-        !self.exited && self.blocked.is_none() && self.controller.is_none() && self.recovery.is_some()
+        !self.exited
+            && self.blocked.is_none()
+            && self.controller.is_none()
+            && self.recovery.is_some()
     }
     pub(crate) fn mark_disconnected(&mut self) {
         self.transport = None;
@@ -326,7 +383,10 @@ impl Proxy {
         !self.exited
             && self.blocked.is_none()
             && self.controller.is_some()
-            && self.transport.as_ref().is_some_and(|t| t.direct_epoch.is_none())
+            && self
+                .transport
+                .as_ref()
+                .is_some_and(|t| t.direct_epoch.is_none())
     }
     /// Make-before-break move of a live relay stream onto direct route `epoch`.
     ///
@@ -339,22 +399,35 @@ impl Proxy {
     /// a direct route.
     pub(crate) async fn upgrade_direct(&mut self, epoch: u64) -> Result<bool> {
         let routes = &crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES;
-        if !self.relay_attached() || routes.direct_for(&self.descriptor.host_id).map(|(_, e)| e) != Some(epoch) {
+        if !self.relay_attached()
+            || routes.direct_for(&self.descriptor.host_id).map(|(_, e)| e) != Some(epoch)
+        {
             return Ok(false);
         }
         let Some(service) = self.recovery.clone() else {
             return Ok(false);
         };
-        let result = tokio::time::timeout(UPGRADE_TIMEOUT, self.attach(&MachineClient::new(), &service, false))
-            .await
-            .map_err(|_| error("TIMEOUT"))
-            .and_then(|attached| attached);
+        let result = tokio::time::timeout(
+            UPGRADE_TIMEOUT,
+            self.attach(&MachineClient::new(), &service, false),
+        )
+        .await
+        .map_err(|_| error("TIMEOUT"))
+        .and_then(|attached| attached);
         if let Err(failure) = &result {
             if crate::paired_host::direct_client::is_transport_failure(failure) {
-                routes.mark_disconnected(&self.descriptor.host_id, epoch, std::time::Instant::now());
+                routes.mark_disconnected(
+                    &self.descriptor.host_id,
+                    epoch,
+                    std::time::Instant::now(),
+                );
             }
         }
-        result.map(|()| self.transport.as_ref().is_some_and(|t| t.direct_epoch.is_some()))
+        result.map(|()| {
+            self.transport
+                .as_ref()
+                .is_some_and(|t| t.direct_epoch.is_some())
+        })
     }
     #[cfg(feature = "local-split-qa")]
     pub(crate) fn qa_route_receipt(&self) -> std::result::Result<PairedRouteReceipt, &'static str> {
@@ -363,12 +436,20 @@ impl Proxy {
             MaybeTlsStream::Plain(PairedStream::Net(socket)) => socket.peer_addr(),
             MaybeTlsStream::Rustls(socket) => match &socket.get_ref().0 {
                 PairedStream::Net(socket) => socket.peer_addr(),
-                PairedStream::Tunnel(_) | PairedStream::Mux(_) => return Err("QA_LOOPBACK_REQUIRED"),
+                PairedStream::Tunnel(_) | PairedStream::Mux(_) => {
+                    return Err("QA_LOOPBACK_REQUIRED")
+                }
             },
             _ => return Err("QA_LOOPBACK_REQUIRED"),
-        }.map_err(|_| "OWNER_UNAVAILABLE")?;
+        }
+        .map_err(|_| "OWNER_UNAVAILABLE")?;
         Ok(PairedRouteReceipt {
-            selected: if transport.direct_epoch.is_some() { "direct" } else { "relay" }.into(),
+            selected: if transport.direct_epoch.is_some() {
+                "direct"
+            } else {
+                "relay"
+            }
+            .into(),
             websocket: true,
             target: self.descriptor.target.clone(),
             generation: self.controller,
@@ -384,11 +465,16 @@ impl Proxy {
             MaybeTlsStream::Plain(PairedStream::Net(socket)) => socket.peer_addr(),
             MaybeTlsStream::Rustls(socket) => match &socket.get_ref().0 {
                 PairedStream::Net(socket) => socket.peer_addr(),
-                PairedStream::Tunnel(_) | PairedStream::Mux(_) => return Err("QA_LOOPBACK_REQUIRED"),
+                PairedStream::Tunnel(_) | PairedStream::Mux(_) => {
+                    return Err("QA_LOOPBACK_REQUIRED")
+                }
             },
             _ => return Err("QA_LOOPBACK_REQUIRED"),
-        }.map_err(|_| "OWNER_UNAVAILABLE")?;
-        if !peer.ip().is_loopback() { return Err("QA_LOOPBACK_REQUIRED"); }
+        }
+        .map_err(|_| "OWNER_UNAVAILABLE")?;
+        if !peer.ip().is_loopback() {
+            return Err("QA_LOOPBACK_REQUIRED");
+        }
         self.mark_disconnected();
         Ok(())
     }
@@ -464,7 +550,10 @@ impl Proxy {
         if cols == 0 || rows == 0 || cols > 1000 || rows > 1000 {
             return Err(error("INVALID_REQUEST"));
         }
-        if self.controller.map_or(generation != Epoch(0), |current| generation != current) {
+        if self
+            .controller
+            .map_or(generation != Epoch(0), |current| generation != current)
+        {
             return Err(error("STALE_GENERATION"));
         }
         self.remember_geometry(cols, rows);
@@ -479,17 +568,29 @@ impl Proxy {
     /// untagged legacy code) is consumed in `receive` and never tears down the
     /// stream; any other owner error still fails it.
     pub async fn acknowledge_agent_outcome(&mut self, generation: Epoch) -> Result<()> {
-        self.send(generation, Message::Text(serde_json::json!({
-            "type": "acknowledgeAgentOutcome",
-            "generation": generation,
-        }).to_string().into())).await?;
+        self.send(
+            generation,
+            Message::Text(
+                serde_json::json!({
+                    "type": "acknowledgeAgentOutcome",
+                    "generation": generation,
+                })
+                .to_string()
+                .into(),
+            ),
+        )
+        .await?;
         self.pending_acks.push_back(tokio::time::Instant::now());
         Ok(())
     }
     /// Consumes one outstanding acknowledgement if an error frame may answer it.
     pub(crate) fn take_pending_ack(&mut self) -> bool {
         let now = tokio::time::Instant::now();
-        while self.pending_acks.front().is_some_and(|sent| now.duration_since(*sent) > ACK_REPLY_WINDOW) {
+        while self
+            .pending_acks
+            .front()
+            .is_some_and(|sent| now.duration_since(*sent) > ACK_REPLY_WINDOW)
+        {
             self.pending_acks.pop_front();
         }
         self.pending_acks.pop_front().is_some()
@@ -506,31 +607,33 @@ impl Proxy {
             }
             return answers_ack;
         }
-        frame["code"].as_str().is_some_and(|code| LEGACY_ACK_REJECTIONS.contains(&code))
+        frame["code"]
+            .as_str()
+            .is_some_and(|code| LEGACY_ACK_REJECTIONS.contains(&code))
             && self.take_pending_ack()
     }
     pub async fn interrupt(&mut self, generation: Epoch) -> Result<()> {
         self.interrupt_with_intent(generation, None).await
     }
-    pub async fn interrupt_with_intent(&mut self, generation: Epoch, intent_id: Option<String>) -> Result<()> {
-        let mut message = serde_json::json!({"type":"signal","generation":generation,"signal":"interrupt"});
+    pub async fn interrupt_with_intent(
+        &mut self,
+        generation: Epoch,
+        intent_id: Option<String>,
+    ) -> Result<()> {
+        let mut message =
+            serde_json::json!({"type":"signal","generation":generation,"signal":"interrupt"});
         if let Some(intent_id) = intent_id {
             message["intentId"] = serde_json::Value::String(intent_id);
         }
-        self.send(
-            generation,
-            Message::Text(
-                message.to_string()
-                    .into(),
-            ),
-        )
-        .await.map_err(|mut failure| {
-            if crate::paired_host::direct_client::is_transport_failure(&failure) {
-                failure.ambiguous = true;
-                failure.code = "PAIRED_UNCERTAIN_SEND".into();
-            }
-            failure
-        })
+        self.send(generation, Message::Text(message.to_string().into()))
+            .await
+            .map_err(|mut failure| {
+                if crate::paired_host::direct_client::is_transport_failure(&failure) {
+                    failure.ambiguous = true;
+                    failure.code = "PAIRED_UNCERTAIN_SEND".into();
+                }
+                failure
+            })
     }
     /// A keepalive that tripped a recovered direct loss reports success: the
     /// stream lives on under the new controller generation.
@@ -605,10 +708,12 @@ impl Proxy {
                     }
                 }
                 if matches!(value["type"].as_str(), Some("exit")) {
-                    let m::Control::Exit { target, exit } = serde_json::from_value(value.clone())
-                        .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))? else {
-                            return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
-                        };
+                    let m::Control::Exit { target, exit } =
+                        serde_json::from_value(value.clone())
+                            .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?
+                    else {
+                        return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
+                    };
                     if target != self.descriptor.target {
                         return Err(error("PAIRED_HOST_WRONG_MACHINE"));
                     }
@@ -625,19 +730,30 @@ impl Proxy {
                         );
                         return Ok(None);
                     }
-                    let m::Control::Error { error: rejection } = serde_json::from_value(value.clone())
-                        .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))? else {
-                            return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
-                        };
-                    return Err(ClientError { code: rejection.code.clone(), machine_error: Some(Box::new(rejection)), request_id: None, ambiguous: false });
+                    let m::Control::Error { error: rejection } =
+                        serde_json::from_value(value.clone())
+                            .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?
+                    else {
+                        return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
+                    };
+                    return Err(ClientError {
+                        code: rejection.code.clone(),
+                        machine_error: Some(Box::new(rejection)),
+                        request_id: None,
+                        ambiguous: false,
+                    });
                 } else if value["type"].as_str() == Some("status") {
-                    let m::Control::Status { target, status } = serde_json::from_value(value.clone())
-                        .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))? else {
-                            return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
-                        };
-                    if target != self.descriptor.target { return Err(error("PAIRED_HOST_WRONG_MACHINE")); }
+                    let m::Control::Status { target, status } =
+                        serde_json::from_value(value.clone())
+                            .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?
+                    else {
+                        return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
+                    };
+                    if target != self.descriptor.target {
+                        return Err(error("PAIRED_HOST_WRONG_MACHINE"));
+                    }
                     match status {
-                        m::SessionStatus::Running => {},
+                        m::SessionStatus::Running => {}
                         m::SessionStatus::Exited => {
                             self.exited = true;
                             self.mark_disconnected();
@@ -651,8 +767,10 @@ impl Proxy {
                     // Required fields that do not decode are a wire-contract violation,
                     // not a message to drop: a silent skip would lose authoritative
                     // state while the stream still looks healthy.
-                    let msg = serde_json::from_value::<crate::remote::machine_agent_state::MachineAgentStateMessage>(value.clone())
-                        .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
+                    let msg = serde_json::from_value::<
+                        crate::remote::machine_agent_state::MachineAgentStateMessage,
+                    >(value.clone())
+                    .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
                     // Exact compare kept as a backstop: the shared target check above
                     // only runs when the frame carries `target`, so this frame must
                     // still prove it belongs to this descriptor before its state lands.

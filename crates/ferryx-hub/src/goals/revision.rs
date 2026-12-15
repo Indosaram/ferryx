@@ -9,8 +9,8 @@ use sqlx::SqlitePool;
 
 use super::contract::{contract_of, Contract, RequirementSpec};
 use super::types::GoalError;
-use crate::storage::WriteTx;
 use crate::storage::now_rfc3339;
+use crate::storage::WriteTx;
 
 /// Shortest trimmed quote a revision may cite.
 pub const QUOTE_MIN_CHARS: usize = 8;

@@ -323,7 +323,10 @@ mod tests {
         }
         assert_eq!(frames.frames[&1].chunks[&1], data[1]);
         assert_eq!(frames.frames[&1].recovered, 1);
-        assert_eq!(frames.frames[&1].parity.keys().copied().collect::<Vec<_>>(), [0]);
+        assert_eq!(
+            frames.frames[&1].parity.keys().copied().collect::<Vec<_>>(),
+            [0]
+        );
         // A mismatched stripe count is still rejected after stripe 1's
         // parity was dropped.
         let wrong = ferryx_rd_proto::build_parity(1, &data, 1).remove(0);

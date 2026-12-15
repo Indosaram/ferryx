@@ -402,7 +402,10 @@ mod tests {
         let query = read_query_string(&request, &bound).expect("the read query is writable");
         assert!(query.contains("hostId=ref-host"), "{query}");
         assert!(query.contains("ownerId=ref-owner"), "{query}");
-        assert!(query.contains("backendSessionId=owner-session-9"), "{query}");
+        assert!(
+            query.contains("backendSessionId=owner-session-9"),
+            "{query}"
+        );
         assert!(query.contains("epoch=7"), "{query}");
         assert!(query.contains("cursorStream=stream-a"), "{query}");
         assert!(query.contains("cursor=1712"), "{query}");

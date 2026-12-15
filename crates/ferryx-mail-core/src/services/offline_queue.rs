@@ -25,7 +25,15 @@ pub fn queue_mutation(
     mutation_type: &str,
     target_folder: Option<&str>,
 ) -> Result<(), AppError> {
-    queue_mutation_with_payload(conn, account_id, email_uid, folder_path, mutation_type, target_folder, None)
+    queue_mutation_with_payload(
+        conn,
+        account_id,
+        email_uid,
+        folder_path,
+        mutation_type,
+        target_folder,
+        None,
+    )
 }
 
 fn insert_mail_mutation(
@@ -113,7 +121,12 @@ pub fn queue_mutation_with_payload_returning(
 ///
 /// A dead-lettered intent is not pending: it will never be delivered, so it
 /// must not hide the server's view of that UID from sync forever.
-pub fn has_pending_mail_mutation(conn: &Connection, account: &str, folder: &str, uid: u32) -> Result<bool, AppError> {
+pub fn has_pending_mail_mutation(
+    conn: &Connection,
+    account: &str,
+    folder: &str,
+    uid: u32,
+) -> Result<bool, AppError> {
     Ok(conn.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM pending_mutations WHERE account_id=?1 AND folder_path=?2 AND email_uid=?3
@@ -125,7 +138,11 @@ pub fn has_pending_mail_mutation(conn: &Connection, account: &str, folder: &str,
 
 /// Whether an undelivered mail intent still names `folder` as its source or
 /// target. Sync must not delete such a folder's local copy (B8).
-pub fn has_live_mail_mutation_for_folder(conn: &Connection, account: &str, folder: &str) -> Result<bool, AppError> {
+pub fn has_live_mail_mutation_for_folder(
+    conn: &Connection,
+    account: &str,
+    folder: &str,
+) -> Result<bool, AppError> {
     Ok(conn.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM pending_mutations WHERE account_id=?1
@@ -168,7 +185,10 @@ impl PendingMutation {
 
     /// Whether the row was dead-lettered.
     pub fn is_dead_letter(&self) -> bool {
-        self.payload().get("dead_letter").and_then(|value| value.as_bool()).unwrap_or(false)
+        self.payload()
+            .get("dead_letter")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
     }
 
     /// Delivery attempts recorded so far.
@@ -189,7 +209,9 @@ pub fn list_deliverable_mail_mutations(
 ) -> Result<Vec<PendingMutation>, AppError> {
     Ok(list_pending_mutations(conn, account_id)?
         .into_iter()
-        .filter(|row| row.calendar_event_id.is_none() && !row.mutation_type.starts_with("calendar_"))
+        .filter(|row| {
+            row.calendar_event_id.is_none() && !row.mutation_type.starts_with("calendar_")
+        })
         .filter(|row| !row.is_dead_letter())
         .collect())
 }
@@ -204,7 +226,11 @@ pub fn record_mutation_failure(
     permanent: bool,
 ) -> Result<MutationFailure, AppError> {
     let payload: Option<Option<String>> = conn
-        .query_row("SELECT payload_json FROM pending_mutations WHERE id = ?1", params![id], |row| row.get(0))
+        .query_row(
+            "SELECT payload_json FROM pending_mutations WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
         .map(Some)
         .or_else(|err| match err {
             rusqlite::Error::QueryReturnedNoRows => Ok(None),
@@ -227,7 +253,10 @@ pub fn record_mutation_failure(
         .saturating_add(1);
     let dead = permanent || attempts >= MAX_MUTATION_ATTEMPTS;
     fields.insert("attempts".into(), attempts.into());
-    fields.insert("last_error".into(), error.chars().take(500).collect::<String>().into());
+    fields.insert(
+        "last_error".into(),
+        error.chars().take(500).collect::<String>().into(),
+    );
     if dead {
         fields.insert("dead_letter".into(), true.into());
         fields.insert("dead_at".into(), chrono::Utc::now().to_rfc3339().into());
@@ -236,7 +265,11 @@ pub fn record_mutation_failure(
         "UPDATE pending_mutations SET payload_json = ?1 WHERE id = ?2",
         params![serde_json::Value::Object(fields).to_string(), id],
     )?;
-    Ok(if dead { MutationFailure::DeadLettered } else { MutationFailure::Retained(attempts) })
+    Ok(if dead {
+        MutationFailure::DeadLettered
+    } else {
+        MutationFailure::Retained(attempts)
+    })
 }
 
 /// Removes dead letters older than [`DEAD_LETTER_RETENTION_DAYS`].
@@ -249,7 +282,11 @@ pub fn prune_dead_letters(conn: &Connection, account_id: &str) -> Result<usize, 
         if !row.is_dead_letter() {
             continue;
         }
-        let dead_at = row.payload().get("dead_at").and_then(|value| value.as_str()).map(str::to_string);
+        let dead_at = row
+            .payload()
+            .get("dead_at")
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
         if dead_at.as_deref().is_some_and(|at| at < cutoff.as_str()) {
             remove_mutation(conn, &row.id)?;
             removed += 1;
@@ -544,7 +581,9 @@ mod tests {
             !has_pending_mail_mutation(&conn, "acc1", "INBOX", 100).unwrap(),
             "a dead letter must not hide the UID from sync"
         );
-        assert!(list_deliverable_mail_mutations(&conn, "acc1").unwrap().is_empty());
+        assert!(list_deliverable_mail_mutations(&conn, "acc1")
+            .unwrap()
+            .is_empty());
         assert_eq!(count_pending_mutations(&conn).unwrap(), 0);
         let rows = list_pending_mutations(&conn, "acc1").unwrap();
         assert_eq!(rows.len(), 1, "dead letters are kept for inspection");

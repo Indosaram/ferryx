@@ -62,7 +62,8 @@ impl SyncState {
     }
 
     fn with_connection(conn: Connection) -> Result<Self, SyncError> {
-        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(SyncError::local)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(SyncError::local)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -87,7 +88,9 @@ impl SyncState {
 
     fn meta(&self, key: &str) -> Result<Option<String>, SyncError> {
         self.conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| row.get(0))
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
             .optional()
             .map_err(SyncError::local)
     }
@@ -103,7 +106,9 @@ impl SyncState {
     }
 
     fn delete_meta(&self, key: &str) -> Result<(), SyncError> {
-        self.conn.execute("DELETE FROM meta WHERE key = ?1", [key]).map_err(SyncError::local)?;
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", [key])
+            .map_err(SyncError::local)?;
         Ok(())
     }
 
@@ -126,14 +131,19 @@ impl SyncState {
     /// # Errors
     /// [`SyncError::Local`] on a database failure.
     pub fn last_error(&self) -> Result<Option<LastError>, SyncError> {
-        Ok(self.meta("last_error")?.and_then(|text| serde_json::from_str(&text).ok()))
+        Ok(self
+            .meta("last_error")?
+            .and_then(|text| serde_json::from_str(&text).ok()))
     }
 
     /// # Errors
     /// [`SyncError::Local`] on a database failure.
     pub fn set_last_error(&self, error: Option<&LastError>) -> Result<(), SyncError> {
         match error {
-            Some(error) => self.set_meta("last_error", &serde_json::to_string(error).map_err(SyncError::local)?),
+            Some(error) => self.set_meta(
+                "last_error",
+                &serde_json::to_string(error).map_err(SyncError::local)?,
+            ),
             None => self.delete_meta("last_error"),
         }
     }
@@ -153,7 +163,13 @@ impl SyncState {
 
     /// # Errors
     /// [`SyncError::Local`] on a database failure.
-    pub fn set_mirror(&self, collection: &str, id: &str, version: i64, hash: &str) -> Result<(), SyncError> {
+    pub fn set_mirror(
+        &self,
+        collection: &str,
+        id: &str,
+        version: i64,
+        hash: &str,
+    ) -> Result<(), SyncError> {
         self.conn
             .execute(
                 "INSERT INTO mirror (collection, id, version, hash) VALUES (?1, ?2, ?3, ?4)
@@ -204,7 +220,10 @@ impl SyncState {
     /// # Errors
     /// [`SyncError::Local`] on a database failure.
     pub fn setting(&self, key: &str) -> Result<Option<SettingRecord>, SyncError> {
-        Ok(self.settings()?.into_iter().find(|record| record.key == key))
+        Ok(self
+            .settings()?
+            .into_iter()
+            .find(|record| record.key == key))
     }
 
     /// # Errors
@@ -233,20 +252,41 @@ impl SyncState {
     ///
     /// # Errors
     /// [`SyncError::Local`] on a database failure.
-    pub fn publish_settings(&self, values: &Map<String, Value>, defaults: &Map<String, Value>, now: i64) -> Result<bool, SyncError> {
+    pub fn publish_settings(
+        &self,
+        values: &Map<String, Value>,
+        defaults: &Map<String, Value>,
+        now: i64,
+    ) -> Result<bool, SyncError> {
         let mut changed = false;
         for key in SYNCED_SETTING_KEYS {
-            let Some(value) = values.get(*key) else { continue };
-            if serde_json::to_vec(value).map(|bytes| bytes.len()).unwrap_or(usize::MAX) > MAX_SETTING_BYTES {
+            let Some(value) = values.get(*key) else {
+                continue;
+            };
+            if serde_json::to_vec(value)
+                .map(|bytes| bytes.len())
+                .unwrap_or(usize::MAX)
+                > MAX_SETTING_BYTES
+            {
                 continue;
             }
             let record = match self.setting(key)? {
                 Some(existing) if existing.value == *value => continue,
-                Some(_) => SettingRecord { key: (*key).to_string(), value: value.clone(), updated_at: now, device_id: String::new(), deleted: false },
+                Some(_) => SettingRecord {
+                    key: (*key).to_string(),
+                    value: value.clone(),
+                    updated_at: now,
+                    device_id: String::new(),
+                    deleted: false,
+                },
                 None => SettingRecord {
                     key: (*key).to_string(),
                     value: value.clone(),
-                    updated_at: if defaults.get(*key) == Some(value) { 0 } else { now },
+                    updated_at: if defaults.get(*key) == Some(value) {
+                        0
+                    } else {
+                        now
+                    },
                     device_id: String::new(),
                     deleted: false,
                 },
@@ -262,13 +302,19 @@ impl SyncState {
     /// # Errors
     /// [`SyncError::Local`] on a database failure.
     pub fn settings_object(&self) -> Result<Map<String, Value>, SyncError> {
-        Ok(self.settings()?.into_iter().map(|record| (record.key, record.value)).collect())
+        Ok(self
+            .settings()?
+            .into_iter()
+            .map(|record| (record.key, record.value))
+            .collect())
     }
 
     /// # Errors
     /// [`SyncError::Local`] on a database failure.
     pub fn own_tabs(&self) -> Result<Option<TabsRecord>, SyncError> {
-        Ok(self.meta("own_tabs")?.and_then(|text| serde_json::from_str(&text).ok()))
+        Ok(self
+            .meta("own_tabs")?
+            .and_then(|text| serde_json::from_str(&text).ok()))
     }
 
     /// Stores this device's tabs; returns whether they changed.
@@ -281,7 +327,10 @@ impl SyncState {
                 return Ok(false);
             }
         }
-        self.set_meta("own_tabs", &serde_json::to_string(record).map_err(SyncError::local)?)?;
+        self.set_meta(
+            "own_tabs",
+            &serde_json::to_string(record).map_err(SyncError::local)?,
+        )?;
         Ok(true)
     }
 
@@ -292,10 +341,13 @@ impl SyncState {
             .conn
             .prepare("SELECT record FROM remote_tabs ORDER BY device_id")
             .map_err(SyncError::local)?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0)).map_err(SyncError::local)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(SyncError::local)?;
         let mut out = Vec::new();
         for text in rows {
-            if let Ok(record) = serde_json::from_str::<TabsRecord>(&text.map_err(SyncError::local)?) {
+            if let Ok(record) = serde_json::from_str::<TabsRecord>(&text.map_err(SyncError::local)?)
+            {
                 out.push(record);
             }
         }
@@ -307,9 +359,15 @@ impl SyncState {
     /// # Errors
     /// [`SyncError::Local`] on a database failure.
     pub fn put_remote_tabs(&self, record: &TabsRecord) -> Result<bool, SyncError> {
-        let existing = self.remote_tabs()?.into_iter().find(|tabs| tabs.device_id == record.device_id);
+        let existing = self
+            .remote_tabs()?
+            .into_iter()
+            .find(|tabs| tabs.device_id == record.device_id);
         if existing.is_some_and(|existing| {
-            !newer((record.updated_at, &record.device_id), (existing.updated_at, &existing.device_id))
+            !newer(
+                (record.updated_at, &record.device_id),
+                (existing.updated_at, &existing.device_id),
+            )
         }) {
             return Ok(false);
         }
@@ -317,7 +375,10 @@ impl SyncState {
             .execute(
                 "INSERT INTO remote_tabs (device_id, record) VALUES (?1, ?2)
                  ON CONFLICT(device_id) DO UPDATE SET record = excluded.record",
-                params![record.device_id, serde_json::to_string(record).map_err(SyncError::local)?],
+                params![
+                    record.device_id,
+                    serde_json::to_string(record).map_err(SyncError::local)?
+                ],
             )
             .map_err(SyncError::local)?;
         Ok(true)

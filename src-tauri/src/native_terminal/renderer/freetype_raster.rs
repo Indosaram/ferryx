@@ -160,7 +160,10 @@ fn register_fixture_fonts(config: *mut c_void) {
     // SAFETY: `config` is the live handle FcInitLoadConfigAndFonts just returned, and
     // fontconfig copies the directory string before returning.
     let added = unsafe { FcConfigAppFontAddDir(config, dir.as_ptr() as *const u8) };
-    assert_ne!(added, 0, "fontconfig rejected the fixture font directory {dir:?}");
+    assert_ne!(
+        added, 0,
+        "fontconfig rejected the fixture font directory {dir:?}"
+    );
 }
 
 /// Splits a comma-separated font stack into family names, trimming whitespace and surrounding

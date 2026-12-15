@@ -22,7 +22,11 @@ fn ensure_winsock_initialized() -> anyhow::Result<()> {
     let result = INITIALIZATION.get_or_init(|| {
         let mut data = std::mem::MaybeUninit::<WSADATA>::zeroed();
         let status = unsafe { WSAStartup(0x0202, data.as_mut_ptr()) };
-        if status == 0 { Ok(()) } else { Err(status) }
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(status)
+        }
     });
     result
         .as_ref()
@@ -140,8 +144,11 @@ impl Drop for Inner {
         if !self.cancel.startup_query_pending() {
             return;
         }
-        if let Err(error) = std::io::Write::write_all(&mut self.input_handle, STARTUP_CURSOR_REPORT) {
-            log::debug!("startup cursor report before ClosePseudoConsole was not delivered: {error}");
+        if let Err(error) = std::io::Write::write_all(&mut self.input_handle, STARTUP_CURSOR_REPORT)
+        {
+            log::debug!(
+                "startup cursor report before ClosePseudoConsole was not delivered: {error}"
+            );
         }
     }
 }
@@ -612,29 +619,71 @@ impl std::io::Write for BlockingInput {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         loop {
             match self.0.write(bytes) {
-                Ok(0) if !bytes.is_empty() => std::thread::sleep(std::time::Duration::from_millis(1)),
+                Ok(0) if !bytes.is_empty() => {
+                    std::thread::sleep(std::time::Duration::from_millis(1))
+                }
                 result => return result,
             }
         }
     }
-    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn nonblocking_input_pipe() -> anyhow::Result<Pipe> {
     use std::os::windows::io::FromRawHandle;
-    use winapi::um::{fileapi::CreateFileW, namedpipeapi::CreateNamedPipeW, handleapi::INVALID_HANDLE_VALUE};
-    use winapi::um::winbase::{PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE, PIPE_READMODE_BYTE, PIPE_NOWAIT};
-    use winapi::um::winnt::GENERIC_READ;
     use winapi::um::fileapi::OPEN_EXISTING;
+    use winapi::um::winbase::{
+        PIPE_ACCESS_OUTBOUND, PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+    };
+    use winapi::um::winnt::GENERIC_READ;
+    use winapi::um::{
+        fileapi::CreateFileW, handleapi::INVALID_HANDLE_VALUE, namedpipeapi::CreateNamedPipeW,
+    };
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let name: Vec<u16> = format!("\\\\.\\pipe\\ferryx-pty-{}-{}", std::process::id(), NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)).encode_utf16().chain(Some(0)).collect();
-    let write = unsafe { CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_OUTBOUND | 0x00080000,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT, 1, 4096, 4096, 0, std::ptr::null_mut()) };
-    if write == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error().into()); }
+    let name: Vec<u16> = format!(
+        "\\\\.\\pipe\\ferryx-pty-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
+    let write = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_OUTBOUND | 0x00080000,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT,
+            1,
+            4096,
+            4096,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if write == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error().into());
+    }
     let write = unsafe { FileDescriptor::from_raw_handle(write.cast()) };
-    let read = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ, 0, std::ptr::null_mut(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
-    if read == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error().into()); }
-    Ok(Pipe { read: unsafe { FileDescriptor::from_raw_handle(read.cast()) }, write })
+    let read = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ,
+            0,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if read == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(Pipe {
+        read: unsafe { FileDescriptor::from_raw_handle(read.cast()) },
+        write,
+    })
 }
 
 /// Buffer sizes for the output pipe. The inbound side (console to us) is the one that carries pane
@@ -722,9 +771,7 @@ mod tests {
         .expect("a reader");
 
         // `Pipe` is the two ENDS of a pipe, so the write goes through its `write` field.
-        pipe.write
-            .write_all(b"tail")
-            .expect("write into the pipe");
+        pipe.write.write_all(b"tail").expect("write into the pipe");
         cancel.request();
 
         let mut buf = [0u8; 16];
@@ -904,7 +951,9 @@ mod tests {
             .write_all(b"inline")
             .expect("write into the pipe");
         let mut buf = [0u8; 16];
-        let read = reader.read(&mut buf).expect("a buffered read completes inline");
+        let read = reader
+            .read(&mut buf)
+            .expect("a buffered read completes inline");
         assert_eq!(&buf[..read], b"inline");
         assert_eq!(
             cancel.outstanding_read_count(),

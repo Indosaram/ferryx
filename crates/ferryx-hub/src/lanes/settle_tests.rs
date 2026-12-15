@@ -103,9 +103,14 @@ async fn a_claim_closes_only_after_the_window_and_live_checks() {
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
 
-    let claim = claim_done(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), case.claim("marker exists", Some("yes")), at(T0))
-        .await
-        .unwrap();
+    let claim = claim_done(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        case.claim("marker exists", Some("yes")),
+        at(T0),
+    )
+    .await
+    .unwrap();
     assert_eq!(claim.close_at, at("2026-11-27T10:05:00Z"));
     assert!(claim.announced);
     assert_eq!(
@@ -114,9 +119,14 @@ async fn a_claim_closes_only_after_the_window_and_live_checks() {
     );
 
     // Before the window the claim is pending: nothing is closed and nothing is refused.
-    let pending = settle_claim(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), case.target(), at("2026-11-27T10:04:59Z"))
-        .await
-        .unwrap();
+    let pending = settle_claim(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        case.target(),
+        at("2026-11-27T10:04:59Z"),
+    )
+    .await
+    .unwrap();
     assert!(matches!(pending, Settlement::Pending { .. }), "{pending:?}");
     assert_eq!(
         status_of(&pool, "lane-a").await.unwrap(),
@@ -124,9 +134,14 @@ async fn a_claim_closes_only_after_the_window_and_live_checks() {
     );
 
     // At the deadline the live checks pass and the lane settles.
-    let settled = settle_claim(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), case.target(), at("2026-11-27T10:05:00Z"))
-        .await
-        .unwrap();
+    let settled = settle_claim(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        case.target(),
+        at("2026-11-27T10:05:00Z"),
+    )
+    .await
+    .unwrap();
     assert!(settled.passed(), "{settled:?}");
     assert_eq!(
         status_of(&pool, "lane-a").await.unwrap(),
@@ -139,15 +154,27 @@ async fn unsent_commits_turn_a_claim_into_an_objection() {
     let pool = crate::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
-    claim_done(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), case.claim("marker exists", None), at(T0))
-        .await
-        .unwrap();
+    claim_done(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        case.claim("marker exists", None),
+        at(T0),
+    )
+    .await
+    .unwrap();
     // A commit the lane never pushed, made after the claim.
     std::fs::write(repo.0.join("later.txt"), "work").unwrap();
     git(&repo.0, &["add", "later.txt"]);
     git(&repo.0, &["commit", "-q", "-m", "unpushed"]);
 
-    let settled = settle_claim(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), case.target(), at(AFTER)).await.unwrap();
+    let settled = settle_claim(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        case.target(),
+        at(AFTER),
+    )
+    .await
+    .unwrap();
     let Settlement::Objected { reasons } = &settled else {
         panic!("expected an objection, got {settled:?}");
     };
@@ -167,16 +194,30 @@ async fn a_failing_check_at_settle_rejects_the_claim_with_reasons() {
     let pool = crate::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file absent-marker").await;
-    claim_done(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), case.claim("absent-marker exists", Some("yes")), at(T0))
-        .await
-        .unwrap();
+    claim_done(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        case.claim("absent-marker exists", Some("yes")),
+        at(T0),
+    )
+    .await
+    .unwrap();
 
-    let settled = settle_claim(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), case.target(), at(AFTER)).await.unwrap();
+    let settled = settle_claim(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        case.target(),
+        at(AFTER),
+    )
+    .await
+    .unwrap();
     let Settlement::Objected { reasons } = &settled else {
         panic!("expected an objection, got {settled:?}");
     };
     assert!(
-        reasons.iter().any(|reason| reason.contains("absent-marker")),
+        reasons
+            .iter()
+            .any(|reason| reason.contains("absent-marker")),
         "the objection names the failing check: {reasons:?}"
     );
     assert_eq!(
@@ -190,15 +231,23 @@ async fn a_lead_objection_in_the_window_returns_not_done() {
     let pool = crate::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
-    claim_done(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), case.claim("marker exists", None), at(T0))
-        .await
-        .unwrap();
+    claim_done(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        case.claim("marker exists", None),
+        at(T0),
+    )
+    .await
+    .unwrap();
 
-    assert!(
-        object_claim(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "lane-a", &["the diff is not what I asked".to_owned()])
-            .await
-            .unwrap()
-    );
+    assert!(object_claim(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        "lane-a",
+        &["the diff is not what I asked".to_owned()]
+    )
+    .await
+    .unwrap());
     assert_eq!(
         status_of(&pool, "lane-a").await.unwrap(),
         Some(LaneStatus::NotDone)
@@ -212,7 +261,14 @@ async fn a_lead_objection_in_the_window_returns_not_done() {
     assert!(told.contains("the diff is not what I asked"), "{told}");
 
     // The window is gone: settling now does not verify the lane.
-    let after = settle_claim(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), case.target(), at(AFTER)).await.unwrap();
+    let after = settle_claim(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        case.target(),
+        at(AFTER),
+    )
+    .await
+    .unwrap();
     assert!(!after.passed(), "{after:?}");
     assert_eq!(
         status_of(&pool, "lane-a").await.unwrap(),
@@ -225,9 +281,14 @@ async fn a_crash_after_close_intent_resumes_the_same_close() {
     let pool = crate::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
-    claim_done(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), case.claim("marker exists", None), at(T0))
-        .await
-        .unwrap();
+    claim_done(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        case.claim("marker exists", None),
+        at(T0),
+    )
+    .await
+    .unwrap();
     // The close was decided and recorded, then the process died before the status write.
     record_close_intent(&pool, "lane-a", "done claim", at("2026-11-27T10:05:00Z"))
         .await
@@ -240,17 +301,16 @@ async fn a_crash_after_close_intent_resumes_the_same_close() {
     // A later pass resumes it; a check that would now fail cannot change the outcome, because
     // the intent is recorded and the checks are not run again.
     std::fs::write(repo.0.join("marker"), "changed").unwrap();
-    let resumed = settle_claim(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), case.target(), at("2026-11-27T11:00:00Z"))
-        .await
-        .unwrap();
+    let resumed = settle_claim(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        case.target(),
+        at("2026-11-27T11:00:00Z"),
+    )
+    .await
+    .unwrap();
     assert!(
-        matches!(
-            resumed,
-            Settlement::Settled {
-                resumed: true,
-                ..
-            }
-        ),
+        matches!(resumed, Settlement::Settled { resumed: true, .. }),
         "{resumed:?}"
     );
     assert_eq!(
@@ -264,11 +324,17 @@ async fn a_settled_claim_is_announced_once_and_records_its_deadline() {
     let pool = crate::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
-    claim_done(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), case.claim("marker exists", None), at(T0))
-        .await
-        .unwrap();
+    claim_done(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        case.claim("marker exists", None),
+        at(T0),
+    )
+    .await
+    .unwrap();
     let again = claim_done(
-        &pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
         case.claim("marker exists", None),
         at("2026-11-27T10:01:00Z"),
     )
@@ -276,12 +342,13 @@ async fn a_settled_claim_is_announced_once_and_records_its_deadline() {
     .unwrap();
     assert!(!again.announced, "the lead hears a claim once");
     assert_eq!(again.close_at, at("2026-11-27T10:05:00Z"));
-    let notices: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE lane_key = 'lane-a' AND kind = ?")
-            .bind(CLAIM_EVENT)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let notices: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM lane_events WHERE lane_key = 'lane-a' AND kind = ?",
+    )
+    .bind(CLAIM_EVENT)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(notices, 1);
     // The deadline is durable on the row, which is what the lane's wake reads.
     let stored: Option<String> =
@@ -315,16 +382,30 @@ async fn an_undelivered_message_objection_names_the_message() {
     .execute(&pool)
     .await
     .unwrap();
-    claim_done(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), case.claim("marker exists", None), at(T0))
-        .await
-        .unwrap();
+    claim_done(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        case.claim("marker exists", None),
+        at(T0),
+    )
+    .await
+    .unwrap();
 
-    let settled = settle_claim(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), case.target(), at(AFTER)).await.unwrap();
+    let settled = settle_claim(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        case.target(),
+        at(AFTER),
+    )
+    .await
+    .unwrap();
     let Settlement::Objected { reasons } = &settled else {
         panic!("expected an objection, got {settled:?}");
     };
     assert!(
-        reasons.iter().any(|reason| reason.contains("worker_report")),
+        reasons
+            .iter()
+            .any(|reason| reason.contains("worker_report")),
         "the objection names the undelivered message: {reasons:?}"
     );
 }

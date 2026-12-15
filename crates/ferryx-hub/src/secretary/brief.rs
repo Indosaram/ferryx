@@ -111,7 +111,9 @@ pub async fn gather(
     if let Some(calendar) = calendar {
         let window = calendar_window(kind, now, tz);
         // An unreadable registry counts as connected, so its failure reaches the brief.
-        let connected = calendar.connections().map_or(true, |connections| !connections.is_empty());
+        let connected = calendar
+            .connections()
+            .map_or(true, |connections| !connections.is_empty());
         if connected {
             let read = calendar.events_in(&window).await;
             facts.events = read
@@ -176,10 +178,21 @@ pub async fn gather(
     for (missing, draft) in questions {
         let title = serde_json::from_str::<serde_json::Value>(&draft)
             .ok()
-            .and_then(|draft| draft.get("title").and_then(|title| title.as_str().map(str::to_owned)))
+            .and_then(|draft| {
+                draft
+                    .get("title")
+                    .and_then(|title| title.as_str().map(str::to_owned))
+            })
             .unwrap_or_default();
         facts.questions.push(crate::locale::text(
-            &format!("{title}: 어느 {} 에서 할지 골라 주세요", if missing == "host" { "호스트" } else { "프로젝트" }),
+            &format!(
+                "{title}: 어느 {} 에서 할지 골라 주세요",
+                if missing == "host" {
+                    "호스트"
+                } else {
+                    "프로젝트"
+                }
+            ),
             &format!("{title}: pick the {missing}"),
         ));
     }
@@ -192,7 +205,11 @@ pub async fn gather(
     for (id, payload, enabled, failures) in cron {
         let name = serde_json::from_str::<serde_json::Value>(&payload)
             .ok()
-            .and_then(|payload| payload.get("name").and_then(|name| name.as_str().map(str::to_owned)))
+            .and_then(|payload| {
+                payload
+                    .get("name")
+                    .and_then(|name| name.as_str().map(str::to_owned))
+            })
             .unwrap_or(id);
         facts.cron.push(if enabled == 0 {
             crate::locale::text(&format!("{name}: 꺼짐"), &format!("{name}: paused"))
@@ -290,7 +307,10 @@ fn section(out: &mut Vec<String>, heading: &str, lines: &[String]) {
 fn away_span(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let minutes = (now - since).num_minutes().max(0);
     let (hours, minutes) = (minutes / 60, minutes % 60);
-    crate::locale::text(&format!("{hours}시간 {minutes}분"), &format!("{hours}h {minutes}m"))
+    crate::locale::text(
+        &format!("{hours}시간 {minutes}분"),
+        &format!("{hours}h {minutes}m"),
+    )
 }
 
 /// The brief text. Deterministic: the same facts always read the same.
@@ -330,11 +350,31 @@ pub fn render(kind: BriefKind, facts: &BriefFacts, now: DateTime<Utc>, tz: Tz) -
             }
         }
     }
-    section(&mut out, &crate::locale::text("기다리는 답변", "Waiting on you"), &facts.questions);
-    section(&mut out, &crate::locale::text("진행 중인 목표", "Open goals"), &facts.goals);
-    section(&mut out, &crate::locale::text("크론 문제", "Cron problems"), &facts.cron);
-    section(&mut out, &crate::locale::text("중요 메일", "Important mail"), &facts.mail);
-    section(&mut out, &crate::locale::text("확인할 PR", "PRs for you"), &facts.prs);
+    section(
+        &mut out,
+        &crate::locale::text("기다리는 답변", "Waiting on you"),
+        &facts.questions,
+    );
+    section(
+        &mut out,
+        &crate::locale::text("진행 중인 목표", "Open goals"),
+        &facts.goals,
+    );
+    section(
+        &mut out,
+        &crate::locale::text("크론 문제", "Cron problems"),
+        &facts.cron,
+    );
+    section(
+        &mut out,
+        &crate::locale::text("중요 메일", "Important mail"),
+        &facts.mail,
+    );
+    section(
+        &mut out,
+        &crate::locale::text("확인할 PR", "PRs for you"),
+        &facts.prs,
+    );
     out.join("\n")
 }
 
@@ -361,9 +401,19 @@ mod tests {
     fn the_morning_window_is_the_owner_local_day() {
         let window = calendar_window(BriefKind::Morning, now(), chrono_tz::Asia::Seoul);
         // 08:30 KST on 12/10: the day runs 12/09 15:00Z to 12/10 15:00Z.
-        assert_eq!(window.start, crate::secretary::tools::unstamp("2026-12-09T15:00:00Z").unwrap());
-        assert_eq!(window.end, crate::secretary::tools::unstamp("2026-12-10T15:00:00Z").unwrap());
-        let away = calendar_window(BriefKind::Away { since: now() }, now(), chrono_tz::Asia::Seoul);
+        assert_eq!(
+            window.start,
+            crate::secretary::tools::unstamp("2026-12-09T15:00:00Z").unwrap()
+        );
+        assert_eq!(
+            window.end,
+            crate::secretary::tools::unstamp("2026-12-10T15:00:00Z").unwrap()
+        );
+        let away = calendar_window(
+            BriefKind::Away { since: now() },
+            now(),
+            chrono_tz::Asia::Seoul,
+        );
         assert_eq!(away.start, now());
     }
 
@@ -379,26 +429,51 @@ mod tests {
             prs: vec![],
         };
         let text = render(BriefKind::Morning, &facts, now(), chrono_tz::Asia::Seoul);
-        assert_eq!(text, render(BriefKind::Morning, &facts, now(), chrono_tz::Asia::Seoul));
+        assert_eq!(
+            text,
+            render(BriefKind::Morning, &facts, now(), chrono_tz::Asia::Seoul)
+        );
         assert!(text.starts_with("아침 브리핑 — 12/10"), "{text}");
-        assert!(text.contains("오늘 일정 (1)\n- 09:00–09:30 Standup"), "{text}");
+        assert!(
+            text.contains("오늘 일정 (1)\n- 09:00–09:30 Standup"),
+            "{text}"
+        );
         assert!(text.contains("진행 중인 목표 (1)"), "{text}");
         assert!(text.contains("중요 메일 (1)"), "{text}");
         assert!(!text.contains("크론 문제"), "{text}");
         assert!(!text.contains("확인할 PR"), "{text}");
-        let none = render(BriefKind::Morning, &BriefFacts::default(), now(), chrono_tz::Asia::Seoul);
+        let none = render(
+            BriefKind::Morning,
+            &BriefFacts::default(),
+            now(),
+            chrono_tz::Asia::Seoul,
+        );
         assert!(none.contains("연결된 캘린더 없음"), "{none}");
         let english = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
-            render(BriefKind::Away { since: now() - TimeDelta::minutes(200) }, &facts, now(), chrono_tz::Asia::Seoul)
+            render(
+                BriefKind::Away {
+                    since: now() - TimeDelta::minutes(200),
+                },
+                &facts,
+                now(),
+                chrono_tz::Asia::Seoul,
+            )
         });
-        assert!(english.starts_with("While you were away (3h 20m)"), "{english}");
+        assert!(
+            english.starts_with("While you were away (3h 20m)"),
+            "{english}"
+        );
     }
 
     #[tokio::test]
     async fn gathering_reads_goals_questions_cron_mail_and_prs() {
         let pool = crate::storage::memory().await.unwrap();
         let probe = FakeProbe::default();
-        probe.reviews.lock().unwrap().push("Bump deps (acme/app#9)".into());
+        probe
+            .reviews
+            .lock()
+            .unwrap()
+            .push("Bump deps (acme/app#9)".into());
         sqlx::query(
             "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, consecutive_failures)
              VALUES('backup', '0 3 * * *', '{\"name\":\"nightly backup\"}', 1, 3),
@@ -423,9 +498,16 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let facts = gather(&pool, BriefKind::Morning, now(), chrono_tz::Asia::Seoul, None, &probe)
-            .await
-            .unwrap();
+        let facts = gather(
+            &pool,
+            BriefKind::Morning,
+            now(),
+            chrono_tz::Asia::Seoul,
+            None,
+            &probe,
+        )
+        .await
+        .unwrap();
         assert_eq!(facts.calendar_problems, None);
         assert_eq!(facts.cron.len(), 1);
         assert!(facts.cron[0].contains("nightly backup"), "{:?}", facts.cron);
@@ -445,9 +527,14 @@ mod tests {
             }
         }
         let phrase = |answer: std::result::Result<String, String>| async move {
-            ModelPhraser(std::sync::Arc::new(Model(answer))).phrase("Today: nothing").await
+            ModelPhraser(std::sync::Arc::new(Model(answer)))
+                .phrase("Today: nothing")
+                .await
         };
-        assert_eq!(phrase(Ok(" A quiet day. ".into())).await.as_deref(), Some("A quiet day."));
+        assert_eq!(
+            phrase(Ok(" A quiet day. ".into())).await.as_deref(),
+            Some("A quiet day.")
+        );
         assert_eq!(phrase(Ok("  ".into())).await, None);
         assert_eq!(phrase(Err("model down".into())).await, None);
         assert_eq!(phrase(Ok("x".repeat(100))).await, None);
@@ -460,9 +547,16 @@ mod tests {
         let registry = crate::secretary::tests_support::ics_registry(
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:standup\r\nSUMMARY:Standup\r\nDTSTART:20261210T000000Z\r\nDTEND:20261210T003000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:tomorrow\r\nSUMMARY:Tomorrow\r\nDTSTART:20261211T000000Z\r\nDTEND:20261211T003000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
-        let facts = gather(&pool, BriefKind::Morning, now(), chrono_tz::Asia::Seoul, Some(&registry.0), &probe)
-            .await
-            .unwrap();
+        let facts = gather(
+            &pool,
+            BriefKind::Morning,
+            now(),
+            chrono_tz::Asia::Seoul,
+            Some(&registry.0),
+            &probe,
+        )
+        .await
+        .unwrap();
         assert_eq!(facts.events, vec!["09:00–09:30 Standup".to_owned()]);
         assert_eq!(facts.calendar_problems, Some(vec![]));
     }

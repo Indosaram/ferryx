@@ -20,7 +20,10 @@ const EXACT_NAMES: &[(&str, &str)] = &[
 /// Short-name prefix -> header prefix; first match wins, so longer prefixes come first.
 const PREFIXES: &[(&str, &str)] = &[
     ("COMPRESSION_MODE_", "GHOSTTY_TERMINAL_COMPRESSION_MODE_"),
-    ("COMPRESSION_RESULT_", "GHOSTTY_TERMINAL_COMPRESSION_RESULT_"),
+    (
+        "COMPRESSION_RESULT_",
+        "GHOSTTY_TERMINAL_COMPRESSION_RESULT_",
+    ),
     ("CLIPBOARD_WRITE_", "GHOSTTY_CLIPBOARD_WRITE_RESULT_"),
     ("CLIPBOARD_", "GHOSTTY_CLIPBOARD_LOCATION_"),
     ("OPT_", "GHOSTTY_TERMINAL_OPT_"),
@@ -49,7 +52,9 @@ fn sys_constants_match_headers() {
     let mut problems = Vec::new();
     for (name, raw) in &consts {
         let Some(h_name) = header_name(name) else {
-            problems.push(format!("{name}: no header mapping; extend EXACT_NAMES or PREFIXES"));
+            problems.push(format!(
+                "{name}: no header mapping; extend EXACT_NAMES or PREFIXES"
+            ));
             continue;
         };
         let Some(value) = parse_int(raw) else {
@@ -57,8 +62,12 @@ fn sys_constants_match_headers() {
             continue;
         };
         match header.get(&h_name) {
-            None => problems.push(format!("{name} maps to {h_name}, which the v1.4 headers do not declare")),
-            Some(&h) if h != value => problems.push(format!("{name} = {value} but header {h_name} = {h}")),
+            None => problems.push(format!(
+                "{name} maps to {h_name}, which the v1.4 headers do not declare"
+            )),
+            Some(&h) if h != value => {
+                problems.push(format!("{name} = {value} but header {h_name} = {h}"))
+            }
             Some(_) => {}
         }
     }
@@ -68,5 +77,9 @@ fn sys_constants_match_headers() {
         file.display(),
         problems.join("\n")
     );
-    assert!(consts.len() >= 40, "guard saw only {} constants; parser regression?", consts.len());
+    assert!(
+        consts.len() >= 40,
+        "guard saw only {} constants; parser regression?",
+        consts.len()
+    );
 }

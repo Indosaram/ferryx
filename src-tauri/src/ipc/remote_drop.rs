@@ -159,10 +159,7 @@ fn prevalidate_dropped_paths(paths: &[String]) -> Result<(Vec<ValidatedFile>, u6
             ));
         }
 
-        let raw_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file");
+        let raw_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
         let file_name = crate::clipboard_image::sanitize_drop_file_name(raw_name);
 
         validated.push(ValidatedFile {
@@ -192,7 +189,8 @@ pub async fn cmd_remote_upload_dropped_files<R: Runtime>(
     crate::clipboard_image::validate_upload_id(&upload_id)?;
 
     let paths_clone = paths.clone();
-    let (validated, aggregate_total) = run_blocking(move || prevalidate_dropped_paths(&paths_clone)).await?;
+    let (validated, aggregate_total) =
+        run_blocking(move || prevalidate_dropped_paths(&paths_clone)).await?;
 
     let (cancel_token, _guard) = register_upload_token(&upload_id);
 
@@ -229,7 +227,14 @@ async fn upload_all_files<R: Runtime>(
     daemon: State<'_, Arc<DaemonClient>>,
     params: UploadFilesParams,
 ) -> Result<RemoteDropUploadResult, IpcError> {
-    let UploadFilesParams { workspace_id, upload_id, files, aggregate_total, progress, cancel_token } = params;
+    let UploadFilesParams {
+        workspace_id,
+        upload_id,
+        files,
+        aggregate_total,
+        progress,
+        cancel_token,
+    } = params;
     let total_files = files.len();
     let mut uploaded_files = Vec::with_capacity(total_files);
     let mut aggregate_sent = 0u64;
@@ -411,8 +416,12 @@ mod tests {
         assert!(is_windows_style_path(
             "C:\\Users\\dev\\AppData\\Local\\Temp\\ferryx-paste\\u1\\a.txt"
         ));
-        assert!(is_windows_style_path("C:/Users/dev/Temp/ferryx-paste/u1/a.txt"));
-        assert!(is_windows_style_path("\\\\server\\share\\ferryx-paste\\u1\\a.txt"));
+        assert!(is_windows_style_path(
+            "C:/Users/dev/Temp/ferryx-paste/u1/a.txt"
+        ));
+        assert!(is_windows_style_path(
+            "\\\\server\\share\\ferryx-paste\\u1\\a.txt"
+        ));
         assert!(!is_windows_style_path("/tmp/ferryx-paste/u1/a.txt"));
         assert!(!is_windows_style_path("relative/ferryx-paste/a.txt"));
     }
@@ -421,7 +430,9 @@ mod tests {
     fn prevalidation_rejects_empty_files_before_any_upload() {
         let dir = temp_dir_with_files(&[("empty.bin", 0)]);
         let path = dir.path().join("empty.bin").to_string_lossy().into_owned();
-        let err = prevalidate_dropped_paths(&[path]).err().expect("empty files must be refused");
+        let err = prevalidate_dropped_paths(&[path])
+            .err()
+            .expect("empty files must be refused");
         assert_eq!(err.code, IpcErrorCode::InvalidArgument);
     }
 
@@ -471,7 +482,10 @@ mod tests {
             .expect("directories must be refused");
         assert_eq!(err.code, IpcErrorCode::Unsupported);
         assert_eq!(
-            err.details.as_ref().and_then(|d| d.get("reason")).and_then(|v| v.as_str()),
+            err.details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(|v| v.as_str()),
             Some("directoryNotSupported")
         );
     }
@@ -497,7 +511,6 @@ mod tests {
             crate::clipboard_image::sanitize_drop_file_name("report final (1).pdf"),
             "report final (1).pdf"
         );
-        assert!(!crate::clipboard_image::sanitize_drop_file_name("../../etc/passwd")
-            .contains('/'));
+        assert!(!crate::clipboard_image::sanitize_drop_file_name("../../etc/passwd").contains('/'));
     }
 }
