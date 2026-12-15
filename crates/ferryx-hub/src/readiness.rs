@@ -959,7 +959,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(baseline, "1", "a self-check never replaces a positive baseline with 0");
+        assert_eq!(baseline, "1", "a positive baseline is never replaced by 0");
     }
 
     #[tokio::test]
