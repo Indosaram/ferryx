@@ -440,7 +440,9 @@ struct ControlChannel {
 
 impl ControlChannel {
     fn supports(&self, capability: &str) -> bool {
-        self.capabilities.iter().any(|offered| offered == capability)
+        self.capabilities
+            .iter()
+            .any(|offered| offered == capability)
     }
 }
 
@@ -2867,8 +2869,9 @@ async fn browser_socket(
     };
     let splice =
         ws_splice_enabled() && state.machine_supports(&machine, DAEMON_WS_BRIDGE_CAPABILITY);
-    let (data, guard, _, ws_bridge) =
-        state.open_session_channel_with(&machine, None, splice).await?;
+    let (data, guard, _, ws_bridge) = state
+        .open_session_channel_with(&machine, None, splice)
+        .await?;
     tracing::debug!(ws_bridge, "relay browser bridge opened");
     let session_id = guard.session_id.clone();
     let mut suspension = state.session_suspension_receiver(&session_id);
@@ -2940,7 +2943,8 @@ async fn splice_browser_socket(
         authorization: format!("Bearer {device_token}"),
     };
     let answer = timeout(TRANSFER_TIMEOUT, async {
-        data.send(Message::Text(serde_json::to_string(&open)?.into())).await?;
+        data.send(Message::Text(serde_json::to_string(&open)?.into()))
+            .await?;
         loop {
             match data.recv().await {
                 Some(Ok(Message::Text(text))) => {
@@ -12476,9 +12480,14 @@ mod tests {
     /// `capabilities` (nothing when `None`). Registered once it returns.
     async fn bridge_control(base: &str, capabilities: Option<&str>) -> TestSocket {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let mut request = format!("{base}/tunnel/control").into_client_request().unwrap();
+        let mut request = format!("{base}/tunnel/control")
+            .into_client_request()
+            .unwrap();
         let headers = request.headers_mut();
-        headers.insert("authorization", "Bearer test-machine-token".parse().unwrap());
+        headers.insert(
+            "authorization",
+            "Bearer test-machine-token".parse().unwrap(),
+        );
         headers.insert("x-ferryx-machine-id", "browser-machine".parse().unwrap());
         if let Some(capabilities) = capabilities {
             headers.insert(DAEMON_CAPABILITIES_HEADER, capabilities.parse().unwrap());
@@ -12594,9 +12603,12 @@ mod tests {
             reason: "bye".into(),
         };
         data.send(TMessage::Close(Some(close))).await.unwrap();
-        timeout(Duration::from_secs(5), assert_close(&mut browser, 4001, "bye"))
-            .await
-            .unwrap();
+        timeout(
+            Duration::from_secs(5),
+            assert_close(&mut browser, 4001, "bye"),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             state.inner.duplex_bridges.load(Ordering::Relaxed),
             0,
@@ -12688,9 +12700,12 @@ mod tests {
             .map(|entry| Arc::clone(&entry.suspension))
             .expect("a live splice keeps its session registered");
         signal.send_replace(Some(SUSPENSION_REASON.to_string()));
-        timeout(Duration::from_secs(5), assert_close(&mut browser, 1008, SUSPENSION_REASON))
-            .await
-            .unwrap();
+        timeout(
+            Duration::from_secs(5),
+            assert_close(&mut browser, 1008, SUSPENSION_REASON),
+        )
+        .await
+        .unwrap();
         server.abort();
     }
 
@@ -12707,8 +12722,12 @@ mod tests {
             state.session_data_max_message(&session_id),
             WS_BRIDGE_DATA_MAX_MESSAGE
         );
-        let frame: Vec<u8> = (0..WS_BRIDGE_DATA_MAX_MESSAGE).map(|i| (i % 251) as u8).collect();
-        data.send(TMessage::Binary(frame.clone().into())).await.unwrap();
+        let frame: Vec<u8> = (0..WS_BRIDGE_DATA_MAX_MESSAGE)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        data.send(TMessage::Binary(frame.clone().into()))
+            .await
+            .unwrap();
         assert_eq!(
             next_bridge_message(&mut browser).await,
             TMessage::Binary(frame.into())
@@ -12727,7 +12746,9 @@ mod tests {
             open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
         // One snapshot message carrying the whole 512 KiB history ring.
         let snapshot: Vec<u8> = (0..512 * 1024).map(|i| (i % 253) as u8).collect();
-        data.send(TMessage::Binary(snapshot.clone().into())).await.unwrap();
+        data.send(TMessage::Binary(snapshot.clone().into()))
+            .await
+            .unwrap();
         assert_eq!(
             next_bridge_message(&mut browser).await,
             TMessage::Binary(snapshot.into())
@@ -12761,7 +12782,9 @@ mod tests {
             TMessage::Text("ping".into())
         );
         let largest = vec![7u8; MAX_MESSAGE_SIZE];
-        data.send(TMessage::Binary(largest.clone().into())).await.unwrap();
+        data.send(TMessage::Binary(largest.clone().into()))
+            .await
+            .unwrap();
         assert_eq!(
             next_bridge_message(&mut client).await,
             TMessage::Binary(largest.into())
@@ -12769,7 +12792,9 @@ mod tests {
         let _ = data
             .send(TMessage::Binary(vec![8u8; MAX_MESSAGE_SIZE + 1].into()))
             .await;
-        let after = timeout(Duration::from_secs(5), client.next()).await.unwrap();
+        let after = timeout(Duration::from_secs(5), client.next())
+            .await
+            .unwrap();
         assert!(
             !matches!(after, Some(Ok(TMessage::Binary(_)))),
             "a message over 64 KiB must not cross a non-bridge splice: {after:?}"
