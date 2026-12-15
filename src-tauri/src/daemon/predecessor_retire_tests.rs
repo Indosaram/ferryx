@@ -638,7 +638,7 @@ fn dead_generation_socket() -> (tempfile::TempDir, PathBuf) {
     let dir = private_dir();
     let stand_in = StandIn::spawn();
     let socket = dir.path().join(format!("legacy-{}-1.sock", stand_in.pid));
-    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    crate::test_support::stale_unix_socket(&socket);
     stand_in.exit();
     (dir, socket)
 }
