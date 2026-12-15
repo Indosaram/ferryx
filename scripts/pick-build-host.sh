@@ -102,6 +102,9 @@ if (Test-Path $rd) {
     }
   }
 }
+
+# `-Command -` reads stdin line by line and runs a multi-line block only once a blank
+# line ends it; without the blank line above, nothing after the block ever runs.
 if (-not $r) { $r='-' }
 Write-Output "$c $l $m $d $b $r"
 PWSH
