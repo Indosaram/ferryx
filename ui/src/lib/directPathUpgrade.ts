@@ -810,28 +810,33 @@ export function createDirectUpgradeController(options: DirectUpgradeOptions): Di
     for (const listener of listeners) listener(stats);
   };
 
-  const scheduleRetry = () => {
-    if (disposed) return;
+  // Every begin(), refresh(off) and dispose() starts a new generation. A result from an older
+  // generation is closed on arrival and never installed, so at most one link is ever live.
+  let generation = 0;
+  const current = (gen: number) => !disposed && gen === generation;
+
+  const scheduleRetry = (gen: number, retry: (gen: number) => Promise<void>) => {
+    if (!current(gen)) return;
     const delay = retryDelayMs;
     retryDelayMs = Math.min(retryDelayMs * 2, DIRECT_RETRY_MAX_MS);
     publish({ nextRetryAtMs: now() + delay });
     retryTimer = setTimeout(() => {
       retryTimer = null;
-      void attempt();
+      void retry(gen);
     }, delay);
   };
 
-  const fail = (reason: string) => {
+  const fail = (gen: number, reason: string) => {
     publish({
       route: "relay",
       reason,
       failures: { ...stats.failures, [reason]: (stats.failures[reason] ?? 0) + 1 },
     });
-    scheduleRetry();
+    scheduleRetry(gen, attempt);
   };
 
-  const attempt = async () => {
-    if (disposed) return;
+  const attempt = async (gen: number): Promise<void> => {
+    if (!current(gen)) return;
     if (!(options.enabled?.() ?? true)) {
       publish({ route: "relay", reason: "disabled", nextRetryAtMs: null });
       return;
@@ -841,12 +846,12 @@ export function createDirectUpgradeController(options: DirectUpgradeOptions): Di
     try {
       opened = await options.openDirect(stunServers);
     } catch (error) {
-      if (!disposed) fail(failureReason(error));
+      if (current(gen)) fail(gen, failureReason(error));
       return;
     }
-    if (disposed || !(options.enabled?.() ?? true)) {
+    if (!current(gen) || !(options.enabled?.() ?? true)) {
       opened.close();
-      if (!disposed) publish({ route: "relay", reason: "disabled" });
+      if (current(gen)) publish({ route: "relay", reason: "disabled" });
       return;
     }
     link = opened;
@@ -858,11 +863,12 @@ export function createDirectUpgradeController(options: DirectUpgradeOptions): Di
       link = null;
       // Traffic goes back to the relay first; the stats and the retry follow.
       options.onSwitch?.(null);
-      fail(reason);
+      fail(gen, reason);
     });
   };
 
-  const begin = async () => {
+  const begin = async (gen: number): Promise<void> => {
+    if (!current(gen)) return;
     if (!(options.enabled?.() ?? true)) {
       publish({ reason: "disabled" });
       return;
@@ -875,17 +881,29 @@ export function createDirectUpgradeController(options: DirectUpgradeOptions): Di
     try {
       capabilities = await options.readCapabilities();
     } catch {
-      if (!disposed) publish({ reason: "capabilities_failed" });
+      // A transient read error is retried on the same backoff as a failed attempt.
+      if (current(gen)) {
+        publish({ reason: "capabilities_failed" });
+        scheduleRetry(gen, begin);
+      }
       return;
     }
-    if (disposed) return;
+    if (!current(gen)) return;
     // An old host never sees a request for a route it does not have.
     if (!capabilities.webRtc) {
       publish({ reason: "unsupported" });
       return;
     }
     stunServers = capabilities.stunServers;
-    await attempt();
+    await attempt(gen);
+  };
+
+  const dropLink = () => {
+    if (retryTimer !== null) clearTimeout(retryTimer);
+    retryTimer = null;
+    const live = link;
+    link = null;
+    return live;
   };
 
   return {
@@ -893,21 +911,21 @@ export function createDirectUpgradeController(options: DirectUpgradeOptions): Di
       if (started || disposed) return;
       started = true;
       publish({});
-      void begin();
+      void begin(generation);
     },
     refresh() {
       if (disposed || !started) return;
       if (options.enabled?.() ?? true) {
-        if (stats.reason === "disabled") void begin();
+        if (stats.reason !== "disabled") return;
+        generation += 1;
+        void begin(generation);
         return;
       }
-      if (retryTimer !== null) clearTimeout(retryTimer);
-      retryTimer = null;
-      const current = link;
-      link = null;
-      if (current) {
+      generation += 1;
+      const live = dropLink();
+      if (live) {
         options.onSwitch?.(null);
-        current.close();
+        live.close();
       }
       publish({ route: "relay", reason: "disabled", nextRetryAtMs: null });
     },
@@ -922,11 +940,8 @@ export function createDirectUpgradeController(options: DirectUpgradeOptions): Di
     dispose() {
       if (disposed) return;
       disposed = true;
-      if (retryTimer !== null) clearTimeout(retryTimer);
-      retryTimer = null;
-      const current = link;
-      link = null;
-      current?.close();
+      generation += 1;
+      dropLink()?.close();
       listeners.clear();
       if (options.publishStats && typeof window !== "undefined" && window.__ferryxRouteStats === stats) {
         delete window.__ferryxRouteStats;

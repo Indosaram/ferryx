@@ -12,8 +12,6 @@ import {
   type AccountMachineView,
   type PlanLimitState,
 } from "./accountSession";
-
-export { isAutoScopeUnsupported, markAutoScopeUnsupported };
 import { getOrCreateAttachKey, type AttachKeyPair } from "./accountAttach";
 import { TunnelError, type TunnelResponse, type TunnelTransport } from "./attachTunnel";
 import { suggestDeviceName } from "./deviceIdentity";
@@ -35,6 +33,7 @@ import {
   type SessionActivityObservation,
 } from "./remoteSessionInventory";
 
+export { isAutoScopeUnsupported, markAutoScopeUnsupported };
 
 /**
  * Requests `/api/v1/workspace/projects?scope=auto` so newer daemons return the desktop-local

@@ -16,6 +16,8 @@ import { remoteFetch } from "../remote/relayE2E";
 import { RemoteTerminal } from "../remote/RemoteTerminal";
 import { WEBRTC_OFFER_PATH } from "../remote/webrtcCarrier";
 import { FakeDirectHost, fakePeerFactory, httpJson, type FakePeerConnection } from "../remote/__fixtures__/fakeDirectHost";
+import { remoteHostStore } from "../state/remoteHostStore";
+import { RemoteApp } from "../remote/RemoteApp";
 import { REMOTE_DIRECT_PATH_STORAGE_KEY } from "./storageKeys";
 
 import {
@@ -36,6 +38,7 @@ import {
   type PublishedOriginRecord,
   DIRECT_RELAY_STANDBY_MS,
   DIRECT_RETRY_INITIAL_MS,
+  createDirectUpgradeController,
   type DirectLink,
   type DirectRouteStats,
 } from "./directPathUpgrade";
@@ -784,10 +787,12 @@ async function directFixture(options: { capabilities?: unknown } = {}) {
 
 describe("WebRTC direct upgrade", () => {
   afterEach(() => {
+    cleanup();
+    remoteHostStore.reset();
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
-    localStorage.removeItem(REMOTE_DIRECT_PATH_STORAGE_KEY);
+    localStorage.clear();
   });
 
   it("upgrade switches new requests to direct after attach", async () => {
@@ -883,21 +888,104 @@ describe("WebRTC direct upgrade", () => {
   });
 
   it("no offer for PIN-paired client", async () => {
-    // A PIN-paired client talks plaintext to the host; even a host advertising WebRTC never
-    // gets an offer from it, and no peer connection is created.
+    // A PIN-paired host that advertises WebRTC, reached through the real app entry point: the
+    // client reads its capabilities but never offers and never builds a peer connection.
     const PeerConnection = vi.fn();
     vi.stubGlobal("RTCPeerConnection", PeerConnection);
-    const fetched: string[] = [];
+    class Socket {
+      onopen: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onmessage: (() => void) | null = null;
+      readyState = 0;
+      close = vi.fn();
+      send = vi.fn();
+      constructor(readonly url: string) {}
+    }
+    vi.stubGlobal("WebSocket", Socket);
+    const urls: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-      fetched.push(String(input));
-      return new Response(JSON.stringify(NEW_HOST_CAPABILITIES), { status: 200, headers: { "content-type": "application/json" } });
+      const url = String(input instanceof Request ? input.url : input);
+      urls.push(url);
+      if (url.includes("/api/v1/socket-ticket")) return Response.json({ ticket: "ticket", expiresAt: 9999999999 });
+      if (url.includes("/api/v1/capabilities")) return Response.json(NEW_HOST_CAPABILITIES);
+      return Response.json({ activeContext: { workspaceId: "workspace", sessionId: "terminal", terminalTabs: [] }, projects: [], sessions: [] });
     }));
-    const base = "http://192.168.1.20:8080";
-    const response = await remoteFetch(base, "/api/v1/capabilities", { headers: { Authorization: "Bearer pin-token" } });
-    expect(await response.json()).toMatchObject({ directWebRtcV1: true });
-    await remoteFetch(base, "/api/v1/sessions", { headers: { Authorization: "Bearer pin-token" } });
-    expect(fetched.every((url) => !url.includes(WEBRTC_OFFER_PATH))).toBe(true);
+    localStorage.setItem("ferryx_remote_token_host-pin", "pin-token");
+    remoteHostStore.setHosts([{ hostId: "host-pin", name: "Desk", address: "http://192.168.1.20:8080", transport: "mdns", authStatus: "paired", online: true }]);
+    await act(async () => {
+      render(createElement(RemoteApp));
+    });
+    await act(async () => {
+      remoteHostStore.setActiveHost("host-pin");
+    });
+    await vi.waitFor(() => {
+      expect(urls.some((url) => url.startsWith("http://192.168.1.20:8080/api/v1/"))).toBe(true);
+      expect(urls.some((url) => url.includes("/api/v1/capabilities"))).toBe(true);
+    });
+    expect(urls.filter((url) => url.includes(WEBRTC_OFFER_PATH))).toEqual([]);
     expect(PeerConnection).not.toHaveBeenCalled();
+  });
+
+  it("a route toggle during an attempt leaves exactly one live link", async () => {
+    const opens: { resolve: () => void; link: DirectLink; close: ReturnType<typeof vi.fn> }[] = [];
+    const switches: (DirectLink | null)[] = [];
+    let enabled = true;
+    const controller = createDirectUpgradeController({
+      machineId: MACHINE_ID,
+      enabled: () => enabled,
+      webRtcAvailable: () => true,
+      readCapabilities: async () => ({ webRtc: true, stunServers: STUN }),
+      openDirect: () => new Promise<DirectLink>((resolve) => {
+        const close = vi.fn();
+        const link: DirectLink = {
+          transport: fakeRelay(null).transport,
+          openWebSocket: vi.fn(),
+          closed: new Promise<string>(() => {}),
+          close,
+        };
+        opens.push({ resolve: () => resolve(link), link, close });
+      }),
+      onSwitch: (link) => switches.push(link),
+    });
+    controller.start();
+    await vi.waitFor(() => expect(opens).toHaveLength(1));
+    // Off then on while the first offer is still in flight starts a second attempt.
+    enabled = false;
+    controller.refresh();
+    enabled = true;
+    controller.refresh();
+    await vi.waitFor(() => expect(opens).toHaveLength(2));
+
+    opens[1].resolve();
+    await vi.waitFor(() => expect(controller.link).toBe(opens[1].link));
+    opens[0].resolve();
+    await vi.waitFor(() => expect(opens[0].close).toHaveBeenCalledTimes(1));
+    expect(controller.link).toBe(opens[1].link);
+    expect(opens[1].close).not.toHaveBeenCalled();
+    expect(switches).toEqual([opens[1].link]);
+    controller.dispose();
+    expect(opens[1].close).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a failed capabilities read on the backoff", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const readCapabilities = vi.fn()
+      .mockRejectedValueOnce(new Error("CAPABILITIES_UNAVAILABLE"))
+      .mockResolvedValue({ webRtc: false, stunServers: [] });
+    const controller = createDirectUpgradeController({
+      machineId: MACHINE_ID,
+      webRtcAvailable: () => true,
+      readCapabilities,
+      openDirect: vi.fn(),
+    });
+    controller.start();
+    await vi.waitFor(() => expect(controller.stats().reason).toBe("capabilities_failed"));
+    expect(controller.stats().nextRetryAtMs).toBe(Date.now() + DIRECT_RETRY_INITIAL_MS);
+    await vi.advanceTimersByTimeAsync(DIRECT_RETRY_INITIAL_MS);
+    expect(readCapabilities).toHaveBeenCalledTimes(2);
+    expect(controller.stats().reason).toBe("unsupported");
+    controller.dispose();
   });
 
   it("legacy capabilities parser ignores directWebRtcV1 and stunServers", async () => {

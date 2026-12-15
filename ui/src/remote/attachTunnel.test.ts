@@ -131,7 +131,6 @@ class ScriptedByteStream implements TunnelByteStream {
   }
 }
 
-
 async function computeAcceptKey(secKey: string): Promise<string> {
   const acceptInput = new TextEncoder().encode(secKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
   const digest = await crypto.subtle.digest("SHA-1", acceptInput);
@@ -943,7 +942,6 @@ describe("attachTunnel security & validation constraints", () => {
   });
 });
 
-
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
   for (let i = 0; i < bytes.length; i++) {
@@ -992,7 +990,6 @@ function unmaskClientFrame(frame: Uint8Array): Uint8Array {
   }
   return unmasked;
 }
-
 
 class MockEncryptedAttachWebSocket {
   static readonly CONNECTING = 0;
