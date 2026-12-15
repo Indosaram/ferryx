@@ -349,7 +349,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::supervisor::app_work::{project_of_hints, resolve_project};
+    use crate::supervisor::app_work::{project_of_hints, resolve_project, TurnContext};
     use crate::supervisor::ensure_identity;
 
     const OWNER: &str = "desktop:owner";
@@ -419,7 +419,7 @@ mod tests {
         repo(&base.join("other"), None);
         let (pool, supervisor_id) = supervisor(vec![base.clone()]).await;
 
-        let resolved = resolve_project(&pool, &supervisor_id, "yakugaku에서 X 해줘", "", &[], None, false)
+        let resolved = resolve_project(&pool, &supervisor_id, "yakugaku에서 X 해줘", "", &TurnContext::default())
             .await
             .unwrap()
             .expect("the one repository named resolves");
@@ -433,7 +433,7 @@ mod tests {
                 common_dir(&yakugaku),
             )]
         );
-        let again = resolve_project(&pool, &supervisor_id, "yakugaku 테스트 돌려줘", "", &[], None, false)
+        let again = resolve_project(&pool, &supervisor_id, "yakugaku 테스트 돌려줘", "", &TurnContext::default())
             .await
             .unwrap()
             .unwrap();
@@ -588,7 +588,7 @@ mod tests {
         repo(&base.join("a").join("app"), None);
         repo(&base.join("b").join("app"), None);
         let (pool, supervisor_id) = supervisor(vec![base.clone()]).await;
-        let resolved = resolve_project(&pool, &supervisor_id, "fix app", "", &[], None, false)
+        let resolved = resolve_project(&pool, &supervisor_id, "fix app", "", &TurnContext::default())
             .await
             .unwrap();
         assert_eq!(resolved, None);
@@ -607,7 +607,7 @@ mod tests {
         bind_project_host(&pool, &registered.project_id, "host-a", "/home/owner/code/ferryx/.git")
             .await
             .unwrap();
-        let resolved = resolve_project(&pool, &supervisor_id, "ferryx에서 고쳐줘", "", &[], None, false)
+        let resolved = resolve_project(&pool, &supervisor_id, "ferryx에서 고쳐줘", "", &TurnContext::default())
             .await
             .unwrap()
             .unwrap();
@@ -627,7 +627,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let resolved = resolve_project(&pool, &supervisor_id, "ferryx에서 고쳐줘", "", &[], None, false)
+        let resolved = resolve_project(&pool, &supervisor_id, "ferryx에서 고쳐줘", "", &TurnContext::default())
             .await
             .unwrap();
         assert!(resolved.is_none(), "{resolved:?}");

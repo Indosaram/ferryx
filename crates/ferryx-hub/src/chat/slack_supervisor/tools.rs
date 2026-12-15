@@ -108,6 +108,7 @@ impl WorkToolHandler for SlackWorkTools {
                 checks,
             } => {
                 let mut work = submit_from_call(&title, &requirements, &checks, worker, &actor)?;
+                let mut inferred = false;
                 if let Some(identity) = crate::supervisor::identity_of(&self.pool, &actor.principal)
                     .await
                     .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
@@ -138,36 +139,83 @@ impl WorkToolHandler for SlackWorkTools {
                         if let Ok(Some(host_id)) = crate::supervisor::app_work::single_host(&self.pool, &project_id).await {
                             work.host_id = Some(host_id);
                         }
-                    } else if let Some(resolved) = crate::supervisor::app_work::resolve_project(
-                        &self.pool,
-                        &identity.supervisor_id,
-                        &actor.source_body,
-                        &format!("{title} {}", requirements.join(" ")),
-                        &[],
-                        self.sessions.as_deref(),
-                        false,
-                    )
-                    .await
-                    .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
-                    {
-                        work.project_id = Some(resolved.project_id);
-                        if actor.choices.host_id.is_none() {
-                            work.host_id = resolved.host_id;
+                    } else {
+                        // The open project question this message may answer, and the thread
+                        // whose goals may name the project.
+                        let channel_id = request.scope.channel_key.split(':').nth(3).unwrap_or_default();
+                        let thread_id = request.scope.channel_key.split(':').nth(4).unwrap_or_default();
+                        let question_id = crate::supervisor::app_work::open_project_question(
+                            &self.pool,
+                            &actor.principal,
+                            ChannelProvider::Slack.as_str(),
+                            channel_id,
+                            None,
+                        )
+                        .await
+                        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?;
+                        let context = crate::supervisor::app_work::TurnContext {
+                            mentions: &[],
+                            sessions: self.sessions.as_deref(),
+                            answering: question_id.is_some(),
+                            question_id: question_id.as_deref(),
+                            thread: Some((channel_id, thread_id)),
+                        };
+                        if let Some(resolved) = crate::supervisor::app_work::resolve_project(
+                            &self.pool,
+                            &identity.supervisor_id,
+                            &actor.source_body,
+                            &format!("{title} {}", requirements.join(" ")),
+                            &context,
+                        )
+                        .await
+                        .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?
+                        {
+                            work.project_id = Some(resolved.project_id);
+                            if actor.choices.host_id.is_none() {
+                                work.host_id = resolved.host_id;
+                            }
+                            inferred = resolved.inferred;
                         }
                     }
                 }
                 if let (Some(project_id), Some(cwd)) = (work.project_id.as_deref(), work.cwd.take()) {
                     work.cwd = crate::supervisor::app_work::validate_cwd_hint(&self.pool, project_id, &cwd).await;
                 }
-                let outcome = match admission::handle_message(
-                    &self.pool,
-                    &self.runtime,
-                    &actor,
-                    Some(&work),
-                    request.engine_corrects,
-                )
-                .await
-                {
+                let confirm = if inferred {
+                    crate::supervisor::app_work::inferred_needs_confirmation(&actor.source_body, &work)
+                } else {
+                    None
+                };
+                let admitted = match (confirm, work.project_id.clone()) {
+                    // A destructive or external request waits for the owner to confirm the
+                    // project the hub chose; nothing is admitted yet.
+                    (Some(why), Some(project_id)) => {
+                        work.project_id = None;
+                        work.host_id = None;
+                        crate::supervisor::app_work::confirm_inferred(&self.pool, &project_id, why).await
+                    }
+                    _ => {
+                        let mut admitted = admission::handle_message(
+                            &self.pool,
+                            &self.runtime,
+                            &actor,
+                            Some(&work),
+                            request.engine_corrects,
+                        )
+                        .await;
+                        if let (true, Ok(outcome), Some(project_id)) =
+                            (inferred, admitted.as_mut(), work.project_id.as_deref())
+                        {
+                            if let Err(error) =
+                                crate::supervisor::app_work::announce_inferred(&self.pool, project_id, outcome).await
+                            {
+                                tracing::warn!(%error, "the inferred project was not named in the reply");
+                            }
+                        }
+                        admitted
+                    }
+                };
+                let outcome = match admitted {
                     Ok(SubmitOutcome::NeedsChoice { missing, detail })
                         if missing == "project" || missing == "host" =>
                     {

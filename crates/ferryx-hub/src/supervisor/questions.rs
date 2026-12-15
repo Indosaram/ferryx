@@ -99,6 +99,50 @@ pub fn render(
     lines.join("\n")
 }
 
+/// The note a reply carries while a submit waits for the owner's choice: what is missing, how
+/// to answer, then `detail`, which carries the numbered options ([`render`]) when the question
+/// was asked.
+pub fn not_registered_note(missing: &str, detail: &str) -> String {
+    let korean_missing = match missing {
+        "project" => "프로젝트",
+        "host" => "호스트",
+        other => other,
+    };
+    let lead = crate::locale::text(
+        &format!("아직 등록되지 않았어요. 먼저 {korean_missing}를 골라 주세요. 번호나 이름으로 답하면 돼요."),
+        &format!("Not registered yet: choose the {missing} first. Answer with a number or a name."),
+    );
+    format!("{lead}\n{}", detail.trim())
+}
+
+/// Shortest answer and name a typo-tolerant match ([`names_closely`]) compares: shorter names
+/// are a few edits from almost anything.
+pub const CLOSE_MATCH_MIN_CHARS: usize = 4;
+
+/// Whether the owner's `answer` names `name` with at most two typos (edit distance 2,
+/// case-insensitive): `feryx` names `ferryx`. Both must have [`CLOSE_MATCH_MIN_CHARS`].
+pub fn names_closely(answer: &str, name: &str) -> bool {
+    let answer: Vec<char> = answer.trim().to_lowercase().chars().collect();
+    let name: Vec<char> = name.trim().to_lowercase().chars().collect();
+    if answer.len() < CLOSE_MATCH_MIN_CHARS || name.len() < CLOSE_MATCH_MIN_CHARS {
+        return false;
+    }
+    if answer.len().abs_diff(name.len()) > 2 {
+        return false;
+    }
+    // Levenshtein distance, one row at a time.
+    let mut previous: Vec<usize> = (0..=name.len()).collect();
+    for (i, a) in answer.iter().enumerate() {
+        let mut current = vec![i + 1; name.len() + 1];
+        for (j, b) in name.iter().enumerate() {
+            let substitution = previous[j] + usize::from(a != b);
+            current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+        }
+        previous = current;
+    }
+    previous[name.len()] <= 2
+}
+
 /// Why a recommendation was refused. The model reads the message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecommendError {
@@ -261,6 +305,14 @@ pub async fn answer_question(
                 .and_then(|token| token.trim_end_matches('.').parse::<usize>().ok())
                 .and_then(|number| number.checked_sub(1))
                 .and_then(|index| options.get(index))
+        })
+        .or_else(|| {
+            // A typo of exactly one option's name (`feryx` for `ferryx`); several are refused.
+            let mut close = options.iter().filter(|option| names_closely(answer, &option.name));
+            match (close.next(), close.next()) {
+                (Some(only), None) => Some(only),
+                _ => None,
+            }
         });
     let Some(selected) = selected else {
         return Ok(None);

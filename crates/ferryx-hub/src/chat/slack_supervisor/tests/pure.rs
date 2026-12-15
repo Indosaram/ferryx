@@ -66,8 +66,16 @@ fn an_acceptance_claim_without_a_persisted_goal_is_not_rendered_as_accepted() {
     let shown = render_reply("Accepted!", &needs);
     assert!(shown.starts_with(NO_GOAL_NOTICE), "{shown}");
     assert!(
-        shown.contains("Not registered yet: choose the project"),
+        shown.contains("아직 등록되지 않았어요. 먼저 프로젝트를 골라 주세요."),
         "{shown}"
+    );
+    assert!(shown.contains("several projects could be meant; pick one"), "{shown}");
+    let english = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
+        render_reply("Accepted!", &needs)
+    });
+    assert!(
+        english.contains("Not registered yet: choose the project"),
+        "{english}"
     );
     assert_eq!(shown.matches(NO_GOAL_NOTICE).count(), 1, "{shown}");
 }

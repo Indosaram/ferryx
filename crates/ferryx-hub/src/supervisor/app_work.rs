@@ -355,7 +355,7 @@ impl WorkToolHandler for AppWorkTools {
                         WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
                     });
                 }
-                let work = match resolve_for_turn(
+                let (mut work, inferred) = match resolve_for_turn(
                     &self.pool,
                     turns,
                     &self.channel,
@@ -367,10 +367,34 @@ impl WorkToolHandler for AppWorkTools {
                 )
                 .await
                 {
-                    Ok(work) => work,
+                    Ok(resolved) => resolved,
                     Err(error) => return Err(refused(&error)),
                 };
-                let outcome = self.admit(&actor, &work, request.engine_corrects).await;
+                let confirm = if inferred {
+                    inferred_needs_confirmation(&actor.source_body, &work)
+                } else {
+                    None
+                };
+                let outcome = match (confirm, work.project_id.clone()) {
+                    // A destructive or external request waits for the owner to confirm the
+                    // project the hub chose; nothing is admitted yet.
+                    (Some(why), Some(project_id)) => {
+                        work.project_id = None;
+                        work.host_id = None;
+                        confirm_inferred(&self.pool, &project_id, why).await
+                    }
+                    _ => {
+                        let mut outcome = self.admit(&actor, &work, request.engine_corrects).await;
+                        if let (true, Ok(admitted), Some(project_id)) =
+                            (inferred, outcome.as_mut(), work.project_id.as_deref())
+                        {
+                            if let Err(error) = announce_inferred(&self.pool, project_id, admitted).await {
+                                tracing::warn!(%error, "the inferred project was not named in the reply");
+                            }
+                        }
+                        outcome
+                    }
+                };
                 let outcome = match outcome {
                     // Only the owner can answer a question; a hub event's choice stays open.
                     Ok(SubmitOutcome::NeedsChoice { missing, detail })
