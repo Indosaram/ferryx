@@ -61,7 +61,10 @@ export interface StructuredSessionSettings {
 
 export interface StructuredCreateSessionBody {
   readonly provider: string;
-  readonly cwd: string;
+  /** The agent's directory. Leave it out when naming `terminalSessionId`: the host fills it. */
+  readonly cwd?: string;
+  /** The host terminal session this chat opens beside; the host resolves its cwd. */
+  readonly terminalSessionId?: string;
   readonly model?: string | null;
   readonly effort?: string | null;
   readonly permissionMode?: StructuredPermissionMode | null;
@@ -79,6 +82,8 @@ export interface StructuredSessionSummary {
    * running probe still decides the turn-in-flight indicator in that case.
    */
   readonly activeTurnId?: string | null;
+  /** The host terminal session this chat was opened beside, when it was. */
+  readonly terminalSessionId?: string;
 }
 
 export interface StructuredModelInfo {
@@ -513,6 +518,7 @@ export function decodeStructuredSession(value: unknown): StructuredSessionSummar
   // `activeTurnId` is optional on the wire: a gateway that does not name the running turn leaves
   // it out, and the caller must read that as "not reported", never as "no turn is running".
   const activeTurnId = optionalStr(value, "activeTurnId");
+  const terminalSessionId = optionalStr(value, "terminalSessionId");
   return {
     sessionId,
     provider,
@@ -520,6 +526,7 @@ export function decodeStructuredSession(value: unknown): StructuredSessionSummar
     state,
     settings: decodeStructuredSettings(value.settings),
     ...(activeTurnId === undefined || activeTurnId === null ? {} : { activeTurnId }),
+    ...(terminalSessionId === undefined || terminalSessionId === null ? {} : { terminalSessionId }),
   };
 }
 

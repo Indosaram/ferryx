@@ -7,9 +7,9 @@ pub(crate) mod supervisor_api;
 #[path = "voice_api.rs"]
 pub(crate) mod voice_api;
 use crate::remote::auth::{AuthError, DeviceAccessScope, DeviceInfo, DevicePermission};
-#[cfg(test)]
-use crate::remote::backend::RemoteSessionDetails;
-use crate::remote::backend::{RecoveryStream, RemoteRecoveryStatus, RemoteSessionBackend};
+use crate::remote::backend::{
+    RecoveryStream, RemoteRecoveryStatus, RemoteSessionBackend, RemoteSessionDetails,
+};
 use crate::remote::browser_admission::AdmissionController;
 use crate::remote::browser_backend::{DesktopScope, RemoteBrowserBackend, RemoteBrowserError};
 use crate::remote::browser_protocol::ServerMessage;
@@ -7292,24 +7292,37 @@ async fn ensure_file_read_session_is_host_local(
     let Some(id) = req.session_id.as_deref() else {
         return Ok(());
     };
+    session_is_host_local(backend, id)
+        .await
+        .map(|_| ())
+        .map_err(|(status, code)| machine_error(status, code).into())
+}
+
+/// Whether a terminal session's shell runs on this host. A session relayed from another
+/// paired host or projected from an SSH remote runs on a different machine; a session this
+/// host cannot describe cannot be proven local and is refused.
+async fn session_is_host_local(
+    backend: &dyn crate::remote::backend::RemoteSessionBackend,
+    id: &str,
+) -> Result<RemoteSessionDetails, (StatusCode, &'static str)> {
     // A session relayed from another paired host runs its shell on a third machine.
     if crate::terminal::paired_runtime::Runtime::owns(id) {
-        return Err(machine_error(StatusCode::BAD_REQUEST, "UNSUPPORTED_PATH").into());
+        return Err((StatusCode::BAD_REQUEST, "UNSUPPORTED_PATH"));
     }
     // Fail closed: a session this host cannot describe cannot be proven host-local.
     let details = backend
         .describe_session(id)
         .await
-        .map_err(|_| machine_error(StatusCode::NOT_FOUND, "SESSION_NOT_FOUND"))?;
+        .map_err(|_| (StatusCode::NOT_FOUND, "SESSION_NOT_FOUND"))?;
     match details.workspace_id.as_deref() {
         Some(ws)
             if crate::ssh::projects::is_remote(ws)
                 || ws.starts_with("ssh:")
                 || ws.starts_with("daemon:") =>
         {
-            Err(machine_error(StatusCode::BAD_REQUEST, "UNSUPPORTED_PATH").into())
+            Err((StatusCode::BAD_REQUEST, "UNSUPPORTED_PATH"))
         }
-        _ => Ok(()),
+        _ => Ok(details),
     }
 }
 
@@ -7664,6 +7677,84 @@ mod file_read_session_base_tests {
                 .ok()
                 .flatten(),
             None
+        );
+    }
+
+    async fn terminal_cwd_code(backend: &dyn RemoteSessionBackend, terminal: &str) -> (StatusCode, String) {
+        let response = match structured_chat_terminal_cwd(backend, terminal).await {
+            Err(refusal) => refusal.into_response(),
+            Ok(cwd) => panic!("{terminal} must be refused, resolved to {cwd}"),
+        };
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (status, body["error"]["code"].as_str().unwrap_or_default().to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_structured_chat_beside_a_terminal_runs_in_that_shells_directory() {
+        let worktree = std::env::temp_dir().join("wt");
+        let live = worktree.join("sub");
+        let backend = LiveCwdBackend { worktree: worktree.clone(), live: Some(live.clone()) };
+        assert_eq!(
+            structured_chat_terminal_cwd(&backend, "s1").await.ok(),
+            Some(live.to_string_lossy().into_owned()),
+            "the shell's live cwd wins"
+        );
+        let backend = LiveCwdBackend { worktree: worktree.clone(), live: None };
+        assert_eq!(
+            structured_chat_terminal_cwd(&backend, "s1").await.ok(),
+            Some(worktree.to_string_lossy().into_owned()),
+            "with no live cwd the session's worktree is the directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminal_on_another_machine_falls_back_to_the_sent_worktree_cwd() {
+        let worktree = std::env::temp_dir().join("wt");
+        let sent = worktree.to_string_lossy().into_owned();
+        let body = |terminal: &str, cwd: &str| -> CreateSessionBody {
+            serde_json::from_value(serde_json::json!({
+                "provider": "codex", "cwd": cwd, "terminalSessionId": terminal,
+            }))
+            .unwrap()
+        };
+        let ssh = SshWorkspace(LiveCwdBackend { worktree: worktree.clone(), live: None });
+        let local = LiveCwdBackend { worktree: worktree.clone(), live: None };
+        for (backend, terminal) in [(&ssh as &dyn RemoteSessionBackend, "s1"), (&local as &dyn RemoteSessionBackend, "gone")] {
+            let mut fallback = body(terminal, "/repo/external-wt");
+            assert!(structured_chat_bind_terminal(backend, &mut fallback).await.is_ok());
+            assert_eq!(fallback.cwd, "/repo/external-wt");
+            assert_eq!(fallback.terminal_session_id, None, "an unresolvable terminal is not bound");
+        }
+        // With no cwd to fall back on the refusal stands; a local terminal binds and wins.
+        assert!(structured_chat_bind_terminal(&ssh, &mut body("s1", "")).await.is_err());
+        let mut bound = body("s1", "/elsewhere");
+        assert!(structured_chat_bind_terminal(&local, &mut bound).await.is_ok());
+        assert_eq!((bound.cwd.as_str(), bound.terminal_session_id.as_deref()), (sent.as_str(), Some("s1")));
+    }
+
+    #[tokio::test]
+    async fn a_structured_chat_never_runs_beside_a_terminal_on_another_machine() {
+        let worktree = std::env::temp_dir().join("wt");
+        let backend = LiveCwdBackend { worktree: worktree.clone(), live: Some(worktree.clone()) };
+        assert_eq!(
+            terminal_cwd_code(&backend, "gone").await,
+            (StatusCode::NOT_FOUND, "NOT_FOUND".to_owned())
+        );
+        assert_eq!(
+            terminal_cwd_code(&backend, "daemon-session:abc").await,
+            (StatusCode::BAD_REQUEST, "INVALID_REQUEST".to_owned())
+        );
+        let ssh = SshWorkspace(LiveCwdBackend { worktree: worktree.clone(), live: None });
+        assert_eq!(
+            terminal_cwd_code(&ssh, "s1").await,
+            (StatusCode::BAD_REQUEST, "INVALID_REQUEST".to_owned())
+        );
+        let relative = LiveCwdBackend { worktree: PathBuf::from("relative/wt"), live: None };
+        assert_eq!(
+            terminal_cwd_code(&relative, "s1").await,
+            (StatusCode::BAD_REQUEST, "INVALID_REQUEST".to_owned())
         );
     }
 }
@@ -11857,7 +11948,8 @@ async fn structured_chat_create(
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
     structured_chat_admit_mutation(&state, &headers).await?;
-    let body: CreateSessionBody = structured_chat_body(request).await?;
+    let mut body: CreateSessionBody = structured_chat_body(request).await?;
+    structured_chat_bind_terminal(state.session_backend.as_ref(), &mut body).await?;
     let store = structured_chat_store().await?;
     let workspaces = state
         .machine_services
@@ -11894,6 +11986,56 @@ async fn structured_chat_create(
     Ok(structured_chat_ok(
         serde_json::to_value(summary).expect("summary serializes"),
     ))
+}
+
+/// The directory a chat opened beside a host terminal runs in: the shell's live cwd, else the
+/// session's worktree. A remote client names the terminal, never a host path, so this is where
+/// the path comes from. A terminal whose shell runs on another machine is refused, because its
+/// cwd names a directory on that machine.
+async fn structured_chat_terminal_cwd(
+    backend: &dyn RemoteSessionBackend,
+    terminal: &str,
+) -> Result<String, Refusal> {
+    use crate::structured_chat::StructuredChatError;
+    let refuse = |error: StructuredChatError| Refusal::from(structured_chat_error(error));
+    let details = session_is_host_local(backend, terminal)
+        .await
+        .map_err(|(status, _)| {
+            refuse(if status == StatusCode::NOT_FOUND {
+                StructuredChatError::NotFound
+            } else {
+                StructuredChatError::InvalidRequest(
+                    "this terminal runs on another machine; structured chat runs beside a terminal on this host".into(),
+                )
+            })
+        })?;
+    let cwd = match backend.live_cwd(terminal).await.filter(|path| path.is_absolute()) {
+        Some(live) => live,
+        None => details.worktree_path.filter(|path| path.is_absolute()).ok_or_else(|| {
+            refuse(StructuredChatError::InvalidRequest(
+                "this terminal's working directory is unknown".into(),
+            ))
+        })?,
+    };
+    Ok(cwd.to_string_lossy().into_owned())
+}
+
+/// Binds a chat to the terminal it names only when that shell's cwd is local and resolvable. A
+/// terminal on another machine (SSH, relayed) or one this host cannot describe keeps the cwd the
+/// client sent (its worktree), unbound, so it opens exactly as it did before terminal binding.
+async fn structured_chat_bind_terminal(
+    backend: &dyn RemoteSessionBackend,
+    body: &mut CreateSessionBody,
+) -> Result<(), Refusal> {
+    let Some(terminal) = body.terminal_session_id.clone() else {
+        return Ok(());
+    };
+    match structured_chat_terminal_cwd(backend, &terminal).await {
+        Ok(cwd) => body.cwd = cwd,
+        Err(refusal) if body.cwd.is_empty() => return Err(refusal),
+        Err(_) => body.terminal_session_id = None,
+    }
+    Ok(())
 }
 
 /// GET /api/v1/structured-chat/sessions
