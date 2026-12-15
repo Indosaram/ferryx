@@ -630,16 +630,10 @@ pub(crate) mod tests {
         let mut holders = Holders::<()>::new();
         let denied = io::Error::new(io::ErrorKind::PermissionDenied, "polkit");
         assert!(holders.enter(|| Err(denied)).is_err());
-        assert_eq!(
-            holders.refused,
-            Some(InhibitRefusal::AuthorizationRequired)
-        );
+        assert_eq!(holders.refused, Some(InhibitRefusal::AuthorizationRequired));
         holders.enter(|| panic!("not retried while held")).unwrap();
         assert!(holders.leave().is_none());
-        assert_eq!(
-            holders.refused,
-            Some(InhibitRefusal::AuthorizationRequired)
-        );
+        assert_eq!(holders.refused, Some(InhibitRefusal::AuthorizationRequired));
         assert!(holders.leave().is_none());
         assert_eq!(holders.refused, None);
         holders.enter(|| Ok(())).unwrap();
@@ -661,8 +655,12 @@ pub(crate) mod tests {
         assert!(is_authorization_error(
             "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"
         ));
-        assert!(is_authorization_error("org.freedesktop.DBus.Error.AccessDenied"));
-        assert!(!is_authorization_error("org.freedesktop.DBus.Error.ServiceUnknown"));
+        assert!(is_authorization_error(
+            "org.freedesktop.DBus.Error.AccessDenied"
+        ));
+        assert!(!is_authorization_error(
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+        ));
         assert_eq!(
             serde_json::to_value(InhibitRefusal::AuthorizationRequired).unwrap(),
             "authorizationRequired"

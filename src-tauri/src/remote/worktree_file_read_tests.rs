@@ -504,13 +504,16 @@ async fn a_machine_catalog_workspace_jails_its_session_reads() {
     let workspaces = Arc::clone(&fixture.state.machine_services.as_ref().unwrap().workspaces);
     // The session root becomes the machine workspace's own root.
     let root = host_path(&fixture.tree.root);
-    let workspace_id = crate::ipc::run_blocking(move || {
-        Ok(workspaces.register_machine(&root).unwrap())
-    })
-    .await
-    .unwrap();
+    let workspace_id =
+        crate::ipc::run_blocking(move || Ok(workspaces.register_machine(&root).unwrap()))
+            .await
+            .unwrap();
     assert!(
-        fixture.state.workspace_registry.manager(&workspace_id).is_err(),
+        fixture
+            .state
+            .workspace_registry
+            .manager(&workspace_id)
+            .is_err(),
         "the workspace must come from the machine catalog, not the mirror registry"
     );
     *fixture.machine_workspace.lock() = Some(workspace_id);
