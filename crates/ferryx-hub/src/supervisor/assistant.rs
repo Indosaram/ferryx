@@ -978,12 +978,15 @@ impl AssistantBrief {
         {
             return Ok(None);
         }
+        // Hashed before the message is read: an entry committed in between is then in the
+        // message but not the hash, which costs one extra ask later. The other order would
+        // store a hash covering an entry the brief never showed, and skip it as unchanged.
+        let standing = standing_hash(&self.pool).await?;
         let Some((message, item_ids)) = brief_message(&self.pool, kind).await? else {
             return Ok(None);
         };
         // Without a held item, a brief whose open blockers and risks are those the last
         // delivered brief of this kind was written from has nothing new: no model call.
-        let standing = standing_hash(&self.pool).await?;
         let briefed = secretary_store::state_get(&self.pool, &briefed_key(kind))
             .await
             .map_err(storage)?;
@@ -3156,6 +3159,29 @@ mod brief_tests {
             "{brief}"
         );
         assert!(undelivered(pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_projects_section_that_cannot_be_kept_still_sends_the_morning_brief() {
+        let rig = rig("brief-morning-unkept").await;
+        let pool = &rig.pool;
+        hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
+        sqlx::query(
+            "CREATE TRIGGER test_refuse_projects_asked BEFORE INSERT ON secretary_state
+             WHEN NEW.key LIKE 'projects-asked:%'
+             BEGIN SELECT RAISE(ABORT, 'the Projects section cannot be kept'); END",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let deps = deps(pool, &rig.harness);
+        tick(pool, &deps, &with_morning(), morning()).await.unwrap();
+        let lines = app_lines(pool).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("아침 브리핑 — 12/15"), "{lines:?}");
+        assert!(!lines[0].contains("\n프로젝트\n"), "{lines:?}");
+        // The items were not sent, so a later brief carries them.
+        assert_eq!(undelivered(pool).await, ["PR 7 could merge"]);
     }
 
     #[tokio::test]

@@ -966,8 +966,8 @@ async fn s10_a_failing_engine_is_retried_after_five_and_fifteen_minutes_only() {
 #[tokio::test]
 async fn s11_a_session_stuck_in_its_state_wakes_the_project_once_per_threshold() {
     const STUCK: &str = "[blocker] session:host-a/s1 working an hour, screen unchanged";
-    const HOUR: &str = "- in working over 1h: host-a task s1";
-    const FOUR: &str = "- in working over 4h: host-a task s1";
+    const HOUR: &str = "- in working over 1h: host-a task s1 (host-a:s1)";
+    const FOUR: &str = "- in working over 4h: host-a task s1 (host-a:s1)";
     let rig = rig("assistant-e2e-s11").await;
     let start = at(1, 0);
     let mut stuck = session("s1", "working", "main");

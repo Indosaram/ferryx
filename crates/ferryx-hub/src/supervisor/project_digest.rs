@@ -235,12 +235,15 @@ fn render(
         *checkouts
             .entry((session.host_id.as_str(), comparable_path(&session.cwd)))
             .or_default() += 1;
+        // The session ref keeps the line per session: two same-titled sessions on one host
+        // would otherwise share it, and the second crossing would vanish in the dedup below.
         if let Some(over) = age_threshold(session, now) {
             facts.push(format!(
-                "in {} over {over}: {} {}",
+                "in {} over {over}: {} {} ({})",
                 session.state,
                 one_line(&session.host_label),
-                one_line(&session.title)
+                one_line(&session.title),
+                one_line(session.session_ref.as_str())
             ));
         }
     }
@@ -775,7 +778,7 @@ mod tests {
         eprintln!("--- rendered digest (an hour in state) ---\n{}", hour.text);
         assert!(hour
             .text
-            .contains("Facts:\n- in working over 1h: mac task s1\n"));
+            .contains("Facts:\n- in working over 1h: mac task s1 (mac:s1)\n"));
         assert_ne!(hour.hash, fresh.hash, "the first threshold");
         assert_eq!(
             only(&fixture, &sessions, None, at(219)).await.hash,
@@ -783,7 +786,9 @@ mod tests {
         );
 
         let four = only(&fixture, &sessions, None, at(220)).await;
-        assert!(four.text.contains("- in working over 4h: mac task s1"));
+        assert!(four
+            .text
+            .contains("- in working over 4h: mac task s1 (mac:s1)"));
         assert!(!four.text.contains("over 1h"), "only the longest");
         assert_ne!(four.hash, hour.hash, "the second threshold");
         let day = only(&fixture, &sessions, None, at(24 * 60)).await;
@@ -798,6 +803,33 @@ mod tests {
             let digest = only(&fixture, &quiet, None, at(300)).await;
             assert!(!digest.text.contains(" over "), "{}", digest.text);
         }
+    }
+
+    #[tokio::test]
+    async fn a_second_same_titled_session_crossing_an_age_threshold_changes_the_hash() {
+        let fixture = fixture().await;
+        // Two sessions on one host with one title and state; s2 entered it 30 minutes later.
+        let mut first = session("s1", "mac", "/work/ferryx", Some("feat/a"));
+        let mut second = session("s2", "mac", "/work/ferryx", Some("feat/b"));
+        first.title = "claude".into();
+        second.title = "claude".into();
+        second.state_since_ms = Some((now() + Duration::minutes(10)).timestamp_millis());
+        let sessions = [first, second];
+        let at = |minutes: i64| now() + Duration::minutes(minutes);
+
+        let one = only(&fixture, &sessions, None, at(69)).await;
+        assert!(one
+            .text
+            .contains("- in working over 1h: mac claude (mac:s1)"));
+        assert!(!one.text.contains("(mac:s2)"), "{}", one.text);
+        let both = only(&fixture, &sessions, None, at(70)).await;
+        assert!(both
+            .text
+            .contains("- in working over 1h: mac claude (mac:s1)"));
+        assert!(both
+            .text
+            .contains("- in working over 1h: mac claude (mac:s2)"));
+        assert_ne!(both.hash, one.hash, "the second session's crossing");
     }
 
     #[tokio::test]
