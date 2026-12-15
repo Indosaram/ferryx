@@ -1122,7 +1122,10 @@ pub async fn build_scheduled_digest(
     }
     let tail_room = tail.iter().map(|part| slack_len(part) + 2).sum::<usize>();
     let owner = owner.render(DIGEST_MAX_BYTES.saturating_sub(tail_room + usage_room));
-    let mut body = std::iter::once(owner).chain(tail).collect::<Vec<_>>().join("\n\n");
+    let mut body = std::iter::once(owner)
+        .chain(tail)
+        .collect::<Vec<_>>()
+        .join("\n\n");
     // Last resort, never reached within the budgets above: drop whole lines from the end of
     // the body, never the usage line, until the message fits.
     while slack_len(&body) + usage_room > DIGEST_MAX_BYTES {
@@ -1222,10 +1225,7 @@ mod tests {
         many.push(row("kakao", "y", "방2", "s2"));
         let text =
             owner_digest_section("x", many, DIGEST_OWNER_MAX_GROUPS).render(DIGEST_MAX_BYTES);
-        assert!(
-            text.ends_with(&format!("\n{}", overflow_line(8))),
-            "{text}"
-        );
+        assert!(text.ends_with(&format!("\n{}", overflow_line(8))), "{text}");
     }
 
     #[test]
@@ -1465,10 +1465,7 @@ mod tests {
                 .count(),
             DIGEST_OWNER_MAX_GROUPS
         );
-        assert!(
-            lines.contains(&overflow_line(30).as_str()),
-            "{digest}"
-        );
+        assert!(lines.contains(&overflow_line(30).as_str()), "{digest}");
         assert!(
             lines.contains(&"봇이 처리할 수 있는 항목 4건 (최근 72시간): 방A, 방B, 방C"),
             "{digest}"
@@ -1590,14 +1587,27 @@ mod tests {
                 .unwrap();
         }
         let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
-        assert!(slack_len(&digest) <= DIGEST_MAX_BYTES, "{}", slack_len(&digest));
+        assert!(
+            slack_len(&digest) <= DIGEST_MAX_BYTES,
+            "{}",
+            slack_len(&digest)
+        );
         assert_eq!(crate::chat::mrkdwn::render(&digest).len(), 1, "{digest}");
-        assert!(digest.lines().last().unwrap().starts_with("사용량: "), "{digest}");
+        assert!(
+            digest.lines().last().unwrap().starts_with("사용량: "),
+            "{digest}"
+        );
     }
 
     #[test]
     fn only_an_address_the_owner_can_open_becomes_the_overflow_link() {
-        for local in ["127.0.0.1:9119", "0.0.0.0:9119", "[::1]:9119", "localhost:9119", ""] {
+        for local in [
+            "127.0.0.1:9119",
+            "0.0.0.0:9119",
+            "[::1]:9119",
+            "localhost:9119",
+            "",
+        ] {
             assert_eq!(dashboard_url(local), None, "{local}");
         }
         assert_eq!(
