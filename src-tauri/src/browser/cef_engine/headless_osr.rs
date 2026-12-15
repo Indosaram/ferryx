@@ -1,0 +1,215 @@
+//! Frames of a headless engine: one started with no Ferryx window ([`super::HEADLESS_PARENT`]),
+//! on any OS, whose tabs paint off screen.
+//!
+//! The engine paints each tab into a shared-memory file (see the protocol's `osr` module) and
+//! names each painted slot in an `OsrFrame` line. Nothing here is shown on screen: each frame's
+//! damaged rows are read out of the file into the tab's own copy of the page, and the slot goes
+//! straight back to the engine. Whoever started the engine (its event sink also receives the
+//! `OsrFrame`) takes the latest page with [`frame`].
+//!
+//! The file is read with positioned reads, not mapped: a shared mapping's writes are visible to
+//! reads of the same file on Linux, macOS and Windows alike, and no unsafe code is needed.
+
+use ferryx_browser_engine_protocol::osr::{bounding_box, normalize, BufferLayout};
+use ferryx_browser_engine_protocol::Rect;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::fs::File;
+use std::sync::LazyLock;
+
+/// The latest page of a headless tab: 32-bit BGRA, `width * 4` bytes per row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    /// Counts the frames read into this copy, from 1; a new buffer (resize) does not reset it.
+    pub sequence: u64,
+    pub bgra: Vec<u8>,
+}
+
+struct Surface {
+    generation: u32,
+    layout: BufferLayout,
+    file: File,
+    frame: Frame,
+}
+
+static SURFACES: LazyLock<Mutex<HashMap<String, Surface>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The engine announced a new buffer for `tab`: opens it, then unlinks it so it goes with the
+/// last handle. The page copy restarts at the new size.
+pub fn set_buffer(tab: &str, generation: u32, layout: BufferLayout, path: &str) -> std::io::Result<()> {
+    let file = File::open(path)?;
+    // Windows keeps a file another process has mapped; the engine deletes it with the buffer.
+    if let Err(error) = std::fs::remove_file(path) {
+        tracing::debug!(%tab, %error, "could not unlink an off-screen frame buffer");
+    }
+    if file.metadata()?.len() < layout.total_len() as u64 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame buffer is shorter than its layout"));
+    }
+    let mut surfaces = SURFACES.lock();
+    let sequence = surfaces.get(tab).map_or(0, |surface| surface.frame.sequence);
+    let frame = Frame {
+        width: layout.width,
+        height: layout.height,
+        sequence,
+        bgra: vec![0; layout.width as usize * layout.height as usize * 4],
+    };
+    surfaces.insert(tab.to_string(), Surface { generation, layout, file, frame });
+    Ok(())
+}
+
+/// Reads frame `slot` of buffer `generation` (damage `damage`) into the tab's page copy.
+/// False when the tab has no such buffer or the read failed; either way the caller hands the
+/// slot back.
+pub fn present(tab: &str, generation: u32, slot: u32, damage: &[Rect]) -> bool {
+    let mut surfaces = SURFACES.lock();
+    let Some(surface) = surfaces.get_mut(tab).filter(|surface| surface.generation == generation) else {
+        return false;
+    };
+    match surface.read(slot, damage) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%tab, %error, "could not read an off-screen frame");
+            false
+        }
+    }
+}
+
+impl Surface {
+    fn read(&mut self, slot: u32, damage: &[Rect]) -> std::io::Result<()> {
+        let layout = self.layout;
+        let slot_offset = layout
+            .slot_offset(slot)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no such slot"))?;
+        let rects = normalize(damage, layout.width, layout.height);
+        if let Some(band) = bounding_box(&rects) {
+            // One read of the damaged rows, then each rectangle's part of them into the copy.
+            let stride = layout.stride as usize;
+            let mut rows = vec![0u8; band.height as usize * stride];
+            read_at(&self.file, &mut rows, (slot_offset + band.y as usize * stride) as u64)?;
+            copy_rects(&mut self.frame.bgra, layout.width as usize * 4, &rows, stride, band.y, &rects);
+        }
+        self.frame.sequence += 1;
+        Ok(())
+    }
+}
+
+/// Copies `rects` out of `rows` (the frame's rows from `first_row` on, `source_stride` apart)
+/// into `target` (whole frame, `target_stride` apart).
+fn copy_rects(target: &mut [u8], target_stride: usize, rows: &[u8], source_stride: usize, first_row: i32, rects: &[Rect]) {
+    for rect in rects {
+        let (x, bytes) = (rect.x as usize * 4, rect.width as usize * 4);
+        for row in rect.y..rect.y + rect.height {
+            let from = (row - first_row) as usize * source_stride + x;
+            let to = row as usize * target_stride + x;
+            if let (Some(source), Some(target)) = (rows.get(from..from + bytes), target.get_mut(to..to + bytes)) {
+                target.copy_from_slice(source);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        match std::os::windows::fs::FileExt::seek_read(file, buf, offset)? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            read => {
+                buf = &mut buf[read..];
+                offset += read as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The latest page of `tab`, once a frame was read.
+pub fn frame(tab: &str) -> Option<Frame> {
+    SURFACES.lock().get(tab).filter(|surface| surface.frame.sequence > 0).map(|surface| surface.frame.clone())
+}
+
+/// The tab closed: its buffer goes.
+pub fn forget(tab: &str) {
+    SURFACES.lock().remove(tab);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn r(x: i32, y: i32, width: i32, height: i32) -> Rect {
+        Rect { x, y, width, height }
+    }
+
+    /// A buffer file whose every byte of slot `n` is `n + 1`, as the engine would leave it.
+    fn buffer_file(dir: &std::path::Path, layout: BufferLayout) -> std::path::PathBuf {
+        let path = dir.join("ferryx-osr-test");
+        let mut file = File::create(&path).expect("create");
+        for slot in 0..layout.slots {
+            file.write_all(&vec![slot as u8 + 1; layout.slot_len()]).expect("write");
+        }
+        path
+    }
+
+    #[test]
+    fn frames_copy_only_their_damage_and_need_a_known_buffer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = BufferLayout::new(4, 3, 2).expect("layout");
+        let path = buffer_file(dir.path(), layout);
+        let tab = "headless-osr-damage";
+        set_buffer(tab, 7, layout, path.to_str().expect("utf-8")).expect("set_buffer");
+        assert!(!path.exists() || cfg!(windows), "the announced file is unlinked");
+        assert_eq!(frame(tab), None, "no frame read yet");
+
+        // Another generation's frame, or no buffer at all, is refused.
+        assert!(!present(tab, 6, 0, &[layout.full_rect()]));
+        assert!(!present("headless-osr-none", 7, 0, &[layout.full_rect()]));
+        // A slot outside the buffer is refused.
+        assert!(!present(tab, 7, 2, &[layout.full_rect()]));
+
+        assert!(present(tab, 7, 1, &[r(1, 1, 2, 1)]));
+        let shown = frame(tab).expect("frame");
+        assert_eq!((shown.width, shown.height, shown.sequence), (4, 3, 1));
+        for y in 0..3 {
+            for x in 0..4 {
+                let expected = if y == 1 && (1..3).contains(&x) { 2 } else { 0 };
+                assert_eq!(shown.bgra[y * 16 + x * 4], expected, "pixel {x},{y}");
+            }
+        }
+        // A full frame from slot 0 replaces everything.
+        assert!(present(tab, 7, 0, &[layout.full_rect()]));
+        let shown = frame(tab).expect("frame");
+        assert_eq!(shown.sequence, 2);
+        assert!(shown.bgra.iter().all(|byte| *byte == 1));
+
+        forget(tab);
+        assert_eq!(frame(tab), None);
+    }
+
+    #[test]
+    fn a_buffer_shorter_than_its_layout_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = buffer_file(dir.path(), BufferLayout::new(4, 3, 1).expect("layout"));
+        let layout = BufferLayout::new(4, 3, 3).expect("layout");
+        assert!(set_buffer("headless-osr-short", 1, layout, path.to_str().expect("utf-8")).is_err());
+        assert_eq!(frame("headless-osr-short"), None);
+    }
+
+    #[test]
+    fn damage_rows_land_at_their_own_rows() {
+        let mut target = vec![0u8; 2 * 3 * 4];
+        // Rows 1..3 of a 2-pixel-wide frame with a 12-byte (padded) stride.
+        let rows: Vec<u8> = (0..24).map(|i| i as u8 + 1).collect();
+        copy_rects(&mut target, 8, &rows, 12, 1, &[r(0, 1, 2, 2)]);
+        assert_eq!(&target[0..8], &[0; 8]);
+        assert_eq!(&target[8..16], &rows[0..8]);
+        assert_eq!(&target[16..24], &rows[12..20]);
+    }
+}

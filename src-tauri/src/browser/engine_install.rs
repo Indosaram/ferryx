@@ -32,15 +32,15 @@ use std::time::Duration;
 
 /// The engine version this build drives. The engine's switches and window handling change with
 /// the Ferryx side, so the app only installs the build made for it.
-pub const ENGINE_VERSION: &str = "156.2.0-ferryx.2";
+pub const ENGINE_VERSION: &str = "156.2.0-ferryx.3";
 
 /// Engine versions this build can run: the one it installs first, then older builds that speak
 /// the same protocol and may stay active through a rollback.
-pub const SUPPORTED_ENGINE_VERSIONS: &[&str] = &[ENGINE_VERSION, "156.2.0-ferryx.1"];
+pub const SUPPORTED_ENGINE_VERSIONS: &[&str] = &[ENGINE_VERSION, "156.2.0-ferryx.2", "156.2.0-ferryx.1"];
 
 /// Where the per-version manifest is published.
 pub const MANIFEST_URL: &str =
-    "https://github.com/Indosaram/ferryx/releases/download/browser-engine-156.2.0-ferryx.2/manifest.json";
+    "https://github.com/Indosaram/ferryx/releases/download/browser-engine-156.2.0-ferryx.3/manifest.json";
 
 /// Public keys (base64 of the 32 key bytes) whose manifest signatures this build accepts.
 /// `scripts/browser-engine/release-engine.mjs keygen` prints the line to add here; the private
@@ -257,10 +257,16 @@ fn dir_version(dir: &Path) -> String {
     version_of(&name).to_string()
 }
 
-/// Installed engine versions that predate off-screen tabs: they ignore `--ferryx-osr`.
+/// Installed engine versions that predate off-screen tabs on this OS: they ignore
+/// `--ferryx-osr`. Linux engines paint off screen since ferryx.2 (native Wayland), macOS and
+/// Windows engines since ferryx.3 (headless).
+#[cfg(target_os = "linux")]
 const PRE_OFFSCREEN_ENGINE_VERSIONS: &[&str] = &["156.2.0-ferryx.1"];
+#[cfg(not(target_os = "linux"))]
+const PRE_OFFSCREEN_ENGINE_VERSIONS: &[&str] = &["156.2.0-ferryx.1", "156.2.0-ferryx.2"];
 
-/// Whether the engine in `engine_dir` can paint its tabs off screen (a native Wayland session).
+/// Whether the engine in `engine_dir` can paint its tabs off screen (a native Wayland session,
+/// or a headless engine on any OS).
 /// A dev engine (`FERRYX_CEF_ENGINE_DIR`, no version in its name) is taken to be current.
 pub fn supports_offscreen(engine_dir: &Path) -> bool {
     !PRE_OFFSCREEN_ENGINE_VERSIONS.contains(&dir_version(engine_dir).as_str())
@@ -986,10 +992,15 @@ mod tests {
     }
 
     #[test]
-    fn only_engines_since_ferryx_2_paint_off_screen() {
+    fn only_engines_built_with_off_screen_tabs_paint_off_screen() {
         assert!(!supports_offscreen(Path::new("/data/browser-engine/156.2.0-ferryx.1_0123456789ab")));
         assert!(!supports_offscreen(Path::new("/data/browser-engine/156.2.0-ferryx.1")));
-        assert!(supports_offscreen(Path::new("/data/browser-engine/156.2.0-ferryx.2_0123456789ab")));
+        // ferryx.2 paints off screen on Linux only; ferryx.3 everywhere.
+        assert_eq!(
+            supports_offscreen(Path::new("/data/browser-engine/156.2.0-ferryx.2_0123456789ab")),
+            cfg!(target_os = "linux")
+        );
+        assert!(supports_offscreen(Path::new("/data/browser-engine/156.2.0-ferryx.3_0123456789ab")));
         assert!(supports_offscreen(Path::new("/home/dev/ferryx/target/engine")));
     }
 
